@@ -870,6 +870,27 @@ def save_checkpoint(
     verify_integrity = checkpoint.verify_integrity if verify_integrity is None else verify_integrity
     save_policy = dict(save=save_root, ckpt_format=save_format, verify_integrity=verify_integrity)
 
+    # Keep the safety invariant even when arguments came through a validation path that does not
+    # perform the flat CLI cross-check, or were mutated after startup.
+    optimizer_config = getattr(optimizer, "config", None) if optimizer is not None else None
+    chunked_optimizer_state_offload = bool(
+        optimizer_config is not None
+        and getattr(optimizer_config, "chunked_optimizer_state_offload", False)
+        and getattr(optimizer_config, "optimizer_state_offload_fraction", 1.0) > 0.0
+    )
+    if chunked_optimizer_state_offload and checkpoint.save_optim:
+        if checkpoint.async_save:
+            raise RuntimeError(
+                "chunked optimizer state offload does not support --async-save when optimizer "
+                "state is saved because reusable pinned CPU buffers cannot be handed to a "
+                "background writer"
+            )
+        if save_format != "torch_dist":
+            raise RuntimeError(
+                "chunked optimizer state offload requires --ckpt-format torch_dist; checkpoint "
+                "arguments may have overwritten the startup setting during resume"
+            )
+
     if checkpoint.async_save and not is_empty_async_queue():
         print_rank_0(
             'WARNING: Starting a checkpoint save before previous has finished. Consider increasing the checkpoint interval.'

@@ -3,6 +3,7 @@
 import fnmatch
 import logging
 import math
+import warnings
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Tuple, Union
 
@@ -555,6 +556,22 @@ class OptimizerConfig:
     """Seed for stochastic main params rounding. Rounding is a deterministic function of
     (main param value, element index, seed), so no RNG state needs to be checkpointed."""
 
+    chunked_optimizer_state_offload: bool = False
+    """Keep selected optimizer tensor states and master weights on CPU between updates."""
+
+    optimizer_state_offload_chunk_size_mb: int = 0
+    """Target GPU staging-window size for optimizer tensor state, in MiB.
+
+    Zero restores all selected tensor state together. Master weights are restored in one full
+    window and are not bounded by this value.
+    """
+
+    optimizer_state_offload_fraction: float = 1.0
+    """Fraction of optimizer parameter bundles whose state and master weights are offloaded."""
+
+    offload_optimizer_states: bool = False
+    """Deprecated alias for :attr:`chunked_optimizer_state_offload`."""
+
     ################
     # Miscellaneous
     ################
@@ -783,6 +800,77 @@ class OptimizerConfig:
                 self.overlap_param_gather
             ), 'Must use --overlap-param-gather-with-optimizer-step with --overlap-param-gather'
 
+        used_deprecated_optimizer_state_offload = self.offload_optimizer_states
+        if self.offload_optimizer_states:
+            warnings.warn(
+                "offload_optimizer_states is deprecated; use "
+                "chunked_optimizer_state_offload instead. The deprecated option now enables "
+                "the replacement with its legacy-equivalent defaults: chunk size 0 and "
+                "offload fraction 1.0 unless those settings were explicitly changed.",
+                FutureWarning,
+                stacklevel=2,
+            )
+
+        assert (
+            self.optimizer_state_offload_chunk_size_mb >= 0
+        ), "optimizer_state_offload_chunk_size_mb must be non-negative"
+        assert (
+            0.0 <= self.optimizer_state_offload_fraction <= 1.0
+        ), "optimizer_state_offload_fraction must be in [0.0, 1.0]"
+
+        if (
+            self.chunked_optimizer_state_offload or used_deprecated_optimizer_state_offload
+        ) and self.optimizer_state_offload_fraction > 0.0:
+            if used_deprecated_optimizer_state_offload:
+                assert self.optimizer == 'adam', (
+                    "the deprecated --offload-optimizer-states alias currently supports only "
+                    "Adam; use --chunked-optimizer-state-offload for supported Muon offload"
+                )
+            else:
+                assert self.optimizer in (
+                    'adam',
+                    'muon',
+                    'dist_muon',
+                ), "chunked optimizer state offload currently supports Adam and Muon"
+
+            assert (
+                not self.optimizer_cpu_offload
+            ), "chunked_optimizer_state_offload and optimizer_cpu_offload are mutually exclusive"
+            assert (
+                not self.optimizer_cuda_graph
+            ), "chunked optimizer state offload does not support optimizer CUDA graphs"
+
+            if self.use_precision_aware_optimizer:
+                assert self.main_params_dtype in fp32, (
+                    "chunked optimizer state offload with precision-aware optimizer requires "
+                    "main_params_dtype=torch.float32"
+                )
+                supported_state_dtypes = (torch.float32, torch.bfloat16, 'fp32', 'bf16')
+                assert self.exp_avg_dtype in supported_state_dtypes, (
+                    "chunked optimizer state offload with precision-aware optimizer requires "
+                    "exp_avg_dtype to be torch.float32 or torch.bfloat16"
+                )
+                assert self.exp_avg_sq_dtype in supported_state_dtypes, (
+                    "chunked optimizer state offload with precision-aware optimizer requires "
+                    "exp_avg_sq_dtype to be torch.float32 or torch.bfloat16"
+                )
+
+            if self.optimizer in ('muon', 'dist_muon'):
+                assert (
+                    will_be_layer_wise
+                ), "Muon optimizer state offload requires LayerWiseDistributedOptimizer"
+                assert self.bf16, "Muon optimizer state offload currently requires bf16"
+                assert self.layer_wise_param_layout == 'compact', (
+                    "Muon optimizer state offload requires --layer-wise-param-layout compact"
+                )
+            else:
+                assert not will_be_layer_wise, (
+                    "Adam optimizer state offload does not support LayerWiseDistributedOptimizer"
+                )
+                assert (
+                    self.use_distributed_optimizer
+                ), "Adam optimizer state offload requires use_distributed_optimizer"
+
     def validate_run(
         self,
         *,
@@ -903,6 +991,10 @@ class OptimizerConfig:
 
     def finalize_optimizer_config(self) -> None:
         """Resolve dtypes, derived flags and optimizer aliases once the config is validated."""
+        if self.offload_optimizer_states:
+            self.chunked_optimizer_state_offload = True
+            self.offload_optimizer_states = False
+
         # Map string data-type to torch.dtype.
         dtype_map = {
             'fp32': torch.float32,
