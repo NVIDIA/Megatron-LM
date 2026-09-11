@@ -15,7 +15,7 @@ from ..distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     sync_model_weights_from_main_weights,
 )
 from ..transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
-from ..transformer.module import MegatronModule
+from ..transformer.module import MegatronModule, param_is_not_shared
 from ..utils import is_te_min_version
 from .grad_scaler import MegatronGradScaler
 from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer
@@ -348,6 +348,10 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             (), dtype=torch.float32, device=torch.cuda.current_device()
         )
         for parameter in parameters:
+            # Match MegatronOptimizer's shared-parameter filtering so pipeline-shared
+            # weights are not counted more than once.
+            if not param_is_not_shared(parameter):
+                continue
             # MFSDP v2 reduces into parameter.grad; it never populates decoupled_grad,
             # which is a v1 param-and-grad-buffer concept.
             grad = parameter.grad
