@@ -43,7 +43,10 @@ from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
     ProcessGroupCollection,
 )
-from megatron.core.tensor_parallel import param_is_not_tensor_parallel_duplicate
+from megatron.core.tensor_parallel import (
+    gtp_local_pad_zero_count,
+    param_is_not_tensor_parallel_duplicate,
+)
 from megatron.core.transformer.module import param_is_not_shared
 from megatron.core.utils import (
     get_data_parallel_group_if_dtensor,
@@ -82,6 +85,21 @@ def _get_param_data(param, force_create_fp32_copy, bf16):
                 return param.main_param, False
         return param.data.float(), False
     return param.data, False
+
+
+def _get_unpadded_param_data(param, data):
+    """Exclude structural GTP padding from norm inputs without modifying weights."""
+    if data is None:
+        return None
+    # DistributedOptimizer records padding for each flattened master fragment.
+    # Whole masters/model copies use the original parameter's shard geometry;
+    # .data and .float() do not necessarily preserve that metadata.
+    padding = getattr(data, 'gtp_pad_zeros', None)
+    if padding is None:
+        padding = gtp_local_pad_zero_count(param, 0, param.numel())
+    if padding:
+        data = data.reshape(-1)[: data.numel() - padding]
+    return data if data.numel() else None
 
 
 def calc_params_l2_norm(
@@ -191,6 +209,7 @@ def calc_params_l2_norm(
                 data, is_sharded = _get_param_data(
                     param, force_create_fp32_copy, cfg.model.transformer.bf16
                 )
+                data = _get_unpadded_param_data(param, data)
                 if data is None:
                     continue
                 if is_gtp:
@@ -203,6 +222,7 @@ def calc_params_l2_norm(
                     data, is_sharded = _get_param_data(
                         param, force_create_fp32_copy, cfg.model.transformer.bf16
                     )
+                    data = _get_unpadded_param_data(param, data)
                     if data is None:
                         continue
                     if is_gtp:
