@@ -667,49 +667,60 @@ class FsdpParameterGroup:
             )
 
     def copy_gradients_to_partial_buffer(self, partial_grad: DBuffer) -> None:
-        """Pack full local gradients on compute into the reduce-scatter input buffer."""
+        """Pack full local gradients into an existing reduce-scatter input buffer."""
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             partial_grad.get_tensor_view(index).copy_(fsdp_parameter.unsharded.grad)
             fsdp_parameter.unsharded.grad = None
 
-    def accumulate_local_gradients(self) -> None:
-        """Accumulate on compute, retaining source gradients for caller cleanup.
+    def prepare_fused_grad_buffer(self) -> None:
+        """Allocate this backward's reduce-scatter input and expose fused views as ``main_grad``.
 
-        The caller clears the source .grad references on the same stream after
-        this call and orders any outer reduction after the accumulation.
+        Runs on the current (compute) stream before the owning module's backward. Transformer
+        Engine accumulates into ``main_grad``, so the buffer is zeroed. Later calls in the same
+        backward are no-ops.
         """
-        assert self.main_grad is not None
-        for fsdp_parameter in self.fsdp_parameters:
-            if fsdp_parameter.unsharded.grad is None:
+        if not self.has_fused_wgrad or self._fused_grad_buffer is not None:
+            return
+        with self._symmetric_memory_context():
+            buffer = DBuffer(
+                mesh=self.mesh,
+                placements=[Partial("avg")] * self.mesh.ndim,
+                layout=self.main_weight.layout,
+                dtype=self.dtype,
+                device=self.main_weight.device,
+            )
+        buffer.local_buffer.zero_()
+        for index, (fsdp_parameter, fused) in enumerate(
+            zip(self.fsdp_parameters, self.fused_wgrad_mask)
+        ):
+            if fused:
+                fsdp_parameter.unsharded.main_grad = buffer.get_tensor_view(index)
+        self._fused_grad_buffer = buffer
+
+    def take_fused_grad_buffer(self) -> DBuffer:
+        """Finish this backward's fused buffer and return it for the reduce-scatter.
+
+        Adds autograd gradients, for parameters Transformer Engine does not write, into their
+        views and removes ``main_grad`` from fused parameters so it exists only during backward.
+        """
+        buffer = self._fused_grad_buffer
+        if buffer is None:
+            raise RuntimeError("The fused gradient buffer was not prepared before backward.")
+        self._fused_grad_buffer = None
+        for index, (fsdp_parameter, fused) in enumerate(
+            zip(self.fsdp_parameters, self.fused_wgrad_mask)
+        ):
+            parameter = fsdp_parameter.unsharded
+            if fused:
+                del parameter.main_grad
+            if parameter.grad is not None:
+                buffer.get_tensor_view(index).add_(parameter.grad)
+                parameter.grad = None
+            elif not fused:
                 raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
+        return buffer
 
-        stale = self._main_grad_is_stale()
-        for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            grad = fsdp_parameter.unsharded.grad
-            destination = self.main_grad.get_tensor_view(index)
-            if not stale:
-                # Scale and accumulate in one pass, rounding once in the accumulation dtype,
-                # independently of grad_comm_dtype.
-                destination.add_(grad, alpha=self.grad_scale)
-            elif self.grad_scale == 1:
-                destination.copy_(grad)
-            else:
-                # A Python float scale leaves a BF16 product in BF16 even with an FP32
-                # destination. Promote the input so scaling uses the wider precision.
-                scale_dtype = torch.promote_types(grad.dtype, destination.dtype)
-                torch.mul(grad.to(scale_dtype), self.grad_scale, out=destination)
-        if stale:
-            self._install_sharded_grads(self.main_grad)
-
-    def _main_grad_is_stale(self) -> bool:
-        """Whether the next contribution must overwrite main_grad before accumulation."""
-        # Final reduction left .grad pointing at the optimizer's view of main_grad.
-        # In ZeRO-1/HFSDP that view can cover only part of the buffer. For example,
-        # zero_grad(False) might leave main_grad as [0, 0, old, old]. Overwrite it
-        # with the first contribution so the old values do not enter the new sum.
-        if self._optimizer_grad_view_installed:
-            return True
-
+    def _has_sharded_grads(self) -> bool:
         has_any_grad = False
         has_any_missing_grad = False
         for fsdp_parameter in self.fsdp_parameters:
