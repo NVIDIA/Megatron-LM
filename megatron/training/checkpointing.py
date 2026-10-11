@@ -284,8 +284,9 @@ def _resolve_load_iteration(
             tracker_filename = get_checkpoint_tracker_filename(load_dir)
             if maybe_msc.os.path.isfile(tracker_filename):
                 iteration, release = read_metadata(tracker_filename)
-    if ckpt_step:
+    if ckpt_step is not None:
         iteration = ckpt_step
+        release = False
     return iteration, release, tracker_filename
 
 
@@ -2394,7 +2395,7 @@ def _load_base_checkpoint(
     set_loaded_iteration(iteration)
 
     if non_persistent_iteration != -1:  # there is a non-persistent checkpoint
-        if non_persistent_iteration >= iteration:
+        if checkpoint.ckpt_step is None and non_persistent_iteration >= iteration:
             return _load_non_persistent_base_checkpoint(
                 non_persistent_global_dir,
                 args,
