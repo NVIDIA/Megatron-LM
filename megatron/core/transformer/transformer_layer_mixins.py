@@ -189,7 +189,8 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
                 #   cu_seqlens = [0, max_T, max_T, ..., max_T]
                 # which represents a single packed sequence followed by zero-length
                 # entries. cu_seqlens_q / kv / *_padded all share this layout.
-                max_T = self.config.max_seqlen_per_dp_cp_rank * self.config.context_parallel_size
+                capture_cp_size, _ = self._get_thd_cuda_graph_capture_cp()
+                max_T = self.config.max_seqlen_per_dp_cp_rank * capture_cp_size
                 max_num_seqs = self.config.thd_max_packed_sequences
                 if max_num_seqs is None:
                     max_num_seqs = self.config.cuda_graph_thd_max_packed_sequences
@@ -522,7 +523,8 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         """
         if 'cu_seqlens_q' not in kwargs:
             return
-        max_seqlen = self.config.max_seqlen_per_dp_cp_rank * self.config.context_parallel_size
+        capture_cp_size, capture_cp_group = self._get_thd_cuda_graph_capture_cp()
+        max_seqlen = self.config.max_seqlen_per_dp_cp_rank * capture_cp_size
         from megatron.core.transformer.experimental_attention_variant import cp_balanced_indexer
 
         graph_dynamic_plan = cp_balanced_indexer.pop_graph_dynamic_plan_from_kwargs(
@@ -537,6 +539,8 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             cu_seqlens_kv_padded=kwargs.pop('cu_seqlens_kv_padded'),
             max_seqlen_q=max_seqlen,
             max_seqlen_kv=max_seqlen,
+            local_cp_size=(capture_cp_size if self.config.dynamic_context_parallel else None),
+            cp_group=(capture_cp_group if self.config.dynamic_context_parallel else None),
             # CUDA graph inputs do not carry this Python bool. Sequence-packing
             # metadata may contain valid/physical gaps, so use the conservative
             # graph-static value instead of asking TE to infer it with a CUDA
@@ -568,6 +572,7 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             kwargs = dict(**positional_inputs, **kwargs)
         kwargs.setdefault("attention_mask", None)
         self._reconstruct_packed_graph_inputs(kwargs)
+        self._set_dynamic_cp_capture_packed_seq_params(kwargs)
         kwargs = {k: v for k, v in kwargs.items() if v is not None or k == "attention_mask"}
 
         context = None
@@ -593,6 +598,7 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
                 hidden_states,
                 padding_mask=kwargs.get("padding_mask"),
                 input_ids=kwargs.get("input_ids", None),
+                packed_seq_params=kwargs.get("packed_seq_params"),
             )
         if not isinstance(hidden_states, list) and not isinstance(hidden_states, tuple):
             cuda_graph_outputs = [hidden_states]
