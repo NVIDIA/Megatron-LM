@@ -22,9 +22,7 @@ from weakref import WeakKeyDictionary
 import torch
 from torch import nn
 
-from .execution_order import ExecutionEvent, ExecutionOrder
-from .phase import Phase
-from .runtime_policy import PrefetchOrder, RuntimePolicy
+from .execution_order import ExecutionOrder
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -215,37 +213,6 @@ class FsdpContext:
         """Current stream on this context's device."""
         return torch.cuda.current_stream(self.allgather_stream.device)
 
-    @contextmanager
-    def finalize_gradients(
-        self, mode: GradientFinalizationMode = GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
-    ) -> Iterator[None]:
-        """Scope outer reduction and completion-wait behavior for backward calls.
-
-        Use SKIP_OUTER while accumulating gradients across backward calls. For the last
-        backward before the optimizer step, use REDUCE_OUTER_AND_WAIT for automatic
-        completion, or REDUCE_OUTER and call finish_grad_sync() after all backward work,
-        including backward_dw(). Inner reduction and weight cleanup run in every mode.
-
-        Outside a scope, backward uses the mode selected at context construction.
-        Wrap both forward and backward. The scope itself does not launch reductions
-        or wait on entry or exit.
-
-        Nested scopes are allowed. Disallowing nesting could make mode selection
-        clearer, but requires substantial changes to pipeline-parallel synchronization
-        scopes and is deferred to a separate PR.
-
-        Args:
-            mode: Outer reduction and completion-wait behavior within the scope.
-        """
-        self.ensure_finalized()
-        previous_mode = self._gradient_finalization_mode
-        self._gradient_finalization_mode = mode
-
-        try:
-            yield
-        finally:
-            self._gradient_finalization_mode = previous_mode
-
     def validate_grad_sync(self) -> None:
         """Require a caller-owned wait or a pending autograd completion callback."""
         if (
@@ -266,11 +233,8 @@ class FsdpContext:
         Call after all backward work, including delayed weight-gradient computation,
         and before reading or modifying gradients. This enqueues a stream dependency;
         it does not block the CPU or wait for reductions that have not yet been launched.
-        It also releases deferred fused gradient buffers, which the current stream can
-        reuse once it has waited for their reductions.
         """
         self.current_stream().wait_stream(self.reduce_scatter_stream)
-        self.release_fused_grad_buffers()
 
     def post_backward(self) -> None:
         """Order current-stream consumers after this backward's gradient reductions."""
