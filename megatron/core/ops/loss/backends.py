@@ -37,10 +37,10 @@ def select_cross_entropy(
     Shared by every provider: the choice depends on the config, not on which backend supplies
     the rest of the model, which is how it behaved before this was a provider decision.
     """
-    if cross_entropy_fusion_impl not in ("native", "te", "liger"):
+    if cross_entropy_fusion_impl not in ("native", "te", "liger", "triton"):
         raise ValueError(
             f"unknown cross_entropy_fusion_impl={cross_entropy_fusion_impl!r}. "
-            "Valid choices: native, te, liger"
+            "Valid choices: native, te, liger, triton"
         )
     if not cross_entropy_loss_fusion:
         return unfused_cross_entropy
@@ -58,6 +58,11 @@ def select_cross_entropy(
         from megatron.core.ops.loss.liger_cross_entropy import liger_cross_entropy
 
         return liger_cross_entropy
+    if cross_entropy_fusion_impl == "triton":
+        # Tiled TP1 cross entropy; ModelParallelConfig rejects it for TP > 1.
+        from megatron.core.fusions.fused_cross_entropy_triton import triton_cross_entropy
+
+        return triton_cross_entropy
 
     # Full-iteration CUDA graphs capture the loss too, which TE only supports from 2.7.0.
     capturable = cuda_graph_impl == "full_iteration"

@@ -158,3 +158,14 @@ def test_packed_padding_preserves_sequence_parallel_divisibility(
     else:
         with pytest.raises(AssertionError, match="sequence-parallel TP divisibility"):
             ModelParallelConfig(sequence_parallel=True, **kwargs)
+
+
+def test_triton_cross_entropy_is_tp1_only():
+    config = ModelParallelConfig(cross_entropy_loss_fusion=True, cross_entropy_fusion_impl='triton')
+    assert config.cross_entropy_fusion_impl == 'triton'
+    with pytest.raises(ValueError, match='requires TP1'):
+        ModelParallelConfig(
+            tensor_model_parallel_size=2,
+            cross_entropy_loss_fusion=True,
+            cross_entropy_fusion_impl='triton',
+        )
