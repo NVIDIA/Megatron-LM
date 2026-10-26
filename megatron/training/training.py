@@ -1839,6 +1839,11 @@ def pretrain(
     # Dataloader state is restored with the same groups it is saved with (see save_checkpoint).
     dataloader_state_groups = _dataloader_state_groups(model)
 
+    if getattr(args, 'prewarm_gdp_kernels', False):
+        from megatron.training.startup_memory import prewarm_gdp_kernels
+
+        prewarm_gdp_kernels(model, args.seq_length, args.micro_batch_size)
+
     # Data stuff. Dataset index / dataloader construction (GPTDataset/BlendedDataset
     # index building or loading from the cache) can be a multi-second chunk of
     # startup on its own -- the 'data_loading' span group exists exactly for this.

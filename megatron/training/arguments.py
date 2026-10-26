@@ -2829,6 +2829,9 @@ def _add_training_args(parser):
     group.add_argument('--tp-comm-overlap-cfg', type=str, default=None,
                        help='Config file when tp_comm_overlap is enabled.')
 
+    group.add_argument('--prewarm-gdp-kernels', action='store_true', default=False,
+                       help='Warm a separate GDP mixer before starting data workers.')
+
     # deprecated
     group.add_argument('--checkpoint-activations', action='store_true',
                        help='Checkpoint activation to allow for training '
