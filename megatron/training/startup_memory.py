@@ -7,6 +7,29 @@ from __future__ import annotations
 import gc
 import random
 from dataclasses import replace
+from functools import wraps
+from typing import Callable
+
+
+def release_initial_grad_sync_cache(finalize: Callable) -> Callable:
+    """Release unused allocator blocks once, then call the original finalizer unchanged."""
+    if getattr(finalize, '_releases_initial_grad_sync_cache', False):
+        return finalize
+    released = False
+
+    @wraps(finalize)
+    def wrapper(*args, **kwargs):
+        nonlocal released
+        if not released:
+            import torch
+
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            released = True
+        return finalize(*args, **kwargs)
+
+    wrapper._releases_initial_grad_sync_cache = True
+    return wrapper
 
 
 def _clone_tracker_states(states: dict) -> dict:

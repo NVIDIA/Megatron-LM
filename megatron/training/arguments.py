@@ -2831,6 +2831,8 @@ def _add_training_args(parser):
 
     group.add_argument('--prewarm-gdp-kernels', action='store_true', default=False,
                        help='Warm a separate GDP mixer before starting data workers.')
+    group.add_argument('--release-initial-grad-sync-cache', action='store_true', default=False,
+                       help='Release unused CUDA allocator blocks before initial gradient finalization.')
 
     # deprecated
     group.add_argument('--checkpoint-activations', action='store_true',

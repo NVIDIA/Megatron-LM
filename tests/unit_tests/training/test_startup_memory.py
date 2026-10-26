@@ -2,6 +2,7 @@
 
 """CPU scheduling/opt-in checks plus a GPU test of original state preservation."""
 
+import ast
 import importlib.util
 import sys
 import unittest
@@ -18,6 +19,99 @@ SPEC.loader.exec_module(startup)
 
 
 class StartupMemoryTests(unittest.TestCase):
+    def test_first_release_precedes_original_callback_and_preserves_args_result(self):
+        events = []
+        torch = SimpleNamespace(
+            cuda=SimpleNamespace(
+                synchronize=lambda: events.append('synchronize'),
+                empty_cache=lambda: events.append('empty_cache'),
+            )
+        )
+        original_calls = []
+
+        def original(models, num_tokens, *, force_all_reduce=False):
+            events.append('native_count_and_finalize')
+            original_calls.append((models, num_tokens, force_all_reduce))
+            return num_tokens / 192
+
+        wrapped = startup.release_initial_grad_sync_cache(original)
+        models = object()
+        with patch.dict(sys.modules, {'torch': torch}):
+            self.assertEqual(wrapped(models, 192, force_all_reduce=True), 1)
+            self.assertEqual(wrapped(models, 384), 2)
+        self.assertEqual(
+            events,
+            [
+                'synchronize',
+                'empty_cache',
+                'native_count_and_finalize',
+                'native_count_and_finalize',
+            ],
+        )
+        self.assertEqual(original_calls, [(models, 192, True), (models, 384, False)])
+        self.assertIs(wrapped.__wrapped__, original)
+        self.assertIs(startup.release_initial_grad_sync_cache(wrapped), wrapped)
+
+    def test_callback_failure_not_swallowed_or_retried(self):
+        events = []
+        torch = SimpleNamespace(
+            cuda=SimpleNamespace(
+                synchronize=lambda: None, empty_cache=lambda: events.append('release')
+            )
+        )
+
+        def fail(*args):
+            raise RuntimeError('original failure')
+
+        wrapped = startup.release_initial_grad_sync_cache(fail)
+        with patch.dict(sys.modules, {'torch': torch}):
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, 'original failure'):
+                    wrapped()
+        self.assertEqual(events, ['release'])
+
+    def test_training_optins_wrap_selected_callback_and_prewarm_before_data(self):
+        tree = ast.parse((ROOT / 'megatron/training/training.py').read_text())
+        train = next(
+            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'train'
+        )
+        pretrain = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == 'pretrain'
+        )
+        warm = next(
+            node
+            for node in pretrain.body
+            if isinstance(node, ast.If)
+            and ast.unparse(node.test) == "getattr(args, 'prewarm_gdp_kernels', False)"
+        )
+        dataset_calls = [
+            node.lineno
+            for node in ast.walk(pretrain)
+            if isinstance(node, ast.Call)
+            and ast.unparse(node.func) == 'build_train_valid_test_data_iterators'
+        ]
+        self.assertLess(warm.lineno, min(dataset_calls))
+        release = next(
+            node
+            for node in train.body
+            if isinstance(node, ast.If)
+            and ast.unparse(node.test) == "getattr(args, 'release_initial_grad_sync_cache', False)"
+        )
+        callback = object()
+        config = SimpleNamespace(finalize_model_grads_func=callback)
+        # No imports, calls or callback replacement on the default disabled path.
+        env = dict(args=SimpleNamespace(), config=config)
+        exec(
+            compile(
+                ast.fix_missing_locations(ast.Module(body=[release], type_ignores=[])),
+                '<training opt-in>',
+                'exec',
+            ),
+            env,
+        )
+        self.assertIs(config.finalize_model_grads_func, callback)
 
     def test_tensor_and_te_generator_tracker_states_are_cloned_without_aliasing(self):
         class TensorState:
