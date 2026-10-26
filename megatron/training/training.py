@@ -1839,6 +1839,11 @@ def pretrain(
     # Dataloader state is restored with the same groups it is saved with (see save_checkpoint).
     dataloader_state_groups = _dataloader_state_groups(model)
 
+    if getattr(args, 'moe_grouped_expert_buffers', False):
+        from megatron.core.extensions.grouped_expert_buffers import enable_grouped_expert_buffers
+
+        enable_grouped_expert_buffers()
+
     if getattr(args, 'prewarm_gdp_kernels', False):
         from megatron.training.startup_memory import prewarm_gdp_kernels
 

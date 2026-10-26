@@ -2831,6 +2831,8 @@ def _add_training_args(parser):
     group.add_argument('--tp-comm-overlap-cfg', type=str, default=None,
                        help='Config file when tp_comm_overlap is enabled.')
 
+    group.add_argument('--moe-grouped-expert-buffers', action='store_true', default=False,
+                       help='Use shared BF16 expert output/input-gradient buffers with native TE GEMMs.')
     group.add_argument('--prewarm-gdp-kernels', action='store_true', default=False,
                        help='Warm a separate GDP mixer before starting data workers.')
     group.add_argument('--release-initial-grad-sync-cache', action='store_true', default=False,
