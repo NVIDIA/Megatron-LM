@@ -311,6 +311,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         tp_mode: Literal["blockwise", "duplicated", "distributed", "auto"] = "duplicated",
         use_syrk: bool = False,
         split_qkv_per_head: bool = False,
+        ns_cuda_graphs: bool = False,
     ) -> None:
         if split_qkv_per_head and not split_qkv:
             raise ValueError("split_qkv_per_head requires split_qkv=True")
@@ -322,6 +323,12 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 f"{get_emerging_optimizers_version()} is installed. Upgrade "
                 "emerging_optimizers or drop --muon-use-syrk."
             )
+
+        self._ns_cuda_graph_replay = None
+        if ns_cuda_graphs:
+            from megatron.core.optimizer.muon_ns_cuda_graph import MuonNewtonSchulzCudaGraphs
+
+            self._ns_cuda_graph_replay = MuonNewtonSchulzCudaGraphs(newton_schulz_tp)
 
         def scaled_orthogonalize_fn(
             grad: torch.Tensor,
@@ -348,7 +355,8 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             # Only forward the kwarg when enabled; older emerging_optimizers do not
             # accept it at all, and __init__ has already rejected use_syrk on those.
             ns_kwargs = {"use_syrk": True} if use_syrk else {}
-            orth_grad = newton_schulz_tp(
+            ns_kernel = self._ns_cuda_graph_replay or newton_schulz_tp
+            orth_grad = ns_kernel(
                 grad,
                 steps=num_ns_steps,
                 coefficient_type=coefficient_type,
@@ -922,6 +930,8 @@ def _muon_registry_config_to_kwargs(
             kwargs["tp_mode"] = _muon_bucket_tp_mode(config, is_expert_bucket)
         return kwargs
     kwargs.update(_kwargs_from_config(cls, "muon", config))
+    # LayerShardedMuon runs its own Newton-Schulz and does not take the replay option.
+    kwargs.pop("ns_cuda_graphs", None)
     # Layer sharding routes whole matrices to NS homes and implements no QKV split. An expert
     # bucket owns no QKV: the per-head flag belongs to the dense bucket and is dropped here.
     if kwargs.pop("split_qkv_per_head", False) and not is_expert_bucket:
@@ -948,6 +958,8 @@ def _muon_registry_config_to_kwargs(
 def _adaptive_muon_config_to_kwargs(config, model_chunks, pg_collection) -> Dict[str, Any]:
     """Convert OptimizerConfig to TensorParallelAdaptiveMuon constructor kwargs."""
     kwargs = _muon_config_to_kwargs(config, model_chunks, pg_collection)
+    # The adaptive variant's constructor does not take the Newton-Schulz replay option.
+    kwargs.pop("ns_cuda_graphs", None)
     kwargs.update(_kwargs_from_config(TensorParallelAdaptiveMuon, "adaptive_muon", config))
     return kwargs
 
