@@ -79,6 +79,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "cpu_offloading_num_layers": 0,
     "cpu_offloading_weights": False,
     "cross_entropy_fusion_impl": "native",
+    "cross_entropy_inplace_backward": False,
     "cross_entropy_loss_fusion": True,
     "cross_entropy_mxfp8_grad": False,
     "csa_compress_ratios": None,

@@ -104,7 +104,7 @@ def _loss_backward(
 
 class _TiledCrossEntropy(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, logits, target):
+    def forward(ctx, logits, target, inplace_backward):
         """Compute per-token losses and keep two FP32 normalizers per row for backward."""
         vocab = logits.shape[-1]
         rows = target.numel()
@@ -136,6 +136,8 @@ class _TiledCrossEntropy(torch.autograd.Function):
         )
         ctx.save_for_backward(flat_logits, flat_target, row_max, inv_sum)
         ctx.input_shape = logits.shape
+        ctx.inplace_backward = inplace_backward
+        ctx.consumed = False
         return loss.view_as(target)
 
     @staticmethod
@@ -143,7 +145,10 @@ class _TiledCrossEntropy(torch.autograd.Function):
         """Rebuild probabilities in FP32 and write the logits gradient in the input dtype."""
         logits, target, row_max, inv_sum = ctx.saved_tensors
         rows, vocab = logits.shape
-        grad = torch.empty_like(logits)
+        if ctx.inplace_backward and ctx.consumed:
+            raise RuntimeError("In-place cross entropy logits buffer was already consumed")
+        ctx.consumed = ctx.inplace_backward
+        grad = logits if ctx.inplace_backward else torch.empty_like(logits)
         _loss_backward[(triton.cdiv(rows, 4), triton.cdiv(vocab, 4096))](
             logits,
             target,
@@ -157,11 +162,15 @@ class _TiledCrossEntropy(torch.autograd.Function):
             4096,
             num_warps=8,
         )
-        return grad.view(ctx.input_shape), None
+        return grad.view(ctx.input_shape), None, None
 
 
 def triton_cross_entropy(
-    logits: torch.Tensor, target: torch.Tensor, tp_group: torch.distributed.ProcessGroup
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    tp_group: torch.distributed.ProcessGroup,
+    *,
+    inplace_backward: bool = False,
 ) -> torch.Tensor:
     """Compute unreduced TP1 cross entropy while retaining no FP32 softmax.
 
@@ -169,6 +178,10 @@ def triton_cross_entropy(
         logits: Contiguous CUDA logits, vocabulary in the final dimension.
         target: Int64 labels with shape equal to ``logits.shape[:-1]``.
         tp_group: Explicit tensor-parallel group; must contain one rank.
+        inplace_backward: Opt in only for privately owned logits with no other
+            backward consumers or later reads. Backward overwrites their storage
+            with the gradient. Forward does not mutate logits. Only a single
+            backward is supported in this mode; the default preserves logits.
 
     Returns:
         FP32 per-token losses with the same shape as ``target``.
@@ -183,4 +196,4 @@ def triton_cross_entropy(
         raise ValueError("Targets must be int64 on the logits device")
     if logits.shape[:-1] != target.shape or not target.numel() or not logits.shape[-1]:
         raise ValueError("Nonempty logits and target shapes must match")
-    return _TiledCrossEntropy.apply(logits, target)
+    return _TiledCrossEntropy.apply(logits, target, inplace_backward)

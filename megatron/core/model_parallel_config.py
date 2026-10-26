@@ -414,6 +414,13 @@ class ModelParallelConfig:
        cross entropy loss fusion is disabled. Defaults to 'native'.
     """
 
+    cross_entropy_inplace_backward: bool = False
+    """Reuse privately owned Hybrid/MTP logits for a single Triton loss backward.
+
+    This is opt-in: public loss calls preserve logits unless explicitly given ownership.
+    Logit observers use the ordinary, non-mutating path.
+    """
+
     tp_comm_overlap_disable_qkv: bool = False
     """
        If true, the AllGather -> Gemm overlap for QKV gets disabled
@@ -696,6 +703,10 @@ class ModelParallelConfig:
         if self.cross_entropy_loss_fusion and self.cross_entropy_fusion_impl == 'triton':
             if self.tensor_model_parallel_size != 1:
                 raise ValueError("Tiled Triton cross entropy requires TP1")
+        if self.cross_entropy_inplace_backward and not (
+            self.cross_entropy_loss_fusion and self.cross_entropy_fusion_impl == 'triton'
+        ):
+            raise ValueError("Private logits backward requires fused Triton cross entropy")
 
         if self.defer_embedding_wgrad_compute and self.pipeline_model_parallel_size == 1:
             raise ValueError(
