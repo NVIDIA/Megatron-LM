@@ -174,6 +174,20 @@ def test_prepare_cache_builds_blended_dataset_cache(tmp_path_dist_ckpt):
         assert list((temp_dir / "cache").glob("*dataset_index.npy"))
 
 
+@pytest.mark.parametrize("gtp,shards,expected", [(1, 1, 4), (2, 1, 8), (4, 2, 8)])
+def test_cache_alignment_includes_independent_gtp_samples(tmp_path, gtp, shards, expected):
+    args = _build_prepare_cache_args(
+        ["prefix-a"],
+        tmp_path / "cache",
+        gtp_weight_remat_size=gtp,
+        gtp_remat_num_sequence_shards=shards,
+        context_parallel_size=shards,
+    )
+    config = core_gpt_dataset_config_from_args(args)
+    assert config.data_parallel_size == expected
+    assert config.context_parallel_size == shards
+
+
 def test_prepare_cache_world_size_override():
     args = Namespace(rank=11, world_size=1, prepare_cache_world_size=8)
 
