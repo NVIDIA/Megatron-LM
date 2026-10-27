@@ -1988,10 +1988,10 @@ def validate_args(args, defaults={}):
                 'Dynamic context parallelism requires '
                 'sequence_packing_scheduler=default_dynamic_cp'
             )
-
-        dp_cp_size = args.data_parallel_size * args.context_parallel_size
-        # main (ea99fdfce) tightened this from `min <= dp_cp_size` to exact membership in
-        # the creatable dynamic CP group sizes, matching create_dynamic_dp_cp_groups().
+        # DCP schedules all independent sample owners and context partitions.
+        # data_parallel_size excludes GTP weight shards; batch_parallel_size
+        # includes the GTP ranks that own distinct samples.
+        dp_cp_size = args.batch_parallel_size * args.context_parallel_size
         from megatron.core.parallel_state import get_valid_dynamic_context_parallel_group_sizes
 
         valid_group_sizes = get_valid_dynamic_context_parallel_group_sizes(dp_cp_size)
@@ -2005,12 +2005,12 @@ def validate_args(args, defaults={}):
         import warnings
 
         warnings.warn(
-            f"Dynamic CP enabled: dp_size * context_parallel_size="
-            f"{args.data_parallel_size * args.context_parallel_size} "
+            f"Dynamic CP enabled: sample-owner count * context_parallel_size="
+            f"{dp_cp_size} "
             f"will be used as the maximum dynamic CP group size. "
             f"Dynamic CP groups will range from "
             f"min_dynamic_context_parallel_size={args.min_dynamic_context_parallel_size} "
-            f"to {args.data_parallel_size * args.context_parallel_size}."
+            f"to {dp_cp_size}."
         )
 
     if getattr(args, 'pad_packed_seq_alignment', None) is not None:
@@ -2357,11 +2357,11 @@ def validate_args(args, defaults={}):
         if args.sequence_packing_scheduler == 'dp_balanced':
             total_cp_ranks = args.context_parallel_size
         else:
-            total_cp_ranks = args.data_parallel_size * args.context_parallel_size
+            total_cp_ranks = args.batch_parallel_size * args.context_parallel_size
         # Match SFTDataset's CP/SP alignment: schedulers pack padded lengths,
         # which can exceed seq_length even for a single truncated sample.
         cp_divisor = (
-            args.data_parallel_size * args.context_parallel_size * 2
+            args.batch_parallel_size * args.context_parallel_size * 2
             if args.dynamic_context_parallel
             else (args.context_parallel_size * 2 if args.context_parallel_size > 1 else 1)
         )
