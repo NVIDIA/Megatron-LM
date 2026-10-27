@@ -14,6 +14,7 @@ from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegat
 from megatron.core.datasets.gpt_dataset import GPTDataset
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig as MCoreGPTDatasetConfig
 from megatron.core.datasets.utils import compile_helpers
+from megatron.core.tensor_parallel.gtp_parallel_layout import get_batch_parallel_size
 from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
 from megatron.training import argument_utils
 from megatron.training.argument_utils import _default_config_from_args
@@ -141,7 +142,7 @@ def core_gpt_dataset_config_from_args(args: Any) -> MCoreGPTDatasetConfig:
     data = argument_utils.gpt_data_config_from_args(args)
     data.dataset_type = GPTDataset
     config = data.dataset
-    config.data_parallel_size = args.data_parallel_size
+    config.data_parallel_size = get_batch_parallel_size(args)
     config.context_parallel_size = args.context_parallel_size
     config.sequence_parallel_size = args.tensor_model_parallel_size * int(bool(args.sequence_parallel))
     config.dynamic_context_parallel = args.dynamic_context_parallel

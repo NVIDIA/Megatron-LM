@@ -1028,7 +1028,8 @@ class PretrainConfigContainer(ConfigContainerBase):
         if dataset is not None:
             # The world size is known here: data_parallel_size gets the agreement check the other
             # fields got at validation, before anything is written.
-            data_parallel_size = self.get_data_parallel_size()
+            # GTP batch peers own distinct samples and participate in runtime CP.
+            data_parallel_size = self.get_batch_parallel_size()
             if self.data.is_sft() and transformer.dynamic_context_parallel:
                 # SFT pads each document to DP*CP alignment, then truncates to the pack
                 # width. That final width must preserve the same alignment.
