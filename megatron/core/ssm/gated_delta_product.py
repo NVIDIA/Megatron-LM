@@ -40,6 +40,12 @@ from megatron.core.ssm.utils import _validate_dynamic_cp_head_geometry
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import (
     MegatronModule,
     TwoStageAttentionLayer,
@@ -208,7 +214,9 @@ def gated_delta_product_flops(
     return projections + recurrence
 
 
-class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLayer):
+class GatedDeltaProductMixer(
+    SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLayer, LayerInterface
+):
     """Gated Delta Product (GDP) sequence mixer for hybrid models.
 
     The mixer accepts hidden states with shape ``[sequence, batch, hidden]`` and returns
@@ -609,6 +617,16 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
     def gdp_backend(self) -> str:
         """Resolve the training backend when first used, independently of inference."""
         return _select_gdp_backend(self.config)
+
+    def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Map shared inputs to this core's forward call."""
+        output, bias = self(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+        )
+        return output, LayerAuxOutputs(bias=bias)
 
     def forward(
         self,

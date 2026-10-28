@@ -28,6 +28,12 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import (
     GraphableMegatronModule,
     TwoStageAttentionLayer,
@@ -87,7 +93,9 @@ class TECudaGraphMambaLayerMixin(TECudaGraphMixin):
         return not modules or CudaGraphModule.mamba in modules
 
 
-class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAttentionLayer):
+class MambaLayer(
+    TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAttentionLayer, LayerInterface
+):
     """
     A single Mamba layer.
 
@@ -239,32 +247,32 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states: Tensor,
-        attention_mask: Optional[Tensor] = None,  # Not used in MambaLayer
         inference_context: Optional[BaseInferenceContext] = None,
-        rotary_pos_emb: Optional[Tensor] = None,  # Not used in MambaLayer
-        sequence_len_offset: Optional[int] = None,  # Not used in MambaLayer
-        padding_mask: Optional[Tensor] = None,  # Not used in MambaLayer
         *,
         inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
+        aux_inputs: AuxInputs | None = None,
     ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, tuple[Tensor, ...]]:
         """Run normalization, input projection, and the selective SSM/SSD.
 
         Args:
             hidden_states (Tensor): Input tensor of shape [s, b, h] where s is sequence length,
                 b is batch size, and h is hidden size.
-            attention_mask (Tensor): Mask tensor for self-attention. Not used by this layer.
             inference_context (BaseInferenceContext, optional): Must be ``None`` because two-stage
                 mixer execution is training-only.
-            rotary_pos_emb (Tensor, optional): Rotary positional embeddings.
 
         Returns:
             Core SSM result and residual, followed by connection state for a connected layer.
             Pass the entire tuple to the layer's ``forward_post_core_attn`` method.
         """
 
+        if aux_inputs is not None:
+            inference_context = aux_inputs.inference_context
+            packed_seq_params = aux_inputs.packed_seq_params
+            packed_sequence_cp_metadata = aux_inputs.packed_sequence_cp_metadata
+            residual_stream_recompute_context = aux_inputs.residual_stream_recompute_context
         inference_context = deprecate_inference_params(inference_context, inference_params)
         assert inference_context is None, "Two-stage mixer execution does not support inference."
 
@@ -275,7 +283,11 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         ssm_output = self.mixer.forward_pre_attn_and_core_attn(
             prepared.branch_input,
             packed_seq_params=packed_seq_params,
-            packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+            packed_sequence_cp_metadata=(
+                packed_sequence_cp_metadata
+                if getattr(self.mixer, "chunkwise_context_parallel", False)
+                else None
+            ),
         )
         return self._pack_two_stage_output(ssm_output, prepared.state)
 
@@ -297,6 +309,24 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
 
         return None
 
+    def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run the complete residual layer through its normal module call."""
+        # Only eager forwards take the dataclass. Captured graph inputs stay flat.
+        eager_inputs = (
+            {}
+            if self.config.cuda_graph_impl in ("local", "transformer_engine")
+            else {"aux_inputs": aux_inputs}
+        )
+        output = self(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+            residual_stream_recompute_context=aux_inputs.residual_stream_recompute_context,
+            **eager_inputs,
+        )
+        return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
+
     def forward(
         self,
         # PyTorch full-backward hooks only track positional inputs. Pass the
@@ -305,12 +335,12 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         /,
         attention_mask: Optional[Tensor] = None,  # Not used in MambaLayer
         inference_context: Optional[BaseInferenceContext] = None,
-        rotary_pos_emb: Optional[Tensor] = None,  # Not used in MambaLayer
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
         *,
         inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None,
+        aux_inputs: AuxInputs | None = None,
     ):
         """
         Perform a forward pass through the Mamba layer.
@@ -321,10 +351,8 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         Args:
             hidden_states (Tensor): Input tensor of shape [s, b, h] where s is sequence length,
                 b is batch size, and h is hidden size.
-            attention_mask (Tensor): Mask tensor for self-attention. Not used by this layer.
             inference_context (BaseInferenceContext, optional): Parameters for inference-time
                 optimizations.
-            rotary_pos_emb (Tensor, optional): Rotary positional embeddings.
             packed_sequence_cp_metadata (PackedSequenceCPMetadata, optional): Rank-local
                 packed-sequence metadata for chunkwise CP.
             residual_stream_recompute_context (ResidualStreamRecomputeContext, optional):
@@ -351,18 +379,20 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
             # transformer layer's self_attention/mlp (this is where the SSD kernel autotune
             # lands on the first pass).
             with _otel_managed_span('layer', 'megatron.layer.mamba'):
-                if packed_sequence_cp_metadata is None:
-                    mixer_out_with_bias = self.mixer(
-                        prepared.branch_input,
-                        inference_context=inference_context,
-                        packed_seq_params=packed_seq_params,
+                if aux_inputs is not None:
+                    output, aux_outputs = self.mixer.layer_interface(
+                        prepared.branch_input, aux_inputs
                     )
+                    mixer_out_with_bias = output, aux_outputs.bias
                 else:
+                    mixer_kwargs = {}
+                    if getattr(self.mixer, "chunkwise_context_parallel", False):
+                        mixer_kwargs["packed_sequence_cp_metadata"] = packed_sequence_cp_metadata
                     mixer_out_with_bias = self.mixer(
                         prepared.branch_input,
                         inference_context=inference_context,
                         packed_seq_params=packed_seq_params,
-                        packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+                        **mixer_kwargs,
                     )
 
             hidden_states = self._apply_mixer_update(

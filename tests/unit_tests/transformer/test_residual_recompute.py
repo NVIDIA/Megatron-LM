@@ -28,6 +28,8 @@ from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
 from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
 from megatron.core.tensor_parallel.random import initialize_rng_tracker
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import LayerAuxOutputs, LayerInterface
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.residual_connection import (
     ResidualBranchOutput,
     ResidualConnection,
@@ -229,11 +231,15 @@ class _ConfigNorm(nn.LayerNorm):
         return super().forward(hidden_states)
 
 
-class _TransformerBranch(nn.Module):
+class _TransformerBranch(MegatronModule, LayerInterface):
     def __init__(self, config, *args, **kwargs):
-        super().__init__()
+        super().__init__(config=config)
         del args, kwargs
         self.projection = nn.Linear(config.hidden_size, config.hidden_size)
+
+    def layer_interface(self, hidden_states, aux_inputs):
+        output, bias = self(hidden_states)
+        return output, LayerAuxOutputs(bias=bias)
 
     def forward(self, hidden_states, *args, **kwargs):
         del args, kwargs
@@ -245,15 +251,19 @@ class _MambaMixer(_TransformerBranch):
 
 
 class _RecordingTransformerLayer(WideResidualTransformerLayer):
-    def forward(self, *args, **kwargs):
-        self.received_residual_recompute_kwarg = "residual_stream_recompute_context" in kwargs
-        return super().forward(*args, **kwargs)
+    def __call__(self, *args, **kwargs):
+        self.received_residual_recompute_kwarg = (
+            kwargs.get("residual_stream_recompute_context") is not None
+        )
+        return super().__call__(*args, **kwargs)
 
 
 class _RecordingOrdinaryTransformerLayer(TransformerLayer):
-    def forward(self, *args, **kwargs):
-        self.received_residual_recompute_kwarg = "residual_stream_recompute_context" in kwargs
-        return super().forward(*args, **kwargs)
+    def __call__(self, *args, **kwargs):
+        self.received_residual_recompute_kwarg = (
+            kwargs.get("residual_stream_recompute_context") is not None
+        )
+        return super().__call__(*args, **kwargs)
 
 
 class _RecordingMambaLayer(WideResidualMambaLayer):
@@ -1024,9 +1034,6 @@ class TestResidualStreamRecomputeIntegration:
                 self.input_hidden_states = hidden_states
                 self.finalized_hidden_states = hidden_states + 1.0
                 return self.finalized_hidden_states
-
-            def get_layer_padding_mask(self, layer_index, default, padding_masks_by_layout):
-                return default
 
         cp_layout_state = _RecordingCPLayoutState()
 

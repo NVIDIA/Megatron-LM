@@ -14,6 +14,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_layer_config i
 from megatron.core.transformer.experimental_attention_variant.dsv4_layer_config import (
     CSALayerConfig,
 )
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, LayerOutput
 from megatron.core.transformer.mla_layer_config import MLALayerConfig
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
@@ -139,6 +140,25 @@ def get_custom_layer_type(layer_config: object) -> type[MegatronModule] | None:
     if not isinstance(layer_type, type) or not issubclass(layer_type, MegatronModule):
         raise TypeError("layer_type must be a MegatronModule subclass.")
     return layer_type
+
+
+def call_hybrid_layer(
+    layer: MegatronModule, hidden_states: Tensor, aux_inputs: AuxInputs
+) -> LayerOutput:
+    """Run a hybrid layer, adapting existing custom implementations at their boundary."""
+    custom_type = get_custom_layer_type(getattr(layer, "config", None))
+    if custom_type is None or not isinstance(layer, custom_type):
+        return layer.layer_interface(hidden_states, aux_inputs)
+    output = invoke_custom_layer(
+        layer,
+        hidden_states,
+        attention_mask=aux_inputs.attention_mask,
+        rotary_pos_emb=aux_inputs.rotary_pos_emb,
+        packed_seq_params=aux_inputs.packed_seq_params,
+        padding_mask=aux_inputs.padding_mask,
+        input_ids=aux_inputs.input_ids,
+    )
+    return output, LayerAuxOutputs()
 
 
 def invoke_custom_layer(

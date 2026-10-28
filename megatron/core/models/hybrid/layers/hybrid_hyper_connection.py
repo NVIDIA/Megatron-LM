@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+from dataclasses import replace
 from typing import Optional, Tuple
 
 from torch import Tensor
@@ -12,9 +13,16 @@ from megatron.core.models.hybrid.layers.hybrid_hyper_connection_cuda_graphs impo
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
+from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import (
     GraphableMegatronModule,
     MegatronModule,
@@ -25,7 +33,7 @@ from megatron.core.transformer.transformer_layer import TransformerLayer
 
 
 class HyperConnectionHybridLayer(
-    TECudaGraphHyperConnectionHybridLayerMixin, GraphableMegatronModule
+    TECudaGraphHyperConnectionHybridLayerMixin, GraphableMegatronModule, LayerInterface
 ):
     """Layer-boundary mHC wrapper for HybridStack layers.
 
@@ -132,15 +140,10 @@ class HyperConnectionHybridLayer(
     def _call_inner_transformer_layer_without_local_bda(
         self,
         hidden_states: Tensor,
-        attention_mask: Tensor,
-        inference_context: Optional[BaseInferenceContext],
-        rotary_pos_emb: Optional[Tensor],
-        sequence_len_offset: Optional[Tensor],
-        packed_seq_params: Optional[PackedSeqParams],
-        padding_mask: Optional[Tensor],
-        input_ids: Optional[Tensor] = None,
-        mhc_recompute_manager=None,
-    ) -> Optional[Tuple[Tuple[Tensor, Optional[Tensor]], Optional[Tensor], float, bool]]:
+        mhc_recompute_manager: Optional[CheckpointWithoutOutputManager] = None,
+        *,
+        aux_inputs: AuxInputs,
+    ) -> Optional[Tuple[Tuple[Tensor, Optional[Tensor]], float, bool]]:
         """Return a raw branch output for split Hybrid TransformerLayer instances.
 
         Hybrid layers are normally attention-only or MLP/MoE-only. For those
@@ -163,30 +166,23 @@ class HyperConnectionHybridLayer(
         if has_cross_attention or has_attention == has_mlp:
             return None
 
+        # The raw stages share the wrapper's norm-checkpoint manager. Complete
+        # inner layers receive only the downstream inputs instead.
         if has_attention:
             output_with_bias, attn_norm_manager, residual = (
                 layer._forward_self_attention_output_with_bias(
-                    hidden_states=hidden_states,
-                    attention_mask=attention_mask,
-                    inference_context=inference_context,
-                    rotary_pos_emb=rotary_pos_emb,
-                    packed_seq_params=packed_seq_params,
-                    sequence_len_offset=sequence_len_offset,
+                    hidden_states,
+                    aux_inputs=aux_inputs,
                     mhc_recompute_manager=mhc_recompute_manager,
                 )
             )
             output_with_bias = layer._group_offload_output_with_bias(
                 output_with_bias, attn_norm_manager, forced_released_tensors=[residual]
             )
-            return output_with_bias, None, layer.hidden_dropout, layer.config.bias_dropout_fusion
+            return output_with_bias, layer.hidden_dropout, layer.config.bias_dropout_fusion
 
         output_with_bias, residual = layer._forward_mlp_output_with_bias(
-            hidden_states,
-            inference_context=inference_context,
-            padding_mask=padding_mask,
-            packed_seq_params=packed_seq_params,
-            input_ids=input_ids,
-            mhc_recompute_manager=mhc_recompute_manager,
+            hidden_states, aux_inputs=aux_inputs, mhc_recompute_manager=mhc_recompute_manager
         )
         if layer.recompute_pre_mlp_layernorm or (
             mhc_recompute_manager is not None and layer.mhc_checkpoint_pre_mlp_layernorm
@@ -197,7 +193,32 @@ class HyperConnectionHybridLayer(
                 output_with_bias, layer.mlp_norm_manager, forced_released_tensors=[residual]
             )
             layer.mlp_norm_manager = None
-        return output_with_bias, None, layer.hidden_dropout, layer.config.bias_dropout_fusion
+        return output_with_bias, layer.hidden_dropout, layer.config.bias_dropout_fusion
+
+    def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run the wrapped layer under its mHC residual connection."""
+        if aux_inputs.residual_stream_recompute_context is not None:
+            raise TypeError("Hybrid mHC uses mhc_recompute_manager for recomputation.")
+        if self.config.cuda_graph_impl in ("local", "transformer_engine"):
+            output, _ = self(
+                hidden_states,
+                attention_mask=aux_inputs.attention_mask,
+                inference_context=aux_inputs.inference_context,
+                rotary_pos_emb=aux_inputs.rotary_pos_emb,
+                sequence_len_offset=aux_inputs.sequence_len_offset,
+                packed_seq_params=aux_inputs.packed_seq_params,
+                padding_mask=aux_inputs.padding_mask,
+                packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+                input_ids=aux_inputs.input_ids,
+                mhc_recompute_manager=aux_inputs.mhc_recompute_manager,
+            )
+        else:
+            output, _ = self(
+                hidden_states,
+                aux_inputs=aux_inputs,
+                mhc_recompute_manager=aux_inputs.mhc_recompute_manager,
+            )
+        return output, LayerAuxOutputs()
 
     def forward(
         self,
@@ -211,42 +232,55 @@ class HyperConnectionHybridLayer(
         packed_sequence_cp_metadata: Optional[PackedSequenceCPMetadata] = None,
         mhc_recompute_manager=None,
         input_ids: Optional[Tensor] = None,
+        *,
+        aux_inputs: AuxInputs | None = None,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """Run the wrapped hybrid layer through one layer-boundary mHC update."""
+        if aux_inputs is None:
+            aux_inputs = AuxInputs(
+                attention_mask=attention_mask,
+                inference_context=inference_context,
+                rotary_pos_emb=rotary_pos_emb,
+                sequence_len_offset=sequence_len_offset,
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
+                packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+                input_ids=input_ids,
+            )
         aggregated, h_res, h_post, residual = self.hyper_connection(
             hidden_states, mhc_recompute_manager=mhc_recompute_manager, return_residual=True
         )
         fast_path_result = self._call_inner_transformer_layer_without_local_bda(
-            aggregated,
-            attention_mask,
-            inference_context,
-            rotary_pos_emb,
-            sequence_len_offset,
-            packed_seq_params,
-            padding_mask,
-            input_ids,
-            mhc_recompute_manager,
+            aggregated, mhc_recompute_manager=mhc_recompute_manager, aux_inputs=aux_inputs
         )
 
         if fast_path_result is None:
-            layer_output, context = self._call_inner_layer(
-                aggregated,
-                attention_mask,
-                inference_context,
-                rotary_pos_emb,
-                sequence_len_offset,
-                packed_seq_params,
-                packed_sequence_cp_metadata,
-                padding_mask,
-                input_ids,
-            )
+            from megatron.core.transformer.cuda_graphs import is_graph_capturing
+
+            if is_graph_capturing():
+                layer_output, _ = self._call_inner_layer(
+                    aggregated,
+                    attention_mask,
+                    inference_context,
+                    rotary_pos_emb,
+                    sequence_len_offset,
+                    packed_seq_params,
+                    packed_sequence_cp_metadata,
+                    padding_mask,
+                    input_ids,
+                )
+            else:
+                layer_output, aux_outputs = layer_utils.call_hybrid_layer(
+                    self.inner_layer, aggregated, replace(aux_inputs, mhc_recompute_manager=None)
+                )
+                assert aux_outputs.bias is None, "mHC requires a complete residual layer"
             if self.config.fp32_residual_connection and aggregated.dtype != layer_output.dtype:
                 aggregated = aggregated.to(layer_output.dtype)
             layer_output_with_bias = (layer_output - aggregated, None)
             dropout_prob = 0.0
             bias_dropout_fusion = False
         else:
-            layer_output_with_bias, context, dropout_prob, bias_dropout_fusion = fast_path_result
+            layer_output_with_bias, dropout_prob, bias_dropout_fusion = fast_path_result
 
         layer_output = layer_output_with_bias[0]
         if layer_output.shape != aggregated.shape:
@@ -265,7 +299,7 @@ class HyperConnectionHybridLayer(
             bias_dropout_fusion=bias_dropout_fusion,
             mhc_recompute_manager=mhc_recompute_manager,
         )
-        return hidden_states, context
+        return hidden_states, None
 
     def _apply_mhc_post(
         self,

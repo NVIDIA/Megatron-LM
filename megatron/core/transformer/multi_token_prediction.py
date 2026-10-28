@@ -6,11 +6,12 @@ import warnings
 from contextlib import AbstractContextManager, nullcontext
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Union
 
 import torch
 import torch.nn as nn
 from torch import Tensor
+from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from megatron.core import parallel_state, tensor_parallel
 from megatron.core.context_parallel import ContextParallelBatch, convert_cp_layout
@@ -25,7 +26,6 @@ from megatron.core.enums import Fp8Recipe
 from megatron.core.fp4_utils import get_fp4_context
 from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.inference.utils import InferenceMode
-from megatron.core.inference_params import InferenceParams
 from megatron.core.models.backends import BackendSpecProvider, get_backend
 from megatron.core.ops.mtp_kl_loss import vocab_parallel_kl_div, vocab_parallel_log_normalizer
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
@@ -47,6 +47,7 @@ from megatron.core.tensor_parallel.inference_layers import (
 )
 from megatron.core.transformer.enums import AttnMaskType, LayerType
 from megatron.core.transformer.hyper_connection import learned_output_contract
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import MegatronModule, estimate_layer_flops, mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
@@ -54,6 +55,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import precision_aware_checkpoint
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import (
+    deprecate_inference_params,
     get_pg_rank,
     get_pg_size,
     is_torch_min_version,
@@ -62,7 +64,7 @@ from megatron.core.utils import (
 )
 
 if TYPE_CHECKING:
-    from megatron.core.context_parallel import CPLayout, THDCPLayoutPlan
+    from megatron.core.context_parallel import CPLayout
     from megatron.core.inference.contexts import BaseInferenceContext
     from megatron.core.models.hybrid.hybrid_block import HybridStackSubmodules
 
@@ -2054,26 +2056,9 @@ class MultiTokenPredictionLayer(MegatronModule):
         return hidden_states
 
     def _proj_and_transformer_layer(
-        self,
-        hidden_states: Tensor,
-        decoder_input: Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-        padding_mask: Optional[torch.Tensor] = None,
-        context: Optional[torch.Tensor] = None,
-        context_mask: Optional[torch.Tensor] = None,
-        rotary_pos_emb: Optional[torch.Tensor] = None,
-        rotary_pos_cos: Optional[torch.Tensor] = None,
-        rotary_pos_sin: Optional[torch.Tensor] = None,
-        attention_bias: Optional[torch.Tensor] = None,
-        inference_params: Optional[InferenceParams] = None,
-        packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_len_offset: Optional[torch.Tensor] = None,
-        packed_seq_params_by_layout: Optional[dict[CPLayout, PackedSeqParams | None]] = None,
-        cp_layout_plan: Optional[THDCPLayoutPlan] = None,
+        self, hidden_states: Tensor, aux_inputs: AuxInputs, *, decoder_input: Tensor
     ) -> torch.Tensor:
-        """
-        Concatenates embeddings with hidden states and then applies transformer layer forward.
-        """
+        """Concatenate embeddings, then run the inner layer and MTP postprocessing."""
         if self.config.sequence_parallel:
             rng_context = tensor_parallel.get_cuda_rng_tracker().fork()
         else:
@@ -2101,33 +2086,10 @@ class MultiTokenPredictionLayer(MegatronModule):
             # FP8GlobalStateManager.is_first_fp8_module() is True so that the fp8 weight caching
             # can be triggered correctly.
             with transformer_layer_quantization_context:
-                if self.is_hybrid_mtp:
-                    hidden_states = self.mtp_model_layer(
-                        hidden_states=hidden_states,
-                        attention_mask=attention_mask,
-                        padding_mask=padding_mask,
-                        rotary_pos_emb=rotary_pos_emb,
-                        inference_context=inference_params,
-                        packed_seq_params=packed_seq_params,
-                        packed_seq_params_by_layout=packed_seq_params_by_layout,
-                        cp_layout_plan=cp_layout_plan,
-                    )
-                else:
-                    # GPT path: single TransformerLayer
-                    hidden_states, _ = self.mtp_model_layer(
-                        hidden_states,
-                        attention_mask=attention_mask,
-                        context=context,
-                        context_mask=context_mask,
-                        rotary_pos_emb=rotary_pos_emb,
-                        rotary_pos_cos=rotary_pos_cos,
-                        rotary_pos_sin=rotary_pos_sin,
-                        attention_bias=attention_bias,
-                        inference_context=inference_params,
-                        packed_seq_params=packed_seq_params,
-                        sequence_len_offset=sequence_len_offset,
-                        padding_mask=padding_mask,
-                    )
+                hidden_states, aux_outputs = self.mtp_model_layer.layer_interface(
+                    hidden_states, aux_inputs
+                )
+                assert aux_outputs.bias is None, "MTP requires complete residual layers"
 
         if not self.mhc_enabled:
             hidden_states = self._postprocess(hidden_states)
@@ -2175,183 +2137,82 @@ class MultiTokenPredictionLayer(MegatronModule):
         next_token_ids: Tensor,
         position_ids: Tensor,
         embedding: Callable,
-        attention_mask: Optional[Tensor] = None,
-        rotary_pos_emb: Optional[Tensor] = None,
-        rotary_pos_cos: Optional[Tensor] = None,
-        rotary_pos_sin: Optional[Tensor] = None,
-        packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_len_offset: Optional[Tensor] = None,
-        inference_context: Optional["BaseInferenceContext"] = None,
+        attention_mask: Tensor | None = None,
+        rotary_pos_emb: Tensor | None = None,
+        rotary_pos_cos: Tensor | None = None,
+        rotary_pos_sin: Tensor | None = None,
+        packed_seq_params: PackedSeqParams | None = None,
+        sequence_len_offset: Tensor | None = None,
+        inference_context: BaseInferenceContext | None = None,
     ) -> Tensor:
-        """Forward for single positions without roll_tensor (speculative decoding).
-
-        Unlike the regular forward which rolls input_ids to get the next token's
-        embedding, this method directly takes the correct next_token_ids. This is
-        used in speculative decoding where the correct next token is known after
-        verification.
-
-        Args:
-            hidden_states (Tensor): Hidden states at positions of interest [N, B, H].
-            next_token_ids (Tensor): The correct next token IDs [B, N].
-            position_ids (Tensor): Position IDs for the next tokens [B, N].
-            embedding (Callable): The embedding module.
-
-        Returns:
-            Tensor: MTP hidden states [N, B, H].
-        """
-        decoder_input = embedding(input_ids=next_token_ids, position_ids=position_ids)
-        hidden_states = make_viewless_tensor(
-            inp=hidden_states, requires_grad=False, keep_graph=False
-        )
-        hidden_states = self._proj_and_transformer_layer(
-            hidden_states=hidden_states,
-            decoder_input=decoder_input,
+        """Predict from known next tokens without rolling them during speculative decoding."""
+        aux_inputs = AuxInputs(
             attention_mask=attention_mask,
+            inference_context=inference_context,
             rotary_pos_emb=rotary_pos_emb,
             rotary_pos_cos=rotary_pos_cos,
             rotary_pos_sin=rotary_pos_sin,
             packed_seq_params=packed_seq_params,
             sequence_len_offset=sequence_len_offset,
-            inference_params=inference_context,
+        )
+        decoder_input = embedding(input_ids=next_token_ids, position_ids=position_ids)
+        hidden_states = make_viewless_tensor(
+            inp=hidden_states, requires_grad=False, keep_graph=False
+        )
+        hidden_states = self._proj_and_transformer_layer(
+            hidden_states, aux_inputs, decoder_input=decoder_input
         )
         return hidden_states
 
     def _checkpointed_forward(
-        self,
-        hidden_states: Tensor,
-        decoder_input: Tensor,
-        attention_mask: Optional[Tensor] = None,
-        padding_mask: Optional[Tensor] = None,
-        context: Optional[Tensor] = None,
-        context_mask: Optional[Tensor] = None,
-        rotary_pos_emb: Optional[Tensor] = None,
-        rotary_pos_cos: Optional[Tensor] = None,
-        rotary_pos_sin: Optional[Tensor] = None,
-        attention_bias: Optional[Tensor] = None,
-        inference_params: Optional[InferenceParams] = None,
-        packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_len_offset: Optional[Tensor] = None,
-        packed_seq_params_by_layout: Optional[dict[CPLayout, PackedSeqParams | None]] = None,
-        cp_layout_plan: Optional[THDCPLayoutPlan] = None,
-    ):
-        """Forward a legacy GPT MTP layer with activation recomputation.
-
-        Mirrors ``transformer_block._checkpointed_forward``:
-
-        * Non-tensor objects are captured by the ``custom_forward`` closure; only tensor / ``None``
-          arguments flow positionally through the underlying checkpoint primitive.
-        * Quantized recipes (fp8, fp4) route through ``te_checkpoint``;
-          everything else uses ``tensor_parallel.checkpoint``.
-        * Only ``fp8 + delayed scaling`` needs an outer quantization
-          context entered before ``te_checkpoint``; see the
-          ``outer_quantization_context`` block below.
-        """
-
+        self, hidden_states: Tensor, aux_inputs: AuxInputs, *, decoder_input: Tensor
+    ) -> Tensor:
+        """Checkpoint the projection and GPT layer, restoring auxiliary tensors on replay."""
         assert (
             not self.is_hybrid_mtp
         ), "Hybrid MTP delegates full activation recomputation to its nested HybridStack."
 
-        def custom_forward(
-            hidden_states,
-            decoder_input,
-            attention_mask,
-            padding_mask,
-            context,
-            context_mask,
-            rotary_pos_emb,
-            rotary_pos_cos,
-            rotary_pos_sin,
-            sequence_len_offset,
-        ):
+        leaves, input_spec = tree_flatten(aux_inputs)
+        tensor_indices = [i for i, value in enumerate(leaves) if isinstance(value, Tensor)]
+        checkpoint_args = (hidden_states, decoder_input, *(leaves[i] for i in tensor_indices))
+        for i in tensor_indices:
+            leaves[i] = None
+
+        def custom_forward(hidden_states, decoder_input, *tensors):
+            # Keep metadata in the closure; tensors must come from checkpoint replay.
+            restored = list(leaves)
+            for i, tensor in zip(tensor_indices, tensors, strict=True):
+                restored[i] = tensor
             return self._proj_and_transformer_layer(
-                hidden_states=hidden_states,
-                decoder_input=decoder_input,
-                attention_mask=attention_mask,
-                padding_mask=padding_mask,
-                context=context,
-                context_mask=context_mask,
-                rotary_pos_emb=rotary_pos_emb,
-                rotary_pos_cos=rotary_pos_cos,
-                rotary_pos_sin=rotary_pos_sin,
-                attention_bias=attention_bias,
-                inference_params=inference_params,
-                packed_seq_params=packed_seq_params,
-                sequence_len_offset=sequence_len_offset,
-                packed_seq_params_by_layout=packed_seq_params_by_layout,
-                cp_layout_plan=cp_layout_plan,
+                hidden_states, tree_unflatten(restored, input_spec), decoder_input=decoder_input
             )
 
-        # Decide the outer quantization context, matching
-        # ``transformer_block._checkpointed_forward``. Only ``fp8 + delayed
-        # scaling`` needs an active context at the ``te_checkpoint`` entry
-        # point: TE's ``_CheckpointFunction.forward`` samples
-        # ``FP8GlobalStateManager.is_fp8_enabled()`` there to gate the
-        # phase-1 amax-buffer stash that phase-2 backward looks up via
-        # ``global_fp8_buffer_pos_fwd_recompute``. With fp8 only entered
-        # *inside* ``_proj_and_transformer_layer``, TE samples fp8 as off,
-        # phase-1 skips the stash, and phase-2 raises ``KeyError``.
-        # Non-delayed fp8 recipes (MXFP8BlockScaling, Float8CurrentScaling)
-        # and fp4 (NVFP4BlockScaling) treat the stash/lookup as a noop, so
-        # the inner context entered inside ``_proj_and_transformer_layer``
-        # is sufficient.
+        # Delayed FP8 scaling needs its context at checkpoint entry to save the
+        # amax state used during replay. Other recipes enter it inside the layer.
         if self.config.fp8 and self.config.fp8_recipe == Fp8Recipe.delayed:
             outer_quantization_context = get_fp8_context(self.config)
         else:
             outer_quantization_context = nullcontext()
 
-        def checkpoint_handler():
-            """Checkpoint ``custom_forward`` with the implementation its precision requires."""
-            # tensor_parallel.checkpoint stashes args via autograd's
-            # ``save_for_backward``, which only accepts tensors and ``None``.
-            # Pass tensor / ``None`` args positionally and capture the
-            # non-tensor objects via the ``custom_forward`` closure.
-            return precision_aware_checkpoint(
-                custom_forward,
-                self.config,
-                self.tp_group,
-                hidden_states,
-                decoder_input,
-                attention_mask,
-                padding_mask,
-                context,
-                context_mask,
-                rotary_pos_emb,
-                rotary_pos_cos,
-                rotary_pos_sin,
-                sequence_len_offset,
-                distribute_saved_activations=self.config.distribute_saved_activations,
-            )
-
         if self.config.recompute_method == 'uniform':
-            # Uniformly divide the total number of Transformer layers and checkpoint
-            # the input activation of each divided chunk.
-            # A method to further reduce memory usage reducing checkpoints.
             assert (
                 self.config.recompute_num_layers == 1
             ), "recompute_num_layers must be 1 for MTP recompute"
             with outer_quantization_context:
-                outputs = checkpoint_handler()
+                outputs = precision_aware_checkpoint(
+                    custom_forward,
+                    self.config,
+                    self.tp_group,
+                    *checkpoint_args,
+                    distribute_saved_activations=self.config.distribute_saved_activations,
+                )
         elif self.config.recompute_method == 'block':
             # TODO: implement block-based recompute for MTP
             warnings.warn(
                 "recompute_method == 'block' is not supported for MTP yet." " Skipping recompute."
             )
             outputs = self._proj_and_transformer_layer(
-                hidden_states=hidden_states,
-                decoder_input=decoder_input,
-                attention_mask=attention_mask,
-                padding_mask=padding_mask,
-                context=context,
-                context_mask=context_mask,
-                rotary_pos_emb=rotary_pos_emb,
-                rotary_pos_cos=rotary_pos_cos,
-                rotary_pos_sin=rotary_pos_sin,
-                attention_bias=attention_bias,
-                inference_params=inference_params,
-                packed_seq_params=packed_seq_params,
-                sequence_len_offset=sequence_len_offset,
-                packed_seq_params_by_layout=packed_seq_params_by_layout,
-                cp_layout_plan=cp_layout_plan,
+                hidden_states, aux_inputs, decoder_input=decoder_input
             )
         else:
             raise ValueError("Invalid activation recompute method.")
@@ -2359,118 +2220,17 @@ class MultiTokenPredictionLayer(MegatronModule):
         return outputs
 
     def forward(
-        self,
-        input_ids: Optional[Tensor],
-        position_ids: Optional[Tensor],
-        hidden_states: Tensor,
-        attention_mask: Tensor,
-        padding_mask: Optional[Tensor] = None,
-        context: Optional[Tensor] = None,
-        context_mask: Optional[Tensor] = None,
-        rotary_pos_emb: Optional[Tensor] = None,
-        rotary_pos_cos: Optional[Tensor] = None,
-        rotary_pos_sin: Optional[Tensor] = None,
-        attention_bias: Optional[Tensor] = None,
-        inference_params: Optional[InferenceParams] = None,
-        packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_len_offset: Optional[Tensor] = None,
-        embedding=None,
-        decoder_input: Optional[Tensor] = None,
-        mtp_input_mask: Optional[Tensor] = None,
-        packed_seq_params_by_layout: Optional[dict[CPLayout, PackedSeqParams | None]] = None,
-        cp_layout_plan: Optional[THDCPLayoutPlan] = None,
-    ):
-        """
-        Execute the forward pass through the Multi-Token Prediction (MTP) layer.
-
-        Args:
-            input_ids (Tensor): Input token IDs .
-            position_ids (Tensor): Positional IDs of the input tokens.
-            hidden_states (Tensor): Hidden states tensor of shape [s, b, h] where s is the
-                sequence length, b is the batch size, and h is the hidden size.
-            attention_mask (Tensor): Boolean tensor of shape [1, 1, s, s] for masking
-                self-attention.
-            context (Tensor, optional): Context tensor for cross-attention, if applicable.
-            context_mask (Tensor, optional): Mask for cross-attention context, if applicable.
-            rotary_pos_emb (Tensor, optional): Rotary positional embeddings.
-            rotary_pos_cos (Tensor, optional): Cosine component of rotary positional embeddings.
-            rotary_pos_sin (Tensor, optional): Sine component of rotary positional embeddings.
-            sequence_len_offset (Tensor, optional): Offset for sequence length, if applicable.
-            embedding (Callable): The embedding module from gpt model to compute the decoder input.
-            mtp_input_mask (Tensor, optional): Mask of valid MTP conditioning tokens.
-
-        Returns:
-            Union[Tensor, Tuple[Tensor, Tensor]]: The output hidden states tensor of shape
-            [s, b, h], and optionally the updated context tensor if cross-attention is used.
-        """
-        assert context is None, "multi token prediction + cross attention is not yet supported."
-        if decoder_input is None:
-            assert input_ids is not None and position_ids is not None
-            (
-                input_ids,
-                position_ids,
-                padding_mask,
-                mtp_input_mask,
-                decoder_input,
-                hidden_states,
-            ) = self._get_embeddings(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                padding_mask=padding_mask,
-                embedding=embedding,
-                hidden_states=hidden_states,
-                packed_seq_params=packed_seq_params,
-                mtp_input_mask=mtp_input_mask,
-            )
-        else:
-            decoder_input, hidden_states = self._get_precomputed_embeddings(
-                decoder_input=decoder_input, hidden_states=hidden_states
-            )
-
-        # Legacy GPT MTP owns one outer checkpoint around its projection and Transformer
-        # layer. Hybrid MTP instead delegates full recompute to the nested HybridStack so
-        # that ``recompute_num_layers`` controls its layer chunks without nesting checkpoints.
+        self, hidden_states: Tensor, aux_inputs: AuxInputs, *, decoder_input: Tensor
+    ) -> Tensor:
+        """Run one MTP depth using embeddings prepared by the block."""
+        # Hybrid MTP delegates full recompute to its nested stack.
         use_outer_recompute = (
             self.config.recompute_granularity == 'full' and self.training and not self.is_hybrid_mtp
         )
-        if use_outer_recompute:
-            hidden_states = self._checkpointed_forward(
-                hidden_states=hidden_states,
-                decoder_input=decoder_input,
-                attention_mask=attention_mask,
-                padding_mask=padding_mask,
-                context=context,
-                context_mask=context_mask,
-                rotary_pos_emb=rotary_pos_emb,
-                rotary_pos_cos=rotary_pos_cos,
-                rotary_pos_sin=rotary_pos_sin,
-                attention_bias=attention_bias,
-                inference_params=inference_params,
-                packed_seq_params=packed_seq_params,
-                sequence_len_offset=sequence_len_offset,
-                packed_seq_params_by_layout=packed_seq_params_by_layout,
-                cp_layout_plan=cp_layout_plan,
-            )
-        else:
-            hidden_states = self._proj_and_transformer_layer(
-                hidden_states=hidden_states,
-                decoder_input=decoder_input,
-                attention_mask=attention_mask,
-                padding_mask=padding_mask,
-                context=context,
-                context_mask=context_mask,
-                rotary_pos_emb=rotary_pos_emb,
-                rotary_pos_cos=rotary_pos_cos,
-                rotary_pos_sin=rotary_pos_sin,
-                attention_bias=attention_bias,
-                inference_params=inference_params,
-                packed_seq_params=packed_seq_params,
-                sequence_len_offset=sequence_len_offset,
-                packed_seq_params_by_layout=packed_seq_params_by_layout,
-                cp_layout_plan=cp_layout_plan,
-            )
-
-        return hidden_states, input_ids, position_ids, padding_mask, mtp_input_mask
+        forward = (
+            self._checkpointed_forward if use_outer_recompute else self._proj_and_transformer_layer
+        )
+        return forward(hidden_states, aux_inputs, decoder_input=decoder_input)
 
     def sharded_state_dict(
         self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
@@ -2922,43 +2682,41 @@ class MultiTokenPredictionBlock(MegatronModule):
 
     def forward(
         self,
-        input_ids: Optional[Tensor],
-        position_ids: Optional[Tensor],
         hidden_states: Tensor,
-        attention_mask: Tensor,
-        padding_mask: Optional[Tensor] = None,
-        context: Optional[Tensor] = None,
-        context_mask: Optional[Tensor] = None,
-        rotary_pos_emb: Optional[Tensor] = None,
-        rotary_pos_cos: Optional[Tensor] = None,
-        rotary_pos_sin: Optional[Tensor] = None,
-        attention_bias: Optional[Tensor] = None,
-        inference_params: Optional[InferenceParams] = None,
-        packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_len_offset: Optional[Tensor] = None,
-        extra_block_kwargs: Optional[dict] = None,
-        embedding=None,
+        input_ids: Optional[Tensor] = None,
+        position_ids: Optional[Tensor] = None,
         decoder_input: Optional[Tensor] = None,
+        embedding: Optional[Callable] = None,
+        padding_mask: Optional[Tensor] = None,
         mtp_input_mask: Optional[Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+        context: Optional[Tensor] = None,
+        extra_block_kwargs: Optional[dict] = None,
         mhc_multistream: Optional[Tensor] = None,
-        packed_seq_params_by_layout: Optional[dict[CPLayout, PackedSeqParams | None]] = None,
-        cp_layout_plan: Optional[THDCPLayoutPlan] = None,
+        inference_context: Optional[BaseInferenceContext] = None,
+        *,
+        inference_params: Optional[BaseInferenceContext] = None,
+        aux_inputs: AuxInputs | None = None,
+        **model_inputs: Any,
     ) -> Tensor:
-        """
-        Perform the forward pass through all of the MTP modules.
+        """Run all MTP depths, advancing conditioning tokens or embeddings before each call.
 
-        Args:
-            hidden_states (Tensor): Hidden states for input token with the shape [s, b, h]
-                where s is the sequence length, b is the batch size, and h is the hidden size.
-            mhc_multistream (Tensor, optional): Pre-contraction decoder output [s, b, n*h]
-                used as the input to MTP depths when hyper connections are enabled.
-            attention_mask (Tensor): Boolean tensor of shape [1, 1, s, s] for masking
-                self-attention.
-            mtp_input_mask (Tensor, optional): Mask of valid MTP conditioning tokens.
-
-        Returns:
-            (Tensor): The mtp loss tensor of shape [b, s].
+        Forward shared arguments through ``aux_inputs`` and concatenate the predictions.
         """
+        inference_context = deprecate_inference_params(inference_context, inference_params)
+        if aux_inputs is None:
+            aux_inputs = AuxInputs(
+                context=context,
+                padding_mask=padding_mask,
+                inference_context=inference_context,
+                packed_seq_params=packed_seq_params,
+                **model_inputs,
+            )
+        packed_seq_params = aux_inputs.packed_seq_params
+        padding_mask = aux_inputs.padding_mask
+        context = aux_inputs.context
+        assert context is None, "multi token prediction + cross attention is not yet supported."
+
         cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
         # get hidden states from previous mtp stages
         offset = get_mtp_layer_offset(self.config, self.vp_stage, pp_rank=self.pp_rank)
@@ -2979,30 +2737,6 @@ class MultiTokenPredictionBlock(MegatronModule):
         sp_group = self.tp_group if self.sequence_parallel else None
         for iteration in range(self.config.mtp_num_layers):
             layer_idx = 0 if self.mtp_use_repeated_layer else iteration
-
-            if decoder_input is not None:
-                decoder_input = roll_tensor_precomputed_embeddings(
-                    decoder_input,
-                    shifts=-1,
-                    dims=0,
-                    sp_group=sp_group,
-                    cp_group=cp_group,
-                    packed_seq_params=packed_seq_params,
-                    cp_layout=self.config.attention_cp_layout,
-                )
-                if padding_mask is not None:
-                    # Precomputed embeddings bypass the layer's _get_embeddings,
-                    # so shift validity here alongside those embeddings.
-                    valid_mask = roll_tensor_precomputed_embeddings(
-                        (~padding_mask).transpose(0, 1).contiguous(),
-                        shifts=-1,
-                        dims=0,
-                        sp_group=sp_group,
-                        cp_group=cp_group,
-                        packed_seq_params=packed_seq_params,
-                        cp_layout=self.config.attention_cp_layout,
-                    )
-                    padding_mask = ~valid_mask.transpose(0, 1).contiguous()
 
             # Older HSM entries predict earlier targets than the newest entry. Roll
             # them once per depth so all candidates correspond to the same target.
@@ -3028,26 +2762,58 @@ class MultiTokenPredictionBlock(MegatronModule):
             else:
                 hidden_states_input = hidden_states
 
-            hidden_states, input_ids, position_ids, padding_mask, mtp_input_mask = self.layers[
-                layer_idx
-            ](
-                input_ids=input_ids,
-                position_ids=position_ids,
-                hidden_states=hidden_states_input,
-                attention_mask=attention_mask,
-                padding_mask=padding_mask,
-                inference_params=inference_params,
-                rotary_pos_emb=rotary_pos_emb,
-                rotary_pos_cos=rotary_pos_cos,
-                rotary_pos_sin=rotary_pos_sin,
-                packed_seq_params=packed_seq_params,
-                packed_seq_params_by_layout=packed_seq_params_by_layout,
-                cp_layout_plan=cp_layout_plan,
-                sequence_len_offset=sequence_len_offset,
-                embedding=embedding,
-                decoder_input=decoder_input,
-                mtp_input_mask=mtp_input_mask,
-                **(extra_block_kwargs or {}),
+            layer = self.layers[layer_idx]
+            if decoder_input is None:
+                assert input_ids is not None and position_ids is not None
+                (
+                    input_ids,
+                    position_ids,
+                    padding_mask,
+                    mtp_input_mask,
+                    layer_decoder_input,
+                    hidden_states_input,
+                ) = layer._get_embeddings(
+                    hidden_states=hidden_states_input,
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    padding_mask=padding_mask,
+                    mtp_input_mask=mtp_input_mask,
+                    embedding=embedding,
+                    packed_seq_params=packed_seq_params,
+                )
+            else:
+                decoder_input = roll_tensor_precomputed_embeddings(
+                    decoder_input,
+                    shifts=-1,
+                    dims=0,
+                    sp_group=sp_group,
+                    cp_group=cp_group,
+                    packed_seq_params=packed_seq_params,
+                    cp_layout=self.config.attention_cp_layout,
+                )
+                if padding_mask is not None:
+                    # Precomputed embeddings bypass the layer's _get_embeddings,
+                    # so shift validity here alongside those embeddings.
+                    valid_mask = roll_tensor_precomputed_embeddings(
+                        (~padding_mask).transpose(0, 1).contiguous(),
+                        shifts=-1,
+                        dims=0,
+                        sp_group=sp_group,
+                        cp_group=cp_group,
+                        packed_seq_params=packed_seq_params,
+                        cp_layout=self.config.attention_cp_layout,
+                    )
+                    padding_mask = ~valid_mask.transpose(0, 1).contiguous()
+                # Padding fill is local to the depth; advance the unfilled embeddings next time.
+                layer_decoder_input, hidden_states_input = layer._get_precomputed_embeddings(
+                    decoder_input=decoder_input, hidden_states=hidden_states_input
+                )
+            # IDs and the input mask belong to embedding advancement, not the inner layer.
+            # In particular, attention retains its legacy position_ids=None behavior.
+            hidden_states = layer(
+                hidden_states_input,
+                replace(aux_inputs, padding_mask=padding_mask, **(extra_block_kwargs or {})),
+                decoder_input=layer_decoder_input,
             )
 
             if hidden_state_mixing_enabled:

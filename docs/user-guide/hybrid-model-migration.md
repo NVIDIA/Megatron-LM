@@ -394,6 +394,16 @@ state-dict differences:
 - Expand per-layer settings such as attention-window schedules to the full
   HybridModel pattern.
 
+Implement `layer_interface(self, hidden_states, aux_inputs: AuxInputs)` on each
+interchangeable layer. The method calls the module with the fields its computation
+uses and returns `(hidden_states, LayerAuxOutputs)`. Put a deferred output bias in
+`LayerAuxOutputs.bias`. A complete residual layer returns `LayerAuxOutputs()`.
+
+`AuxInputs` is a frozen dataclass. HybridModel and MTP pass it through to their
+inner layers. When a layer changes an input, such as the padding mask for an MTP
+depth or the packed sequence parameters for a context-parallel layout, use
+`dataclasses.replace` to create the inputs for that call.
+
 ### Validate before scaling up
 
 Before starting a long run:

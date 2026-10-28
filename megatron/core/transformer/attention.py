@@ -31,6 +31,12 @@ from megatron.core.process_groups_config import (
 )
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import (
     MegatronModule,
     TwoStageAttentionLayer,
@@ -332,7 +338,7 @@ def resolve_absorbed_mla_decode_kernel(config: MLATransformerConfig) -> Tuple[Op
     return "flash_mla", ""
 
 
-class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
+class Attention(MegatronModule, TwoStageAttentionLayer, LayerInterface, ABC):
     """Attention layer abstract class.
 
     This layer only contains common modules required for the "self attn" and
@@ -1931,6 +1937,22 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         nvtx_range_pop(suffix="linear_proj")
 
         return output, bias
+
+    def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Map shared inputs to this core's forward call."""
+        output, bias = self(
+            hidden_states,
+            attention_mask=aux_inputs.attention_mask,
+            inference_context=aux_inputs.inference_context,
+            rotary_pos_emb=aux_inputs.rotary_pos_emb,
+            rotary_pos_cos=aux_inputs.rotary_pos_cos,
+            rotary_pos_sin=aux_inputs.rotary_pos_sin,
+            rotary_pos_cos_sin=aux_inputs.rotary_pos_cos_sin,
+            attention_bias=aux_inputs.attention_bias,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            sequence_len_offset=aux_inputs.sequence_len_offset,
+        )
+        return output, LayerAuxOutputs(bias=bias)
 
     @copy_signature(forward_pre_attn_and_core_attn)
     def forward(self, *args, **kwargs):

@@ -33,6 +33,12 @@ from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.utils import (
@@ -178,7 +184,7 @@ def gdn_flops(
     )
 
 
-class _GDNBase(MegatronModule, TwoStageAttentionLayer):
+class _GDNBase(MegatronModule, TwoStageAttentionLayer, LayerInterface):
     """Common base class for the Gated Delta Net (GDN) family of layers.
 
     Hosts everything the GDN variants share: the fused input projection, causal
@@ -482,6 +488,17 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                     device=torch.cuda.current_device(),
                 ).uniform_(*self.A_init_range)
                 self.A_log.data.copy_(torch.log(A))
+
+    def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Map shared inputs to this core's forward call."""
+        output, bias = self(
+            hidden_states,
+            attention_mask=aux_inputs.attention_mask,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            sequence_len_offset=aux_inputs.sequence_len_offset,
+        )
+        return output, LayerAuxOutputs(bias=bias)
 
     def forward(
         self,
