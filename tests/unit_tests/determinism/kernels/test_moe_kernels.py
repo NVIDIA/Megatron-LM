@@ -78,7 +78,7 @@ HAVE_TE = moe_utils.HAVE_TE
 HAVE_TE_PERMUTE = HAVE_TE and moe_utils.fused_permute is not None
 HAVE_TE_ROUTER = HAVE_TE and is_te_min_version("2.7.0")
 HAVE_TE_DETERMINISTIC_AUX_LOSS = moe_utils.te_supports_deterministic_moe_aux_loss()
-from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_DEEP_EP_V2
+from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_DEEP_EP_V2, HAVE_HYBRIDEP
 
 NUM_TOKENS, HIDDEN, NUM_EXPERTS, TOPK = 16384, 2048, 64, 8
 
@@ -2296,6 +2296,23 @@ class TestMoEModules:
                 id="flex-deepepv2-ep2",
                 marks=pytest.mark.skipif(not HAVE_DEEP_EP_V2, reason="DeepEP v2 not installed"),
             ),
+            pytest.param(
+                "flex",
+                2,
+                {"moe_flex_dispatcher_backend": "hybridep"},
+                id="flex-hybridep-ep2",
+                marks=pytest.mark.skipif(not HAVE_HYBRIDEP, reason="HybridEP not installed"),
+            ),
+            pytest.param(
+                "flex",
+                2,
+                {
+                    "moe_flex_dispatcher_backend": "hybridep",
+                    "moe_hybridep_max_num_tokens_per_rank": 8192,
+                },
+                id="flex-hybridep-ep2-reserved",
+                marks=pytest.mark.skipif(not HAVE_HYBRIDEP, reason="HybridEP not installed"),
+            ),
         ],
     )
     def test_moe_layer_replays(self, dispatcher, ep, extra):
@@ -2328,7 +2345,7 @@ class TestMoEModules:
         with deterministic_algorithms(True):
             prev_fill = torch.utils.deterministic.fill_uninitialized_memory
             try:
-                if extra.get("moe_flex_dispatcher_backend") in ("deepep", "deepepv2"):
+                if extra.get("moe_flex_dispatcher_backend") in ("deepep", "deepepv2", "hybridep"):
                     # PyTorch memory-fill kernels can race with DeepEP communication.
                     torch.utils.deterministic.fill_uninitialized_memory = False
                 assert_module_replays_bit_exact(

@@ -1,4 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# HybridEP initial-capacity reservation adapted from NVIDIA-NeMo/nv-mistralai-megatron,
+# revision 5c1a9e5bf34c54d72e9166fb821d99e94cdbc43c, BSD-3-Clause (see LICENSE):
+# https://github.com/NVIDIA-NeMo/nv-mistralai-megatron/tree/5c1a9e5bf34c54d72e9166fb821d99e94cdbc43c
 
 import logging
 import warnings
@@ -1304,6 +1307,7 @@ class _HybridEPManager(_DispatchManager):
                 num_sms_preprocessing_api=self.config.moe_hybridep_num_sms_preprocessing,
                 topk_idx=self.topk_idx,
                 num_of_experts=self.num_experts,
+                max_num_tokens=self.config.moe_hybridep_max_num_tokens_per_rank,
             )
         )
         if has_rank_capacity:

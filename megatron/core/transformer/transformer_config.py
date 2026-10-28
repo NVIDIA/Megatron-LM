@@ -1,4 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# HybridEP initial-capacity reservation adapted from NVIDIA-NeMo/nv-mistralai-megatron,
+# revision 5c1a9e5bf34c54d72e9166fb821d99e94cdbc43c, BSD-3-Clause (see LICENSE):
+# https://github.com/NVIDIA-NeMo/nv-mistralai-megatron/tree/5c1a9e5bf34c54d72e9166fb821d99e94cdbc43c
 
 import logging
 import math
@@ -1203,6 +1206,12 @@ class TransformerConfig(ModelParallelConfig):
 
     moe_permute_fusion_into_hybridep: bool = False
     """Fuse token rearrangement ops during token dispatching for HybridEP."""
+
+    moe_hybridep_max_num_tokens_per_rank: Optional[int] = None
+    """Minimum token capacity of the initial HybridEP buffer. Reserve the workload's
+    maximum input size to avoid later reallocations and kernel compilation. This changes
+    buffer allocation only; it does not drop tokens or set expert capacity.
+    """
 
     moe_hybridep_pad_uneven_dispatch_inputs: bool = False
     """Pad uneven HybridEP dispatch inputs to the group maximum before dispatch.
