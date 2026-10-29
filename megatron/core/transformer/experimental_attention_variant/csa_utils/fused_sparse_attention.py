@@ -2099,8 +2099,14 @@ def _indexer_topk_core(
     precision: str = "bf16",
     deterministic: bool = False,
     scores_output: str = "full",
-) -> Tuple[Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
+    return_length: bool = True,
+) -> Tuple[Tensor, Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
     """Layout-agnostic core for :func:`indexer_topk`.
+
+    ``return_length=False`` skips the per-row valid-count reduction on the
+    compact path and returns ``None`` in its place; callers that only consume
+    the ``-1``-padded indices (Path B training) avoid its launches. The dense
+    fallback still returns the length it computes anyway.
 
     ``scores_output`` controls the third return on the dense fallback path
     (the compact path never materializes scores and always returns ``None``):
@@ -2363,11 +2369,15 @@ def _indexer_topk_core(
         del compact_logits, compact_result
 
         topk_indices = topk_indices.int()
-        topk_length = (topk_indices >= 0).sum(dim=-1).int()
+        # Accumulate the count directly in int32: the default int64 sum would add
+        # a widening copy and a narrowing cast around the reduction.
+        topk_length = (topk_indices >= 0).sum(dim=-1, dtype=torch.int32) if return_length else None
         if is_thd:
             return topk_indices, topk_length, None, compact_softmax
         b, sq = q.shape[:2]
-        return (topk_indices.view(b, sq, topk), topk_length.view(b, sq), None, compact_softmax)
+        if topk_length is not None:
+            topk_length = topk_length.view(b, sq)
+        return (topk_indices.view(b, sq, topk), topk_length, None, compact_softmax)
 
     if scores_output != "full":
         topk_indices, topk_length, topk_scores = _indexer_topk_row_chunked(
@@ -2450,7 +2460,7 @@ def _indexer_topk_core(
         if topk_k < topk:
             pad = torch.full((total_q, topk - topk_k), -1, dtype=torch.int32, device=device)
             topk_indices = torch.cat([topk_indices, pad], dim=-1)
-        topk_length = (topk_indices >= 0).sum(dim=-1).int()  # (total_q,)
+        topk_length = (topk_indices >= 0).sum(dim=-1, dtype=torch.int32)  # (total_q,)
 
     # ---------------- Layout-specific output reshape --------------------
     if is_thd:
@@ -3232,6 +3242,9 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
             # On the dense fallback, sparse loss only needs the selected scores,
             # so score rows in bounded chunks; dense loss keeps the full matrix.
             scores_output=("none" if loss_coeff <= 0 else ("topk" if sparse_loss else "full")),
+            # Lowering recomputes the length of the full attention set after the
+            # window is appended, so the indexer-only length is never read here.
+            return_length=False,
         )
         indexer_topk_scores = None
         if loss_coeff > 0 and sparse_loss:
