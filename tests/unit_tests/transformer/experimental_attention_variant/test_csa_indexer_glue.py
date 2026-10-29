@@ -17,6 +17,7 @@ import torch
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     fused_sparse_attention as dk,
 )
+from megatron.core.transformer.experimental_attention_variant.csa_utils import sbhd_lowering_kernels
 
 
 @pytest.fixture
@@ -191,7 +192,7 @@ def _install_path_b_mocks(b=None):
     )
 
 
-def _run_path_b(inputs, **kwargs):
+def _run_path_b(inputs, sparse_loss=True, **kwargs):
     s = _PATH_B_SHAPES
     return dk.fused_csa_indexer_sparse_attn(
         **inputs,
@@ -200,7 +201,7 @@ def _run_path_b(inputs, **kwargs):
         softmax_scale=0.5,
         indexer_softmax_scale=0.125,
         loss_coeff=0.7,
-        sparse_loss=True,
+        sparse_loss=sparse_loss,
         kv_offset=s['skv'] - s['n_comp'],
         **kwargs,
     )
@@ -246,3 +247,142 @@ class TestSparseLossOperandsNotCopied:
         # The loss is formed before the backward precompute overwrites ``target``.
         assert torch.isfinite(losses[True])
         assert torch.equal(losses[True], losses[False])
+
+
+def _eager_sbhd_lowering(head, tail, head_offset):
+    """The eager chain the fused SBHD lowering replaces, on CPU (stable PyTorch pack)."""
+    head, tail = head.cpu(), tail.cpu()
+    shifted = torch.where(head >= 0, head + head_offset, -1)
+    combined = torch.cat([shifted, tail], dim=-1)
+    global_idxs = dk.local_to_global_flat(combined, head.shape[0])
+    indices, length = dk._compact_flat_topk_idxs(global_idxs)
+    return indices, length, (head >= 0).any(dim=-1)
+
+
+def _random_local_ids(b, sq, width, high, invalid_fraction, dtype, generator):
+    ids = torch.randint(0, high, (b, sq, width), generator=generator).to(dtype)
+    invalid = torch.rand(b, sq, width, generator=generator) < invalid_fraction
+    return ids.masked_fill(invalid, -1)
+
+
+class TestSbhdLoweringKernel:
+    """``sbhd_lowering_kernels.lower_sbhd_topk`` against the eager lowering, bit for bit."""
+
+    def test_rejects_unsupported_inputs(self):
+        cpu = torch.zeros(1, 2, 3, dtype=torch.int32)
+        assert not sbhd_lowering_kernels.can_lower_sbhd_topk(cpu, cpu)
+        assert not sbhd_lowering_kernels.can_lower_sbhd_topk(cpu[0], cpu[0])
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("b", [1, 2, 3])
+    @pytest.mark.parametrize("kv_offset", [0, 37])
+    @pytest.mark.parametrize("window_dtype", [torch.int32, torch.int64])
+    @pytest.mark.parametrize("invalid_fraction", [0.0, 0.5, 1.0])
+    def test_matches_eager_lowering(self, b, kv_offset, window_dtype, invalid_fraction):
+        sq, topk, window = 33, 40, 24
+        generator = torch.Generator().manual_seed(1234 + b)
+        head = _random_local_ids(b, sq, topk, 17, invalid_fraction, torch.int32, generator)
+        # Early rows have no compressed ids at all, as under the ratio causal mask.
+        head[:, :5] = -1
+        # The cached window ids are a stride-0 batch expansion of one sequence.
+        tail = _random_local_ids(1, sq, window, sq, 0.3, window_dtype, generator)
+        tail_cuda = tail.cuda().expand(b, -1, -1)
+        head_cuda = head.cuda()
+
+        indices, length, row_valid = sbhd_lowering_kernels.lower_sbhd_topk(
+            head_cuda, tail_cuda, kv_offset, return_head_row_valid=True
+        )
+        ref_indices, ref_length, ref_row_valid = _eager_sbhd_lowering(
+            head, tail.expand(b, -1, -1), kv_offset
+        )
+
+        assert indices.dtype == torch.int32 and length.dtype == torch.int32
+        assert indices.shape == (sq * b, topk + window)
+        # Bitwise, including the ``-1`` padding tail.
+        assert torch.equal(indices.cpu(), ref_indices)
+        assert torch.equal(length.cpu(), ref_length)
+        assert torch.equal(row_valid.cpu(), ref_row_valid)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_non_contiguous_head_and_no_row_valid(self):
+        b, sq, topk, window = 2, 9, 16, 8
+        generator = torch.Generator().manual_seed(7)
+        head = _random_local_ids(sq, b, topk, 5, 0.4, torch.int64, generator).permute(1, 0, 2)
+        tail = _random_local_ids(b, sq, window, sq, 0.2, torch.int32, generator)
+        indices, length, row_valid = sbhd_lowering_kernels.lower_sbhd_topk(
+            head.cuda(), tail.cuda(), 3
+        )
+        ref_indices, ref_length, _ = _eager_sbhd_lowering(head, tail, 3)
+        assert row_valid is None
+        assert torch.equal(indices.cpu(), ref_indices)
+        assert torch.equal(length.cpu(), ref_length)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_build_flat_topk_idxs_two_groups_uses_same_result(self, reset_lazy_kernel_state):
+        b, sq = 2, 6
+        generator = torch.Generator().manual_seed(3)
+        first = _random_local_ids(b, sq, 10, 40, 0.5, torch.int64, generator)
+        second = _random_local_ids(b, sq, 6, sq, 0.3, torch.int64, generator)
+        flat, length = dk.build_flat_topk_idxs(
+            first.cuda(), second.cuda(), batch_size=b, compact=True
+        )
+        ref_flat, ref_length = dk.build_flat_topk_idxs(first, second, batch_size=b, compact=True)
+        assert torch.equal(flat.cpu(), ref_flat)
+        assert torch.equal(length.cpu(), ref_length)
+
+
+class TestFusedPathBLowering:
+    """Path B with the fused SBHD lowering equals Path B with the eager lowering."""
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("b", [1, 2])
+    def test_kernel_and_eager_lowering_agree(self, b, monkeypatch, reset_lazy_kernel_state):
+        runs = {}
+        for use_kernel in (True, False):
+            dk._DSA = None
+            dk._flash_mla_sparse_fwd = None
+            if not use_kernel:
+                monkeypatch.setattr(sbhd_lowering_kernels, "can_lower_sbhd_topk", lambda *a: False)
+            fake_dsa, flash_stub = _install_path_b_mocks(b=b)
+            inputs = _path_b_inputs(b=b)
+            output, indexer_loss = _run_path_b(inputs)
+            (output.float().sum() + indexer_loss).backward()
+            attn_bwd = fake_dsa.sparse_attention_backward_wrapper.call_args
+            runs[use_kernel] = dict(
+                fwd_indices=flash_stub.call_args.args[2].clone(),
+                fwd_length=flash_stub.call_args.kwargs['topk_length'].clone(),
+                bwd_indices=attn_bwd.args[6].clone(),
+                bwd_length=attn_bwd.kwargs['topk_length'].clone(),
+                loss=indexer_loss.detach().clone(),
+            )
+        for key in runs[True]:
+            assert torch.equal(runs[True][key], runs[False][key]), key
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_dense_loss_window_ids_agree(self, monkeypatch, reset_lazy_kernel_state):
+        from tests.unit_tests.transformer.experimental_attention_variant.test_csa_fused_sparse_attention_dev import (  # pylint: disable=line-too-long
+            _install_full_dsa_mock_dense,
+        )
+
+        s = _PATH_B_SHAPES
+        teacher_lse = dk._compute_full_csa_teacher_lse
+        runs = {}
+        for use_kernel in (True, False):
+            dk._DSA = None
+            dk._flash_mla_sparse_fwd = None
+            if not use_kernel:
+                monkeypatch.setattr(sbhd_lowering_kernels, "can_lower_sbhd_topk", lambda *a: False)
+            _install_full_dsa_mock_dense(
+                b=s['b'], sq=s['sq'], np_=s['np_'], d=s['d'], n_comp=s['n_comp'], idx_nh=s['idx_nh']
+            )
+            seen = {}
+
+            def recording_teacher_lse(*args, **kwargs):
+                seen['window'] = args[5].clone()
+                return teacher_lse(*args, **kwargs)
+
+            monkeypatch.setattr(dk, "_compute_full_csa_teacher_lse", recording_teacher_lse)
+            _, indexer_loss = _run_path_b(_path_b_inputs(requires_grad=False), sparse_loss=False)
+            runs[use_kernel] = (seen['window'], indexer_loss.clone())
+        assert torch.equal(runs[True][0], runs[False][0])
+        assert torch.equal(runs[True][1], runs[False][1])

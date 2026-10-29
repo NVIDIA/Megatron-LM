@@ -63,7 +63,12 @@ from ..dsa_cudnn_kernels import (
     _pad_attn_target_heads,
     _pad_sparse_backward_topk,
 )
-from . import csa_indexer_loss_kernels, thd_indexer_kernels, thd_layout_kernels
+from . import (
+    csa_indexer_loss_kernels,
+    sbhd_lowering_kernels,
+    thd_indexer_kernels,
+    thd_layout_kernels,
+)
 from .aligned_hca import aligned_hca_backward
 from .csa_teacher_lse import csa_teacher_lse_unsupported_reason, fused_csa_teacher_lse
 
@@ -1358,6 +1363,21 @@ def build_flat_topk_idxs(
         is ``sq*b`` (SBHD) or ``total_q`` (THD), and ``topk_length`` is
         ``(rows,)`` int32 when ``compact``, else ``None``.
     """
+    if (
+        compact
+        and cu_seqlens_q is None
+        and cu_seqlens_kv is None
+        and len(idx_groups) == 2
+        and idx_groups[0].shape[0] == batch_size
+        and sbhd_lowering_kernels.can_lower_sbhd_topk(*idx_groups)
+    ):
+        # One fused launch, bitwise equal to the concat / globalize / compact
+        # chain below.
+        global_idxs, topk_length_flat, _ = sbhd_lowering_kernels.lower_sbhd_topk(
+            idx_groups[0], idx_groups[1], head_offset=0
+        )
+        return global_idxs, topk_length_flat
+
     combined = torch.cat(idx_groups, dim=-1)
 
     # Globalize first, compact second. Both ops are element-wise +
@@ -2918,6 +2938,7 @@ def _kl_loss_from_target_predict(
     loss_coeff: float,
     calculate_per_token_loss: bool = False,
     loss_divisor: int | float | Tensor | None = None,
+    row_valid: Optional[Tensor] = None,
 ) -> Tensor:
     """KL(target || predict) reduced over ``(B, S_q)`` and scaled by loss_coeff.
 
@@ -2927,10 +2948,17 @@ def _kl_loss_from_target_predict(
     ``row_valid`` handling. The default mean is taken over all ``(B, S_q)``
     positions. Per-token-loss mode returns a raw local sum unless
     ``loss_divisor`` is supplied, in which case the global normalization is
-    folded into the same compiled reduction.
+    folded into the same compiled reduction. ``row_valid``, when given, must
+    equal ``(topk_indices >= 0).any(-1)`` and saves recomputing it.
     """
     return csa_indexer_loss_kernels.sparse_kl_loss(
-        target, predict, topk_indices, loss_coeff, calculate_per_token_loss, loss_divisor
+        target,
+        predict,
+        topk_indices,
+        loss_coeff,
+        calculate_per_token_loss,
+        loss_divisor,
+        row_valid=row_valid,
     )
 
 
@@ -3284,7 +3312,24 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
         # ---- 3. Combine indices (indexer first, then window) + globalize. ----
         indexer_physical_idxs = None
         padding_row_mask: Optional[Tensor] = None  # True = padding (excluded from loss)
-        if is_thd and thd_compressed_is_sequence_major:
+        # SBHD fast path: one Triton launch offsets the compressed ids, appends
+        # the window, globalizes and compacts (bitwise equal to the eager chain
+        # below). It also emits the sparse loss's row mask.
+        sbhd_lowered = (
+            not is_thd
+            and window_idxs is not None
+            and sbhd_lowering_kernels.can_lower_sbhd_topk(topk_indices_cmp, window_idxs)
+        )
+        loss_row_valid: Optional[Tensor] = None
+        topk_length: Optional[Tensor] = None
+        if sbhd_lowered:
+            global_idxs, topk_length, loss_row_valid = sbhd_lowering_kernels.lower_sbhd_topk(
+                topk_indices_cmp,
+                window_idxs,
+                kv_offset,
+                return_head_row_valid=loss_coeff > 0 and sparse_loss,
+            )
+        elif is_thd and thd_compressed_is_sequence_major:
             if compressed_kv is None or thd_window_size is None:
                 raise ValueError(
                     "Raw sequence-major THD lowering requires compressed_kv and thd_window_size."
@@ -3343,17 +3388,24 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
         # longer needs that segment boundary because FlashMLA's partial
         # ``lse_indexer`` is not used, so compact the full attention set once
         # and share the resulting prefix length with forward and backward.
-        if padding_row_mask is not None:
-            # Padding queries are sink-only in forward; backward supplies a
-            # harmless tile after masking their output gradients.
-            global_idxs.masked_fill_(padding_row_mask.unsqueeze(-1), -1)
-        if is_thd and thd_compressed_is_sequence_major:
-            logical_window_width = int(thd_window_size)
+        if sbhd_lowered:
+            # Only the dense loss reads the window suffix; globalize it alone
+            # (the same values as the pre-compaction window columns).
+            window_global_idxs = (
+                local_to_global_flat(window_idxs, b) if loss_coeff > 0 and not sparse_loss else None
+            )
         else:
-            assert window_idxs is not None
-            logical_window_width = window_idxs.shape[-1]
-        window_global_idxs = global_idxs[:, indexer_topk : indexer_topk + logical_window_width]
-        global_idxs, topk_length = _compact_flat_topk_idxs(global_idxs)
+            if padding_row_mask is not None:
+                # Padding queries are sink-only in forward; backward supplies a
+                # harmless tile after masking their output gradients.
+                global_idxs.masked_fill_(padding_row_mask.unsqueeze(-1), -1)
+            if is_thd and thd_compressed_is_sequence_major:
+                logical_window_width = int(thd_window_size)
+            else:
+                assert window_idxs is not None
+                logical_window_width = window_idxs.shape[-1]
+            window_global_idxs = global_idxs[:, indexer_topk : indexer_topk + logical_window_width]
+            global_idxs, topk_length = _compact_flat_topk_idxs(global_idxs)
 
         # ---- 4. FlashMLA forward (flat layout for both SBHD and THD). --------
         if is_thd:
@@ -3493,8 +3545,15 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
                     topk_indices_global=is_thd,
                 )
 
+                # ``loss_row_valid`` (SBHD fast lowering only) equals
+                # ``(topk_indices_cmp >= 0).any(-1)``; SBHD has no padding rows.
                 indexer_loss = _kl_loss_from_target_predict(
-                    target, predict, topk_indices_cmp, loss_coeff, calculate_per_token_loss
+                    target,
+                    predict,
+                    topk_indices_cmp,
+                    loss_coeff,
+                    calculate_per_token_loss,
+                    row_valid=loss_row_valid,
                 )
             else:
                 if indexer_scores is None:

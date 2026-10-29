@@ -66,6 +66,18 @@ def test_packed_indexer_metadata_and_loss_replay():
 
     assert_replays_bit_exact(loss, (target, predict, indices), backward=False, contention=True)
 
+    # A caller-supplied row mask (from the fused SBHD index lowering) replays
+    # bit-exactly and matches the mask derived from the indices.
+    row_valid = (indices >= 0).any(dim=-1)
+
+    def loss_with_row_mask(t, p, ids):
+        return csa_indexer_loss_kernels.sparse_kl_loss(t, p, ids, 0.2, True, 256, row_valid)
+
+    assert_replays_bit_exact(
+        loss_with_row_mask, (target, predict, indices), backward=False, contention=True
+    )
+    assert torch.equal(loss_with_row_mask(target, predict, indices), loss(target, predict, indices))
+
 
 def test_async_context_parallel_collectives_replay():
     """Launch/wait preserves autograd and bit-exact NCCL replay under the suite's Ring policy."""
