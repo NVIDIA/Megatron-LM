@@ -3582,8 +3582,15 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
             unit_grad_loss = torch.ones((), device=query.device, dtype=torch.float32)
 
             if sparse_loss:
-                attn_score_for_bwd = target.clone()
-                index_score_for_bwd = predict.clone()
+                # No defensive copies: ``indexer_backward_wrapper`` overwrites
+                # ``attn_score`` with its score gradient and treats ``index_score``
+                # as read-only. ``target`` is dead once the loss above is formed
+                # and is not saved; ``predict`` is only read. The deterministic
+                # dK/dW replacement below consumes both before the cuDNN call.
+                # ``FusedCSAIndexerSparseAttnFromTopkFunc`` and the DSA cuDNN
+                # path already pass these operands uncopied.
+                attn_score_for_bwd = target
+                index_score_for_bwd = predict
                 if is_thd:
                     if indexer_physical_idxs is not None:
                         topk_indices_cmp_global = indexer_physical_idxs
