@@ -796,6 +796,26 @@ def _ensure_dsa_namespace():
     _DSA = _ns
 
 
+@lru_cache(maxsize=32)
+def _callable_accepts_kwarg(fn, name: str) -> bool:
+    """Whether ``fn`` declares a parameter called ``name``.
+
+    Feature detection for optional cuDNN Frontend keyword arguments: a newer
+    Frontend adds keywords to an existing wrapper, so the wrapper symbol alone
+    does not tell which keywords are available. A catch-all ``**kwargs`` does
+    not count, so stand-ins without the explicit parameter keep the old path.
+    """
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    parameter = parameters.get(name)
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Index helpers
 # ---------------------------------------------------------------------------
@@ -2100,6 +2120,7 @@ def _indexer_topk_core(
     deterministic: bool = False,
     scores_output: str = "full",
     return_length: bool = True,
+    w_scale: float = 1.0,
 ) -> Tuple[Tensor, Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
     """Layout-agnostic core for :func:`indexer_topk`.
 
@@ -2131,8 +2152,8 @@ def _indexer_topk_core(
     BSHD layout (``cu_seqlens_q is None``):
         q: ``(b, sq, idx_nh, idx_hd)`` bf16, C-contiguous.
         k: ``(b, sk, idx_hd)`` bf16, C-contiguous.
-        w: ``(b, sq, idx_nh)`` bf16, C-contiguous, **already
-           ``indexer_softmax_scale``-scaled by the caller**.
+        w: ``(b, sq, idx_nh)`` bf16, C-contiguous, scaled by the caller
+           unless ``w_scale`` carries the ``indexer_softmax_scale``.
         Returns local ``topk_indices`` and ``topk_length``.  The third return
         is the dense score tensor for the fallback path (otherwise ``None``);
         the fourth is the compact kernel's Top-K softmax when requested
@@ -2141,12 +2162,21 @@ def _indexer_topk_core(
     THD packed layout (``cu_seqlens_q is not None``):
         q: ``(total_q, idx_nh, idx_hd)`` bf16.
         k: ``(total_k, idx_hd)`` bf16.
-        w: ``(total_q, idx_nh)`` bf16, already scaled.
+        w: ``(total_q, idx_nh)`` bf16, scaled as in BSHD.
         cu_seqlens_q/kv, max_seqlen_q/kv: standard packed args.
         The first two returns are ``topk_indices (total_q, topk)`` and
         ``topk_length (total_q,)``.  Indices are per-batch LOCAL ids in
         ``[0, seqlen_kv[batch])``; use :func:`local_to_global_flat` (with
         ``cu_seqlens_q/kv``) to promote them to flat-global ids.
+
+    ``w_scale`` is the ``indexer_softmax_scale`` that ``w`` does not carry yet.
+    ``relu(c·x) = c·relu(x)``, so the scale can be applied either to the head
+    weights or to the head-reduced score. When the installed cuDNN Frontend
+    compact wrapper accepts ``sm_scale`` the scale is applied in fp32 after the
+    head reduction, inside the kernel, and the unscaled ``w`` is passed as is.
+    Otherwise (older Frontend, dense fallback) ``w`` is scaled here with the
+    same rounding the callers used to apply. The two choices round differently,
+    so near-tied Top-K selections may differ between them.
 
     Two internal entry points besides :func:`indexer_topk`:
 
@@ -2219,6 +2249,14 @@ def _indexer_topk_core(
             "Prepare it during eager warmup before capture."
         )
 
+    scale_in_kernel = (
+        w_scale != 1.0
+        and compact_available
+        and _callable_accepts_kwarg(compact_wrapper, "sm_scale")
+    )
+    if w_scale != 1.0 and not scale_in_kernel:
+        w = (w.float() * w_scale).to(w.dtype)
+
     if compact_available:
         compact_kwargs = dict(
             ratio=ratio,
@@ -2227,6 +2265,8 @@ def _indexer_topk_core(
             topk_indices_global=False,
             deterministic=deterministic,
         )
+        if scale_in_kernel:
+            compact_kwargs["sm_scale"] = w_scale
         if is_thd:
             if compact_workspace is not None:
                 if not isinstance(compact_workspace, THDCompactIndexerWorkspace):
@@ -2714,14 +2754,9 @@ def indexer_topk(
     if not is_thd and q_causal_offsets is not None:
         raise ValueError("q_causal_offsets is only supported in THD mode.")
 
-    # ``indexer_softmax_scale`` is applied via the
-    # ``relu(c·x) = c·relu(x)`` trick (the cudnn kernel does the relu),
-    # so we push the scale onto the weights tensor (small) instead of the
-    # score tensor (big). This is uniform across SBHD and THD; in SBHD
-    # the subsequent permute carries the scaled values into BSHD order.
-    if indexer_softmax_scale != 1.0:
-        weights = (weights.float() * indexer_softmax_scale).to(weights.dtype)
-
+    # ``indexer_softmax_scale`` is applied by ``_indexer_topk_core`` (``w_scale``):
+    # inside the compact kernel when the installed Frontend supports it, else
+    # on the (small) weights tensor via ``relu(c·x) = c·relu(x)``.
     if is_thd:
         q, k, w = q_indexer, k_indexer, weights
     else:
@@ -2747,6 +2782,7 @@ def indexer_topk(
         precision=precision,
         deterministic=deterministic,
         scores_output="none",
+        w_scale=indexer_softmax_scale,
     )
     if return_softmax:
         return topk_indices, topk_length, compact_softmax
@@ -3189,17 +3225,11 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
             k_indexer_flat = k_indexer.permute(1, 0, 2).contiguous()
             w_indexer = weights.permute(1, 0, 2).contiguous()
 
-        # ``indexer_softmax_scale`` is applied via the
-        # ``relu(c·x) = c·relu(x)`` trick (the cudnn kernel does the relu),
-        # so we push the scale onto the weights tensor (small) instead of the
-        # score tensor (big). This is uniform across SBHD and THD; in SBHD
-        # the subsequent permute carries the scaled values into BSHD order.
-        if indexer_softmax_scale != 1.0:
-            w_indexer_scaled = (w_indexer.float() * indexer_softmax_scale).to(w_indexer.dtype)
-        else:
-            w_indexer_scaled = w_indexer
-
         # ---- 2. Indexer scoring + top-K. -------------------------------------
+        # ``w_indexer`` stays unscaled: the Top-K call applies
+        # ``indexer_softmax_scale`` (``w_scale``) inside the compact kernel when
+        # the installed Frontend supports it and scales the weights otherwise.
+        # The loss and its backward take the unscaled weights plus ``sm_scale``.
         # Compact THD requires physical K coverage and enough per-sequence K
         # rows for floor-compressed tails. Keep the original K/layout for the
         # loss and its backward, and pad only the non-differentiable Top-K call.
@@ -3227,7 +3257,7 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
         topk_indices_cmp, _, indexer_scores, compact_predict = _indexer_topk_core(
             q_indexer_flat,
             topk_k_indexer,
-            w_indexer_scaled,
+            w_indexer,
             indexer_topk,
             ratio,
             cu_seqlens_q=cu_seqlens_q,
@@ -3245,6 +3275,7 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
             # Lowering recomputes the length of the full attention set after the
             # window is appended, so the indexer-only length is never read here.
             return_length=False,
+            w_scale=indexer_softmax_scale,
         )
         indexer_topk_scores = None
         if loss_coeff > 0 and sparse_loss:
