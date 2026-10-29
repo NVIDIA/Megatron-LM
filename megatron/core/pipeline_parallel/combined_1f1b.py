@@ -353,7 +353,10 @@ def combined_forward_backward_step(
         checkpoint_activations_microbatch is None
     ), "checkpoint_activations_microbatch is not supported for overlap_moe_expert_parallel_comm"
 
-    from .schedules import set_current_microbatch
+    from .schedules import (
+        set_current_microbatch,
+        set_experimental_attention_variant_loss_scale_before_forward,
+    )
 
     if fsdp_wrapper is not None and b_model is not None:
         fsdp_wrapper.pre_backward()
@@ -380,6 +383,15 @@ def combined_forward_backward_step(
 
         set_input_tensor = get_attr_wrapped_model(f_model, "set_input_tensor")
         set_input_tensor(input_tensor)
+
+        # Publish the attention-variant loss scale before the forward, as forward_step does.
+        # Compatibility fallback: forward_step_calc_loss below runs without an explicit CP
+        # size and therefore scales with parallel_state's, so read the same value here.
+        from megatron.core import parallel_state
+
+        set_experimental_attention_variant_loss_scale_before_forward(
+            config, num_microbatches, parallel_state.get_context_parallel_world_size()
+        )
 
     # build the schedule plan and get loss function for forward step
     if f_model is not None:

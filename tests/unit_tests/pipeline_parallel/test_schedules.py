@@ -343,6 +343,72 @@ def test_indexer_loss_scale_defaults_from_variant_without_mutating_config(varian
     )
 
 
+@pytest.mark.parametrize("calculate_per_token_loss", [False, True])
+def test_attention_variant_loss_scale_is_published_before_forward(
+    monkeypatch, calculate_per_token_loss
+):
+    """The fused CSA indexer folds the scale into gradients precomputed in forward, so
+    forward_step must publish it before the model runs, with the value it publishes after."""
+    events = []
+
+    def record_scale(scale):
+        events.append(("scale", scale.clone()))
+
+    config = SimpleNamespace(
+        calculate_per_token_loss=calculate_per_token_loss,
+        experimental_attention_variant_loss_scale_func=record_scale,
+        experimental_attention_variant='dsv4_hybrid',
+        grad_scale_func=None,
+        num_moe_experts=None,
+        mtp_num_layers=None,
+        timers=None,
+        enable_autocast=False,
+    )
+    # Run the CUDA-only pre-forward publication on CPU tensors.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(schedule, "_compute_loss_scale", lambda _config, _device: torch.ones(1) * 3)
+
+    def forward_step_func(data_iterator, model):
+        events.append(("forward", None))
+
+        def loss_func(output_tensor):
+            return output_tensor.clone(), torch.tensor(4), {'loss_reduced': output_tensor.detach()}
+
+        return torch.tensor(8.0), loss_func
+
+    model = SimpleNamespace(set_input_tensor=lambda _tensor: None)
+    schedule.forward_step(
+        forward_step_func,
+        data_iterator=None,
+        model=model,
+        num_microbatches=4,
+        input_tensor=None,
+        forward_data_store=[],
+        config=config,
+        cp_group_size=2,
+        is_last_stage=True,
+    )
+
+    assert [kind for kind, _ in events] == ["scale", "forward", "scale"]
+    expected = torch.tensor([3.0]) if calculate_per_token_loss else torch.tensor([3.0 * 2 / 4])
+    torch.testing.assert_close(events[0][1], expected)
+    torch.testing.assert_close(events[2][1], expected)
+
+
+def test_attention_variant_loss_scale_before_forward_is_noop_without_hook(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        schedule,
+        "_compute_loss_scale",
+        lambda *_args: pytest.fail("no attention-variant loss scale hook is configured"),
+    )
+    config = SimpleNamespace(
+        experimental_attention_variant_loss_scale_func=None, experimental_attention_variant=None
+    )
+    schedule.set_experimental_attention_variant_loss_scale_before_forward(config, 4, 2)
+
+
 @pytest.mark.internal
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 @pytest.mark.parametrize(

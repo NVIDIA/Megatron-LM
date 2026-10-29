@@ -470,3 +470,80 @@ class TestOutputRopeUndoInPlace:
             assert torch.equal(runs[True]['captured'][key], runs[False]['captured'][key]), key
         for first, second in zip(runs[True]['grads'], runs[False]['grads']):
             assert torch.equal(first, second)
+
+
+class TestIndexerGradScaleFolding:
+    """``indexer_grad_scale`` folds the loss scale into the forward precompute."""
+
+    def test_precompute_grad_loss_operand(self):
+        unit = dk._indexer_precompute_grad_loss(None, torch.device('cpu'))
+        assert unit.shape == () and unit.dtype == torch.float32 and unit.item() == 1.0
+
+        persistent = torch.tensor([0.25])
+        folded = dk._indexer_precompute_grad_loss(persistent, torch.device('cpu'))
+        assert folded.shape == () and folded.item() == 0.25
+        # A view of the persistent tensor: in-place updates reach later kernel reads.
+        assert folded.data_ptr() == persistent.data_ptr()
+
+        with pytest.raises(ValueError, match="single element"):
+            dk._indexer_precompute_grad_loss(torch.ones(2), torch.device('cpu'))
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("scale", [0.25, 1.0 / 3.0])
+    def test_prescaled_grads_match_backward_scaling(
+        self, scale, monkeypatch, reset_lazy_kernel_state
+    ):
+        grad_scale = torch.tensor([scale], dtype=torch.float32, device='cuda')
+        names = ('q_indexer', 'k_indexer', 'weights')
+        runs = {}
+        for prescale in (False, True):
+            dk._DSA = None
+            dk._flash_mla_sparse_fwd = None
+            fake_dsa, _ = _install_path_b_mocks()
+            seen = {}
+
+            def scaled_indexer_backward(q, w, k, attn_score, index_score, topk, **kwargs):
+                # Like the cuDNN kernel: the gradient is linear in ``grad_loss``,
+                # applied in fp32 and rounded once.
+                grad_loss = kwargs['grad_loss']
+                seen['grad_loss'] = grad_loss
+                seen['grad_loss_value'] = grad_loss.item()
+
+                def grad(t, value):
+                    return (torch.full(t.shape, value, device=t.device) * grad_loss).to(t.dtype)
+
+                return {
+                    'd_index_q': grad(q, 0.3),
+                    'd_weights': grad(w, -0.7),
+                    'd_index_k': grad(k, 1.1),
+                }
+
+            fake_dsa.indexer_backward_wrapper.side_effect = scaled_indexer_backward
+            if prescale:
+                monkeypatch.setattr(
+                    dk,
+                    "_scale_indexer_grads",
+                    lambda *_a: pytest.fail("prescaled gradients were rescaled in backward"),
+                )
+            inputs = _path_b_inputs()
+            _, indexer_loss = _run_path_b(
+                inputs, indexer_grad_scale=grad_scale if prescale else None
+            )
+            # What DSAIndexerLossAutoScaler hands the Function in backward.
+            indexer_loss.backward(grad_scale.reshape(()).clone())
+            runs[prescale] = {name: inputs[name].grad.clone() for name in names}
+            if prescale:
+                assert seen['grad_loss'].data_ptr() == grad_scale.data_ptr()
+                assert seen['grad_loss_value'] == pytest.approx(scale)
+            else:
+                assert seen['grad_loss_value'] == 1.0
+
+        for name in names:
+            # One bf16 rounding instead of two: equal for power-of-two scales,
+            # within one bf16 ulp otherwise.
+            if scale == 0.25:
+                assert torch.equal(runs[True][name], runs[False][name]), name
+            else:
+                torch.testing.assert_close(
+                    runs[True][name], runs[False][name], rtol=1e-2, atol=0, msg=name
+                )

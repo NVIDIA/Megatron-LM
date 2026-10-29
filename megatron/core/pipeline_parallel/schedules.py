@@ -303,6 +303,47 @@ def _get_experimental_attention_variant_loss_scale_func(config):
     return None
 
 
+def _set_experimental_attention_variant_loss_scale(
+    config, device: torch.device, num_microbatches: int, cp_group_size: Optional[int]
+) -> None:
+    """Publish the loss scale of an experimental attention variant's auxiliary loss.
+
+    ``cp_group_size`` is the context-parallel size used for scaling; ``None`` means 1.
+    """
+    loss_scale_func = _get_experimental_attention_variant_loss_scale_func(config)
+    if loss_scale_func is None:
+        return
+    loss_scale = _compute_loss_scale(config, device)
+    if config.calculate_per_token_loss:
+        loss_scale_func(loss_scale)
+    else:
+        cp_size_for_scaling = cp_group_size if cp_group_size is not None else 1
+        loss_scale_func(loss_scale * cp_size_for_scaling / num_microbatches)
+
+
+def set_experimental_attention_variant_loss_scale_before_forward(
+    config, num_microbatches: int, cp_group_size: Optional[int]
+) -> None:
+    """Publish the attention-variant loss scale before a micro-batch's forward.
+
+    The fused DSv4 CSA indexer precomputes its loss gradients during the forward
+    and reads ``DSAIndexerLossAutoScaler.main_loss_backward_scale`` from device
+    memory at kernel time, instead of rescaling them in backward. The scale must
+    therefore already hold the value the backward will use (the same value
+    :func:`forward_step_calc_loss` publishes again after the forward) when the
+    forward runs, including on the first micro-batch of an iteration whose
+    ``num_microbatches`` differs from the previous call (batch-size ramp-up,
+    evaluation in between).
+    """
+    if _get_experimental_attention_variant_loss_scale_func(config) is None:
+        return
+    if not torch.cuda.is_available():
+        return
+    _set_experimental_attention_variant_loss_scale(
+        config, torch.device('cuda', torch.cuda.current_device()), num_microbatches, cp_group_size
+    )
+
+
 def forward_step_calc_loss(
     model,
     output_tensor,
@@ -385,19 +426,10 @@ def forward_step_calc_loss(
         _set_mtp_loss_scale(config, get_tensor_device(output_tensor), num_microbatches)
 
     # Set the loss scale for any experimental attention-variant auxiliary loss.
-    experimental_attention_variant_loss_scale_func = (
-        _get_experimental_attention_variant_loss_scale_func(config)
-    )
-    if experimental_attention_variant_loss_scale_func is not None:
-        device = get_tensor_device(output_tensor)
-        loss_scale = _compute_loss_scale(config, device)
-        if config.calculate_per_token_loss:
-            experimental_attention_variant_loss_scale_func(loss_scale)
-        else:
-            cp_size_for_scaling = cp_group_size if cp_group_size is not None else 1
-            experimental_attention_variant_loss_scale_func(
-                loss_scale * cp_size_for_scaling / num_microbatches
-            )
+    if _get_experimental_attention_variant_loss_scale_func(config) is not None:
+        _set_experimental_attention_variant_loss_scale(
+            config, get_tensor_device(output_tensor), num_microbatches, cp_group_size
+        )
 
     return output_tensor, num_tokens
 
@@ -519,6 +551,20 @@ def forward_step(
         _set_mtp_loss_scale(
             config, torch.device('cuda', torch.cuda.current_device()), num_microbatches
         )
+
+    # Likewise for the attention-variant auxiliary loss, whose fused indexer folds the scale
+    # into gradients precomputed during the forward. Resolve the CP size exactly as
+    # forward_step_calc_loss does (including its parallel_state compatibility fallback), so
+    # both publish the same value.
+    set_experimental_attention_variant_loss_scale_before_forward(
+        config,
+        num_microbatches,
+        (
+            parallel_state.get_context_parallel_world_size()
+            if cp_group_size is None and is_last_stage is None
+            else cp_group_size
+        ),
+    )
 
     if config.enable_autocast:
         context_manager = torch.autocast("cuda", dtype=config.autocast_dtype)
