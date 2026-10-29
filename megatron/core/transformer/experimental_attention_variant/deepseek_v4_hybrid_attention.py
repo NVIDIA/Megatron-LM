@@ -35,12 +35,16 @@ from megatron.core.utils import get_pg_size, is_te_min_version
 
 try:
     from megatron.core.fusions.fused_mla_yarn_rope_apply import (
+        HAVE_TRITON,
         fused_mla_rope_inplace,
         fused_mla_rope_out_of_place,
     )
+    from megatron.core.fusions.fused_q_rms_norm_rope import fused_q_rms_norm_rope
 except Exception:
+    HAVE_TRITON = False
     fused_mla_rope_inplace = None
     fused_mla_rope_out_of_place = None
+    fused_q_rms_norm_rope = None
 
 
 if HAVE_TE:
@@ -123,6 +127,31 @@ class _GroupedOutputProjection(torch.autograd.Function):
             grad_w = weight.new_empty(weight.shape)
             torch.bmm(gy.transpose(1, 2), x3.transpose(0, 1), out=grad_w.view(w3.shape))
         return grad_x, grad_w, None
+
+
+def _use_fused_q_norm_rope(apply_rope_fusion: bool, cp_size: int) -> bool:
+    """Whether the query RMSNorm and RoPE run as one fused Triton autograd node.
+
+    The fused node replaces ``_q_rms_norm`` plus the query ``fused_mla_rope_inplace`` call, so
+    it follows ``apply_rope_fusion`` and covers SBHD and THD without context parallelism.
+    With context parallelism the query keeps the existing RoPE path. The fused backward
+    relies on the RoPE tables being a pure rotation, which DSv4 guarantees by requesting the
+    cached cos/sin with ``mscale=1.0``.
+    """
+    return bool(HAVE_TRITON) and apply_rope_fusion and cp_size == 1
+
+
+def _fused_q_norm_rope_saves_output(
+    recompute_up_proj: bool, offload_core_attention: bool, training: bool
+) -> bool:
+    """Whether the fused query norm + RoPE node may keep its output for backward.
+
+    The output is the ``query`` tensor the attention saves too, so keeping it costs nothing
+    unless something releases that storage before backward. The fine-grained ``core_attn``
+    offload does exactly that (``query`` is in its ``forced_released_tensors``), except when
+    the ``mla_up_proj`` recompute owns ``query``. In that case the node keeps its input instead.
+    """
+    return recompute_up_proj or not (offload_core_attention and training)
 
 
 @dataclass
@@ -996,6 +1025,10 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         # QKV up projection and RoPE apply
         # =========================================
 
+        save_fused_q_output = _fused_q_norm_rope_saves_output(
+            self.recompute_up_proj, self.offload_core_attention, self.training
+        )
+
         def qkv_up_proj_and_rope_apply(
             q_compressed,
             kv_compressed,
@@ -1014,9 +1047,27 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
             q, _ = self.linear_q_up_proj(q_compressed)
 
-            # q: [num_tokens, n, q_head_dim]
-            q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
-            q = _q_rms_norm(q, self.config.layernorm_epsilon)
+            cp_size = cp_group.size()
+            fuse_q_norm_rope = _use_fused_q_norm_rope(self.config.apply_rope_fusion, cp_size)
+            if fuse_q_norm_rope:
+                # query: [num_tokens, n, q_head_dim], normalized and roped in one pass.
+                query = fused_q_rms_norm_rope(
+                    q,
+                    rotary_pos_cos,
+                    rotary_pos_sin,
+                    self.num_attention_heads_per_partition,
+                    self.config.qk_head_dim,
+                    self.config.qk_pos_emb_head_dim,
+                    self.config.layernorm_epsilon,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cp_rank=cp_group.rank(),
+                    cp_size=cp_size,
+                    save_output=save_fused_q_output,
+                )
+            else:
+                # q: [num_tokens, n, q_head_dim]
+                q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
+                q = _q_rms_norm(q, self.config.layernorm_epsilon)
 
             boundary_rows = 0
             if boundary_kv_compressed is not None:
@@ -1033,7 +1084,6 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             if k_pos_emb is not None:
                 k_pos_emb = torch.unsqueeze(k_pos_emb, -2)
 
-            cp_size = cp_group.size()
             if self.config.apply_rope_fusion:
                 if cp_size > 1 and packed_seq:
                     cp_rank = cp_group.rank()
@@ -1063,17 +1113,18 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                         kv = kv[boundary_rows:]
                 else:
                     cp_rank = cp_group.rank()
-                    query = fused_mla_rope_inplace(
-                        q,
-                        rotary_pos_cos,
-                        rotary_pos_sin,
-                        self.config.qk_head_dim,
-                        self.config.qk_pos_emb_head_dim,
-                        cu_seqlens_q,
-                        cp_rank,
-                        cp_size,
-                        remove_interleaving=True,
-                    )
+                    if not fuse_q_norm_rope:
+                        query = fused_mla_rope_inplace(
+                            q,
+                            rotary_pos_cos,
+                            rotary_pos_sin,
+                            self.config.qk_head_dim,
+                            self.config.qk_pos_emb_head_dim,
+                            cu_seqlens_q,
+                            cp_rank,
+                            cp_size,
+                            remove_interleaving=True,
+                        )
                     kv = kv.unsqueeze(-2)
                     kv = fused_mla_rope_inplace(
                         kv,

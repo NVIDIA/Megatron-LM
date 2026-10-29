@@ -1371,3 +1371,153 @@ def test_output_rope_is_delegated_to_fused_core_once(monkeypatch, packed):
         3 if packed else 4, dtype=hidden.dtype, packed_seq=packed, mscale=1.0
     )
     outer_rope.assert_not_called()
+
+
+# ===========================================================================
+# Fused query RMSNorm + RoPE tests
+# ===========================================================================
+
+
+@pytest.mark.parametrize(
+    ("apply_rope_fusion", "cp_size", "expected"),
+    [(True, 1, True), (False, 1, False), (True, 2, False)],
+)
+def test_fused_q_norm_rope_gating(monkeypatch, apply_rope_fusion, cp_size, expected):
+    """The fused node follows apply_rope_fusion, needs Triton and skips THD context parallelism."""
+    from megatron.core.transformer.experimental_attention_variant import (
+        deepseek_v4_hybrid_attention as dsv4,
+    )
+
+    monkeypatch.setattr(dsv4, "HAVE_TRITON", True)
+    assert dsv4._use_fused_q_norm_rope(apply_rope_fusion, cp_size) is expected
+    monkeypatch.setattr(dsv4, "HAVE_TRITON", False)
+    assert dsv4._use_fused_q_norm_rope(apply_rope_fusion, cp_size) is False
+
+
+@pytest.mark.parametrize(
+    ("recompute_up_proj", "offload_core_attention", "training", "expected"),
+    [
+        (False, False, True, True),
+        (True, False, True, True),
+        # core_attn offload force-releases query unless the mla_up_proj recompute owns it.
+        (False, True, True, False),
+        (True, True, True, True),
+        (False, True, False, True),
+    ],
+)
+def test_fused_q_norm_rope_saved_tensor_choice(
+    recompute_up_proj, offload_core_attention, training, expected
+):
+    """The fused node keeps its output only when nothing frees ``query`` before backward."""
+    from megatron.core.transformer.experimental_attention_variant import (
+        deepseek_v4_hybrid_attention as dsv4,
+    )
+
+    assert (
+        dsv4._fused_q_norm_rope_saves_output(recompute_up_proj, offload_core_attention, training)
+        is expected
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(not HAVE_TE, reason="transformer_engine not available")
+class TestDSv4HybridFusedQNormRope:
+    """The fused query norm + RoPE node inside DSv4HybridSelfAttention."""
+
+    @pytest.fixture(scope='class', autouse=True)
+    def setup_method(self, request):
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
+        )
+        torch.manual_seed(_SEED)
+        model_parallel_cuda_manual_seed(_SEED)
+        request.cls.pg = ProcessGroupCollection.use_mpu_process_groups()
+        yield
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("layer_number", [1, 2])
+    def test_fused_query_matches_unfused_query(self, monkeypatch, layer_number):
+        """With apply_rope_fusion the fused node runs and matches norm + in-place RoPE."""
+        from megatron.core.transformer.experimental_attention_variant import (
+            deepseek_v4_hybrid_attention as dsv4,
+        )
+
+        torch.manual_seed(_SEED)
+        model_parallel_cuda_manual_seed(_SEED)
+        config = _make_config(apply_rope_fusion=True)
+        attn = _build_attention(config, layer_number=layer_number, pg_collection=self.pg).cuda()
+        attn.train()
+        hidden = torch.randn(64, 2, config.hidden_size, dtype=torch.bfloat16, device="cuda")
+
+        calls = []
+        real_fused = dsv4.fused_q_rms_norm_rope
+
+        def spy(*args, **kwargs):
+            calls.append(kwargs["save_output"])
+            return real_fused(*args, **kwargs)
+
+        monkeypatch.setattr(dsv4, "fused_q_rms_norm_rope", spy)
+        query_fused = attn.get_query_key_value_tensors(hidden)[0]
+        assert calls == [True]
+
+        monkeypatch.setattr(dsv4, "_use_fused_q_norm_rope", lambda *_args: False)
+        query_ref = attn.get_query_key_value_tensors(hidden)[0]
+        assert calls == [True]
+
+        assert query_fused.shape == query_ref.shape
+        # One bf16 rounding instead of two on the RoPE channels.
+        torch.testing.assert_close(query_fused, query_ref, atol=2e-2, rtol=2e-2)
+
+    @pytest.mark.parametrize("variant", ["mla_up_proj_recompute", "save_input", "unfused"])
+    def test_forward_backward_matches_default_fused_path(self, monkeypatch, variant):
+        """Recompute, input-saving backward and the unfused query path agree with the default."""
+        from megatron.core.transformer.experimental_attention_variant import (
+            deepseek_v4_hybrid_attention as dsv4,
+        )
+
+        seq_len, batch_size, layer_number = 64, 2, 2
+
+        torch.manual_seed(_SEED)
+        model_parallel_cuda_manual_seed(_SEED)
+        ref_config = _make_config(apply_rope_fusion=True)
+        attn_ref = _build_attention(
+            ref_config, layer_number=layer_number, pg_collection=self.pg
+        ).cuda()
+        attn_ref.train()
+
+        extra = {}
+        if variant == "mla_up_proj_recompute":
+            extra = dict(recompute_granularity="selective", recompute_modules=["mla_up_proj"])
+        test_config = _make_config(apply_rope_fusion=True, **extra)
+        attn_test = _build_attention(
+            test_config, layer_number=layer_number, pg_collection=self.pg
+        ).cuda()
+        attn_test.load_state_dict(attn_ref.state_dict())
+        attn_test.train()
+
+        hidden = torch.randn(
+            seq_len, batch_size, ref_config.hidden_size, dtype=torch.bfloat16, device="cuda"
+        )
+        hidden_ref = hidden.clone().requires_grad_(True)
+        hidden_test = hidden.clone().requires_grad_(True)
+
+        out_ref, _ = attn_ref(hidden_states=hidden_ref, attention_mask=None)
+        out_ref.float().square().sum().backward()
+
+        if variant == "save_input":
+            monkeypatch.setattr(dsv4, "_fused_q_norm_rope_saves_output", lambda *_args: False)
+        elif variant == "unfused":
+            monkeypatch.setattr(dsv4, "_use_fused_q_norm_rope", lambda *_args: False)
+        out_test, _ = attn_test(hidden_states=hidden_test, attention_mask=None)
+        out_test.float().square().sum().backward()
+
+        tol = dict(atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(out_test, out_ref, **tol)
+        torch.testing.assert_close(hidden_test.grad, hidden_ref.grad, **tol)
+        ref_params = dict(attn_ref.named_parameters())
+        for name, param in attn_test.named_parameters():
+            if param.requires_grad and ref_params[name].grad is not None:
+                assert param.grad is not None, f"No gradient for parameter {name}"
+                torch.testing.assert_close(
+                    param.grad, ref_params[name].grad, **tol, msg=lambda m: f"{name}: {m}"
+                )
