@@ -911,6 +911,49 @@ def test_muon_optimizer_different_modes_single_rank(mode):
 @pytest.mark.skipif(
     int(os.getenv('WORLD_SIZE', '1')) == 1, reason="Multi-rank test requires WORLD_SIZE > 1"
 )
+class TestMuonFusedDownProjectionLayout:
+    """A fused [q; kv] down projection keeps Muon's per-projection orthogonalization.
+
+    DSv4 hybrid attention with ``mla_down_proj_fusion`` tags ``linear_qkv_down_proj`` with
+    ``is_qkv`` and two split shapes, the former ``linear_q_down_proj`` and ``linear_kv_proj``
+    rows, so Muon orthogonalizes them separately as before the fusion.
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup_and_teardown(self):
+        Utils.initialize_model_parallel()
+        yield
+        Utils.destroy_model_parallel()
+
+    def test_fused_down_projection_splits_into_q_and_kv_blocks(self):
+        q_rows, kv_rows = 6, 4
+        model = torch.nn.Module()
+        model.config = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=2)
+        model.linear_qkv_down_proj = torch.nn.Linear(
+            8, q_rows + kv_rows, bias=False, dtype=torch.float32, device='cuda'
+        )
+        model.linear_qkv_down_proj.weight.is_qkv = True
+        model.linear_qkv_down_proj.weight.qkv_split_shapes = [q_rows, kv_rows]
+        optimizer_config = OptimizerConfig(
+            optimizer='muon', lr=0.01, use_distributed_optimizer=False, muon_split_qkv=True
+        )
+
+        optimizer = get_megatron_optimizer(
+            config=optimizer_config,
+            model_chunks=[model],
+            use_gloo_process_groups=False,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        )
+
+        weight = model.linear_qkv_down_proj.weight
+        assert optimizer is not None
+        assert weight.is_qkv
+        assert weight.qkv_split_shapes == [q_rows, kv_rows]
+
+
+@pytest.mark.skipif(
+    int(os.getenv('WORLD_SIZE', '1')) == 1, reason="Multi-rank test requires WORLD_SIZE > 1"
+)
 class TestMuonOptimizerMultiRankTP:
     """Test class for Muon optimizer with multi-rank and tensor parallel setup."""
 

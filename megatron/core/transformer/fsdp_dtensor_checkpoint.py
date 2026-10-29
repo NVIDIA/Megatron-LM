@@ -651,12 +651,32 @@ def get_mla_fused_down_proj_splits(model):
     for name, mod in model.named_modules():
         if not hasattr(mod, MLA_FUSED_DOWN_PROJ):
             continue
+        # Attention variants with a different fused layout (DSv4 hybrid) report it.
+        split_sizes_fn = getattr(mod, '_qkv_down_split_sizes', None)
+        if callable(split_sizes_fn):
+            splits[_strip_wrapper_prefixes(name)] = list(split_sizes_fn())
+            continue
         config = mod.config
         splits[_strip_wrapper_prefixes(name)] = [
             config.q_lora_rank,
             config.kv_lora_rank + config.qk_pos_emb_head_dim,
         ]
     return splits
+
+
+def get_mla_fused_down_proj_names(model):
+    """Map each fused down-projection module path to the unfused projection names on disk.
+
+    ``FusedMLASelfAttention`` replaces ``MLA_UNFUSED_DOWN_PROJS``; other attention variants
+    (DSv4 hybrid) declare theirs as ``unfused_down_proj_names``.
+    """
+    return {
+        _strip_wrapper_prefixes(name): tuple(
+            getattr(mod, 'unfused_down_proj_names', MLA_UNFUSED_DOWN_PROJS)
+        )
+        for name, mod in model.named_modules()
+        if hasattr(mod, MLA_FUSED_DOWN_PROJ)
+    }
 
 
 def match_mla_fused_down_proj_key(key, fused_splits):
@@ -710,6 +730,7 @@ def handle_mla_down_proj_in_state_dict(model, model_state_dict, optimizer_state_
     fused_splits = get_mla_fused_down_proj_splits(model)
     if not fused_splits:
         return model_state_dict, optimizer_state_dict
+    unfused_names = get_mla_fused_down_proj_names(model)
 
     rewritten = 0
 
@@ -733,7 +754,7 @@ def handle_mla_down_proj_in_state_dict(model, model_state_dict, optimizer_state_
         sections = split_fused_fsdp_param(
             model_state_dict[key], model.get_parameter(f'module.{key}'), split_sizes
         )
-        for proj_name, section in zip(MLA_UNFUSED_DOWN_PROJS, sections):
+        for proj_name, section in zip(unfused_names[attention_path], sections):
             model_state_dict[f'{wrapper}{attention_path}.{proj_name}.{leaf}'] = section
         del model_state_dict[key]
         rewritten += 1
@@ -763,7 +784,7 @@ def handle_mla_down_proj_in_state_dict(model, model_state_dict, optimizer_state_
 
             new_keys = [
                 f'{wrapper}{attention_path}.{proj_name}.{leaf}'
-                for proj_name in MLA_UNFUSED_DOWN_PROJS
+                for proj_name in unfused_names[attention_path]
             ]
             for new_key in new_keys:
                 new_optimizer_state[new_key] = optimizer_state[key].copy()

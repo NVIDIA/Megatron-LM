@@ -9,7 +9,7 @@ from typing import Callable, NoReturn, Optional, Protocol, Union
 import torch
 
 from megatron.core import tensor_parallel
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict, ShardedTensor
+from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict, ShardedTensor
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.models.common.embeddings import (
     RotaryEmbedding,
@@ -31,7 +31,11 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils import c
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module, not_none
-from megatron.core.utils import get_pg_size, is_te_min_version
+from megatron.core.utils import (
+    get_pg_size,
+    is_te_min_version,
+    make_tp_sharded_tensor_for_checkpoint,
+)
 
 try:
     from megatron.core.fusions.fused_mla_yarn_rope_apply import (
@@ -830,21 +834,46 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         else:
             raise ValueError(f"Unsupported linear_q_down_proj: {submodules.linear_q_down_proj}")
 
-        self.linear_q_down_proj = build_module(
-            submodules.linear_q_down_proj,
-            self.config.hidden_size,
-            self.config.q_lora_rank,
-            config=self.config,
-            init_method=self.config.init_method,
-            bias=False,
-            skip_bias_add=False,
-            is_expert=False,
-            tp_comm_buffer_name='q_down_proj',
-            skip_weight_param_allocation=False,
-            tp_group=None,
-            name=(name + ".linear_q_down_proj") if name is not None else None,
-            **q_down_proj_kwargs,
-        )
+        # mla_down_proj_fusion: one [q_lora_rank + v_head_dim, hidden] GEMM replaces
+        # linear_q_down_proj and linear_kv_proj. Both read the same input, so the fused
+        # projection quantizes it once and returns one dgrad instead of two summed ones.
+        self._fuse_qkv_down_proj = bool(self.config.mla_down_proj_fusion)
+        if self._fuse_qkv_down_proj:
+            self.linear_qkv_down_proj = build_module(
+                submodules.linear_q_down_proj,
+                self.config.hidden_size,
+                self.config.q_lora_rank + self.config.v_head_dim,
+                config=self.config,
+                init_method=self.config.init_method,
+                bias=False,
+                skip_bias_add=False,
+                is_expert=False,
+                tp_comm_buffer_name='qkv_down_proj',
+                skip_weight_param_allocation=False,
+                tp_group=None,
+                name=(name + ".linear_qkv_down_proj") if name is not None else None,
+                **q_down_proj_kwargs,
+            )
+            # Keep Muon's per-projection orthogonalization of the unfused layout: with
+            # muon_split_qkv, Muon orthogonalizes the q and kv row blocks separately.
+            self.linear_qkv_down_proj.weight.is_qkv = True
+            self.linear_qkv_down_proj.weight.qkv_split_shapes = list(self._qkv_down_split_sizes())
+        else:
+            self.linear_q_down_proj = build_module(
+                submodules.linear_q_down_proj,
+                self.config.hidden_size,
+                self.config.q_lora_rank,
+                config=self.config,
+                init_method=self.config.init_method,
+                bias=False,
+                skip_bias_add=False,
+                is_expert=False,
+                tp_comm_buffer_name='q_down_proj',
+                skip_weight_param_allocation=False,
+                tp_group=None,
+                name=(name + ".linear_q_down_proj") if name is not None else None,
+                **q_down_proj_kwargs,
+            )
 
         self.linear_q_up_proj = build_module(
             submodules.linear_q_up_proj,
@@ -862,21 +891,22 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             name=(name + ".linear_q_up_proj") if name is not None else None,
         )
 
-        self.linear_kv_proj = build_module(
-            submodules.linear_kv_proj,
-            self.config.hidden_size,
-            self.config.v_head_dim,
-            config=self.config,
-            init_method=self.config.init_method,
-            gather_output=False,
-            bias=False,
-            skip_bias_add=False,
-            is_expert=False,
-            tp_comm_buffer_name='kv_up_proj',
-            tp_group=pg_collection.tp,
-            pg_collection=self.pg_collection,
-            name=(name + ".linear_kv_proj") if name is not None else None,
-        )
+        if not self._fuse_qkv_down_proj:
+            self.linear_kv_proj = build_module(
+                submodules.linear_kv_proj,
+                self.config.hidden_size,
+                self.config.v_head_dim,
+                config=self.config,
+                init_method=self.config.init_method,
+                gather_output=False,
+                bias=False,
+                skip_bias_add=False,
+                is_expert=False,
+                tp_comm_buffer_name='kv_up_proj',
+                tp_group=pg_collection.tp,
+                pg_collection=self.pg_collection,
+                name=(name + ".linear_kv_proj") if name is not None else None,
+            )
         self.kv_layernorm = submodules.kv_layernorm(
             hidden_size=self.config.v_head_dim,
             config=self.config,
@@ -887,6 +917,37 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             config=self.config,
             eps=self.config.attention_latent_norm_epsilon,
         )
+
+    #: Unfused projection names that ``linear_qkv_down_proj`` replaces, in row order.
+    #: Checkpoints always use these (see ``sharded_state_dict``).
+    unfused_down_proj_names = ("linear_q_down_proj", "linear_kv_proj")
+
+    def _qkv_down_split_sizes(self) -> tuple:
+        """Row sizes of the [q, kv] blocks of ``linear_qkv_down_proj``."""
+        return (self.config.q_lora_rank, self.config.v_head_dim)
+
+    def _qkv_down_projection(self, hidden_states, boundary_hidden=None):
+        """Fused q/kv down projection.
+
+        Returns ``(q_compressed, kv_projected, boundary_kv_projected)``. With THD context
+        parallelism the KV projection also needs the left-boundary rows exchanged from the
+        previous rank; they go through the same GEMM (so they share its quantization and
+        weights) and only their KV columns are kept.
+        """
+        boundary_rows = 0
+        projection_input = hidden_states
+        if boundary_hidden is not None:
+            boundary_rows = boundary_hidden.shape[0]
+            projection_input = torch.cat([boundary_hidden, hidden_states], dim=0)
+        qkv, _ = self.linear_qkv_down_proj(projection_input)
+        q_rows, kv_rows = torch.split(qkv, list(self._qkv_down_split_sizes()), dim=-1)
+        # Downstream norms / TE linears and the up-projection stash get dense tensors.
+        q_compressed = q_rows[boundary_rows:].contiguous()
+        kv_projected = kv_rows[boundary_rows:].contiguous()
+        boundary_kv_projected = (
+            kv_rows[:boundary_rows].contiguous() if boundary_hidden is not None else None
+        )
+        return q_compressed, kv_projected, boundary_kv_projected
 
     def get_query_key_value_tensors(
         self,
@@ -966,14 +1027,22 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         # =========================================
         # QKV down projection and layernorm
         # =========================================
-        # q_compressed: [s, b, q_lora_rank]
-        q_compressed, _ = self.linear_q_down_proj(hidden_states)
-
-        # Despite their legacy names, these are hidden-state inputs to linear_kv_proj;
-        # DSv4's actual compressed KV is produced later by the CSA compressor.
+        # Despite their legacy names, kv_compressed / boundary_kv_compressed are the
+        # inputs of the KV projection inside the up-projection function below; DSv4's
+        # actual compressed KV is produced later by the CSA compressor. With the fused
+        # down projection they already hold the projected KV rows.
         kv_compressed = hidden_states
         k_pos_emb = None
-        boundary_kv_compressed = boundary_hidden
+        if self._fuse_qkv_down_proj:
+            # q_compressed: [s, b, q_lora_rank], kv_projected: [s, b, v_head_dim]
+            q_compressed, kv_projected, boundary_kv_compressed = self._qkv_down_projection(
+                hidden_states, boundary_hidden
+            )
+        else:
+            # q_compressed: [s, b, q_lora_rank]
+            q_compressed, _ = self.linear_q_down_proj(hidden_states)
+            kv_projected = None
+            boundary_kv_compressed = boundary_hidden
 
         if packed_seq_params is not None:
             # If sequence packing, TE expect [t, h, d] shaped qkv input.
@@ -981,6 +1050,8 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             # So we need to reshape qkv from [t, 1, h, d] to [t, h, d].
             q_compressed = q_compressed.squeeze(1)
             kv_compressed = kv_compressed.squeeze(1)
+            if kv_projected is not None:
+                kv_projected = kv_projected.squeeze(1)
             if boundary_kv_compressed is not None:
                 boundary_kv_compressed = boundary_kv_compressed.squeeze(1)
 
@@ -1025,7 +1096,12 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             else:
                 kv_projection_input = kv_compressed
 
-            kv, _ = self.linear_kv_proj(kv_projection_input)
+            if self._fuse_qkv_down_proj:
+                # linear_qkv_down_proj already projected these rows outside this
+                # (possibly recomputed) function.
+                kv = kv_projection_input
+            else:
+                kv, _ = self.linear_kv_proj(kv_projection_input)
             kv = apply_module(self.kv_layernorm)(kv)
             boundary_kv = None
 
@@ -1171,6 +1247,11 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                 return query, key, value
             return query, key, value, boundary_kv
 
+        # The fused down projection hands the projected KV rows to the up-projection
+        # function, so mla_up_proj recompute no longer re-runs (or re-quantizes for) the
+        # KV GEMM. Its stash holds those [num_tokens, v_head_dim] rows instead of an alias
+        # of hidden_states.
+        kv_up_input = kv_projected if self._fuse_qkv_down_proj else kv_compressed
         if self.recompute_up_proj:
             quantization = self.config.fp8 or self.config.fp4
             self.qkv_up_checkpoint = tensor_parallel.CheckpointWithoutOutput(fp8=quantization)
@@ -1178,7 +1259,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                 query, key, value = self.qkv_up_checkpoint.checkpoint(
                     qkv_up_proj_and_rope_apply,
                     q_compressed,
-                    kv_compressed,
+                    kv_up_input,
                     k_pos_emb,
                     rotary_pos_emb,
                     self.pg_collection.cp,
@@ -1188,7 +1269,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                 query, key, value, boundary_kv = self.qkv_up_checkpoint.checkpoint(
                     qkv_up_proj_and_rope_apply,
                     q_compressed,
-                    kv_compressed,
+                    kv_up_input,
                     k_pos_emb,
                     rotary_pos_emb,
                     self.pg_collection.cp,
@@ -1197,13 +1278,13 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         else:
             if boundary_kv_compressed is None:
                 query, key, value = qkv_up_proj_and_rope_apply(
-                    q_compressed, kv_compressed, k_pos_emb, rotary_pos_emb, self.pg_collection.cp
+                    q_compressed, kv_up_input, k_pos_emb, rotary_pos_emb, self.pg_collection.cp
                 )
                 boundary_kv = None
             else:
                 query, key, value, boundary_kv = qkv_up_proj_and_rope_apply(
                     q_compressed,
-                    kv_compressed,
+                    kv_up_input,
                     k_pos_emb,
                     rotary_pos_emb,
                     self.pg_collection.cp,
@@ -1224,11 +1305,16 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
 
     def _backward_kv_proj(self):
         """Computes weight gradients of KV projection layers"""
-        self.linear_kv_proj.backward_dw()
+        if not self._fuse_qkv_down_proj:
+            # The fused projection is flushed with the Q projections.
+            self.linear_kv_proj.backward_dw()
 
     def _backward_q_proj(self):
         """Computes weight gradients of Q projection layers"""
-        self.linear_q_down_proj.backward_dw()
+        if self._fuse_qkv_down_proj:
+            self.linear_qkv_down_proj.backward_dw()
+        else:
+            self.linear_q_down_proj.backward_dw()
         self.linear_q_up_proj.backward_dw()
 
     def _backward_output_proj(self):
@@ -1237,5 +1323,86 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
 
     def set_for_recompute_input_layernorm(self):
         """Set the attention layer for recompute input_layernorm. Only needed for fp8/fp4."""
-        set_save_original_input(self.linear_q_down_proj)
-        set_save_original_input(self.linear_kv_proj)
+        if self._fuse_qkv_down_proj:
+            set_save_original_input(self.linear_qkv_down_proj)
+        else:
+            set_save_original_input(self.linear_q_down_proj)
+            set_save_original_input(self.linear_kv_proj)
+
+    # ----- Checkpoint compatibility of the fused down projection -----
+    # The fused layout is a runtime detail: distributed checkpoints keep the unfused
+    # linear_q_down_proj / linear_kv_proj tensors, so fused and unfused runs load each
+    # other's checkpoints (mirrors FusedMLASelfAttention).
+
+    def sharded_state_dict(self, prefix: str = "", sharded_offsets: tuple = (), metadata=None):
+        """Return a sharded state dict in the unfused q/kv down-projection layout."""
+        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        if not self._fuse_qkv_down_proj:
+            return sharded_state_dict
+
+        fused_prefix = f"{prefix}linear_qkv_down_proj."
+        unfused_prefixes = [f"{prefix}{name}." for name in self.unfused_down_proj_names]
+        for key in [k for k in sharded_state_dict if k.startswith(fused_prefix)]:
+            fused_obj = sharded_state_dict.pop(key)
+            suffix = key[len(fused_prefix) :]
+            if "_extra_state" not in suffix:
+                continue
+            # TE extra state (quantization metadata) is per module; both unfused modules
+            # get a copy of the fused one.
+            for unfused_prefix in unfused_prefixes:
+                new_key = f"{unfused_prefix}{suffix}"
+                if isinstance(fused_obj, ShardedObject):
+                    sharded_state_dict[new_key] = ShardedObject(
+                        key=new_key,
+                        data=fused_obj.data,
+                        global_shape=fused_obj.global_shape,
+                        global_offset=fused_obj.global_offset,
+                        replica_id=fused_obj.replica_id,
+                    )
+                else:
+                    sharded_state_dict[new_key] = fused_obj
+
+        fused_weight = self.linear_qkv_down_proj.weight
+        split_sizes = list(self._qkv_down_split_sizes())
+        if sum(split_sizes) != fused_weight.size(0):
+            raise ValueError(
+                "Unexpected fused qkv-down weight shape: "
+                f"got {tuple(fused_weight.size())}, expected dim0 {sum(split_sizes)}"
+            )
+        for unfused_prefix, weight in zip(
+            unfused_prefixes, torch.split(fused_weight, split_sizes, dim=0)
+        ):
+            key = f"{unfused_prefix}weight"
+            sharded_state_dict[key] = make_tp_sharded_tensor_for_checkpoint(
+                tensor=weight, key=key, tp_axis=0, prepend_offsets=sharded_offsets
+            )
+        return sharded_state_dict
+
+    def _synthetic_state_dict_key_suffixes(self):
+        """Return source checkpoint keys used to locate this module in a state dict."""
+        if not self._fuse_qkv_down_proj:
+            return ()
+        return (f"{self.unfused_down_proj_names[0]}.weight",)
+
+    def _synthesize_fused_qkv_down_weight(self, state_dict, prefix):
+        """Materialize the fused qkv-down weight from unfused q/kv checkpoint keys."""
+        if not self._fuse_qkv_down_proj:
+            return
+        q_key, kv_key = (f"{prefix}{name}.weight" for name in self.unfused_down_proj_names)
+        fused_key = f"{prefix}linear_qkv_down_proj.weight"
+        if fused_key in state_dict or q_key not in state_dict or kv_key not in state_dict:
+            return
+
+        def _as_tensor(x):
+            return x.data if hasattr(x, 'data') else x
+
+        state_dict[fused_key] = torch.cat(
+            [_as_tensor(state_dict.pop(q_key)), _as_tensor(state_dict.pop(kv_key))], dim=0
+        )
+        for name in self.unfused_down_proj_names:
+            state_dict.pop(f"{prefix}{name}.bias", None)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        """Load state dict with automatic unfused->fused down-projection conversion."""
+        self._synthesize_fused_qkv_down_weight(state_dict, prefix)
+        return super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)

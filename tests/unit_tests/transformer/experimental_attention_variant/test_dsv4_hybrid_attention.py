@@ -4,6 +4,7 @@ from argparse import ArgumentParser
 from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -43,6 +44,15 @@ def _get_te_batched_linear():
     """Return TE's batched-linear operation when supported by the installed version."""
     te_ops = getattr(te_pytorch, "ops", None)
     return getattr(te_ops, "BatchedLinear", None)
+
+
+class _CpuProjectionStub(IdentityOp):
+    """Constructor-only linear stub with a weight for the fused-projection Muon tags."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.weight = torch.nn.Parameter(torch.empty(1))
+        self.pg_collection = kwargs.get("pg_collection")
 
 
 def _mock_hadamard_transform(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
@@ -1371,3 +1381,287 @@ def test_output_rope_is_delegated_to_fused_core_once(monkeypatch, packed):
         3 if packed else 4, dtype=hidden.dtype, packed_seq=packed, mscale=1.0
     )
     outer_rope.assert_not_called()
+
+
+# ===========================================================================
+# Fused q/kv down projection (mla_down_proj_fusion) tests
+# ===========================================================================
+
+
+def test_config_accepts_mla_down_proj_fusion():
+    """DSv4 hybrid accepts mla_down_proj_fusion (fused q/kv down projection)."""
+    config = _make_config(mla_down_proj_fusion=True)
+    assert config.mla_down_proj_fusion
+
+
+def test_fused_qkv_down_proj_replaces_q_down_and_kv_proj_on_cpu(monkeypatch):
+    """The fused layer owns one [q_lora_rank + v_head_dim, hidden] projection with a Muon tag."""
+    from megatron.core.transformer import identity_op
+    from megatron.core.transformer.experimental_attention_variant import (
+        deepseek_v4_hybrid_attention as dsv4_attention,
+    )
+    from megatron.core.transformer.spec_utils import ModuleSpec
+
+    class SizeOneGroup:
+        def size(self) -> int:
+            return 1
+
+    built = []
+
+    class RecordingProjection(_CpuProjectionStub):
+        def __init__(self, input_size, output_size, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            built.append((kwargs.get("tp_comm_buffer_name"), input_size, output_size))
+
+    monkeypatch.setattr(dsv4_attention, "RotaryEmbedding", identity_op.IdentityOp)
+    monkeypatch.setattr(dsv4_attention, "TELinear", RecordingProjection)
+
+    config = _make_config(
+        perform_initialization=False, csa_compress_ratios=[0, 0, 0, 0], mla_down_proj_fusion=True
+    )
+    pg_collection = ProcessGroupCollection()
+    pg_collection.tp = SizeOneGroup()
+    pg_collection.cp = SizeOneGroup()
+    submodules = dsv4_attention.DSv4HybridSelfAttentionSubmodules(
+        q_layernorm=identity_op.IdentityOp,
+        kv_layernorm=identity_op.IdentityOp,
+        linear_q_down_proj=RecordingProjection,
+        linear_q_up_proj=_CpuProjectionStub,
+        linear_kv_proj=RecordingProjection,
+        core_attention=ModuleSpec(module=identity_op.IdentityOp),
+        linear_proj=identity_op.IdentityOp,
+    )
+    attention = dsv4_attention.DSv4HybridSelfAttention(
+        config=config,
+        submodules=submodules,
+        layer_number=1,
+        attn_mask_type=AttnMaskType.causal,
+        pg_collection=pg_collection,
+        compress_ratio=0,
+    )
+
+    assert hasattr(attention, "linear_qkv_down_proj")
+    assert not hasattr(attention, "linear_q_down_proj")
+    assert not hasattr(attention, "linear_kv_proj")
+    assert built == [("qkv_down_proj", config.hidden_size, config.q_lora_rank + config.v_head_dim)]
+    fused_weight = attention.linear_qkv_down_proj.weight
+    assert fused_weight.is_qkv
+    assert fused_weight.qkv_split_shapes == [config.q_lora_rank, config.v_head_dim]
+    assert attention.unfused_down_proj_names == ("linear_q_down_proj", "linear_kv_proj")
+
+
+def _bare_dsv4_attention(fused, q_lora_rank=2, v_head_dim=3, hidden_size=4):
+    """A DSv4 attention shell with only what the checkpoint shims read."""
+    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
+        DSv4HybridSelfAttention,
+    )
+
+    layer = DSv4HybridSelfAttention.__new__(DSv4HybridSelfAttention)
+    torch.nn.Module.__init__(layer)
+    layer._fuse_qkv_down_proj = fused
+    # DSv4HybridAttention's own checkpoint hooks read this (einsum output-group fallback).
+    layer._uses_te_batched_linear = False
+    layer.config = SimpleNamespace(q_lora_rank=q_lora_rank, v_head_dim=v_head_dim)
+    if fused:
+        layer.linear_qkv_down_proj = torch.nn.Linear(
+            hidden_size, q_lora_rank + v_head_dim, bias=False
+        )
+    return layer
+
+
+@pytest.mark.parametrize("wrapper_prefix", ["", "module.", "module.language_model."])
+def test_optimizer_materializes_fused_qkv_down_weight_from_unfused_keys(wrapper_prefix):
+    """reload_model_params(state_dict=...) maps unfused q/kv tensors onto the fused weight."""
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    model = torch.nn.Module()
+    model.add_module("attention", _bare_dsv4_attention(fused=True))
+    prefix = wrapper_prefix + "attention."
+    q = torch.arange(8, dtype=torch.float32).view(2, 4)
+    kv = torch.arange(12, dtype=torch.float32).view(3, 4) + 20
+    state = {prefix + "linear_q_down_proj.weight": q, prefix + "linear_kv_proj.weight": kv}
+
+    DistributedOptimizer._synthesize_state_dict_params_for_model(state, model)
+
+    key = prefix + "linear_qkv_down_proj.weight"
+    assert set(state) == {key}
+    torch.testing.assert_close(state[key], torch.cat([q, kv]), atol=0, rtol=0)
+
+
+def test_unfused_dsv4_attention_leaves_checkpoint_keys_alone():
+    """Without the fusion, the synthesis hook must not touch the q/kv keys."""
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    model = torch.nn.Module()
+    model.add_module("attention", _bare_dsv4_attention(fused=False))
+    state = {
+        "attention.linear_q_down_proj.weight": torch.ones(2, 4),
+        "attention.linear_kv_proj.weight": torch.ones(3, 4),
+    }
+    expected = dict(state)
+
+    DistributedOptimizer._synthesize_state_dict_params_for_model(state, model)
+
+    assert state == expected
+
+
+def test_fused_qkv_down_load_state_dict_accepts_unfused_checkpoint():
+    """A pre-fusion (unfused) state dict loads into the fused projection."""
+    layer = _bare_dsv4_attention(fused=True)
+    q = torch.randn(2, 4)
+    kv = torch.randn(3, 4)
+    layer.load_state_dict({"linear_q_down_proj.weight": q, "linear_kv_proj.weight": kv})
+    torch.testing.assert_close(
+        layer.linear_qkv_down_proj.weight.detach(), torch.cat([q, kv]), atol=0, rtol=0
+    )
+
+
+def test_fused_qkv_down_sharded_state_dict_uses_unfused_layout(monkeypatch):
+    """Distributed checkpoints keep linear_q_down_proj / linear_kv_proj tensors."""
+    from megatron.core.transformer.experimental_attention_variant import (
+        deepseek_v4_hybrid_attention as dsv4_attention,
+    )
+
+    layer = _bare_dsv4_attention(fused=True)
+    prefix = "decoder.layers.0.self_attention."
+    fused_prefix = prefix + "linear_qkv_down_proj."
+    base = {
+        fused_prefix + "weight": layer.linear_qkv_down_proj.weight,
+        fused_prefix + "_extra_state": "EXTRA",
+        prefix + "other.weight": torch.ones(2),
+    }
+    monkeypatch.setattr(
+        dsv4_attention.DSv4HybridAttention, "sharded_state_dict", lambda *_a, **_k: dict(base)
+    )
+    monkeypatch.setattr(
+        dsv4_attention, "make_tp_sharded_tensor_for_checkpoint", lambda tensor, **_kw: tensor
+    )
+
+    state = layer.sharded_state_dict(prefix=prefix)
+
+    q_prefix = prefix + "linear_q_down_proj."
+    kv_prefix = prefix + "linear_kv_proj."
+    assert set(state) == {
+        q_prefix + "weight",
+        kv_prefix + "weight",
+        q_prefix + "_extra_state",
+        kv_prefix + "_extra_state",
+        prefix + "other.weight",
+    }
+    assert state[q_prefix + "_extra_state"] == "EXTRA"
+    assert state[kv_prefix + "_extra_state"] == "EXTRA"
+    torch.testing.assert_close(
+        torch.cat([state[q_prefix + "weight"], state[kv_prefix + "weight"]]),
+        layer.linear_qkv_down_proj.weight,
+        atol=0,
+        rtol=0,
+    )
+
+
+def test_fsdp_dtensor_checkpoint_maps_fused_dsv4_down_proj():
+    """Megatron-FSDP checkpoints split the fused weight into DSv4's own unfused names."""
+    from megatron.core.transformer.fsdp_dtensor_checkpoint import (
+        get_mla_fused_down_proj_names,
+        get_mla_fused_down_proj_splits,
+    )
+
+    model = torch.nn.Module()
+    model.add_module("fused", _bare_dsv4_attention(fused=True, q_lora_rank=2, v_head_dim=3))
+    model.add_module("unfused", _bare_dsv4_attention(fused=False))
+
+    assert get_mla_fused_down_proj_splits(model) == {"fused": [2, 3]}
+    assert get_mla_fused_down_proj_names(model) == {
+        "fused": ("linear_q_down_proj", "linear_kv_proj")
+    }
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(not HAVE_TE, reason="transformer_engine not available")
+class TestDSv4FusedQKVDownProj:
+    """mla_down_proj_fusion must reproduce the unfused DSv4 attention numerically."""
+
+    @pytest.fixture(scope='class', autouse=True)
+    def setup_method(self, request):
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
+        )
+        request.cls.pg = ProcessGroupCollection.use_mpu_process_groups()
+        yield
+        Utils.destroy_model_parallel()
+
+    def _pair(self, layer_number, **config_kwargs):
+        torch.manual_seed(_SEED)
+        model_parallel_cuda_manual_seed(_SEED)
+        unfused = _build_attention(
+            _make_config(**config_kwargs), layer_number=layer_number, pg_collection=self.pg
+        ).cuda()
+        fused = _build_attention(
+            _make_config(mla_down_proj_fusion=True, **config_kwargs),
+            layer_number=layer_number,
+            pg_collection=self.pg,
+        ).cuda()
+        unfused_params = dict(unfused.named_parameters())
+        with torch.no_grad():
+            for name, param in fused.named_parameters():
+                if name == "linear_qkv_down_proj.weight":
+                    param.copy_(
+                        torch.cat(
+                            [
+                                unfused_params["linear_q_down_proj.weight"],
+                                unfused_params["linear_kv_proj.weight"],
+                            ]
+                        )
+                    )
+                else:
+                    param.copy_(unfused_params[name])
+        return unfused, fused
+
+    # Layer 1 is sliding-window only (ratio 0) and layer 3 is HCA (ratio 128): neither
+    # has a top-k indexer whose selection could flip on last-bit differences.
+    @pytest.mark.parametrize("layer_number", [1, 3])
+    @pytest.mark.parametrize("recompute_up_proj", [False, True])
+    def test_forward_backward_matches_unfused(self, layer_number, recompute_up_proj):
+        config_kwargs = {}
+        if recompute_up_proj:
+            config_kwargs = dict(
+                recompute_granularity='selective', recompute_modules=['mla_up_proj']
+            )
+        unfused, fused = self._pair(layer_number, **config_kwargs)
+        assert fused.recompute_up_proj == recompute_up_proj
+        hidden = torch.randn(128, 2, unfused.config.hidden_size, dtype=torch.bfloat16).cuda()
+        grad_out = torch.randn_like(hidden)
+
+        results = []
+        for attn in (unfused, fused):
+            attn.train()
+            x = hidden.detach().clone().requires_grad_(True)
+            out, _ = attn(hidden_states=x, attention_mask=None)
+            out.backward(grad_out)
+            results.append((out.detach(), x.grad, dict(attn.named_parameters())))
+
+        (out_ref, dx_ref, params_ref), (out_fused, dx_fused, params_fused) = results
+        # Only the GEMM split and the dgrad accumulation order differ.
+        torch.testing.assert_close(out_fused, out_ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(dx_fused, dx_ref, atol=2e-2, rtol=2e-2)
+        ref_down_grad = torch.cat(
+            [params_ref["linear_q_down_proj.weight"].grad, params_ref["linear_kv_proj.weight"].grad]
+        )
+        torch.testing.assert_close(
+            params_fused["linear_qkv_down_proj.weight"].grad, ref_down_grad, atol=2e-2, rtol=2e-2
+        )
+        for name, param in params_fused.items():
+            if name != "linear_qkv_down_proj.weight" and param.grad is not None:
+                torch.testing.assert_close(
+                    param.grad, params_ref[name].grad, atol=2e-2, rtol=2e-2, msg=name
+                )
+
+    def test_backward_dw_flushes_fused_projection_once(self):
+        """Delayed wgrad must flush the fused projection exactly once."""
+        _, fused = self._pair(1)
+        calls = []
+        fused.linear_qkv_down_proj.backward_dw = lambda: calls.append("qkv_down")
+        fused.linear_q_up_proj.backward_dw = lambda: calls.append("q_up")
+        fused.core_attention.backward_dw = lambda: calls.append("core")
+        fused.linear_proj.backward_dw = lambda: calls.append("proj")
+        fused.backward_dw()
+        assert calls == ["qkv_down", "q_up", "core", "proj"]

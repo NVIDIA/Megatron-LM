@@ -5459,6 +5459,9 @@ class MLATransformerConfig(TransformerConfig):
     mla_down_proj_fusion: bool = False
     """Enable fused q/kv down-projection and fused input layernorm when backend supports.
        Otherwise fall back to the unfused MLA.
+       With experimental_attention_variant='dsv4_hybrid', fuses linear_q_down_proj and
+       linear_kv_proj into one linear_qkv_down_proj (the input layernorm stays separate);
+       distributed checkpoints keep the unfused layout.
     """
 
     def __post_init__(self):
@@ -5508,9 +5511,8 @@ class MLATransformerConfig(TransformerConfig):
 
         # DSv4 hybrid: derive qk_head_dim and kv_lora_rank from v_head_dim and qk_pos_emb_head_dim.
         if self.experimental_attention_variant == "dsv4_hybrid":
-            assert (
-                not self.mla_down_proj_fusion
-            ), "MLA down projection fusion must be disabled for DSv4 hybrid mode."
+            # mla_down_proj_fusion is supported: DSv4HybridSelfAttention then fuses
+            # linear_q_down_proj and linear_kv_proj into linear_qkv_down_proj.
             assert self.q_lora_rank is not None, "DSv4 hybrid mode requires q_lora_rank."
             assert (
                 self.output_projection_groups > 0
