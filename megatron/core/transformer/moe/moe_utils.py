@@ -65,6 +65,11 @@ else:
     ) = (None, None, None, None, None, None, None, None, False, None, None)
     fused_topk_with_score_function_supports_qb = False
 
+try:
+    from transformer_engine.pytorch.module.base import get_dummy_wgrad
+except ImportError:
+    get_dummy_wgrad = None
+
 
 def switch_load_balancing_loss_func(
     probs: torch.Tensor,
@@ -1638,6 +1643,86 @@ def apply_biased_logits(logits, std, layer_number=None):
     return RandomSTEShared.apply(logits, std, layer_number)
 
 
+def _router_wgrad_main_grad(weight: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+    """Return ``weight.main_grad`` when the router wgrad can be accumulated into it directly.
+
+    Mirrors the ``gradient_accumulation_fusion`` contract of the linear layers: the weight's
+    ``main_grad`` is owned by Megatron's DDP (not Megatron-FSDP, which materializes
+    ``main_grad`` lazily, and not ``zero_out_wgrad``, which mixes gradients through
+    ``param.grad``), and the DDP hook honours ``grad_added_to_main_grad``.
+    """
+    if (
+        weight is None
+        or not hasattr(weight, "grad_added_to_main_grad")
+        or getattr(weight, "main_grad", None) is None
+        or getattr(weight, "zero_out_wgrad", False)
+        or hasattr(weight, "__fsdp_param__")
+    ):
+        return None
+    return weight.main_grad
+
+
+def _router_dummy_wgrad(main_grad: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Placeholder wgrad handed to autograd once the real one went into ``main_grad``.
+
+    The DDP backward hook still has to run (``overlap_grad_reduce`` requires ``param.grad``),
+    but it skips the add because ``grad_added_to_main_grad`` is set. Same as
+    ``LinearWithGradAccumulationAndAsyncCommunication``.
+    """
+    if get_dummy_wgrad is not None:
+        return get_dummy_wgrad(list(main_grad.shape), dtype)
+    return torch.empty(main_grad.shape, dtype=dtype, device=main_grad.device)
+
+
+def _router_gating_bf16x2_backward(
+    inp: torch.Tensor, weight: torch.Tensor, grad_output: torch.Tensor, need_wgrad: bool
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Router gating backward for a BF16 input and weight with an FP32 ``grad_output``.
+
+    cuBLASLt needs both GEMM operands in one dtype, so the FP32 gradient is split into two
+    BF16 terms, ``g = g_hi + g_lo`` with ``g_hi = bf16(g)`` and ``g_lo = bf16(g - g_hi)``,
+    and both GEMMs run in BF16 with FP32 accumulation:
+
+    * dgrad: ``[g_hi | g_lo] @ [W; W]`` (K = 2E), written once in the input dtype;
+    * wgrad: ``[g_hi | g_lo]^T @ x`` gives ``[2E, H]`` in FP32, and the halves are summed.
+
+    ``g_hi + g_lo`` represents ``g`` to a relative error of at most 2^-17 (about 16
+    significant bits), while the all-FP32 cuBLASLt call this replaces runs as TF32
+    (``CUBLAS_COMPUTE_32F_FAST_TF32``) and keeps 11 bits of ``g`` (2^-11). BF16 x BF16
+    products are exact in the FP32 accumulator, as are the TF32 x TF32 products before. So
+    the result is at least as accurate as up-casting ``x`` and ``W`` to FP32, without
+    materializing an FP32 copy of ``x``.
+
+    Args:
+        inp (torch.Tensor): BF16 input, ``[T, H]``.
+        weight (torch.Tensor): BF16 weight, ``[E, H]``.
+        grad_output (torch.Tensor): FP32 gradient of the logits, ``[T, E]``, contiguous.
+        need_wgrad (bool): Whether to compute the weight gradient.
+
+    Returns:
+        Tuple[torch.Tensor, Optional[torch.Tensor]]: ``grad_input`` (``[T, H]``, input dtype)
+        and the FP32 ``[E, H]`` weight gradient (None when ``need_wgrad`` is False).
+    """
+    num_experts = grad_output.shape[-1]
+    grad_split = torch.empty(
+        (grad_output.shape[0], 2 * num_experts), dtype=inp.dtype, device=grad_output.device
+    )
+    grad_hi = grad_split[:, :num_experts]
+    grad_lo = grad_split[:, num_experts:]
+    grad_hi.copy_(grad_output)
+    # Computed in FP32 by type promotion, where ``g - g_hi`` is exact, then rounded once.
+    torch.sub(grad_output, grad_hi, out=grad_lo)
+
+    weight_pair = torch.cat([weight, weight], dim=0)
+    grad_input = te_general_gemm(weight_pair, grad_split, inp.dtype, layout="NN", grad=True)[0]
+
+    grad_weight = None
+    if need_wgrad:
+        wgrad_pair = te_general_gemm(inp, grad_split, torch.float32, layout="NT", grad=True)[0]
+        grad_weight = wgrad_pair[:num_experts].add_(wgrad_pair[num_experts:])
+    return grad_input, grad_weight
+
+
 class RouterGatingLinearFunction(torch.autograd.Function):
     """
     Autograd function for router gating linear.
@@ -1650,6 +1735,7 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         weight: torch.Tensor,
         bias: Optional[torch.Tensor],
         router_dtype: torch.dtype,
+        fuse_wgrad_accumulation: bool = False,
     ) -> torch.Tensor:
         """
         Forward pass of the RouterGatingLinearFunction function.
@@ -1659,6 +1745,9 @@ class RouterGatingLinearFunction(torch.autograd.Function):
             weight (torch.Tensor): The weight tensor.
             bias (torch.Tensor): The bias tensor. Could be None.
             router_dtype (torch.dtype): The router dtype.
+            fuse_wgrad_accumulation (bool): Accumulate the weight gradient into
+                ``weight.main_grad`` in the backward pass when the weight supports it
+                (``gradient_accumulation_fusion``).
 
         Returns:
             torch.Tensor: The output tensor.
@@ -1667,6 +1756,9 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         ctx.router_dtype = router_dtype
         ctx.input_dtype = inp.dtype
         ctx.weight_dtype = weight.dtype
+        # Keep the parameter object itself: ``main_grad`` and ``grad_added_to_main_grad`` are
+        # Python attributes of the parameter.
+        ctx.weight_param = weight if fuse_wgrad_accumulation else None
         inp_shape = inp.shape
         inp = inp.view(-1, inp_shape[-1])
 
@@ -1689,7 +1781,7 @@ class RouterGatingLinearFunction(torch.autograd.Function):
     @staticmethod
     def backward(
         ctx, grad_output: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], None]:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], None, None]:
         """
         Backward pass of the RouterGatingLinearFunction function.
 
@@ -1697,35 +1789,84 @@ class RouterGatingLinearFunction(torch.autograd.Function):
             grad_output (torch.Tensor): The gradient output.
 
         Returns:
-            Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], None]:
-                The gradient input, gradient weight, gradient bias, and None.
+            Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], None, None]:
+                The gradient input, gradient weight, gradient bias, and None for the two
+                non-tensor arguments.
         """
         inp, weight, bias = ctx.saved_tensors
         inp_shape = inp.shape
-        grad_shape = grad_output.shape
+        num_experts = grad_output.shape[-1]
         inp = inp.view(-1, inp_shape[-1])
-        grad_output = grad_output.view(-1, grad_shape[-1])
+        grad_output = grad_output.contiguous().view(-1, num_experts)
+        need_wgrad = ctx.needs_input_grad[1]
+        main_grad = _router_wgrad_main_grad(ctx.weight_param) if need_wgrad else None
 
+        # ``grad_weight`` stays in the GEMM's accumulation precision until it is either added
+        # into ``main_grad`` or cast to the weight dtype. It stays None when the GEMM already
+        # accumulated into ``main_grad``.
+        grad_weight = None
         if te_general_gemm is not None and ctx.router_dtype != torch.float64:
-            grad_input = te_general_gemm(
-                weight.to(ctx.router_dtype), grad_output, ctx.router_dtype, layout="NN", grad=True
-            )
-            grad_weight = te_general_gemm(
-                inp.to(ctx.router_dtype), grad_output, ctx.router_dtype, layout="NT", grad=True
-            )
-            grad_input = grad_input[0].to(ctx.input_dtype)
-            grad_weight = grad_weight[0].to(ctx.weight_dtype)
+            if (
+                ctx.router_dtype == torch.float32
+                and grad_output.dtype == torch.float32
+                and inp.dtype == torch.bfloat16
+                and weight.dtype == torch.bfloat16
+            ):
+                grad_input, grad_weight = _router_gating_bf16x2_backward(
+                    inp, weight, grad_output, need_wgrad
+                )
+            else:
+                grad_input = te_general_gemm(
+                    weight.to(ctx.router_dtype),
+                    grad_output,
+                    ctx.router_dtype,
+                    layout="NN",
+                    grad=True,
+                )[0].to(ctx.input_dtype)
+                if need_wgrad and main_grad is not None and main_grad.dtype == torch.float32:
+                    te_general_gemm(
+                        inp.to(ctx.router_dtype),
+                        grad_output,
+                        torch.float32,
+                        layout="NT",
+                        out=main_grad,
+                        grad=True,
+                        accumulate=True,
+                    )
+                elif need_wgrad:
+                    grad_weight = te_general_gemm(
+                        inp.to(ctx.router_dtype),
+                        grad_output,
+                        ctx.router_dtype,
+                        layout="NT",
+                        grad=True,
+                    )[0]
         else:
             grad_input = torch.mm(grad_output, weight.to(ctx.router_dtype)).to(ctx.input_dtype)
-            grad_weight = torch.mm(grad_output.t(), inp.to(ctx.router_dtype)).to(ctx.weight_dtype)
+            if need_wgrad:
+                grad_weight = torch.mm(grad_output.t(), inp.to(ctx.router_dtype))
+
+        if not need_wgrad:
+            grad_weight = None
+        elif main_grad is not None:
+            if grad_weight is not None:
+                main_grad.add_(grad_weight)
+            ctx.weight_param.grad_added_to_main_grad = True
+            grad_weight = _router_dummy_wgrad(main_grad, ctx.weight_dtype)
+        else:
+            grad_weight = grad_weight.to(ctx.weight_dtype)
 
         grad_bias = grad_output.sum(dim=0).to(ctx.weight_dtype) if bias is not None else None
         grad_input = grad_input.view(*inp_shape)
-        return grad_input, grad_weight, grad_bias, None
+        return grad_input, grad_weight, grad_bias, None, None
 
 
 def router_gating_linear(
-    inp: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], router_dtype: torch.dtype
+    inp: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    router_dtype: torch.dtype,
+    fuse_wgrad_accumulation: bool = False,
 ) -> torch.Tensor:
     """
     Customized linear layer for router gating.
@@ -1737,11 +1878,17 @@ def router_gating_linear(
         weight (torch.Tensor): The weight tensor.
         bias (torch.Tensor): The bias tensor. Could be None.
         router_dtype (torch.dtype): The router dtype.
+        fuse_wgrad_accumulation (bool): Accumulate the weight gradient straight into
+            ``weight.main_grad`` (``gradient_accumulation_fusion``) when that buffer is owned by
+            Megatron's DDP, and hand autograd a dummy gradient. Otherwise the gradient is
+            returned through autograd as usual.
 
     Returns:
         torch.Tensor: The output tensor.
     """
-    return RouterGatingLinearFunction.apply(inp, weight, bias, router_dtype)
+    return RouterGatingLinearFunction.apply(
+        inp, weight, bias, router_dtype, fuse_wgrad_accumulation
+    )
 
 
 def get_align_size_for_quantization(config: TransformerConfig) -> int:

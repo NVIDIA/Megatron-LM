@@ -1703,8 +1703,15 @@ def test_router_gating_linear(router_dtype):
     if router_dtype == torch.float32:
         tols = dict(rtol=2.0e-2, atol=1.0e-2)
     assert torch.allclose(output, ref_output, **tols)
-    assert torch.allclose(inp.grad, ref_inp.grad, **tols)
-    assert torch.allclose(weight.grad, ref_weight.grad, **tols)
+    ref_inp_grad, ref_weight_grad = ref_inp.grad, ref_weight.grad
+    if router_dtype == torch.float32:
+        # The FP32 backward runs as split-BF16 GEMMs and is more accurate than an FP32 torch
+        # reference, which NGC containers run as TF32 (TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1).
+        # Compare the gradients against FP64 instead.
+        ref_inp_grad = (bwd_input.double() @ ref_weight.detach().double()).to(ref_inp.dtype)
+        ref_weight_grad = (bwd_input.double().t() @ ref_inp.detach().double()).to(ref_weight.dtype)
+    assert torch.allclose(inp.grad, ref_inp_grad, **tols)
+    assert torch.allclose(weight.grad, ref_weight_grad, **tols)
 
 
 @pytest.mark.internal
@@ -1743,6 +1750,129 @@ def test_router_gating_linear_bias(router_dtype):
     assert torch.allclose(inp.grad, ref_inp.grad, **tols)
     assert torch.allclose(weight.grad, ref_weight.grad, **tols)
     assert torch.allclose(bias.grad, ref_bias.grad, **tols)
+
+
+def _round_to_tf32(x: torch.Tensor) -> torch.Tensor:
+    """Round FP32 values to TF32 (10 explicit mantissa bits), round-to-nearest-even."""
+    bits = x.float().contiguous().view(torch.int32)
+    lsb = (bits >> 13) & 1
+    bits = (bits + 0x0FFF + lsb) & ~0x1FFF
+    return bits.view(torch.float32)
+
+
+def _attach_main_grad(weight: torch.Tensor, init: torch.Tensor) -> torch.Tensor:
+    """Give a leaf weight the attributes Megatron's DDP adds for gradient accumulation fusion."""
+    weight.main_grad = init.clone()
+    weight.grad_added_to_main_grad = False
+    return weight
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.skipif(moe_utils.te_general_gemm is None, reason="TE general_gemm not available")
+def test_router_gating_linear_fp32_backward_accuracy():
+    """The BF16 hi/lo split backward is at least as accurate as the old TF32 one.
+
+    The FP32 router used to up-cast x and W to FP32, which cuBLASLt runs as TF32, so the only
+    rounded operand was grad_output (to TF32). The reference model of that path rounds
+    grad_output to TF32 and does the math in FP64.
+    """
+    torch.manual_seed(1234)
+    num_tokens, hidden, num_experts = 2048, 1024, 24
+    x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+    w = (0.02 * torch.randn((num_experts, hidden), device="cuda")).to(torch.bfloat16)
+    g = torch.randn((num_tokens, num_experts), dtype=torch.float32, device="cuda") * 1e-3
+
+    ref_dx = g.double() @ w.double()
+    ref_dw = g.double().t() @ x.double()
+    g_tf32 = _round_to_tf32(g).double()
+    tf32_dx = (g_tf32 @ w.double()).to(torch.bfloat16)
+    tf32_dw = g_tf32.t() @ x.double()
+
+    inp = x.clone().requires_grad_(True)
+    weight = _attach_main_grad(
+        w.clone().requires_grad_(True), torch.zeros(w.shape, dtype=torch.float32, device="cuda")
+    )
+    out = router_gating_linear(inp, weight, None, torch.float32, fuse_wgrad_accumulation=True)
+    out.backward(g)
+
+    assert inp.grad.dtype == torch.bfloat16
+    assert weight.grad_added_to_main_grad
+
+    def err(a, b):
+        return (a.double() - b).norm().item()
+
+    # dX is rounded to BF16 once in both paths, so that rounding dominates both errors.
+    assert err(inp.grad, ref_dx) <= 1.01 * err(tf32_dx, ref_dx)
+    # The FP32 wgrad lands in main_grad without a BF16 round trip; it must beat the TF32 model.
+    assert err(weight.main_grad, ref_dw) < err(tf32_dw, ref_dw)
+    # And the hi/lo representation keeps grad_output to ~2^-17 relative error.
+    torch.testing.assert_close(
+        weight.main_grad.double(), ref_dw, rtol=4e-5, atol=4e-5 * ref_dw.abs().max().item()
+    )
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("router_dtype", [torch.bfloat16, torch.float32, torch.float64])
+@pytest.mark.parametrize("fuse_wgrad_accumulation", [True, False])
+@pytest.mark.parametrize("num_tokens", [512, 0])
+def test_router_gating_linear_main_grad_accumulation(
+    router_dtype, fuse_wgrad_accumulation, num_tokens
+):
+    """Router wgrad goes into ``main_grad`` with gradient accumulation fusion, else to .grad."""
+    torch.manual_seed(0)
+    hidden, num_experts = 256, 16
+    x = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+    w = torch.randn((num_experts, hidden), dtype=torch.bfloat16, device="cuda")
+    g = torch.randn((num_tokens, num_experts), dtype=router_dtype, device="cuda")
+    ref_dw = g.double().t() @ x.double()
+    init = torch.randn((num_experts, hidden), dtype=torch.float32, device="cuda")
+
+    inp = x.clone().requires_grad_(True)
+    weight = _attach_main_grad(w.clone().requires_grad_(True), init)
+    # Two micro-batches accumulate into the same main_grad.
+    for _ in range(2):
+        out = router_gating_linear(
+            inp, weight, None, router_dtype, fuse_wgrad_accumulation=fuse_wgrad_accumulation
+        )
+        out.backward(g)
+
+    tols = dict(rtol=2e-2, atol=2e-2 * max(ref_dw.abs().max().item(), 1.0))
+    if fuse_wgrad_accumulation:
+        assert weight.grad_added_to_main_grad
+        assert weight.grad is not None and weight.grad.shape == w.shape
+        torch.testing.assert_close(weight.main_grad.double(), init.double() + 2 * ref_dw, **tols)
+    else:
+        assert not weight.grad_added_to_main_grad
+        assert torch.equal(weight.main_grad, init)
+        assert weight.grad.dtype == torch.bfloat16
+        torch.testing.assert_close(weight.grad.double(), 2 * ref_dw, **tols)
+    assert inp.grad.shape == x.shape
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("opt_out", ["__fsdp_param__", "zero_out_wgrad", "no_main_grad"])
+def test_router_gating_linear_main_grad_opt_out(opt_out):
+    """Megatron-FSDP, zero_out_wgrad and plain modules keep returning the wgrad to autograd."""
+    hidden, num_experts = 128, 8
+    x = torch.randn((64, hidden), dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    weight = torch.randn(
+        (num_experts, hidden), dtype=torch.bfloat16, device="cuda", requires_grad=True
+    )
+    init = torch.zeros((num_experts, hidden), dtype=torch.float32, device="cuda")
+    if opt_out != "no_main_grad":
+        _attach_main_grad(weight, init)
+        setattr(weight, opt_out, True)
+    out = router_gating_linear(x, weight, None, torch.float32, fuse_wgrad_accumulation=True)
+    out.backward(torch.randn_like(out))
+
+    assert weight.grad is not None
+    assert weight.grad.abs().sum() > 0
+    if opt_out != "no_main_grad":
+        assert not weight.grad_added_to_main_grad
+        assert torch.equal(weight.main_grad, init)
 
 
 @pytest.mark.internal
