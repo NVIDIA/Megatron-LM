@@ -726,18 +726,17 @@ class TopKRouter(Router):
         # uneven padding, so per-token-loss scaling uses the physical valid-token count instead.
         num_valid_tokens = routing_map.sum() // self.topk if with_padding_mask else seq_length * bsz
 
-        aux_loss = (
-            switch_load_balancing_loss_func(
-                probs=scores_for_aux_loss,
-                tokens_per_expert=global_tokens_per_expert,
-                total_num_tokens=total_num_tokens,
-                topk=self.topk,
-                num_experts=self.config.num_moe_experts,
-                moe_aux_loss_coeff=seq_aux_loss_coeff,
-                fused=self.config.moe_router_aux_loss_fusion,
-                deterministic=self.config.deterministic_mode,
-            )
-            / bsz
+        # The loss is linear in its coefficient, so averaging over the batch is folded into
+        # the (Python float) coefficient instead of dividing the loss tensor by bsz.
+        aux_loss = switch_load_balancing_loss_func(
+            probs=scores_for_aux_loss,
+            tokens_per_expert=global_tokens_per_expert,
+            total_num_tokens=total_num_tokens,
+            topk=self.topk,
+            num_experts=self.config.num_moe_experts,
+            moe_aux_loss_coeff=seq_aux_loss_coeff / bsz,
+            fused=self.config.moe_router_aux_loss_fusion,
+            deterministic=self.config.deterministic_mode,
         )
 
         probs = self.attach_and_log_load_balancing_loss(
@@ -885,7 +884,9 @@ class TopKRouter(Router):
 
         layer_number = self._get_metric_layer_number()
 
-        metric_value = aux_loss / aux_loss_coeff
+        # The logged metric is aux_loss / aux_loss_coeff; the tracker applies the 1 / coeff
+        # scale in its accumulate (all-reducing first is equivalent, the scale is linear).
+        metric_value = aux_loss
         if aux_loss_logging_reduce_groups is not None:
             metric_value = metric_value.detach().clone()
             for group in aux_loss_logging_reduce_groups:
@@ -899,6 +900,7 @@ class TopKRouter(Router):
             reduce_group=reduce_group,
             avg_group=avg_group,
             needs_dp_avg=needs_dp_avg,
+            scale=1.0 / aux_loss_coeff,
         )
         if self.calculate_per_token_loss:
             # Finalize-model-grads divides by the global valid-token count. Weight

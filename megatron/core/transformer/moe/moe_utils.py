@@ -371,7 +371,17 @@ class MoEAuxLossAutoScaler(torch.autograd.Function):
                 1.0, device=aux_loss.device
             )
         aux_loss_backward_scale = MoEAuxLossAutoScaler.main_loss_backward_scale
-        scaled_aux_loss_grad = torch.ones_like(aux_loss) * aux_loss_backward_scale
+        if aux_loss_backward_scale.numel() == 1:
+            # d(aux_loss) is the scale itself: one copy (a fresh tensor, since autograd may
+            # accumulate into it) shaped like aux_loss, instead of ones_like * scale and,
+            # for a [1]-shaped scale, a sum back to aux_loss's 0-d shape.
+            scaled_aux_loss_grad = (
+                aux_loss_backward_scale.to(device=aux_loss.device, dtype=aux_loss.dtype, copy=True)
+                .reshape(())
+                .expand_as(aux_loss)
+            )
+        else:
+            scaled_aux_loss_grad = torch.ones_like(aux_loss) * aux_loss_backward_scale
         return grad_output, scaled_aux_loss_grad
 
     @staticmethod
@@ -1569,7 +1579,8 @@ class RandomSTE(torch.autograd.Function):
             torch.Tensor: The random logits.
         """
         with get_cuda_rng_tracker().fork(get_expert_parallel_rng_tracker_name()):
-            random_logits = logits.clone().normal_()
+            # Every element is overwritten, so skip the clone's copy; same layout and RNG draw.
+            random_logits = torch.empty_like(logits).normal_()
         return random_logits
 
     @staticmethod

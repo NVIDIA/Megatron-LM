@@ -11,10 +11,13 @@ from megatron.core.tensor_parallel.random import (
     get_cuda_rng_tracker,
     model_parallel_cuda_manual_seed,
 )
+from megatron.core.transformer.moe.moe_logging import MoEMetricsTracker
 from megatron.core.transformer.moe.moe_utils import (
+    MoEAuxLossAutoScaler,
     clear_aux_losses_tracker,
     get_default_pg_collection,
     get_moe_layer_wise_logging_tracker,
+    switch_load_balancing_loss_func,
 )
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -989,3 +992,59 @@ class TestPaddingMaskAuxLoss:
         finally:
             # Always cleanup model parallel
             Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("bsz", [1, 2, 3])
+def test_seq_aux_loss_batch_average_folded_into_coeff(bsz):
+    """The seq-aux loss passes coeff / bsz instead of dividing the loss by bsz."""
+    torch.manual_seed(0)
+    seq_length, num_experts, topk = 16, 6, 2
+    probs = torch.rand(seq_length, num_experts * bsz, dtype=torch.float32)
+    routing_map = torch.zeros_like(probs, dtype=torch.bool)
+    routing_map.scatter_(1, probs.topk(topk * bsz, dim=1).indices, True)
+    kwargs = dict(
+        probs=probs,
+        tokens_per_expert=routing_map.sum(dim=0),
+        total_num_tokens=seq_length,
+        topk=topk,
+        num_experts=num_experts,
+    )
+    coeff = 1e-3
+    folded = switch_load_balancing_loss_func(moe_aux_loss_coeff=coeff / bsz, **kwargs)
+    divided = switch_load_balancing_loss_func(moe_aux_loss_coeff=coeff, **kwargs) / bsz
+    torch.testing.assert_close(folded, divided, rtol=1e-6, atol=0.0)
+
+
+@pytest.mark.parametrize("scale_shape", [(), (1,)])
+@pytest.mark.parametrize("aux_dtype", [torch.float32, torch.float64])
+def test_aux_loss_auto_scaler_backward_is_the_scale(scale_shape, aux_dtype):
+    """The aux-loss gradient is the loss scale, shaped like aux_loss and not aliasing it."""
+    previous = MoEAuxLossAutoScaler.main_loss_backward_scale
+    try:
+        MoEAuxLossAutoScaler.main_loss_backward_scale = None
+        scale = torch.full(scale_shape, 0.375)
+        MoEAuxLossAutoScaler.set_loss_scale(scale)
+        weight = torch.tensor(2.0, dtype=aux_dtype, requires_grad=True)
+        aux_loss = weight * 3.0
+        activation = torch.ones(4, requires_grad=True)
+        out = MoEAuxLossAutoScaler.apply(activation, aux_loss)
+        out.sum().backward()
+
+        assert weight.grad.shape == weight.shape
+        assert weight.grad.dtype == aux_dtype
+        torch.testing.assert_close(weight.grad, torch.tensor(3.0 * 0.375, dtype=aux_dtype))
+        torch.testing.assert_close(activation.grad, torch.ones(4))
+        # The returned gradient is a fresh tensor; the shared scale is untouched.
+        assert torch.equal(MoEAuxLossAutoScaler.main_loss_backward_scale, scale)
+    finally:
+        MoEAuxLossAutoScaler.main_loss_backward_scale = previous
+
+
+def test_metrics_tracker_record_applies_scale():
+    """Logging divides by the aux-loss coefficient inside the accumulate."""
+    tracker = MoEMetricsTracker()
+    aux_loss = torch.tensor(0.25)
+    tracker.record("seq_load_balancing_loss", aux_loss, 2, 3, scale=1.0 / 0.01)
+    tracker.record("seq_load_balancing_loss", aux_loss, 2, 3, scale=1.0 / 0.01)
+    values = tracker.metrics["seq_load_balancing_loss"].values
+    torch.testing.assert_close(values, torch.tensor([0.0, 2 * 0.25 / 0.01, 0.0]))
