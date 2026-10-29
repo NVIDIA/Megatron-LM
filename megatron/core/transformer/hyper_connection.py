@@ -521,9 +521,17 @@ class HyperConnectionModule(MegatronModule):
             h_res: [s, b, n, n] - residual mixing matrix (doubly stochastic)
         """
         s, b, _ = x.shape
+        # The mixing weights are bounded (sigmoid outputs / doubly stochastic
+        # matrix), so after the FP32 computation they are safe to apply to the
+        # streams in the activation dtype unless FP32 mappings are requested
+        # (mhc_keep_mappings_in_fp32 is rejected on the fused path).
+        dtype = torch.float32 if self.config.mhc_keep_mappings_in_fp32 else x.dtype
 
         if self._proj_rms_compute_h_op is not None:
-            # Fused path: proj_rms + compute_h in one kernel launch sequence
+            # Fused path: proj_rms + compute_h in one kernel launch sequence.
+            # The fused kernels round their fp32 results straight to the
+            # activation dtype (bit-identical to a cast), so the `.to(dtype)`
+            # below is a no-op and no cast kernels run in forward or backward.
             x_2d = x.reshape(s * b, self.n * self.hidden_size)
             # The fused kernel reads mapping_proj.weight without calling mapping_proj.
             ensure_params_ready([self.mapping_proj.weight])
@@ -538,10 +546,14 @@ class HyperConnectionModule(MegatronModule):
                     self.n,
                     self.norm_eps,
                     self.compute_h_eps,
+                    out_dtype=dtype,
                 )
             h_pre = h_pre.view(s, b, self.n)
             h_post = h_post.view(s, b, self.n)
             h_res = h_res.view(s, b, self.n, self.n)
+            h_res = self._sinkhorn_op(
+                h_res, self.sinkhorn_iterations, self.sinkhorn_eps, out_dtype=dtype
+            )  # [s, b, n, n]
         else:
             # Native path: separate proj_rms + _compute_h
             with torch.cuda.nvtx.range("HyperConnection::projection_and_get_norm"):
@@ -549,12 +561,10 @@ class HyperConnectionModule(MegatronModule):
             with torch.cuda.nvtx.range("HyperConnection::compute_h"):
                 h_pre, h_post, h_res = self._compute_h(proj, r)
             h_res = h_res.view(s, b, self.n, self.n)
+            h_res = self._sinkhorn_op(
+                h_res, self.sinkhorn_iterations, self.sinkhorn_eps
+            )  # [s, b, n, n]
 
-        h_res = self._sinkhorn_op(
-            h_res, self.sinkhorn_iterations, self.sinkhorn_eps
-        )  # [s, b, n, n]
-
-        dtype = torch.float32 if self.config.mhc_keep_mappings_in_fp32 else x.dtype
         return h_pre.to(dtype), h_post.to(dtype), h_res.to(dtype)
 
     # dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)

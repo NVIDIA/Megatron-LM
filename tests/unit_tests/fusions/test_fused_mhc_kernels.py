@@ -1692,6 +1692,80 @@ class TestFusedProjRmsComputeHKeepFp32:
             assert torch.isfinite(t).all()
 
 
+def _skip_unless_backend(backend: str) -> None:
+    if backend == "triton" and not is_triton_available():
+        pytest.skip("Triton mHC backend unavailable")
+    if backend == "cutile" and not is_cutile_available():
+        pytest.skip("cuTile mHC backend unavailable")
+
+
+class TestMappingOutputDtype:
+    """The mapping kernels emit activation-dtype outputs bit-identical to a cast.
+
+    ``compute_mappings`` used to cast the fp32 h_pre/h_post/h_res to the
+    activation dtype with three separate kernels (plus three cast-backward
+    kernels). The kernels now round their fp32 results straight to
+    ``out_dtype``; forward outputs and every gradient must stay bit-identical.
+    """
+
+    @pytest.mark.parametrize("backend", ["triton", "cutile", "native"])
+    def test_sinkhorn_out_dtype_is_bitwise_cast(self, backend):
+        from megatron.core.fusions.fused_mhc_kernels import fused_sinkhorn
+
+        _skip_unless_backend(backend)
+        _info()
+        iters, eps = 20, 1e-6
+        logits = torch.randn(16, 2, 4, 4, device=DEVICE, dtype=torch.float32)
+        grad_out = torch.randn(16, 2, 4, 4, device=DEVICE, dtype=torch.bfloat16)
+
+        ref_in = logits.clone().requires_grad_(True)
+        ref_out = fused_sinkhorn(ref_in, iters, eps, backend=backend).to(torch.bfloat16)
+        ref_out.backward(grad_out)
+
+        test_in = logits.clone().requires_grad_(True)
+        test_out = fused_sinkhorn(test_in, iters, eps, backend=backend, out_dtype=torch.bfloat16)
+        test_out.backward(grad_out)
+
+        assert test_out.dtype == torch.bfloat16
+        assert test_in.grad.dtype == torch.float32
+        assert torch.equal(test_out, ref_out)
+        assert torch.equal(test_in.grad, ref_in.grad)
+
+    @pytest.mark.parametrize("backend", ["cutile", "native"])
+    @pytest.mark.parametrize("M,n,hidden", [(256, 4, 1024), (128, 4, 4096)])
+    def test_proj_rms_compute_h_out_dtype_is_bitwise_cast(self, backend, M, n, hidden):
+        from megatron.core.fusions.fused_mhc_kernels import fused_proj_rms_compute_h
+
+        _skip_unless_backend(backend)
+        _info()
+        K, N = n * hidden, n * n + 2 * n
+        eps = compute_h_eps = 1e-6
+        x = torch.randn(M, K, device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn(N, K, device=DEVICE, dtype=torch.float32) / math.sqrt(K)
+        scalars = [torch.full((1,), 0.1, device=DEVICE, dtype=torch.float32) for _ in range(3)]
+        bias = torch.randn(N, device=DEVICE, dtype=torch.float32) * 0.1
+        g_pre = torch.randn(M, n, device=DEVICE, dtype=torch.bfloat16)
+        g_post = torch.randn(M, n, device=DEVICE, dtype=torch.bfloat16)
+        g_res = torch.randn(M, n * n, device=DEVICE, dtype=torch.float32)
+
+        def run(out_dtype):
+            leaves = [t.clone().requires_grad_(True) for t in (x, w, *scalars, bias)]
+            h_pre, h_post, h_res, _ = fused_proj_rms_compute_h(
+                *leaves, n, eps, compute_h_eps, backend=backend, out_dtype=out_dtype
+            )
+            if out_dtype is None:
+                h_pre, h_post = h_pre.to(torch.bfloat16), h_post.to(torch.bfloat16)
+            torch.autograd.backward([h_pre, h_post, h_res], [g_pre, g_post, g_res])
+            return (h_pre, h_post, h_res), tuple(leaf.grad for leaf in leaves)
+
+        (ref_outs, ref_grads), (test_outs, test_grads) = run(None), run(torch.bfloat16)
+        assert test_outs[0].dtype == test_outs[1].dtype == torch.bfloat16
+        assert test_outs[2].dtype == torch.float32
+        for ref, test in zip(ref_outs + ref_grads, test_outs + test_grads):
+            assert test.dtype == ref.dtype
+            assert torch.equal(test, ref)
+
+
 class TestCutileHAggregateBackwardReduction:
     """Regression: h_aggregate backward is the only other cuTile-only op.
 

@@ -388,13 +388,19 @@ if _TRITON_AVAILABLE:
         tl.store(grad_inp_ptr + mat_ptrs, grad.to(grad_inp_ptr.dtype.element_ty))
 
     def _triton_sinkhorn_fwd(
-        input_logits: Tensor, num_iterations: int, eps: float = 1e-6
+        input_logits: Tensor,
+        num_iterations: int,
+        eps: float = 1e-6,
+        out_dtype: Optional[torch.dtype] = None,
     ) -> Tuple[Tensor, Tensor]:
         original_shape = input_logits.shape
         hc = original_shape[-1]
         N_batch = input_logits.numel() // (hc * hc)
         dev = input_logits.device
-        out = torch.empty(N_batch, hc, hc, dtype=input_logits.dtype, device=dev)
+        # The kernel iterates in fp32 and rounds once on the store, so emitting
+        # ``out_dtype`` directly is bit-identical to ``out.to(out_dtype)``.
+        out_dtype = input_logits.dtype if out_dtype is None else out_dtype
+        out = torch.empty(N_batch, hc, hc, dtype=out_dtype, device=dev)
         M_init = torch.empty(N_batch, hc, hc, dtype=input_logits.dtype, device=dev)
         inp = input_logits.contiguous().view(N_batch, hc, hc)
         _triton_sinkhorn_fwd_kernel[(N_batch,)](inp, out, M_init, N_batch, eps, hc, num_iterations)
@@ -407,7 +413,9 @@ if _TRITON_AVAILABLE:
         hc = original_shape[-1]
         N_batch = grad_output.numel() // (hc * hc)
         dev = grad_output.device
-        grad_input = torch.empty(N_batch, hc, hc, dtype=grad_output.dtype, device=dev)
+        # The input gradient follows the logits (M_init) dtype, not the output
+        # dtype: the forward may emit a lower-precision output.
+        grad_input = torch.empty(N_batch, hc, hc, dtype=M_init.dtype, device=dev)
         go = grad_output.contiguous().view(N_batch, hc, hc)
         mi = M_init.contiguous().view(N_batch, hc, hc)
         ws_M = torch.empty(N_batch * 2 * num_iterations * hc * hc, dtype=torch.float32, device=dev)
@@ -422,9 +430,15 @@ if _TRITON_AVAILABLE:
         """Autograd wrapper for Triton fused Sinkhorn."""
 
         @staticmethod
-        def forward(ctx, input_logits: Tensor, num_iterations: int, eps: float = 1e-6):
+        def forward(
+            ctx,
+            input_logits: Tensor,
+            num_iterations: int,
+            eps: float = 1e-6,
+            out_dtype: Optional[torch.dtype] = None,
+        ):
             """Run Triton Sinkhorn forward and save initial matrix for backward."""
-            out, M_init = _triton_sinkhorn_fwd(input_logits, num_iterations, eps)
+            out, M_init = _triton_sinkhorn_fwd(input_logits, num_iterations, eps, out_dtype)
             ctx.save_for_backward(M_init)
             ctx.num_iterations = num_iterations
             ctx.eps = eps
@@ -435,13 +449,21 @@ if _TRITON_AVAILABLE:
             """Run Triton Sinkhorn backward."""
             (M_init,) = ctx.saved_tensors
             grad_input = _triton_sinkhorn_bwd(grad_output, M_init, ctx.num_iterations, ctx.eps)
-            return grad_input, None, None
+            return grad_input, None, None, None
 
     def triton_fused_sinkhorn(
-        input_logits: Tensor, num_iterations: int, eps: float = 1e-6
+        input_logits: Tensor,
+        num_iterations: int,
+        eps: float = 1e-6,
+        out_dtype: Optional[torch.dtype] = None,
     ) -> Tensor:
-        """Apply Triton fused Sinkhorn with autograd support."""
-        return TritonFusedSinkhorn.apply(input_logits, num_iterations, eps)
+        """Apply Triton fused Sinkhorn with autograd support.
+
+        ``out_dtype`` (default: the input dtype) only changes the dtype of the
+        returned matrix; the iterations run in fp32 and the input gradient keeps
+        the input dtype.
+        """
+        return TritonFusedSinkhorn.apply(input_logits, num_iterations, eps, out_dtype)
 
     # ============================================================================
     # H_aggregate forward
@@ -994,14 +1016,19 @@ if _CUTILE_AVAILABLE:
     _sinkhorn_bwd_best_cfg: dict = {}
 
     def _cutile_sinkhorn_fwd(
-        input_logits: Tensor, num_iterations: int, eps: float = 1e-6
+        input_logits: Tensor,
+        num_iterations: int,
+        eps: float = 1e-6,
+        out_dtype: Optional[torch.dtype] = None,
     ) -> Tuple[Tensor, Tensor]:
         original_shape = input_logits.shape
         hc = original_shape[-1]
         N_batch = input_logits.numel() // (hc * hc)
         dev = input_logits.device
         stream = torch.cuda.current_stream()
-        out = torch.empty(N_batch, hc, hc, dtype=input_logits.dtype, device=dev)
+        # Iterations run in fp32 and round once on the store (see the Triton path).
+        out_dtype = input_logits.dtype if out_dtype is None else out_dtype
+        out = torch.empty(N_batch, hc, hc, dtype=out_dtype, device=dev)
         M_init = torch.empty(N_batch, hc, hc, dtype=input_logits.dtype, device=dev)
         inp = input_logits.view(N_batch, hc, hc)
 
@@ -1048,7 +1075,8 @@ if _CUTILE_AVAILABLE:
         N_batch = grad_output.numel() // (hc * hc)
         dev = grad_output.device
         stream = torch.cuda.current_stream()
-        grad_input = torch.empty(N_batch, hc, hc, dtype=grad_output.dtype, device=dev)
+        # Follow the logits dtype; the forward output may be lower precision.
+        grad_input = torch.empty(N_batch, hc, hc, dtype=M_init.dtype, device=dev)
         go = grad_output.view(N_batch, hc, hc)
         mi = M_init.view(N_batch, hc, hc)
 
@@ -1575,6 +1603,8 @@ if _CUTILE_AVAILABLE:
         H_RES,
         R,
         PROJ_OUT,
+        H_PRE_LP,
+        H_POST_LP,
         M: int,
         N: int,
         K: int,
@@ -1584,12 +1614,16 @@ if _CUTILE_AVAILABLE:
         TILE_SIZE_M: ConstInt,
         TILE_SIZE_N: ConstInt,
         SPLIT_K: ConstInt,
+        STORE_LP: ConstInt,
     ):
         """Reduce split-K partial proj/norm, compute r, and apply compute_h activations.
 
         Grid: (ceil(M / TILE_SIZE_M),).
         TILE_SIZE_N = next_power_of_2(N) so one tile covers the full N dimension.
         Alpha_{pre,post,res} are [1] tensors (scalar parameters).
+        When STORE_LP is set, h_pre/h_post are also stored in H_PRE_LP/H_POST_LP
+        (the activation dtype). Both stores round the same fp32 value once, so
+        the low-precision copy is bit-identical to casting H_PRE/H_POST.
         """
         bid_m = ct.bid(0)
         num_bid_m = ct.cdiv(M, TILE_SIZE_M)
@@ -1643,6 +1677,9 @@ if _CUTILE_AVAILABLE:
 
         ct.store(H_PRE, index=(bid_m, 0), tile=h_pre.astype(H_PRE.dtype))
         ct.store(H_POST, index=(bid_m, 0), tile=h_post.astype(H_POST.dtype))
+        if STORE_LP:
+            ct.store(H_PRE_LP, index=(bid_m, 0), tile=h_pre.astype(H_PRE_LP.dtype))
+            ct.store(H_POST_LP, index=(bid_m, 0), tile=h_post.astype(H_POST_LP.dtype))
 
         for res_chunk in ct.static_iter(range(n)):
             res_accum = ct.full((TILE_SIZE_M, n), 0.0, dtype=ct.float32)
@@ -1742,7 +1779,8 @@ if _CUTILE_AVAILABLE:
         tile_n: int,
         split_k: int,
         out_dtype: torch.dtype,
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        lp_dtype: Optional[torch.dtype] = None,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
         """Launch reduce split-K + compute_h kernel.
 
         Returns:
@@ -1751,6 +1789,8 @@ if _CUTILE_AVAILABLE:
             h_res: [M, n*n] residual logits
             r: [M, 1]  r = norm / sqrt(K)
             proj_reduced: [M, N] reduced projection (for backward)
+            h_pre_lp: [M, n] h_pre in ``lp_dtype``, or None when not requested
+            h_post_lp: [M, n] h_post in ``lp_dtype``, or None when not requested
         """
         dev = proj_acc.device
         stream = torch.cuda.current_stream()
@@ -1765,6 +1805,14 @@ if _CUTILE_AVAILABLE:
         h_res_out = torch.empty(M, N - 2 * n, dtype=out_dtype, device=dev)
         r_out = torch.empty(M, 1, dtype=out_dtype, device=dev)
         proj_out = torch.empty(M, N, dtype=proj_acc.dtype, device=dev)
+        # Optional activation-dtype copies of h_pre/h_post, written by the same
+        # kernel so the caller does not launch separate cast kernels.
+        store_lp = lp_dtype is not None and lp_dtype != out_dtype
+        if store_lp:
+            h_pre_lp = torch.empty(M, n, dtype=lp_dtype, device=dev)
+            h_post_lp = torch.empty(M, n, dtype=lp_dtype, device=dev)
+        else:
+            h_pre_lp = h_post_lp = None
 
         default_tm = _default_reduce_compute_h_tile_m(M)
         cache_key = (M, N, K, n, split_k)
@@ -1783,6 +1831,9 @@ if _CUTILE_AVAILABLE:
                 h_res_out,
                 r_out,
                 proj_out,
+                # Unused placeholders when the low-precision copies are off.
+                h_pre_lp if store_lp else h_pre_out,
+                h_post_lp if store_lp else h_post_out,
                 M,
                 N,
                 K,
@@ -1792,6 +1843,7 @@ if _CUTILE_AVAILABLE:
                 tm,
                 tile_n,
                 split_k,
+                int(store_lp),
             )
 
         if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
@@ -1814,7 +1866,7 @@ if _CUTILE_AVAILABLE:
                 stream, (math.ceil(M / best_tm),), _ct_reduce_compute_h_kernel, _make_args(best_tm)
             )
 
-        return h_pre_out, h_post_out, h_res_out, r_out, proj_out
+        return h_pre_out, h_post_out, h_res_out, r_out, proj_out, h_pre_lp, h_post_lp
 
     # -- Combined proj_rms + compute_h forward --------------------------------
 
@@ -1828,7 +1880,8 @@ if _CUTILE_AVAILABLE:
         n: int,
         eps: float,
         compute_h_eps: float,
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        lp_dtype: Optional[torch.dtype] = None,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
         """Fused proj_rms + compute_h forward.
 
         Launches the existing _ct_proj_rms_fwd_kernel (split-K matmul + partial norm),
@@ -1840,6 +1893,8 @@ if _CUTILE_AVAILABLE:
             h_res: [M, n*n] residual logits
             r: [M, 1] r = norm / sqrt(K)
             proj_reduced: [M, N] reduced projection (for backward)
+            h_pre_lp: [M, n] h_pre in ``lp_dtype`` (None unless requested and different)
+            h_post_lp: [M, n] h_post in ``lp_dtype`` (None unless requested and different)
         """
         M, K = x.shape
         N = weight.shape[0]
@@ -1966,7 +2021,7 @@ if _CUTILE_AVAILABLE:
                 )
 
         # Launch reduce + compute_h kernel
-        h_pre, h_post, h_res, r, proj_reduced = _cutile_reduce_compute_h(
+        return _cutile_reduce_compute_h(
             proj_acc,
             norm_acc,
             bias,
@@ -1983,8 +2038,8 @@ if _CUTILE_AVAILABLE:
             TILE_N,
             split_k,
             torch.promote_types(x.dtype, weight.dtype),
+            lp_dtype,
         )
-        return h_pre, h_post, h_res, r, proj_reduced
 
     # -- Fused compute_h + proj_rms backward kernels ----------------------------
 
@@ -2893,9 +2948,15 @@ if _CUTILE_AVAILABLE:
         """cuTile Sinkhorn-Knopp projection fallback."""
 
         @staticmethod
-        def forward(ctx, input_logits: Tensor, num_iterations: int, eps: float = 1e-6):
+        def forward(
+            ctx,
+            input_logits: Tensor,
+            num_iterations: int,
+            eps: float = 1e-6,
+            out_dtype: Optional[torch.dtype] = None,
+        ):
             """Run cuTile Sinkhorn forward and save initial matrix for backward."""
-            output, M_init = _cutile_sinkhorn_fwd(input_logits, num_iterations, eps)
+            output, M_init = _cutile_sinkhorn_fwd(input_logits, num_iterations, eps, out_dtype)
             ctx.save_for_backward(M_init)
             ctx.num_iterations = num_iterations
             ctx.eps = eps
@@ -2906,7 +2967,7 @@ if _CUTILE_AVAILABLE:
             """Run cuTile Sinkhorn backward."""
             (M_init,) = ctx.saved_tensors
             grad_input = _cutile_sinkhorn_bwd(grad_output, M_init, ctx.num_iterations, ctx.eps)
-            return grad_input, None, None
+            return grad_input, None, None, None
 
     class CutileHAggregate(torch.autograd.Function):
         """cuTile n-stream weighted aggregation."""
@@ -2939,10 +3000,27 @@ if _CUTILE_AVAILABLE:
             n: int,
             eps: float = 1e-6,
             compute_h_eps: float = 1e-6,
+            out_dtype: Optional[torch.dtype] = None,
         ):
-            """Run fused cuTile projection, RMS normalization, and compute_h forward."""
-            h_pre, h_post, h_res, r, proj_reduced = _cutile_proj_rms_compute_h_fwd(
-                x, weight, bias, alpha_pre, alpha_post, alpha_res, n, eps, compute_h_eps
+            """Run fused cuTile projection, RMS normalization, and compute_h forward.
+
+            ``out_dtype`` selects the dtype of the returned h_pre/h_post. The
+            full-precision values are still saved for backward, which needs
+            them for the sigmoid derivatives.
+            """
+            h_pre, h_post, h_res, r, proj_reduced, h_pre_lp, h_post_lp = (
+                _cutile_proj_rms_compute_h_fwd(
+                    x,
+                    weight,
+                    bias,
+                    alpha_pre,
+                    alpha_post,
+                    alpha_res,
+                    n,
+                    eps,
+                    compute_h_eps,
+                    lp_dtype=out_dtype,
+                )
             )
             ctx.save_for_backward(
                 x,
@@ -2960,6 +3038,10 @@ if _CUTILE_AVAILABLE:
             ctx.n = n
             ctx.eps = eps
             ctx.compute_h_eps = compute_h_eps
+            if h_pre_lp is not None:
+                # The backward kernel upcasts the incoming h_pre/h_post grads to
+                # fp32 on load, so low-precision grads need no cast node either.
+                return h_pre_lp, h_post_lp, h_res, r
             return h_pre, h_post, h_res, r
 
         @staticmethod
@@ -3002,7 +3084,18 @@ if _CUTILE_AVAILABLE:
                 )
             )
 
-            return (grad_x, grad_weight, grad_ap, grad_apo, grad_ar, grad_bias, None, None, None)
+            return (
+                grad_x,
+                grad_weight,
+                grad_ap,
+                grad_apo,
+                grad_ar,
+                grad_bias,
+                None,
+                None,
+                None,
+                None,
+            )
 
 
 class FusedHAggregate(torch.autograd.Function):
@@ -3125,16 +3218,30 @@ class FusedHPostBDA(torch.autograd.Function):
 
 
 def fused_sinkhorn(
-    input_logits: Tensor, num_iterations: int, eps: float = 1e-6, *, backend: MHCBackend = "auto"
+    input_logits: Tensor,
+    num_iterations: int,
+    eps: float = 1e-6,
+    *,
+    backend: MHCBackend = "auto",
+    out_dtype: Optional[torch.dtype] = None,
 ) -> Tensor:
-    """Project logits according to the configured backend policy."""
+    """Project logits according to the configured backend policy.
+
+    Args:
+        out_dtype: Optional dtype of the returned matrix (default: the logits
+            dtype). The accelerated kernels emit it directly from their fp32
+            iterations, which is bit-identical to casting the full-precision
+            result, and skip a separate cast kernel in forward and backward.
+            The input gradient keeps the logits dtype either way.
+    """
     _validate_mhc_backend(backend)
     triton_sinkhorn = _get_triton_sinkhorn(backend)
     if triton_sinkhorn is not None:
-        return triton_sinkhorn(input_logits, num_iterations, eps)
+        return triton_sinkhorn(input_logits, num_iterations, eps, out_dtype)
     if _backend_uses_cutile(backend):
-        return CutileSinkhornKnopp.apply(input_logits, num_iterations, eps)
-    return native_sinkhorn(input_logits, num_iterations, eps)
+        return CutileSinkhornKnopp.apply(input_logits, num_iterations, eps, out_dtype)
+    output = native_sinkhorn(input_logits, num_iterations, eps)
+    return output if out_dtype is None else output.to(out_dtype)
 
 
 def fused_h_aggregate(x: Tensor, h_pre: Tensor, *, backend: MHCBackend = "auto") -> Tensor:
@@ -3185,13 +3292,26 @@ def fused_proj_rms_compute_h(
     compute_h_eps: float = 1e-6,
     *,
     backend: MHCBackend = "auto",
+    out_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Compute projection, RMS norm, and H outputs using the backend policy."""
+    """Compute projection, RMS norm, and H outputs using the backend policy.
+
+    Args:
+        out_dtype: Optional dtype for the returned ``h_pre``/``h_post`` (default:
+            the promoted input/parameter dtype). The cuTile kernel emits both
+            precisions from one fp32 value, which is bit-identical to casting
+            the full-precision outputs, and saves the cast kernels in forward
+            and backward. ``h_res`` (pre-Sinkhorn logits) and ``r`` keep full
+            precision.
+    """
     _validate_mhc_backend(backend)
     if _backend_uses_cutile(backend):
         return CutileProjRmsComputeH.apply(
-            x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
+            x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps, out_dtype
         )
-    return _torch_proj_rms_compute_h(
+    h_pre, h_post, h_res, r = _torch_proj_rms_compute_h(
         x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
     )
+    if out_dtype is not None:
+        h_pre, h_post = h_pre.to(out_dtype), h_post.to(out_dtype)
+    return h_pre, h_post, h_res, r
