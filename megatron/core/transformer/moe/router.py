@@ -11,7 +11,6 @@ import torch
 from megatron.core.inference.moe.sigmoid_topk import HAVE_TRITON as HAVE_SIGMOID_TOPK_KERNEL
 from megatron.core.inference.moe.sigmoid_topk import is_sigmoid_topk_supported, sigmoid_topk_routing
 from megatron.core.inference.utils import InferenceMode
-from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
 from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
@@ -246,6 +245,15 @@ class TopKRouter(Router):
             )
         else:
             self.local_tokens_per_expert = None
+        # One-element count source that _apply_expert_bias broadcasts over the routed slots.
+        # Created here rather than on first use, so that it is never allocated (and filled)
+        # inside a CUDA graph capture. A plain attribute, not a buffer: graph capture snapshots
+        # and restores module buffers positionally.
+        self._expert_count_one: Optional[torch.Tensor] = (
+            torch.ones(1, dtype=torch.int64, device=torch.cuda.current_device())
+            if self.enable_expert_bias
+            else None
+        )
 
         if self.enable_expert_bias or (
             self.routing_type == "quantile_balancing" and self.qb_estimation_scope == "global_batch"
@@ -1021,45 +1029,67 @@ class TopKRouter(Router):
         else:
             return input
 
-    @jit_fuser
     def _apply_expert_bias(
-        self, routing_map: torch.Tensor, padding_mask: Optional[torch.Tensor] = None
+        self,
+        routing_map: torch.Tensor,
+        padding_mask: Optional[torch.Tensor] = None,
+        all_routes_valid: bool = False,
     ):
         """
         Update expert bias and tokens_per_expert
         Prevent extra local tokens accumulation on evaluation or activation recomputation
+
+        Runs eagerly: a handful of small fixed-shape ops, which Dynamo used to split around
+        the ``torch.no_grad()`` block anyway. Dense top-k indices are counted with a single
+        ``index_add_``; integer accumulation is exact, so no deterministic variant is needed
+        (``index_add_`` itself switches to its deterministic kernel when requested).
+
+        Args:
+            routing_map (torch.Tensor): Bool ``[num_tokens, num_experts]`` map or dense
+                ``[num_tokens, topk]`` expert indices.
+            padding_mask (torch.Tensor, optional): ``True`` marks padding tokens.
+            all_routes_valid (bool): The caller guarantees that dense indices contain no
+                invalid (-1) route, as for the TE fused top-k output without token dropping.
+                Without a padding mask every slot then counts once.
         """
-        if self.enable_expert_bias and torch.is_grad_enabled():
-            with torch.no_grad():
-                use_dense_indices = routing_map.dtype != torch.bool
+        if not (self.enable_expert_bias and torch.is_grad_enabled()):
+            return
+        with torch.no_grad():
+            use_dense_indices = routing_map.dtype != torch.bool
+            if padding_mask is not None:
+                flat_mask = padding_mask.reshape(-1)
+                assert (
+                    flat_mask.shape[0] == routing_map.shape[0]
+                ), f"padding_mask flat {flat_mask.shape} vs routing_map {routing_map.shape}"
+                if not use_dense_indices:
+                    routing_map = routing_map & (~flat_mask).unsqueeze(-1)
+            if not use_dense_indices:
+                self.local_tokens_per_expert += routing_map.sum(dim=0)
+                return
+
+            # Fixed-shape counting: keep every [num_tokens, topk] slot instead of filtering
+            # rows, which would be a data-dependent shape (nonzero + host sync) inside the
+            # moe_router CUDA graph scope. index_add_ takes int32 or int64 indices.
+            expert_indices = routing_map.reshape(-1)
+            if expert_indices.dtype not in (torch.int32, torch.int64):
+                expert_indices = expert_indices.to(torch.int32)
+            if padding_mask is None and all_routes_valid:
+                # Every slot counts once: broadcast a single cached one instead of building
+                # per-slot weights.
+                counts = self.local_tokens_per_expert
+                one = getattr(self, "_expert_count_one", None)
+                if one is None or one.device != counts.device or one.dtype != counts.dtype:
+                    one = torch.ones(1, dtype=counts.dtype, device=counts.device)
+                    self._expert_count_one = one
+                token_counts = one.expand(expert_indices.shape[0])
+            else:
+                # Padding tokens and invalid (-1) routes get a zero weight.
+                valid = routing_map >= 0
                 if padding_mask is not None:
-                    flat_mask = padding_mask.reshape(-1)
-                    assert (
-                        flat_mask.shape[0] == routing_map.shape[0]
-                    ), f"padding_mask flat {flat_mask.shape} vs routing_map {routing_map.shape}"
-                    if not use_dense_indices:
-                        routing_map = routing_map & (~flat_mask).unsqueeze(-1)
-                if use_dense_indices:
-                    # Fixed-shape counting: keep every [num_tokens, topk] slot and give padding
-                    # tokens and invalid (-1) routes a zero weight instead of filtering rows,
-                    # which would be a data-dependent shape (nonzero + host sync) inside this
-                    # compiled function and inside the moe_router CUDA graph scope.
-                    expert_indices = routing_map.reshape(-1).to(torch.long)
-                    token_counts = torch.ones_like(
-                        expert_indices, dtype=self.local_tokens_per_expert.dtype
-                    )
-                    if padding_mask is not None:
-                        valid = (~flat_mask).unsqueeze(-1).expand(-1, routing_map.shape[-1])
-                        token_counts = token_counts * valid.reshape(-1).to(token_counts.dtype)
-                    invalid_routes = expert_indices < 0
-                    expert_indices = expert_indices.masked_fill(invalid_routes, 0)
-                    token_counts = token_counts.masked_fill(invalid_routes, 0)
-                    if torch.are_deterministic_algorithms_enabled():
-                        self.local_tokens_per_expert.index_add_(0, expert_indices, token_counts)
-                    else:
-                        self.local_tokens_per_expert.scatter_add_(0, expert_indices, token_counts)
-                else:
-                    self.local_tokens_per_expert += routing_map.sum(dim=0)
+                    valid = valid & (~flat_mask).unsqueeze(-1)
+                token_counts = valid.reshape(-1).to(self.local_tokens_per_expert.dtype)
+                expert_indices = expert_indices.clamp(min=0)
+            self.local_tokens_per_expert.index_add_(0, expert_indices, token_counts)
 
     def _hash_routing(
         self, logits: torch.Tensor, input_ids: torch.Tensor, dense_output: bool = False
@@ -1089,16 +1119,17 @@ class TopKRouter(Router):
             f"input_ids contains {flat_ids.numel()} tokens, but router logits contain "
             f"{logits.shape[0]}."
         )
-        # Token IDs address the real tokenizer vocabulary; reject out-of-range IDs,
-        # including negative IDs, without clamping them to another token's experts.
-        default_top_indices = self.tid2eid.index_select(0, flat_ids).long()
         if (
             self.config.moe_router_force_load_balancing
             or self.config.moe_router_force_biased is not None
         ):
             # Benchmark forcing must override the fixed table, just as it overrides
-            # learned top-k routing.
+            # learned top-k routing. The table lookup would be discarded, so skip it.
             default_top_indices = torch.topk(logits, k=self.topk, dim=1).indices
+        else:
+            # Token IDs address the real tokenizer vocabulary; reject out-of-range IDs,
+            # including negative IDs, without clamping them to another token's experts.
+            default_top_indices = self.tid2eid.index_select(0, flat_ids).long()
 
         def _compute_hash_topk(scores, topk, num_groups=None, group_topk=None):
             del topk, num_groups, group_topk
@@ -1183,6 +1214,7 @@ class TopKRouter(Router):
                 "Hash routing requires a layer number. Construct the router through MoELayer "
                 "or call set_layer_number() before routing."
             )
+        fused_dense_routes = False
         if self.is_hash_layer:
             assert input_ids is not None, (
                 "input_ids is required for hash-based routing. Pass token IDs through "
@@ -1227,6 +1259,8 @@ class TopKRouter(Router):
             if self.config.moe_virtual_expert_load_balance and fused:
                 # TE returns compact IDs but full-width probabilities; normalize the pair.
                 probs = probs.gather(1, routing_map)
+            # The TE fused top-k kernel writes a valid expert ID into every slot.
+            fused_dense_routes = dense_output and fused and self.router_replay is None
 
         # Apply token dropping to probs and routing_map.
         if self.config.moe_expert_capacity_factor is not None:
@@ -1321,7 +1355,11 @@ class TopKRouter(Router):
                 )
 
         # Optionally apply expert bias
-        self._apply_expert_bias(routing_map, padding_mask=padding_mask)
+        self._apply_expert_bias(
+            routing_map,
+            padding_mask=padding_mask,
+            all_routes_valid=fused_dense_routes and self.config.moe_expert_capacity_factor is None,
+        )
 
         return probs, routing_map
 

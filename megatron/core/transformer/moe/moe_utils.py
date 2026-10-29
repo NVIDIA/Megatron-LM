@@ -311,15 +311,20 @@ def get_tokens_per_expert_and_token_count(
     local_tokens_per_expert = routing_map.sum(dim=0)
     reduce_groups = reduce_group if isinstance(reduce_group, tuple) else (reduce_group,)
 
-    # The reduction all-reduces contiguous tensors in place; reduce a copy so
-    # local_tokens_per_expert keeps this rank's counts for local_num_tokens below.
-    global_tokens_per_expert = local_tokens_per_expert.clone()
     reduce_world_size = 1
-    for group in reduce_groups:
-        global_tokens_per_expert = reduce_from_tensor_model_parallel_region(
-            global_tokens_per_expert, group
-        )
-        reduce_world_size *= group.size()
+    if all(group is not None and group.size() == 1 for group in reduce_groups):
+        # Every reduction is the identity, so the global counts are the local ones. Neither
+        # tensor is modified in place afterwards, so they can share storage.
+        global_tokens_per_expert = local_tokens_per_expert
+    else:
+        # The reduction all-reduces contiguous tensors in place; reduce a copy so
+        # local_tokens_per_expert keeps this rank's counts for local_num_tokens below.
+        global_tokens_per_expert = local_tokens_per_expert.clone()
+        for group in reduce_groups:
+            global_tokens_per_expert = reduce_from_tensor_model_parallel_region(
+                global_tokens_per_expert, group
+            )
+            reduce_world_size *= group.size()
 
     if with_padding_mask:
         local_num_tokens = local_tokens_per_expert.sum() // topk

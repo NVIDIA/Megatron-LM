@@ -164,12 +164,71 @@ def test_expert_bias_dense_counts_match_bool_path(padding, deterministic):
     assert torch.equal(count(bool_map), expected)
 
 
+@pytest.mark.parametrize("index_dtype", [torch.int16, torch.int32, torch.int64])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_expert_bias_all_valid_dense_counts_accumulate(index_dtype, deterministic):
+    """The all-valid fast path (one broadcast count, one index_add_) matches bincount and
+    accumulates across micro-batches like the general path."""
+    torch.manual_seed(0)
+    num_tokens, num_experts, topk, num_microbatches = 64, 12, 3, 3
+    router = SimpleNamespace(
+        enable_expert_bias=True, local_tokens_per_expert=torch.zeros(num_experts, dtype=torch.int64)
+    )
+    reference = torch.zeros(num_experts, dtype=torch.int64)
+    general = SimpleNamespace(
+        enable_expert_bias=True, local_tokens_per_expert=torch.zeros(num_experts, dtype=torch.int64)
+    )
+    prev = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(deterministic)
+    try:
+        for _ in range(num_microbatches):
+            indices = torch.stack(
+                [torch.randperm(num_experts)[:topk] for _ in range(num_tokens)]
+            ).to(index_dtype)
+            TopKRouter._apply_expert_bias(router, indices, all_routes_valid=True)
+            TopKRouter._apply_expert_bias(general, indices)
+            reference += torch.bincount(indices.reshape(-1).long(), minlength=num_experts)
+    finally:
+        torch.use_deterministic_algorithms(prev)
+
+    assert torch.equal(router.local_tokens_per_expert, reference)
+    assert torch.equal(general.local_tokens_per_expert, reference)
+
+
+def test_expert_bias_counts_skip_outside_grad_mode():
+    """No accumulation in eval or under no-grad (activation recompute's first pass)."""
+    router = SimpleNamespace(
+        enable_expert_bias=True, local_tokens_per_expert=torch.zeros(4, dtype=torch.int64)
+    )
+    with torch.no_grad():
+        TopKRouter._apply_expert_bias(router, torch.tensor([[0, 1], [2, 3]]), all_routes_valid=True)
+    assert torch.equal(router.local_tokens_per_expert, torch.zeros(4, dtype=torch.int64))
+
+
 class _ProcessGroup:
     def __init__(self, size):
         self._size = size
 
     def size(self):
         return self._size
+
+
+@pytest.mark.parametrize("with_padding_mask", [False, True])
+def test_tokens_per_expert_without_reduction_reuses_local_counts(with_padding_mask):
+    """With only size-1 reduce groups the global counts are the local ones (no clone)."""
+    routing_map = torch.tensor(
+        [[True, False, True], [False, True, True], [False, False, False], [True, True, False]]
+    )
+    global_tokens, local_num_tokens, total_num_tokens = get_tokens_per_expert_and_token_count(
+        routing_map,
+        (_ProcessGroup(1), _ProcessGroup(1)),
+        topk=2,
+        with_padding_mask=with_padding_mask,
+    )
+    assert torch.equal(global_tokens, routing_map.sum(dim=0))
+    expected_tokens = 3 if with_padding_mask else 4
+    assert int(local_num_tokens) == expected_tokens
+    assert int(total_num_tokens) == expected_tokens
 
 
 def test_dynamic_cp_aux_loss_uses_runtime_cp_then_tp_groups():
