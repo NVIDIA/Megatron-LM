@@ -603,6 +603,7 @@ def _make_mla_config(
     dsa_indexer_use_sparse_loss=False,
     dsa_kernel_backend='none',
     rope_type='rope',
+    **extra_config_kwargs,
 ):
     """Helper to create MLATransformerConfig for CSA tests."""
     if csa_compress_ratios is None:
@@ -635,6 +636,7 @@ def _make_mla_config(
         dsa_indexer_loss_coeff=dsa_indexer_loss_coeff,
         dsa_indexer_use_sparse_loss=dsa_indexer_use_sparse_loss,
         dsa_kernel_backend=dsa_kernel_backend,
+        **extra_config_kwargs,
     )
 
 
@@ -3138,3 +3140,136 @@ class TestApplyRopeThd:
             )
         finally:
             self.config.apply_rope_fusion = prev_fusion
+
+
+# ===========================================================================
+# csa_indexer_skip_bf16_hadamard
+# ===========================================================================
+
+
+@pytest.mark.parametrize(
+    ("skip", "precision", "expected"),
+    [(False, "bf16", True), (True, "bf16", False), (False, "mxfp8", True), (True, "mxfp8", True)],
+)
+def test_csa_indexer_rotates_qk_predicate(skip, precision, expected):
+    """Only the BF16 indexer may drop the rotation, and only when asked to."""
+    from types import SimpleNamespace
+
+    from megatron.core.transformer.experimental_attention_variant.csa import csa_indexer_rotates_qk
+
+    config = SimpleNamespace(csa_indexer_skip_bf16_hadamard=skip, dsa_indexer_precision=precision)
+    assert csa_indexer_rotates_qk(config) is expected
+    # Configs that predate the flag keep rotating.
+    assert csa_indexer_rotates_qk(SimpleNamespace()) is True
+
+
+def test_skip_bf16_hadamard_config_validation():
+    """The flag is BF16-indexer only and DSv4 only; it defaults off."""
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    assert _make_mla_config().csa_indexer_skip_bf16_hadamard is False
+    assert _make_mla_config(csa_indexer_skip_bf16_hadamard=True).csa_indexer_skip_bf16_hadamard
+    with pytest.raises(ValueError, match="csa_indexer_skip_bf16_hadamard requires"):
+        _make_mla_config(csa_indexer_skip_bf16_hadamard=True, dsa_indexer_precision="mxfp8")
+    with pytest.raises(ValueError, match="applies only to the CSA indexer"):
+        TransformerConfig(
+            num_layers=2,
+            hidden_size=64,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            csa_indexer_skip_bf16_hadamard=True,
+        )
+
+
+class TestCSAIndexerSkipBF16Hadamard:
+    """Skipping the orthonormal rotation on both q and k leaves the indexer logits unchanged."""
+
+    @pytest.fixture(scope='class', autouse=True)
+    def setup_method(self, request):
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=1
+        )
+        torch.manual_seed(123)
+        model_parallel_cuda_manual_seed(123)
+
+        cls = request.cls
+        cls.compress_ratio = 4
+        cls.pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp'])
+        cls.indexers = {}
+        for skip in (False, True):
+            config = _make_mla_config(
+                csa_compress_ratios=[4, 4, 4, 4],
+                dsa_indexer_topk=8,
+                csa_indexer_skip_bf16_hadamard=skip,
+            )
+            from megatron.core.models.common.embeddings import RotaryEmbedding
+
+            rotary_pos_emb = RotaryEmbedding(
+                config.qk_pos_emb_head_dim,
+                rotary_percent=config.rotary_percent,
+                rotary_base=config.rotary_base,
+                cp_group=cls.pg_collection.cp,
+            )
+            cls.indexers[skip] = CSAIndexer(
+                config=config,
+                submodules=_make_csa_indexer_submodules(),
+                compress_ratio=cls.compress_ratio,
+                rotary_pos_emb=rotary_pos_emb,
+                pg_collection=cls.pg_collection,
+            )
+        cls.indexers[True].load_state_dict(cls.indexers[False].state_dict())
+
+        yield
+        Utils.destroy_model_parallel()
+
+    def test_q_and_k_rotation_switch_together(self):
+        """The flag turns off both the query rotation and the indexer compressor's rotation."""
+        assert self.indexers[False].rotate_qk and self.indexers[False].compressor.rotate
+        assert not self.indexers[True].rotate_qk
+        assert not self.indexers[True].compressor.rotate
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.skipif(
+        not HAVE_HADAMARD,
+        reason="needs fast_hadamard_transform: the fallback mock is not orthonormal",
+    )
+    @pytest.mark.parametrize("layout", ["sbhd", "thd"])
+    def test_logits_and_input_grads_match_rotated_indexer(self, layout):
+        """``q @ k^T`` and its input gradients agree with and without the Hadamard rotation."""
+        torch.manual_seed(7)
+        ratio = self.compress_ratio
+        config = self.indexers[False].config
+        if layout == "sbhd":
+            seq_len, batch = 64, 2
+            packed = None
+        else:
+            seg_lens = [ratio * 6, ratio * 9 + 3]
+            seq_len, batch = sum(seg_lens), 1
+            packed = _make_packed_seq_params_thd(seg_lens)
+        x = torch.randn(seq_len, batch, config.hidden_size, dtype=torch.bfloat16, device='cuda')
+        qr = torch.randn(seq_len, batch, config.q_lora_rank, dtype=torch.bfloat16, device='cuda')
+
+        logits, grads = {}, {}
+        for skip in (False, True):
+            indexer = self.indexers[skip].cuda()
+            x_in = x.clone().requires_grad_(True)
+            qr_in = qr.clone().requires_grad_(True)
+            q, k = indexer.forward_before_topk(x_in, qr_in, packed)[:2]
+            if layout == "sbhd":
+                # q: [s, b, h, d], k: [s / ratio, b, d] -> [b, s, h, s / ratio]
+                logit = torch.einsum("sbhd,tbd->bsht", q.float(), k.float())
+            else:
+                logit = torch.einsum("shd,td->sht", q.squeeze(1).float(), k.squeeze(1).float())
+            torch.manual_seed(11)
+            logit.mul(torch.randn_like(logit)).sum().backward()
+            logits[skip] = logit.detach()
+            grads[skip] = (x_in.grad, qr_in.grad)
+
+        # Only the bf16 rounding point differs between the two.
+        scale = logits[False].abs().max()
+        torch.testing.assert_close(logits[True], logits[False], atol=2e-2 * scale, rtol=2e-2)
+        for got, want in zip(grads[True], grads[False]):
+            assert got is not None and want is not None
+            torch.testing.assert_close(
+                got.float(), want.float(), atol=3e-2 * want.abs().max(), rtol=3e-2
+            )

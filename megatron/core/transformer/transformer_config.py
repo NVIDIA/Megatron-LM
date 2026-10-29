@@ -693,6 +693,20 @@ class TransformerConfig(ModelParallelConfig):
     """Whether to use dense mode for compressed sparse attention. If True, the CSA indexer will be
     disabled."""
 
+    csa_indexer_skip_bf16_hadamard: bool = False
+    """Skip the CSA indexer's Hadamard rotation of the query and of the compressed key when the
+    indexer scores in BF16 (``dsa_indexer_precision="bf16"``).
+
+    The rotation is orthonormal and the indexer uses q and k only through ``q @ k^T``, so in
+    exact arithmetic the scores and their gradients do not change; the rotation only matters to
+    spread outliers before FP8/MXFP8 quantization. Skipping it removes two Hadamard passes per
+    CSA layer in forward and backward. Both sides are always skipped together, on every indexer
+    path (SBHD, THD, THD context parallelism and the balanced CP indexer). The BF16 rounding
+    point moves, so scores are not bitwise identical and near-tied top-k selections may flip,
+    which also changes parity with an FP8-indexer inference stack that rotates both sides.
+    No parameters change, so checkpoints stay interchangeable. Requires
+    ``experimental_attention_variant="dsv4_hybrid"`` and ``dsa_indexer_precision="bf16"``."""
+
     apply_dsa_kernel_fusion: Optional[bool] = None
     """Deprecated DSv4 fused-kernel switch. Use ``dsa_kernel_backend`` instead. For
     ``dsv4_hybrid`` only, True maps to ``cudnn`` and False maps to ``none``."""
@@ -2418,11 +2432,22 @@ class TransformerConfig(ModelParallelConfig):
     def _validate_dsv4_execution_scope(self) -> None:
         """Validate dev indexer choices before the shared layout/backend checks."""
         if self.experimental_attention_variant != "dsv4_hybrid":
+            if self.csa_indexer_skip_bf16_hadamard:
+                raise ValueError(
+                    "csa_indexer_skip_bf16_hadamard applies only to the CSA indexer of "
+                    "experimental_attention_variant='dsv4_hybrid'."
+                )
             return
         if self.dsa_indexer_precision not in ("bf16", "mxfp8"):
             raise ValueError(
                 "dsa_indexer_precision must be 'bf16' or 'mxfp8', "
                 f"got {self.dsa_indexer_precision!r}"
+            )
+        if self.csa_indexer_skip_bf16_hadamard and self.dsa_indexer_precision != "bf16":
+            raise ValueError(
+                "csa_indexer_skip_bf16_hadamard requires dsa_indexer_precision='bf16': the "
+                "Hadamard rotation spreads outliers before the MXFP8 indexer quantization and "
+                f"must stay; got dsa_indexer_precision={self.dsa_indexer_precision!r}."
             )
 
     def _validate_cp_layouts(self) -> None:
