@@ -242,6 +242,12 @@ class TransformerConfig(ModelParallelConfig):
     hidden_dropout: float = 0.1
     """Dropout probability for transformer hidden state."""
 
+    attention_saved_lse_cudnn_backward: bool = False
+    """Opt in to qualified BF16 TP1 FA2 saved-LSE/native cuDNN backward.
+
+    Unsupported shapes/layouts/precision retain the original TE attention path.
+    """
+
     attention_dropout: float = 0.1
     """Post attention dropout probability."""
 
