@@ -2757,6 +2757,8 @@ def _add_regularization_args(parser):
                        'The default of 1 keeps the bit-exact per-matrix path; raise '
                        '(e.g. to 32) to cut kernel launches on MoE expert homes at '
                        'the cost of bitwise parity (baddbmm vs addmm rounding).')
+    group.add_argument('--muon-expert-ns-batch-size', type=int, choices=(1, 32), default=1,
+                       help='Batch supported duplicated-mode expert Newton-Schulz matrices.')
     group.add_argument('--muon-ns-cuda-graphs', action='store_true', default=False,
                        help='Replay local Muon Newton-Schulz kernels with unchanged math.')
     group.add_argument('--muon-use-syrk', action='store_true',
