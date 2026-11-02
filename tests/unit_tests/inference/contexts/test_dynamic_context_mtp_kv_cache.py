@@ -36,9 +36,11 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
 )
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from tests.unit_tests.inference.paged_attention_test_utils import reference_paged_attention
 from tests.unit_tests.test_utilities import Utils
+
+pytestmark = pytest.mark.single_rank
 
 # Small, fixed geometry: block_size_tokens=8 keeps block-boundary crossings reachable with
 # two-digit positions, and max_sequence_length=64 gives max_kv_block_count=8 block columns.
@@ -53,8 +55,10 @@ def _make_context(
     mtp_use_repeated_layer: bool = True,
     mtp_layer_type_list=None,
     is_hybrid_model: bool = False,
+    layer_type_list=None,
     max_requests: int = 16,
     max_tokens: int = 256,
+    multi_latent_attention: bool = False,
 ) -> DynamicInferenceContext:
     """Build a real `DynamicInferenceContext`, MTP-KV-enabled unless a gate is switched off."""
     if is_hybrid_model:
@@ -68,8 +72,9 @@ def _make_context(
     else:
         mamba_inference_state_config = None
 
+    config_class = MLATransformerConfig if multi_latent_attention else TransformerConfig
     return DynamicInferenceContext(
-        model_config=TransformerConfig(
+        model_config=config_class(
             params_dtype=torch.bfloat16,
             num_layers=NUM_LAYERS,
             kv_channels=16,
@@ -87,6 +92,7 @@ def _make_context(
             max_requests=max_requests,
             num_speculative_tokens=num_speculative_tokens,
             mamba_inference_state_config=mamba_inference_state_config,
+            layer_type_list=layer_type_list,
             mtp_layer_type_list=mtp_layer_type_list,
             use_flashinfer_fused_rope=None,
             unified_memory_level=0,  # unit tests currently broken with UVM
@@ -144,8 +150,24 @@ class TestMtpKvCacheGating:
             {"mtp_layer_type_list": [Symbols.MAMBA, Symbols.MLP]},
             {"mtp_layer_type_list": [Symbols.ATTENTION, Symbols.ATTENTION]},
             {"mtp_layer_type_list": [Symbols.MAMBA]},
+            # MLA heads of more than one layer drafting their own depth.
+            {"multi_latent_attention": True, "mtp_use_repeated_layer": False, "mtp_num_layers": 2},
+            # DSA keeps indexer keys, which the plane does not hold.
+            {
+                "multi_latent_attention": True,
+                "mtp_layer_type_list": [Symbols.DS_ATTENTION, Symbols.MLP],
+            },
         ],
-        ids=["no-drafts", "no-head", "per-depth", "recurrent-mlp", "two-attentions", "recurrent"],
+        ids=[
+            "no-drafts",
+            "no-head",
+            "per-depth",
+            "recurrent-mlp",
+            "two-attentions",
+            "recurrent",
+            "mla-per-depth",
+            "hybrid-dsa",
+        ],
     )
     def test_unsupported_config_has_no_draft_kv_plane(self, kwargs):
         """Head patterns also gate attention-only backbones, which have no Mamba metadata."""
@@ -154,12 +176,60 @@ class TestMtpKvCacheGating:
         assert context.mtp_kv_layer_slot is None
         assert context.num_attention_layers == NUM_LAYERS
 
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {},
+            # A non-repeated head of one layer, as DeepSeek-V3 checkpoints have.
+            {"mtp_use_repeated_layer": False},
+            {"mtp_layer_type_list": [Symbols.MLA, Symbols.MLP]},
+        ],
+        ids=["mla", "mla-single-layer", "hybrid-mla"],
+    )
+    def test_mla_head_of_one_layer_gets_a_draft_kv_plane(self, kwargs):
+        """MLA applies its RoPE at the token positions the plane's write maps publish, so an MLA
+        head drafts on the plane; it has no way to draft without one."""
+        context = _make_context(multi_latent_attention=True, **kwargs)
+        assert context.enable_mtp_kv_cache is True
+        assert context.mtp_kv_layer_slot == NUM_LAYERS
+        assert context.num_attention_layers == NUM_LAYERS + 1
+
+    @pytest.mark.parametrize("variant", ["dsa", "dsv4_hybrid"])
+    def test_mla_attention_variant_has_no_draft_kv_plane(self, variant):
+        """The attention variants built on MLA keep caches beyond its latents, which the plane
+        does not route, so a non-hybrid head of one gets no plane."""
+        model_config = types.SimpleNamespace(
+            mtp_num_layers=1,
+            mtp_use_repeated_layer=True,
+            multi_latent_attention=True,
+            experimental_attention_variant=variant,
+        )
+        assert not DynamicInferenceContext.should_enable_mtp_kv_cache(
+            model_config, mtp_layer_type_list=None, num_speculative_tokens=2
+        )
+        model_config.experimental_attention_variant = None
+        assert DynamicInferenceContext.should_enable_mtp_kv_cache(
+            model_config, mtp_layer_type_list=None, num_speculative_tokens=2
+        )
+
     def test_enabled_for_hybrid_main_decoder_with_attention_mtp_head(self):
         """The gate is on the MTP head, not the main decoder: a hybrid backbone is fine."""
         context = _make_context(
             is_hybrid_model=True, mtp_layer_type_list=[Symbols.ATTENTION, Symbols.MLP]
         )
         assert context.enable_mtp_kv_cache is True
+
+    def test_draft_kv_plane_follows_the_hybrid_attention_planes(self):
+        """A hybrid model without recurrent layers has KV planes for its attention layers only,
+        and the draft plane comes right after them."""
+        context = _make_context(
+            layer_type_list=[Symbols.ATTENTION, Symbols.MOE] * 2,
+            mtp_layer_type_list=[Symbols.ATTENTION, Symbols.MLP],
+        )
+        assert context.enable_mtp_kv_cache is True
+        assert context.mtp_kv_layer_slot == 2
+        assert context.num_attention_layers == 3
+        assert context.memory_buffer.shape[1] == 3
 
 
 class TestMtpDecodeBookkeeping:
@@ -336,7 +406,9 @@ class TestMtpDecodeBookkeeping:
         assert context._using_cuda_graph_this_step is True
         assert context.padded_active_token_count == 4
         mha = context.graph_attn_metadata["mha_metadata"]
-        assert mha.state_data["max_seqlen_k"] == mha.max_seqlen == MAX_SEQUENCE_LENGTH
+        # The fixed bound also covers the speculative lookahead past the sequence limit.
+        bound = MAX_SEQUENCE_LENGTH + context.num_speculative_tokens
+        assert mha.state_data["max_seqlen_k"] == mha.max_seqlen == bound
         assert mha.state_data["max_seqlen_q"] == 1
         # The metadata is sized by the PADDED count so the graph's launch bounds stay stable.
         assert mha.state_data["query_lengths"].shape[0] == 4
@@ -390,7 +462,8 @@ class TestMtpDecodeBookkeeping:
         context._mtp_setup_decode_step()
         bound_at_high_position = mha.state_data["max_seqlen_k"]
 
-        assert bound_at_low_position == bound_at_high_position == MAX_SEQUENCE_LENGTH
+        bound = MAX_SEQUENCE_LENGTH + context.num_speculative_tokens
+        assert bound_at_low_position == bound_at_high_position == bound
         # The real per-request lengths still come from the GPU cu_kv tensors.
         assert int(context.gpu_view.mha_kv_seq_lengths[0].item()) == 21
 
@@ -966,9 +1039,10 @@ class TestMtpChunkBoundaryCarry:
     def test_take_raises_on_a_position_mismatch(self):
         """A carry-holding continuation chunk takes no prefix skip, so its seam lands here.
 
-        `_compute_prefix_match` gives up that chunk's ENTIRE match to guarantee it. A mismatch
-        therefore means the back-off stopped holding, not that the carry is merely stale, and
-        declining would leave a committed position unwritten.
+        `_compute_prefix_match` guarantees it: the chunk takes no prefix skip, and may inherit
+        only matched blocks contiguous with its inherited run (a match after a gap is declined).
+        A mismatch therefore means the back-off stopped holding, not that the carry is merely
+        stale, and declining would leave a committed position unwritten.
         """
         meta = self._meta()
         meta.carry_chunk_boundary(hidden=self._hidden(meta, 1.0), req_id=42, position=3)
@@ -1280,11 +1354,16 @@ class TestMtpSpareBlockLifecycle:
         with pytest.raises(RuntimeError, match="cannot pause requests"):
             context.prepare_requests()
         torch.testing.assert_close(context.request_kv_length_offsets, before)
+        context.memory_buffer[1, :, held[0]].fill_(float("nan"))
         context.kv_block_allocator.release_memory_blocks(held[:1])
         assert context.can_prepare_requests()
         context.prepare_requests()
         assert context.request_kv_block_counts[0] == 2
+        assert context.request_to_kv_block_ids[0, 1] == held[0]
         self._assert_main_token_mapping(context)
+        # The publish ahead of the forward zeroes the newly granted page.
+        context.transfer_bookkeeping_to_gpu()
+        assert torch.count_nonzero(context.memory_buffer[1, :, held[0]]) == 0
         context.kv_block_allocator.release_memory_blocks(held[1:])
 
     @pytest.mark.parametrize("depth", [2, 7])

@@ -17,6 +17,7 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
 )
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     set_batch_invariant_mode,
@@ -26,7 +27,6 @@ from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
-from megatron.rl.rl_utils import selective_log_softmax
 from tests.unit_tests.test_utilities import Utils
 
 try:
@@ -120,11 +120,16 @@ def _build_flash_attn_bik_model(seq_len: int, vocab_size: int, hidden_size: int 
         transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
         vocab_size=vocab_size,
         max_sequence_length=seq_len,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
     return model.cuda().eval()
 
 
 def _train_forward_logprobs(model: torch.nn.Module, tokens: torch.Tensor) -> torch.Tensor:
+    # Keep the RL stack lazy: sibling inference tests import the shared feature
+    # probes and tokenizer from this module without needing the RL server extras.
+    from megatron.rl.rl_utils import selective_log_softmax
+
     batch_size, seq_len = tokens.shape
     position_ids = (
         torch.arange(seq_len, device=tokens.device).unsqueeze(0).expand(batch_size, seq_len)
@@ -435,6 +440,7 @@ class TestGPTModelBatchInvariant:
             controller = TextGenerationController(wrapper, tokenizer)
             engine = DynamicInferenceEngine(controller=controller, context=ctx)
             allocator = ctx.kv_block_allocator
+            ctx.memory_buffer[1, :, : allocator.pool_size - 1] = float("nan")
 
             finished_by_id = {}
             max_paused_blocks = 0
@@ -450,6 +456,9 @@ class TestGPTModelBatchInvariant:
                     # lifecycle for this step has settled.
                     max_paused_blocks = max(max_paused_blocks, allocator.get_paused_used())
                     for req in result["finished_requests"]:
+                        assert torch.isfinite(
+                            torch.tensor(req.prompt_log_probs + req.generated_log_probs)
+                        ).all()
                         finished_by_id[req.request_id] = req
 
             assert not engine.has_unfinished_requests(), "engine did not drain"

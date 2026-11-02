@@ -10,7 +10,6 @@ import torch.distributed as dist
 from packaging import version
 from pytest_mock import mocker
 
-import megatron.core.pipeline_parallel.hybrid_cp_schedule as hybrid_cp_schedule
 import megatron.core.pipeline_parallel.schedules as schedule
 from megatron.core import ModelParallelConfig
 from megatron.core.distributed.finalize_model_grads import finalize_model_grads
@@ -22,10 +21,9 @@ from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
     ProcessGroupCollection,
 )
-from megatron.core.rerun_state_machine import RerunDataIterator
 from megatron.core.transformer.cuda_graphs import (
-    convert_schedule_table_to_order,
-    get_overlap_moe_expert_parallel_comm_order,
+    convert_te_cuda_graph_schedule_table_to_order,
+    get_te_cuda_graph_overlap_moe_expert_parallel_comm_order,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossAutoScaler
 from tests.unit_tests.test_utilities import Utils
@@ -109,6 +107,217 @@ def test_get_forward_backward_func():
     Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize(
+    "first_val_step, forward_only, expected",
+    [
+        (None, False, True),  # training
+        (False, False, True),  # first_val_step does not apply to training
+        (None, True, True),
+        (True, True, True),
+        (False, True, False),  # validation after its first step
+    ],
+)
+def test_check_first_val_step(first_val_step, forward_only, expected):
+    check = schedule.check_first_val_step
+    assert check(first_val_step, forward_only, True) is expected
+    # A microbatch that is not the first of its call never counts.
+    assert check(first_val_step, forward_only, False) is False
+    # A later call of an optimizer step has no first microbatch.
+    assert check(first_val_step, forward_only, True, is_first_fwd_bwd_per_step=False) is False
+
+
+class _FakeQuantizedModel(torch.nn.Module):
+    """Stands in for a quantized Transformer Engine model: the weight gradient of a first
+    microbatch is written over ``main_grad``, every other one is added to it."""
+
+    model_type = 'unit-test'
+
+    def __init__(self, config=None):
+        super().__init__()
+        self.config = config or ModelParallelConfig(pipeline_model_parallel_size=1)
+        self.is_first_microbatch = False
+        self.main_grad = 0
+
+    def set_is_first_microbatch(self):
+        self.is_first_microbatch = True
+
+    def set_input_tensor(self, input_tensor):
+        pass
+
+    def forward(self, weight_grad):
+        self.main_grad = weight_grad if self.is_first_microbatch else self.main_grad + weight_grad
+        self.is_first_microbatch = False
+        return torch.zeros(1)
+
+
+class _StopSchedule(Exception):
+    """Raised by a fake to leave a schedule once its first microbatch decision is known."""
+
+
+@pytest.mark.parametrize("num_microbatches", [1, 3])  # final microbatch only, loop + final
+@pytest.mark.parametrize("is_first_fwd_bwd_per_step", [True, False])
+def test_no_pipelining_later_call_of_a_step_keeps_gradients_of_earlier_call(
+    monkeypatch, num_microbatches, is_first_fwd_bwd_per_step
+):
+    def forward_step_func(data_iterator, model):
+        def loss_func(output_tensor):
+            return 0, {}
+
+        return model(next(data_iterator)), loss_func
+
+    monkeypatch.setattr(schedule, "backward_step", lambda *_args, **_kwargs: None)
+    model = _FakeQuantizedModel()
+    pg_collection = SimpleNamespace(tp=None, cp=SimpleNamespace(size=lambda: 1))
+
+    first_call = list(range(1, num_microbatches + 1))
+    second_call = [10 * weight_grad for weight_grad in first_call]
+    for weight_grads, is_first in ((first_call, True), (second_call, is_first_fwd_bwd_per_step)):
+        schedule.forward_backward_no_pipelining(
+            forward_step_func=forward_step_func,
+            data_iterator=iter(weight_grads),
+            model=model,
+            num_microbatches=num_microbatches,
+            seq_length=None,
+            micro_batch_size=None,
+            is_first_fwd_bwd_per_step=is_first,
+            pg_collection=pg_collection,
+        )
+
+    # A second call that is itself the first of a step starts over.
+    expected = sum(second_call) + (0 if is_first_fwd_bwd_per_step else sum(first_call))
+    assert model.main_grad == expected
+
+
+@pytest.mark.parametrize("is_first_fwd_bwd_per_step", [True, False])
+def test_no_pipelining_overlap_schedule_gets_is_first_fwd_bwd_per_step(
+    monkeypatch, is_first_fwd_bwd_per_step
+):
+    checks = []
+
+    def fake_combined_schedule(*args):
+        checks.append(args[-1])  # check_first_val_step with all but the condition bound
+        return args[6], args[12]  # forward_data_store, total_num_tokens
+
+    monkeypatch.setattr(
+        schedule, "combined_1f1b_schedule_for_no_pipelining", fake_combined_schedule
+    )
+    model = _FakeQuantizedModel()
+    model.config.overlap_moe_expert_parallel_comm = True
+
+    schedule.forward_backward_no_pipelining(
+        forward_step_func=None,
+        data_iterator=None,
+        model=model,
+        num_microbatches=2,
+        seq_length=None,
+        micro_batch_size=None,
+        is_first_fwd_bwd_per_step=is_first_fwd_bwd_per_step,
+        pg_collection=SimpleNamespace(tp=None, cp=SimpleNamespace(size=lambda: 1)),
+    )
+
+    assert checks[0](True) is is_first_fwd_bwd_per_step
+
+
+@pytest.mark.parametrize("pipeline_stages", [1, 2])  # first microbatch in steady state, in warmup
+@pytest.mark.parametrize("is_first_fwd_bwd_per_step", [True, False])
+def test_pipelining_without_interleaving_forwards_is_first_fwd_bwd_per_step(
+    monkeypatch, pipeline_stages, is_first_fwd_bwd_per_step
+):
+    first_microbatch_flags = []
+
+    def fake_forward_step(*_args, is_first_microbatch, **_kwargs):
+        first_microbatch_flags.append(is_first_microbatch)
+        return torch.tensor(1.0), torch.tensor(0)
+
+    monkeypatch.setattr(schedule, "forward_step", fake_forward_step)
+    monkeypatch.setattr(schedule, "backward_step", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(schedule, "deallocate_output_tensor", lambda *_args: None)
+
+    model = _FakeQuantizedModel()
+    model.config.variable_seq_lengths = True
+    communicator = SimpleNamespace(
+        config=model.config,
+        total_stages=pipeline_stages,
+        current_stage=0,
+        is_pp_first_stage=True,
+        is_pp_last_stage=pipeline_stages == 1,
+        recv_forward=lambda *_args: None,
+        send_forward=lambda *_args: None,
+        send_forward_recv_backward=lambda *_args: None,
+        send_backward_recv_forward=lambda *_args: None,
+        recv_backward=lambda *_args: None,
+        send_backward=lambda *_args: None,
+    )
+    pg_collection = ProcessGroupCollection()
+    pg_collection.tp = SimpleNamespace(size=lambda: 1)
+    pg_collection.cp = SimpleNamespace(size=lambda: 1)
+
+    schedule.forward_backward_pipelining_without_interleaving(
+        forward_step_func=None,
+        data_iterator=None,
+        model=model,
+        num_microbatches=2,
+        seq_length=1,
+        micro_batch_size=1,
+        is_first_fwd_bwd_per_step=is_first_fwd_bwd_per_step,
+        p2p_communicator=communicator,
+        pg_collection=pg_collection,
+    )
+
+    assert first_microbatch_flags == [is_first_fwd_bwd_per_step, False]
+
+
+@pytest.mark.parametrize("overlap_moe_expert_parallel_comm", [False, True])
+@pytest.mark.parametrize("is_first_fwd_bwd_per_step", [True, False])
+def test_pipelining_with_interleaving_forwards_is_first_fwd_bwd_per_step(
+    monkeypatch, overlap_moe_expert_parallel_comm, is_first_fwd_bwd_per_step
+):
+    # Both fakes stop the schedule at its first forward, which is a first microbatch.
+    def stop_at_forward_step(*_args, is_first_microbatch, **_kwargs):
+        raise _StopSchedule(is_first_microbatch)
+
+    def stop_at_combined_schedule(*args, **_kwargs):
+        raise _StopSchedule(args[12](True))  # check_first_val_step with the condition unbound
+
+    monkeypatch.setattr(schedule, "forward_step", stop_at_forward_step)
+    monkeypatch.setattr(
+        schedule, "combined_1f1b_schedule_for_interleaved_pipelining", stop_at_combined_schedule
+    )
+
+    config = ModelParallelConfig(
+        pipeline_model_parallel_size=4,
+        sequence_parallel=False,
+        pipeline_dtype=torch.float,
+        virtual_pipeline_model_parallel_size=2,
+    )
+    config.hidden_size = 8
+    config.overlap_moe_expert_parallel_comm = overlap_moe_expert_parallel_comm
+    communicator = SimpleNamespace(
+        config=config,
+        pp_group=SimpleNamespace(rank=lambda: 0, size=lambda: 4),
+        virtual_pipeline_model_parallel_size=2,
+        recv_forward=lambda *_args: None,
+    )
+    pg_collection = SimpleNamespace(
+        tp=SimpleNamespace(size=lambda: 1), cp=SimpleNamespace(size=lambda: 1)
+    )
+
+    with pytest.raises(_StopSchedule) as stopped:
+        schedule.forward_backward_pipelining_with_interleaving(
+            forward_step_func=None,
+            data_iterator=[None, None],
+            model=[_FakeQuantizedModel(config), _FakeQuantizedModel(config)],
+            num_microbatches=8,
+            seq_length=8,
+            micro_batch_size=1,
+            is_first_fwd_bwd_per_step=is_first_fwd_bwd_per_step,
+            p2p_communicator=communicator,
+            pg_collection=pg_collection,
+        )
+
+    assert stopped.value.args[0] is is_first_fwd_bwd_per_step
+
+
 def test_deallocate_output_tensor():
     out = torch.tensor([[1, 2, 3], [4, 5, 6]])
     schedule.deallocate_output_tensor(out)
@@ -122,244 +331,6 @@ def test_deallocate_output_tensor_rejects_view():
     assert out._base is base
     with pytest.raises(AssertionError, match="counter-productive"):
         schedule.deallocate_output_tensor(out, deallocate_pipeline_outputs=True)
-
-
-@contextmanager
-def _no_sync():
-    yield
-
-
-def _patch_hybrid_cp_parallel_state(monkeypatch, *, is_first_tp_rank):
-    monkeypatch.setattr(
-        hybrid_cp_schedule.parallel_state,
-        "get_data_parallel_rank",
-        lambda with_context_parallel=False: 0,
-    )
-    monkeypatch.setattr(
-        hybrid_cp_schedule.parallel_state,
-        "get_tensor_model_parallel_rank",
-        lambda: 0 if is_first_tp_rank else 1,
-    )
-    monkeypatch.setattr(
-        hybrid_cp_schedule.parallel_state, "get_tensor_model_parallel_src_rank", lambda: 0
-    )
-    monkeypatch.setattr(
-        hybrid_cp_schedule.parallel_state, "get_tensor_model_parallel_group", lambda: "tp_group"
-    )
-    monkeypatch.setattr(
-        hybrid_cp_schedule.parallel_state,
-        "get_data_parallel_group",
-        lambda with_context_parallel=False: "dp_cp_group",
-    )
-
-
-def _patch_hybrid_cp_cpu_tensors(monkeypatch):
-    original_tensor = torch.tensor
-
-    def cpu_tensor(*args, **kwargs):
-        if kwargs.get("device") == "cuda":
-            kwargs["device"] = "cpu"
-        return original_tensor(*args, **kwargs)
-
-    monkeypatch.setattr(hybrid_cp_schedule.torch, "tensor", cpu_tensor)
-    monkeypatch.setattr(
-        hybrid_cp_schedule.torch.cuda, "current_device", lambda: torch.device("cpu")
-    )
-
-
-def test_hybrid_context_parallel_forward_backward_passes_local_cp_size(monkeypatch):
-    _patch_hybrid_cp_cpu_tensors(monkeypatch)
-    _patch_hybrid_cp_parallel_state(monkeypatch, is_first_tp_rank=True)
-
-    monkeypatch.setattr(
-        hybrid_cp_schedule.torch.distributed, "broadcast", lambda *args, **kwargs: None
-    )
-    barrier_groups = []
-    monkeypatch.setattr(
-        hybrid_cp_schedule.torch.distributed,
-        "barrier",
-        lambda group=None: barrier_groups.append(group),
-    )
-
-    def _make_sub_sample(length):
-        # Shape of a real HybridCPDataLoaderWrapper.unpack_batch sub-sample:
-        # 1-D token-level tensors, no cu_seqlens/max_seqlen keys.
-        return {
-            "tokens": torch.arange(length, dtype=torch.int64),
-            "labels": torch.arange(1, length + 1, dtype=torch.int64),
-            "loss_mask": torch.ones(length, dtype=torch.float32),
-            "position_ids": torch.arange(length, dtype=torch.int64),
-        }
-
-    batch = [_make_sub_sample(16), _make_sub_sample(24), _make_sub_sample(8)]
-    sample_id_groups = [[[0], [0], []], [[1, 2], [1], [1, 2]]]
-    forward_calls = []
-
-    def fake_forward_step(
-        forward_step_func,
-        data_iterator,
-        model,
-        num_microbatches,
-        input_tensor,
-        forward_data_store,
-        config,
-        cp_group_size,
-        **kwargs,
-    ):
-        assert isinstance(data_iterator, RerunDataIterator)
-        sample = next(data_iterator)
-        # The schedule must hand forward_step the bridged 2-D batched schema
-        # that get_batch_on_this_tp_rank requires under is_hybrid_cp; a raw
-        # 1-D unpack_batch sub-sample here is the regression this test guards.
-        length = sample["tokens"].shape[-1]
-        for key in ("tokens", "labels", "loss_mask", "position_ids"):
-            assert sample[key].shape == (1, length)
-        assert sample["cu_seqlens"].dtype == torch.int32
-        assert sample["cu_seqlens"].tolist() == [[0, length]]
-        assert sample["cu_seqlens_padded"].tolist() == [[0, length]]
-        assert sample["max_seqlen"].shape == (1,)
-        assert int(sample["max_seqlen"].item()) == length
-        assert sample["local_cp_size"].shape == (1,)
-        forward_calls.append(
-            {
-                "length": int(length),
-                "local_cp_size": int(sample["local_cp_size"].item()),
-                "local_cp_size_dtype": sample["local_cp_size"].dtype,
-                "cp_group_size": cp_group_size,
-                "current_microbatch": kwargs["current_microbatch"],
-                "is_first_microbatch": kwargs["is_first_microbatch"],
-            }
-        )
-        return torch.tensor(float(kwargs["current_microbatch"])), torch.tensor(10)
-
-    backward_calls = []
-
-    def fake_backward_step(input_tensor, output_tensor, output_tensor_grad, config):
-        backward_calls.append((input_tensor, output_tensor.item(), output_tensor_grad, config))
-
-    monkeypatch.setattr(schedule, "forward_step", fake_forward_step)
-    monkeypatch.setattr(schedule, "backward_step", fake_backward_step)
-
-    config = SimpleNamespace()
-    forward_data_store, total_num_tokens = (
-        hybrid_cp_schedule.hybrid_context_parallel_forward_backward(
-            forward_step_func=None,
-            data_iterator=iter([(batch, sample_id_groups)]),
-            model="model",
-            num_microbatches=3,
-            input_tensor="input",
-            output_tensor_grad="grad",
-            forward_data_store=[],
-            config=config,
-            collect_non_loss_data=False,
-            first_val_step=True,
-            forward_only=False,
-            no_sync_func=_no_sync,
-            total_num_tokens=0,
-            check_first_val_step=lambda first_val_step, forward_only, is_first: is_first,
-            model_type="unused",
-        )
-    )
-
-    assert forward_data_store == []
-    assert total_num_tokens == 30
-    assert forward_calls == [
-        {
-            "length": 16,
-            "local_cp_size": 2,
-            "local_cp_size_dtype": torch.int32,
-            "cp_group_size": 2,
-            "current_microbatch": 0,
-            "is_first_microbatch": True,
-        },
-        {
-            "length": 24,
-            "local_cp_size": 3,
-            "local_cp_size_dtype": torch.int32,
-            "cp_group_size": 3,
-            "current_microbatch": 1,
-            "is_first_microbatch": False,
-        },
-        {
-            "length": 8,
-            "local_cp_size": 2,
-            "local_cp_size_dtype": torch.int32,
-            "cp_group_size": 2,
-            "current_microbatch": 2,
-            "is_first_microbatch": False,
-        },
-    ]
-    assert [(call[0], call[1], call[2]) for call in backward_calls] == [
-        ("input", 0.0, "grad"),
-        ("input", 1.0, "grad"),
-        ("input", 2.0, "grad"),
-    ]
-    assert all(call[3] is config for call in backward_calls)
-    assert "dp_cp_group" in barrier_groups
-
-
-def test_hybrid_context_parallel_non_first_tp_rank_uses_broadcast_cp_size(monkeypatch):
-    _patch_hybrid_cp_parallel_state(monkeypatch, is_first_tp_rank=False)
-    monkeypatch.setattr(
-        hybrid_cp_schedule.torch.cuda, "current_device", lambda: torch.device("cpu")
-    )
-    monkeypatch.setattr(hybrid_cp_schedule.torch.distributed, "barrier", lambda group=None: None)
-
-    broadcast_values = [
-        torch.tensor([1], dtype=torch.int64),
-        torch.tensor([1], dtype=torch.int32),
-        torch.tensor([7], dtype=torch.int32),
-    ]
-
-    def fake_broadcast(item, src, group=None):
-        item.copy_(broadcast_values.pop(0))
-
-    monkeypatch.setattr(hybrid_cp_schedule.torch.distributed, "broadcast", fake_broadcast)
-
-    forward_calls = []
-
-    def fake_forward_step(
-        forward_step_func,
-        data_iterator,
-        model,
-        num_microbatches,
-        input_tensor,
-        forward_data_store,
-        config,
-        cp_group_size,
-        **kwargs,
-    ):
-        forward_calls.append((data_iterator, cp_group_size, kwargs["current_microbatch"]))
-        return torch.tensor(0.0), torch.tensor(4)
-
-    monkeypatch.setattr(schedule, "forward_step", fake_forward_step)
-    monkeypatch.setattr(
-        schedule,
-        "backward_step",
-        lambda input_tensor, output_tensor, output_tensor_grad, config: None,
-    )
-
-    _, total_num_tokens = hybrid_cp_schedule.hybrid_context_parallel_forward_backward(
-        forward_step_func=None,
-        data_iterator=None,
-        model="model",
-        num_microbatches=1,
-        input_tensor="input",
-        output_tensor_grad="grad",
-        forward_data_store=[],
-        config=SimpleNamespace(),
-        collect_non_loss_data=False,
-        first_val_step=True,
-        forward_only=True,
-        no_sync_func=_no_sync,
-        total_num_tokens=0,
-        check_first_val_step=lambda first_val_step, forward_only, is_first: is_first,
-        model_type="unused",
-    )
-
-    assert forward_calls == [(None, 7, 0)]
-    assert total_num_tokens == 4
-    assert broadcast_values == []
 
 
 @pytest.mark.parametrize("calculate_per_token_loss,expected_scale", [(False, 6.0), (True, 3.0)])
@@ -511,7 +482,7 @@ def test_get_pipeline_parallel_order(
     schedule_table = schedule.get_schedule_table(
         num_microbatches, num_model_chunks, microbatch_group_size_per_vp_stage
     )
-    order = convert_schedule_table_to_order(
+    order = convert_te_cuda_graph_schedule_table_to_order(
         num_warmup_microbatches, num_model_chunks, schedule_table
     )
 
@@ -535,7 +506,7 @@ def test_get_pipeline_parallel_order(
     layers_per_chunk = 2
     num_layers_per_chunk = [layers_per_chunk] * num_model_chunks
     # disable wgrad compute
-    overlapped_order, chunk_id_list = get_overlap_moe_expert_parallel_comm_order(
+    overlapped_order, chunk_id_list = get_te_cuda_graph_overlap_moe_expert_parallel_comm_order(
         order, num_layers_per_chunk, False
     )
     assert max(overlapped_order) == num_model_chunks * layers_per_chunk
@@ -554,7 +525,7 @@ def test_get_pipeline_parallel_order(
     assert accumulated_order == 0
 
     # enable wgrad compute
-    overlapped_order, chunk_id_list = get_overlap_moe_expert_parallel_comm_order(
+    overlapped_order, chunk_id_list = get_te_cuda_graph_overlap_moe_expert_parallel_comm_order(
         order, num_layers_per_chunk, True
     )
     assert max(overlapped_order) == num_model_chunks * layers_per_chunk

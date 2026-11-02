@@ -46,8 +46,8 @@ from megatron.core.transformer.heterogeneous.heterogeneous_config import (
 from tests.unit_tests.test_utilities import Utils
 
 if HAVE_EMERGING_OPTIMIZERS:
+    from emerging_optimizers.legacy_soap import SOAP
     from emerging_optimizers.scalar_optimizers import Lion
-    from emerging_optimizers.soap import SOAP
 
     from megatron.core.optimizer.layer_sharded_muon import LayerShardedMuon
 else:
@@ -231,6 +231,10 @@ def test_muon_qkv_split_shapes():
         [128, 64] * 4,
     )
 
+    mla_nope_layout = QKVLayout.from_mla_head_components(4, (128, 0))
+    assert _get_qkv_split_shapes(mla_nope_layout) == ([128], [128] * 4)
+    assert _get_qkv_split_shapes(mla_nope_layout, split_qkv_per_head=True) == ([128] * 4, [128] * 4)
+
 
 def test_muon_qkv_query_group_layout_localization():
     """Projection splitting detects query groups fragmented by TP row ranges."""
@@ -252,7 +256,7 @@ def test_muon_qkv_split_shapes_config_without_attention_output_gate():
     assert _get_qkv_split_shapes(config, split_qkv_per_head=True) == ([2] * 8, [2] * 8)
 
 
-@pytest.mark.parametrize("layout_kind", ["gqa", "gated_gqa", "mla"])
+@pytest.mark.parametrize("layout_kind", ["gqa", "gated_gqa", "mla", "mla_nope"])
 @pytest.mark.parametrize("split_per_head", [False, True])
 def test_muon_qkv_split_sentinel_contents(layout_kind, split_per_head):
     """NS receives the intended components and its outputs return to their original rows."""
@@ -262,6 +266,12 @@ def test_muon_qkv_split_sentinel_contents(layout_kind, split_per_head):
         # across heads; per-head NS handles the four components independently.
         component_specs = [("c0", 1, 3), ("r0", 2, 1), ("c1", 1, 3), ("r1", 2, 1)]
         projection_names = [("c0", "c1"), ("r0", "r1")]
+    elif layout_kind == "mla_nope":
+        layout = QKVLayout.from_mla_head_components(2, (2, 0))
+        # NoPE has no positional rows: aggregate both content heads in projection
+        # mode, or orthogonalize the two content heads independently in per-head mode.
+        component_specs = [("c0", 1, 2), ("c1", 1, 2)]
+        projection_names = [("c0", "c1")]
     else:
         gated = layout_kind == "gated_gqa"
         layout = QKVLayout.from_transformer_config(
@@ -726,6 +736,9 @@ def test_muon_entry_dispatches_on_layer_sharding_flag():
     assert lsh_kwargs["tp_mode"] == "duplicated"
     assert "gtp_remat_group" in lsh_kwargs
     assert eo_mod._muon_config_to_cls(_dispatch_cfg(True)) is LayerShardedMuon
+    accepted = set(inspect.signature(LayerShardedMuon.__init__).parameters)
+    unexpected = set(lsh_kwargs) - accepted
+    assert not unexpected, f"kwargs LayerShardedMuon.__init__ rejects: {unexpected}"
 
     plain_kwargs = eo_mod._muon_registry_config_to_kwargs(
         _dispatch_cfg(False), [_DispatchChunk()], pg_collection=None
@@ -741,6 +754,40 @@ def test_muon_entry_registered_with_dispatcher():
     assert muon_entry.config_to_kwargs is eo_mod._muon_registry_config_to_kwargs
     adaptive_entry = eo_mod._EMERGING_OPTIMIZERS["adaptive_muon"]
     assert adaptive_entry.config_to_kwargs is eo_mod._adaptive_muon_config_to_kwargs
+
+
+@pytest.mark.parametrize("accepts_betas", [False, True])
+def test_default_eopt_kwargs_betas_injection(monkeypatch, accepts_betas):
+    """Registry optimizers get betas iff their constructor declares the parameter."""
+
+    class NoBetas:
+        """Stub optimizer whose constructor has no betas parameter."""
+
+        def __init__(self, params, lr: float) -> None:
+            self.lr = lr
+
+    class WithBetas(NoBetas):
+        """Stub optimizer whose constructor declares a betas parameter."""
+
+        def __init__(self, params, lr: float, betas=(0.9, 0.999)) -> None:
+            super().__init__(params, lr)
+            self.betas = betas
+
+    optimizer_cls = WithBetas if accepts_betas else NoBetas
+    name = "betas_injection_test"
+    monkeypatch.setattr(eo_mod.registry, "get_optimizer_cls", lambda _name: optimizer_cls)
+    monkeypatch.setitem(
+        eo_mod._EMERGING_OPTIMIZERS,
+        name,
+        eo_mod.EmergingOptimizerEntry(optimizer_cls=optimizer_cls),
+    )
+    config = OptimizerConfig(lr=0.02, adam_beta1=0.81, adam_beta2=0.91)
+
+    optimizer, _ = eo_mod._create_emerging_optimizer(config, [], name, [], None)
+
+    assert optimizer.lr == 0.02
+    if accepts_betas:
+        assert optimizer.betas == (0.81, 0.91)
 
 
 @pytest.mark.skipif(
@@ -770,29 +817,16 @@ class TestMuonOptimizerMultiRank:
             TransformerConfig(num_attention_heads=1, num_layers=1), ddp_config, model
         )
 
-    def create_ddp_model_for_layerwise(self, model, use_param_layout=False):
-        """Wrap model in DDP for layer-wise distributed optimizer tests.
+    def create_ddp_model_for_layerwise(self, model):
+        """Wrap model in DDP with the (padded) LayerWise layout for layer-wise optimizer tests."""
+        from megatron.training.training import wrap_model_chunks_with_ddp
 
-        Args:
-            model: Model to wrap.
-            use_param_layout: If True, supply DDP a precomputed shard-aligned
-                ``full_param_layout`` (turns on ``ddp_config.use_distributed_optimizer=True``
-                + ``start_param_sync``). If False (default), build DDP without a layout
-                so ``LayerWiseDistributedOptimizer`` syncs via the legacy
-                flatten / ``all_gather_v`` / unflatten ``allgather_params()`` codepath.
-        """
-        if use_param_layout:
-            from megatron.training.training import wrap_model_chunks_with_ddp
-
-            ddp_config = DistributedDataParallelConfig()
-            wrapped = wrap_model_chunks_with_ddp(
-                [model],
-                TransformerConfig(num_attention_heads=1, num_layers=1),
-                ddp_config,
-                use_layer_wise_distributed_optimizer=True,
-            )
-            return wrapped[0]
-        return self.create_ddp_model(model)
+        return wrap_model_chunks_with_ddp(
+            [model],
+            TransformerConfig(num_attention_heads=1, num_layers=1),
+            DistributedDataParallelConfig(),
+            use_layer_wise_distributed_optimizer=True,
+        )[0]
 
     def test_get_megatron_optimizer_smoke(self):
         """Smoke test for get_megatron_optimizer function."""
@@ -923,9 +957,11 @@ class TestMuonOptimizerMultiRank:
         # Verify it's a LayerWiseDistributedOptimizer
         from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 
-        assert isinstance(
-            optimizer, LayerWiseDistributedOptimizer
-        ), "Should return LayerWiseDistributedOptimizer"
+        # The LayerWise optimizer owns the Muon matrices; a sibling DistOpt owns the rest.
+        assert any(
+            isinstance(sub_optimizer, LayerWiseDistributedOptimizer)
+            for sub_optimizer in optimizer.chained_optimizers
+        ), "Should chain a LayerWiseDistributedOptimizer"
 
         # Test forward and backward pass
         input_tensor = torch.randn(16, 80, dtype=torch.bfloat16, device='cuda')
@@ -972,9 +1008,11 @@ class TestMuonOptimizerMultiRank:
         # Verify it's a LayerWiseDistributedOptimizer
         from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 
-        assert isinstance(
-            optimizer, LayerWiseDistributedOptimizer
-        ), "Should return LayerWiseDistributedOptimizer"
+        # The LayerWise optimizer owns the Muon matrices; a sibling DistOpt owns the rest.
+        assert any(
+            isinstance(sub_optimizer, LayerWiseDistributedOptimizer)
+            for sub_optimizer in optimizer.chained_optimizers
+        ), "Should chain a LayerWiseDistributedOptimizer"
 
         # Test forward and backward pass
         input_tensor = torch.randn(16, 80, dtype=torch.bfloat16, device='cuda')
@@ -1207,8 +1245,10 @@ class TestMuonOptimizerMultiRankTP:
             assert not second_qkv.qkv_split_groups_are_complete
 
     @pytest.mark.parametrize("split_per_head", [False, True])
-    @pytest.mark.parametrize("q_lora_rank", [None, 4])
-    def test_optimizer_factory_uses_mla_up_projection_layouts(self, split_per_head, q_lora_rank):
+    @pytest.mark.parametrize("q_lora_rank, split_mla", [(None, True), (4, True), (4, False)])
+    def test_optimizer_factory_uses_mla_up_projection_layouts(
+        self, split_per_head, q_lora_rank, split_mla
+    ):
         """MLA up-projections use module-owned layouts with TP-aware Muon splitting."""
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         tp_size = pg_collection.tp.size()
@@ -1247,6 +1287,7 @@ class TestMuonOptimizerMultiRankTP:
             lr=0.01,
             use_distributed_optimizer=False,
             muon_split_qkv=True,
+            muon_split_mla_qkv=split_mla,
             muon_split_qkv_per_head=split_per_head,
             muon_tp_mode="blockwise",
         )
@@ -1266,6 +1307,10 @@ class TestMuonOptimizerMultiRankTP:
         )
         kv_up_weight = attention.linear_kv_up_proj.weight
         assert optimizer is not None
+        if not split_mla:
+            assert not getattr(q_up_weight, 'is_qkv', False)
+            assert not getattr(kv_up_weight, 'is_qkv', False)
+            return
         assert q_up_weight.is_qkv
         assert kv_up_weight.is_qkv
         assert q_up_weight.qkv_split_shapes_global == [4, 2] * 2
@@ -1803,6 +1848,37 @@ def test_muon_optimizer_batched_per_head_ns_rejects_old_emerging_optimizers(monk
         ValueError, match="requires emerging-optimizers >= 0.3.0, but 0.2.0 is installed"
     ):
         optimizer.orthogonalize(param, grad)
+
+
+@pytest.mark.parametrize("version, batched", [("0.4.0", False), ("0.5.0", True)])
+def test_muon_optimizer_per_head_syrk_version_dispatch(monkeypatch, version, batched):
+    """SYRK uses 2D heads until the installed version supports batched inputs."""
+    grad = torch.arange(16, dtype=torch.float32, device='cuda').view(4, 4)
+    param = torch.nn.Parameter(torch.zeros_like(grad))
+    param.qkv_split_shapes_global = [2, 2]
+    monkeypatch.setattr(
+        eo_mod,
+        "is_emerging_optimizers_min_version",
+        lambda minimum: Version(version) >= Version(minimum),
+    )
+    optimizer = TensorParallelMuon(
+        params=[param],
+        split_qkv=True,
+        split_qkv_per_head=True,
+        is_qkv_fn=lambda _param: True,
+        use_syrk=True,
+    )
+    call_shapes = []
+
+    def center_rows(heads, *_args, **_kwargs):
+        call_shapes.append(tuple(heads.shape))
+        return heads - heads.mean(dim=-2, keepdim=True)
+
+    optimizer.scaled_orthogonalize_fn = center_rows
+    actual = optimizer.orthogonalize(param, grad)
+    assert call_shapes == ([(2, 2, 4)] if batched else [(2, 4), (2, 4)])
+    expected = torch.cat([head - head.mean(dim=0, keepdim=True) for head in grad.split(2)])
+    torch.testing.assert_close(actual, expected)
 
 
 def test_muon_optimizer_batched_per_head_ns_matches_individual_heads():

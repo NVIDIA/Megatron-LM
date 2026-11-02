@@ -2,14 +2,15 @@
 
 """Strategies using PyTorch distributed.checkpoint as an underlying format."""
 
-import inspect
+import dataclasses
 import io
 import os
 import pickle
 import warnings
-from collections import defaultdict
+from collections import ChainMap, defaultdict
 from contextlib import contextmanager
-from itertools import product
+from dataclasses import replace
+from itertools import chain, product
 from logging import getLogger
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Union, cast
@@ -17,12 +18,14 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Un
 import torch
 from packaging.version import Version as PkgVersion
 from torch.distributed import checkpoint
+from torch.distributed._shard._utils import narrow_tensor_by_index
 from torch.distributed._shard.metadata import ShardMetadata
 from torch.distributed._shard.sharded_tensor import Shard
 from torch.distributed._shard.sharded_tensor import ShardedTensor as TorchShardedTensor
 from torch.distributed._shard.sharded_tensor import ShardedTensorMetadata, TensorProperties
 from torch.distributed.checkpoint import (
     BytesStorageMetadata,
+    ChunkStorageMetadata,
     DefaultLoadPlanner,
     DefaultSavePlanner,
     FileSystemReader,
@@ -36,9 +39,16 @@ from torch.distributed.checkpoint import (
 )
 from torch.distributed.checkpoint._nested_dict import FLATTEN_MAPPING, unflatten_state_dict
 from torch.distributed.checkpoint._traverse import OBJ_PATH, traverse_state_dict
-from torch.distributed.checkpoint.metadata import Metadata
+from torch.distributed.checkpoint.default_planner import (
+    create_default_global_save_plan,
+    create_default_local_load_plan,
+)
+from torch.distributed.checkpoint.metadata import Metadata, MetadataIndex
 from torch.distributed.checkpoint.planner import WriteItemType
-from torch.distributed.checkpoint.planner_helpers import _create_write_items
+from torch.distributed.checkpoint.planner_helpers import (
+    _create_write_items,
+    create_read_items_for_chunk_list,
+)
 
 from ..core import CheckpointingException
 from ..dict_utils import nested_values
@@ -51,6 +61,7 @@ from ..mapping import (
     is_main_replica,
 )
 from .checkpointable import CheckpointableShardedTensor, LocalShardsContainer
+from .global_plan_validation import validate_global_plan
 from .nvrx import has_nvrx_async_support, make_nvrx_async_request
 
 if TYPE_CHECKING:
@@ -351,9 +362,12 @@ def _unwrap_pyt_sharded_tensor(
     ret_tensors = []
     for sh in sh_ten.local_shards():
         ten = sh.tensor
-        for _ in range(mcore_sh_ten.prepend_axis_num):
-            assert ten.size(0) == 1
-            ten = ten[0]  # NOTE: ten.squeeze(0) uses more memory for FP8 tensors
+        if mcore_sh_ten.prepend_axis_num > 0:
+            # NOTE: strip the prepended singleton axes with `view` rather than `ten[0]` or
+            # `squeeze`: TE quantized tensor classes implement `view` natively, while `select`
+            # and `squeeze` fall back to a full dequantize (a high-precision copy per shard).
+            assert all(ten.size(i) == 1 for i in range(mcore_sh_ten.prepend_axis_num))
+            ten = ten.view(ten.shape[mcore_sh_ten.prepend_axis_num :])
         ret_tensors.append(ten)
     return ret_tensors
 
@@ -403,6 +417,52 @@ def _restore_dict_types(x: Union[dict, list, Any], keys_template: Union[dict, li
         assert isinstance(x, list), type(x)
         for x_val, templ_val in zip(x, keys_template):
             _restore_dict_types(x_val, templ_val)
+
+
+def _create_read_items_per_chunk_group(
+    fqn: str, md: TensorStorageMetadata, local_chunks: List[ChunkStorageMetadata]
+) -> List[ReadItem]:
+    """Creates the read items of `create_read_items_for_chunk_list` one chunk group at a time.
+
+    MCore stacks layers and experts along prepended axes, where every chunk has extent one, so
+    chunks can only overlap if their offsets along those axes are equal. DCP plans a key as a
+    whole, which for such keys compares every local chunk with every saved chunk of all layers
+    and experts. Grouped read items are ordered by local chunk, then by saved chunk.
+    """
+    saved_chunks = md.chunks
+    unit_axes = [
+        axis
+        for axis in range(len(md.size))
+        if all(chunk.sizes[axis] == 1 for chunk in chain(local_chunks, saved_chunks))
+    ]
+    if not unit_axes:
+        return create_read_items_for_chunk_list(fqn, md, local_chunks)
+
+    saved_groups = defaultdict(list)
+    for storage_idx, chunk in enumerate(saved_chunks):
+        saved_groups[tuple(chunk.offsets[axis] for axis in unit_axes)].append(storage_idx)
+    local_groups = defaultdict(list)
+    for local_idx, chunk in enumerate(local_chunks):
+        local_groups[tuple(chunk.offsets[axis] for axis in unit_axes)].append(local_idx)
+
+    read_items = []
+    for group, local_idxs in local_groups.items():
+        storage_idxs = saved_groups.get(group, [])
+        group_md = replace(md, chunks=[saved_chunks[idx] for idx in storage_idxs])
+        group_chunks = [local_chunks[idx] for idx in local_idxs]
+        for item in create_read_items_for_chunk_list(fqn, group_md, group_chunks):
+            # Index hints refer to positions in the full chunk lists.
+            dest_idx = local_idxs[item.dest_index.index]
+            storage_idx = storage_idxs[item.storage_index.index]
+            read_items.append(
+                replace(
+                    item,
+                    dest_index=MetadataIndex(fqn, item.dest_index.offset, dest_idx),
+                    storage_index=MetadataIndex(fqn, item.storage_index.offset, storage_idx),
+                )
+            )
+    read_items.sort(key=lambda item: (item.dest_index.index, item.storage_index.index))
+    return read_items
 
 
 class MCoreSavePlanner(DefaultSavePlanner):
@@ -493,6 +553,48 @@ class MCoreSavePlanner(DefaultSavePlanner):
             object = object.dequantize()
         return object
 
+    def _create_global_plan(self, all_plans: List[SavePlan]) -> Tuple[List[SavePlan], Metadata]:
+        """Merge the gathered local plans into the global plan and metadata.
+
+        Same steps as ``DefaultSavePlanner._create_global_plan`` (deduplicate, build the global
+        plan and metadata, validate), with torch's ``_validate_global_plan`` replaced by
+        :func:`validate_global_plan`. torch validates chunk overlap with a sweep along the
+        largest tensor dimension, which for Megatron's expert-axis-sharded MoE weights keeps
+        thousands of chunks active and degenerates to O(n^2) per key. The replacement
+        derives the algorithm from the chunk layout and is linear for Megatron's grids while
+        giving the same verdict; see ``global_plan_validation.py``.
+
+        Args:
+            all_plans: local plans of every rank in the planning group.
+
+        Returns:
+            The global plan and the checkpoint metadata, as the base planner does.
+        """
+        # TorchDistSaveShardedStrategy already dedups plans, so dedup here is a NOP.
+        deduped_plans = all_plans
+        global_plan, metadata = create_default_global_save_plan(deduped_plans)
+        if self.flatten_state_dict:
+            planner_data_dict = [p.planner_data for p in global_plan]
+            merged_mappings = dict(ChainMap(*planner_data_dict))
+            metadata = dataclasses.replace(metadata, planner_data=merged_mappings)
+        validation_errors = validate_global_plan(global_plan, metadata)
+        if validation_errors:
+            error_summary = "; ".join(validation_errors)
+            if len(error_summary) > 500:
+                error_summary = error_summary[:500] + "... (truncated)"
+            raise ValueError(f"Failed to validate global plan: {error_summary}")
+        return global_plan, metadata
+
+    if not hasattr(DefaultSavePlanner, '_create_global_plan'):
+        # torch < 2.7 builds the global plan inside create_global_plan itself; route it through
+        # the override above so the layout-aware validation applies there too.
+        def create_global_plan(self, all_plans: List[SavePlan]) -> Tuple[List[SavePlan], Metadata]:
+            """Create the global plan (torch < 2.7 entry point)."""
+            global_plan, metadata = self._create_global_plan(all_plans)
+            self.global_plan = global_plan
+            self.metadata = metadata
+            return global_plan, metadata
+
 
 class MCoreLoadPlanner(DefaultLoadPlanner):
     """Adds global shape validation to the default planner.
@@ -506,12 +608,20 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
         *args,
         shapes_validation_sharded_tensors: Iterable[ShardedTensor] = (),
         allow_shape_mismatch_sharded_tensors: Optional[Dict[str, ShardedTensor]] = None,
+        stream_ckpt_dequant: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.shapes_validation_sharded_tensors = shapes_validation_sharded_tensors
         self.allow_shape_mismatch_sharded_tensors = allow_shape_mismatch_sharded_tensors
         self._intermediate_read_item_and_target: Optional[Tuple[ReadItem, torch.Tensor]] = None
+        self.stream_ckpt_dequant = stream_ckpt_dequant
+        # Streaming dequantize state, keyed by `read_item.dest_index`, i.e. one entry per
+        # destination tensor shared by every read item targeting it:
+        # (quantized destination, high-precision scratch holding the loaded values).
+        self._stream_dequant_buffers: Dict[Any, Tuple[torch.Tensor, torch.Tensor]] = {}
+        # Read items still to be committed per destination, counted in `finish_plan`.
+        self._stream_dequant_pending: Dict[Any, int] = {}
 
     def _validate_global_shapes(self, metadata, sharded_tensors):
         for sh_ten in sharded_tensors:
@@ -556,24 +666,80 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
                 md.size = size
 
     def create_local_plan(self) -> LoadPlan:
-        """Runs additional shapes validation."""
+        """Runs additional shapes validation and plans MCore shards per chunk group.
+
+        See `_create_read_items_per_chunk_group`. Other values, missing keys and shape
+        mismatches are handled by the default plan.
+        """
         self._validate_global_shapes(self.metadata, self.shapes_validation_sharded_tensors)
 
         with self._temporarily_bypass_shape_validation():
-            local_plan = super().create_local_plan()
+            if self.flatten_state_dict:
+                return super().create_local_plan()
 
-        return local_plan
+            read_items = []
+            for fqn, obj in self.state_dict.items():
+                md = self.metadata.state_dict_metadata.get(fqn)
+                if (
+                    isinstance(obj, (CheckpointableShardedTensor, LocalShardsContainer))
+                    and isinstance(md, TensorStorageMetadata)
+                    and md.size == obj.size()
+                ):
+                    chunks = obj.__create_chunk_list__()
+                    read_items += _create_read_items_per_chunk_group(fqn, md, chunks)
+                else:
+                    strict = not self.allow_partial_load
+                    read_items += create_default_local_load_plan(
+                        {fqn: obj}, self.metadata, strict
+                    ).items
+
+        return LoadPlan(read_items)
+
+    def finish_plan(self, new_plan: LoadPlan) -> LoadPlan:
+        """Counts the read items per destination of the plan this rank will execute.
+
+        `commit_tensor` needs to know when the last read item of a destination has been
+        committed (DCP gives no such signal). The final plan is counted rather than the one
+        returned by `create_local_plan`, which may still be rewritten by the coordinator.
+        """
+        final_plan = super().finish_plan(new_plan)
+        if self.stream_ckpt_dequant:
+            self._stream_dequant_pending = {}
+            for read_item in final_plan.items:
+                key = read_item.dest_index
+                self._stream_dequant_pending[key] = self._stream_dequant_pending.get(key, 0) + 1
+        return final_plan
 
     def resolve_tensor(self, read_item: ReadItem):
         """Override to add FP8 support.
 
-        Narrowing the Float8Tensor can create incontiguous tensors and there are
-        no `copy` kernels for such cases. This method creates a contiguous FP8
+        With `stream_ckpt_dequant`, a quantized destination (TE `QuantizedTensor`: FP8 current
+        scaling, MXFP8, blockwise FP8, NVFP4) is never handed to DCP. One high-precision scratch
+        per *destination tensor* receives the checkpoint bytes (DCP gets a view of the scratch,
+        narrowed exactly like it would have narrowed the destination), and `commit_tensor`
+        quantizes the whole scratch into the destination once the last read item targeting it
+        has been committed. The granularity has to be the destination rather than the read item:
+        a resharding load feeds one destination from several read items, and quantizing them one
+        by one would re-derive the data-dependent (per-tensor or per-block) scales from a partial
+        view and corrupt the regions written earlier. Moreover TE quantized tensors do not
+        support being narrowed: `MXFP8Tensor` and blockwise FP8 only implement the no-op slice
+        and otherwise fall back to a dequantized temporary that does not alias the parameter,
+        and a partial `Float8Tensor` slice is a non-contiguous view without a `copy_` kernel.
+
+        Without streaming, narrowing the Float8Tensor can create incontiguous tensors and there
+        are no `copy` kernels for such cases. This method creates a contiguous FP8
         tensors so that the subsequent `copy_` in FileSystemReader succeeds.
         Note that this requires tracking the original tensor
         (as `self._intermediate_read_item_and_target` attribute)
         and restoring it in `commit_tensor` method.
         """
+        if self.stream_ckpt_dequant and HAVE_TE:
+            from ...fp8_utils import is_float8tensor  # Avoid circular import
+
+            dest = self.lookup_tensor(read_item.dest_index)
+            if is_float8tensor(dest) and dest.is_cuda:
+                return self._resolve_streamed_tensor(read_item, dest)
+
         target_tensor = super().resolve_tensor(read_item)
         if (
             not target_tensor.is_contiguous()
@@ -586,8 +752,43 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
             )
         return target_tensor
 
+    @torch.no_grad()
+    def _resolve_streamed_tensor(self, read_item: ReadItem, dest: torch.Tensor) -> torch.Tensor:
+        """Returns the view of the destination's high-precision scratch for `read_item`."""
+        key = read_item.dest_index
+        entry = self._stream_dequant_buffers.get(key)
+        if entry is None:
+            covers_whole_dest = (
+                self._stream_dequant_pending.get(key, 0) == 1
+                and all(offset == 0 for offset in read_item.dest_offsets)
+                and tuple(read_item.lengths) == tuple(dest.shape)
+            )
+            if covers_whole_dest:
+                scratch = torch.empty(dest.shape, dtype=dest.dtype, device=dest.device)
+            else:
+                # Several read items, or a partial one (e.g. `allow_shape_mismatch`): seed the
+                # scratch with the current values so that uncovered regions keep them.
+                scratch = dest.dequantize()
+            entry = (dest, scratch)
+            self._stream_dequant_buffers[key] = entry
+        return narrow_tensor_by_index(entry[1], read_item.dest_offsets, read_item.lengths)
+
     def commit_tensor(self, read_item: ReadItem, tensor: torch.Tensor) -> None:
         """Restores the original FP8 tensor saved in `resolve_tensor`."""
+        key = read_item.dest_index
+        entry = self._stream_dequant_buffers.get(key)
+        if entry is not None:
+            dest, scratch = entry
+            remaining = self._stream_dequant_pending.get(key, 1) - 1
+            self._stream_dequant_pending[key] = remaining
+            if remaining <= 0:
+                # Quantize the complete destination in one shot, exactly like the
+                # `load_state_dict` copy of the upfront-dequantize path, and drop the scratch.
+                with torch.no_grad():
+                    dest.copy_(scratch)
+                del self._stream_dequant_buffers[key]
+            return super().commit_tensor(read_item, dest)
+
         if self._intermediate_read_item_and_target is not None:
             interm_read_item, target_tensor = self._intermediate_read_item_and_target
             assert (
@@ -733,24 +934,16 @@ class TorchDistSaveShardedStrategy:
 
             if self._metadata_cache is None:
                 self._metadata_cache = CheckpointMetadataCache()
-                if self.cached_global_metadata is not None and hasattr(
-                    self._metadata_cache, "set_cached_global_metadata"
-                ):
+                if self.cached_global_metadata is not None:
                     self._metadata_cache.set_cached_global_metadata(self.cached_global_metadata)
+                    # The cache keeps its own compact copy of the loaded metadata. Drop this
+                    # reference so that the loaded metadata can be freed instead of being
+                    # traversed by every garbage collection for the rest of training.
+                    self.cached_global_metadata = None
             # Define additional arguments
             async_writer_kwargs["use_cached_data_structure"] = self.use_cached_ckpt_structure
             if self.cpu_shm_mode:
-                if (
-                    "use_cpu_shm_for_gpu_tensors"
-                    in inspect.signature(FileSystemWriterAsync.__init__).parameters
-                ):
-                    async_writer_kwargs["use_cpu_shm_for_gpu_tensors"] = True
-                else:
-                    raise AssertionError(
-                        "Installed nvidia-resiliency-ext does not support "
-                        "use_cpu_shm_for_gpu_tensors. Update nvidia-resiliency-ext "
-                        "to enable cpu_shm_mode."
-                    )
+                async_writer_kwargs["use_cpu_shm_for_gpu_tensors"] = True
             state_dict_saver_kwargs["enable_cache"] = self.use_cached_ckpt_structure
             state_dict_saver_kwargs["metadata_cache"] = self._metadata_cache
 
@@ -765,7 +958,7 @@ class TorchDistSaveShardedStrategy:
 
             # This should be set differently if we run in a smaller process group than the default
             coordinator = 0
-            save_state_dict_ret = save_state_dict_async_plan(
+            pending_save = save_state_dict_async_plan(
                 pyt_state_dict,
                 writer,
                 None,
@@ -785,9 +978,9 @@ class TorchDistSaveShardedStrategy:
                 "Please install it to use the async save strategy."
             )
 
-        return self._get_save_and_finalize_callbacks(writer, save_state_dict_ret)
+        return self._get_save_and_finalize_callbacks(writer, pending_save)
 
-    def _get_save_and_finalize_callbacks(self, writer, save_state_dict_ret) -> AsyncRequest:
+    def _get_save_and_finalize_callbacks(self, writer, pending_save) -> AsyncRequest:
         from nvidia_resiliency_ext.checkpointing.async_ckpt.core import AsyncRequest
         from nvidia_resiliency_ext.checkpointing.async_ckpt.state_dict_saver import (
             save_state_dict_async_finalize,
@@ -797,7 +990,7 @@ class TorchDistSaveShardedStrategy:
         save_fn, preload_fn, save_args = save_fn_args
 
         def finalize_fn():
-            save_state_dict_async_finalize(*save_state_dict_ret)
+            save_state_dict_async_finalize(pending_save)
 
         return make_nvrx_async_request(
             AsyncRequest, save_fn, save_args, [finalize_fn], preload_fn=preload_fn
@@ -842,10 +1035,22 @@ def _get_filesystem_reader(
 class TorchDistLoadShardedStrategy:
     """Basic load strategy for the PyT Distributed format."""
 
-    def __init__(self, cache_metadata: bool = False, checkpoint_name: str = None):
+    def __init__(
+        self,
+        cache_metadata: bool = False,
+        checkpoint_name: str = None,
+        stream_ckpt_dequant: bool = False,
+    ):
         self.cached_global_metadata: Optional[Metadata] = None
         self.cache_metadata = cache_metadata
         self.checkpoint_name = checkpoint_name
+        # When True, quantized destinations (TE QuantizedTensor) are quantized in place, one at a
+        # time, from a per-tensor high-precision scratch, instead of the whole state dict being
+        # dequantized before the load (see `serialization.load` and `MCoreLoadPlanner`). The
+        # loaded state dict then holds the quantized tensors themselves, so callers that need the
+        # loaded values in high precision (e.g. to initialize optimizer main params) must not
+        # enable it.
+        self.stream_ckpt_dequant = stream_ckpt_dequant
 
     def load(self, sharded_state_dict: ShardedStateDict, checkpoint_dir: Path) -> StateDict:
         """Translates MCore ShardedTensors to PyT ShardedTensors & loads from PyT Distributed fmt.
@@ -882,6 +1087,7 @@ class TorchDistLoadShardedStrategy:
             planner=MCoreLoadPlanner(
                 shapes_validation_sharded_tensors=flexible_shape_sharded_tensors,
                 allow_shape_mismatch_sharded_tensors=allow_shape_mismatch_sharded_tensors,
+                stream_ckpt_dequant=self.stream_ckpt_dequant,
                 flatten_state_dict=False,
                 flatten_sharded_tensors=False,
             ),
@@ -907,7 +1113,7 @@ class TorchDistLoadShardedStrategy:
     def load_tensors_metadata(self, checkpoint_dir: Path, metadata: Metadata = None):
         """Uses tensors metadata stored in the metadata file."""
         if metadata is None:
-            fs_reader = _get_filesystem_reader(checkpoint_dir)
+            fs_reader = _get_filesystem_reader(checkpoint_dir, cache_metadata=self.cache_metadata)
             metadata = fs_reader.read_metadata()
 
         mcore_data = getattr(metadata, 'mcore_data', {})
@@ -924,7 +1130,7 @@ class TorchDistLoadShardedStrategy:
 
     def load_sharded_metadata(self, checkpoint_dir: Path) -> ShardedStateDict:
         """Uses tensors and objects metadata stored in the metadata file."""
-        fs_reader = _get_filesystem_reader(checkpoint_dir)
+        fs_reader = _get_filesystem_reader(checkpoint_dir, cache_metadata=self.cache_metadata)
         metadata = fs_reader.read_metadata()
 
         sharded_metadata = {}

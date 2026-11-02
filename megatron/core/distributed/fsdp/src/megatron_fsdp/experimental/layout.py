@@ -16,8 +16,8 @@
 
 import bisect
 import dataclasses
+import functools
 import itertools
-import math
 from collections.abc import Iterable
 from typing import TypeAlias
 
@@ -26,6 +26,7 @@ from torch.distributed import DeviceMesh
 from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
 
+from .mesh_utils import get_shard_ranks
 from .range import Range
 
 Shape: TypeAlias = torch.Size | Iterable[int]
@@ -46,7 +47,9 @@ class GlobalLayout:
             next entry, or ``size`` for the last segment; see ``rank_size``. On a 1-D
             mesh ``k`` is the rank; on a multi-axis mesh ``get_rank_range`` maps the ranks
             of the Shard axes to ``k``. Segment sizes are equal (``size // dp_size``) for
-            ``RowAtomic`` / ``BlockAtomic``; generally uneven for ``TensorAtomic``.
+            the padded ``RowAtomic`` / ``BlockAtomic`` layout of
+            ``layout_builder.build_for_row_atomic``; generally uneven for
+            ``build_for_row_atomic_unpadding`` and ``build_for_tensor_atomic``.
     """
 
     tensor_shapes: tuple[torch.Size, ...]
@@ -114,14 +117,9 @@ class GlobalLayout:
                 )
 
     def validate_for_row_atomic(self, *, block_size: int = 1) -> None:
-        """Check equal-size shards and row/block alignment from the actual offsets."""
+        """Check that no rank boundary splits a row (or ``block_size``-row block)."""
         if block_size <= 0:
             raise ValueError(f"Block size must be positive, got {block_size}.")
-        if not self.has_equal_shard_sizes:
-            raise ValueError(
-                "Unequal rank segment sizes are incompatible with RowAtomic/BlockAtomic."
-            )
-        chunk_size = 1
         for tensor_id, (shape, start) in enumerate(
             zip(self.tensor_shapes, self.tensor_to_offset, strict=True)
         ):
@@ -132,15 +130,16 @@ class GlobalLayout:
                     f"{block_size}."
                 )
             alignment = block_size * row_size
-            if start % alignment != 0:
-                raise ValueError(
-                    f"Tensor {tensor_id} offset {start} is incompatible with alignment {alignment}."
-                )
-            chunk_size = math.lcm(chunk_size, alignment)
-        if any(offset % chunk_size for offset in self.rank_to_offset):
-            raise ValueError(
-                f"Rank offsets {self.rank_to_offset} are incompatible with alignment {chunk_size}."
-            )
+            end = start + shape.numel()
+            # Only boundaries strictly inside (start, end) can split this tensor.
+            first = bisect.bisect_right(self.rank_to_offset, start)
+            last = bisect.bisect_left(self.rank_to_offset, end)
+            for offset in self.rank_to_offset[first:last]:
+                if (offset - start) % alignment != 0:
+                    raise ValueError(
+                        f"Rank offsets {self.rank_to_offset} are incompatible with alignment "
+                        f"{alignment} of tensor {tensor_id} {tuple(shape)} at offset {start}."
+                    )
 
     def validate_for_tensor_atomic(self) -> None:
         """Check every nonempty tensor is contained in a single rank segment."""
@@ -173,7 +172,13 @@ class GlobalLayout:
         """Whether every rank's segment has the same numel."""
         return len({self.rank_size(rank) for rank in range(self.dp_size)}) == 1
 
-    def get_rank_range(self, mesh: DeviceMesh, placements: Iterable[Placement], rank: int) -> Range:
+    @functools.cached_property
+    def _rank_range_cache(self) -> dict[tuple[DeviceMesh, tuple[Placement, ...], int], Range]:
+        return {}
+
+    def get_rank_range(
+        self, mesh: DeviceMesh, placements: tuple[Placement, ...], rank: int
+    ) -> Range:
         """Return the global buffer element range for a global process rank.
 
         Args:
@@ -181,11 +186,16 @@ class GlobalLayout:
             placements: Per-mesh-axis placements.
             rank: Global process rank belonging to ``mesh``.
         """
+        cache = self._rank_range_cache
+        key = (mesh, placements, rank)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+
         coordinates = (mesh.mesh == rank).nonzero(as_tuple=False)
         if coordinates.size(0) == 0:
             raise ValueError(f"Global rank {rank} is not in the device mesh.")
         coordinate = coordinates[0].tolist()
-        placements = tuple(placements)
         # Innermost Shard axis is the most significant digit of the shard index.
         shard_index = 0
         num_shards = 1
@@ -205,11 +215,33 @@ class GlobalLayout:
         first = shard_index * segments_per_rank
         last = first + segments_per_rank - 1
         start = self.rank_to_offset[first]
-        return Range(start, self.rank_to_offset[last] + self.rank_size(last) - start)
+        result = Range(start, self.rank_to_offset[last] + self.rank_size(last) - start)
+        cache[key] = result
+        return result
 
-    def get_local_range(self, mesh: DeviceMesh, placements: Iterable[Placement]) -> Range:
+    def get_local_range(self, mesh: DeviceMesh, placements: tuple[Placement, ...]) -> Range:
         """Return this rank's element range in the global buffer for ``placements``."""
         return self.get_rank_range(mesh, placements, mesh.get_rank())
+
+    @functools.cached_property
+    def _sorted_rank_ranges_cache(
+        self,
+    ) -> dict[tuple[DeviceMesh, tuple[Placement, ...]], dict[int, Range]]:
+        return {}
+
+    def get_sorted_rank_ranges(
+        self, mesh: DeviceMesh, placements: tuple[Placement, ...]
+    ) -> dict[int, Range]:
+        """Return this replica's shard ranges keyed by global rank, in buffer offset order."""
+        cache = self._sorted_rank_ranges_cache
+        key = (mesh, placements)
+        if key not in cache:
+            rank_ranges = (
+                (rank, self.get_rank_range(mesh, placements, rank))
+                for rank in get_shard_ranks(mesh, placements)
+            )
+            cache[key] = dict(sorted(rank_ranges, key=lambda item: item[1].start))
+        return cache[key]
 
     def get_tensor_range(self, tensor_index: int) -> Range:
         """Return the full tensor's element range in the global buffer."""

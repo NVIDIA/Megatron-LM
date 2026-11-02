@@ -23,7 +23,10 @@ import torch
 
 from megatron.core.inference.disaggregation.kv_reshard import KVShardLayout, plan_kv_reshard
 from megatron.core.inference.disaggregation.ssm_reshard import SSMShardLayout, plan_ssm_reshard
-from megatron.core.inference.disaggregation.transfer_backends.base import compute_buffer_geometry
+from megatron.core.inference.disaggregation.transfer_backends.base import (
+    TransferStartError,
+    compute_buffer_geometry,
+)
 from megatron.core.inference.disaggregation.utils import transfer_peer_records
 
 logger = logging.getLogger(__name__)
@@ -133,6 +136,12 @@ class NixlPullHandle:
     timeout_s: float = _POLL_TIMEOUT_S
     done: bool = False
     error: Optional[str] = None
+
+    @property
+    def storage_safe(self) -> bool:
+        """Whether every operation has stopped accessing its buffers."""
+
+        return self.done
 
     def poll(self) -> bool:
         """Return True if every transfer has settled, without blocking."""
@@ -556,7 +565,10 @@ class NixlTransferBackend:
                     self._validate_peer(meta, blocks, dst_block_ids)
                     if meta.get("heads_per_partition") != layout.local_num_heads():
                         raise ValueError("peer heads_per_partition does not match its KV layout")
-                    if int(meta["num_outer"]) % layout.local_num_layers():
+                    # A pipeline stage without KV-cache layers owns no layer and sources no
+                    # transfer, though its buffer keeps one placeholder plane.
+                    peer_num_layers = layout.local_num_layers()
+                    if peer_num_layers and int(meta["num_outer"]) % peer_num_layers:
                         raise ValueError("peer num_outer is not divisible by its local layer count")
                     if layout.global_rank in peers_by_rank:
                         raise ValueError(
@@ -567,7 +579,9 @@ class NixlTransferBackend:
                 if not sources:
                     raise ValueError("KV handoff contains no source peer metadata")
 
-                local_planes = self._num_outer // self._layout.local_num_layers()
+                # A destination stage without KV-cache layers receives no transfer.
+                local_num_layers = self._layout.local_num_layers()
+                local_planes = self._num_outer // local_num_layers if local_num_layers else 0
                 for transfer in plan_kv_reshard(sources, [self._layout]):
                     meta, blocks, source_layout = peers_by_rank[transfer.src_rank]
                     source_planes = int(meta["num_outer"]) // source_layout.local_num_layers()
@@ -631,6 +645,8 @@ class NixlTransferBackend:
                 xfers.append(xfer)
                 contexts.append(ctx)
         except Exception as exc:
+            storage_safe = not isinstance(exc, TransferStartError) or exc.storage_safe
+            unsafe_cleanup = None
             if xfers:
                 cleanup = NixlPullHandle(
                     agent=self._agent, xfers=xfers, contexts=contexts, submitted_at=submitted_at
@@ -640,11 +656,24 @@ class NixlTransferBackend:
                 except TimeoutError:
                     # Tell the owner not to recycle the destination storage while
                     # an already-submitted transfer may still write to it.
-                    setattr(exc, "transfer_destinations_safe", False)
+                    storage_safe = False
+                    unsafe_cleanup = cleanup
                 except Exception:
                     # Transfer errors are reported only after every submitted
                     # transfer has reached a terminal state.
                     pass
+            if isinstance(exc, TransferStartError):
+                if unsafe_cleanup is not None:
+                    exc.resources = (unsafe_cleanup, exc.resources)
+                    exc.cleanup_handles.append(unsafe_cleanup)
+                raise
+            if not storage_safe:
+                raise TransferStartError(
+                    str(exc),
+                    storage_safe=False,
+                    resources=unsafe_cleanup,
+                    cleanup_handles=[unsafe_cleanup],
+                ) from exc
             raise
         return NixlPullHandle(
             agent=self._agent, xfers=xfers, contexts=contexts, submitted_at=submitted_at
@@ -732,8 +761,15 @@ class NixlTransferBackend:
         except Exception as exc:
             # The transport may have accepted the operation before surfacing an
             # error, so its destination cannot be proven safe for immediate reuse.
-            setattr(exc, "transfer_destinations_safe", False)
-            raise
+            cleanup = NixlPullHandle(
+                agent=self._agent, xfers=[xfer], contexts=[ctx], submitted_at=time.perf_counter()
+            )
+            raise TransferStartError(
+                str(exc),
+                storage_safe=False,
+                resources=(xfer, src_descs, dst_descs),
+                cleanup_handles=[cleanup],
+            ) from exc
         return xfer, ctx
 
     def close(self) -> None:

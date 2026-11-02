@@ -25,7 +25,8 @@ from megatron.core.utils import (
     log_single_rank,
 )
 
-from .optimizer_config import ParamKey, ParamPredicate
+from ..transformer.qkv_layout import QKVLayout
+from .optimizer_config import OptimizerConfig, ParamKey, ParamPredicate
 
 try:
     from emerging_optimizers import registry
@@ -34,11 +35,15 @@ try:
         OrthogonalizedOptimizer,
         get_muon_scale_factor,
     )
+    from emerging_optimizers.orthogonalized_optimizers.muon import Muon
     from emerging_optimizers.orthogonalized_optimizers.muon_utils import NSCoeffT, newton_schulz_tp
 
     # It is necessary to import optimizers for the registry to work.
+    # isort: split
+    from emerging_optimizers.legacy_soap import SOAP  # pylint: disable=unused-import
     from emerging_optimizers.scalar_optimizers import Lion  # pylint: disable=unused-import
-    from emerging_optimizers.soap import SOAP  # pylint: disable=unused-import
+
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.muon import FsdpMuon
 
     HAVE_EMERGING_OPTIMIZERS = True
 except ImportError:
@@ -54,8 +59,12 @@ logger = logging.getLogger(__name__)
 # ".dev0" so pre-release builds of that line are accepted too, matching how the TE minimums
 # elsewhere in the tree are written.
 _SYRK_MIN_EO_VERSION = "0.4.0.dev0"
-# newton_schulz() accepts batched (3-D) input from this release onward.
+# newton_schulz() accepts a batched (3-D) input from this release on (PR #170); 0.2.0 fails
+# inside torch.addmm ("mat1 must be a matrix") on the first step.
 _BATCHED_NS_MIN_EO_VERSION = "0.3.0"
+# newton_schulz() dispatches 3-D inputs to the batched SYRK step (batched_tsyrk_ex, PR #276)
+# from this release on; older releases raise TypeError on a 3-D input with use_syrk.
+_BATCHED_SYRK_MIN_EO_VERSION = "0.5.0a0"
 
 
 def get_supported_coefficient_types() -> tuple[str, ...]:
@@ -141,6 +150,15 @@ def _create_emerging_optimizer(config, param_groups, eopt_name, model_chunks, pg
     return optimizer, entry.init_state_fn
 
 
+def _create_fsdp_emerging_optimizer(
+    config: OptimizerConfig, param_groups: list[dict[str, Any]]
+) -> torch.optim.Optimizer:
+    """Build FsdpMuon."""
+    kwargs = _kwargs_from_config(Muon, "muon", config)
+    kwargs["weight_decay_method"] = "decoupled" if config.decoupled_weight_decay else "l2"
+    return FsdpMuon(param_groups, **kwargs)
+
+
 # ===========================================================================
 # Shared helpers
 # ===========================================================================
@@ -173,10 +191,6 @@ def _get_qkv_split_shapes(
         sequence in per-head mode. ``logical_split_shapes`` always contains the selected
         boundaries across the entire logical weight before sharding and padding.
     """
-    # Keep attention imports out of optimizer module initialization: optimizer is itself imported
-    # while megatron.core is being initialized, whereas this helper runs after model construction.
-    from megatron.core.transformer.attention import QKVLayout
-
     layout = (
         model_cfg
         if isinstance(model_cfg, QKVLayout)
@@ -296,7 +310,6 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         weight_decay: float = 0.01,
         use_decoupled_weight_decay: bool = True,
         split_qkv: bool = False,
-        split_qkv_per_head: bool = False,
         is_qkv_fn: Callable[[torch.Tensor], bool] | None = None,
         qkv_split_shapes: list[int] | None = None,
         fp32_matmul_prec: str = "medium",
@@ -307,7 +320,10 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         pg_collection: ProcessGroupCollection | None = None,
         tp_mode: Literal["blockwise", "duplicated", "distributed", "auto"] = "duplicated",
         use_syrk: bool = False,
+        split_qkv_per_head: bool = False,
     ) -> None:
+        if split_qkv_per_head and not split_qkv:
+            raise ValueError("split_qkv_per_head requires split_qkv=True")
         if num_ns_steps < 1:
             raise ValueError(f"num_ns_steps must be at least 1, got {num_ns_steps}")
         if use_syrk and not is_emerging_optimizers_min_version(_SYRK_MIN_EO_VERSION):
@@ -316,8 +332,6 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 f"{get_emerging_optimizers_version()} is installed. Upgrade "
                 "emerging_optimizers or drop --muon-use-syrk."
             )
-        if split_qkv_per_head and not split_qkv:
-            raise ValueError("split_qkv_per_head requires split_qkv=True")
 
         def scaled_orthogonalize_fn(
             grad: torch.Tensor,
@@ -513,8 +527,14 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                         f"{get_emerging_optimizers_version()} is installed. Upgrade "
                         "emerging-optimizers or disable --muon-split-qkv-per-head."
                     )
-                head_rows = split_shapes[0]
-                return orthogonalize_fn(grad.view(len(split_shapes), head_rows, -1)).view_as(grad)
+                if not self.use_syrk or is_emerging_optimizers_min_version(
+                    _BATCHED_SYRK_MIN_EO_VERSION
+                ):
+                    head_rows = split_shapes[0]
+                    return orthogonalize_fn(grad.view(len(split_shapes), head_rows, -1)).view_as(
+                        grad
+                    )
+                # Older SYRK implementations accept only matrices; preserve their 2D path.
             return torch.cat(
                 [orthogonalize_fn(head) for head in torch.split(grad, split_shapes, dim=0)], dim=0
             )
@@ -889,7 +909,6 @@ class TensorParallelAdaptiveMuon(TensorParallelMuon, AdaptiveMuon):
         weight_decay: float = 0.01,
         use_decoupled_weight_decay: bool = True,
         split_qkv: bool = False,
-        split_qkv_per_head: bool = False,
         is_qkv_fn: Callable[[torch.Tensor], bool] | None = None,
         qkv_split_shapes: list[int] | None = None,
         fp32_matmul_prec: str = "medium",
@@ -900,6 +919,7 @@ class TensorParallelAdaptiveMuon(TensorParallelMuon, AdaptiveMuon):
         pg_collection: ProcessGroupCollection | None = None,
         tp_mode: Literal["blockwise", "duplicated", "distributed", "auto"] = "duplicated",
         use_syrk: bool = False,
+        split_qkv_per_head: bool = False,
         moment2_method: Literal["adamuon", "normuon"] = "adamuon",
         beta2: float = 0.95,
         eps: float = 1e-8,
@@ -1002,6 +1022,9 @@ def _muon_registry_config_to_kwargs(config, model_chunks, pg_collection) -> Dict
         return kwargs
     # LayerShardedMuon: its own muon-prefixed kwargs (ns_batch_size, concurrent_groups, ...).
     kwargs.update(_kwargs_from_config(cls, "muon", config))
+    # Layer sharding routes whole matrices to NS homes and implements no QKV split.
+    if kwargs.pop("split_qkv_per_head", False):
+        raise ValueError("muon_tp_mode='layer_sharded' does not implement per-head split-QKV.")
     # 'layer_sharded' selected the class; it is not a TensorParallelMuon mode, so the
     # delegated (empty-homes fallback) path runs the bitwise reference mode instead.
     kwargs["tp_mode"] = "duplicated"
@@ -1022,8 +1045,11 @@ def _default_adam_based_eopt_config_to_kwargs(
     eopt_name, config, model_chunks, pg_collection
 ) -> Dict[str, Any]:
     """Convert OptimizerConfig to default emerging optimizer constructor kwargs."""
-    kwargs = _kwargs_from_config(registry.get_optimizer_cls(eopt_name), eopt_name, config)
-    kwargs["betas"] = (config.adam_beta1, config.adam_beta2)
+    optimizer_cls = registry.get_optimizer_cls(eopt_name)
+    kwargs = _kwargs_from_config(optimizer_cls, eopt_name, config)
+    sig = inspect.signature(optimizer_cls.__init__)
+    if "betas" in sig.parameters:
+        kwargs["betas"] = (config.adam_beta1, config.adam_beta2)
     return kwargs
 
 

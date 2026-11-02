@@ -1,20 +1,25 @@
 # Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import asyncio
+import copy
 import gc
 import logging
 import math
 import os
 import random
+import threading
+import time
 import types
-from collections import OrderedDict, deque
+import weakref
+from collections import Counter, OrderedDict, deque
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Dict, List, Optional, Tuple
 from unittest import mock
 
 import msgpack
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -38,23 +43,34 @@ from megatron.core.inference.contexts.dynamic_context import (
     ActiveRequestCountOverflowError,
     BlockOverflowError,
     DynamicInferenceContext,
+    MaxSequenceLengthOverflowError,
+    PromptPreparationError,
     RequestOverflowError,
     TokenOverflowError,
 )
-from megatron.core.inference.engines import DynamicInferenceEngine, dynamic_engine
-from megatron.core.inference.engines.dynamic_engine import EngineState
+from megatron.core.inference.contexts.mtp_metadata import MTPForwardMode
+from megatron.core.inference.disaggregation.engine import StateHandoffDynamicInferenceEngine
+from megatron.core.inference.engines import DynamicInferenceEngine
+from megatron.core.inference.engines.dynamic import coordinator as dynamic_engine_coordinator
+from megatron.core.inference.engines.dynamic import multimodal as dynamic_engine_multimodal
+from megatron.core.inference.engines.dynamic import requests as dynamic_engine_requests
+from megatron.core.inference.engines.dynamic_engine import EngineState, RequestEntry
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import (
     PREFIX_EOS_TOKEN_ID_FIELD,
     PREFIX_EXPANDED_TOKEN_COUNT_FIELD,
     PREFIX_MEDIA_COUNT_FIELD,
+    RESUMED_GENERATION_FIELD,
     DynamicInferenceEventType,
     DynamicInferenceRequest,
     DynamicInferenceRequestRecord,
     DynamicVLMInferenceRequest,
     FinishedRequestRecord,
+    LiveRequestSnapshot,
+    OffloadedRequestPayload,
     RequestPayloadStageResult,
     RequestPromptPreparationResult,
+    ResumedGeneration,
     Status,
     compute_block_hashes_batched,
     compute_media_cache_key,
@@ -63,25 +79,35 @@ from megatron.core.inference.inference_request import (
 from megatron.core.inference.model_inference_wrappers.gpt.gpt_inference_wrapper import (
     GPTInferenceWrapper,
 )
+from megatron.core.inference.model_inference_wrappers.multimodal.vlm_inference_wrapper import (
+    VLMInferenceWrapper,
+)
 from megatron.core.inference.moe.vllm_fused_moe import VllmFusedMoeBuffers
+from megatron.core.inference.sampling.torch_sampling import TorchSampling
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
     TextGenerationController,
 )
-from megatron.core.inference.utils import InferenceMode
+from megatron.core.inference.utils import DeferredFullGC, InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_local_spec,
+    get_gpt_layer_local_submodules,
     get_gpt_layer_with_inference_spec,
     get_gpt_layer_with_transformer_engine_spec,
     get_gpt_mtp_block_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.models.multimodal.llava_model import LLaVAModel
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.gated_delta_net import HAVE_FLA
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.cuda_graphs import delete_cuda_graphs
-from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope
+from megatron.core.transformer.enums import AttnBackend, CudaGraphModule, InferenceCudaGraphScope
+from megatron.core.transformer.mlp import MLPSubmodules
+from megatron.core.transformer.spec_utils import ModuleSpec, get_submodules
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import is_fa_min_version, is_te_min_version
 from tests.unit_tests.inference.engines.ssm_test_helpers import (
     hybrid_mixer_kwargs,
@@ -96,6 +122,32 @@ try:
     HAVE_TORCH_MEMORY_SAVER = True
 except ImportError:
     HAVE_TORCH_MEMORY_SAVER = False
+
+pytestmark = pytest.mark.single_rank
+
+
+@pytest.mark.parametrize("coordinator", [None, "cooperative", "wedged"])
+def test_shutdown_reaps_the_spawned_coordinator(coordinator):
+    """shutdown() closes the spawned coordinator's pipe and joins it before reporting STOPPED,
+    terminating one that does not exit; a rank that spawned none has nothing to reap."""
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.requests, engine._in_custom_gc_mode = {}, False
+    engine.zmq_context = mock.Mock(closed=True)
+    stopped = asyncio.Event()
+    engine._state_events = {EngineState.STOPPED: stopped}
+    proc, pipe = mock.Mock(), mock.Mock()
+    proc.is_alive.return_value = coordinator == "wedged"
+    proc.join.side_effect = lambda *_: stopped.is_set() and pytest.fail("joined after STOPPED")
+    if coordinator is not None:
+        engine.inference_coordinator_process, engine._coordinator_pipe = proc, pipe
+
+    asyncio.run(engine.shutdown())
+
+    assert stopped.is_set()
+    assert pipe.close.call_count == (coordinator is not None)
+    joins = {None: [], "cooperative": [mock.call(10.0)], "wedged": [mock.call(10.0), mock.call()]}
+    assert proc.join.call_args_list == joins[coordinator]
+    assert proc.terminate.call_count == (coordinator == "wedged")
 
 
 class _ImageOnlyCapabilityWrapper:
@@ -150,6 +202,8 @@ def _build_mock_vlm_engine(image_embeddings):
     engine._vision_embedding_cache = OrderedDict()
     engine._get_cached_vision_embedding = mock.Mock(return_value=None)
     engine._cache_vision_embedding = mock.Mock()
+    engine._has_deferred_image_encodes = False
+    engine.waiting_request_ids = deque()
     return engine, wrapper
 
 
@@ -158,7 +212,7 @@ def _make_vision_cache_entry(
 ):
     if imgs is None:
         imgs = torch.empty(0)
-    return dynamic_engine._VisionCacheEntry(
+    return dynamic_engine_multimodal._VisionCacheEntry(
         embedding=embedding,
         modality=modality,
         imgs=imgs,
@@ -253,16 +307,33 @@ def test_build_vlm_request_preserves_preexpanded_tokens_and_derives_mask():
     wrapper.build_preexpanded_media_token_mask.assert_called_once_with(tokens, "image")
 
 
-def test_build_vlm_request_rejects_preexpanded_embedding_count_mismatch():
+def _run_deferred_encode(engine, request):
+    """Run the encode admission deferred, as schedule_waiting_requests does before prefill."""
+    engine.waiting_request_ids.append(request.request_id)
+    engine.get_request = lambda request_id: request
+    engine.context.max_tokens = 4096
+    engine._handle_failed_request = mock.Mock()
+    with mock.patch.object(torch.cuda, "current_device", return_value=torch.device("cpu")):
+        engine._encode_waiting_images()
+
+
+def test_build_vlm_request_fails_preexpanded_embedding_count_mismatch_at_encode():
     engine, wrapper = _build_mock_vlm_engine(torch.ones(1, 4))
     wrapper.build_preexpanded_media_token_mask.return_value = torch.tensor(
         [-1, 0, 1, -1], dtype=torch.int64
     )
 
-    with pytest.raises(ValueError, match="2 media-token position.*1 embedding"):
-        _call_build_vlm_request(
-            engine, torch.tensor([10, 99, 99, 20], dtype=torch.int64), media_tokens_preexpanded=True
-        )
+    request = _call_build_vlm_request(
+        engine, torch.tensor([10, 99, 99, 20], dtype=torch.int64), media_tokens_preexpanded=True
+    )
+    request.add_event_error_nontransient = mock.Mock()
+    _run_deferred_encode(engine, request)
+
+    (error,), _ = request.add_event_error_nontransient.call_args
+    assert "2 media-token position" in str(error) and "1 embedding" in str(error)
+    engine._handle_failed_request.assert_called_once_with(
+        request.request_id, stage="encode its images before prefill"
+    )
 
 
 def test_build_vlm_request_validates_cached_embedding_count_once():
@@ -288,12 +359,18 @@ def test_build_vlm_request_keeps_compact_expansion_path():
     request = _call_build_vlm_request(engine, compact_tokens, media_tokens_preexpanded=False)
 
     wrapper.expand_image_tokens.assert_called_once()
+    wrapper._forward_vision_encoder.assert_not_called()  # deferred to prefill scheduling
+    assert request.prompt_tokens.tolist() == [10, 99, 99, 20]
+    assert request.image_token_mask.tolist() == [-1, 0, 1, -1]
+
+    _run_deferred_encode(engine, request)
+
     encoder_args, encoder_kwargs = wrapper._forward_vision_encoder.call_args
     assert torch.equal(encoder_args[0], torch.ones(1, 2, 4))
     assert encoder_kwargs["num_image_tiles"] is None
     assert torch.equal(encoder_kwargs["imgs_sizes"], torch.tensor([[2, 2]]))
-    assert request.prompt_tokens.tolist() == [10, 99, 99, 20]
-    assert request.image_token_mask.tolist() == [-1, 0, 1, -1]
+    assert request.image_embeddings is not None
+    engine._handle_failed_request.assert_not_called()
 
 
 def test_build_vlm_request_stitches_expanded_multimodal_prefix():
@@ -373,7 +450,9 @@ def test_build_vlm_request_rejects_unexpected_placeholders_after_expanded_prefix
 
 def test_expanded_prefix_metadata_reports_every_missing_preparer_field():
     with pytest.raises(ValueError) as error:
-        dynamic_engine._take_expanded_prefix_stitching_metadata({PREFIX_MEDIA_COUNT_FIELD: 1})
+        dynamic_engine_multimodal._take_expanded_prefix_stitching_metadata(
+            {PREFIX_MEDIA_COUNT_FIELD: 1}
+        )
 
     message = str(error.value)
     assert PREFIX_EXPANDED_TOKEN_COUNT_FIELD in message
@@ -394,7 +473,7 @@ def test_expanded_prefix_metadata_validates_each_field(field, bad_value):
     metadata[field] = bad_value
 
     with pytest.raises(ValueError, match="nonnegative integer"):
-        dynamic_engine._take_expanded_prefix_stitching_metadata(metadata)
+        dynamic_engine_multimodal._take_expanded_prefix_stitching_metadata(metadata)
 
 
 def test_build_vlm_request_expands_only_new_suffix_media():
@@ -469,7 +548,7 @@ def test_build_vlm_request_offsets_suffix_embeddings_after_multiple_prefix_media
 
 
 def test_slice_suffix_video_metadata_uses_frame_offset_for_image_sizes():
-    result = dynamic_engine._slice_suffix_media_metadata(
+    result = dynamic_engine_multimodal._slice_suffix_media_metadata(
         2,
         num_tiles=None,
         imgs_sizes=torch.tensor([[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [6, 6]]),
@@ -486,7 +565,7 @@ def test_slice_suffix_video_metadata_uses_frame_offset_for_image_sizes():
 
 
 def test_slice_suffix_static_tiling_metadata_uses_logical_media_count():
-    result = dynamic_engine._slice_suffix_media_metadata(
+    result = dynamic_engine_multimodal._slice_suffix_media_metadata(
         1,
         num_tiles=torch.tensor([2, 3]),
         imgs_sizes=None,
@@ -501,7 +580,7 @@ def test_slice_suffix_static_tiling_metadata_uses_logical_media_count():
 
 def test_slice_suffix_metadata_rejects_prefix_media_overcount():
     with pytest.raises(ValueError, match="prefix media count exceeds"):
-        dynamic_engine._slice_suffix_media_metadata(
+        dynamic_engine_multimodal._slice_suffix_media_metadata(
             2,
             num_tiles=None,
             imgs_sizes=torch.tensor([[2, 2]]),
@@ -584,7 +663,7 @@ def test_build_vlm_request_reuses_client_media_cache_key():
     wrapper.expand_image_tokens.return_value = ([[10, -1, -1, 20]], [[None, 0, 1, None]])
 
     with mock.patch(
-        "megatron.core.inference.engines.dynamic_engine.compute_media_cache_key"
+        "megatron.core.inference.engines.dynamic.multimodal.compute_media_cache_key"
     ) as compute_key:
         request = _call_build_vlm_request(
             engine,
@@ -605,7 +684,7 @@ def test_build_vlm_request_reuses_cached_preprocessed_media_without_raw_input():
     engine, wrapper = _build_mock_vlm_engine(torch.ones(2, 4))
     cached_imgs = torch.ones(1, 2, 4)
     cached_sizes = torch.tensor([[2, 2]])
-    cached_entry = dynamic_engine._VisionCacheEntry(
+    cached_entry = dynamic_engine_multimodal._VisionCacheEntry(
         embedding=torch.ones(2, 4),
         modality="image",
         imgs=cached_imgs,
@@ -790,7 +869,7 @@ def test_schedule_requests_skips_cached_media_payload_and_preprocessing():
     engine.requests = {}
     engine.failed_request_ids = []
     engine.add_request = mock.Mock()
-    cached_entry = dynamic_engine._VisionCacheEntry(
+    cached_entry = dynamic_engine_multimodal._VisionCacheEntry(
         embedding=torch.ones(1),
         modality="image",
         imgs=torch.ones(1),
@@ -817,11 +896,11 @@ def test_schedule_requests_skips_cached_media_payload_and_preprocessing():
     engine.socket_for_receiving_requests = mock.Mock()
     engine.socket_for_receiving_requests.recv_multipart.side_effect = [
         message,
-        dynamic_engine.zmq.Again,
+        dynamic_engine_coordinator.zmq.Again,
     ]
 
     with mock.patch.object(
-        dynamic_engine, "resolve_multimodal_data_for_engine"
+        dynamic_engine_coordinator, "resolve_multimodal_data_for_engine"
     ) as resolve_multimodal_data:
         assert engine.schedule_requests() == 1
 
@@ -834,6 +913,434 @@ def test_schedule_requests_skips_cached_media_payload_and_preprocessing():
         "media_cache_key": "shared-image",
         "media_tokens_preexpanded": True,
     }
+
+
+def _patch_count(imgs_sizes):
+    """Embeddings per image for the mock encoder below: a 2x2-pixel patch grid, no merging."""
+    return [(h // 2) * (w // 2) for h, w in imgs_sizes.tolist()]
+
+
+def _arange_encoder(imgs, num_image_tiles=None, imgs_sizes=None):
+    total = sum(_patch_count(imgs_sizes))
+    return torch.arange(total, dtype=torch.float32).view(total, 1, 1)
+
+
+def _waiting_image_request(request_id, imgs_sizes, *, media_cache_key=None):
+    sizes = torch.tensor(imgs_sizes)
+    count = sum(_patch_count(sizes))
+    request = mock.Mock(spec=DynamicVLMInferenceRequest)
+    request.request_id = request_id
+    request.image_embeddings = None
+    request.imgs = torch.full((1, count, 3), float(request_id))
+    request.imgs_sizes = sizes
+    request.image_token_mask = torch.tensor([-1] + list(range(count)) + [-1])
+    request.deferred_image_embedding_count = count
+    request.media_cache_key = media_cache_key
+    request.num_img_embeddings_per_tile = 0
+    request.video_frame_indices = None
+    request.video_fps = None
+    return request
+
+
+def _build_waiting_engine(requests, *, max_tokens=4096):
+    """An engine whose waiting queue holds ``requests`` and whose wrapper encodes arange()."""
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    wrapper = mock.Mock()
+    wrapper._forward_vision_encoder.side_effect = _arange_encoder
+    engine.controller = mock.Mock(inference_wrapped_model=wrapper)
+    engine.context = mock.Mock(max_tokens=max_tokens)
+    by_id = {request.request_id: request for request in requests}
+    engine.get_request = lambda request_id: by_id[request_id]
+    engine.waiting_request_ids = deque(by_id)
+    engine._has_deferred_image_encodes = True
+    engine.vision_embedding_cache_max_bytes = 0
+    engine._get_cached_vision_embedding = mock.Mock(return_value=None)
+    engine._cache_vision_embedding = mock.Mock()
+    engine._handle_failed_request = mock.Mock()
+    return engine, wrapper
+
+
+def _encode_waiting(engine):
+    with mock.patch.object(torch.cuda, "current_device", return_value=torch.device("cpu")):
+        engine._encode_waiting_images()
+
+
+def test_build_vlm_request_defers_encode_with_the_expected_embedding_count():
+    engine, wrapper = _build_mock_vlm_engine(torch.ones(2, 4))
+    wrapper.expand_image_tokens.return_value = ([[10, -1, -1, 20]], [[None, 0, 1, None]])
+
+    request = _call_build_vlm_request(
+        engine, torch.tensor([10, 42, 20], dtype=torch.int64), media_tokens_preexpanded=False
+    )
+
+    wrapper._forward_vision_encoder.assert_not_called()
+    engine._cache_vision_embedding.assert_not_called()
+    assert request.image_embeddings is None
+    assert request.deferred_image_embedding_count == 2
+    assert request.image_token_mask.tolist() == [-1, 0, 1, -1]
+    assert torch.equal(request.imgs, torch.ones(1, 2, 4))
+    assert engine._has_deferred_image_encodes is True
+    _, kwargs = engine.context.add_vlm_request_data.call_args
+    assert kwargs["image_embeddings"] is None
+
+
+def test_encode_waiting_images_does_not_recache_a_cache_hit():
+    hit = _waiting_image_request(1, [[4, 4]], media_cache_key="hit")
+    fresh = _waiting_image_request(2, [[4, 4]])
+    other = _waiting_image_request(3, [[2, 4]])
+    engine, _ = _build_waiting_engine([hit, fresh, other])
+    engine._get_cached_vision_embedding.side_effect = lambda key: (
+        torch.full((4, 1, 1), 7.0) if key == "hit" else None
+    )
+
+    _encode_waiting(engine)
+
+    cached_ids = [c.args[0] for c in engine.context.add_vlm_request_data.call_args_list]
+    assert cached_ids == [1, 2, 3]
+    assert engine._cache_vision_embedding.call_count == 2  # the two freshly encoded ones
+    assert hit.image_embeddings.flatten().tolist() == [7.0] * 4
+    assert hit.deferred_image_embedding_count is None
+
+
+def test_encode_waiting_images_handles_out_of_memory_per_request():
+    requests = [_waiting_image_request(1, [[4, 4]]), _waiting_image_request(2, [[4, 4]])]
+    engine, wrapper = _build_waiting_engine(requests)
+    wrapper._forward_vision_encoder.side_effect = torch.cuda.OutOfMemoryError("CUDA OOM")
+
+    _encode_waiting(engine)  # must not raise: the engine loop stays up
+
+    # One shared attempt, then one per-request attempt each; both requests fail on their own.
+    assert wrapper._forward_vision_encoder.call_count == 3
+    assert sorted(c.args[0] for c in engine._handle_failed_request.call_args_list) == [1, 2]
+    assert list(engine.waiting_request_ids) == []
+    assert engine._has_deferred_image_encodes is False
+
+
+def test_encode_waiting_images_keeps_the_flag_when_a_pass_is_interrupted():
+    requests = [_waiting_image_request(1, [[4, 4]]), _waiting_image_request(2, [[4, 4]])]
+    engine, wrapper = _build_waiting_engine(requests)
+    engine._get_cached_vision_embedding.side_effect = RuntimeError("cache lookup broke")
+
+    with pytest.raises(RuntimeError):
+        _encode_waiting(engine)
+
+    wrapper._forward_vision_encoder.assert_not_called()
+    assert engine._has_deferred_image_encodes is True  # the next pass retries them
+
+
+def test_encode_waiting_images_falls_back_per_request_after_a_count_mismatch(caplog):
+    requests = [_waiting_image_request(1, [[4, 4]]), _waiting_image_request(2, [[2, 4]])]
+    engine, wrapper = _build_waiting_engine(requests)
+    wrapper._forward_vision_encoder.side_effect = (
+        lambda imgs, num_image_tiles=None, imgs_sizes=None: (
+            torch.zeros(1, 1, 1)
+            if len(imgs_sizes) > 1
+            else _arange_encoder(imgs, imgs_sizes=imgs_sizes)
+        )
+    )
+
+    with caplog.at_level(logging.WARNING, logger=dynamic_engine_multimodal.logger.name):
+        _encode_waiting(engine)
+
+    assert "shared vision encoding of 2 requests failed" in caplog.text
+    assert all(request.image_embeddings is not None for request in requests)
+    engine._handle_failed_request.assert_not_called()
+    # Only this group fell back: later image requests are still deferred and batched.
+    assert engine._can_defer_image_encode(
+        imgs=torch.ones(1, 4, 3), num_tiles=None, imgs_sizes=torch.tensor([[4, 4]]), num_frames=None
+    )
+
+
+def test_refresh_leaves_a_waiting_deferred_request_to_the_shared_encode():
+    request = _waiting_image_request(7, [[4, 4]])
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.waiting_request_ids = deque([7])
+    engine._has_deferred_image_encodes = False
+    wrapper = mock.Mock()
+    engine.controller = mock.Mock(inference_wrapped_model=wrapper)
+
+    engine._refresh_vlm_request_data(request)
+
+    wrapper._forward_vision_encoder.assert_not_called()
+    assert request.image_embeddings is None
+    assert engine._has_deferred_image_encodes is True
+
+
+def test_build_vlm_request_encodes_at_admission_for_non_concatenable_layout():
+    engine, wrapper = _build_mock_vlm_engine(torch.ones(2, 4))
+    wrapper.expand_image_tokens.return_value = ([[10, -1, -1, 20]], [[None, 0, 1, None]])
+    params = SamplingParams(num_tokens_to_generate=1, termination_id=0)
+
+    with mock.patch.object(torch.cuda, "current_device", return_value=torch.device("cpu")):
+        request = engine._build_vlm_request(
+            request_id=1,
+            prompt_str=None,
+            tokens=torch.tensor([10, 42, 20], dtype=torch.int64),
+            sampling_params=params,
+            imgs=torch.ones(2, 3, 4, 4),  # [N, C, H, W]: not a patch layout the engine can concat
+            num_tiles=None,
+            num_img_embeddings_per_tile=0,
+            imgs_sizes=torch.tensor([[2, 2]]),
+            media_tokens_preexpanded=False,
+        )
+
+    wrapper._forward_vision_encoder.assert_called_once()
+    assert request.deferred_image_embedding_count is None
+
+
+def test_schedule_waiting_requests_encodes_deferred_images_first():
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    order = []
+    engine._encode_waiting_images = mock.Mock(side_effect=lambda: order.append("encode"))
+    engine.schedule_non_chunked_prefill = mock.Mock(side_effect=lambda: order.append("prefill"))
+    engine.enable_chunked_prefill = False
+    engine.waiting_request_ids = deque()
+    engine._generation_epoch = None
+
+    engine.schedule_waiting_requests()
+
+    assert order == ["encode", "prefill"]
+
+
+def test_encode_waiting_images_shares_one_encoder_call():
+    text_request = mock.Mock(spec=DynamicInferenceRequest)
+    text_request.request_id = 2
+    requests = [
+        _waiting_image_request(1, [[4, 4]]),  # 4 embeddings
+        text_request,
+        _waiting_image_request(3, [[2, 4], [4, 4]]),  # 2 + 4 embeddings
+    ]
+    engine, wrapper = _build_waiting_engine(requests)
+
+    _encode_waiting(engine)
+
+    wrapper._forward_vision_encoder.assert_called_once()
+    encoder_args, encoder_kwargs = wrapper._forward_vision_encoder.call_args
+    assert encoder_args[0].shape == (1, 10, 3)
+    assert encoder_args[0][0, :4, 0].tolist() == [1.0] * 4
+    assert encoder_args[0][0, 4:, 0].tolist() == [3.0] * 6
+    assert encoder_kwargs["imgs_sizes"].tolist() == [[4, 4], [2, 4], [4, 4]]
+    assert requests[0].image_embeddings.flatten().tolist() == [0.0, 1.0, 2.0, 3.0]
+    assert requests[2].image_embeddings.flatten().tolist() == [4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+    assert [c.args[0] for c in engine.context.add_vlm_request_data.call_args_list] == [1, 3]
+    assert engine._cache_vision_embedding.call_count == 2
+    assert list(engine.waiting_request_ids) == [1, 2, 3]
+    engine._handle_failed_request.assert_not_called()
+
+
+def test_encode_waiting_images_copies_shared_slices_that_go_into_the_cache():
+    keyed_request = _waiting_image_request(1, [[4, 4]], media_cache_key="a")
+    unkeyed_request = _waiting_image_request(2, [[4, 4]])
+    engine, wrapper = _build_waiting_engine([keyed_request, unkeyed_request])
+    engine.vision_embedding_cache_max_bytes = 1 << 20
+
+    _encode_waiting(engine)
+
+    wrapper._forward_vision_encoder.assert_called_once()
+    # The cache sizes an entry by its storage, so a cached slice must own its memory.
+    (cached,) = [c.args[1] for c in engine._cache_vision_embedding.call_args_list if c.args[0]]
+    assert cached.untyped_storage().nbytes() == cached.numel() * cached.element_size()
+    assert keyed_request.image_embeddings is cached
+    shared = unkeyed_request.image_embeddings
+    assert shared.untyped_storage().nbytes() > shared.numel() * shared.element_size()
+    assert keyed_request.image_embeddings.flatten().tolist() == [0.0, 1.0, 2.0, 3.0]
+    assert unkeyed_request.image_embeddings.flatten().tolist() == [4.0, 5.0, 6.0, 7.0]
+
+
+def test_encode_waiting_images_skips_requests_already_encoded_or_cached():
+    encoded_request = _waiting_image_request(1, [[4, 4]])
+    encoded_request.image_embeddings = torch.zeros(4, 1, 1)
+    cached_request = _waiting_image_request(2, [[4, 4]], media_cache_key="hit")
+    fresh_request = _waiting_image_request(3, [[4, 4]])
+    engine, wrapper = _build_waiting_engine([encoded_request, cached_request, fresh_request])
+    engine._get_cached_vision_embedding.side_effect = lambda key: (
+        torch.full((4, 1, 1), 7.0) if key == "hit" else None
+    )
+
+    _encode_waiting(engine)
+
+    # Only the fresh request needs the encoder, and alone it takes the per-request path.
+    wrapper._forward_vision_encoder.assert_called_once()
+    assert wrapper._forward_vision_encoder.call_args.kwargs["imgs_sizes"].tolist() == [[4, 4]]
+    assert cached_request.image_embeddings.flatten().tolist() == [7.0] * 4
+    assert fresh_request.image_embeddings.flatten().tolist() == [0.0, 1.0, 2.0, 3.0]
+    assert encoded_request.image_embeddings.flatten().tolist() == [0.0] * 4
+
+
+def test_encode_waiting_images_encodes_shared_media_key_once():
+    requests = [
+        _waiting_image_request(1, [[4, 4]], media_cache_key="same"),
+        _waiting_image_request(2, [[4, 4]], media_cache_key="same"),
+        _waiting_image_request(3, [[2, 4]], media_cache_key="other"),
+    ]
+    engine, wrapper = _build_waiting_engine(requests)
+
+    _encode_waiting(engine)
+
+    wrapper._forward_vision_encoder.assert_called_once()
+    assert wrapper._forward_vision_encoder.call_args.kwargs["imgs_sizes"].tolist() == [
+        [4, 4],
+        [2, 4],
+    ]
+    assert requests[0].image_embeddings.flatten().tolist() == [0.0, 1.0, 2.0, 3.0]
+    assert torch.equal(requests[1].image_embeddings, requests[0].image_embeddings)
+    assert requests[2].image_embeddings.flatten().tolist() == [4.0, 5.0]
+
+
+def test_encode_waiting_images_caps_each_shared_call_at_max_tokens():
+    requests = [_waiting_image_request(i, [[4, 4]]) for i in (1, 2, 3)]  # 4 embeddings each
+    engine, wrapper = _build_waiting_engine(requests, max_tokens=8)
+
+    _encode_waiting(engine)
+
+    # 4 + 4 fits the budget; the third request is alone and takes the per-request path.
+    sizes = [
+        c.kwargs["imgs_sizes"].tolist() for c in wrapper._forward_vision_encoder.call_args_list
+    ]
+    assert sizes == [[[4, 4], [4, 4]], [[4, 4]]]
+    for request in requests:
+        assert request.image_embeddings.flatten().tolist() == [0.0, 1.0, 2.0, 3.0] or (
+            request.image_embeddings.flatten().tolist() == [4.0, 5.0, 6.0, 7.0]
+        )
+    assert all(request.image_embeddings is not None for request in requests)
+
+
+def test_encode_waiting_images_falls_back_per_request_when_shared_call_fails(caplog):
+    requests = [_waiting_image_request(1, [[4, 4]]), _waiting_image_request(2, [[4, 4]])]
+    engine, wrapper = _build_waiting_engine(requests)
+
+    def _encode(imgs, num_image_tiles=None, imgs_sizes=None):
+        if len(imgs_sizes) > 1:
+            raise RuntimeError("encoder exploded")
+        return _arange_encoder(imgs, imgs_sizes=imgs_sizes)
+
+    wrapper._forward_vision_encoder.side_effect = _encode
+
+    with caplog.at_level(logging.WARNING, logger=dynamic_engine_multimodal.logger.name):
+        _encode_waiting(engine)
+
+    assert "shared vision encoding of 2 requests failed" in caplog.text
+    assert wrapper._forward_vision_encoder.call_count == 3
+    for request in requests:
+        assert request.image_embeddings.flatten().tolist() == [0.0, 1.0, 2.0, 3.0]
+    engine._handle_failed_request.assert_not_called()
+
+
+def test_encode_waiting_images_fails_only_the_request_whose_encode_is_wrong():
+    bad_request = _waiting_image_request(1, [[4, 4]])
+    good_request = _waiting_image_request(2, [[2, 4]])
+    engine, wrapper = _build_waiting_engine([bad_request, good_request])
+
+    def _encode(imgs, num_image_tiles=None, imgs_sizes=None):
+        total = sum(_patch_count(imgs_sizes))
+        if total == 6:  # the shared call: wrong total forces the per-request fallback
+            return torch.zeros(5, 1, 1)
+        if total == 4:  # bad_request alone: still one embedding short
+            return torch.zeros(3, 1, 1)
+        return _arange_encoder(imgs, imgs_sizes=imgs_sizes)
+
+    wrapper._forward_vision_encoder.side_effect = _encode
+
+    _encode_waiting(engine)
+
+    engine._handle_failed_request.assert_called_once_with(
+        1, stage="encode its images before prefill"
+    )
+    bad_request.add_event_error_nontransient.assert_called_once()
+    assert list(engine.waiting_request_ids) == [2]
+    assert bad_request.image_embeddings is None
+    assert good_request.image_embeddings.flatten().tolist() == [0.0, 1.0]
+    assert [c.args[0] for c in engine.context.add_vlm_request_data.call_args_list] == [2]
+
+
+def test_encode_waiting_images_returns_at_once_without_deferred_admissions():
+    engine, wrapper = _build_waiting_engine([_waiting_image_request(1, [[4, 4]])])
+    engine._has_deferred_image_encodes = False
+    engine.get_request = mock.Mock(side_effect=AssertionError("queue must not be scanned"))
+
+    _encode_waiting(engine)
+
+    wrapper._forward_vision_encoder.assert_not_called()
+
+
+def test_encode_waiting_images_clears_the_flag_once_the_queue_is_encoded():
+    request = _waiting_image_request(1, [[4, 4]])
+    engine, _ = _build_waiting_engine([request, _waiting_image_request(2, [[4, 4]])])
+
+    _encode_waiting(engine)
+
+    assert engine._has_deferred_image_encodes is False
+    assert request.deferred_image_embedding_count is None
+
+
+def test_encode_waiting_images_concatenates_two_dimensional_patch_tensors():
+    requests = [_waiting_image_request(1, [[4, 4]]), _waiting_image_request(2, [[2, 4]])]
+    for request in requests:
+        request.imgs = request.imgs[0]  # [P, F]
+    engine, wrapper = _build_waiting_engine(requests)
+
+    _encode_waiting(engine)
+
+    wrapper._forward_vision_encoder.assert_called_once()
+    assert wrapper._forward_vision_encoder.call_args.args[0].shape == (6, 3)
+    assert requests[0].image_embeddings.flatten().tolist() == [0.0, 1.0, 2.0, 3.0]
+    assert requests[1].image_embeddings.flatten().tolist() == [4.0, 5.0]
+
+
+def test_encode_waiting_images_falls_back_per_request_on_mixed_layouts(caplog):
+    requests = [_waiting_image_request(1, [[4, 4]]), _waiting_image_request(2, [[2, 4]])]
+    requests[1].imgs = requests[1].imgs[0]  # one [P, F] among [1, P, F]
+    engine, wrapper = _build_waiting_engine(requests)
+
+    with caplog.at_level(logging.WARNING, logger=dynamic_engine_multimodal.logger.name):
+        _encode_waiting(engine)
+
+    assert "cannot concatenate image tensors" in caplog.text
+    assert wrapper._forward_vision_encoder.call_count == 2
+    assert all(request.image_embeddings is not None for request in requests)
+
+
+def test_encode_waiting_images_fails_duplicates_of_a_failed_primary():
+    primary = _waiting_image_request(1, [[4, 4]], media_cache_key="same")
+    duplicate = _waiting_image_request(2, [[4, 4]], media_cache_key="same")
+    engine, wrapper = _build_waiting_engine([primary, duplicate])
+    wrapper._forward_vision_encoder.side_effect = RuntimeError("encoder exploded")
+
+    _encode_waiting(engine)
+
+    assert sorted(c.args[0] for c in engine._handle_failed_request.call_args_list) == [1, 2]
+    assert list(engine.waiting_request_ids) == []
+    engine._cache_vision_embedding.assert_not_called()
+
+
+def test_encode_waiting_images_duplicates_share_the_primary_without_recaching():
+    primary = _waiting_image_request(1, [[4, 4]], media_cache_key="same")
+    duplicate = _waiting_image_request(2, [[4, 4]], media_cache_key="same")
+    engine, _ = _build_waiting_engine([primary, duplicate])
+
+    _encode_waiting(engine)
+
+    assert engine._cache_vision_embedding.call_count == 1
+    assert torch.equal(duplicate.image_embeddings, primary.image_embeddings)
+    assert [c.args[0] for c in engine.context.add_vlm_request_data.call_args_list] == [1, 2]
+
+
+def test_encode_waiting_images_fails_only_the_member_whose_count_disagrees():
+    short_request = _waiting_image_request(1, [[4, 4]])
+    short_request.deferred_image_embedding_count = 3  # admission count disagrees with its mask
+    other_request = _waiting_image_request(2, [[2, 4]])
+    engine, wrapper = _build_waiting_engine([short_request, other_request])
+
+    _encode_waiting(engine)
+
+    # The shared call returns 4 + 2 = 6 rows against the 3 + 2 = 5 the counts expect, so the
+    # group is encoded per request: the first request's 4 rows disagree with its count of 3 and
+    # only it fails.
+    engine._handle_failed_request.assert_called_once_with(
+        1, stage="encode its images before prefill"
+    )
+    assert list(engine.waiting_request_ids) == [2]
+    assert other_request.image_embeddings is not None
 
 
 def teardown_module(module):
@@ -902,9 +1409,13 @@ class DynamicEngineTestConfig:
     tensor_model_parallel_size: int = 1
     pipeline_model_parallel_size: int = 1
     expert_model_parallel_size: int = 1
+    expert_tensor_parallel_size: Optional[int] = None
     # EP process groups can also exercise dense models; build MoE layers only
     # when a test explicitly owns that model behavior.
     use_moe_layer_spec: bool = False
+    num_moe_experts: Optional[int] = None
+    moe_grouped_gemm: Optional[bool] = None
+    moe_token_dispatcher_type: str = TransformerConfig.moe_token_dispatcher_type
     sequence_parallel: bool = False
 
     use_fixed_output_lengths: bool = False
@@ -917,7 +1428,12 @@ class DynamicEngineTestConfig:
     cuda_graph_sizing_distribution: CudaGraphSizingDistribution = CudaGraphSizingDistribution.HYBRID
     cuda_graph_mixed_prefill_count: Optional[int] = 16
     cuda_graph_max_tokens: int = 512
+    cuda_graph_warmup_steps: int = 3
     fp8: bool = False
+    fp8_recipe: str = "tensorwise"
+    zero_model_parameters: bool = False
+    batch_invariant_mode: bool = False
+    batch_invariant_backend: str = "te_native"
     hidden_size: Optional[int] = None
     model_provider: str = "gpt"
     flash_attention_version: Optional[int] = 2
@@ -929,6 +1445,7 @@ class DynamicEngineTestConfig:
     return_log_probs: bool = False
     top_n_logprobs: int = 0
     logprobs_mode: str = "raw_logprobs"
+    request_metadata_types: Optional[List[Tuple[str, torch.dtype]]] = None
     materialize_only_last_token_logits: bool = True
     skip_prompt_log_probs: bool = False
     enable_chunked_prefill: bool = False
@@ -945,9 +1462,20 @@ class DynamicEngineTestConfig:
     inference_cuda_graph_scope: InferenceCudaGraphScope = InferenceCudaGraphScope.block
     cuda_graph_impl: Optional[str] = None
     force_build_cuda_graphs: bool = False
+    defer_cuda_graph_creation: bool = False
     transformer_impl: str = "local"
+    inference_grouped_gemm_backend: str = "vllm"
+    inference_moe_nvfp4_recipe: Optional[str] = None
+    normalization: str = "LayerNorm"
     inference_moe_token_dispatcher_type: str = "nccl"
     moe_enable_routing_replay: bool = False
+    moe_router_topk: int = 2
+    moe_router_pre_softmax: bool = False
+    moe_router_score_function: str = "softmax"
+    moe_num_hash_layers: int = 0
+    moe_apply_probs_on_input: bool = False
+    moe_latent_size: Optional[int] = None
+    moe_use_norm_before_up_proj: bool = False
     # If False, do not build cuda graphs in the tests, even if
     # num_cuda_graphs is set.
     # For tests concerning cuda-graph warmups, we set this to False
@@ -955,11 +1483,18 @@ class DynamicEngineTestConfig:
     # relevant to the test. The tests only check if the required
     # context attributes are set correctly.
     suspend_resume_interval: Optional[int] = None
+    # Build the engine SUSPENDED; _run_test resumes it before adding requests.
+    start_suspended: bool = False
     kv_cache_management_mode: str = "persist"
+    kv_transport_backend: str = "nixl"
     static_kv_memory_pointers: bool = True
+    allow_stale_multimodal_embeddings: bool = False
     track_generated_token_events: bool = False
     track_paused_request_events: bool = False
     num_speculative_tokens: int = 0
+    mtp_num_layers: Optional[int] = None
+    mamba_replay_ssm: bool = False
+    mamba_replay_buffer_len: int = 16
     # A repeated (rather than per-depth) MTP head is one of the gates on
     # DynamicInferenceContext.enable_mtp_kv_cache; set it to exercise the MTP draft KV cache.
     mtp_use_repeated_layer: bool = False
@@ -983,6 +1518,9 @@ class DynamicEngineTestConfig:
     top_p: float = 0.0
     offset_sampling_seed_by_dp_rank: bool = True
     async_sched_mode: AsyncScheduleMode = AsyncScheduleMode.ASYNC
+    engine_cls: Optional[type] = None
+    # Tests leave process-wide GC alone unless they exercise a gc mode.
+    gc_mode: str = "default"
     # Sliding-window attention config. When `window_size` is None, SWA is
     # disabled and all layers do full causal attention. When set to a
     # `(left, right)` tuple, layers selected by `window_attn_skip_freq` use a
@@ -999,6 +1537,11 @@ class DynamicEngineTestConfig:
             self.position_embedding_type = (
                 "none" if self.num_speculative_tokens else "learned_absolute"
             )
+
+        # Preserve the historical test-harness behavior while allowing tests to
+        # build dormant or repeated MTP layers independently of active speculation.
+        if self.mtp_num_layers is None:
+            self.mtp_num_layers = self.num_speculative_tokens
 
         # Compute max_sequence_length.
         if self.max_sequence_length is None:
@@ -1143,6 +1686,7 @@ class DynamicInferenceEngineTestBase:
                 kv_cache_management_mode=KVCacheManagementMode(
                     test_config.kv_cache_management_mode
                 ),
+                kv_transport_backend=test_config.kv_transport_backend,
                 static_kv_memory_pointers=test_config.static_kv_memory_pointers,
                 enable_chunked_prefill=test_config.enable_chunked_prefill,
                 enable_prefix_caching=test_config.enable_prefix_caching,
@@ -1151,13 +1695,19 @@ class DynamicInferenceEngineTestBase:
                 use_flashinfer_fused_rope=test_config.use_flashinfer_fused_rope,
                 # this is for compatibility with the LTS environment
                 unified_memory_level=0,  # unit tests currently broken with UVM
+                allow_stale_multimodal_embeddings=(test_config.allow_stale_multimodal_embeddings),
                 track_generated_token_events=test_config.track_generated_token_events,
                 track_paused_request_events=test_config.track_paused_request_events,
                 num_speculative_tokens=test_config.num_speculative_tokens,
+                mamba_replay_ssm=test_config.mamba_replay_ssm,
+                mamba_replay_buffer_len=test_config.mamba_replay_buffer_len,
                 sampling_backend=test_config.sampling_backend,
                 offset_sampling_seed_by_dp_rank=test_config.offset_sampling_seed_by_dp_rank,
                 async_sched_mode=test_config.async_sched_mode,
                 logprobs_mode=test_config.logprobs_mode,
+                request_metadata_types=test_config.request_metadata_types,
+                gc_mode=test_config.gc_mode,
+                start_suspended=test_config.start_suspended,
             ),
         )
 
@@ -1165,7 +1715,7 @@ class DynamicInferenceEngineTestBase:
 
     @classmethod
     @torch.inference_mode()
-    def _build_test_env(cls, test_config):
+    def _build_test_env(cls, test_config, engine_cls=None):
         clear_nvte_env_vars()
         set_rounder(4)
 
@@ -1188,14 +1738,68 @@ class DynamicInferenceEngineTestBase:
                 if test_config.num_cuda_graphs is not None and test_config.force_build_cuda_graphs
                 else "none"
             )
+        # A test may set the expert count. Otherwise an MoE layer spec or EP > 1 gets at least
+        # two experts, one per EP rank.
+        num_moe_experts = test_config.num_moe_experts
+        if num_moe_experts is None and (
+            test_config.use_moe_layer_spec or test_config.expert_model_parallel_size > 1
+        ):
+            num_moe_experts = max(2, test_config.expert_model_parallel_size)
+        # Grouped GEMM follows the test, else the Transformer Engine MoE spec's grouped experts.
+        moe_grouped_gemm = test_config.moe_grouped_gemm
+        if moe_grouped_gemm is None:
+            moe_grouped_gemm = (
+                test_config.use_moe_layer_spec
+                and test_config.transformer_impl == "transformer_engine"
+            )
 
-        if test_config.model_provider == "gpt":
+        if test_config.model_provider in ("gpt", "vlm"):
             # Transformer config.
+            quant_recipe = None
+            if (
+                test_config.fp8
+                and test_config.fp8_recipe == "mxfp8"
+                and test_config.transformer_impl == "inference_optimized"
+                and num_moe_experts is not None
+            ):
+                from megatron.core.quantization.quant_config import RecipeConfig
+
+                quant_recipe = RecipeConfig.from_config_dict(
+                    {
+                        "configs": {
+                            "bf16": {
+                                "transformer_engine_config_type": "TEQuantizationParams",
+                                "training_recipe": {"override_quantized_autocast": True},
+                            },
+                            "mxfp8": {
+                                "transformer_engine_config_type": "TEQuantizationParams",
+                                "training_recipe": {
+                                    "fp8_quantization_recipe": "mxfp8",
+                                    "override_quantized_autocast": True,
+                                },
+                            },
+                        },
+                        "matchers": {
+                            "routed_experts": {
+                                "type": "glob",
+                                "pattern": "*mlp.experts.linear_fc*",
+                                "config": "mxfp8",
+                                "enabled": True,
+                            },
+                            "dense_layers": {
+                                "type": "glob",
+                                "pattern": "*",
+                                "config": "bf16",
+                                "enabled": True,
+                            },
+                        },
+                    }
+                )
             transformer_config = TransformerConfig(
                 params_dtype=torch.bfloat16,
                 flash_attention_version=test_config.flash_attention_version,
                 num_layers=4,
-                mtp_num_layers=test_config.num_speculative_tokens,
+                mtp_num_layers=test_config.mtp_num_layers,
                 mtp_use_repeated_layer=test_config.mtp_use_repeated_layer,
                 moe_pad_experts_for_cuda_graph_inference=(
                     test_config.moe_pad_experts_for_cuda_graph_inference
@@ -1210,7 +1814,7 @@ class DynamicInferenceEngineTestBase:
                     else (
                         "fp32"
                         if test_config.transformer_impl == "inference_optimized"
-                        and test_config.expert_model_parallel_size > 1
+                        and num_moe_experts is not None
                         else None
                     )
                 ),
@@ -1226,18 +1830,27 @@ class DynamicInferenceEngineTestBase:
                 tensor_model_parallel_size=test_config.tensor_model_parallel_size,
                 pipeline_model_parallel_size=test_config.pipeline_model_parallel_size,
                 expert_model_parallel_size=test_config.expert_model_parallel_size,
-                num_moe_experts=(
-                    None
-                    if test_config.expert_model_parallel_size == 1
-                    else test_config.expert_model_parallel_size
-                ),
+                expert_tensor_parallel_size=test_config.expert_tensor_parallel_size,
+                num_moe_experts=num_moe_experts,
+                moe_grouped_gemm=moe_grouped_gemm,
+                moe_router_pre_softmax=test_config.moe_router_pre_softmax,
+                moe_token_dispatcher_type=test_config.moe_token_dispatcher_type,
                 sequence_parallel=test_config.sequence_parallel,
                 pipeline_dtype=torch.bfloat16,
                 add_bias_linear=test_config.expert_model_parallel_size == 1
                 and not (test_config.transformer_impl == "inference_optimized"),
                 fp8="hybrid" if test_config.fp8 else None,
-                fp8_recipe="tensorwise" if test_config.fp8 else None,
+                fp8_recipe=test_config.fp8_recipe if test_config.fp8 else None,
+                fp8_param=test_config.fp8 and test_config.fp8_recipe == "mxfp8",
+                quant_recipe=quant_recipe,
+                attention_backend=(
+                    AttnBackend.flash if test_config.batch_invariant_mode else AttnBackend.auto
+                ),
+                attention_dropout=0.0 if test_config.batch_invariant_mode else 0.1,
+                batch_invariant_mode=test_config.batch_invariant_mode,
+                batch_invariant_backend=test_config.batch_invariant_backend,
                 inference_sampling_seed=test_config.random_seed,
+                cuda_graph_warmup_steps=test_config.cuda_graph_warmup_steps,
                 cuda_graph_modules=test_config.cuda_graph_modules,
                 inference_cuda_graph_scope=(
                     test_config.inference_cuda_graph_scope
@@ -1246,20 +1859,27 @@ class DynamicInferenceEngineTestBase:
                     else InferenceCudaGraphScope.none
                 ),
                 transformer_impl=test_config.transformer_impl,
+                inference_grouped_gemm_backend=test_config.inference_grouped_gemm_backend,
+                inference_moe_nvfp4_recipe=test_config.inference_moe_nvfp4_recipe,
                 activation_func=(
                     squared_relu
                     if test_config.transformer_impl == "inference_optimized"
-                    and test_config.expert_model_parallel_size > 1
+                    and num_moe_experts is not None
                     else torch.nn.functional.gelu
                 ),
                 inference_moe_token_dispatcher_type=(
                     test_config.inference_moe_token_dispatcher_type
                 ),
                 moe_enable_routing_replay=test_config.moe_enable_routing_replay,
+                moe_router_topk=test_config.moe_router_topk,
+                moe_router_score_function=test_config.moe_router_score_function,
+                moe_apply_probs_on_input=test_config.moe_apply_probs_on_input,
+                moe_latent_size=test_config.moe_latent_size,
+                moe_use_norm_before_up_proj=test_config.moe_use_norm_before_up_proj,
                 normalization=(
                     "RMSNorm"
                     if test_config.transformer_impl == "inference_optimized"
-                    else "LayerNorm"
+                    else test_config.normalization
                 ),
                 softmax_type=test_config.softmax_type,
                 # inference optimized currently only supports RMS Norm
@@ -1271,33 +1891,83 @@ class DynamicInferenceEngineTestBase:
             num_experts = (
                 transformer_config.num_moe_experts if test_config.use_moe_layer_spec else None
             )
-            if test_config.fp8 or test_config.transformer_impl == "transformer_engine":
-                layer_spec = get_gpt_layer_with_transformer_engine_spec(num_experts=num_experts)
+            # Pass moe_grouped_gemm only when a test sets it, so a test that patches a spec
+            # factory with its own default (test_disagg_moe_pairwise) keeps that default.
+            spec_kwargs = {}
+            if test_config.moe_grouped_gemm is not None:
+                spec_kwargs["moe_grouped_gemm"] = test_config.moe_grouped_gemm
+            if test_config.transformer_impl == "inference_optimized":
+                layer_spec = get_gpt_layer_with_inference_spec(
+                    num_experts=num_experts, **spec_kwargs
+                )
+            elif test_config.fp8 or test_config.transformer_impl == "transformer_engine":
+                layer_spec = get_gpt_layer_with_transformer_engine_spec(
+                    num_experts=num_experts, **spec_kwargs
+                )
             elif test_config.transformer_impl == "local":
-                layer_spec = get_gpt_layer_local_spec(num_experts=num_experts)
-            elif test_config.transformer_impl == "inference_optimized":
-                layer_spec = get_gpt_layer_with_inference_spec(num_experts=num_experts)
+                layer_spec = get_gpt_layer_local_spec(
+                    num_experts=num_experts,
+                    normalization=transformer_config.normalization,
+                    **spec_kwargs,
+                )
 
             # MTP block spec (needed for speculative decoding).
             mtp_block_spec = None
-            if test_config.num_speculative_tokens > 0:
+            if test_config.mtp_num_layers > 0:
                 use_te = test_config.fp8 or test_config.transformer_impl == "transformer_engine"
                 mtp_block_spec = get_gpt_mtp_block_spec(
                     config=transformer_config, spec=layer_spec, use_transformer_engine=use_te
                 )
 
             # GPT model.
-            model = GPTModel(
-                config=transformer_config,
-                transformer_layer_spec=layer_spec,
-                vocab_size=test_config.vocab_size,
-                max_sequence_length=test_config.max_sequence_length,
-                parallel_output=True,
-                pre_process=parallel_state.is_pipeline_first_stage(),
-                post_process=parallel_state.is_pipeline_last_stage(),
-                mtp_block_spec=mtp_block_spec,
-                position_embedding_type=test_config.position_embedding_type,
-            ).cuda()
+            if test_config.model_provider == "gpt":
+                model = GPTModel(
+                    config=transformer_config,
+                    transformer_layer_spec=layer_spec,
+                    vocab_size=test_config.vocab_size,
+                    max_sequence_length=test_config.max_sequence_length,
+                    parallel_output=True,
+                    pre_process=parallel_state.is_pipeline_first_stage(),
+                    post_process=parallel_state.is_pipeline_last_stage(),
+                    mtp_block_spec=mtp_block_spec,
+                    position_embedding_type=test_config.position_embedding_type,
+                    pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+                ).cuda()
+            else:
+                transformer_config.language_model_type = "dummy"
+                language_submodules = get_gpt_layer_local_submodules()
+                language_spec = ModuleSpec(module=TransformerLayer, submodules=language_submodules)
+                projection_spec = copy.deepcopy(get_submodules(language_submodules.mlp))
+                assert isinstance(projection_spec, MLPSubmodules)
+                vision_config = TransformerConfig(
+                    num_layers=1,
+                    hidden_size=16,
+                    num_attention_heads=2,
+                    use_cpu_initialization=True,
+                    params_dtype=torch.bfloat16,
+                )
+                vision_config.vision_model_type = "clip"
+                projection_config = TransformerConfig(
+                    num_layers=1,
+                    hidden_size=transformer_config.hidden_size,
+                    ffn_hidden_size=32,
+                    num_attention_heads=1,
+                    use_cpu_initialization=True,
+                    params_dtype=torch.bfloat16,
+                )
+                model = LLaVAModel(
+                    language_transformer_config=transformer_config,
+                    language_transformer_layer_spec=language_spec,
+                    language_vocab_size=test_config.vocab_size,
+                    language_max_sequence_length=test_config.max_sequence_length,
+                    vision_transformer_config=vision_config,
+                    vision_transformer_layer_spec=language_spec,
+                    drop_vision_class_token=False,
+                    vision_projection_config=projection_config,
+                    vision_projection_layer_spec=projection_spec,
+                    add_encoder=False,
+                    image_token_index=-200,
+                ).cuda()
         elif test_config.model_provider == "hybrid":
             is_gdn = test_config.ssm_mixer == "gdn"
             pp_size = test_config.pipeline_model_parallel_size
@@ -1308,12 +1978,21 @@ class DynamicInferenceEngineTestBase:
                 num_layers=(
                     3 if pp_size == 1 else 6
                 ),  # 1 Mamba layer, 1 attention layer, 1 MLP layer
-                mtp_num_layers=test_config.num_speculative_tokens,
+                mtp_num_layers=test_config.mtp_num_layers,
                 mtp_use_repeated_layer=test_config.mtp_use_repeated_layer,
                 moe_pad_experts_for_cuda_graph_inference=(
                     test_config.moe_pad_experts_for_cuda_graph_inference
                 ),
-                moe_router_dtype=test_config.moe_router_dtype,
+                moe_router_dtype=(
+                    test_config.moe_router_dtype
+                    if test_config.moe_router_dtype is not None
+                    else (
+                        "fp32"
+                        if test_config.transformer_impl == "inference_optimized"
+                        and test_config.use_moe_layer_spec
+                        else None
+                    )
+                ),
                 hidden_size=256,  # The Mamba layer places several constraints on this
                 **hybrid_mixer_kwargs(test_config.ssm_mixer),
                 num_attention_heads=16,
@@ -1328,18 +2007,31 @@ class DynamicInferenceEngineTestBase:
                 tensor_model_parallel_size=test_config.tensor_model_parallel_size,
                 pipeline_model_parallel_size=pp_size,
                 expert_model_parallel_size=test_config.expert_model_parallel_size,
-                num_moe_experts=(
-                    None
-                    if test_config.expert_model_parallel_size == 1
-                    else test_config.expert_model_parallel_size
+                expert_tensor_parallel_size=test_config.expert_tensor_parallel_size,
+                num_moe_experts=num_moe_experts,
+                # Unset keeps the config's default. Tests may patch TransformerConfig with a
+                # partial, so the builder reads no class attribute here.
+                **(
+                    {}
+                    if test_config.moe_grouped_gemm is None
+                    else {"moe_grouped_gemm": test_config.moe_grouped_gemm}
                 ),
+                moe_token_dispatcher_type=test_config.moe_token_dispatcher_type,
                 sequence_parallel=test_config.sequence_parallel,
                 pipeline_dtype=torch.bfloat16,
                 add_bias_linear=test_config.expert_model_parallel_size == 1
                 and not (test_config.transformer_impl == "inference_optimized"),
                 fp8="hybrid" if test_config.fp8 else None,
-                fp8_recipe="tensorwise" if test_config.fp8 else None,
+                fp8_recipe=test_config.fp8_recipe if test_config.fp8 else None,
+                fp8_param=test_config.fp8 and test_config.fp8_recipe == "mxfp8",
+                attention_backend=(
+                    AttnBackend.flash if test_config.batch_invariant_mode else AttnBackend.auto
+                ),
+                attention_dropout=0.0 if test_config.batch_invariant_mode else 0.1,
+                batch_invariant_mode=test_config.batch_invariant_mode,
+                batch_invariant_backend=test_config.batch_invariant_backend,
                 inference_sampling_seed=test_config.random_seed,
+                cuda_graph_warmup_steps=test_config.cuda_graph_warmup_steps,
                 cuda_graph_modules=test_config.cuda_graph_modules,
                 inference_cuda_graph_scope=(
                     test_config.inference_cuda_graph_scope
@@ -1348,44 +2040,86 @@ class DynamicInferenceEngineTestBase:
                     else InferenceCudaGraphScope.none
                 ),
                 transformer_impl=test_config.transformer_impl,
+                inference_grouped_gemm_backend=test_config.inference_grouped_gemm_backend,
                 inference_moe_token_dispatcher_type=(
                     test_config.inference_moe_token_dispatcher_type
                 ),
                 moe_enable_routing_replay=test_config.moe_enable_routing_replay,
+                moe_num_hash_layers=test_config.moe_num_hash_layers,
+                hash_moe_vocab_size=(
+                    test_config.vocab_size if test_config.moe_num_hash_layers else None
+                ),
                 normalization=(
                     "RMSNorm"
                     if is_gdn or test_config.transformer_impl == "inference_optimized"
                     else "LayerNorm"
                 ),
-                layernorm_zero_centered_gamma=is_gdn,
-                activation_func=F.silu if is_gdn else F.gelu,
+                layernorm_zero_centered_gamma=is_gdn
+                and test_config.transformer_impl != "inference_optimized",
+                gated_linear_unit=is_gdn and test_config.use_moe_layer_spec,
+                activation_func=(
+                    squared_relu
+                    if test_config.transformer_impl == "inference_optimized"
+                    and test_config.use_moe_layer_spec
+                    and not is_gdn
+                    else (F.silu if is_gdn else F.gelu)
+                ),
                 is_hybrid_model=True,  # Needs to be set for correct out_proj init
             )
 
             # Hybrid model.
-            # When speculative tokens are configured, append MTP depth sections
+            # When MTP layers are configured, append their depth sections
             # to the hybrid layer pattern so the model creates MTP blocks.
-            mtp_suffix = ("/" + test_config.mtp_layer_pattern) * test_config.num_speculative_tokens
+            mtp_suffix = ("/" + test_config.mtp_layer_pattern) * test_config.mtp_num_layers
             recurrent_symbol = "G" if is_gdn else "M"
+            feedforward_symbol = "E" if test_config.use_moe_layer_spec else "-"
             if pp_size == 1:
-                mamba_pattern = recurrent_symbol + "*-" + mtp_suffix
+                mamba_pattern = recurrent_symbol + "*" + feedforward_symbol + mtp_suffix
             else:
-                mamba_pattern = recurrent_symbol + "*-|" + recurrent_symbol + "*-" + mtp_suffix
+                stage_pattern = recurrent_symbol + "*" + feedforward_symbol
+                mamba_pattern = stage_pattern + "|" + stage_pattern + mtp_suffix
             model = HybridModel(
                 config=transformer_config,
-                hybrid_stack_spec=hybrid_stack_spec_for(test_config.ssm_mixer),
+                hybrid_stack_spec=hybrid_stack_spec_for(
+                    test_config.ssm_mixer,
+                    inference_optimized=test_config.use_moe_layer_spec
+                    and test_config.transformer_impl == "inference_optimized",
+                ),
                 vocab_size=test_config.vocab_size,
                 max_sequence_length=test_config.max_sequence_length,
                 parallel_output=True,
                 hybrid_layer_pattern=mamba_pattern,
                 pre_process=parallel_state.is_pipeline_first_stage(),
                 post_process=parallel_state.is_pipeline_last_stage(),
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         else:
             raise ValueError(f"Invalid model provider {test_config.model_provider}")
 
+        is_mxfp8_scenario = test_config.fp8 and test_config.fp8_recipe == "mxfp8"
+        if is_mxfp8_scenario:
+            from megatron.core.inference.quantization.utils import _has_mxfp8_storage
+
         for param in model.parameters():
-            param.data = param.data.to(transformer_config.params_dtype)
+            if not (is_mxfp8_scenario and _has_mxfp8_storage(param)):
+                param.data = param.data.to(transformer_config.params_dtype)
+            if test_config.zero_model_parameters:
+                param.data.zero_()
+
+        if (
+            test_config.transformer_impl == "inference_optimized"
+            and test_config.fp8
+            and test_config.fp8_recipe == "mxfp8"
+        ):
+            from megatron.core.inference.quantization.utils import (
+                quantize_model_to_mxfp8,
+                resolve_mxfp8_backend,
+            )
+
+            quantize_model_to_mxfp8(
+                model,
+                backend=resolve_mxfp8_backend(transformer_config.inference_grouped_gemm_backend),
+            )
 
         model.eval()
 
@@ -1400,7 +2134,11 @@ class DynamicInferenceEngineTestBase:
         )
 
         # Inference model wrapper.
-        inference_wrapped_model = GPTInferenceWrapper(model, inference_context)
+        inference_wrapped_model = (
+            VLMInferenceWrapper(model, inference_context)
+            if test_config.model_provider == "vlm"
+            else GPTInferenceWrapper(model, inference_context)
+        )
 
         # Note: the following is taken from AbstractModelInferenceWrapper.prep_model_for_inference().
         inference_wrapped_model.model_is_pipeline_parallel = not (
@@ -1417,8 +2155,16 @@ class DynamicInferenceEngineTestBase:
 
         delete_cuda_graphs()
 
-        # Inference engine.
-        engine = DynamicInferenceEngine(text_generation_controller, inference_context)
+        # Inference engine. Resolve the default at call time so real_engine's patch of this
+        # module applies.
+        engine_cls = engine_cls or test_config.engine_cls or DynamicInferenceEngine
+        if test_config.defer_cuda_graph_creation:
+            with mock.patch.object(
+                engine_cls, "create_cuda_graphs", autospec=True, return_value=None
+            ):
+                engine = engine_cls(text_generation_controller, inference_context)
+        else:
+            engine = engine_cls(text_generation_controller, inference_context)
 
         # Test env.
         env = DynamicEngineTestEnv(config=test_config, requests=requests, engine=engine)
@@ -1466,6 +2212,22 @@ class DynamicInferenceEngineTestBase:
         # Test environment.
         test_config = DynamicEngineTestConfig(**test_config_kwargs)
         env = cls._build_test_env(test_config)
+        if test_config.start_suspended:
+            # Nothing weight-dependent may have run yet: the first resume() captures and enters
+            # gc_mode. The events match a pause() then suspend(), so pause/stop return before it.
+            engine = env.engine
+            assert engine.state == EngineState.SUSPENDED
+            assert engine.capture_stats is None
+            assert not engine.context.is_tensor_state_allocated
+            assert not DeferredFullGC.is_active()
+            assert not InferenceMode.is_active()
+            assert not engine._state_events[EngineState.RUNNING].is_set()
+            assert engine._state_events[EngineState.PAUSED].is_set()
+            assert engine._state_events[EngineState.SUSPENDED].is_set()
+            engine.resume()
+            assert engine.state == EngineState.RUNNING
+            assert InferenceMode.is_active()
+            assert DeferredFullGC.is_active() == (test_config.gc_mode != "default")
 
         # Add requests to engine.
         env.mem_usage["start"] = torch.cuda.memory_stats()
@@ -1581,6 +2343,59 @@ def test_post_process_eviction_requeues_prefix_cached_request_with_fresh_hashes(
     _assert_prefix_cache_checkpoint(request, engine.get_request(request.request_id))
 
 
+def test_post_process_zero_token_handoff_keeps_resume_log_prob():
+    request = DynamicInferenceRequest(
+        request_id=17,
+        prompt_tokens=torch.tensor([1, 2, 3, 4], dtype=torch.int64),
+        sampling_params=SamplingParams(
+            num_tokens_to_generate=0,
+            termination_id=-1,
+            return_log_probs=True,
+            skip_prompt_log_probs=True,
+            do_kv_handoff=True,
+        ),
+    )
+    future = mock.Mock()
+    future.done.return_value = False
+    entry = types.SimpleNamespace(
+        record=DynamicInferenceRequestRecord.from_request(request), future=future
+    )
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.context = types.SimpleNamespace(
+        kv_block_allocator=types.SimpleNamespace(), remove_vlm_request_data=mock.Mock()
+    )
+    engine.requests = {request.request_id: entry}
+    engine.finished_request_count = 0
+    engine.evicted_request_count = 0
+    engine.track_generated_token_events = False
+    engine.num_speculative_tokens = 0
+    engine.stop_word_being_finished_ids = set()
+    engine._prepare_handoff_metadata_batch = mock.Mock(return_value={request.request_id: "meta"})
+    engine._capture_handoff_meta = mock.Mock()
+
+    active_request_ids, finished_requests = engine.post_process_requests(
+        request_ids=torch.tensor([request.request_id], dtype=torch.int64),
+        finished_request_ids=torch.tensor([request.request_id], dtype=torch.int64),
+        evict_request_ids=torch.empty(0, dtype=torch.int64),
+        step_time=0.0,
+        sample=torch.tensor([99], dtype=torch.int64),
+        accepted_tokens=None,
+        log_probs=[[-0.25]],
+        consumed_chunked_prefill_request_id=-1,
+        finished_handoff_block_ids={request.request_id: [10]},
+        finished_handoff_decode_tokens={request.request_id: [99]},
+    )
+
+    assert active_request_ids == []
+    assert len(finished_requests) == 1
+    finished_request = finished_requests[0]
+    assert finished_request.generated_tokens == []
+    assert not finished_request.generated_log_probs
+    assert engine._prepare_handoff_metadata_batch.call_args.args[2] == {request.request_id: [-0.25]}
+    engine._capture_handoff_meta.assert_called_once_with(request, "meta")
+    future.set_result.assert_called_once_with(finished_request)
+
+
 @pytest.mark.asyncio
 async def test_completion_merges_after_final_scores_and_reuses_failed_result():
     """Normal and failed completion each expose their one future-owned flat request."""
@@ -1654,16 +2469,18 @@ async def test_completion_merges_after_final_scores_and_reuses_failed_result():
     engine.requests = {42: types.SimpleNamespace(record=failed_record, future=failed_future)}
     engine.failed_request_ids = []
     engine.rank, engine.use_coordinator, engine.is_mp_coordinator = 1, True, True
-    submit = dynamic_engine.Headers.SUBMIT_REQUEST.value
+    submit = dynamic_engine_coordinator.Headers.SUBMIT_REQUEST.value
     message = [
-        dynamic_engine.msgpack.packb([submit, 42, params.serialize(), None], use_bin_type=True),
-        dynamic_engine.msgpack.packb([3, 4], use_bin_type=True),
-        dynamic_engine.msgpack.packb(None, use_bin_type=True),
-        dynamic_engine.msgpack.packb(None, use_bin_type=True),
+        dynamic_engine_coordinator.msgpack.packb(
+            [submit, 42, params.serialize(), None], use_bin_type=True
+        ),
+        dynamic_engine_coordinator.msgpack.packb([3, 4], use_bin_type=True),
+        dynamic_engine_coordinator.msgpack.packb(None, use_bin_type=True),
+        dynamic_engine_coordinator.msgpack.packb(None, use_bin_type=True),
     ]
     engine.add_request = lambda *_, **__: engine._handle_failed_request(42)
     socket = engine.socket_for_receiving_requests = mock.Mock()
-    socket.recv_multipart.side_effect = [message, dynamic_engine.zmq.Again]
+    socket.recv_multipart.side_effect = [message, dynamic_engine_coordinator.zmq.Again]
     engine.model_parallel_publisher_socket, engine._pending_signals = mock.Mock(), deque()
     engine.local_metadata_ledger_enabled = False
     engine._drain_handoff_completion_notifications = mock.Mock(return_value=[])
@@ -1825,7 +2642,7 @@ def test_resume_resalts_requests_admitted_before_the_weight_epoch_bump():
                 sampling_params=SamplingParams(),
                 block_size_tokens=block_size,
                 enable_prefix_caching=True,
-                block_hash_salt=dynamic_engine._weight_scoped_salt(0, "img-a"),
+                block_hash_salt=dynamic_engine_requests._weight_scoped_salt(0, "img-a"),
                 media_cache_key="img-a",
                 num_img_embeddings_per_tile=0,
                 imgs=None,
@@ -1844,7 +2661,7 @@ def test_resume_resalts_requests_admitted_before_the_weight_epoch_bump():
         engine.resume()
         engine.add_request(6, prompt)
 
-    new_salt = dynamic_engine._weight_scoped_salt(1, None)
+    new_salt = dynamic_engine_requests._weight_scoped_salt(1, None)
     for request_id in (3, 4):
         request = engine.get_request(request_id)
         assert request.block_hash_salt == new_salt
@@ -1854,7 +2671,7 @@ def test_resume_resalts_requests_admitted_before_the_weight_epoch_bump():
     # A post-resume arrival hashes identically, so the two can still share KV.
     assert engine.get_request(6).precomputed_block_hashes == hashes(new_salt)
 
-    vlm_salt = dynamic_engine._weight_scoped_salt(1, "img-a")
+    vlm_salt = dynamic_engine_requests._weight_scoped_salt(1, "img-a")
     assert engine.get_request(5).block_hash_salt == vlm_salt
     assert engine.get_request(5).precomputed_block_hashes == hashes(vlm_salt)
 
@@ -1863,6 +2680,112 @@ def test_resume_resalts_requests_admitted_before_the_weight_epoch_bump():
         request = engine.get_request(request_id)
         assert request.block_hash_salt is None
         assert request.precomputed_block_hashes == hashes(None)
+
+
+def test_first_resume_reencodes_media_queued_before_the_weights():
+    """Media queued on a start_suspended engine is encoded before the weights are in place.
+
+    The first resume() must re-encode it and restore the context entry the deferred capture
+    cleared, even when stale embeddings are allowed; later cycles honor that flag again.
+    """
+    stale, fresh = torch.zeros(2, 1, 4), torch.ones(2, 1, 4)
+    request = DynamicVLMInferenceRequest(
+        request_id=7,
+        prompt_tokens=torch.tensor([10, 99, 99, 20]),
+        sampling_params=SamplingParams(num_tokens_to_generate=2, termination_id=0),
+        media_cache_key="media",
+        num_img_embeddings_per_tile=2,
+        imgs=torch.ones(1, 3, 4, 4),
+        num_tiles=torch.tensor([1]),
+        decoder_seq_length=0,
+        image_embeddings=stale,
+        image_token_mask=torch.tensor([-1, 0, 1, -1]),
+    )
+    context_media = {7: stale}
+    encoder = mock.Mock(return_value=fresh)
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.context = types.SimpleNamespace(
+        chunked_prefill_request_id=-1,
+        kv_cache_management_mode=KVCacheManagementMode.PERSIST,
+        static_kv_memory_pointers=True,
+        deallocate_inference_state_buffers=mock.Mock(),
+        reinitialize_inference_state_buffers=mock.Mock(),
+        add_vlm_request_data=lambda request_id, image_embeddings, image_token_mask: (
+            context_media.__setitem__(request_id, image_embeddings)
+        ),
+    )
+    engine.controller = types.SimpleNamespace(
+        inference_wrapped_model=types.SimpleNamespace(_forward_vision_encoder=encoder)
+    )
+    engine.requests = {
+        7: types.SimpleNamespace(record=DynamicInferenceRequestRecord.from_request(request))
+    }
+    engine.waiting_request_ids = deque([7])
+    engine.resume_request_ids = []
+    engine.state = EngineState.SUSPENDED
+    engine._deferred_cuda_graph_capture = True
+    # Capturing resets the context, which drops its media entries.
+    engine.create_cuda_graphs = mock.Mock(side_effect=context_media.clear)
+    engine.unified_memory_level = 0
+    engine.use_coordinator = False
+    engine.allow_stale_multimodal_embeddings = True
+    engine.vision_embedding_cache_max_bytes = 1 << 20
+    engine._vision_embedding_cache = OrderedDict(media=_make_vision_cache_entry(stale))
+    engine._vision_embedding_cache_bytes = 0
+    engine._add_request = mock.Mock()
+    engine._notify_cond_for_new_request = mock.Mock(return_value=None)
+    engine._loop = types.SimpleNamespace(call_soon_threadsafe=mock.Mock())
+
+    with (
+        mock.patch.object(DynamicInferenceEngine, "suspend_resume_ctx", return_value=nullcontext()),
+        mock.patch.object(InferenceMode, "unset_active"),
+        mock.patch.object(InferenceMode, "set_active"),
+        mock.patch.object(torch.cuda, "synchronize"),
+    ):
+        engine.resume()
+        assert request.image_embeddings is fresh
+        assert context_media[7] is fresh
+        assert engine._vision_embedding_cache["media"].embedding is fresh
+
+        engine.suspend()
+        engine.resume()
+
+    encoder.assert_called_once()
+    assert request.image_embeddings is fresh
+
+
+def test_gc_mode_defers_full_collections_until_idle_or_shutdown():
+    """`defer_full` stops automatic full collections while the engine serves; a due one runs
+    when the engine idles, and a stopped engine restores them even if it was never suspended."""
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine._staging_tasks = set()
+    engine.requests = {}
+    engine.zmq_context = types.SimpleNamespace(closed=True)
+    engine._state_events = {EngineState.STOPPED: asyncio.Event()}
+    engine.gc_mode = "defer_full"
+    thresholds = gc.get_threshold()
+    try:
+        engine._enter_custom_gc_mode()
+        assert gc.get_threshold() == (*thresholds[:2], DeferredFullGC.DEFERRED_THRESHOLD)
+
+        with mock.patch.object(gc, "collect", return_value=0) as collect:
+            # One is due once more middle collections have run than the replaced threshold.
+            with mock.patch.object(gc, "get_count", return_value=(0, 0, thresholds[2])):
+                engine._collect_gc_while_idle()
+            collect.assert_not_called()
+            with mock.patch.object(gc, "get_count", return_value=(0, 0, thresholds[2] + 1)):
+                engine._collect_gc_while_idle()
+            collect.assert_called_once_with()
+
+            asyncio.run(engine.shutdown())
+            assert engine.state == EngineState.STOPPED
+            assert gc.get_threshold() == thresholds
+            assert collect.call_count == 2
+            # The mode is exited once: a later exit, as shutdown after a suspend, does nothing.
+            engine._exit_custom_gc_mode()
+            assert collect.call_count == 2
+    finally:
+        DeferredFullGC.unset_active()
 
 
 def test_add_request_defaults_sampling_params():
@@ -1878,7 +2801,7 @@ def test_add_request_defaults_sampling_params():
     tokens = torch.tensor([1, 2], dtype=torch.int64)
 
     with mock.patch(
-        "megatron.core.inference.engines.dynamic_engine.torch.tensor", return_value=tokens
+        "megatron.core.inference.engines.dynamic.engine.torch.tensor", return_value=tokens
     ):
         result = engine.add_request(3, [1, 2])
         engine.add_request(4, [1, 2])
@@ -1933,6 +2856,9 @@ def test_drained_reset_preserves_coordinator_runtime_state():
     engine.resume_request_ids = []
     engine._vision_embedding_cache = {"cached": _make_vision_cache_entry(torch.ones(1))}
     engine._vision_embedding_cache_bytes = 4
+    # Drained, so the staging backlog peak is a stale per-run statistic.
+    engine._staging_tasks = set()
+    engine._staging_tasks_peak = 3
 
     loop = engine._loop
     condition = engine._cond
@@ -1940,11 +2866,11 @@ def test_drained_reset_preserves_coordinator_runtime_state():
     pending_signals = engine._pending_signals
     with (
         mock.patch(
-            "megatron.core.inference.engines.dynamic_engine.torch.distributed.get_rank",
+            "megatron.core.inference.engines.dynamic.engine.torch.distributed.get_rank",
             return_value=0,
         ),
         mock.patch(
-            "megatron.core.inference.engines.dynamic_engine.torch.cuda.Event",
+            "megatron.core.inference.engines.dynamic.engine.torch.cuda.Event",
             return_value=mock.Mock(),
         ),
     ):
@@ -1961,6 +2887,7 @@ def test_drained_reset_preserves_coordinator_runtime_state():
     assert engine.resume_request_ids is None
     assert not engine._vision_embedding_cache
     assert engine._vision_embedding_cache_bytes == 0
+    assert engine._staging_tasks_peak == 0
     engine.context.reset.assert_called_once_with()
     engine.controller._async_sched_forward.clear.assert_called_once_with()
 
@@ -1982,22 +2909,32 @@ def test_drained_reset_rejects_suspended_state_before_context_mutation():
     engine.controller._async_sched_forward.clear.assert_not_called()
 
 
-def test_drained_reset_rejects_outstanding_requests_before_mutation():
-    """Reset rejects a nonempty request table before clearing engine state."""
+@pytest.mark.parametrize(
+    ("requests", "staging_tasks", "match"),
+    [
+        ({7: object()}, set(), "must drain all requests before reset"),
+        # A staged reply outlives its request, so an empty request table is not enough.
+        ({}, {object()}, "must drain all payload staging before reset"),
+    ],
+    ids=["outstanding-requests", "in-flight-staging"],
+)
+def test_drained_reset_rejects_undrained_work_before_mutation(requests, staging_tasks, match):
+    """Reset rejects outstanding requests or payload staging before clearing engine state."""
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine._state_events = {}
     engine.state = EngineState.RUNNING
-    requests = {7: object()}
     engine.requests = requests
+    engine._staging_tasks = staging_tasks
     engine.context = types.SimpleNamespace(reset=mock.Mock())
     engine.controller = types.SimpleNamespace(
         _async_sched_forward=types.SimpleNamespace(clear=mock.Mock())
     )
 
-    with pytest.raises(RuntimeError, match="must drain all requests before reset"):
+    with pytest.raises(RuntimeError, match=match):
         engine.reset()
 
     assert engine.requests is requests
+    assert engine._staging_tasks is staging_tasks
     engine.context.reset.assert_not_called()
     engine.controller._async_sched_forward.clear.assert_not_called()
 
@@ -2013,7 +2950,7 @@ def _make_request_entry(loop, request_id: int, status: Status, resolve: bool = T
         record=DynamicInferenceRequestRecord.from_request(request), future=loop.create_future()
     )
     if resolve:
-        DynamicInferenceEngine._complete_request(entry)
+        entry.future.set_result(entry.record.merge())
     return entry
 
 
@@ -2057,6 +2994,8 @@ def test_generate_mixed_batch_waits_only_for_its_pending_future():
         engine.request_counter = iter(range(10))
         engine.requests = {}
         engine.failed_request_ids = []
+        engine.context = mock.Mock()
+        engine.finished_request_count = 0
 
         def add_request(request_id, _prompt, _sampling_params):
             status = Status.FAILED if request_id == 0 else Status.ACTIVE_AND_GENERATING_TOKENS
@@ -2069,7 +3008,7 @@ def test_generate_mixed_batch_waits_only_for_its_pending_future():
         def finish_pending_request():
             entry = engine.requests.pop(1)
             entry.record[-1].status = Status.COMPLETED
-            finished_request = DynamicInferenceEngine._complete_request(entry)
+            finished_request = engine._complete_request(entry)
             return {"finished_requests": [finished_request]}
 
         engine.add_request = mock.Mock(side_effect=add_request)
@@ -2084,6 +3023,115 @@ def test_generate_mixed_batch_waits_only_for_its_pending_future():
         assert engine.requests == {}
     finally:
         loop.close()
+
+
+@pytest.mark.parametrize("replay", [True, False], ids=["routing-replayed", "routing-off"])
+def test_snapshot_live_requests(replay):
+    """Every entry but a failed one is copied, with the finish reason the engine records when it
+    detects a stop, one pass before completion, kept across the segment an eviction opens, and,
+    under routing replay, the routing its blocks still hold. Any loop may run the snapshot while
+    none runs the engine, as between a suspend and a resume driven inline; a live engine loop
+    refuses the others."""
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine._loop, other_loop = asyncio.new_event_loop(), asyncio.new_event_loop()
+    active = Status.ACTIVE_AND_GENERATING_TOKENS
+    live, stop_hit, stop_masked, failed, waiting, requeued, stop_evicted = (
+        _make_request_entry(engine._loop, request_id, status, resolve=False)
+        for request_id, status in (
+            (1, active),
+            (2, active),
+            (3, active),
+            (4, Status.FAILED),
+            (5, active),
+            (6, active),
+            (7, active),
+        )
+    )
+    engine.requests = {
+        1: live,
+        2: stop_hit,
+        3: stop_masked,
+        4: failed,
+        5: waiting,
+        6: requeued,
+        7: stop_evicted,
+    }
+    # The engine records a stop's reason when it detects it, a step before completion.
+    stop_hit.record[-1].finish_reason = stop_masked.record[-1].finish_reason = "stop"
+    stop_evicted.record[-1].finish_reason = "stop"
+    # Routing replay keeps each token's expert choices in the blocks a request owns and reads them
+    # back at completion; a snapshot reads every generating request's the same way, its last
+    # token's apart.
+    live.record[-1].generated_tokens, stop_hit.record[-1].generated_tokens = [9], [5, 6]
+    stop_masked.record[-1].generated_tokens = [8]  # the waiting entry has generated nothing yet
+    # Evicted and re-queued: tokens banked, but no context row — its routing is recomputed.
+    requeued.record[-1].generated_tokens = [7]
+    # Stop detected, then evicted: the segment the eviction opens keeps the reason.
+    stop_evicted.record[-1].generated_tokens = [5]
+    stop_evicted.record.checkpoint()
+    live.record[-1].sampling_params.num_tokens_to_generate = 4
+    stop_hit.record[-1].sampling_params.num_tokens_to_generate = 2
+    requeued.record[-1].sampling_params.num_tokens_to_generate = 3
+    routing = {
+        20: np.full((3, 1, 2), 2),
+        30: np.full((2, 1, 2), 3),
+        40: np.full((2, 1, 2), 1),
+        50: np.full((1, 1, 2), 5),
+    }
+    reads = []
+
+    def reconstruct(block_ids, total_routing_tokens):
+        reads.append((block_ids, total_routing_tokens))
+        return routing[block_ids[0]]
+
+    engine.context = types.SimpleNamespace(
+        request_ids=object(),  # resident: the bookkeeping tensors exist (not suspended)
+        kv_block_allocator=types.SimpleNamespace(
+            routing_replay=types.SimpleNamespace(
+                has_data=mock.Mock(return_value=replay), reconstruct_routing_from_blocks=reconstruct
+            )
+        ),
+        get_index_of_request={1: 2, 2: 0, 3: 1, 5: 3, 6: -1}.__getitem__,
+        get_committed_kv_block_ids=[[20, 21], [30], [40], [50]].__getitem__,
+    )
+    expected = [
+        LiveRequestSnapshot.from_record(entry.record)
+        for entry in (live, stop_hit, stop_masked, waiting, requeued, stop_evicted)
+    ]
+    assert [s.record.finish_reason for s in expected] == [None, "stop", "stop", None, None, "stop"]
+    routed = [routing[40], routing[20], routing[30], None, None, None] if replay else [None] * 6
+
+    def listed(arrays):
+        return [None if array is None else array.tolist() for array in arrays]
+
+    def check(snapshots):
+        # Dataclass equality cannot look through an array, so the routing is checked apart.
+        assert listed(s.payload.routing_indices for s in snapshots) == listed(routed)
+        resumes = [ResumedGeneration.from_snapshot(s) for s in snapshots]
+        assert listed(resume.routing_indices for resume in resumes) == listed(routed)
+        plain = [replace(s, payload=replace(s.payload, routing_indices=None)) for s in snapshots]
+        assert plain == expected
+
+    check(engine._loop.run_until_complete(engine.snapshot_live_requests()))
+    assert reads == ([([40], 2), ([20, 21], 3), ([30], 2)] if replay else [])
+    check(other_loop.run_until_complete(engine.snapshot_live_requests()))
+
+    thread = threading.Thread(target=engine._loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        for _ in range(1000):
+            if engine._loop.is_running():
+                break
+            time.sleep(0.001)
+        with pytest.raises(RuntimeError, match="engine loop"):
+            other_loop.run_until_complete(engine.snapshot_live_requests())
+        on_loop = asyncio.run_coroutine_threadsafe(engine.snapshot_live_requests(), engine._loop)
+        check(on_loop.result(timeout=5))
+    finally:
+        engine._loop.call_soon_threadsafe(engine._loop.stop)
+        thread.join(timeout=5)
+        engine._loop.close()
+        other_loop.close()
 
 
 def test_vision_state_invalidation_marks_request_local_embeddings_stale():
@@ -2102,7 +3150,7 @@ def test_vision_state_invalidation_marks_request_local_embeddings_stale():
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine.allow_stale_multimodal_embeddings = False
     engine._vision_embedding_cache = {
-        "media": dynamic_engine._VisionCacheEntry(
+        "media": dynamic_engine_multimodal._VisionCacheEntry(
             embedding=request.image_embeddings,
             modality="image",
             imgs=request.imgs,
@@ -2147,6 +3195,7 @@ def test_finished_vlm_reply_omits_input_only_tensors():
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine.payload_stager = None
 
+    engine.local_metadata_ledger_enabled = False
     serialized = engine._serialize_finished_request(request, None)
 
     assert serialized["generated_tokens"] == [7]
@@ -2354,6 +3403,81 @@ def test_checkpointed_vlm_request_refreshes_cpu_media_on_gpu():
     )
 
 
+@pytest.mark.parametrize("scored_before", [0, 2])
+def test_cached_prompt_log_probs_wait_for_preceding_scores(scored_before):
+    """Cached rows for a later chunk are placed only after the scores before them."""
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.controller = types.SimpleNamespace(
+        tokenizer=types.SimpleNamespace(detokenize=lambda token_ids: f"tok_{token_ids[0]}")
+    )
+    start = scored_before + 2
+    request = types.SimpleNamespace(
+        prompt_log_probs=[-float(i) for i in range(scored_before)] or None,
+        prompt_top_n_logprobs=[{f"tok_{i}": -float(i)} for i in range(scored_before)] or None,
+        sampling_params=types.SimpleNamespace(top_n_logprobs=1),
+        cached_prompt_log_probs=[
+            (
+                start,
+                torch.tensor([-start, -start - 1.0]).numpy(),
+                torch.tensor([[-start], [-start - 1.0]]).numpy(),
+                torch.tensor([[start], [start + 1]]).numpy(),
+            )
+        ],
+    )
+
+    # The two computed rows before the cached run have not arrived yet.
+    engine._place_cached_prompt_log_probs(request)
+    assert len(request.prompt_log_probs or []) == scored_before
+
+    request.prompt_log_probs = (request.prompt_log_probs or []) + [
+        -float(scored_before),
+        -float(scored_before + 1),
+    ]
+    request.prompt_top_n_logprobs = (request.prompt_top_n_logprobs or []) + [{}, {}]
+    engine._place_cached_prompt_log_probs(request)
+    assert request.prompt_log_probs == [-float(i) for i in range(start + 2)]
+    assert request.prompt_top_n_logprobs[start:] == [
+        {f"tok_{start}": -float(start)},
+        {f"tok_{start + 1}": -float(start + 1)},
+    ]
+    assert not request.cached_prompt_log_probs
+
+
+def test_recomputed_prompt_scores_repair_the_original_segment():
+    """Scores lost to a checkpoint are restored from the first complete recomputation."""
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    original = DynamicInferenceRequest(
+        request_id=3,
+        prompt_tokens=torch.arange(9),
+        sampling_params=SamplingParams(
+            num_tokens_to_generate=4,
+            return_log_probs=True,
+            skip_prompt_log_probs=False,
+            top_n_logprobs=3,
+        ),
+    )
+    # The request was checkpointed after one generated token, before its scores arrived.
+    original.generated_tokens = [9]
+    record = DynamicInferenceRequestRecord.from_request(original)
+    record.checkpoint()
+    recomputed = record[-1]
+    entry = RequestEntry(record=record, future=mock.Mock())
+
+    # A partial recomputation leaves the original segment untouched.
+    recomputed.prompt_log_probs = [-float(i) for i in range(4)]
+    recomputed.prompt_top_n_logprobs = [{"t": -float(i)} for i in range(4)]
+    engine._promote_recomputed_prompt_scores(entry)
+    assert original.prompt_log_probs is None
+
+    # The recomputed prompt includes the generated token, so it has one extra row.
+    recomputed.prompt_log_probs = [-float(i) for i in range(9)]
+    recomputed.prompt_top_n_logprobs = [{"t": -float(i)} for i in range(9)]
+    engine._promote_recomputed_prompt_scores(entry)
+    assert original.prompt_log_probs == recomputed.prompt_log_probs[:8]
+    assert original.prompt_top_n_logprobs == recomputed.prompt_top_n_logprobs[:8]
+    assert original.prompt_log_probs is not recomputed.prompt_log_probs
+
+
 def test_streaming_partials_are_sent():
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine._partial_emit_lengths = {}
@@ -2386,16 +3510,23 @@ def test_streaming_partials_are_sent():
 
 
 class _RecordingStager:
-    """RequestPayloadStager test double: keeps every staged (uid, payload)."""
+    """RequestPayloadStager test double: keeps every staged (uid, payload) and each stage by
+    uid, and returns ``response_metadata``, or raises ``error`` without staging anything."""
 
-    def __init__(self):
+    def __init__(self, error=None, response_metadata=None):
         self.staged = []
+        self.error = error
+        self.response_metadata = response_metadata or {}
+        self.by_uid = {}
 
     def stage(self, uid, payload, *, finished_metadata, offload_params=None):
+        if self.error is not None:
+            raise self.error
         self.staged.append((uid, payload))
+        self.by_uid[uid] = (payload, finished_metadata, offload_params)
         self.finished_metadata = finished_metadata
         self.offload_params = offload_params
-        return RequestPayloadStageResult()
+        return RequestPayloadStageResult(response_metadata=self.response_metadata)
 
 
 def _reply_request(uid, status, log_probs, *, streaming=False, return_prompt_tokens=False):
@@ -2417,26 +3548,61 @@ def _reply_request(uid, status, log_probs, *, streaming=False, return_prompt_tok
     return request
 
 
+def _sent_replies(engine):
+    """Decode every ENGINE_REPLY the engine sent, in send order."""
+    replies = []
+    for call in engine.socket_for_receiving_requests.send_multipart.call_args_list:
+        frames = call.args[0]
+        header, _ = msgpack.unpackb(frames[0], raw=False)
+        assert header == Headers.ENGINE_REPLY.value
+        replies.extend(msgpack.unpackb(frame, raw=False) for frame in frames[1:])
+    return replies
+
+
+def _reply_engine(stager):
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.local_metadata_ledger_enabled = False
+    engine.local_metadata_ledger = {}
+    engine.payload_stager = stager
+    engine._staging_tasks = set()
+    engine.socket_for_receiving_requests = mock.Mock()
+    return engine
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("with_stager", "streaming", "expected_offloaded"),
-    [(False, False, False), (True, False, True), (True, True, False)],
+    ("stager", "streaming", "expected_offloaded"),
+    [
+        (None, False, False),
+        ("records", False, True),
+        ("records", True, False),
+        ("raises", False, False),
+        # Metadata that cannot be serialized breaks the reply after a successful write.
+        ("unsendable", False, "failed_reply"),
+        # A reply that cannot be built even without the metadata.
+        ("unserializable", False, "exit"),
+    ],
 )
-def test_payload_offload_stages_only_eligible_completed_replies(
-    with_stager, streaming, expected_offloaded
+async def test_payload_offload_stages_only_eligible_completed_replies(
+    stager, streaming, expected_offloaded
 ):
     """A stager offloads completed non-streaming replies only.
 
     Failed and streaming requests are neither staged nor stripped, and replies are untouched
-    without a stager. An offloaded reply never carries the prompt tensors, even when the
-    request opted into return_prompt_tokens (the stager holds the prompt ids); a reply that
-    is not offloaded still honours the opt-in. The ledger is a separate mechanism and stays
-    off here.
+    without a stager or when its write raises. A staged reply that cannot be sent is
+    replaced by a FAILED reply, or exits the process if even that fails, so the client is
+    never left waiting. An offloaded reply never carries the prompt
+    tensors, even when the request opted into return_prompt_tokens (the stager holds the
+    prompt ids); a reply that is not offloaded still honours the opt-in. The ledger is a
+    separate mechanism and stays off here.
     """
-    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
-    engine.local_metadata_ledger_enabled = False
-    engine.local_metadata_ledger = {}
-    engine.payload_stager = _RecordingStager() if with_stager else None
-    engine.socket_for_receiving_requests = mock.Mock()
+    stager_kind = stager
+    if stager is not None:
+        stager = _RecordingStager(
+            error=RuntimeError("write failed") if stager == "raises" else None,
+            response_metadata={"coords": object()} if stager == "unsendable" else None,
+        )
+    engine = _reply_engine(stager)
     completed = _reply_request(
         "chatcmpl-ok",
         Status.COMPLETED,
@@ -2446,20 +3612,33 @@ def test_payload_offload_stages_only_eligible_completed_replies(
     )
     failed = _reply_request("chatcmpl-failed", Status.FAILED, None)
 
-    engine._send_requests_to_coordinator([completed, failed])
+    if stager_kind == "unserializable":
+        engine._serialize_finished_request = mock.Mock(side_effect=RuntimeError("bad request"))
 
-    engine.socket_for_receiving_requests.send_multipart.assert_called_once()
-    frames = engine.socket_for_receiving_requests.send_multipart.call_args.args[0]
-    header, _ = msgpack.unpackb(frames[0], raw=False)
-    ok_wire, failed_wire = [msgpack.unpackb(frame, raw=False) for frame in frames[1:]]
-    assert header == Headers.ENGINE_REPLY.value
-    assert failed_wire["payload_offloaded"] is False
+    with mock.patch("megatron.core.utils.sys.exit") as exit_process:
+        engine._send_requests_to_coordinator([completed, failed])
+        await engine._drain_staging_tasks()
+
+    wires = {wire["uid"]: wire for wire in _sent_replies(engine)}
+    assert wires["chatcmpl-failed"]["payload_offloaded"] is False
+    if expected_offloaded == "exit":
+        exit_process.assert_called_once_with(1)
+        assert "chatcmpl-ok" not in wires
+        return
+    exit_process.assert_not_called()
+    if expected_offloaded == "failed_reply":
+        ok_wire = wires["chatcmpl-ok"]
+        assert ok_wire["status"] == Status.FAILED.name
+        assert ok_wire["payload_offloaded"] is False
+        assert ok_wire["payload_stage_metadata"] == {}
+        return
+    ok_wire = wires["chatcmpl-ok"]
     assert engine.local_metadata_ledger == {}
     assert ok_wire["payload_offloaded"] is expected_offloaded
     if expected_offloaded:
         ((uid, payload),) = engine.payload_stager.staged
         assert uid == "chatcmpl-ok"
-        assert payload.prompt_token_ids == [1, 2, 3]
+        assert payload.prompt_tokens.tolist() == [1, 2, 3]
         assert payload.generated_token_ids == [10, 11]
         assert payload.generated_log_probs == [-0.5, -0.25]
         assert ok_wire["payload_offloaded"] is True and ok_wire["generated_log_probs"] is None
@@ -2478,16 +3657,16 @@ def test_payload_offload_stages_only_eligible_completed_replies(
     assert ok_wire["generated_tokens"] == [10, 11]
     assert completed.generated_log_probs == [-0.5, -0.25]
     assert completed.prompt_tokens.tolist() == [1, 2, 3]
+    if stager is None:
+        assert engine._staging_log_suffix() == ""
 
 
-def test_finished_request_record_is_built_once_for_ledger_and_stager():
+@pytest.mark.asyncio
+async def test_finished_request_record_is_built_once_for_ledger_and_stager():
     """With both the ledger and a stager on, one FinishedRequestRecord per completed request
     is shared by both; failed requests build none."""
-    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine = _reply_engine(_RecordingStager())
     engine.local_metadata_ledger_enabled = True
-    engine.local_metadata_ledger = {}
-    engine.payload_stager = _RecordingStager()
-    engine.socket_for_receiving_requests = mock.Mock()
     completed = _reply_request("chatcmpl-ok", Status.COMPLETED, [-0.5, -0.25])
     failed = _reply_request("chatcmpl-failed", Status.FAILED, None)
 
@@ -2495,6 +3674,7 @@ def test_finished_request_record_is_built_once_for_ledger_and_stager():
         FinishedRequestRecord, "from_request", wraps=FinishedRequestRecord.from_request
     ) as from_request:
         engine._send_requests_to_coordinator([completed, failed])
+        await engine._drain_staging_tasks()
 
     from_request.assert_called_once_with(completed)
     record = engine.local_metadata_ledger["chatcmpl-ok"]
@@ -2502,6 +3682,82 @@ def test_finished_request_record_is_built_once_for_ledger_and_stager():
     assert record.num_evictions == 0
     ((uid, _),) = engine.payload_stager.staged
     assert uid == "chatcmpl-ok"
+
+
+class _BlockingStager:
+    """RequestPayloadStager test double whose write sets ``started``, then blocks until
+    ``release`` is set."""
+
+    def __init__(self):
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.threads = []
+
+    def stage(self, uid, payload, *, finished_metadata, offload_params=None):
+        self.threads.append(threading.current_thread())
+        self.started.set()
+        assert self.release.wait(timeout=10)
+        return RequestPayloadStageResult(response_metadata={"ng_commit_coords": {"uid": uid}})
+
+
+@pytest.mark.asyncio
+async def test_slow_stager_does_not_block_the_engine_loop(caplog):
+    """stage() runs off the engine loop.
+
+    _send_requests_to_coordinator returns while the writes are still running and other
+    replies go out at once. The step log reports the backlog and its peak since the last
+    log line. Shutdown waits for in-flight writes, logs how many it waited for (and is
+    silent when there are none), and each staged reply carries the stager's metadata.
+    """
+    stager = _BlockingStager()
+    engine = _reply_engine(stager)
+    drain_logger = dynamic_engine_coordinator.logger.name
+
+    def drain_messages():
+        return [
+            r.getMessage() for r in caplog.records if "in-flight payload staging" in r.getMessage()
+        ]
+
+    with caplog.at_level(logging.INFO, logger=drain_logger):
+        await engine._drain_staging_tasks()
+    assert drain_messages() == []
+
+    with mock.patch.object(
+        OffloadedRequestPayload, "from_request", wraps=OffloadedRequestPayload.from_request
+    ) as from_request:
+        engine._send_requests_to_coordinator(
+            [
+                _reply_request("chatcmpl-a", Status.COMPLETED, [-0.5, -0.25]),
+                _reply_request("chatcmpl-failed", Status.FAILED, None),
+                _reply_request("chatcmpl-b", Status.COMPLETED, [-0.5, -0.25]),
+            ]
+        )
+        # Payloads are copied to host during bookkeeping, before any staging task runs.
+        assert from_request.call_count == 2
+    assert await asyncio.to_thread(stager.started.wait, 10)
+
+    # A write is still blocked, yet the engine already moved on.
+    assert [wire["uid"] for wire in _sent_replies(engine)] == ["chatcmpl-failed"]
+    assert stager.threads[0] is not threading.current_thread()
+    assert engine._staging_log_suffix() == " ... payload staging: in-flight 2, peak 2"
+
+    # Release only once draining is underway, so the drain has to wait for both writes.
+    asyncio.get_running_loop().call_soon(stager.release.set)
+    with caplog.at_level(logging.INFO, logger=drain_logger):
+        await engine._drain_staging_tasks()
+
+    (message,) = drain_messages()
+    assert message.startswith("Waiting for 2 in-flight payload staging task(s) before shutdown")
+    assert not engine._staging_tasks
+    staged = {wire["uid"]: wire for wire in _sent_replies(engine)[1:]}
+    assert sorted(staged) == ["chatcmpl-a", "chatcmpl-b"]
+    for uid, wire in staged.items():
+        assert wire["payload_offloaded"] is True
+        assert wire["generated_log_probs"] is None
+        assert wire["payload_stage_metadata"] == {"ng_commit_coords": {"uid": uid}}
+    # The peak resets at each log line, to the backlog at that moment.
+    assert engine._staging_log_suffix() == " ... payload staging: in-flight 0, peak 2"
+    assert engine._staging_log_suffix() == " ... payload staging: in-flight 0, peak 0"
 
 
 def _submit_request_message(request_id, sampling_params, prompt, offload_params):
@@ -2514,11 +3770,66 @@ def _submit_request_message(request_id, sampling_params, prompt, offload_params)
     ]
 
 
-def test_engine_prepares_prompt_before_model_parallel_broadcast():
+@pytest.mark.parametrize("offload_params", [None, {"destination": "payload-store"}])
+def test_schedule_kv_handoff_preserves_optional_offload_metadata(offload_params):
+    params = SamplingParams(num_tokens_to_generate=2)
+    kv_meta = {"resume_tokens": [99]}
+    message = [
+        msgpack.packb([Headers.SUBMIT_REQUEST_WITH_KV.value, 42, params.serialize(), kv_meta]),
+        msgpack.packb([3, 4]),
+        msgpack.packb([7]),
+    ]
+    if offload_params is not None:
+        message.append(msgpack.packb(offload_params))
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.rank, engine.use_coordinator, engine.is_mp_coordinator = 1, True, True
+    engine.requests, engine.failed_request_ids = {}, []
+    engine.add_request_with_kv_handoff = mock.Mock()
+    engine.socket_for_receiving_requests = mock.Mock()
+    engine.socket_for_receiving_requests.recv_multipart.side_effect = [
+        message,
+        dynamic_engine_coordinator.zmq.Again,
+    ]
+    engine.model_parallel_publisher_socket, engine._pending_signals = mock.Mock(), deque()
+    engine.local_metadata_ledger_enabled = False
+    engine._drain_handoff_completion_notifications = mock.Mock(return_value=[])
+    engine._collect_failed_requests = mock.Mock(return_value=[])
+
+    assert engine.schedule_requests() == 1
+    engine.add_request_with_kv_handoff.assert_called_once_with(
+        42, [3, 4], params, kv_meta, [7], offload_params=offload_params
+    )
+
+
+@pytest.mark.parametrize(
+    "resumed",
+    [
+        None,
+        ResumedGeneration(
+            [7, 8],
+            8,
+            log_probs=[-0.5, -0.25],
+            prompt_log_probs=[-1.0],
+            policy_epoch=[(0, 3), (5, 4)],
+            kv_cache_epoch=[(0, 3)],
+            num_evictions=2,
+            finish_reason="stop",
+            generated_top_n_logprobs=[{"7": -0.5}, {"8": -0.25}],
+            acceptance_step_lengths=[1, 1],
+        ),
+    ],
+    ids=["prompt", "resumed-generation"],
+)
+def test_engine_prepares_prompt_before_model_parallel_broadcast(resumed):
+    """Rank zero rewrites only the prompt and offload frames; a resume the preparer wrote under
+    its reserved key rides the offload frame untouched and reads back whole."""
+
     class _Preparer:
         def prepare_prompt(self, prompt, *, offload_params=None):
             metadata = dict(offload_params or {})
             metadata["prepared"] = True
+            if resumed is not None:
+                metadata[RESUMED_GENERATION_FIELD] = resumed.to_wire()
             return RequestPromptPreparationResult(prompt=[1, 2, *prompt], offload_params=metadata)
 
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
@@ -2535,10 +3846,10 @@ def test_engine_prepares_prompt_before_model_parallel_broadcast():
     assert prepared[0] is message[0]
     assert msgpack.unpackb(prepared[1], raw=False) == [1, 2, 3, 4]
     assert prepared[2] is message[2]
-    assert msgpack.unpackb(prepared[3], raw=False) == {
-        "ng_capture": {"rollout_id": "r0"},
-        "prepared": True,
-    }
+    params = msgpack.unpackb(prepared[3], raw=False)
+    wire = params.pop(RESUMED_GENERATION_FIELD, None)
+    assert params == {"ng_capture": {"rollout_id": "r0"}, "prepared": True}
+    assert (wire if wire is None else ResumedGeneration.from_wire(wire)) == resumed
 
 
 def test_engine_skips_prompt_preparation_without_offload_params():
@@ -2554,6 +3865,305 @@ def test_engine_skips_prompt_preparation_without_offload_params():
     message = [undecodable, undecodable, undecodable, msgpack.packb(None, use_bin_type=True)]
 
     assert engine._prepare_submit_request_message(message) is message
+
+
+# Scored as a request returning log probs and two top-N alternatives asks, emitted in one step.
+_SCORED = dict(
+    log_probs=[-0.5, -0.25],
+    generated_top_n_logprobs=[{"7": -0.5, "1": -0.9}, {"8": -0.25, "1": -0.8}],
+    acceptance_step_lengths=[2],
+)
+_STAMPED = dict(policy_epoch=[(0, 3), (3, 4)], kv_cache_epoch=[(0, 3), (3, 4)])
+# An epoch change before any token was generated sits on the prompt's last token, the only
+# place a resume without tokens can carry one (the text prompt below has three tokens).
+_STAMPED_EMPTY = dict(policy_epoch=[(0, 3), (2, 4)], kv_cache_epoch=[(0, 3), (2, 4)])
+_FILLED = ResumedGeneration(
+    [7, 8, 9, 10, 11, 12],
+    6,
+    log_probs=[-0.1] * 6,
+    # A prompt of P tokens scores P - 1 positions (the first has no predecessor).
+    prompt_log_probs=[-1.0, -1.1],
+    policy_epoch=[(0, 7)],
+    kv_cache_epoch=[(0, 6)],
+    num_evictions=2,
+    finish_reason="length",
+    prompt_top_n_logprobs=[{"p": -1.0}, {"p": -1.1}],
+    generated_top_n_logprobs=[{str(t): -0.1} for t in range(7, 13)],
+    acceptance_step_lengths=[1, 3, 2],
+)
+# The same generation ended by a stop string it kept: only the saved reason tells this
+# budget-filled replay apart from a length stop.
+_FILLED_BY_STOP = replace(_FILLED, finish_reason="stop")
+# A preparer's wire form that lost a field: refused as it is rebuilt, not as it is admitted.
+_UNREADABLE = ResumedGeneration([7, 8], 6, **_SCORED, **_STAMPED).to_wire()
+del _UNREADABLE["token_ids"]
+# A finished generation with the routing of its six-token sequence, all but the last token's:
+# the length of the expanded multimodal prompt, one more than the text prompt's.
+_ROUTED = ResumedGeneration(
+    [7, 8],
+    7,
+    finish_reason="stop",
+    routing_indices=np.arange(10, dtype=np.int32).reshape(5, 1, 2),
+    **_SCORED,
+    **_STAMPED,
+)
+# A cut generation with the routing of its five-token text sequence: carried on the resumed
+# prefix, kept through a snapshot, and left for the continuation to extend.
+_ROUTED_CONTINUED = ResumedGeneration(
+    [7, 8], 6, routing_indices=np.arange(8, dtype=np.int32).reshape(4, 1, 2), **_SCORED, **_STAMPED
+)
+
+
+def _engine_for_resumes(max_sequence_length=32):
+    """A mock VLM engine at epoch 9 that admits text and compact multimodal prompts."""
+    engine, wrapper = _build_mock_vlm_engine(torch.ones(2, 4))
+    wrapper.expand_image_tokens.return_value = ([[10, -1, -1, 20]], [[None, 0, 1, None]])
+    engine.context.max_sequence_length = max_sequence_length
+    engine.context.max_tokens, engine.context.num_speculative_tokens = 32, 0
+    engine.context.kv_block_allocator.pool_size = 8
+    engine._generation_epoch, engine.rank = 9, 1
+    engine.requests, engine.waiting_request_ids, engine.failed_request_ids = {}, deque(), []
+    engine.use_coordinator = engine.enable_chunked_prefill = False
+    engine.materialize_only_last_token_logits = False
+    engine.finished_request_count = 0
+    engine.stop_word_finished_request_ids, engine.stop_word_being_finished_ids = set(), set()
+    engine.controller.terminating_token_ids.return_value = frozenset()
+    # No routing replay: snapshots read no routing.
+    engine.context.kv_block_allocator.routing_replay.has_data.return_value = False
+    engine._loop = asyncio.new_event_loop()
+    return engine
+
+
+def _resume(engine, wire, media):
+    """Admit the three-token prompt with a resume under its reserved key, as every rank does."""
+    with mock.patch.object(torch.cuda, "current_device", return_value=torch.device("cpu")):
+        return engine.add_request(
+            1,
+            [10, 42, 20],
+            SamplingParams(
+                num_tokens_to_generate=6, termination_id=0, return_log_probs=True, top_n_logprobs=2
+            ),
+            offload_params={"ng_capture": "c", RESUMED_GENERATION_FIELD: wire},
+            **media,
+        )
+
+
+@pytest.mark.parametrize(
+    ("multimodal", "resumed", "outcome"),
+    [
+        (False, ResumedGeneration([7, 8], 6, policy_epoch=[(0, 9)], **_SCORED), None),
+        (False, ResumedGeneration([7, 8], 5, **_SCORED, **_STAMPED), None),
+        (False, _ROUTED_CONTINUED, None),
+        (True, ResumedGeneration([7, 8], 6, policy_epoch=[(0, 3), (5, 4)], **_SCORED), None),
+        (True, _ROUTED, None),
+        (False, _FILLED, None),
+        (False, _FILLED_BY_STOP, None),
+        (False, ResumedGeneration([], 5, **_STAMPED_EMPTY), "fresh"),
+        (
+            False,
+            ResumedGeneration(
+                [],
+                6,
+                log_probs=[],
+                generated_top_n_logprobs=[],
+                finish_reason="stop",
+                **_STAMPED_EMPTY,
+            ),
+            None,
+        ),
+        (False, _UNREADABLE, "wire is malformed: KeyError: 'token_ids'"),
+        (
+            False,
+            ResumedGeneration([7, 8], 6, **_STAMPED),
+            "carries no log probs for a request that returns them",
+        ),
+        (
+            False,
+            ResumedGeneration([7, 8], 6, log_probs=[-0.5, -0.25], **_STAMPED),
+            "carries no top-N log probs for a request that returns them",
+        ),
+        (
+            False,
+            ResumedGeneration([7, 8], 6, **_SCORED),
+            "carries no policy epoch for an engine that stamps one",
+        ),
+        (
+            False,
+            ResumedGeneration([7, 8], 6, policy_epoch=[(0, 3), (9, 4)], **_SCORED),
+            "has policy_epoch boundaries outside the sequence it resumes",
+        ),
+        (
+            False,
+            ResumedGeneration([7, 8], 6, policy_epoch=[(0, 3), (1, 4)], **_SCORED),
+            "has policy_epoch boundaries outside the sequence it resumes",
+        ),
+        (
+            False,
+            ResumedGeneration(
+                [7, 8], 6, policy_epoch=[(0, 3)], kv_cache_epoch=[(0, 3), (9, 4)], **_SCORED
+            ),
+            "has kv_cache_epoch boundaries outside the sequence it resumes",
+        ),
+        (False, _ROUTED, "has routing indices for 5 tokens of a sequence of 5"),
+        (False, ResumedGeneration([7, 8], 6, **_SCORED, **_STAMPED), "overflow"),
+    ],
+    ids=[
+        "text-continued-same-epoch-without-kv",
+        "text-continued-under-the-banked-budget",
+        "text-continued-with-routing",
+        "multimodal-continued-without-kv",
+        "multimodal-served-under-the-banked-budget",
+        "text-served-budget-filled",
+        "text-served-budget-filled-by-a-stop-string",
+        "no-tokens-admitted-fresh",
+        "no-tokens-served-empty",
+        "unreadable-refused",
+        "unscored-refused",
+        "untopped-refused",
+        "unstamped-refused",
+        "stamped-past-the-generation-refused",
+        "stamped-inside-the-prompt-refused",
+        "kv-stamped-past-the-generation-refused",
+        "routed-off-the-sequence-refused",
+        "overflow-fails-as-admission",
+    ],
+)
+def test_admit_resumed_generation(multimodal, resumed, outcome):
+    """add_request admits a resume on the request as built, under the banked budget rather than
+    the request's; a resume's boundaries are the engine's own, counted on the expanded prompt,
+    and are kept as they are; one with nothing generated yet is admitted fresh, or served empty
+    when the preparer says it ended; a served one ends for the reason it saved; a refusal, of a
+    wire that does not read back, of what the
+    payload lacks or of a stamp off the sequence, names its reason and leaves the request as it
+    was; a continued request snapshots whole and resumes again unchanged."""
+    engine = _engine_for_resumes(max_sequence_length=2 if outcome == "overflow" else 32)
+    wire = resumed if isinstance(resumed, dict) else resumed.to_wire()
+    media = (
+        {"imgs": torch.ones(1, 2, 4), "imgs_sizes": torch.tensor([[2, 2]])} if multimodal else {}
+    )
+    future = _resume(engine, wire, media)
+    prompt = [10, 99, 99, 20] if multimodal else [10, 42, 20]
+
+    if outcome == "fresh":
+        (admitted,) = engine.requests[1].record.requests
+        assert list(engine.waiting_request_ids) == [1]
+        assert admitted.status == Status.ACTIVE_AND_GENERATING_TOKENS
+        assert (admitted.generated_tokens, admitted.offload_params) == ([], {"ng_capture": "c"})
+        assert admitted.sampling_params.num_tokens_to_generate == resumed.num_tokens_to_generate
+        assert (admitted.policy_epoch, admitted.kv_cache_epoch) == ([(0, 9)], [(0, 9)])
+        assert FinishedRequestRecord.from_request(admitted).num_evictions == 0
+        engine._loop.close()
+        return
+    if outcome:
+        failed = future.result()
+        (error,) = [
+            e.payload
+            for e in failed.events
+            if e.type is DynamicInferenceEventType.ERROR_NONTRANSIENT
+        ]
+        reason = failed.offload_params.pop(
+            dynamic_engine_requests._PROMPT_PREPARATION_ERROR_FIELD, None
+        )
+        assert failed.status == Status.FAILED and engine.failed_request_ids == [1]
+        assert not engine.waiting_request_ids and failed.offload_params == {"ng_capture": "c"}
+        if outcome == "overflow":  # a valid resume, admitted and failed as any request is
+            assert isinstance(error, MaxSequenceLengthOverflowError) and reason is None
+        else:  # refused before the request was touched
+            assert isinstance(error, PromptPreparationError) and reason in str(error)
+            assert reason == f"resumed generation {outcome}"
+            assert failed.generated_tokens == []
+            assert failed.sampling_params.num_tokens_to_generate == 6
+        engine._loop.close()
+        return
+    if resumed.finish_reason is not None:
+        completed = future.result()
+        payload = OffloadedRequestPayload.from_request(completed)
+        engine.context.remove_vlm_request_data.assert_called_once_with(1)
+        assert completed.status == Status.COMPLETED and engine.requests == {}
+        assert not engine.waiting_request_ids and completed.offload_params == {"ng_capture": "c"}
+        assert completed.sampling_params.num_tokens_to_generate == resumed.num_tokens_to_generate
+        reason = resumed.finish_reason  # served as saved, never re-derived
+        assert completed.finish_reason == reason
+        assert (payload.prompt_tokens.tolist(), payload.generated_token_ids) == (
+            prompt,
+            resumed.token_ids,
+        )
+        assert (payload.generated_log_probs, payload.prompt_log_probs) == (
+            resumed.log_probs,
+            resumed.prompt_log_probs,
+        )
+        assert (payload.generated_top_n_logprobs, payload.prompt_top_n_logprobs) == (
+            resumed.generated_top_n_logprobs,
+            resumed.prompt_top_n_logprobs,
+        )
+        assert payload.acceptance_step_lengths == resumed.acceptance_step_lengths
+        assert (payload.routing_indices is None) is (resumed.routing_indices is None)
+        if resumed.routing_indices is not None:
+            assert np.array_equal(payload.routing_indices, resumed.routing_indices)
+        assert (payload.media_tensors is None) is not multimodal
+        assert FinishedRequestRecord.from_request(completed) == FinishedRequestRecord(
+            resumed.policy_epoch,
+            resumed.kv_cache_epoch,
+            resumed.num_evictions,
+            resumed.num_tokens_to_generate,
+            reason,
+        )
+        engine._loop.close()
+        return
+    record = engine.requests[1].record
+    continuation = record[-1]
+    assert list(engine.waiting_request_ids) == [1] and len(record.requests) == 2
+    assert continuation.status == Status.ACTIVE_AND_GENERATING_TOKENS
+    engine.context.remove_vlm_request_data.assert_not_called()
+    assert isinstance(continuation, DynamicVLMInferenceRequest) is multimodal
+    assert (record[0].generated_tokens, record[0].generated_log_probs) == (
+        resumed.token_ids,
+        resumed.log_probs,
+    )
+    assert (record[0].generated_top_n_logprobs, record[0].acceptance_step_lengths) == (
+        resumed.generated_top_n_logprobs,
+        resumed.acceptance_step_lengths,
+    )
+    routed = resumed.routing_indices is not None
+    assert (record[0].routing_indices is not None) is routed
+    assert not routed or np.array_equal(record[0].routing_indices, resumed.routing_indices)
+    assert continuation.prompt_tokens.tolist() == [*prompt, *resumed.token_ids]
+    banked = resumed.num_tokens_to_generate  # replaces the request's 6
+    assert record[0].sampling_params.num_tokens_to_generate == banked
+    assert continuation.sampling_params.num_tokens_to_generate == banked - len(resumed.token_ids)
+    assert continuation.offload_params == {"ng_capture": "c"}
+    boundaries = resumed.policy_epoch
+    restamp = [] if boundaries[-1][1] == 9 else [(len(prompt) + len(resumed.token_ids) - 1, 9)]
+    assert (
+        continuation.policy_epoch == [*boundaries, *restamp] and continuation.kv_cache_epoch is None
+    )
+    assert (
+        FinishedRequestRecord.from_request(record.merge()).num_evictions
+        == resumed.num_evictions + 1
+    )
+    # The admitted request snapshots whole and, resumed again on a fresh engine of the same epoch,
+    # keeps its prompt and stamps: the round trip a framework performs at a restart.
+    (snapshot,) = engine._loop.run_until_complete(engine.snapshot_live_requests())
+    assert (snapshot.payload.prompt_tokens.tolist(), snapshot.record.policy_epoch) == (
+        prompt,
+        continuation.policy_epoch,
+    )
+    assert (
+        snapshot.payload.generated_top_n_logprobs,
+        snapshot.payload.acceptance_step_lengths,
+    ) == (resumed.generated_top_n_logprobs, resumed.acceptance_step_lengths)
+    assert (snapshot.payload.routing_indices is not None) is routed
+    again = _engine_for_resumes()
+    _resume(again, ResumedGeneration.from_snapshot(snapshot).to_wire(), media)
+    resumed_again = again.requests[1].record[-1]
+    assert resumed_again.prompt_tokens.tolist() == continuation.prompt_tokens.tolist()
+    assert resumed_again.policy_epoch == continuation.policy_epoch
+    assert again.requests[1].record[0].generated_top_n_logprobs == resumed.generated_top_n_logprobs
+    assert not routed or np.array_equal(
+        again.requests[1].record[0].routing_indices, resumed.routing_indices
+    )
+    engine._loop.close()
+    again._loop.close()
 
 
 def test_engine_defers_expanded_multimodal_stitching_past_prompt_preparer():
@@ -2599,8 +4209,8 @@ def test_engine_prompt_preparer_materializes_deferred_multimodal_prefix():
 
     prepared = engine._prepare_submit_request_message(message)
     prepared_params = msgpack.unpackb(prepared[3], raw=False)
-    stitching_metadata, remaining = dynamic_engine._take_expanded_prefix_stitching_metadata(
-        prepared_params
+    stitching_metadata, remaining = (
+        dynamic_engine_multimodal._take_expanded_prefix_stitching_metadata(prepared_params)
     )
 
     assert msgpack.unpackb(prepared[1], raw=False) == [100, 99, 99, 101, 200, 2, 30, 42]
@@ -2608,20 +4218,23 @@ def test_engine_prompt_preparer_materializes_deferred_multimodal_prefix():
     assert remaining == {"stager_metadata": {"key": "value"}}
 
 
-@pytest.mark.parametrize("bad_output", ["numpy_prompt", "tensor_in_params"])
-def test_engine_fails_request_when_prepared_prompt_is_not_serializable(bad_output):
-    """An unserializable preparer result fails the request instead of killing rank 0."""
-    import numpy as np
+@pytest.mark.parametrize(
+    "bad_result",
+    [dict(prompt=[np.int64(1), 3, 4]), dict(offload_params={"embedding": torch.tensor([1.0])})],
+    ids=["numpy_prompt", "tensor_in_params"],
+)
+def test_engine_fails_request_when_prepared_prompt_is_not_serializable(bad_result):
+    """An unserializable preparer result fails the request instead of killing rank 0: the
+    original prompt and params are broadcast with the error field and no resume."""
 
     class _Preparer:
         def prepare_prompt(self, prompt, *, offload_params=None):
-            if bad_output == "numpy_prompt":
-                return RequestPromptPreparationResult(
-                    prompt=[np.int64(1), *prompt], offload_params=offload_params
-                )
+            params = dict(bad_result.get("offload_params", offload_params or {}))
+            # The failing preparer also hands back a resume; the rebuilt error
+            # frame must not carry it.
+            params[RESUMED_GENERATION_FIELD] = ResumedGeneration([7], 2).to_wire()
             return RequestPromptPreparationResult(
-                prompt=prompt,
-                offload_params={**(offload_params or {}), "embedding": torch.tensor([1.0])},
+                prompt=bad_result.get("prompt", prompt), offload_params=params
             )
 
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
@@ -2637,7 +4250,10 @@ def test_engine_fails_request_when_prepared_prompt_is_not_serializable(bad_outpu
     assert msgpack.unpackb(prepared[1], raw=False) == [3, 4]
     assert prepared[2] is message[2]
     assert offload_params["ng_capture"] == {"rollout_id": "r0"}
-    assert offload_params[dynamic_engine._PROMPT_PREPARATION_ERROR_FIELD].startswith("TypeError: ")
+    assert RESUMED_GENERATION_FIELD not in offload_params
+    assert offload_params[dynamic_engine_requests._PROMPT_PREPARATION_ERROR_FIELD].startswith(
+        "TypeError: "
+    )
 
 
 @pytest.mark.parametrize(
@@ -2678,13 +4294,13 @@ def test_schedule_requests_drops_malformed_submit_request(malformed, caplog):
     engine.add_request = mock.Mock()
     engine._fail_submission = mock.Mock()
     socket = engine.socket_for_receiving_requests = mock.Mock()
-    socket.recv_multipart.side_effect = [malformed, good, dynamic_engine.zmq.Again]
+    socket.recv_multipart.side_effect = [malformed, good, dynamic_engine_coordinator.zmq.Again]
     engine.model_parallel_publisher_socket, engine._pending_signals = mock.Mock(), deque()
     engine.local_metadata_ledger_enabled = False
     engine._drain_handoff_completion_notifications = mock.Mock(return_value=[])
     engine._collect_failed_requests = mock.Mock(return_value=[])
 
-    with caplog.at_level(logging.WARNING, logger=dynamic_engine.logger.name):
+    with caplog.at_level(logging.WARNING, logger=dynamic_engine_coordinator.logger.name):
         assert engine.schedule_requests() == 2
 
     assert "dropping malformed SUBMIT_REQUEST" in caplog.text
@@ -2700,25 +4316,19 @@ def test_schedule_requests_drops_malformed_submit_request(malformed, caplog):
 
 def test_handle_failed_request_releases_vlm_request_data():
     """Media registered before admission is dropped when the request fails."""
-    request = DynamicInferenceRequest(
-        request_id=42,
-        prompt_tokens=torch.tensor([3, 4]),
-        sampling_params=SamplingParams(num_tokens_to_generate=1),
-    )
-    record = DynamicInferenceRequestRecord.from_request(request)
-    entry = types.SimpleNamespace(record=record)
+    loop = asyncio.new_event_loop()
+    entry = _make_request_entry(loop, 42, None, resolve=False)
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine.requests = {42: entry}
     engine.failed_request_ids = []
     engine.rank, engine.use_coordinator = 1, False
     engine.context = mock.Mock()
-    engine._complete_request = mock.Mock(return_value=record[-1])
 
     engine._handle_failed_request(42)
 
     engine.context.remove_vlm_request_data.assert_called_once_with(42)
-    engine._complete_request.assert_called_once_with(entry)
-    assert (record[-1].status, engine.failed_request_ids) == (Status.FAILED, [42])
+    assert (entry.future.result().status, engine.failed_request_ids) == (Status.FAILED, [42])
+    loop.close()
 
 
 def test_streaming_partials_buffer_until_token_interval():
@@ -2744,6 +4354,89 @@ def test_streaming_partials_buffer_until_token_interval():
 
     engine.socket_for_receiving_requests.send_multipart.assert_called_once()
     assert engine._partial_emit_lengths == {7: 3}
+
+
+def _collect_streamed_partials(engine, streamed):
+    """Run `_try_send_streaming_partials` and accumulate its frames per request id."""
+    engine.socket_for_receiving_requests.send_multipart.reset_mock()
+    engine._try_send_streaming_partials()
+    for call in engine.socket_for_receiving_requests.send_multipart.call_args_list:
+        for frame in call.args[0][1:]:
+            partial = msgpack.unpackb(frame, raw=False)
+            out = streamed.setdefault(
+                partial["request_id"], {"tokens": [], "log_probs": [], "top_n": []}
+            )
+            out["tokens"].extend(partial["new_tokens"])
+            out["log_probs"].extend(partial.get("new_log_probs", []))
+            out["top_n"].extend(partial.get("new_top_n_logprobs", []))
+
+
+@pytest.mark.parametrize("streaming_interval", [1, 3])
+@pytest.mark.parametrize("stop_word_holdback", [False, True])
+def test_streaming_partials_continue_across_checkpoint(streaming_interval, stop_word_holdback):
+    """Streaming must stay aligned with `record.merge()` across an eviction checkpoint.
+
+    Eviction (and recompute on suspend) calls `record.checkpoint()`, which appends
+    a new segment whose prompt absorbs the earlier generations and whose
+    `generated_tokens` restart at 0. The stream offset is tracked over the whole
+    record, so indexing only the latest segment with it skips the first
+    `already` tokens generated after the resume.
+    """
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine._partial_emit_lengths = {}
+    engine.socket_for_receiving_requests = mock.Mock()
+
+    request = DynamicInferenceRequest(
+        request_id=7,
+        prompt_tokens=torch.tensor([1, 2, 3], dtype=torch.int64),
+        sampling_params=SamplingParams(
+            num_tokens_to_generate=21,
+            termination_id=-1,
+            streaming=True,
+            streaming_interval=streaming_interval,
+            return_log_probs=True,
+            skip_prompt_log_probs=True,
+        ),
+        stop_word_ids=[[900, 901, 902]] if stop_word_holdback else None,
+    )
+    record = DynamicInferenceRequestRecord.from_request(request)
+    engine.requests = {7: RequestEntry(record=record, future=None)}
+
+    def generate(token):
+        segment = record[-1]
+        segment.generated_tokens.append(token)
+        if segment.generated_log_probs is None:
+            segment.generated_log_probs = []
+            segment.generated_top_n_logprobs = []
+        segment.generated_log_probs.append(-token / 100.0)
+        segment.generated_top_n_logprobs.append({str(token): -token / 100.0})
+
+    streamed = {}
+    next_token = 100
+    # Two evictions: 5 tokens, then 4 (fewer than already streamed), then 12.
+    segment_lengths = (5, 4, 12)
+    for segment_length in segment_lengths:
+        for _ in range(segment_length):
+            generate(next_token)
+            next_token += 1
+            _collect_streamed_partials(engine, streamed)
+        if segment_length != segment_lengths[-1]:
+            record.checkpoint()
+            # Nothing new to send right after a checkpoint.
+            _collect_streamed_partials(engine, streamed)
+
+    merged = record.merge()
+    assert len(record.requests) == 3
+    assert merged.generated_tokens == list(range(100, 121))
+    out = streamed[7]
+    sent = len(out["tokens"])
+    assert out["tokens"] == merged.generated_tokens[:sent]
+    # Holdback / interval may keep a tail unsent; the final reply carries it.
+    holdback = 2 if stop_word_holdback else 0
+    assert sent >= len(merged.generated_tokens) - holdback - (streaming_interval - 1)
+    assert sent == engine._partial_emit_lengths[7]
+    assert out["log_probs"] == merged.generated_log_probs[:sent]
+    assert out["top_n"] == merged.generated_top_n_logprobs[:sent]
 
 
 def _generated_event_tokens(request):
@@ -2899,7 +4592,134 @@ def test_stop_word_checkpoint_boundary_preserves_result_alignment(
     assert serialized_event_tokens == merged.generated_tokens
 
 
-class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
+@pytest.mark.parametrize("in_running_loop", [True, False], ids=["running-loop", "no-loop"])
+def test_run_coroutine_sync_preserves_runtime_error(in_running_loop):
+    engine = object.__new__(DynamicInferenceEngine)
+    engine._loop = asyncio.new_event_loop()
+    call_count = 0
+
+    async def fail_from_engine():
+        nonlocal call_count
+        call_count += 1
+        raise RuntimeError("original engine failure")
+
+    async def call_inside_running_loop():
+        engine._run_coroutine_sync(fail_from_engine())
+
+    try:
+        with pytest.raises(RuntimeError, match="original engine failure") as error:
+            if in_running_loop:
+                engine._loop.run_until_complete(call_inside_running_loop())
+            else:
+                engine._run_coroutine_sync(fail_from_engine())
+    finally:
+        engine._loop.close()
+    assert call_count == 1
+    if not in_running_loop:
+        # The coroutine's error is not chained to the missing-loop probe.
+        assert error.value.__context__ is None
+
+
+# Fixed logits for the sampling tests: ids 0..9 carry 10 - 0.25 i (exact in bf16), all others -30.
+_SAMPLING_LOGITS = [10.0 - 0.25 * i for i in range(10)]
+
+
+def _sampling_support(temperature: float, top_k: int, top_p: float) -> set:
+    """Token ids of the fp64 top-k-then-top-p distribution over the fixed sampling logits."""
+    logits = torch.full((DynamicEngineTestConfig.vocab_size,), -30.0, dtype=torch.float64)
+    logits[: len(_SAMPLING_LOGITS)] = torch.tensor(_SAMPLING_LOGITS, dtype=torch.float64)
+    if temperature > 0:  # A greedy request (temperature 0) arrives as top_k=1: the argmax.
+        logits /= temperature
+    order = torch.argsort(logits, descending=True, stable=True)
+    kept = order[:top_k] if top_k > 0 else order
+    probs = torch.softmax(logits[kept], dim=-1)
+    if 0.0 < top_p < 1.0:
+        kept = kept[torch.cumsum(probs, 0) - probs <= top_p]
+    return set(kept.tolist())
+
+
+def _use_fixed_sampling_logits(env: DynamicEngineTestEnv) -> None:
+    """Make the model return the fixed sampling logits for every token."""
+    context = env.engine.context
+
+    def forward(*args, **kwargs):
+        tokens = kwargs.get("tokens", args[0] if args else kwargs.get("input_ids"))
+        logits = torch.full(
+            (*tokens.shape, env.config.vocab_size), -30.0, dtype=torch.bfloat16, device="cuda"
+        )
+        logits[..., : len(_SAMPLING_LOGITS)] = torch.tensor(
+            _SAMPLING_LOGITS, dtype=torch.bfloat16, device="cuda"
+        )
+        if env.config.materialize_only_last_token_logits:
+            logits = context.last_token_logits(logits).unsqueeze(0)
+        return logits
+
+    env.engine.controller.inference_wrapped_model.model.forward = forward
+
+
+def _serve_requests(
+    env: DynamicEngineTestEnv, prompts: List[List[int]], sampling_params: List[SamplingParams]
+) -> Dict[int, DynamicInferenceRequest]:
+    """Add one request per prompt and step the engine until all finish; return them by id."""
+    for request_id, (prompt, params) in enumerate(zip(prompts, sampling_params)):
+        env.engine._add_request(
+            DynamicInferenceRequest(
+                request_id=request_id,
+                prompt_tokens=torch.tensor(prompt, dtype=torch.int64, device="cuda"),
+                sampling_params=params,
+            )
+        )
+    finished = {}
+    for _ in range(200):
+        if not env.engine.has_unfinished_requests():
+            break
+        for request in env.engine.step_modern()["finished_requests"]:
+            finished[request.request_id] = request
+    assert not env.engine.has_unfinished_requests()
+    return finished
+
+
+class KVHandoffTestMixin:
+    """Helpers of the MoE KV-handoff witnesses, here and in test_dynamic_engine_single_rank.py."""
+
+    @staticmethod
+    def _handoff_config(**overrides):
+        return DynamicEngineTestConfig(
+            num_requests=1,
+            min_prompt_length=70,
+            max_prompt_length=70,
+            num_tokens_to_generate=4,
+            num_gap_steps=0,
+            context_buffer_size_gb=0.02,
+            context_block_size_tokens=64,
+            context_max_requests=4,
+            context_max_tokens=128,
+            enable_prefix_caching=True,
+            flash_attention_version=None,  # Newest installed FlashAttention: FA4 > FA3 > FA2.
+            use_moe_layer_spec=True,
+            transformer_impl="inference_optimized",
+            top_k=1,
+            **overrides,
+        )
+
+    @staticmethod
+    def _run_to_completion(env):
+        completed = []
+        while env.engine.has_unfinished_requests():
+            completed.extend(env.engine.step_modern()["finished_requests"])
+        assert len(completed) == 1
+        return completed[0]
+
+    @staticmethod
+    def _count_expert_forwards(env, counts, phase):
+        for module in env.engine.controller.inference_wrapped_model.model.modules():
+            if type(module).__name__ == "InferenceGroupedMLP":
+                module.register_forward_hook(
+                    lambda _module, _inputs, _output: counts.__setitem__(phase, counts[phase] + 1)
+                )
+
+
+class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestBase):
 
     @classmethod
     def setup_class(cls):
@@ -2915,6 +4735,100 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         delete_cuda_graphs()
         reset_rounder()
         Utils.destroy_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="paged handoff witness requires latest flash attn"
+    )
+    @torch.inference_mode()
+    def test_moe_decode_after_nccl_kv_handoff_matches_uninterrupted_request(self):
+        if not torch.distributed.is_initialized() or torch.distributed.get_world_size() != 2:
+            pytest.skip("native NCCL handoff witness requires exactly two ranks")
+
+        config = self._handoff_config(kv_transport_backend="nccl", hidden_size=256)
+
+        baseline = self._build_test_env(config)
+        baseline_request = baseline.requests[0]
+        baseline_request.sampling_params.termination_id = -1
+        baseline.engine._add_request(baseline_request)
+        expected = self._run_to_completion(baseline).generated_tokens
+        prompt = baseline_request.prompt_tokens.tolist()
+        del baseline
+        gc.collect()
+        torch.cuda.empty_cache()
+        rank = torch.distributed.get_rank()
+        control_group = torch.distributed.new_group(backend="gloo")
+        env = self._build_test_env(config, engine_cls=StateHandoffDynamicInferenceEngine)
+        role = "prefill" if rank == 0 else "decode"
+        env.engine.setup_kv_transfer(role)
+        peer_metas = [None, None]
+        torch.distributed.all_gather_object(
+            peer_metas, env.engine._kv_transfer_agent.export_meta(), group=control_group
+        )
+        torch.distributed.barrier()  # Initialize the default NCCL communicator before P2P.
+        expert_count = {"count": 0}
+        self._count_expert_forwards(env, expert_count, "count")
+        payload = [None]
+        if rank == 0:
+            request = env.requests[0]
+            request.sampling_params.termination_id = -1
+            request.sampling_params.do_kv_handoff = True
+            request.sampling_params.num_tokens_to_generate = 0
+            env.engine._add_request(request)
+            prefill_result = self._run_to_completion(env)
+            payload[0] = {
+                "request_id": prefill_result.request_id,
+                "block_ids": prefill_result.disaggregated_params["block_ids"],
+                "kv_meta": prefill_result.disaggregated_params["kv_meta"],
+            }
+            assert env.engine.pinned_handoff_block_count == 2
+        torch.distributed.broadcast_object_list(payload, src=0, group=control_group)
+        handoff = payload[0]
+        ready = torch.empty(1, dtype=torch.int32)
+        if rank == 1:
+            env.engine._notify_kv_transfer_ready = lambda *_: torch.distributed.send(
+                ready, 0, group=control_group
+            )
+        future = None
+        if rank == 1:
+            future = env.engine.add_request_with_kv_handoff(
+                handoff["request_id"],
+                prompt,
+                SamplingParams(num_tokens_to_generate=4, termination_id=-1, top_k=1),
+                handoff["kv_meta"],
+                handoff["block_ids"],
+            )
+            assert env.engine.pending_kv_import_count == 1
+        if rank == 0:
+            torch.distributed.recv(ready, 1, group=control_group)
+            env.engine.push_handoff_kv(handoff["request_id"], [peer_metas[1]])
+            assert env.engine.pending_kv_push_count == 1
+            for handle in env.engine._pending_kv_pushes[0][1]:
+                handle.wait()
+            assert env.engine._poll_pending_kv_pushes() == 1
+            env.engine.release_handoff_blocks(handoff["request_id"])
+            assert env.engine.pinned_handoff_block_count == 0
+            decoded_tokens = None
+        else:
+            env.engine._pending_kv_imports[0].handle.wait()
+            assert env.engine._poll_pending_kv_imports() == 1
+            assert env.engine._admit_pending_kv_imports() == 1
+            assert env.engine.context.num_prefill_requests == 0
+            decoded = self._run_to_completion(env)
+            decoded_tokens = decoded.generated_tokens
+            assert future.done() and future.result().generated_tokens == expected
+            assert env.engine.pending_kv_import_count == 0
+            assert env.engine.context.total_request_count == 0
+        receipts = [None, None]
+        torch.distributed.all_gather_object(
+            receipts,
+            {"role": role, "experts": expert_count["count"], "tokens": decoded_tokens},
+            group=control_group,
+        )
+        assert receipts[0]["role"] == "prefill" and receipts[0]["experts"] > 0
+        assert receipts[1]["role"] == "decode" and receipts[1]["experts"] > 0
+        assert receipts[1]["tokens"] == expected
+        torch.distributed.destroy_process_group(control_group)
 
     @pytest.mark.internal
     @pytest.mark.skipif(
@@ -2975,12 +4889,19 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
                 [51, 70, 22, 1, 87, 42, 36, 26, 27, 56, 82, 32, 8, 80, 20, 43],
             ]
 
+            # Request 4's 11th token is a near-tie of the exponential-race sampler under the
+            # fp32 head (on GB300: 73 at p/q 0.86136 against 35 at 0.86035, a relative margin
+            # of 1.2e-3; every other race of the run has a margin of 9e-3 or more), and the
+            # GPU classes land on different sides of it: Hopper (the dgx_h100 CI) samples 35,
+            # Blackwell 73. Keyed by the compute capability, as the repository keys its other
+            # platform-dependent expectations.
+            hybrid_near_tie_token = 73 if torch.cuda.get_device_capability()[0] >= 10 else 35
             mamba_expected_generated_tokens = [
                 [69, 85, 55, 74, 85, 89, 64, 59, 55, 67, 15, 58, 6, 37, 34, 47],
                 [29, 16, 33, 30, 45, 76, 41, 46, 82, 17, 17, 2, 61, 6, 98, 76],
                 [35, 78, 54, 16, 79, 98, 22, 5, 37, 30, 1, 76, 5, 11, 25, 86],
                 [25, 75, 57, 85, 81, 59, 88, 38, 71, 15, 70, 64, 50, 0, 64, 45],
-                [32, 5, 85, 75, 30, 68, 23, 33, 20, 26, 73, 20, 49, 28, 34, 81],
+                [32, 5, 85, 75, 30, 68, 23, 33, 20, 26, hybrid_near_tie_token, 20, 49, 28, 34, 81],
                 [87, 69, 32, 49, 93, 24, 33, 6, 54, 89, 92, 97, 42, 80, 50, 53],
                 [82, 78, 78, 19, 70, 5, 97, 36, 37, 99],
                 [51, 70, 22, 1, 87, 42, 36, 26, 27, 56, 82, 32, 8, 20, 20, 43],
@@ -3009,6 +4930,41 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
                     f"result ({request.generated_tokens}) != "
                     f"expected ({expected_generated_tokens})."
                 )
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize("kv_cache_management_mode", ["persist", "recompute"])
+    @torch.inference_mode()
+    def test_start_suspended(self, kv_cache_management_mode: str) -> None:
+        """The first resume() captures and enters gc_mode; later cycles follow the normal rule."""
+        try:
+            env = self._run_test(
+                num_tokens_to_generate=16,
+                num_cuda_graphs=1,
+                force_build_cuda_graphs=True,
+                context_max_requests=128,
+                use_cuda_graphs_for_non_decode_steps=False,
+                kv_cache_management_mode=kv_cache_management_mode,
+                static_kv_memory_pointers=(kv_cache_management_mode == "persist"),
+                start_suspended=True,
+                gc_mode="defer_full",
+            )
+            first_capture = env.engine.capture_stats
+            assert first_capture is not None
+            for request in env.requests:
+                assert request.status == Status.COMPLETED
+
+            # Later cycles follow the normal rule: PERSIST keeps the graphs, RECOMPUTE recaptures.
+            env.engine.suspend()
+            assert not DeferredFullGC.is_active()
+            env.engine.resume()
+            assert DeferredFullGC.is_active()
+            kept = env.engine.capture_stats is first_capture
+            assert kept == (kv_cache_management_mode == "persist")
+        finally:
+            DeferredFullGC.unset_active()
 
     @pytest.mark.internal
     @pytest.mark.skipif(
@@ -3346,6 +5302,102 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         assert allocator.pool_avail == allocator.pool_size - 1
         assert context.total_request_count == 0
         assert context.paused_request_count == 0
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @torch.inference_mode()
+    def test_streaming_partials_match_merged_record_after_eviction(self) -> None:
+        """Streamed token/logprob deltas equal `record.merge()` for evicted requests.
+
+        A KV pool too small for all requests with no paused-block budget forces
+        evictions. An evicted request resumes as a new record segment whose
+        `generated_tokens` restart at 0, while its stream offset is already
+        non-zero; the stream must continue from the merged position instead of
+        skipping (or stalling on) tokens generated after the resume.
+        """
+        num_requests = 8
+        prompt_length = 256
+        num_tokens_to_generate = 48
+        block_size_tokens = 256
+        pool_block_count = 6
+
+        probe_env = self._build_test_env(DynamicEngineTestConfig())
+        block_size_bytes = probe_env.engine.context.block_size_bytes
+
+        test_config = DynamicEngineTestConfig(
+            num_requests=num_requests,
+            min_prompt_length=prompt_length,
+            max_prompt_length=prompt_length,
+            num_tokens_to_generate=num_tokens_to_generate,
+            context_block_size_tokens=block_size_tokens,
+            context_buffer_size_gb=(pool_block_count * block_size_bytes + 1) / 1024**3,
+            context_paused_buffer_size_gb=0.0,
+            context_max_requests=num_requests,
+            return_log_probs=True,
+            skip_prompt_log_probs=True,
+            model_provider="gpt",
+        )
+        env = self._build_test_env(test_config)
+        engine = env.engine
+        context = engine.context
+        vocab_size = test_config.vocab_size
+
+        # Deterministic, position-dependent tokens (next = input + 1) so a skipped
+        # or repeated token changes the streamed sequence, not just its length.
+        def mock_increment_forward(*args, **kwargs):
+            tokens = kwargs.get("tokens", args[0] if args else kwargs.get("input_ids"))
+            logits = torch.zeros(
+                *tokens.shape, vocab_size, device=tokens.device, dtype=torch.bfloat16
+            )
+            next_tokens = (tokens + 1) % (vocab_size - 1)
+            logits.scatter_(-1, next_tokens.unsqueeze(-1), 100.0)
+            if test_config.materialize_only_last_token_logits:
+                logits = context.last_token_logits(logits).unsqueeze(0)
+            return logits
+
+        engine.controller.inference_wrapped_model.model.forward = mock_increment_forward
+
+        for request in env.requests:
+            request.sampling_params.termination_id = -1
+            request.sampling_params.streaming = True
+            engine._add_request(request)
+
+        # Mirror the coordinator branch of `async_bookkeep`: drop finished
+        # requests' offsets, then stream deltas for the remaining requests.
+        engine._partial_emit_lengths = {}
+        engine.socket_for_receiving_requests = mock.Mock()
+        streamed = {}
+        segments_seen = {}
+        finished_requests = []
+        for _ in range(4000):
+            if not engine.has_unfinished_requests():
+                break
+            step_finished = engine.step_modern()["finished_requests"]
+            finished_requests.extend(step_finished)
+            for request in step_finished:
+                engine._partial_emit_lengths.pop(request.request_id, None)
+            for rid, entry in engine.requests.items():
+                segments_seen[rid] = max(segments_seen.get(rid, 1), len(entry.record.requests))
+            _collect_streamed_partials(engine, streamed)
+
+        assert not engine.has_unfinished_requests()
+        assert engine.evicted_request_count > 0, "no request was evicted"
+        assert len(finished_requests) == num_requests
+
+        resumed_and_streamed = 0
+        for request in finished_requests:
+            assert len(request.generated_tokens) == num_tokens_to_generate
+            out = streamed.get(request.request_id, {"tokens": [], "log_probs": []})
+            sent = len(out["tokens"])
+            assert out["tokens"] == request.generated_tokens[:sent], request.request_id
+            assert out["log_probs"] == request.generated_log_probs[:sent], request.request_id
+            # Only the final step's token(s) may be left to the final reply.
+            assert sent >= num_tokens_to_generate - 1, (request.request_id, sent)
+            if segments_seen.get(request.request_id, 1) > 1:
+                resumed_and_streamed += 1
+        assert resumed_and_streamed > 0, "no evicted request streamed after resuming"
         assert context.active_token_count == 0
 
     @pytest.mark.internal
@@ -3787,6 +5839,221 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         assert (
             generated_tokens[AsyncScheduleMode.ASYNC] == generated_tokens[AsyncScheduleMode.LEGACY]
         )
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize("sampling_backend", ["torch", "flashinfer"])
+    @pytest.mark.parametrize(
+        "top_k, top_p", [(4, 0.0), (4, 0.7), (1, 0.7)], ids=["top-k", "top-k-top-p", "greedy-top-p"]
+    )
+    @torch.inference_mode()
+    def test_filtered_request_is_served_next_to_plain_request(self, sampling_backend, top_k, top_p):
+        """Top-k and top-p together sample top-p over the renormalized top-k set, on any backend.
+
+        Top-4 then top-0.7 keeps {0, 1, 2} of the fixed logits; the plain request in the same
+        batch must finish too.
+        """
+        if sampling_backend == "flashinfer":
+            pytest.importorskip("flashinfer")
+        env = self._build_test_env(
+            DynamicEngineTestConfig(
+                num_requests=0,
+                min_prompt_length=3,
+                max_prompt_length=3,
+                num_tokens_to_generate=8,
+                sampling_backend=sampling_backend,
+            )
+        )
+        _use_fixed_sampling_logits(env)
+        params = [
+            SamplingParams(num_tokens_to_generate=8, termination_id=-1),
+            SamplingParams(num_tokens_to_generate=8, termination_id=-1, top_k=top_k, top_p=top_p),
+        ]
+
+        finished = _serve_requests(env, [[1, 2, 3], [4, 5, 6]], params)
+
+        assert _sampling_support(1.0, 4, 0.7) == {0, 1, 2}
+        for request_id, request_params in enumerate(params):
+            request = finished[request_id]
+            assert request.status == Status.COMPLETED
+            assert len(request.generated_tokens) == 8
+            support = _sampling_support(1.0, request_params.top_k, request_params.top_p)
+            assert set(request.generated_tokens) <= support
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize(
+        "sampling_backend, top_p",
+        [("torch", 0.7), ("flashinfer", 0.7), ("torch", 0.0)],
+        ids=["torch-top-p", "flashinfer-top-p", "torch-no-top-p"],
+    )
+    @pytest.mark.parametrize("beyond", [0, 1000], ids=["vocab", "beyond-vocab"])
+    @torch.inference_mode()
+    def test_top_k_keeping_the_whole_vocabulary_is_served(self, sampling_backend, top_p, beyond):
+        """A top-k at or above the vocabulary is served as no top-k, next to a plain request.
+
+        The engine admits it as no top-k, keeping any top-p. The torch backend asserted on it
+        inside the step: on the vocabulary alone, or first on the top-k + top-p check.
+        """
+        if sampling_backend == "flashinfer":
+            pytest.importorskip("flashinfer")
+        env = self._build_test_env(
+            DynamicEngineTestConfig(
+                num_requests=0,
+                min_prompt_length=3,
+                max_prompt_length=3,
+                num_tokens_to_generate=8,
+                sampling_backend=sampling_backend,
+            )
+        )
+        _use_fixed_sampling_logits(env)
+        top_k = env.engine.controller.vocab_size + beyond
+        params = [
+            SamplingParams(num_tokens_to_generate=8, termination_id=-1),
+            SamplingParams(num_tokens_to_generate=8, termination_id=-1, top_k=top_k, top_p=top_p),
+        ]
+
+        finished = _serve_requests(env, [[1, 2, 3], [4, 5, 6]], params)
+
+        assert finished[1].sampling_params.top_k == 0
+        for request_id, request_params in enumerate(params):
+            request = finished[request_id]
+            assert request.status == Status.COMPLETED
+            assert len(request.generated_tokens) == 8
+            support = _sampling_support(1.0, 0, request_params.top_p)
+            assert set(request.generated_tokens) <= support
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize(
+        "generation_config, filters",
+        [
+            pytest.param({"temperature": 0.6, "top_p": 0.95}, (0, 0.95), id="top-p"),
+            pytest.param(
+                {"temperature": 0.6, "top_p": 0.95, "top_k": 20}, (20, 0.95), id="top-k-top-p"
+            ),
+            pytest.param({"do_sample": False, "top_p": 0.9}, (1, 0.0), id="do-sample-false-top-p"),
+        ],
+    )
+    def test_generation_config_sampling_defaults_are_served(self, generation_config, filters):
+        """A request that omits its filters gets the model card's, and the engine serves them.
+
+        `/v1/completions` resolves Qwen-style `generation_config.json` defaults to both top-k and
+        top-p, and `do_sample: false` to top-k 1 next to a declared top-p: a greedy request, whose
+        top-p reads 0.0.
+        """
+        pytest.importorskip("quart")
+        from tests.unit_tests.inference.test_endpoints_common import (
+            COMPLETIONS_PATH,
+            ReplyingClient,
+            Tokenizer,
+            build_app,
+        )
+
+        tokenizer = Tokenizer()
+        tokenizer.generation_config = generation_config
+        client = ReplyingClient()
+        app = build_app(COMPLETIONS_PATH, client, tokenizer=tokenizer)
+        # A private loop: asyncio.run() would also clear the loop the engine was built on.
+        loop = asyncio.new_event_loop()
+        try:
+            response = loop.run_until_complete(
+                app.test_client().post(COMPLETIONS_PATH, json={"prompt": "hi", "max_tokens": 8})
+            )
+        finally:
+            loop.close()
+        assert response.status_code == 200
+        (params,) = client.sampling_params
+        assert (params.top_k, params.top_p) == filters
+
+        env = self._build_test_env(
+            DynamicEngineTestConfig(
+                num_requests=0, min_prompt_length=2, max_prompt_length=4, num_tokens_to_generate=8
+            )
+        )
+        _use_fixed_sampling_logits(env)
+        with torch.inference_mode():
+            finished = _serve_requests(env, client.prompt_tokens, [params])
+
+        assert finished[0].status == Status.COMPLETED
+        assert finished[0].generated_tokens
+        support = _sampling_support(params.temperature, params.top_k, params.top_p)
+        assert set(finished[0].generated_tokens) <= support
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize(
+        "num_cuda_graphs, float16_module",
+        [
+            pytest.param(None, True, id="float16-module"),
+            pytest.param(None, False, id="unwrapped-model"),
+            pytest.param(1, True, id="cuda-graphs"),
+        ],
+    )
+    @torch.inference_mode()
+    def test_torch_sampling_scales_logits_in_fp32(
+        self, monkeypatch, num_cuda_graphs, float16_module
+    ):
+        """The torch backend divides fp32(logits) by the temperature, whatever dtype arrives.
+
+        Since #8235 the model emits fp32 logits in inference mode and the local CUDA-graph
+        logits buffer (like the PP > 1 broadcast) holds fp32, so every configuration hands
+        the sampler fp32; `test_temperature_scaling_runs_in_fp32` covers bf16 and fp16 input.
+        """
+        graph_config = dict(
+            num_cuda_graphs=num_cuda_graphs,
+            force_build_cuda_graphs=True,
+            context_max_requests=32,
+            use_cuda_graphs_for_non_decode_steps=False,
+        )
+        env = self._build_test_env(
+            DynamicEngineTestConfig(
+                num_requests=0,
+                min_prompt_length=4,
+                max_prompt_length=4,
+                num_tokens_to_generate=4,
+                sampling_backend="torch",
+                **(graph_config if num_cuda_graphs else {}),
+            )
+        )
+        controller = env.engine.controller
+        assert controller._enable_cuda_graph == bool(num_cuda_graphs)
+        if float16_module:
+            # Float16Module's last-stage upcast of the model output.
+            model = controller.inference_wrapped_model.model
+            forward = model.forward
+            model.forward = lambda *args, **kwargs: forward(*args, **kwargs).float()
+
+        records = []
+        filter_logits = TorchSampling.filter_logits
+
+        def recording_filter_logits(logits, temperature, top_k, top_p, **kwargs):
+            scaled = filter_logits(logits, temperature, top_k, top_p, **kwargs)
+            records.append((logits.clone(), temperature, scaled.clone()))
+            return scaled
+
+        monkeypatch.setattr(TorchSampling, "filter_logits", staticmethod(recording_filter_logits))
+        params = [
+            SamplingParams(num_tokens_to_generate=4, termination_id=-1, temperature=0.7)
+            for _ in range(2)
+        ]
+
+        finished = _serve_requests(env, [[1, 2, 3, 4], [2, 3, 4, 5]], params)
+
+        assert len(finished) == 2 and records
+        for logits, temperature, scaled in records:
+            assert logits.dtype == torch.float32
+            assert temperature == pytest.approx(0.7)
+            assert scaled.dtype == torch.float32
+            assert torch.equal(scaled, logits.float() / temperature)
 
     @pytest.mark.internal
     @pytest.mark.skipif(
@@ -4844,12 +7111,12 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         # the speculative block reserve nor the draft-slot back-off applies.
         ctx.num_speculative_tokens = 0
         ctx.enable_mtp_kv_cache = False
-        ctx.kv_block_allocator = types.SimpleNamespace(
-            kv_hash_to_block_id={block_hashes[0]: 7, block_hashes[1]: 8}
-        )
-        ctx.mamba_slot_allocator = types.SimpleNamespace(
-            hash_to_block_id={block_hashes[0]: 7, block_hashes[1]: 8}
-        )
+        from megatron.core.inference.contexts.prefix_cache_registry import PrefixCacheRegistry
+
+        ctx.prefix_cache_registry = PrefixCacheRegistry()
+        ctx.prefix_cache_registry.register_kv([7, 8], block_hashes)
+        ctx.prefix_cache_registry.register_mamba([7, 8], block_hashes)
+        ctx.mamba_slot_allocator = types.SimpleNamespace()
 
         _m = DynamicInferenceContext._compute_prefix_match(
             ctx, req, prefill_chunk_length=211, record_mamba_match=True
@@ -5347,6 +7614,150 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
                 f"Before: {addr_before:#x}, After: {addr_after:#x}"
             )
 
+        if kv_cache_management_mode == "recompute":
+            allocator = context.kv_block_allocator
+            next_block_id = allocator.block_bag[allocator.pool_avail - 1].item()
+            context.memory_buffer[1, :, next_block_id] = float("nan")
+            context.add_request(env.requests[0])
+            assert context.request_last_kv_block_id[0].item() == next_block_id
+            # The publish ahead of the first forward zeroes the newly acquired page.
+            context.transfer_bookkeeping_to_gpu()
+            assert torch.count_nonzero(context.memory_buffer[1, :, next_block_id]) == 0
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize("kv_cache_management_mode", ["recompute", "persist"])
+    @torch.inference_mode()
+    def test_abort_while_suspended_keeps_generated_tokens(self, kv_cache_management_mode):
+        """An abort that reaches a suspended engine is acknowledged at once and finishes
+        the request, after resume, with exactly the tokens it had generated.
+
+        A RECOMPUTE suspend without static KV pointers deletes the context's request
+        tensors, so the abort handler must not read them; PERSIST keeps its rows, and
+        the handler marks the request finished there.
+        """
+        env = self._build_test_env(
+            DynamicEngineTestConfig(
+                num_requests=0,
+                kv_cache_management_mode=kv_cache_management_mode,
+                static_kv_memory_pointers=False,
+            )
+        )
+        engine = env.engine
+
+        # Scheduling needs no real logits.
+        def mock_forward(*args, **kwargs):
+            tokens = kwargs.get("tokens", args[0] if args else kwargs.get("input_ids"))
+            logits = torch.zeros(
+                *tokens.shape, env.config.vocab_size, device=tokens.device, dtype=torch.bfloat16
+            )
+            if env.config.materialize_only_last_token_logits:
+                logits = engine.context.last_token_logits(logits).unsqueeze(0)
+            return logits
+
+        engine.controller.inference_wrapped_model.model.forward = mock_forward
+
+        engine._add_request(
+            DynamicInferenceRequest(
+                request_id=0,
+                prompt_tokens=torch.arange(
+                    1, 9, dtype=torch.int64, device=torch.cuda.current_device()
+                ),
+                sampling_params=SamplingParams(num_tokens_to_generate=8, termination_id=-1),
+            )
+        )
+        # Generate 3 of the 8 tokens. Async scheduling's first step only launches a forward.
+        for _ in range(6):
+            if len(engine.get_request(0).generated_tokens) == 3:
+                break
+            assert engine.step_modern()["finished_requests"] == []
+        generated = list(engine.get_request(0).generated_tokens)
+        assert len(generated) == 3
+
+        engine.suspend()
+        assert not engine.context.is_tensor_state_allocated
+
+        # The abort arrives through the coordinator socket, as a client cancellation does.
+        engine.use_coordinator = True
+        engine.is_mp_coordinator = True
+        engine.socket_for_receiving_requests = mock.Mock()
+        engine.socket_for_receiving_requests.recv_multipart.side_effect = [
+            [msgpack.packb([Headers.ABORT_REQUEST.value, 0], use_bin_type=True)],
+            dynamic_engine_coordinator.zmq.Again,
+        ]
+        engine.model_parallel_publisher_socket = mock.Mock()
+        assert engine.schedule_requests() == 1
+
+        # The coordinator learns that the abort is safe to finalize.
+        engine.socket_for_receiving_requests.send.assert_called_once_with(
+            msgpack.packb([Headers.REQUEST_ABORTED.value, 0, True], use_bin_type=True)
+        )
+        # PERSIST keeps the request's row, so the abort must also mark it finished there.
+        if kv_cache_management_mode != "recompute":
+            context = engine.context
+            assert context.get_active_request_count() == 1
+            assert (
+                context.get_active_sequence_lengths() >= context.get_max_sequence_lengths()
+            ).all()
+
+        # No coordinator loop drives this engine, and suspend and resume update its
+        # state themselves only without a coordinator.
+        engine.use_coordinator = False
+        engine.resume()
+        finished = []
+        for _ in range(10):
+            if not engine.has_unfinished_requests():
+                break
+            finished.extend(engine.step_modern()["finished_requests"])
+        assert not engine.has_unfinished_requests()
+        (request,) = finished
+        assert request.status == Status.COMPLETED
+        assert request.generated_tokens == generated
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @torch.inference_mode()
+    def test_gc_mode_releases_deferred_garbage_on_suspend(self):
+        """Full collections stay off while the engine serves; cyclic garbage that outlived the
+        young generations, including its CUDA memory, is released by suspend."""
+        thresholds = gc.get_threshold()
+        deferred = (*thresholds[:2], DeferredFullGC.DEFERRED_THRESHOLD)
+        try:
+            env = self._build_test_env(DynamicEngineTestConfig(gc_mode="defer_full"))
+            engine = env.engine
+            assert gc.get_threshold() == deferred
+
+            for request in env.requests:
+                engine._add_request(request)
+            while engine.has_unfinished_requests():
+                self._run_step(env)
+            assert all(request.status == Status.COMPLETED for request in env.requests)
+            assert gc.get_threshold() == deferred
+
+            # A CUDA tensor in a reference cycle that a young collection has promoted: only a
+            # full collection reclaims it.
+            cycle = [torch.ones(1 << 20, device="cuda")]
+            cycle_bytes = cycle[0].untyped_storage().nbytes()
+            cycle_tensor = weakref.ref(cycle[0])
+            cycle.append(cycle)
+            gc.collect(1)
+            del cycle
+
+            allocated = torch.cuda.memory_allocated()
+            engine.suspend()
+            assert cycle_tensor() is None
+            assert allocated - torch.cuda.memory_allocated() >= cycle_bytes
+            assert gc.get_threshold() == thresholds
+
+            engine.resume()
+            assert gc.get_threshold() == deferred
+        finally:
+            DeferredFullGC.unset_active()
+
     @pytest.mark.skipif(
         not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
     )
@@ -5593,12 +8004,15 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         finished_requests = []
         while engine.has_unfinished_requests():
             finished_requests.extend(engine.step_modern()["finished_requests"])
+        # Staging runs in a task off the engine loop; step_modern() only runs the loop
+        # during a step, so wait for the staged reply as shutdown() would.
+        engine._run_coroutine_sync(engine._drain_staging_tasks())
         finished = finished_requests[0]
 
         # The staged payload is the exact per-token data of the request, keyed by its uid.
         ((uid, payload),) = engine.payload_stager.staged
         assert uid == finished.uid
-        assert payload.prompt_token_ids == finished.prompt_tokens.tolist()
+        assert payload.prompt_tokens.tolist() == finished.prompt_tokens.tolist()
         assert payload.generated_token_ids == list(finished.generated_tokens)
         assert len(payload.generated_log_probs) == len(payload.generated_token_ids)
 
@@ -6112,9 +8526,8 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
             num_speculative_tokens=num_speculative_tokens,
             materialize_only_last_token_logits=materialize_only_last_token_logits,
             model_provider="gpt",
-            # Disable positional embeddings so speculative position IDs
-            # beyond max_sequence_length don't cause out-of-bounds lookups.
-            position_embedding_type="none",
+            position_embedding_type="rope",
+            use_flashinfer_fused_rope=False,
             sampling_backend=sampling_backend,
         )
         env = self._build_test_env(test_config)
@@ -6126,8 +8539,13 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         # then replace the output logits with deterministic values so all
         # speculative tokens are accepted and sampling is predictable.
         real_forward = unwrapped_model.forward
+        max_position_seen = -1
 
         def deterministic_forward(*args, **kwargs):
+            nonlocal max_position_seen
+            position_ids = kwargs.get("position_ids", args[1] if len(args) > 1 else None)
+            assert position_ids is not None
+            max_position_seen = max(max_position_seen, int(position_ids.max().item()))
             logits = real_forward(*args, **kwargs)
             # Overwrite with deterministic logits: always predict token 0.
             logits.zero_()
@@ -6188,6 +8606,11 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         ), f"Expected all tokens to be 0, got {finished_req.generated_tokens}"
 
         # Verify engine state is clean after completion.
+        assert max_position_seen < env.engine.context.max_sequence_length_for_model
+        if num_tokens_to_generate == 2 and num_speculative_tokens == 3:
+            assert max_position_seen >= max_sequence_length
+        if num_tokens_to_generate == 5 and num_speculative_tokens == 3:
+            assert max_position_seen == env.engine.context.max_sequence_length_for_model - 1
         assert env.engine.context.active_token_count == 0
         assert env.engine.context.total_request_count == 0
 
@@ -6346,6 +8769,122 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         assert (
             len(finished_req.generated_tokens) == 6
         ), f"Expected 6 tokens, got {len(finished_req.generated_tokens)}. Double counting occurred."
+
+    @pytest.mark.internal
+    @torch.inference_mode()
+    def test_speculative_commit_pass_follows_async_compaction(self):
+        """Each draft-KV commit row comes from its own request after async compaction.
+
+        Three requests decode with two speculative tokens, every draft accepted, under async
+        scheduling with the MTP draft KV cache. The first finishes after one decode step, so
+        overlap resolution moves the third into its row while the next forward is in flight.
+        That forward's hidden states and input tokens keep the old row order. Every row of the
+        following commit pass must still pair a request's own hidden state at the position it
+        writes with that request's next token.
+        """
+        vocab = DynamicEngineTestConfig.vocab_size
+        test_config = DynamicEngineTestConfig(
+            num_requests=0,
+            max_prompt_length=26,
+            num_tokens_to_generate=16,
+            context_max_requests=4,
+            num_speculative_tokens=2,
+            mtp_use_repeated_layer=True,
+            async_sched_mode=AsyncScheduleMode.ASYNC,
+        )
+        env = self._build_test_env(test_config)
+        engine, context = env.engine, env.engine.context
+        assert context.enable_mtp_kv_cache
+        model = engine.controller.inference_wrapped_model.model
+        hidden_size = model.config.hidden_size
+
+        def successor(tokens, positions):
+            # Never the termination ID (vocab - 1).
+            return 1 + (tokens * 7 + positions * 13 + 5) % (vocab - 3)
+
+        def forward(input_ids, position_ids, *args, **kwargs):
+            # Greedy successor of each (token, position); each hidden row records both.
+            tokens, positions = input_ids[0].long(), position_ids[0].long()
+            logits = torch.zeros(
+                1, tokens.numel(), vocab, device=tokens.device, dtype=torch.bfloat16
+            )
+            logits[0].scatter_(1, successor(tokens, positions)[:, None], 100.0)
+            hidden = torch.zeros(
+                tokens.numel(), 1, hidden_size, device=tokens.device, dtype=torch.bfloat16
+            )
+            hidden[:, 0, 0] = tokens
+            hidden[:, 0, 1] = positions % 256
+            hidden[:, 0, 2] = positions // 256
+            context.mtp_decoder_hidden_states = hidden
+            if test_config.materialize_only_last_token_logits:
+                logits = context.last_token_logits(logits).unsqueeze(0)
+            return logits
+
+        def draft(hidden_states, next_token_ids, position_ids, *args, **kwargs):
+            # The head drafts the main model's successor, so every draft is accepted.
+            drafts = successor(next_token_ids[0].long(), position_ids[0].long())
+            logits = torch.zeros(drafts.numel(), 1, vocab, device=drafts.device)
+            logits[:, 0].scatter_(1, drafts[:, None], 100.0)
+            return hidden_states, logits
+
+        commit_rows = []
+
+        def commit_forward(hidden_states, next_token_ids, *args, inference_context, **kwargs):
+            if inference_context.mtp_metadata.forward_mode is MTPForwardMode.COMMIT:
+                total = inference_context.active_token_count
+                encoded = hidden_states[:total, 0, :3].float().round().long()
+                commit_rows.append(
+                    (
+                        inference_context.gpu_view.token_to_pos_ids[:total].long().cpu(),
+                        encoded[:, 1].cpu() + 256 * encoded[:, 2].cpu(),
+                        encoded[:, 0].cpu(),
+                        next_token_ids[0, :total].long().cpu(),
+                    )
+                )
+            return hidden_states
+
+        compactions = []
+        compact = engine.controller._compact_async_sched_forward
+
+        def record_compaction(survivor_idxs):
+            compactions.append(survivor_idxs.cpu().tolist())
+            return compact(survivor_idxs)
+
+        model.forward = forward
+        model.compute_mtp_single_step = draft
+        model.mtp.layers[0].forward_single_position = commit_forward
+        engine.controller._compact_async_sched_forward = record_compaction
+
+        # Each prompt continues the successor chain, so a request's whole sequence is known.
+        streams = {}
+        for request_id, (seed, prompt_length, limit) in enumerate(
+            [(11, 10, 4), (23, 18, 16), (37, 26, 16)]
+        ):
+            sequence = [seed]
+            while len(sequence) < prompt_length + limit:
+                sequence.append(int(successor(sequence[-1], len(sequence) - 1)))
+            streams[request_id] = sequence[prompt_length:]
+            engine.add_request(
+                request_id,
+                sequence[:prompt_length],
+                SamplingParams(num_tokens_to_generate=limit, termination_id=vocab - 1, top_k=1),
+            )
+
+        finished = {}
+        while engine.has_unfinished_requests():
+            for request in engine.step_modern()["finished_requests"]:
+                finished[request.request_id] = list(request.generated_tokens)
+
+        assert finished == streams
+        # Request 0 finished first and request 2 moved into its row.
+        assert [2, 1] in compactions, compactions
+        assert commit_rows, "the commit pass never ran"
+        for written, read, token, next_token in commit_rows:
+            assert torch.equal(read, written), (read.tolist(), written.tolist())
+            assert torch.equal(next_token, successor(token, read)), (
+                token.tolist(),
+                next_token.tolist(),
+            )
 
     @pytest.mark.internal
     @pytest.mark.skipif(
@@ -7254,36 +9793,51 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
             model_provider="gpt",
         )
         env = self._build_test_env(test_config)
+        env.engine.controller.tokenizer.detokenize = lambda tokens, **kw: f"tok_{tokens[0]}"
 
         unwrapped_model = env.engine.controller.inference_wrapped_model.model
-        hidden_size = unwrapped_model.config.hidden_size
+        runtime = Counter()
+        real_forward = unwrapped_model.forward
+        real_mtp = unwrapped_model.compute_mtp_single_step
+        real_rewind = env.engine.controller._rewind_kv_cache
 
-        def mock_deterministic_forward(*args, **kwargs):
+        def deterministic_forward(*args, **kwargs):
             tokens = kwargs.get("tokens", args[0] if args else kwargs.get("input_ids"))
-            b, s = tokens.shape
-            base_logits = torch.zeros(
-                b, s, test_config.vocab_size, device=tokens.device, dtype=torch.bfloat16
-            )
+            base_logits = real_forward(*args, **kwargs)
+            runtime["model-forward"] += 1
             next_toks = (tokens + 1).clamp(max=test_config.vocab_size - 1)
+            base_logits.zero_()
             base_logits.scatter_(2, next_toks.unsqueeze(-1), 100.0)
-            env.engine.context.mtp_decoder_hidden_states = torch.zeros(
-                s, 1, hidden_size, device=tokens.device, dtype=torch.bfloat16
-            )
             return base_logits
 
-        def mock_compute_mtp_wrong(
+        def deterministic_mtp_rejection(
             hidden_states, next_token_ids, position_ids, depth, eager=False, cache_key=None
         ):
-            n = hidden_states.size(0)
-            wrong_toks = (next_token_ids + 5).clamp(max=test_config.vocab_size - 1)
-            logits = torch.zeros(
-                n, 1, test_config.vocab_size, device=hidden_states.device, dtype=torch.bfloat16
+            hidden_states, logits = real_mtp(
+                hidden_states, next_token_ids, position_ids, depth, eager=eager, cache_key=cache_key
             )
+            runtime[("mtp-depth", depth)] += 1
+            wrong_toks = (next_token_ids + 5).clamp(max=test_config.vocab_size - 1)
+            logits.zero_()
             logits.scatter_(2, wrong_toks.transpose(0, 1).unsqueeze(-1), 100.0)
             return hidden_states, logits
 
-        unwrapped_model.forward = mock_deterministic_forward
-        unwrapped_model.compute_mtp_single_step = mock_compute_mtp_wrong
+        def traced_rewind(accepted_counts_cpu=None):
+            decode_count = env.engine.context.num_decode_requests
+            counts = (
+                accepted_counts_cpu
+                if accepted_counts_cpu is not None
+                else env.engine.controller._accepted_token_counts_per_request[:decode_count].cpu()
+            )
+            runtime["rewinds"] += 1
+            runtime["rejected-decode-steps"] += int(
+                (counts[:decode_count] < test_config.num_speculative_tokens).sum()
+            )
+            return real_rewind(accepted_counts_cpu)
+
+        unwrapped_model.forward = deterministic_forward
+        unwrapped_model.compute_mtp_single_step = deterministic_mtp_rejection
+        env.engine.controller._rewind_kv_cache = traced_rewind
 
         prompt_length = 4
         env.engine.add_request(
@@ -7295,6 +9849,7 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
                 return_log_probs=True,
                 skip_prompt_log_probs=False,
                 top_k=1,
+                top_n_logprobs=2,
             ),
         )
 
@@ -7326,6 +9881,23 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         assert len(req.prompt_log_probs) == prompt_length - 1, (
             f"Expected {prompt_length - 1} prompt log probs, " f"got {len(req.prompt_log_probs)}"
         )
+        assert len(req.generated_top_n_logprobs) == len(req.generated_tokens)
+        for token, logprob, top_n in zip(
+            req.generated_tokens, req.generated_log_probs, req.generated_top_n_logprobs
+        ):
+            token_text = env.engine.controller.tokenizer.detokenize([token])
+            assert token_text in top_n
+            assert top_n[token_text] == pytest.approx(logprob, rel=0, abs=0.01)
+
+        assert runtime["model-forward"] > 0
+        assert all(runtime[("mtp-depth", depth)] > 0 for depth in range(2))
+        assert runtime["rewinds"] > 0
+        assert runtime["rejected-decode-steps"] > 0
+        assert int(env.engine._spec_tokens_proposed_per_pos.sum()) > 0
+        assert int(env.engine._spec_tokens_accepted_per_pos.sum()) == 0
+        assert req.acceptance_step_lengths
+        assert set(req.acceptance_step_lengths) == {1}
+        assert sum(req.acceptance_step_lengths) == len(req.generated_tokens)
 
     @pytest.mark.internal
     @pytest.mark.skipif(
@@ -7851,8 +10423,9 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         ["all_accepted", "all_rejected", "partial"],
         ids=["accept_all", "reject_all", "partial_reject"],
     )
+    @pytest.mark.parametrize("mamba_replay_ssm", [False, True], ids=["baseline", "replay"])
     @torch.inference_mode()
-    def test_speculative_decoding_mamba_hybrid(self, rejection_mode):
+    def test_speculative_decoding_mamba_hybrid(self, rejection_mode, mamba_replay_ssm):
         """Test speculative decoding with a Mamba hybrid model.
 
         Exercises the intermediate Mamba state commit/rewind path with
@@ -7879,6 +10452,9 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
             max_prompt_length=4,
             num_tokens_to_generate=num_tokens_to_generate,
             num_speculative_tokens=2,
+            mamba_replay_ssm=mamba_replay_ssm,
+            # Small buffer so multiple flush cycles happen within 8 generated tokens.
+            mamba_replay_buffer_len=4,
             materialize_only_last_token_logits=False,
             model_provider="hybrid",
         )
@@ -7963,6 +10539,174 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         assert env.engine.context.active_token_count == 0
         assert env.engine.context.total_request_count == 0
 
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @torch.inference_mode()
+    def test_kill_and_resume(self) -> None:
+        """Kill an engine mid-decode; a fresh engine resumes every call through its preparer from
+        the snapshot of the live calls and the stager's finished ones. Finished calls are served at
+        admission with the banked payload and provenance; cut calls continue from the banked token
+        to the original budget and merge into one generation that enters the new epoch at the cut
+        and counts the kill as one eviction. Both reach the stager and the ledger under the new
+        admission's clean params."""
+        config = DynamicEngineTestConfig(
+            num_requests=8,
+            num_tokens_to_generate=16,
+            use_fixed_output_lengths=True,  # random budgets spread the finish times
+            return_log_probs=True,
+            skip_prompt_log_probs=False,
+            top_n_logprobs=2,
+            materialize_only_last_token_logits=False,
+            top_k=1,
+        )
+        env = self._build_test_env(config)
+        prompts = {r.request_id: r.prompt_tokens.tolist() for r in env.requests}
+        call_ids = {r.request_id: f"call-{r.request_id}" for r in env.requests}
+
+        def wire_and_submit(engine, epoch, resumes):
+            """The wiring a framework performs, with a preparer handing back durable prefixes by
+            call id, then the coordinator path: rank 0 prepares every frame and every rank admits.
+            """
+            engine.use_coordinator = engine.is_mp_coordinator = True
+            engine.socket_for_receiving_requests = mock.MagicMock()
+            engine.payload_stager = _RecordingStager()
+            engine.local_metadata_ledger_enabled = True
+            engine._generation_epoch = epoch
+
+            def prepare_prompt(prompt, *, offload_params=None):
+                resumed = resumes.pop(offload_params["call_id"], None)
+                if resumed is not None:
+                    offload_params = {**offload_params, RESUMED_GENERATION_FIELD: resumed.to_wire()}
+                return RequestPromptPreparationResult(prompt=prompt, offload_params=offload_params)
+
+            engine.prompt_preparer = types.SimpleNamespace(prepare_prompt=prepare_prompt)
+
+            async def submit():  # on the engine loop, where the coordinator path admits
+                futures = {}
+                for r in env.requests:
+                    params = SamplingParams.deserialize(r.sampling_params.serialize())
+                    message = _submit_request_message(
+                        r.request_id,
+                        params.serialize(),
+                        prompts[r.request_id],
+                        {"call_id": call_ids[r.request_id]},
+                    )
+                    prepared = engine._prepare_submit_request_message(message)
+                    futures[r.request_id] = engine.add_request(
+                        r.request_id,
+                        msgpack.unpackb(prepared[1], raw=False),
+                        params,
+                        offload_params=msgpack.unpackb(prepared[3], raw=False),
+                    )
+                return futures
+
+            return engine._loop.run_until_complete(submit())
+
+        def snapshot(engine):
+            return engine._loop.run_until_complete(engine.snapshot_live_requests())
+
+        def drain(engine):  # the stager's writes return, as shutdown waits for them
+            engine._loop.run_until_complete(engine._drain_staging_tasks())
+
+        engine = env.engine
+        wire_and_submit(engine, epoch=3, resumes={})
+        for _ in range(1000):  # step until some calls finished and some are still in flight
+            self._run_step(env)
+            if engine.local_metadata_ledger and engine.requests:
+                break
+        assert engine.local_metadata_ledger and engine.requests, "test setup: population not mixed"
+
+        # THE KILL. What survives: the stager's finished payloads and the framework's snapshot of
+        # the live calls; together they cover every call exactly once.
+        drain(engine)
+        snapshots = snapshot(engine)
+        banked = {
+            params["call_id"]: (payload, telemetry, True)
+            for payload, telemetry, params in engine.payload_stager.by_uid.values()
+        }
+        live = {
+            s.offload_params["call_id"]: (s.payload, s.record, s.record.finish_reason is not None)
+            for s in snapshots
+        }
+        assert set(banked) | set(live) == set(call_ids.values()) and not set(banked) & set(live)
+        truth = {**banked, **live}
+        # A live call resumes from its snapshot; a finished one from the payload and record the
+        # stager holds, the engine's stamps copied as they are.
+        resumes = {
+            s.offload_params["call_id"]: ResumedGeneration.from_snapshot(s) for s in snapshots
+        }
+        for call_id, (payload, telemetry, _) in banked.items():
+            resumes[call_id] = ResumedGeneration(
+                payload.generated_token_ids,
+                telemetry.num_tokens_to_generate,
+                payload.generated_log_probs,
+                payload.prompt_log_probs,
+                policy_epoch=telemetry.policy_epoch,
+                kv_cache_epoch=telemetry.kv_cache_epoch,
+                num_evictions=telemetry.num_evictions,
+                finish_reason=telemetry.finish_reason,
+                prompt_top_n_logprobs=payload.prompt_top_n_logprobs,
+                generated_top_n_logprobs=payload.generated_top_n_logprobs,
+                acceptance_step_lengths=payload.acceptance_step_lengths,
+                routing_indices=payload.routing_indices,
+            )
+
+        # RESTART: a fresh engine; the framework's preparer hands back the durable prefixes.
+        restarted = self._build_test_env(config)
+        engine = restarted.engine
+        futures = wire_and_submit(engine, epoch=4, resumes=resumes)
+        assert resumes == {}  # every call resumed something
+        for request_id, future in futures.items():
+            assert future.done() is truth[call_ids[request_id]][2]  # served iff it had finished
+        while engine.has_unfinished_requests():
+            self._run_step(restarted)
+        drain(engine)
+        assert snapshot(engine) == []
+
+        by_call = {
+            params["call_id"]: (uid, payload, telemetry)
+            for uid, (payload, telemetry, params) in engine.payload_stager.by_uid.items()
+        }
+        for r in env.requests:
+            call_id, prompt = call_ids[r.request_id], prompts[r.request_id]
+            bank, bank_telemetry, served = truth[call_id]
+            uid, payload, telemetry = by_call[call_id]
+            cut = len(prompt) + len(bank.generated_token_ids) - 1
+            # The banked tokens lead a payload that runs to the budget. A served generation keeps
+            # the banked provenance; a cut one enters epoch 4 at the cut, is prefilled under it,
+            # and counts the kill as one eviction.
+            assert payload.prompt_tokens.tolist() == prompt
+            assert payload.prompt_log_probs == bank.prompt_log_probs
+            assert payload.prompt_top_n_logprobs == bank.prompt_top_n_logprobs
+            assert payload.generated_token_ids[: cut + 1 - len(prompt)] == bank.generated_token_ids
+            assert payload.generated_log_probs[: cut + 1 - len(prompt)] == bank.generated_log_probs
+            assert (
+                payload.generated_top_n_logprobs[: cut + 1 - len(prompt)]
+                == bank.generated_top_n_logprobs
+            )
+            assert (
+                len(payload.generated_token_ids)
+                == len(payload.generated_log_probs)
+                == len(payload.generated_top_n_logprobs)
+                == r.sampling_params.num_tokens_to_generate
+            )
+            assert futures[r.request_id].result().generated_tokens == payload.generated_token_ids
+            # Every call runs to its budget: a served one keeps the reason it saved, a cut one
+            # earns the same one again.
+            continued = FinishedRequestRecord(
+                [*bank_telemetry.policy_epoch, (cut, 4)],
+                [(0, 4)],
+                bank_telemetry.num_evictions + 1,
+                bank_telemetry.num_tokens_to_generate,
+                "length",
+            )
+            assert telemetry == (bank_telemetry if served else continued)
+            assert telemetry.finish_reason == "length"
+            assert engine.local_metadata_ledger[uid] == telemetry
+            assert engine.payload_stager.by_uid[uid][2] == {"call_id": call_id}
+
 
 @pytest.mark.internal
 @pytest.mark.skipif(not HAVE_FLA, reason="FLA is not installed.")
@@ -8002,7 +10746,7 @@ class TestGDNDynamicInferenceEngine(DynamicInferenceEngineTestBase):
             num_gap_steps=0,
             top_k=1,
             context_max_requests=32,
-            use_cuda_graphs_for_non_decode_steps=False,
+            use_cuda_graphs_for_non_decode_steps=True,
         )
         eager = self._run_test(**common, num_cuda_graphs=None)
         graphed = self._run_test(

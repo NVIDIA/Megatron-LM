@@ -7,8 +7,10 @@ from typing import Any
 import torch
 
 from megatron.core._rank_utils import log_single_rank
+from megatron.core.extensions.transformer_engine import is_grouped_tensor_marked
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.tensor_parallel.random import is_checkpoint_without_output_tensor
 from megatron.core.transformer.moe.ops.paged_stash import (
     GLOBAL_BLOCK_SIZE,
     GLOBAL_MAX_BLOCKS,
@@ -741,12 +743,16 @@ class PagedStashManager:
         Hook called when autograd saves a tensor for backward pass.
         Returns a tag to identify the tensor later.
         """
+        # CheckpointWithoutOutput intentionally releases the storage of its output after the
+        # following module has saved it, then restores that same StorageImpl during backward
+        # recomputation. Paged stashing must not take ownership of such a tensor in between.
+        # This check is storage-level because TE GroupedLinear saves reshape/split views of
+        # activation inputs, and Python tensor attributes do not survive those view operations.
+        if is_checkpoint_without_output_tensor(tensor):
+            return tensor
+
         # Handle 0-dim tensors (torch.Size([])) - they have no size(0)
-        if (
-            self.max_num_tokens is None
-            or tensor.dim() == 0
-            or not hasattr(tensor, 'grouped_tensor_scale_inv')
-        ):
+        if self.max_num_tokens is None or tensor.dim() == 0 or not is_grouped_tensor_marked(tensor):
             return tensor
 
         assert isinstance(tensor, torch.Tensor), f"tensor is not a torch.Tensor {type(tensor)}"
@@ -913,17 +919,25 @@ def paged_stash_group_start(tensor):
 
 
 def get_paged_stash_context(
-    name=None, max_num_tokens=None, num_tokens_tensor=None, avg_num_tokens=None
+    name=None,
+    max_num_tokens=None,
+    num_tokens_tensor=None,
+    avg_num_tokens=None,
+    clone_num_tokens=True,
 ):
-    """Get the paged stash context"""
+    """Get the paged stash context, snapshotting token counts by default.
+    We would want to not clone num_tokens_tensor for megamoe backend which
+    creates the context before dispatch populates the num_tokens_tensor
+    """
     stash_manager = PagedStashManager.get_instance()
     if not stash_manager.enabled:
         return nullcontext()
     stash_manager.max_num_tokens = max_num_tokens
     stash_manager.avg_num_tokens = avg_num_tokens
     assert num_tokens_tensor is not None and isinstance(num_tokens_tensor, torch.Tensor)
-    # One clone per context; PagedTensor reuses this tensor (no per-instance clone).
-    stash_manager.num_tokens_tensor = num_tokens_tensor.clone()
+    stash_manager.num_tokens_tensor = (
+        num_tokens_tensor.clone() if clone_num_tokens else num_tokens_tensor
+    )
     stash_manager.set_current_layer_name(name) if name is not None else None
     pack_unpack_context = PagedStashContext(stash_manager)
     return pack_unpack_context
@@ -972,6 +986,12 @@ def paged_stash_reset(enabled=True, config=None):
     if stash_manager.status == 'begin':
         stash_manager.status = 'capture'
     elif stash_manager.status == 'capture':
+        # The first eager iteration records the stash sizes while using transient activations.
+        # Release its unused allocator cache before allocating the persistent stash, so both
+        # footprints do not inflate the warmup reservation. Never flush during graph capture.
+        if not torch.cuda.is_current_stream_capturing():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
         stash_manager.status = 'captured'
         cuda_factor = config.moe_paged_stash_buffer_size_factor_cuda if config is not None else 1.10
         cpu_factor = config.moe_paged_stash_buffer_size_factor_cpu if config is not None else 0.0
@@ -1042,6 +1062,7 @@ class PagedStashRunner:
         self.optimizer = optimizer
         self.forward_backward_func = forward_backward_func
         self.moe_layers = []
+        self.megakernel_moe_layers = []
         # Peak per-rank receive capacity the last over-budget step needed, and the
         # moe_expert_rank_capacity_factor that would have covered it, if the backend reports
         # them (NCCL EP only). Both set by check_moe_overflow.
@@ -1078,6 +1099,11 @@ class PagedStashRunner:
             # This keeps overflow and retry behavior unchanged for models whose modules share
             # the root config while allowing distinct module configs to stay synchronized.
             for module in model_with_decoder.modules():
+                megakernel = getattr(module, 'megakernel_experts', None)
+                if callable(getattr(megakernel, 'invalidate_ep_bootstrap', None)):
+                    if module not in self.megakernel_moe_layers:
+                        self.megakernel_moe_layers.append(module)
+                    _track_cfg(getattr(module, 'config', None))
                 token_dispatcher = getattr(module, 'token_dispatcher', None)
                 if token_dispatcher is None or not hasattr(token_dispatcher, 'check_over_budget'):
                     continue
@@ -1113,6 +1139,17 @@ class PagedStashRunner:
         """Set moe_paged_stash on every tracked training, model, and MoE config."""
         for c in self._configs_to_sync_moe_paged_stash:
             c.moe_paged_stash = value
+
+    def _reset_qb_histograms(self) -> None:
+        """Discard histogram observations from a failed full-iteration attempt."""
+        for mlp in self.moe_layers + self.megakernel_moe_layers:
+            router = getattr(mlp, 'router', None)
+            qb_histogram = getattr(router, 'qb_histogram', None)
+            if qb_histogram is not None:
+                qb_histogram.zero_()
+            qb_logit_span = getattr(router, "qb_logit_span", None)
+            if qb_logit_span is not None:
+                qb_logit_span.zero_()
 
     def data_read(self, data_iterator, model, training, num_microbatches):
         """Read all microbatch inputs from Dataloader and copy to static buffers."""
@@ -1229,6 +1266,11 @@ class PagedStashRunner:
             self.stash_manager.host_spill.zero_()
         self._set_moe_paged_stash_all(False)
 
+        # The dropless retry replays every microbatch. Preserve CUDA addresses while
+        # discarding the failed attempt so each token contributes exactly once.
+        if is_training:
+            self._reset_qb_histograms()
+
         # Set grad to zero.
         for model_chunk in self.model:
             model_chunk.zero_grad_buffer()
@@ -1263,6 +1305,8 @@ class PagedStashRunner:
                 stage='training' if is_training else 'validation'
             )
 
+        for mlp in self.megakernel_moe_layers:
+            mlp.megakernel_experts.invalidate_ep_bootstrap()
         nccl_ep_release_context()
 
         # Only drop page buffers on training fallback. Validation uses forward_only=True, so
@@ -1346,6 +1390,8 @@ class PagedStashRunner:
                 if num_tries > 1:
                     for mlp in self.moe_layers:
                         mlp.token_dispatcher.invalidate_ep_bootstrap()
+                    for mlp in self.megakernel_moe_layers:
+                        mlp.megakernel_experts.invalidate_ep_bootstrap()
                     nccl_ep_release_context()
                 for config, value in saved_moe_paged_stash_values:
                     config.moe_paged_stash = value

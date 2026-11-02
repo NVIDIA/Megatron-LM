@@ -90,6 +90,41 @@ def test_nixl_accepts_matching_variant_with_vram_support(monkeypatch):
     nixl_mod._validate_nixl_cuda_support(FakeAgent(), _FakeCudaBuffer())
 
 
+def test_nixl_start_failure_exposes_pollable_cleanup():
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    class FakeAgent:
+        def get_xfer_descs(self, values, mem_type):
+            return values
+
+        def initialize_xfer(self, *_args):
+            return object()
+
+        def transfer(self, _xfer):
+            raise RuntimeError("failed")
+
+    backend = object.__new__(nixl_mod.NixlTransferBackend)
+    backend._agent = FakeAgent()
+    backend._ensure_peer_registered = lambda _meta: "peer"
+    backend._bytes_per_slice = 16
+    backend._outer_stride_bytes = 64
+    backend._buf_ptr = 1024
+    backend._device_id = 0
+
+    with pytest.raises(base.TransferStartError) as error:
+        backend._begin_transfer(
+            {"base_addr": 2048, "device_id": 0, "bytes_per_slice": 16, "outer_stride_bytes": 64},
+            [1],
+            [2],
+            0,
+            0,
+            1,
+        )
+
+    assert len(error.value.cleanup_handles) == 1
+    assert not error.value.storage_safe
+
+
 def test_backend_registry_selects_by_explicit_name():
     assert base.construct_kv_transfer_backend_class("nixl").name == "nixl"
 
@@ -133,6 +168,39 @@ def test_ssm_geometry_uses_conv_and_recurrent_state_names():
             ssm_layout=layout,
             ssm_state_kind="ssm",
         )
+
+
+def test_kv_geometry_exports_layout_when_tp_replicates_kv_heads():
+    """TP4 over 2 KV heads: each rank caches one replicated head. The layout
+    must still be exported so every rank advertises the same KV geometry."""
+    from megatron.core.inference.disaggregation.coordinator_runtime import (
+        _instance_transfer_signature,
+    )
+
+    num_layers, num_heads, tp_size, head_dim, tokens, blocks = 2, 2, 4, 4, 3, 5
+    metas = []
+    for tp_rank in range(tp_size):
+        geometry = base.compute_buffer_geometry(
+            torch.zeros(2, num_layers, blocks, tokens, 1, head_dim),
+            expected_num_blocks=blocks,
+            backend_name="test",
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            num_kv_heads_global=num_heads,
+            heads_per_partition=1,
+            head_dim=head_dim,
+            tokens_per_block=tokens,
+            global_rank=tp_rank,
+            pp_size=1,
+            pp_rank=0,
+            num_layers_global=num_layers,
+            layer_start=0,
+            layer_end=num_layers,
+        )
+        assert geometry.layout.head_range() == (tp_rank // 2, tp_rank // 2 + 1)
+        metas.append(base.export_geometry_meta(geometry))
+
+    _instance_transfer_signature(metas)
 
 
 def test_ssm_geometry_uses_explicit_live_slot_axis():
@@ -363,3 +431,80 @@ def test_nixl_begin_pull_blocks_returns_pollable_handle(monkeypatch):
     assert backend._agent.polls == 0
     assert handle.poll() is False
     assert handle.poll() is True
+
+
+def test_nixl_pull_skips_a_pipeline_stage_without_kv_layers(monkeypatch):
+    """Stage 1 of the hybrid pattern `*|-` holds no KV-cache layer but keeps one placeholder
+    plane, so its metadata pairs `num_outer=2` with an empty layer range. A PP=1 decode reads
+    only stage 0's layer, and a decode stage without KV-cache layers reads nothing."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    class FakeAgent:
+        def __init__(self, name, config):
+            self.name = name
+            self.read_peers = []
+
+        def get_agent_metadata(self):
+            return self.name.encode()
+
+        def register_memory(self, tensor):
+            return ("reg", tuple(tensor.shape))
+
+        def add_remote_agent(self, metadata):
+            return metadata.decode()
+
+        def get_xfer_descs(self, tuples, mem_type):
+            return tuples
+
+        def initialize_xfer(self, op, local_desc, remote_desc, peer_id):
+            assert op == "READ"
+            self.read_peers.append(peer_id)
+            return (local_desc, remote_desc)
+
+        def transfer(self, xfer):
+            pass
+
+        def check_xfer_state(self, xfer):
+            return "DONE"
+
+    monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
+    monkeypatch.setattr(nixl_mod, "nixl_agent", FakeAgent)
+    monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **_: object())
+
+    def backend(name, global_rank, pp_size, pp_rank, layer_start, layer_end):
+        # One plane of [K/V, plane, blocks, tokens, heads, head dim]; a placeholder on a stage
+        # whose layer range is empty.
+        return nixl_mod.NixlTransferBackend(
+            name,
+            torch.zeros(2, 1, 3, 4, 1, 2),
+            expected_num_blocks=3,
+            tp_size=1,
+            tp_rank=0,
+            num_kv_heads_global=1,
+            heads_per_partition=1,
+            head_dim=2,
+            tokens_per_block=4,
+            global_rank=global_rank,
+            pp_size=pp_size,
+            pp_rank=pp_rank,
+            num_layers_global=1,
+            layer_start=layer_start,
+            layer_end=layer_end,
+        )
+
+    prefill_stages = [backend("prefill-0", 0, 2, 0, 0, 1), backend("prefill-1", 1, 2, 1, 1, 1)]
+    peer_meta = {
+        "pp_metas": [
+            {"tp_metas": [stage.export_meta()], "block_ids": [1]} for stage in prefill_stages
+        ]
+    }
+
+    decode = backend("decode", 2, 1, 0, 0, 1)
+    decode.begin_pull_blocks(peer_meta, [1], [2]).wait()
+    assert decode._agent.read_peers == ["prefill-0"]
+
+    decode_stage_without_kv_layers = backend("decode-1", 3, 2, 1, 1, 1)
+    handle = decode_stage_without_kv_layers.begin_pull_blocks(peer_meta, [1], [2])
+    handle.wait()
+    assert handle.poll() is True
+    assert decode_stage_without_kv_layers._agent.read_peers == []

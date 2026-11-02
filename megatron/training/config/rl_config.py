@@ -4,6 +4,8 @@ import argparse
 from dataclasses import dataclass, field
 from typing import Literal
 
+from megatron.core.inference.shards_spec import spec_declares_disaggregation
+
 SubmissionGranularity = Literal["R", "G", "B"]
 ConsumptionGranularity = Literal["G", "B"]
 
@@ -16,6 +18,17 @@ class RLConfig:
 
     perform_rl_step: bool = False
     """Use the RL training step."""
+
+    rl_rollout_only: bool = False
+    """Iterate the RL loop collecting rollouts without optimizer updates. The optimizer and the
+    trainer's log-prob passes stay unless rl_skip_optimizer or rl_skip_trainer_logprobs is set."""
+
+    rl_skip_optimizer: bool = False
+    """Do not build the optimizer or wrap the model in DDP. Requires rl_rollout_only."""
+
+    rl_skip_trainer_logprobs: bool = False
+    """Do not run the trainer's old-policy and reference log-prob passes over each collected
+    batch, and keep no reference copy of the weights. Requires rl_rollout_only."""
 
     rl_prompts_per_eval: int = 32
     """Number of prompts to evaluate for each RL task. This evaluation can be very expensive when
@@ -247,16 +260,43 @@ class RLConfig:
                     "installed. See https://github.com/fzyzcjy/torch_memory_saver."
                 )
 
+    @property
+    def requires_grad_buffer_offload(self) -> bool:
+        """Whether RL releases gradient storage between training and inference."""
+        return (
+            self.perform_rl_step
+            and self.rl_offload_optimizer_during_inference
+            and not self.rl_training_cuda_graphs
+        )
+
+    def uses_separate_inference_model(
+        self, *, context_parallel_size: int, inference_shards: str | None
+    ) -> bool:
+        """Whether rollouts run on their own copy of the model: disaggregated shards, any
+        --rl-inference-* parallelism override, or CP>1 (RL inference does not support CP)."""
+        return (
+            spec_declares_disaggregation(inference_shards)
+            or self.rl_inference_tensor_model_parallel_size is not None
+            or self.rl_inference_pipeline_model_parallel_size is not None
+            or self.rl_inference_expert_model_parallel_size is not None
+            or self.rl_inference_expert_tensor_model_parallel_size is not None
+            or context_parallel_size > 1
+        )
+
     def validate_run(
         self,
         *,
         cuda_graph_impl: str | None,
+        recompute_granularity: str | None,
         micro_batch_size: int | None,
         global_batch_size: int | None,
+        train_iters: int | None,
+        train_samples: int | None,
         skip_train: bool,
         load_optim: bool,
         save_interval: int | None,
         exit_interval: int | None,
+        separate_inference_model: bool | None,
     ) -> None:
         """Check this section against the rest of the run it belongs to."""
         if not self.perform_rl_step:
@@ -266,38 +306,91 @@ class RLConfig:
         if cuda_graph_impl == "none" and self.rl_training_cuda_graphs:
             raise ValueError("--rl-training-cuda-graphs is set but no CUDA graphs are being built.")
 
+        # A full activation recomputation recomputes whole layers, and a recomputed module may
+        # not cover a captured graph. RL admits it beside per-layer graphs only because it
+        # switches them off around the trainer's passes.
+        if (
+            self.rl_training_cuda_graphs
+            and recompute_granularity == "full"
+            and cuda_graph_impl in ("local", "transformer_engine")
+        ):
+            raise ValueError(
+                "--rl-training-cuda-graphs keeps the per-layer CUDA graphs on in the trainer's "
+                "passes, and --recompute-granularity full recomputes whole layers around them. "
+                "Drop --rl-training-cuda-graphs, or use --recompute-granularity selective."
+            )
+
         if self.rl_use_sequence_packing and micro_batch_size != 1:
             raise ValueError(
                 "micro_batch_size must be 1 when using sequence packing. To increase compute per "
                 "micro batch increase the sequence length."
             )
 
-        if global_batch_size is None:
-            raise ValueError("global_batch_size must be resolved before validating the RL run.")
-        # Ensure that the number of samples we collect is a multiple of the global batch size.
-        samples_per_inference_iteration = self.grpo_samples_per_iteration * self.grpo_iterations
-        if samples_per_inference_iteration % global_batch_size != 0:
+        # A native config can leave this default unresolved during user validation.
+        # Framework finalization repeats these checks with the resolved batch size.
+        if global_batch_size is not None:
+            # Ensure that collected samples are a multiple of the global batch size.
+            samples_per_inference_iteration = self.grpo_samples_per_iteration * self.grpo_iterations
+            if samples_per_inference_iteration % global_batch_size != 0:
+                raise ValueError(
+                    "grpo_group_size * grpo_prompts_per_step * grpo_iterations should be divisible by "
+                    "global_batch_size"
+                )
+            # Only exit/checkpoint on iterations where we generate data: generated
+            # data cannot currently be checkpointed.
+            iterations_per_inference_iteration = samples_per_inference_iteration // global_batch_size
+            if exit_interval is not None and exit_interval % iterations_per_inference_iteration != 0:
+                raise ValueError(
+                    "exit_interval should be divisible by number of global batches per inference "
+                    "iteration."
+                )
+            if save_interval is not None and save_interval % iterations_per_inference_iteration != 0:
+                raise ValueError(
+                    "save_interval should be divisible by number of global batches per inference "
+                    "iteration."
+                )
+
+        has_horizon = bool(train_iters) or bool(train_samples)
+        if self.rl_rollout_only and not has_horizon:
             raise ValueError(
-                "grpo_group_size * grpo_prompts_per_step * grpo_iterations should be divisible by "
-                "global_batch_size"
+                "--rl-rollout-only iterates the RL loop; it needs --train-iters or --train-samples."
             )
-        # For now only exit/checkpoint on iterations where we generate data. We don't currently
-        # have a way to checkpoint the generated data.
-        iterations_per_inference_iteration = samples_per_inference_iteration // global_batch_size
-        if exit_interval is not None and exit_interval % iterations_per_inference_iteration != 0:
+        if skip_train and (has_horizon or self.rl_rollout_only):
+            # Unlike pretraining, RL rejects a horizon under --skip-train: that spelling used to
+            # collect rollouts, and evaluating instead would change a launch's meaning silently.
             raise ValueError(
-                "exit_interval should be divisible by number of global batches per inference "
-                "iteration."
+                "--skip-train only evaluates: drop --train-iters/--train-samples; "
+                "--rl-rollout-only collects rollouts without updates."
             )
-        if save_interval is not None and save_interval % iterations_per_inference_iteration != 0:
+        # Only a loop without updates can do without the optimizer or the trainer's log-probs.
+        if self.rl_skip_optimizer and not self.rl_rollout_only:
             raise ValueError(
-                "save_interval should be divisible by number of global batches per inference "
-                "iteration."
+                "--rl-skip-optimizer requires --rl-rollout-only: a run that takes optimizer "
+                "updates needs the optimizer."
+            )
+        if self.rl_skip_trainer_logprobs and not self.rl_rollout_only:
+            raise ValueError(
+                "--rl-skip-trainer-logprobs requires --rl-rollout-only: a GRPO update needs the "
+                "trainer's old-policy and reference log-probs."
+            )
+        if self.rl_rollout_only and not (load_optim or self.rl_skip_optimizer):
+            # This spelling used to leave the optimizer out; building one instead would change a
+            # launch's meaning silently.
+            raise ValueError(
+                "--rl-rollout-only --no-load-optim: add --rl-skip-optimizer to build no optimizer; "
+                "to keep one, drop --no-load-optim (--finetune starts it without the checkpoint's "
+                "state). --moe-use-upcycling enables --no-load-optim."
+            )
+        if self.rl_offload_optimizer_during_inference and (skip_train or self.rl_skip_optimizer):
+            raise ValueError(
+                "--skip-train and --rl-skip-optimizer build no optimizer; "
+                "--rl-offload-optimizer-during-inference has nothing to offload."
             )
 
-        # In inference-only mode the optimizer is created only when it is loaded.
-        if skip_train and not load_optim and self.rl_offload_optimizer_during_inference:
+        # Offloading inference weights that are the training weights would be a no-op.
+        if separate_inference_model is False and self.rl_offload_inference_model_weights:
             raise ValueError(
-                "--no-load-optim with --skip-train --perform-rl-step skips the optimizer; "
-                "--rl-offload-optimizer-during-inference is incompatible (no optimizer to offload)."
+                "--rl-offload-inference-model-weights requires a separate inference model. "
+                "This flag is only useful when doing refit since the weights are shared with "
+                "the training model."
             )

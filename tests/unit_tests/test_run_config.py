@@ -1,12 +1,16 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Unit tests for megatron.training.utils.checkpoint_utils."""
 
+import subprocess
+import sys
 from dataclasses import dataclass, field
+from textwrap import dedent
 from unittest import mock
 
 import pytest
 import yaml
 
+from megatron.training.config.instantiate_utils import InstantiationException
 from megatron.training.utils.checkpoint_utils import (
     CONFIG_FILE,
     apply_run_config_backward_compat,
@@ -256,6 +260,91 @@ class TestReadRunConfigDistributed:
                 read_run_config(str(missing_path))
 
 
+class TestReadRunConfigTargetValidation:
+    """``read_run_config`` rejects unsafe ``_target_`` entries before compat code resolves them."""
+
+    @staticmethod
+    def _write(tmp_path, data):
+        path = tmp_path / "run_config.yaml"
+        path.write_text(yaml.safe_dump(data))
+        return str(path)
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "transformers.dynamic_module_utils.get_class_in_module",
+            "transformers.models.auto.tokenization_auto.AutoTokenizer.from_pretrained",
+            "transformers.pipelines.pipeline",
+            "torch.serialization.load",
+            "torch.package.PackageImporter",
+            "torch.package.PackageImporter.load_pickle",
+        ],
+    )
+    def test_rejects_unsafe_targets_before_compat_import(self, tmp_path, target):
+        path = self._write(tmp_path, {"model": {"layers": [{"_target_": target, "_call_": False}]}})
+
+        with (
+            mock.patch("torch.distributed.is_initialized", return_value=False),
+            mock.patch(
+                "megatron.training.utils.checkpoint_utils.apply_run_config_backward_compat"
+            ) as compat,
+        ):
+            with pytest.raises(InstantiationException, match=r"model\.layers\[0\]"):
+                read_run_config(path)
+
+        compat.assert_not_called()
+
+    def test_distributed_rank0_broadcasts_validation_failure(self, tmp_path):
+        path = self._write(tmp_path, {"model": {"_target_": "transformers.pipeline"}})
+
+        with (
+            mock.patch("torch.distributed.is_initialized", return_value=True),
+            mock.patch("megatron.training.utils.checkpoint_utils.safe_get_rank", return_value=0),
+            mock.patch(
+                "megatron.training.utils.checkpoint_utils.safe_get_world_size", return_value=1
+            ),
+            mock.patch("megatron.training.utils.checkpoint_utils.print_rank_0"),
+            mock.patch("torch.distributed.broadcast_object_list") as broadcast,
+        ):
+            with pytest.raises(RuntimeError, match="transformers.pipeline"):
+                read_run_config(path)
+
+        broadcast.assert_called_once()
+
+    def test_preserves_benign_legacy_config(self, tmp_path, _allow_local_targets):
+        path = self._write(
+            tmp_path,
+            {
+                "model": {
+                    "_target_": f"{_LegacyConfig.__module__}.{_LegacyConfig.__qualname__}",
+                    "removed": "old",
+                }
+            },
+        )
+
+        with mock.patch("torch.distributed.is_initialized", return_value=False):
+            config = read_run_config(path)
+
+        assert "removed" not in config["model"]
+
+    def test_rejects_unsafe_target_in_field_compat_would_discard(
+        self, tmp_path, _allow_local_targets
+    ):
+        path = self._write(
+            tmp_path,
+            {
+                "model": {
+                    "_target_": f"{_LegacyConfig.__module__}.{_LegacyConfig.__qualname__}",
+                    "removed": {"_target_": "transformers.pipeline"},
+                }
+            },
+        )
+
+        with mock.patch("torch.distributed.is_initialized", return_value=False):
+            with pytest.raises(InstantiationException, match="model.removed"):
+                read_run_config(path)
+
+
 class TestApplyRunConfigBackwardCompat:
     """``apply_run_config_backward_compat`` delegates to sanitize_dataclass_config."""
 
@@ -270,3 +359,51 @@ class TestApplyRunConfigBackwardCompat:
 
         mock_sanitize.assert_called_once_with(config_dict)
         assert result == {"sanitized": True}
+
+
+def test_optional_package_metadata_in_fresh_process(tmp_path):
+    path = tmp_path / "run_config.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "model": {
+                    "_target_": "megatron.bridge.models.hybrid.model_config.BridgeHybridModelConfig",
+                    "seq_length": 16,
+                }
+            }
+        )
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            dedent("""
+            import sys
+            from unittest.mock import patch
+            from megatron.training.config.instantiate_utils import (
+                InstantiationException, instantiate, target_allowlist,
+            )
+            from megatron.training.utils.checkpoint_utils import read_run_config
+
+            target_allowlist.enable()
+            with patch("importlib.import_module", side_effect=AssertionError("unexpected import")) as importer:
+                data = read_run_config(sys.argv[1])
+                assert data["model"]["seq_length"] == 16
+                assert data["model"]["_target_"] == (
+                    "megatron.bridge.models.hybrid.model_config.BridgeHybridModelConfig"
+                )
+                try:
+                    instantiate(data["model"])
+                except InstantiationException:
+                    pass
+                else:
+                    raise AssertionError("unregistered construction must fail")
+                importer.assert_not_called()
+            assert not any(name.startswith("megatron.bridge") for name in sys.modules)
+        """),
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )

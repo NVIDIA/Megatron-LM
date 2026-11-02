@@ -1,7 +1,6 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """General utilities."""
-import json
 import os
 import sys
 import warnings
@@ -15,7 +14,7 @@ import torch
 from megatron.core._rank_utils import safe_get_rank as _safe_get_rank
 from megatron.core._slurm_utils import resolve_slurm_local_rank
 from megatron.core.dist_checkpointing.strategies.nvrx import has_nvrx_async_support
-from megatron.core.msc_utils import maybe_msc
+from megatron.core.msc_utils import MultiStorageClientFeature
 
 try:
     from transformer_engine.pytorch.optimizers import multi_tensor_applier, multi_tensor_l2norm
@@ -36,7 +35,6 @@ except ImportError:
         )
 
 from megatron.core import mpu
-from megatron.core.datasets.utils import get_blend_from_list
 from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
 from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
@@ -50,7 +48,7 @@ from megatron.core.utils import (
     to_local_if_dtensor,
     unwrap_model,
 )
-from megatron.training import get_adlr_autoresume, get_args, get_timers
+from megatron.training import get_adlr_autoresume, get_timers, get_train_state
 from megatron.training.global_vars import get_run_config
 
 
@@ -69,15 +67,14 @@ def _get_param_data(param, force_create_fp32_copy, bf16):
     """Extract the appropriate data tensor from a param for norm computation.
 
     Returns (data_tensor, is_sharded) where is_sharded indicates the param has
-    a sharded main_param from the distributed optimizer.
+    a DP-sharded optimizer main_param. Non-owners may have no main_param attribute.
     """
     if bf16:
-        if not force_create_fp32_copy and hasattr(param, 'main_param'):
+        if not force_create_fp32_copy:
             if getattr(param, 'main_param_sharded', False):
-                if param.main_param is not None:
-                    return param.main_param, True
-                return None, True
-            return param.main_param, False
+                return getattr(param, 'main_param', None), True
+            if hasattr(param, 'main_param'):
+                return param.main_param, False
         return param.data.float(), False
     return param.data, False
 
@@ -102,9 +99,9 @@ def calc_params_l2_norm(
             return_squared_tensor=return_squared_tensor,
         )
 
-    args = get_args()
+    cfg = get_run_config()
 
-    if getattr(args, 'use_megatron_fsdp', False):
+    if cfg.ddp.use_megatron_fsdp:
         # All Megatron FSDP parameters are expected to be PyTorch DTensor.
         # params_data is a dict of device_mesh -> list of local tensors.
         params = []
@@ -185,7 +182,9 @@ def calc_params_l2_norm(
             if is_expert:
                 assert param_is_not_shared(param)
                 param = to_local_if_dtensor(param)
-                data, is_sharded = _get_param_data(param, force_create_fp32_copy, args.bf16)
+                data, is_sharded = _get_param_data(
+                    param, force_create_fp32_copy, cfg.model.transformer.bf16
+                )
                 if data is None:
                     continue
                 if is_gtp:
@@ -195,7 +194,9 @@ def calc_params_l2_norm(
             else:
                 if param_is_not_shared(param):
                     param = to_local_if_dtensor(param)
-                    data, is_sharded = _get_param_data(param, force_create_fp32_copy, args.bf16)
+                    data, is_sharded = _get_param_data(
+                        param, force_create_fp32_copy, cfg.model.transformer.bf16
+                    )
                     if data is None:
                         continue
                     if is_gtp:
@@ -451,13 +452,18 @@ def check_adlr_autoresume_termination(iteration, model, optimizer, opt_param_sch
     """Check for autoresume signal and exit if it is received."""
     from megatron.training.checkpointing import save_checkpoint
 
-    args = get_args()
     autoresume = get_adlr_autoresume()
     # Add barrier to ensure consistnecy.
     torch.distributed.barrier()
     if autoresume.termination_requested():
-        if args.save:
-            save_checkpoint(iteration, model, optimizer, opt_param_scheduler)
+        if get_run_config().checkpoint.save:
+            save_checkpoint(
+                iteration,
+                model,
+                optimizer,
+                opt_param_scheduler,
+                get_train_state().num_floating_point_operations_so_far,
+            )
         print_rank_0(">>> autoresume termination request found!")
         if torch.distributed.get_rank() == 0:
             autoresume.request_resume()
@@ -573,6 +579,34 @@ def warn_rank_0(message, rank=None):
             warnings.warn(message)
 
 
+def setup_multi_storage_client(enable_msc: bool) -> None:
+    """Apply the process-wide Multi-Storage Client policy: enable the feature flag when
+    requested, disable it otherwise (a process does not inherit the flag from an earlier run in
+    the same interpreter), and fail early when it is requested but the package is missing.
+    Warns once, when the flag turns on.
+
+    ``parse_args`` calls it for ``--enable-msc``; a script or entry point that enables MSC itself
+    calls it before any path is read (a configuration YAML loaded from an ``msc://`` path
+    included). MSC applies to datasets, tokenizers and configuration files as much as to
+    checkpoints, which is why it is not a setting of any one config section; consumers ask
+    ``MultiStorageClientFeature.is_enabled()``.
+    """
+    if not enable_msc:
+        MultiStorageClientFeature.disable()
+        return
+    was_enabled = MultiStorageClientFeature.is_enabled()
+    MultiStorageClientFeature.enable()
+    if not MultiStorageClientFeature.is_enabled():
+        MultiStorageClientFeature.disable()
+        raise RuntimeError(
+            "MSC was requested (--enable-msc or setup_multi_storage_client(True)) but the "
+            "multistorageclient package is not installed. Install it with "
+            "`pip install multi-storage-client`."
+        )
+    if not was_enabled:
+        warn_rank_0('The MSC feature is enabled.')
+
+
 def is_rank0():
     """Returns true if called in the rank0, false otherwise."""
     return _safe_get_rank() == 0
@@ -593,9 +627,9 @@ def print_rank_last(message):
         print(message, flush=True)
 
 
-def is_hybrid_model(args):
+def is_hybrid_model(model_config):
     """Returns True if the model is a hybrid Mamba-Transformer model."""
-    return args.hybrid_layer_pattern is not None
+    return getattr(model_config, "hybrid_layer_pattern", None) is not None
 
 
 def is_gtp_remat_active(args):
@@ -624,51 +658,17 @@ def get_device_arch_version():
 
 
 def get_blend_and_blend_per_split(args):
-    """Get blend and blend_per_split from passed-in arguments."""
-    use_data_path = args.data_path is not None or args.data_args_path is not None
-    use_per_split_data_path = (
-        any(
-            elt is not None
-            for elt in [args.train_data_path, args.valid_data_path, args.test_data_path]
-        )
-        or args.per_split_data_args_path is not None
+    """Adapt legacy path arguments to the shared args-free blend parser."""
+    from megatron.training.datasets.utils import get_blend_and_blend_per_split as parse_blends
+
+    return parse_blends(
+        data_paths=args.data_path,
+        data_args_path=args.data_args_path,
+        train_data_paths=args.train_data_path,
+        valid_data_paths=args.valid_data_path,
+        test_data_paths=args.test_data_path,
+        per_split_data_args_path=args.per_split_data_args_path,
     )
-
-    blend = None
-    blend_per_split = None
-    if use_data_path:
-        if args.data_args_path is not None:
-            assert args.data_path is None
-            with maybe_msc.open(args.data_args_path, 'r') as f:
-                blend = get_blend_from_list(f.read().split())
-        else:
-            assert args.data_path is not None
-            blend = get_blend_from_list(args.data_path)
-    elif use_per_split_data_path:
-        if args.per_split_data_args_path is not None:
-            with maybe_msc.open(args.per_split_data_args_path, 'r') as f:
-                per_split_data_args = json.load(f)
-                # Each element in blend_per_split should be a list of files (and optional
-                # weights), so split string if needed.
-                for split in ["train", "valid", "test"]:
-                    if isinstance(per_split_data_args[split], str):
-                        per_split_data_args[split] = per_split_data_args[split].split()
-
-                blend_per_split = [
-                    get_blend_from_list(per_split_data_args["train"]),
-                    get_blend_from_list(per_split_data_args["valid"]),
-                    get_blend_from_list(per_split_data_args["test"]),
-                ]
-        else:
-            blend_per_split = [
-                get_blend_from_list(args.train_data_path),
-                get_blend_from_list(args.valid_data_path),
-                get_blend_from_list(args.test_data_path),
-            ]
-    else:
-        blend, blend_per_split = None, None
-
-    return blend, blend_per_split
 
 
 def update_use_dist_ckpt(args):
