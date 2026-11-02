@@ -118,7 +118,9 @@ def _make_wide_config(
 
 def _make_wide_stack(config, pg_collection):
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
-    from megatron.core.transformer.wide_residual_layer import WideResidualTransformerLayer
+    from megatron.core.transformer.wide_residual_transformer_layer import (
+        WideResidualTransformerLayer,
+    )
 
     spec = get_gpt_layer_with_transformer_engine_spec()
     return torch.nn.ModuleList(
@@ -425,7 +427,7 @@ def _worker_wide_residual(
             sharded_names.append(name)
         else:
             param.data.copy_(full)
-        if 'residual_connection_' in name:
+        if 'residual_read_' in name or 'residual_write_' in name:
             controller_names.append(name.removeprefix('0.'))
             assert not isinstance(param, GTPShardedParam), f"controller was GTP-sharded: {name}"
 
@@ -1054,30 +1056,30 @@ def _fp32accum_probe():
     because ``_reduce_scatter_fp32_accum`` imports the primitive at call time.
     """
     import megatron.core.distributed.reduce_scatter_with_fp32_accumulation as rs_fp32_module
-    import megatron.core.tensor_parallel.generalized_tensor_parallelism as gtp_module
+    import megatron.core.tensor_parallel.gtp_placements as gtp_placements
 
     counts = {"dispatches": 0, "coalesced_composites": 0}
     orig_rs = rs_fp32_module.reduce_scatter_with_fp32_accumulation
-    orig_init = gtp_module._GTPCompositeWorkHandle.__init__
+    orig_init = gtp_placements.GTPCompositeWorkHandle.__init__
 
     def _counting_rs(*args, **kwargs):
         counts["dispatches"] += 1
         return orig_rs(*args, **kwargs)
 
     def _counting_init(self, handles):
-        # The batched path builds _GTPCompositeWorkHandle([cm, *sum_handles]): a coalescing
+        # The batched path builds GTPCompositeWorkHandle([cm, *sum_handles]): a coalescing
         # manager first, then the deferred FP32 sums.
         if handles and isinstance(handles[0], dist.distributed_c10d._CoalescingManager):
             counts["coalesced_composites"] += 1
         orig_init(self, handles)
 
     rs_fp32_module.reduce_scatter_with_fp32_accumulation = _counting_rs
-    gtp_module._GTPCompositeWorkHandle.__init__ = _counting_init
+    gtp_placements.GTPCompositeWorkHandle.__init__ = _counting_init
     try:
         yield counts
     finally:
         rs_fp32_module.reduce_scatter_with_fp32_accumulation = orig_rs
-        gtp_module._GTPCompositeWorkHandle.__init__ = orig_init
+        gtp_placements.GTPCompositeWorkHandle.__init__ = orig_init
 
 
 def _saved_unsharded_weights(moe=False):

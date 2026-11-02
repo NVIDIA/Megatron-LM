@@ -16,6 +16,7 @@ from typing_extensions import override
 
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.model_parallel_config import ModelParallelConfig
+from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
 from megatron.core.parallel_state import (
     get_expert_gtp_weight_remat_rank,
     get_global_memory_buffer,
@@ -55,7 +56,6 @@ except ImportError:
 
 try:
     import transformer_engine  # pylint: disable=unused-import
-    from transformer_engine.pytorch.module.base import get_dummy_wgrad
 
     HAVE_TE = True
 except ImportError:
@@ -309,6 +309,47 @@ def _initialize_affine_weight_cpu(
     return None
 
 
+class EmbeddingWithGradAccumulationFusion(torch.autograd.Function):
+    """``F.embedding`` whose backward adds the weight gradient into ``weight.main_grad``.
+
+    The embedding counterpart of the linear layers' ``gradient_accumulation_fusion``: the
+    backward accumulates into ``main_grad``, sets ``grad_added_to_main_grad`` and returns None
+    for the weight gradient. The DDP hook still runs and adds nothing. ``main_grad`` gets
+    the values PyTorch's embedding backward followed by ``main_grad.add_`` gives it; when
+    ``can_accumulate_embedding_wgrad`` allows, only the rows of the tokens that occur are
+    touched instead of a dense ``[num_embeddings, hidden]`` gradient being built and added.
+    """
+
+    @staticmethod
+    def forward(ctx, ids, weight):
+        """Embedding lookup."""
+        ctx.save_for_backward(ids)
+        ctx.weight = weight
+        return F.embedding(ids, weight)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        """Add the weight gradient into main_grad."""
+        from megatron.core.fusions.fused_embedding_wgrad import (
+            accumulate_embedding_wgrad,
+            can_accumulate_embedding_wgrad,
+        )
+
+        (ids,) = ctx.saved_tensors
+        weight = ctx.weight
+        main_grad = weight.main_grad
+        if can_accumulate_embedding_wgrad(ids, grad_output, main_grad):
+            accumulate_embedding_wgrad(ids, grad_output, main_grad)
+        else:
+            main_grad.add_(
+                torch.ops.aten.embedding_dense_backward(
+                    grad_output, ids, weight.shape[0], -1, False
+                )
+            )
+        weight.grad_added_to_main_grad = True
+        return None, None
+
+
 class VocabParallelEmbedding(torch.nn.Module):
     """Embedding parallelized in the vocabulary dimension.
 
@@ -413,6 +454,24 @@ class VocabParallelEmbedding(torch.nn.Module):
             # via GTPEmbeddingWeight.backward.
             self.weight._need_weight_prefetch = False
 
+    def _fuse_wgrad_accumulation(self, weight: torch.Tensor) -> bool:
+        """Whether the backward adds the weight gradient into ``main_grad`` itself.
+
+        With ``gradient_accumulation_fusion``, for a weight whose ``main_grad`` is owned by
+        Megatron's DDP (not Megatron-FSDP, GTP or ``zero_out_wgrad``, which mixes the gradients
+        of a weight shared on one stage through ``param.grad``).
+        """
+        return (
+            self.config.gradient_accumulation_fusion
+            and weight is self.weight
+            and weight.requires_grad
+            and torch.is_grad_enabled()
+            and hasattr(weight, "main_grad")
+            and hasattr(weight, "grad_added_to_main_grad")
+            and not getattr(weight, "zero_out_wgrad", False)
+            and not hasattr(weight, "__fsdp_param__")
+        )
+
     def forward(self, input_):
         """Forward.
 
@@ -437,6 +496,8 @@ class VocabParallelEmbedding(torch.nn.Module):
         # Get the embeddings.
         if self.deterministic_mode:
             output_parallel = weight[masked_input]
+        elif self._fuse_wgrad_accumulation(weight):
+            output_parallel = EmbeddingWithGradAccumulationFusion.apply(masked_input, weight)
         else:
             # F.embedding currently has a non-deterministic backward function
             output_parallel = F.embedding(masked_input, weight)
@@ -446,21 +507,29 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         if self.reduce_scatter_embeddings:
             # Data format change to avoid explicit tranposes : [b s h] --> [s b h].
-            output_parallel = output_parallel.transpose(0, 1).contiguous()
+            output_parallel = output_parallel.transpose(0, 1)
             if self.use_inference_optimized_reduce_scatter and InferenceMode.is_active():
                 # Deferred to avoid circular import: inference_layers → TE → layers.
                 from .inference_layers import inference_reduce_scatter_to_sequence_parallel_region
 
+                # Passes the transposed view: the symmetric-memory paths copy it into their
+                # buffer in [s b h] layout directly, without a separate contiguous copy.
                 output = inference_reduce_scatter_to_sequence_parallel_region(
                     output_parallel, self.tp_group, self.config
                 )
             else:
                 output = reduce_scatter_to_sequence_parallel_region(
-                    output_parallel, group=self.tp_group
+                    output_parallel.contiguous(),
+                    group=self.tp_group,
+                    ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
                 )
         elif self.tp_group.size() > 1:
             # Reduce across all the model parallel GPUs.
-            output = reduce_from_tensor_model_parallel_region(output_parallel, group=self.tp_group)
+            output = reduce_from_tensor_model_parallel_region(
+                output_parallel,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
+            )
         else:
             output = output_parallel
         return output
@@ -556,13 +625,14 @@ def _linear_forward(
     )
     # Cross entropy transforms FP32 logits in place. Have TE write through a 2-D view of
     # the final-shaped allocation, then return the owning tensor rather than that view.
+    # cuBLASLt reads the bias in the output dtype, and TE >= 2.21 rejects any other bias dtype.
     te_general_gemm(
         weight,
         input_2d,
         out_dtype=output_dtype,
         layout="TN",
         out=output.view(-1, weight.size(0)),
-        bias=bias,
+        bias=None if bias is None else bias.to(output_dtype),
     )
     return output
 
@@ -836,35 +906,8 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                         )
 
             if hasattr(weight, "grad_added_to_main_grad"):
-                # When overlap_grad_reduce is True, need to ensure that backward hooks
-                # are all run on the main backprop thread to prevent deadlocks. Setup
-                # dummy grad_weight tensor to prevent backward hooks from being run
-                # in a background thread.
-                if getattr(weight, "zero_out_wgrad", False):
-                    if HAVE_TE:
-                        # get_dummy_wgrad function in TE enables reuse of single dummy wgrad buffer
-                        # across different layers/microbatches. The function accepts shape as list.
-                        grad_weight = get_dummy_wgrad(
-                            list(weight.main_grad.shape), input.dtype, zero=True
-                        )
-                    else:
-                        grad_weight = torch.zeros(
-                            weight.main_grad.shape,
-                            dtype=input.dtype,
-                            device=torch.cuda.current_device(),
-                            requires_grad=False,
-                        )
-                else:
-                    if HAVE_TE:
-                        grad_weight = get_dummy_wgrad(list(weight.main_grad.shape), input.dtype)
-                    else:
-                        grad_weight = torch.empty(
-                            weight.main_grad.shape,
-                            dtype=input.dtype,
-                            device=torch.cuda.current_device(),
-                            requires_grad=False,
-                        )
                 weight.grad_added_to_main_grad = True
+                grad_weight = None
             else:
                 grad_weight = None
         elif ctx.gtp_remat_size > 1 and sharded_weight.main_grad.dtype != total_input.dtype:
@@ -1039,6 +1082,8 @@ def linear_with_grad_accumulation_and_async_allreduce(
                 )
                 linear_with_grad_accumulation_and_async_allreduce.warned = True
 
+    if gtp_remat_size > 1 and weight.requires_grad:
+        weight.record_wgrad_forward()
     return LinearWithGradAccumulationAndAsyncCommunication.apply(*args)
 
 
@@ -1297,6 +1342,7 @@ class ColumnParallelLinear(torch.nn.Module):
         weight: Optional[torch.Tensor] = None,
         runtime_gather_output: Optional[bool] = None,
         inference_tp_ag_barrier: bool = False,
+        output_dtype: Optional[torch.dtype] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Forward of ColumnParallelLinear
 
@@ -1313,6 +1359,8 @@ class ColumnParallelLinear(torch.nn.Module):
                 can copy-out the previous AG output. For more information, refer to
                 ``barrier_before`` in ``multimem_all_gather``
                 (``megatron.core.inference.communication.torch_symm_triton.collectives``).
+            output_dtype (torch.dtype, optional): GEMM output dtype for this call.
+                Default None means the `output_dtype` arg in the constructor will be used.
 
         Returns:
             - output
@@ -1387,7 +1435,7 @@ class ColumnParallelLinear(torch.nn.Module):
             ),
             tp_group=self.tp_group,
             gtp_remat_size=self.gtp_remat_size,
-            output_dtype=self.output_dtype,
+            output_dtype=self.output_dtype if output_dtype is None else output_dtype,
         )
 
         gather_output = self.gather_output
@@ -1701,10 +1749,16 @@ class RowParallelLinear(torch.nn.Module):
             output_ = output_parallel
         elif self.sequence_parallel:
             output_ = reduce_scatter_to_sequence_parallel_region(
-                output_parallel, group=self.tp_group
+                output_parallel,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
             )
         else:
-            output_ = reduce_from_tensor_model_parallel_region(output_parallel, group=self.tp_group)
+            output_ = reduce_from_tensor_model_parallel_region(
+                output_parallel,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
+            )
         if not self.skip_bias_add:
             output = (output_ + self.bias) if self.bias is not None else output_
             output_bias = None

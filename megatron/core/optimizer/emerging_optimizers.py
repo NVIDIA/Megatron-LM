@@ -25,7 +25,14 @@ from megatron.core.utils import (
     log_single_rank,
 )
 
-from .optimizer_config import ParamKey, ParamPredicate
+from ..transformer.qkv_layout import QKVLayout
+from .optimizer_config import (
+    OptimizerConfig,
+    ParamKey,
+    ParamPredicate,
+    muon_effective_dense_mode,
+    muon_effective_expert_tp_mode,
+)
 
 try:
     from emerging_optimizers import registry
@@ -34,11 +41,15 @@ try:
         OrthogonalizedOptimizer,
         get_muon_scale_factor,
     )
+    from emerging_optimizers.orthogonalized_optimizers.muon import Muon
     from emerging_optimizers.orthogonalized_optimizers.muon_utils import NSCoeffT, newton_schulz_tp
 
     # It is necessary to import optimizers for the registry to work.
+    # isort: split
+    from emerging_optimizers.legacy_soap import SOAP  # pylint: disable=unused-import
     from emerging_optimizers.scalar_optimizers import Lion  # pylint: disable=unused-import
-    from emerging_optimizers.soap import SOAP  # pylint: disable=unused-import
+
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.muon import FsdpMuon
 
     HAVE_EMERGING_OPTIMIZERS = True
 except ImportError:
@@ -54,8 +65,12 @@ logger = logging.getLogger(__name__)
 # ".dev0" so pre-release builds of that line are accepted too, matching how the TE minimums
 # elsewhere in the tree are written.
 _SYRK_MIN_EO_VERSION = "0.4.0.dev0"
-# newton_schulz() accepts batched (3-D) input from this release onward.
+# newton_schulz() accepts a batched (3-D) input from this release on (PR #170); 0.2.0 fails
+# inside torch.addmm ("mat1 must be a matrix") on the first step.
 _BATCHED_NS_MIN_EO_VERSION = "0.3.0"
+# newton_schulz() dispatches 3-D inputs to the batched SYRK step (batched_tsyrk_ex, PR #276)
+# from this release on; older releases raise TypeError on a 3-D input with use_syrk.
+_BATCHED_SYRK_MIN_EO_VERSION = "0.5.0a0"
 
 
 def get_supported_coefficient_types() -> tuple[str, ...]:
@@ -125,20 +140,44 @@ class EmergingOptimizerEntry:
     )
 
 
-def _create_emerging_optimizer(config, param_groups, eopt_name, model_chunks, pg_collection):
-    """Instantiate an emerging optimizer and return it with its init_state_fn."""
+def _create_emerging_optimizer(
+    config, param_groups, eopt_name, model_chunks, pg_collection, *, is_expert_bucket: bool = False
+):
+    """Instantiate an emerging optimizer and return it with its init_state_fn.
+
+    ``is_expert_bucket`` marks the expert bucket of a hybrid dense/expert Muon configuration (see
+    ``_get_megatron_emerging_optimizer``). Only the ``muon`` entry produces such buckets, and
+    its builders take the flag so the bucket gets the class, mode and process-group axes of
+    the expert weight family. Every other bucket goes through the entry's registered
+    builders unchanged.
+    """
     entry = _EMERGING_OPTIMIZERS[eopt_name]
-    if entry.config_to_kwargs is not None:
-        eopt_kwargs = entry.config_to_kwargs(config, model_chunks, pg_collection)
-    else:
-        eopt_kwargs = _default_adam_based_eopt_config_to_kwargs(
-            eopt_name, config, model_chunks, pg_collection
+    if is_expert_bucket and eopt_name == 'muon':
+        eopt_kwargs = _muon_registry_config_to_kwargs(
+            config, model_chunks, pg_collection, is_expert_bucket=True
         )
-    optimizer_cls = (
-        entry.config_to_cls(config) if entry.config_to_cls is not None else entry.optimizer_cls
-    )
+        optimizer_cls = _muon_config_to_cls(config, is_expert_bucket=True)
+    else:
+        if entry.config_to_kwargs is not None:
+            eopt_kwargs = entry.config_to_kwargs(config, model_chunks, pg_collection)
+        else:
+            eopt_kwargs = _default_adam_based_eopt_config_to_kwargs(
+                eopt_name, config, model_chunks, pg_collection
+            )
+        optimizer_cls = (
+            entry.config_to_cls(config) if entry.config_to_cls is not None else entry.optimizer_cls
+        )
     optimizer = optimizer_cls(param_groups, **eopt_kwargs)
     return optimizer, entry.init_state_fn
+
+
+def _create_fsdp_emerging_optimizer(
+    config: OptimizerConfig, param_groups: list[dict[str, Any]]
+) -> torch.optim.Optimizer:
+    """Build FsdpMuon."""
+    kwargs = _kwargs_from_config(Muon, "muon", config)
+    kwargs["weight_decay_method"] = "decoupled" if config.decoupled_weight_decay else "l2"
+    return FsdpMuon(param_groups, **kwargs)
 
 
 # ===========================================================================
@@ -173,10 +212,6 @@ def _get_qkv_split_shapes(
         sequence in per-head mode. ``logical_split_shapes`` always contains the selected
         boundaries across the entire logical weight before sharding and padding.
     """
-    # Keep attention imports out of optimizer module initialization: optimizer is itself imported
-    # while megatron.core is being initialized, whereas this helper runs after model construction.
-    from megatron.core.transformer.attention import QKVLayout
-
     layout = (
         model_cfg
         if isinstance(model_cfg, QKVLayout)
@@ -296,7 +331,6 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         weight_decay: float = 0.01,
         use_decoupled_weight_decay: bool = True,
         split_qkv: bool = False,
-        split_qkv_per_head: bool = False,
         is_qkv_fn: Callable[[torch.Tensor], bool] | None = None,
         qkv_split_shapes: list[int] | None = None,
         fp32_matmul_prec: str = "medium",
@@ -307,7 +341,10 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         pg_collection: ProcessGroupCollection | None = None,
         tp_mode: Literal["blockwise", "duplicated", "distributed", "auto"] = "duplicated",
         use_syrk: bool = False,
+        split_qkv_per_head: bool = False,
     ) -> None:
+        if split_qkv_per_head and not split_qkv:
+            raise ValueError("split_qkv_per_head requires split_qkv=True")
         if num_ns_steps < 1:
             raise ValueError(f"num_ns_steps must be at least 1, got {num_ns_steps}")
         if use_syrk and not is_emerging_optimizers_min_version(_SYRK_MIN_EO_VERSION):
@@ -316,8 +353,6 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 f"{get_emerging_optimizers_version()} is installed. Upgrade "
                 "emerging_optimizers or drop --muon-use-syrk."
             )
-        if split_qkv_per_head and not split_qkv:
-            raise ValueError("split_qkv_per_head requires split_qkv=True")
 
         def scaled_orthogonalize_fn(
             grad: torch.Tensor,
@@ -513,8 +548,14 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                         f"{get_emerging_optimizers_version()} is installed. Upgrade "
                         "emerging-optimizers or disable --muon-split-qkv-per-head."
                     )
-                head_rows = split_shapes[0]
-                return orthogonalize_fn(grad.view(len(split_shapes), head_rows, -1)).view_as(grad)
+                if not self.use_syrk or is_emerging_optimizers_min_version(
+                    _BATCHED_SYRK_MIN_EO_VERSION
+                ):
+                    head_rows = split_shapes[0]
+                    return orthogonalize_fn(grad.view(len(split_shapes), head_rows, -1)).view_as(
+                        grad
+                    )
+                # Older SYRK implementations accept only matrices; preserve their 2D path.
             return torch.cat(
                 [orthogonalize_fn(head) for head in torch.split(grad, split_shapes, dim=0)], dim=0
             )
@@ -889,7 +930,6 @@ class TensorParallelAdaptiveMuon(TensorParallelMuon, AdaptiveMuon):
         weight_decay: float = 0.01,
         use_decoupled_weight_decay: bool = True,
         split_qkv: bool = False,
-        split_qkv_per_head: bool = False,
         is_qkv_fn: Callable[[torch.Tensor], bool] | None = None,
         qkv_split_shapes: list[int] | None = None,
         fp32_matmul_prec: str = "medium",
@@ -900,6 +940,7 @@ class TensorParallelAdaptiveMuon(TensorParallelMuon, AdaptiveMuon):
         pg_collection: ProcessGroupCollection | None = None,
         tp_mode: Literal["blockwise", "duplicated", "distributed", "auto"] = "duplicated",
         use_syrk: bool = False,
+        split_qkv_per_head: bool = False,
         moment2_method: Literal["adamuon", "normuon"] = "adamuon",
         beta2: float = 0.95,
         eps: float = 1e-8,
@@ -960,13 +1001,28 @@ def _kwargs_from_config(optimizer_cls: type, prefix: str, config) -> Dict[str, A
     return kwargs
 
 
-def _muon_config_to_cls(config) -> type:
+def _muon_bucket_tp_mode(config, is_expert_bucket: bool) -> str:
+    """NS mode of one Muon bucket: ``muon_tp_mode`` for the dense bucket, the effective expert
+    mode (:func:`muon_effective_expert_tp_mode`) for the expert bucket.
+
+    The bucket flag is the single input every ``muon`` builder keys on, so class, kwargs and
+    process-group axes cannot disagree.
+    """
+    if is_expert_bucket:
+        return muon_effective_expert_tp_mode(config)
+    return muon_effective_dense_mode(config)
+
+
+def _muon_config_to_cls(config, is_expert_bucket: bool = False) -> type:
     """The ``muon`` registry entry's class.
 
-    ``LayerShardedMuon`` when ``muon_tp_mode == 'layer_sharded'`` (a registry-level class
-    selector, not a TensorParallelMuon runtime mode), ``TensorParallelMuon`` otherwise.
+    ``LayerShardedMuon`` when the bucket's mode is ``'layer_sharded'`` (a registry-level class
+    selector, not a TensorParallelMuon runtime mode), ``TensorParallelMuon`` otherwise. The
+    registry calls this without ``is_expert_bucket``, which is the dense bucket and thus the
+    non-hybrid behavior; the expert bucket of a hybrid configuration passes
+    ``is_expert_bucket=True``.
     """
-    if getattr(config, 'muon_tp_mode', 'duplicated') == 'layer_sharded':
+    if _muon_bucket_tp_mode(config, is_expert_bucket) == 'layer_sharded':
         from megatron.core.optimizer.layer_sharded_muon import LayerShardedMuon
 
         return LayerShardedMuon
@@ -989,25 +1045,48 @@ def _muon_config_to_kwargs(config, model_chunks, pg_collection) -> dict[str, Any
     return kwargs
 
 
-def _muon_registry_config_to_kwargs(config, model_chunks, pg_collection) -> Dict[str, Any]:
+def _muon_registry_config_to_kwargs(
+    config, model_chunks, pg_collection, *, is_expert_bucket: bool = False
+) -> dict[str, Any]:
     """``config_to_kwargs`` for the ``muon`` registry entry.
 
     TensorParallelMuon kwargs, plus LayerShardedMuon's own when
     :func:`_muon_config_to_cls` selects it (the same helper the entry's
     ``config_to_cls`` uses, so class and kwargs cannot disagree).
+
+    ``is_expert_bucket`` selects the expert bucket of a hybrid dense/expert configuration
+    (:func:`_create_emerging_optimizer`): its mode is the effective expert mode and its
+    LayerShardedMuon defaults to the expert (expt_gtp_remat, expt_tp) axes. The registry
+    itself calls this with the default, i.e. for the dense bucket.
     """
     kwargs = _muon_config_to_kwargs(config, model_chunks, pg_collection)
-    cls = _muon_config_to_cls(config)
+    cls = _muon_config_to_cls(config, is_expert_bucket)
     if cls is TensorParallelMuon:
+        if is_expert_bucket:
+            # The reflective builder read config.muon_tp_mode; the expert bucket runs its own.
+            kwargs["tp_mode"] = _muon_bucket_tp_mode(config, is_expert_bucket)
         return kwargs
-    # LayerShardedMuon: its own muon-prefixed kwargs (ns_batch_size, concurrent_groups, ...).
     kwargs.update(_kwargs_from_config(cls, "muon", config))
+    # Layer sharding routes whole matrices to NS homes and implements no QKV split. An expert
+    # bucket owns no QKV: the per-head flag belongs to the dense bucket and is dropped here.
+    if kwargs.pop("split_qkv_per_head", False) and not is_expert_bucket:
+        raise ValueError("muon_tp_mode='layer_sharded' does not implement per-head split-QKV.")
     # 'layer_sharded' selected the class; it is not a TensorParallelMuon mode, so the
     # delegated (empty-homes fallback) path runs the bitwise reference mode instead.
     kwargs["tp_mode"] = "duplicated"
-    # No config attr for these: the (gtp_remat, tp) axes come from the collection.
-    kwargs["gtp_remat_group"] = getattr(pg_collection, "gtp_remat", None)
-    kwargs["tp_group"] = getattr(pg_collection, "tp", None)
+    # No config attr for these: the axes come from the collection. An expert bucket defaults
+    # to the expert axes; per-group NS-home wiring (_wire_layer_sharding_ns_homes) assigns
+    # domains group by group regardless, this keeps the fallback consistent.
+    if is_expert_bucket:
+        kwargs["gtp_remat_group"] = getattr(pg_collection, "expt_gtp_remat", None)
+        kwargs["tp_group"] = getattr(pg_collection, "expt_tp", None)
+        # Expert weights own no QKV, so there is nothing to split; but muon_split_qkv is one
+        # global flag that the dense bucket may keep on, and LayerShardedMuon's constructor
+        # rejects split_qkv=True. Pass False so the expert bucket is not refused for it.
+        kwargs["split_qkv"] = False
+    else:
+        kwargs["gtp_remat_group"] = getattr(pg_collection, "gtp_remat", None)
+        kwargs["tp_group"] = getattr(pg_collection, "tp", None)
     return kwargs
 
 
@@ -1022,8 +1101,11 @@ def _default_adam_based_eopt_config_to_kwargs(
     eopt_name, config, model_chunks, pg_collection
 ) -> Dict[str, Any]:
     """Convert OptimizerConfig to default emerging optimizer constructor kwargs."""
-    kwargs = _kwargs_from_config(registry.get_optimizer_cls(eopt_name), eopt_name, config)
-    kwargs["betas"] = (config.adam_beta1, config.adam_beta2)
+    optimizer_cls = registry.get_optimizer_cls(eopt_name)
+    kwargs = _kwargs_from_config(optimizer_cls, eopt_name, config)
+    sig = inspect.signature(optimizer_cls.__init__)
+    if "betas" in sig.parameters:
+        kwargs["betas"] = (config.adam_beta1, config.adam_beta2)
     return kwargs
 
 

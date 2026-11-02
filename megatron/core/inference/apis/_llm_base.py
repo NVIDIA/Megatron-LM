@@ -18,7 +18,7 @@ from typing import Any, Coroutine, List, Optional, Tuple, Type, Union
 import torch.distributed as dist
 
 from megatron.core.inference.config import InferenceConfig
-from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
+from megatron.core.inference.engine_factory import build_dynamic_inference_engine
 from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngine, EngineState
 from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.inference.model_inference_wrappers.abstract_model_inference_wrapper import (
@@ -28,9 +28,6 @@ from megatron.core.inference.model_inference_wrappers.gpt.gpt_inference_wrapper 
     GPTInferenceWrapper,
 )
 from megatron.core.inference.sampling_params import SamplingParams
-from megatron.core.inference.text_generation_controllers.text_generation_controller import (
-    TextGenerationController,
-)
 
 
 class _EventLoopManager:
@@ -182,7 +179,18 @@ class _CoordinatorRuntime:
 
             # deserialize=True returns DynamicInferenceRequest objects from
             # add_request futures, matching the high-level API contract.
-            client = InferenceClient(coord_addr, deserialize=True)
+            client = InferenceClient(
+                coord_addr,
+                deserialize=True,
+                block_size_tokens=(
+                    self._engine.context.block_size_tokens
+                    if self._engine.context.enable_prefix_caching
+                    else None
+                ),
+                prefix_caching_coordinator_policy=(
+                    self._engine.context.config.prefix_caching_coordinator_policy
+                ),
+            )
             client.start(loop=loop)
             self._client = client
 
@@ -201,7 +209,6 @@ class _CoordinatorRuntime:
         # Happy path: client open -> graceful protocol shutdown.
         if self._client is not None:
             try:
-                self._client.shutdown_coordinator()
                 self._client.stop()
             finally:
                 self._client = None
@@ -253,6 +260,13 @@ class _MegatronLLMBase:
 
     ``model`` must be in eval mode before construction; this class does not
     modify the model state.
+
+    An ``inference_config`` with ``start_suspended=True`` builds the engine in
+    the ``SUSPENDED`` state (coordinator mode only): ``serve()`` and request
+    submission work immediately, but nothing runs until ``resume()`` and then
+    ``unpause()``. The first ``resume()`` captures the CUDA graphs, so it must
+    occur after the weights are in place; the inference-state buffers are
+    allocated at construction and follow ``kv_cache_management_mode``.
     """
 
     def __init__(
@@ -266,8 +280,16 @@ class _MegatronLLMBase:
         coordinator_port: Optional[int] = None,
         inference_wrapper_cls: Type[AbstractModelInferenceWrapper] = GPTInferenceWrapper,
     ) -> None:
+        if inference_config is None:
+            inference_config = InferenceConfig()
+        disaggregated = inference_config.disaggregation_shards is not None
+
         if (coordinator_host is not None or coordinator_port is not None) and not use_coordinator:
             raise ValueError("coordinator_host/port require use_coordinator=True")
+        if disaggregated and not use_coordinator:
+            raise ValueError("disaggregated inference requires use_coordinator=True")
+        if inference_config.start_suspended and not use_coordinator:
+            raise ValueError("start_suspended requires use_coordinator=True")
 
         if not use_coordinator:
             from megatron.core import parallel_state
@@ -279,14 +301,14 @@ class _MegatronLLMBase:
                     f"(got EP={ep_size}). Use coordinator mode to handle EP routing."
                 )
 
-        if inference_config is None:
-            inference_config = InferenceConfig()
-
-        # Build the engine pipeline. Mirrors examples/inference/gpt/gpt_dynamic_inference.py.
-        context = DynamicInferenceContext(model.config, inference_config)
-        wrapper = inference_wrapper_cls(model, context)
-        controller = TextGenerationController(inference_wrapped_model=wrapper, tokenizer=tokenizer)
-        engine = DynamicInferenceEngine(controller=controller, context=context)
+        engine = build_dynamic_inference_engine(
+            model=model,
+            tokenizer=tokenizer,
+            inference_config=inference_config,
+            inference_wrapper_cls=inference_wrapper_cls,
+        )
+        context = engine.context
+        controller = engine.controller
 
         if use_coordinator:
             is_primary_rank = dist.get_rank() == 0
@@ -508,13 +530,24 @@ class _MegatronLLMBase:
             # coroutine runs on that same loop, so ``asyncio.gather`` over the
             # returned futures is safe.
             assert self._coord_runtime is not None and self._coord_runtime.client is not None
-            futures = [
-                self._coord_runtime.client.add_request(
-                    p, sp, multi_modal_data=sample_multi_modal_data
-                )
-                for p, sample_multi_modal_data in zip(prompts, multi_modal_data_list, strict=True)
-            ]
-            return list(await asyncio.gather(*futures))
+            from megatron.core.inference.inference_client import abort_requests
+
+            request_ids = []
+            futures = []
+            try:
+                for p, sample_multi_modal_data in zip(prompts, multi_modal_data_list, strict=True):
+                    request_id, future = self._coord_runtime.client.add_request_with_id(
+                        p, sp, multi_modal_data=sample_multi_modal_data
+                    )
+                    request_ids.append(request_id)
+                    futures.append(future)
+                return list(await asyncio.gather(*futures))
+            except BaseException:
+                # Cancellation and one failed batch member must not strand any
+                # sibling in the remote scheduler. abort_requests logs a failed
+                # abort send instead of raising, which preserves the original error.
+                abort_requests(self._coord_runtime.client, request_ids, "batch generation stopped")
+                raise
         if any(multi_modal_data_list):
             raise ValueError("multi_modal_data is only supported with use_coordinator=True.")
         # TODO: replace with an upstream ``engine.async_generate`` so direct-mode

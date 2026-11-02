@@ -1,6 +1,7 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import gc
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -11,15 +12,23 @@ from megatron.core import config
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+from megatron.core.tensor_parallel.random import (
+    _mark_checkpoint_without_output_tensor,
+    is_checkpoint_without_output_tensor,
+)
+from megatron.core.transformer.moe import paged_stash as paged_stash_module
 from megatron.core.transformer.moe.fused_a2a import is_nccl_ep_bootstrapped, reset_hybrid_ep_buffer
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.moe_utils import get_align_size_for_quantization
 from megatron.core.transformer.moe.ops.paged_stash import GLOBAL_BLOCK_SIZE, GLOBAL_MAX_BLOCKS
 from megatron.core.transformer.moe.paged_stash import (
+    SCALE_INV_BLOCK_SIZE,
     PagedStashBuffer,
     PagedStashManager,
     PagedTensor,
+    _page_copy_launch,
     _stash_buffer_dtype,
+    _use_page_copy,
     check_paged_stash_overflow,
     paged_stash_init_chunk_handler,
     paged_stash_reset,
@@ -47,6 +56,55 @@ def reset_paged_stash_manager():
     """The manager's state machine never returns to 'begin' on its own."""
     yield
     PagedStashManager.STASH_MGR = None
+
+
+@pytest.mark.parametrize("eager", [False, True])
+def test_nccl_ep_dispatch_ignores_stale_zero_copy_buffers(monkeypatch, eager):
+    """A prior zero-copy dispatcher must not lend its receive buffer to ordinary dispatch."""
+    from megatron.core.transformer.moe import token_dispatcher
+
+    manager = token_dispatcher._NCCLEPManager.__new__(token_dispatcher._NCCLEPManager)
+    manager.router_topk = 2
+    manager._max_tokens_per_rank = 64
+    manager._recv_capacity = None if eager else 32
+    manager.hidden_dim = 8
+    manager.num_local_experts = 2
+    manager.alignment = 0
+    manager.dispatch_fwd_quant_recipe = None
+    manager.combine_bwd_quant_recipe = None
+    manager._zc_quant = False
+    manager.eager = eager
+    manager.token_indices = torch.zeros(4, 2, dtype=torch.int64)
+    manager.token_probs = torch.full((4, 2), 0.5)
+    manager.over_budget = torch.tensor(False)
+    manager.required_recv = torch.tensor(0, dtype=torch.int64)
+    monkeypatch.setattr(manager, "_ensure_bootstrap", lambda: None)
+
+    # Deliberately use a different capacity, as when switching models or dispatch modes.
+    stale_weights = torch.ones(128)
+    monkeypatch.setattr(token_dispatcher._NCCLEPManager, "_zc_recv_topk_weights_buf", stale_weights)
+
+    class Buffer:
+        total_recv_tokens = torch.tensor(4, dtype=torch.int64)
+
+    monkeypatch.setattr(token_dispatcher, "new_nccl_ep_buffer", lambda **kwargs: Buffer())
+
+    def dispatch(buffer, tokens, indices, weights, *, recv_tokens, recv_topk_weights):
+        if eager:
+            assert recv_tokens is None and recv_topk_weights is None
+        rows = 4 if eager else manager._recv_capacity
+        output = torch.zeros(rows, manager.hidden_dim)
+        probs = torch.zeros(rows) if recv_topk_weights is None else recv_topk_weights
+        # TE enforces one receive weight for each received-token slot.
+        assert probs.numel() == output.shape[0]
+        return output, torch.tensor([2, 2]), probs
+
+    monkeypatch.setattr(token_dispatcher, "nccl_ep_dispatch", dispatch)
+    output = manager.dispatch(torch.zeros(4, manager.hidden_dim))
+
+    assert manager.dispatched_probs.shape == (output.shape[0],)
+    assert token_dispatcher._NCCLEPManager._zc_recv_topk_weights_buf is stale_weights
+    assert torch.equal(stale_weights, torch.ones(128))
 
 
 def _global_tokens_per_expert_from_local_routing_map(routing_map: torch.Tensor) -> torch.Tensor:
@@ -77,6 +135,32 @@ def _pad_token_counts_to_align_size(
     return t + (-t % pad_multiple)
 
 
+@pytest.mark.parametrize("page_copy", ["omitted", None, True, False])
+def test_yaml_config_page_copy_key(run_config, page_copy):
+    """YAML configs written before moe_paged_stash_page_copy existed still load, with
+    automatic kernel selection (None). A value in the config is kept."""
+    from argparse import ArgumentParser, Namespace
+
+    from megatron.training import arguments
+    from megatron.training.yaml_arguments import core_transformer_config_from_yaml
+
+    parser = ArgumentParser()
+    arguments.add_megatron_arguments(parser)
+    args = parser.parse_args([])
+    args.params_dtype = torch.float32
+    language_model = vars(TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4))
+    del language_model["moe_paged_stash_page_copy"]
+    if page_copy != "omitted":
+        language_model["moe_paged_stash_page_copy"] = page_copy
+    args.language_model = Namespace(**language_model)
+    args.language_model.activation_func = "gelu"
+    args.language_model.embedding_init_method = "xavier_uniform"
+    args.model_parallel = Namespace()
+    config = core_transformer_config_from_yaml(args)
+    expected = None if page_copy == "omitted" else page_copy
+    assert config.moe_paged_stash_page_copy is expected
+
+
 class TestStashBufferDtype:
     def test_native_dtypes_are_kept(self):
         for dtype in (torch.bfloat16, torch.float32, torch.int64, torch.bool):
@@ -100,7 +184,11 @@ def test_paged_stash_copy_device_sizes(monkeypatch, capability, with_config):
     manager = SimpleNamespace(iteration=0, status="begin")
     monkeypatch.setattr(PagedStashManager, "get_instance", lambda: manager)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
-    stash_config = SimpleNamespace(moe_paged_stash_page_size=64) if with_config else None
+    stash_config = (
+        SimpleNamespace(moe_paged_stash_page_size=64, moe_paged_stash_page_copy=False)
+        if with_config
+        else None
+    )
     paged_stash_reset(config=stash_config)
     expected = (4096, 8192) if capability == (10, 7) else (1024, 2048)
     assert (manager.copy_block_size, manager.copy_max_blocks) == expected
@@ -130,8 +218,9 @@ class TestPagedTensorRoundTrip:
     @pytest.mark.parametrize("hidden_size", [64, 1000, 7168])
     # With more rows than programs, each program loops over several rows.
     @pytest.mark.parametrize("more_rows_than_programs", [False, True])
+    @pytest.mark.parametrize("page_copy", [False, True])
     def test_round_trip_is_bit_exact(
-        self, block_size, max_blocks, dtype, hidden_size, more_rows_than_programs
+        self, block_size, max_blocks, dtype, hidden_size, more_rows_than_programs, page_copy
     ):
         device = torch.device("cuda")
         page_size = 64
@@ -156,13 +245,247 @@ class TestPagedTensorRoundTrip:
             page_size=page_size,
         )
 
-        paged.offload_to_stash(stash, block_size=block_size, max_blocks=max_blocks)
+        paged.offload_to_stash(
+            stash, block_size=block_size, max_blocks=max_blocks, page_copy=page_copy
+        )
         paged._tensor = torch.zeros_like(src)
-        paged.reload_from_stash(stash, block_size=block_size, max_blocks=max_blocks)
+        paged.reload_from_stash(
+            stash, block_size=block_size, max_blocks=max_blocks, page_copy=page_copy
+        )
         torch.cuda.synchronize()
 
         assert overflow.item() == 0
         assert torch.equal(paged._tensor[:num_tokens], src[:num_tokens])
+
+
+_STASH_PAGE_SIZE = 64
+
+
+def _make_stash_buffer(dtype, hidden_size, cuda_rows, host_rows=0):
+    device = torch.device("cuda")
+    overflow = torch.zeros(1, dtype=torch.int64, device=device)
+    host_spill = torch.zeros(1, dtype=torch.int64, device=device)
+    stash = PagedStashBuffer(
+        cuda_rows,
+        hidden_size,
+        _STASH_PAGE_SIZE,
+        device,
+        overflow,
+        host_spill,
+        dtype,
+        num_tokens_host=host_rows,
+    )
+    stash.cuda_buffer.zero_()
+    if stash.host_buffer is not None:
+        stash.host_buffer.zero_()
+    # Start from a rotated free list so page ids are not the identity.
+    stash.free_list_cuda.copy_(torch.roll(stash.free_list_cuda, 3 % stash.num_cuda_pages))
+    return stash
+
+
+def _stash_and_reload(
+    page_copy, dtype, hidden_size, columnwise, num_tokens_list, cuda_rows, host_rows, seed
+):
+    """Stash a sequence of tensors, then reload them in order; return all observable state."""
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(seed)
+    max_num_tokens = 8192
+    div = SCALE_INV_BLOCK_SIZE if columnwise else 1
+    rows = max_num_tokens // div
+    stash = _make_stash_buffer(dtype, hidden_size, cuda_rows, host_rows)
+    inputs, paged = [], []
+    for num_tokens in num_tokens_list:
+        if dtype == torch.uint8:
+            src = torch.randint(
+                0, 256, (rows, hidden_size), dtype=dtype, device=device, generator=generator
+            )
+        else:
+            src = torch.randn(rows, hidden_size, device=device, generator=generator).to(dtype)
+        inputs.append(src.clone())
+        tensor = PagedTensor(
+            src.flatten(),
+            num_tokens_tensor=torch.tensor([num_tokens], dtype=torch.int64, device=device),
+            original_shape=[rows, hidden_size],
+            is_columnwise_scale_inv=columnwise,
+            max_num_tokens=max_num_tokens,
+            hidden_size=hidden_size,
+            page_size=_STASH_PAGE_SIZE,
+        )
+        tensor.offload_to_stash(stash, block_size=4096, max_blocks=8192, page_copy=page_copy)
+        paged.append(tensor)
+    torch.cuda.synchronize()
+    state = {
+        "cuda_buffer": stash.cuda_buffer.clone(),
+        "host_buffer": None if stash.host_buffer is None else stash.host_buffer.clone(),
+        "head": stash.free_list_head.clone(),
+        "overflow": stash.overflow.clone(),
+        "host_spill": stash.host_spill.clone(),
+        "spilled": [t.spilled_to_host.clone() for t in paged],
+    }
+    if stash.overflow.item() == 0:
+        # Only the slots of the stashed pages are defined.
+        state["records"] = [
+            t.page_record[: (n // div + _STASH_PAGE_SIZE - 1) // _STASH_PAGE_SIZE].clone()
+            for t, n in zip(paged, num_tokens_list)
+        ]
+    outputs = []
+    for tensor in paged:
+        tensor._tensor = torch.zeros(rows, hidden_size, dtype=dtype, device=device)
+        tensor.reload_from_stash(stash, block_size=4096, max_blocks=8192, page_copy=page_copy)
+        outputs.append(tensor._tensor)
+    torch.cuda.synchronize()
+    state.update(
+        tail=stash.free_list_tail.clone(),
+        free_cuda=stash.free_list_cuda.clone(),
+        free_host=stash.free_list_host.clone(),
+        outputs=outputs,
+    )
+    return state, inputs
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+class TestPagedStashPageCopy:
+    """The page-contiguous kernels replay the row kernels bit-exactly."""
+
+    @pytest.mark.parametrize(
+        "dtype,hidden_size,columnwise",
+        [
+            (torch.uint8, 3584, False),
+            (torch.uint8, 14336, True),
+            (torch.bfloat16, 4096, False),
+            (torch.float32, 1, False),
+            (torch.uint8, 1000, False),
+            (torch.uint8, 4096, True),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "num_tokens_list", [[0, 64, 4096], [1, 63, 65, 8192], [7777, 128, 3000]]
+    )
+    # Roomy CUDA buffer; spill to host; overflow.
+    @pytest.mark.parametrize("cuda_rows,host_rows", [(40000, 0), (9000, 20000), (5000, 0)])
+    def test_matches_row_kernels(
+        self, dtype, hidden_size, columnwise, num_tokens_list, cuda_rows, host_rows
+    ):
+        div = SCALE_INV_BLOCK_SIZE if columnwise else 1
+        num_tokens_list = [n - n % div for n in num_tokens_list]
+        cuda_rows = cuda_rows // div + _STASH_PAGE_SIZE
+        host_rows = host_rows // div + (_STASH_PAGE_SIZE if host_rows else 0)
+        args = (dtype, hidden_size, columnwise, num_tokens_list, cuda_rows, host_rows, 7)
+        ref, inputs = _stash_and_reload(False, *args)
+        out, _ = _stash_and_reload(True, *args)
+        out_again, _ = _stash_and_reload(True, *args)
+
+        assert ref.keys() == out.keys()
+        for state in (out, out_again):
+            for key, value in ref.items():
+                if isinstance(value, list):
+                    assert all(torch.equal(a, b) for a, b in zip(value, state[key])), key
+                elif value is None:
+                    assert state[key] is None, key
+                else:
+                    assert torch.equal(value, state[key]), key
+        if ref["overflow"].item() == 0:
+            for src, dst, n in zip(inputs, out["outputs"], num_tokens_list):
+                assert torch.equal(dst[: n // div], src[: n // div])
+
+    def test_launch_divides_page(self):
+        for page_size, hidden_size, element_size in [(64, 7168, 1), (48, 3, 4), (64, 1, 4)]:
+            chunk, grid = _page_copy_launch(page_size, hidden_size, element_size, 10000)
+            assert chunk & (chunk - 1) == 0
+            assert (page_size * hidden_size) % chunk == 0
+            assert chunk * element_size <= 16384
+            assert grid[0] >= 1
+
+
+# (element size, row width, page kernels selected when page_copy=None)
+_AUTO_SELECTION_CASES = [
+    (4, 1, True),  # router probs
+    (4, 8, True),
+    (1, 224, True),  # rowwise MXFP8 scales of hidden size 7168
+    (1, 2048, True),
+    (2, 1024, True),
+    (1, 3840, True),  # 4.3 rows per 16 KiB chunk
+    (2, 1792, True),
+    (1, 4096, False),  # 4 rows per chunk
+    (2, 2048, False),
+    (2, 7168, False),
+    (1, 7168, False),
+    (1, 1000, False),  # 512-byte chunk
+    (4, 250, False),
+]
+
+
+@pytest.mark.parametrize("element_size,hidden_size,expected", _AUTO_SELECTION_CASES)
+def test_page_copy_auto_selection(element_size, hidden_size, expected):
+    assert _use_page_copy(None, _STASH_PAGE_SIZE, hidden_size, element_size) is expected
+    # An explicit setting overrides the selection.
+    assert _use_page_copy(True, _STASH_PAGE_SIZE, hidden_size, element_size) is True
+    assert _use_page_copy(False, _STASH_PAGE_SIZE, hidden_size, element_size) is False
+
+
+class _KernelSpy:
+    """Counts the launches of a Triton kernel and forwards them."""
+
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self.launches = 0
+
+    def __getitem__(self, grid):
+        self.launches += 1
+        return self.kernel[grid]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "dtype,hidden_size,expect_page",
+    [
+        (torch.uint8, 3840, True),
+        (torch.uint8, 4096, False),
+        (torch.bfloat16, 1792, True),
+        (torch.bfloat16, 2048, False),
+        (torch.float32, 8, True),
+        (torch.uint8, 1000, False),
+    ],
+)
+def test_page_copy_auto_matches_both_paths(monkeypatch, dtype, hidden_size, expect_page):
+    """page_copy=None launches the selected kernels, and all three settings agree bit for bit."""
+    spies = {}
+    for name in (
+        "paged_stash_copy_kernel",
+        "paged_stash_pop_kernel",
+        "paged_stash_copy_page_kernel",
+        "paged_stash_pop_page_kernel",
+    ):
+        spies[name] = _KernelSpy(getattr(paged_stash_module, name))
+        monkeypatch.setattr(paged_stash_module, name, spies[name])
+    args = (dtype, hidden_size, False, [1, 4096, 2500], 40000, 0, 11)
+
+    auto, inputs = _stash_and_reload(None, *args)
+    page_launches = (
+        spies["paged_stash_copy_page_kernel"].launches,
+        spies["paged_stash_pop_page_kernel"].launches,
+    )
+    row_launches = (
+        spies["paged_stash_copy_kernel"].launches,
+        spies["paged_stash_pop_kernel"].launches,
+    )
+    if expect_page:
+        assert page_launches == (3, 3) and row_launches == (0, 0)
+    else:
+        assert page_launches == (0, 0) and row_launches == (3, 3)
+
+    for forced in (False, True):
+        ref, _ = _stash_and_reload(forced, *args)
+        assert ref.keys() == auto.keys()
+        for key, value in ref.items():
+            if isinstance(value, list):
+                assert all(torch.equal(a, b) for a, b in zip(value, auto[key])), key
+            elif value is None:
+                assert auto[key] is None, key
+            else:
+                assert torch.equal(value, auto[key]), key
+    for src, dst, n in zip(inputs, auto["outputs"], [1, 4096, 2500]):
+        assert torch.equal(dst[:n], src[:n])
 
 
 class MoEModelTestContainer:
@@ -199,6 +522,11 @@ class MoEModelTestContainer:
         )
         _set_random_seed(seed_=123, data_parallel_random_init=data_parallel_random_init)
         self.config = TransformerConfig(
+            params_dtype=test_dtype,
+            bf16=kwargs.get("bf16", False),
+            fp8_param=kwargs.get("fp8_param", False),
+            moe_megakernel_backend=kwargs.get("moe_megakernel_backend", None),
+            moe_single_grouped_weight=kwargs.get("moe_single_grouped_weight", False),
             tensor_model_parallel_size=tp_size,
             expert_model_parallel_size=ep_size,
             pipeline_model_parallel_size=pp_size,
@@ -231,6 +559,7 @@ class MoEModelTestContainer:
             moe_dispatch_fwd_dtype=kwargs.get("moe_dispatch_fwd_dtype", 'bf16'),
             moe_combine_bwd_dtype=kwargs.get("moe_combine_bwd_dtype", 'bf16'),
             moe_grouped_gemm=kwargs.get("moe_grouped_gemm", False),
+            moe_use_grouped_tensor=kwargs.get("moe_use_grouped_tensor", False),
             moe_paged_stash=kwargs.get("moe_paged_stash", False),
             moe_expert_rank_capacity_factor=kwargs.get("moe_expert_rank_capacity_factor", None),
             moe_router_padding_for_fp8=kwargs.get("moe_router_padding_for_fp8", True),
@@ -241,6 +570,10 @@ class MoEModelTestContainer:
             ),
             gated_linear_unit=kwargs.get("gated_linear_unit", False),
             activation_func=kwargs.get("activation_func", F.gelu),
+            bias_activation_fusion=kwargs.get("bias_activation_fusion", False),
+            activation_func_fp8_input_store=kwargs.get("activation_func_fp8_input_store", False),
+            recompute_granularity=kwargs.get("recompute_granularity", None),
+            recompute_modules=kwargs.get("recompute_modules", None),
             moe_router_force_biased=kwargs.get("moe_router_force_biased", None),
             # Shrinking the CUDA factor and zeroing the CPU one (no host-spill fallback) is how
             # a test forces a paged-stash overflow: the pool is provisioned once at the
@@ -315,6 +648,17 @@ def _te_grouped_mlp_op_fuser_environment_supported() -> bool:
     return is_te_min_version("2.14.0")
 
 
+def _te_grouped_tensor_environment_supported() -> bool:
+    """Return whether TE GroupedLinear exposes the device-initiated grouped-tensor API."""
+    if not HAVE_TE:
+        return False
+    try:
+        from transformer_engine.pytorch import GroupedLinear
+    except ImportError:
+        return False
+    return "use_grouped_tensor" in inspect.signature(GroupedLinear.__init__).parameters
+
+
 _TE_GROUPED_MLP_OP_FUSER_SKIP_REASON = (
     "TEGroupedMLP op fuser (tests use use_transformer_engine_op_fuser=True) requires TE>=2.14 "
     "with GroupedLinear/ScaledSwiGLU ops"
@@ -331,6 +675,101 @@ def _is_mxfp8_supported() -> bool:
 _MXFP8_SKIP_REASON = (
     "MXFP8 (tests configure fp8_recipe='mxfp8') requires compute capability >= 10.0 (Blackwell)"
 )
+
+
+def test_checkpoint_without_output_view_bypasses_paged_stash_save_hook():
+    tensor = torch.randn(2, 4, 4)
+    _mark_checkpoint_without_output_tensor(tensor)
+    # Match TE GroupedLinear's reshape + split path: both operations create new tensor objects
+    # that alias the CheckpointWithoutOutput-owned storage.
+    saved_view = tensor.reshape(8, 4).split(2)[0]
+
+    # The ownership check happens before the manager needs CUDA streams or capture state.
+    assert is_checkpoint_without_output_tensor(saved_view)
+    manager = object.__new__(PagedStashManager)
+    assert manager.on_save_for_backward(saved_view) is saved_view
+
+
+@pytest.mark.skipif(not _is_mxfp8_supported(), reason=_MXFP8_SKIP_REASON)
+@pytest.mark.skipif(
+    not _te_grouped_tensor_environment_supported(),
+    reason="Installed TE GroupedLinear does not expose use_grouped_tensor",
+)
+@pytest.mark.skipif(not is_hybrid_ep_available(), reason="Hybrid EP are not available")
+class TestPagedStashingGroupedTensor:
+    """Paged stashing with device-initiated GroupedLinear and no TE operation fuser."""
+
+    def teardown_method(self, method):
+        # The HybridEP buffer is a process global created on first use; leaving this class's
+        # 4-rank buffer behind makes the next hybridep test in the session dispatch into it.
+        reset_hybrid_ep_buffer()
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.internal
+    def test_forward_backward_without_op_fuser(self):
+        config.ENABLE_EXPERIMENTAL = True
+
+        container = MoEModelTestContainer(
+            tp_size=1,
+            ep_size=4,
+            pp_size=1,
+            num_moe_experts=8,
+            num_layers=4,
+            moe_router_topk=2,
+            moe_router_load_balancing_type="aux_loss",
+            moe_token_dispatcher_type="flex",
+            moe_permute_fusion=True,
+            hidden_size=1024,
+            moe_flex_dispatcher_backend="hybridep",
+            test_dtype=torch.bfloat16,
+            moe_grouped_gemm=True,
+            moe_use_grouped_tensor=True,
+            moe_paged_stash=True,
+            moe_expert_rank_capacity_factor=1.5,
+            moe_paged_stash_buffer_size_factor_cuda=2.0,
+            moe_paged_stash_buffer_size_factor_cpu=0.0,
+            use_transformer_engine_op_fuser=False,
+            moe_router_padding_for_quantization=True,
+            gated_linear_unit=True,
+            activation_func=F.silu,
+            bias_activation_fusion=True,
+            recompute_granularity="selective",
+            recompute_modules=["moe_act"],
+        )
+
+        assert container.config.use_transformer_engine_op_fuser is False
+        assert container.config.moe_use_grouped_tensor is True
+        assert container.config.recompute_modules == ["moe_act"]
+
+        hidden_states = torch.randn((1024, 1, container.config.hidden_size), dtype=torch.bfloat16)
+
+        # Capture the activation layout and token maxima.
+        paged_stash_reset(True, config=container.config)
+        paged_stash_init_chunk_handler(1, 0)
+        output_ref, hidden_states_grad_ref, _, _ = _forward_backward_all_layers(
+            container, hidden_states
+        )
+
+        stash_manager = PagedStashManager.get_instance()
+        assert (
+            stash_manager.max_tokens_across_vp_stages
+        ), "No dynamic GroupedLinear/activation tensors were captured for paged stashing"
+        assert any(
+            dtype == torch.bfloat16
+            for dtype, _hidden_size in stash_manager.max_tokens_across_vp_stages
+        ), "The fused activation's BF16 saved tensors were not captured for paged stashing"
+        container.zero_grad()
+
+        # Allocate the stash buffers from the capture and exercise the real stash/reload path.
+        paged_stash_reset(True, config=container.config)
+        paged_stash_init_chunk_handler(1, 0)
+        output, hidden_states_grad, _, _ = _forward_backward_all_layers(container, hidden_states)
+
+        overflow = check_paged_stash_overflow()
+        assert overflow.any().item() == 0
+        torch.testing.assert_close(output, output_ref, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(hidden_states_grad, hidden_states_grad_ref, atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.skipif(not _is_mxfp8_supported(), reason=_MXFP8_SKIP_REASON)
@@ -496,7 +935,19 @@ class TestPagedStashingOverBudget:
         # This does the stashing needed for the test.
         paged_stash_reset(True, config=container.config)
         paged_stash_init_chunk_handler(1, 0)
+        routing_maps = {}
+
+        def capture_routing_map(router, _args, output):
+            _probs, routing_map = output
+            routing_maps[router] = routing_map
+
+        handles = [
+            layer.router.register_forward_hook(capture_routing_map)
+            for layer in container.moe_layers
+        ]
         _forward_backward_all_layers(container, hidden_states)
+        for handle in handles:
+            handle.remove()
 
         overflow = check_paged_stash_overflow()
         num_layers = len(container.moe_layers)
@@ -506,8 +957,7 @@ class TestPagedStashingOverBudget:
 
         total_tokens = 0
         for layer_idx, layer in enumerate(container.moe_layers):
-            comm = getattr(layer.token_dispatcher, "_comm_manager", None)
-            routing_map = getattr(comm, "routing_map", None) if comm is not None else None
+            routing_map = routing_maps.get(layer.router)
             over_budget_tensor = (
                 layer.token_dispatcher.check_over_budget()
                 if hasattr(layer.token_dispatcher, "check_over_budget")
@@ -561,9 +1011,9 @@ class TestNcclEpPagedStashing:
 
     ncclep's CUDA-graph / paged-stash path requires moe_expert_rank_capacity_factor, which feeds
     the experts the full fixed-size recv buffer and is only valid with fp8/fp4 + the CuTe DSL
-    grouped GEMM (the container always configures mxfp8; NVTE_CUTEDSL_FUSED_GROUPED_MLP=1 must be
-    set in the environment). This mirrors TestPagedStashing: run the paged-stash path twice and
-    assert the two
+    grouped GEMM (the container always configures mxfp8; TE before 2.21 also needs
+    NVTE_CUTEDSL_FUSED_GROUPED_MLP=1 in the environment). This mirrors TestPagedStashing: run
+    the paged-stash path twice and assert the two
     passes agree (a determinism guard for the static ncclep path), plus no paged-stash overflow.
     """
 
@@ -808,7 +1258,8 @@ class TestNcclEpPagedStashing:
     @pytest.mark.internal
     @pytest.mark.parametrize("zero_copy", [False, True])
     @pytest.mark.parametrize("wire_dtype", ["bf16", "mxfp8"])
-    def test_forward_backward_4_layers(self, zero_copy, wire_dtype):
+    @pytest.mark.parametrize("megakernel_backend", [None, "te"])
+    def test_forward_backward_4_layers(self, zero_copy, wire_dtype, megakernel_backend):
         """Test paged stashing with 4 MoE layers on ncclep static shape: two passes match.
 
         zero_copy=True additionally exercises the ncclEP symm-mem zero-copy IO under paged stash.
@@ -819,7 +1270,13 @@ class TestNcclEpPagedStashing:
             pytest.skip("NCCL EP is not available")
         if zero_copy and not is_nccl_ep_zero_copy_available():
             pytest.skip("NCCL EP zero-copy TE API is not available")
-        if wire_dtype == "mxfp8" and not is_nccl_ep_fp8_dispatch_available():
+        if zero_copy and megakernel_backend == "te":
+            pytest.skip("The TE fused MoE op backend does not support zero-copy")
+        if (
+            megakernel_backend is None
+            and wire_dtype == "mxfp8"
+            and not is_nccl_ep_fp8_dispatch_available()
+        ):
             pytest.skip("NCCL EP MXFP8 wire needs EpBuffer quant-recipe support and MXFP8 hardware")
 
         config.ENABLE_EXPERIMENTAL = True
@@ -837,13 +1294,18 @@ class TestNcclEpPagedStashing:
             hidden_size=1024,
             moe_flex_dispatcher_backend="ncclep",
             test_dtype=torch.bfloat16,
+            bf16=megakernel_backend == "te",
+            fp8_param=megakernel_backend == "te" and wire_dtype == "mxfp8",
+            moe_megakernel_backend=megakernel_backend,
+            moe_single_grouped_weight=megakernel_backend == "te",
             moe_grouped_gemm=True,
             moe_use_legacy_grouped_gemm=False,
             moe_paged_stash=True,
             moe_expert_rank_capacity_factor=1.5,
             use_transformer_engine_op_fuser=True,
             moe_mlp_glu_interleave_size=32,
-            moe_router_padding_for_quantization=True,
+            moe_router_padding_for_quantization=megakernel_backend != "te",
+            moe_router_padding_for_fp8=megakernel_backend != "te",
             gated_linear_unit=True,
             activation_func=F.silu,
             moe_ncclep_zero_copy=zero_copy,
@@ -863,6 +1325,14 @@ class TestNcclEpPagedStashing:
         output_ref, hidden_states_grad_ref, routing_map_ref, tokens_per_expert_ref = (
             _forward_backward_all_layers(self.container, hidden_states)
         )
+        stash_manager = PagedStashManager.get_instance()
+        assert stash_manager.max_tokens_across_vp_stages
+        parameter_grads_ref = [
+            parameter.grad.clone()
+            for layer in self.container.moe_layers
+            for parameter in layer.parameters()
+            if parameter.grad is not None
+        ]
 
         self.container.zero_grad()
 
@@ -875,6 +1345,16 @@ class TestNcclEpPagedStashing:
 
         overflow = check_paged_stash_overflow()
         assert overflow.any().item() == 0
+        assert stash_manager.host_spill.any().item() == 1
+        parameter_grads = [
+            parameter.grad
+            for layer in self.container.moe_layers
+            for parameter in layer.parameters()
+            if parameter.grad is not None
+        ]
+        assert len(parameter_grads) == len(parameter_grads_ref)
+        for actual, expected in zip(parameter_grads, parameter_grads_ref):
+            torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
 
         assert torch.allclose(
             output, output_ref, atol=1e-4, rtol=1e-4
