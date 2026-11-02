@@ -18,6 +18,8 @@ from megatron.core import parallel_state
 from megatron.core.inference.config import KVCacheManagementMode, PrefixCachingEvictionPolicy
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
 from megatron.core.inference.contexts.kv_block_allocator import KVBlockAllocator
+from megatron.core.inference.contexts.prefix_cache_block_state import PrefixCacheBlockState
+from megatron.core.inference.contexts.prefix_cache_registry import PrefixCacheRegistry
 from megatron.core.inference.disaggregation.decode_admission import (
     additional_decode_blocks,
     admit_prefilled_decode,
@@ -33,13 +35,22 @@ from megatron.core.inference.disaggregation.handoff_completion_tracker import (
 from megatron.core.inference.disaggregation.inference_state_handoff import (
     InferenceStateHandoffMixin,
 )
+from megatron.core.inference.disaggregation.kv_reshard import KVShardLayout, plan_kv_reshard
 from megatron.core.inference.disaggregation.pending_handoff_imports import (
     DeferredKvHandoff,
     PendingKvImport,
     PendingSSMImport,
 )
-from megatron.core.inference.disaggregation.transfer_backends.base import TransferStartError
-from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngine, RequestEntry
+from megatron.core.inference.disaggregation.transfer_backends.base import (
+    TransferStartError,
+    compute_buffer_geometry,
+    export_geometry_meta,
+)
+from megatron.core.inference.engines.dynamic_engine import (
+    DynamicInferenceEngine,
+    EngineState,
+    RequestEntry,
+)
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
     DynamicInferenceRequestRecord,
@@ -80,15 +91,20 @@ class _TransferAgent:
 
 
 class _KvAllocator:
+    """Fake of the KV allocator's handoff surface over the extracted state objects."""
+
     enable_prefix_caching = True
 
-    def __init__(self):
+    def __init__(self, registry):
         self.next_block = 10
         self.capacity_available = True
         self.releases = []
         self.registered_parent_hashes = []
-        self.block_ref_counts = torch.zeros(256, dtype=torch.int32)
-        self.kv_hash_to_block_id = {}
+        # Production reads ref counts through `pc_state` and cached hashes through the
+        # context's shared registry; keep the fake's views on those same objects.
+        self.pc_state = SimpleNamespace(block_ref_counts=torch.zeros(256, dtype=torch.int32))
+        self.registry = registry
+        self.block_generation = torch.zeros(256, dtype=torch.int64)
 
     def is_memory_available(self, _count, potential_matched_count=0):
         assert potential_matched_count >= 0
@@ -97,20 +113,20 @@ class _KvAllocator:
     def allocate_memory_blocks(self, count):
         blocks = torch.arange(self.next_block, self.next_block + count, dtype=torch.int32)
         self.next_block += count
-        self.block_ref_counts[blocks] = 1
+        self.pc_state.block_ref_counts[blocks] = 1
         return blocks
 
     def release_memory_blocks(self, blocks):
-        assert torch.all(self.block_ref_counts[blocks] > 0)
-        self.block_ref_counts[blocks] -= 1
+        assert torch.all(self.pc_state.block_ref_counts[blocks] > 0)
+        self.pc_state.block_ref_counts[blocks] -= 1
         self.releases.append(blocks.tolist())
 
     def retain_memory_blocks(self, block_ids):
         if block_ids:
-            self.block_ref_counts[torch.tensor(block_ids, dtype=torch.int64)] += 1
+            self.pc_state.block_ref_counts[torch.tensor(block_ids, dtype=torch.int64)] += 1
 
     def register_kv_block_hashes(self, block_ids, block_hashes, parent_hashes=None):
-        self.kv_hash_to_block_id.update(zip(block_hashes, block_ids))
+        self.registry.kv_hash_to_block_id.update(zip(block_hashes, block_ids))
         self.registered_parent_hashes.extend(parent_hashes or [])
 
     def update_timestamps(self, block_ids):
@@ -142,7 +158,7 @@ class _SchedulerHarness:
             return
         request_id = self.waiting_request_ids[0]
         block_ids = torch.tensor(self.blocks_to_bind[request_id], dtype=torch.int32)
-        self.context.kv_block_allocator.block_ref_counts[block_ids] += 1
+        self.context.kv_block_allocator.pc_state.block_ref_counts[block_ids] += 1
         if request_id in self.partial_admissions:
             self.get_request(request_id).finished_chunk_token_count += 4
         else:
@@ -156,6 +172,7 @@ class _HandoffHarness(InferenceStateHandoffMixin, _SchedulerHarness):
         # generation_config `[2, 11]`. Empty is the single-eos case.
         self._extra_eos_token_id_set = frozenset(extra_eos_token_id_set)
         self._initialize_disaggregation_state()
+        registry = PrefixCacheRegistry()
         self.context = SimpleNamespace(
             block_size_tokens=4,
             num_speculative_tokens=0,
@@ -166,15 +183,22 @@ class _HandoffHarness(InferenceStateHandoffMixin, _SchedulerHarness):
             active_token_count=0,
             max_tokens=8,
             is_hybrid_model=hybrid,
-            kv_block_allocator=_KvAllocator(),
+            kv_block_allocator=_KvAllocator(registry),
+            prefix_cache_registry=registry,
             mamba_slot_allocator=None,
             mamba_metadata=_MambaMetadata(available) if hybrid else None,
             memory_buffer=torch.full((2, 1, 256, 4, 1, 1), 7.0),
             cache_mla_latent=False,
+            _pending_kv_pages=[],
+            _kv_page_ids_cpu=torch.empty(256, dtype=torch.int64),
+            _kv_page_ids_gpu=torch.empty(256, dtype=torch.int64),
         )
-        self.context._initialize_mha_value_pages = partial(
-            DynamicInferenceContext._initialize_mha_value_pages, self.context
-        )
+        for method in ("_queue_kv_page_zeroing", "_zero_pending_kv_pages"):
+            setattr(
+                self.context,
+                method,
+                partial(getattr(DynamicInferenceContext, method), self.context),
+            )
         self._kv_transfer_agent = _TransferAgent()
         if hybrid:
             self._ssm_transfer_agents = {"conv": _TransferAgent(), "recurrent": _TransferAgent()}
@@ -419,6 +443,7 @@ def test_setup_applies_role_specific_pinning_and_graph_gating(engine_cls, role):
         cuda_graph_batch_dimensions_list=[object()],
         kv_cache_management_mode=KVCacheManagementMode.PERSIST,
         moe_enable_routing_replay=False,
+        cache_dsa_indexer_keys=False,
         kv_block_allocator=allocator,
         memory_buffer=torch.empty(2, 1, 8, 4, 1, 1),
         is_hybrid_model=False,
@@ -458,7 +483,17 @@ def test_setup_applies_role_specific_pinning_and_graph_gating(engine_cls, role):
     assert _Backend.names[-2] != _Backend.names[-1]
 
 
-def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache():
+# Two heads with headdim 4, d_state 5 and one group. Mamba2 stores recurrent state as
+# [heads, headdim, d_state] and conv channels [x | B | C]; Gated DeltaProduct stores
+# [heads, d_state, headdim] and packs H value and H key bands plus the query band.
+@pytest.mark.parametrize(
+    "gdp_num_householder, recurrent_shape, conv_width, planner_householder",
+    [(0, (2, 4, 5), 18, 1), (1, (2, 5, 4), 18, 1), (3, (2, 5, 4), 44, 3)],
+    ids=["mamba2", "gdp-h1", "gdp-h3"],
+)
+def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache(
+    gdp_num_householder, recurrent_shape, conv_width, planner_householder
+):
     class _Backend:
         instances = []
 
@@ -478,6 +513,7 @@ def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache():
         config=SimpleNamespace(kv_transport_backend="nixl", cuda_graph_all_prefills=False),
         kv_cache_management_mode=KVCacheManagementMode.PERSIST,
         moe_enable_routing_replay=False,
+        cache_dsa_indexer_keys=False,
         kv_block_allocator=SimpleNamespace(
             enable_prefix_caching=True, enable_handoff_pinning=False, pool_size=8
         ),
@@ -489,10 +525,21 @@ def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache():
         hidden_size_per_attention_head=1,
         block_size_tokens=4,
         mamba_slot_allocator=object(),
+        gdp_num_householder=gdp_num_householder,
     )
     model_config = SimpleNamespace(
         num_query_groups=1, num_attention_heads=1, mamba_num_heads=2, mamba_num_groups=1
     )
+
+    def assert_ssm_layouts():
+        # Assert the dimensions explicitly: for H = 1 the conv width alone cannot tell a
+        # swapped headdim/d_state apart.
+        for backend in _Backend.instances[1:]:
+            dims = backend.kwargs["ssm_layout"].dims
+            assert (dims.nheads, dims.headdim, dims.d_state) == (2, 4, 5)
+            assert dims.num_householder == planner_householder
+            assert backend.kwargs["ssm_layout"].conv_dim_local == conv_width
+
     engine.controller = SimpleNamespace(
         inference_wrapped_model=SimpleNamespace(model=SimpleNamespace(config=model_config))
     )
@@ -515,13 +562,14 @@ def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache():
         _Backend.instances.clear()
         engine.context.mamba_slot_allocator = None
         engine.context.max_requests = 8
-        engine.context.mamba_conv_states = torch.empty(1, 9, 18, 3)
-        engine.context.mamba_ssm_states = torch.empty(1, 9, 2, 4, 5)
+        engine.context.mamba_conv_states = torch.empty(1, 9, conv_width, 3)
+        engine.context.mamba_ssm_states = torch.empty(1, 9, *recurrent_shape)
         engine.setup_kv_transfer("decode")
 
     assert _Backend.instances[1].kwargs["memory_buffer"] is engine.context.mamba_conv_states
     assert _Backend.instances[2].kwargs["memory_buffer"] is engine.context.mamba_ssm_states
     assert [backend.kwargs["expected_num_blocks"] for backend in _Backend.instances[1:]] == [9, 9]
+    assert_ssm_layouts()
 
     _Backend.instances.clear()
     engine.context.mamba_slot_allocator = object()
@@ -535,13 +583,83 @@ def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache():
     assert _Backend.instances[1].kwargs["memory_buffer"] is engine.context.mamba_conv_states
     assert _Backend.instances[2].kwargs["memory_buffer"] is engine.context.mamba_ssm_states
     assert [backend.kwargs["expected_num_blocks"] for backend in _Backend.instances[1:]] == [9, 9]
+    assert_ssm_layouts()
+
+
+def test_setup_counts_no_kv_layer_for_a_stage_with_only_a_placeholder_plane():
+    """Stage 1 of the hybrid pattern `*|-` holds no KV-cache layer but keeps one placeholder
+    plane. It must advertise one global KV layer and an empty local range, so a PP=1 peer, which
+    also counts one layer, plans a transfer from stage 0 only."""
+
+    class _Backend:
+        def __init__(self, *, agent_name, **kwargs):
+            self.geometry = compute_buffer_geometry(backend_name="test", **kwargs)
+
+        def export_meta(self):
+            return export_geometry_meta(self.geometry)
+
+    engine = object.__new__(InferenceStateHandoffMixin)
+    engine._initialize_disaggregation_state()
+    engine.context = SimpleNamespace(
+        config=SimpleNamespace(kv_transport_backend="nccl", cuda_graph_all_prefills=False),
+        kv_cache_management_mode=KVCacheManagementMode.PERSIST,
+        moe_enable_routing_replay=False,
+        cache_dsa_indexer_keys=False,
+        kv_block_allocator=SimpleNamespace(
+            enable_prefix_caching=True, enable_handoff_pinning=False, pool_size=8
+        ),
+        # [K/V, placeholder plane, blocks, tokens, heads, head dim]
+        memory_buffer=torch.empty(2, 1, 8, 4, 1, 1),
+        is_hybrid_model=False,
+        num_attention_layers=0,
+        num_mamba_layers=0,
+        num_attention_heads_per_partition=1,
+        hidden_size_per_attention_head=1,
+        block_size_tokens=4,
+    )
+    model_config = SimpleNamespace(num_query_groups=1, num_attention_heads=1)
+    engine.controller = SimpleNamespace(
+        inference_wrapped_model=SimpleNamespace(model=SimpleNamespace(config=model_config))
+    )
+    engine.pg_collection = SimpleNamespace(tp="tp", pp="pp", mp=None)
+
+    # (KV layers, SSM layers) of stages 0 and 1, as their contexts report them.
+    stage_layer_counts = [(1, 0), (0, 0)]
+
+    def all_gather_object(output, obj, group=None):
+        # The first gather exchanges layer counts, the second the stages' transfer metadata.
+        if isinstance(obj, tuple):
+            assert obj == stage_layer_counts[1]
+            output[:] = stage_layer_counts
+        else:
+            output[:] = [obj] * len(output)
+
+    handoff_module = "megatron.core.inference.disaggregation.inference_state_handoff"
+    with (
+        mock.patch(f"{handoff_module}.construct_kv_transfer_backend_class", return_value=_Backend),
+        mock.patch(f"{handoff_module}.get_pg_size", side_effect=lambda g: 2 if g == "pp" else 1),
+        mock.patch(f"{handoff_module}.get_pg_rank", side_effect=lambda g: 1 if g == "pp" else 0),
+        mock.patch("torch.distributed.is_initialized", return_value=True),
+        mock.patch("torch.distributed.get_rank", return_value=1),
+        mock.patch("torch.distributed.all_gather_object", side_effect=all_gather_object),
+    ):
+        engine.setup_kv_transfer("prefill")
+
+    stage_1 = engine._kv_transfer_agent.geometry.layout
+    assert stage_1.num_layers == 1
+    assert stage_1.layer_range() == (1, 1)
+
+    stage_0 = KVShardLayout(1, 1, 1, 0, 2, 0, 0, layer_start=0, num_local_layers=1)
+    decode = KVShardLayout(1, 1, 1, 0, 1, 0, 2)
+    plan = plan_kv_reshard([stage_0, stage_1], [decode])
+    assert [(t.src_rank, t.global_layer_lo, t.global_layer_hi) for t in plan] == [(0, 0, 1)]
 
 
 def test_handoff_salt_is_used_for_lookup_and_retained_after_import(handoff_loop):
     engine = _HandoffHarness(handoff_loop)
     prompt = [1, 2, 3, 4]
     stale_hashes = compute_block_hashes_batched(torch.tensor(prompt), 4)
-    engine.context.kv_block_allocator.kv_hash_to_block_id[stale_hashes[0]] = 4
+    engine.context.kv_block_allocator.registry.kv_hash_to_block_id[stale_hashes[0]] = 4
     engine.add_request_with_kv_handoff(
         7,
         prompt,
@@ -590,6 +708,8 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
     prefill.local_metadata_ledger = {}
     prefill.payload_stager = mock.Mock()
     prefill.socket_for_receiving_requests = mock.Mock()
+    prefill.finished_request_count = 0
+    prefill.context = mock.Mock()
     source = DynamicInferenceRequest(
         request_id=7,
         uid="chatcmpl-source",
@@ -611,7 +731,7 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
         "kv_meta": {"resume_tokens": [99]},
     }
     entry = RequestEntry(record=record, future=handoff_loop.create_future())
-    finalized = record.merge() if already_finalized else None
+    finalized = prefill._finalize_request(entry) if already_finalized else None
     with mock.patch.object(record, "merge", wraps=record.merge) as merge:
         if already_finalized:
             completed = prefill._complete_request(entry, finalized)
@@ -684,7 +804,7 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
     sink.payload_stager.stage.assert_called_once()
     stage = sink.payload_stager.stage.call_args
     assert stage.args[0] == source.uid
-    assert stage.args[1].prompt_token_ids == [1, 2, 3, 4]
+    assert stage.args[1].prompt_tokens.tolist() == [1, 2, 3, 4]
     assert stage.args[1].generated_token_ids == [99]
     assert stage.kwargs["offload_params"] == source.offload_params
     assert list(sink.local_metadata_ledger) == [source.uid]
@@ -770,8 +890,8 @@ def test_eviction_recovery_waits_for_imported_prefix(handoff_loop, chunked):
         context,
         pool_size=16,
         paused_limit=0,
-        enable_prefix_caching=True,
-        prefix_caching_eviction_policy=PrefixCachingEvictionPolicy.REF_ZERO,
+        pc_state=PrefixCacheBlockState(16, PrefixCachingEvictionPolicy.REF_ZERO),
+        prefix_cache_registry=context.prefix_cache_registry,
     )
     context.kv_block_allocator = allocator
     engine.add_request_with_kv_handoff(
@@ -792,12 +912,13 @@ def test_eviction_recovery_waits_for_imported_prefix(handoff_loop, chunked):
     engine._prefix_coordination_waits = 0
     engine._can_schedule_non_chunked_prefill = mock.Mock(return_value=True)
     engine._can_schedule_chunked_prefill = mock.Mock(return_value=True)
+    engine._chunked_prefill_token_budget = mock.Mock(return_value=context.max_tokens)
     engine._cg_admission_gating_active = mock.Mock(return_value=False)
     context._compute_prefix_match = mock.Mock(return_value=SimpleNamespace(prefix_skip_tokens=0))
     context.check_availability = mock.Mock(return_value=(True, True, True))
     context.add_request = mock.Mock(
         side_effect=lambda _: allocator.retain_memory_blocks(
-            [allocator.kv_hash_to_block_id[block_hash]]
+            [allocator.registry.kv_hash_to_block_id[block_hash]]
         )
     )
     schedule = (
@@ -817,10 +938,10 @@ def test_eviction_recovery_waits_for_imported_prefix(handoff_loop, chunked):
     schedule(engine)
     context.add_request.assert_called_once_with(request)
     assert not engine.waiting_request_ids
-    assert int(allocator.block_ref_counts[imported_block]) == 2
+    assert int(allocator.pc_state.block_ref_counts[imported_block]) == 2
     allocator.release_memory_blocks(torch.tensor([imported_block], dtype=torch.int32))
-    assert allocator.kv_hash_to_block_id[block_hash] == imported_block
-    assert int(allocator.block_ref_counts[imported_block]) == 1
+    assert allocator.registry.kv_hash_to_block_id[block_hash] == imported_block
+    assert int(allocator.pc_state.block_ref_counts[imported_block]) == 1
 
 
 @pytest.mark.parametrize("prefills, chunked_id", [(1, -1), (0, 8)])
@@ -1084,8 +1205,8 @@ def test_prefill_handoff_pins_protect_blocks_and_restore_capacity(handoff_loop):
         engine.context,
         pool_size=7,
         paused_limit=0,
-        enable_prefix_caching=True,
-        prefix_caching_eviction_policy=PrefixCachingEvictionPolicy.LRU,
+        pc_state=PrefixCacheBlockState(7, PrefixCachingEvictionPolicy.LRU),
+        prefix_cache_registry=engine.context.prefix_cache_registry,
     )
     engine.context.kv_block_allocator = allocator
     baseline_capacity = allocator.get_allocatable_count()
@@ -1102,7 +1223,7 @@ def test_prefill_handoff_pins_protect_blocks_and_restore_capacity(handoff_loop):
         allocator.release_memory_blocks(torch.tensor(request_blocks, dtype=torch.int32))
         engine._pinned_handoff_blocks[request_id] = request_blocks
 
-    assert allocator.block_ref_counts[blocks].tolist() == [1, 1, 1, 1]
+    assert allocator.pc_state.block_ref_counts[blocks].tolist() == [1, 1, 1, 1]
     assert int(allocator.get_evictable_block_count()) == 0
     assert allocator.get_allocatable_count() == baseline_capacity - 4
     assert allocator.evict_lru_blocks(1) is False
@@ -1110,8 +1231,8 @@ def test_prefill_handoff_pins_protect_blocks_and_restore_capacity(handoff_loop):
 
     engine.release_handoff_blocks(11)
     assert allocator.get_allocatable_count() == baseline_capacity - 2
-    assert allocator.block_ref_counts[first_handoff].tolist() == [0, 0]
-    assert allocator.block_hashes[first_handoff[0]].item() == 101
+    assert allocator.pc_state.block_ref_counts[first_handoff].tolist() == [0, 0]
+    assert allocator.pc_state.block_hashes[first_handoff[0]].item() == 101
     assert first_handoff[1] in allocator.block_bag[: allocator.pool_avail].tolist()
 
     engine.release_handoff_blocks(11)
@@ -1120,8 +1241,8 @@ def test_prefill_handoff_pins_protect_blocks_and_restore_capacity(handoff_loop):
 
     engine.release_handoff_blocks(12)
     assert allocator.get_allocatable_count() == baseline_capacity
-    assert allocator.block_ref_counts[blocks].tolist() == [0, 0, 0, 0]
-    assert allocator.block_hashes[registered_blocks].tolist() == [101, 201]
+    assert allocator.pc_state.block_ref_counts[blocks].tolist() == [0, 0, 0, 0]
+    assert allocator.pc_state.block_hashes[registered_blocks].tolist() == [101, 201]
     free_blocks = allocator.block_bag[: allocator.pool_avail].tolist()
     assert all(block in free_blocks for block in partial_tail_blocks)
 
@@ -1218,25 +1339,28 @@ def test_transfer_polling_defers_batch_mutation_to_scheduling(handoff_loop):
     finalize.assert_called_once_with(pending)
 
 
+@pytest.mark.parametrize("num_speculative_tokens", [0, 2], ids=["no-mtp", "mtp-2"])
 @pytest.mark.parametrize(
-    "num_tokens_to_generate, termination_id, stop_word_ids, extra_eos_token_id_set, "
-    "stop_token_ids, expected_tokens, expected_reason",
+    "num_tokens_to_generate, termination_id, stop_word_ids, detokenize_stop_sequence, "
+    "extra_eos_token_id_set, stop_token_ids, expected_tokens, expected_reason",
     [
-        (0, -1, None, (), None, [], "length"),
-        (1, -1, None, (), None, [55], "length"),
-        (3, 55, None, (), None, [55], "stop"),
-        (3, -1, [[55]], (), None, [], "stop"),
+        (0, -1, None, False, (), None, [], "length"),
+        (1, -1, None, False, (), None, [55], "length"),
+        (3, 55, None, False, (), None, [55], "stop"),
+        (3, -1, [[55]], False, (), None, [], "stop"),
+        (3, -1, [[55]], True, (), None, [55], "stop"),
         # Declared by the model's generation_config but not the request's
         # termination_id: the imported prefill's token 55 must still stop here
         # rather than resuming decode past it.
-        (3, 2, None, (2, 55), None, [55], "stop"),
-        (1, -1, None, (), [55], [55], "stop"),
+        (3, 2, None, False, (2, 55), None, [55], "stop"),
+        (1, -1, None, False, (), [55], [55], "stop"),
     ],
     ids=[
         "sequence-limit",
         "generation-limit",
         "termination-token",
         "stripped-stop-word",
+        "retained-stop-word",
         "declared-eos",
         "stop-at-budget",
     ],
@@ -1246,12 +1370,15 @@ def test_handoff_finishes_without_an_extra_decode_step(
     num_tokens_to_generate,
     termination_id,
     stop_word_ids,
+    detokenize_stop_sequence,
     extra_eos_token_id_set,
     stop_token_ids,
     expected_tokens,
     expected_reason,
+    num_speculative_tokens,
 ):
     engine = _HandoffHarness(handoff_loop, extra_eos_token_id_set=extra_eos_token_id_set)
+    engine.context.num_speculative_tokens = num_speculative_tokens
     blocks = engine.context.kv_block_allocator.allocate_memory_blocks(2).tolist()
     request_future = handoff_loop.create_future()
     request = DynamicInferenceRequest(
@@ -1261,14 +1388,17 @@ def test_handoff_finishes_without_an_extra_decode_step(
             num_tokens_to_generate=num_tokens_to_generate,
             termination_id=termination_id,
             stop_token_ids=stop_token_ids,
+            detokenize_stop_sequence=detokenize_stop_sequence,
         ),
     )
     request.add_event_add_engine()
     request.stop_word_ids = stop_word_ids
     engine.stop_word_being_finished_ids = set()
     engine.finished_request_count = 0
+    engine.context.remove_vlm_request_data = lambda request_id: None
     engine._set_finish_reason = DynamicInferenceEngine._set_finish_reason.__get__(engine)
-    engine._complete_request = DynamicInferenceEngine._complete_request
+    engine._finalize_request = DynamicInferenceEngine._finalize_request.__get__(engine)
+    engine._complete_request = DynamicInferenceEngine._complete_request.__get__(engine)
 
     def complete_request(request_id):
         engine.requests[request_id] = RequestEntry(
@@ -1294,7 +1424,8 @@ def test_handoff_finishes_without_an_extra_decode_step(
         cached_prefix_block_count=0,
         handle=None,
         future=handoff_loop.create_future(),
-        resume_tokens=[55],
+        # The sampled token followed by the prefill engine's MTP proposals.
+        resume_tokens=[55, 56, 57][: num_speculative_tokens + 1],
     )
 
     with (
@@ -1311,15 +1442,23 @@ def test_handoff_finishes_without_an_extra_decode_step(
     admit.assert_not_called()
     complete.assert_called_once_with(7)
     assert request.generated_tokens == expected_tokens
+    # Only a token that survives stop-word trimming counts as an accepted step.
+    expected_steps = [1] if num_speculative_tokens > 0 and expected_tokens else []
+    assert request.acceptance_step_lengths == expected_steps
+    if num_speculative_tokens > 0:
+        assert sum(request.acceptance_step_lengths) == len(request.generated_tokens)
     assert request_future.result().finish_reason == expected_reason
     assert request.sampling_params.num_tokens_to_generate == num_tokens_to_generate
-    assert engine.context.kv_block_allocator.block_ref_counts[blocks].tolist() == [0, 0]
+    assert engine.context.kv_block_allocator.pc_state.block_ref_counts[blocks].tolist() == [0, 0]
     assert pending.local_blocks == []
     assert pending.continuation_blocks == []
 
 
-def test_immediate_handoff_completion_resolves_request_future(handoff_loop):
-    engine = object.__new__(DynamicInferenceEngine)
+@pytest.mark.parametrize("use_coordinator", [False, True])
+def test_immediate_handoff_completion_resolves_request_future(handoff_loop, use_coordinator):
+    # The real class, so the mixin's completion resolves through the engine's reply path.
+    engine = object.__new__(StateHandoffDynamicInferenceEngine)
+    engine._initialize_disaggregation_state()
     engine.stop_word_being_finished_ids = set()
     engine.controller = SimpleNamespace(
         terminating_token_ids=lambda _, stop_token_ids=None: frozenset(stop_token_ids or ())
@@ -1333,20 +1472,18 @@ def test_immediate_handoff_completion_resolves_request_future(handoff_loop):
     request.add_event_add_engine()
     record = DynamicInferenceRequestRecord.from_request(request)
     request_future = handoff_loop.create_future()
-    engine.requests = {7: SimpleNamespace(record=record, future=request_future)}
+    engine.requests = {7: RequestEntry(record=record, future=request_future)}
     engine.finished_request_count = 0
-    engine.use_coordinator = False
-    engine.is_mp_coordinator = False
+    engine.use_coordinator = use_coordinator
+    engine.is_mp_coordinator = use_coordinator
+    engine.local_metadata_ledger_enabled = False
+    engine.payload_stager = None
+    engine.socket_for_receiving_requests = mock.Mock()
+    engine._partial_emit_lengths = {7: 1}
+    engine.context = mock.Mock()
     tokenizer = SimpleNamespace(eod=None, detokenize=mock.Mock(return_value="answer"))
 
-    def complete_request(request_entry):
-        finished_request = request_entry.record.merge()
-        request_entry.future.set_result(finished_request)
-        return finished_request
-
-    engine._complete_request = complete_request
-
-    InferenceStateHandoffMixin._complete_handoff_request_without_forward(engine, 7)
+    engine._complete_handoff_request_without_forward(7)
 
     assert request.status == Status.COMPLETED
     assert request.generated_length == 1
@@ -1357,6 +1494,9 @@ def test_immediate_handoff_completion_resolves_request_future(handoff_loop):
     assert finished_request.finalize_text(tokenizer).generated_text == "answer"
     assert engine.finished_request_count == 1
     assert 7 not in engine.requests
+    # No step follows this completion, so the coordinator reply leaves now.
+    assert engine.socket_for_receiving_requests.send_multipart.call_count == int(use_coordinator)
+    assert (7 not in engine._partial_emit_lengths) == use_coordinator
 
 
 def test_handoff_completion_waits_for_all_ranks_but_failure_is_immediate():
@@ -1402,7 +1542,7 @@ def test_cancel_waits_for_staggered_mp_reports(handoff_loop, late_failed):
         assert engine.abort_kv_handoff(7)
         assert pending.cancel_requested and not pending.future.done()
         assert list(engine._pending_kv_imports) == [pending]
-        assert allocator.block_ref_counts[block] == 1
+        assert allocator.pc_state.block_ref_counts[block] == 1
         assert engine._admit_pending_kv_imports() == 0
         assert not allocator.releases
         dist.barrier(group=group)
@@ -1430,7 +1570,7 @@ def test_cancel_waits_for_staggered_mp_reports(handoff_loop, late_failed):
         assert not engine._pending_kv_imports and not engine._quarantined_kv_imports
         assert not engine._handoff_completion_notifications
         assert not engine.requests and not engine.waiting_request_ids
-        assert allocator.block_ref_counts[block] == 0
+        assert allocator.pc_state.block_ref_counts[block] == 0
         assert allocator.releases == [[block]]
         assert engine._drain_handoff_completion_notifications() == []
     finally:
@@ -1591,7 +1731,9 @@ def test_nixl_handoff_reuses_decode_cached_prefix(handoff_loop):
     hashes = compute_block_hashes_batched(torch.tensor(prompt), engine.context.block_size_tokens)
     cached = engine.context.kv_block_allocator.allocate_memory_blocks(2)
     engine.context.kv_block_allocator.release_memory_blocks(cached)
-    engine.context.kv_block_allocator.kv_hash_to_block_id.update(zip(hashes[:2], cached.tolist()))
+    engine.context.kv_block_allocator.registry.kv_hash_to_block_id.update(
+        zip(hashes[:2], cached.tolist())
+    )
 
     kv_meta = {"request_id": 5, "resume_tokens": [99], "resume_log_probs": [-0.25]}
     engine.add_request_with_kv_handoff(
@@ -1608,6 +1750,8 @@ def test_nixl_handoff_reuses_decode_cached_prefix(handoff_loop):
     assert engine._kv_transfer_agent.calls == [(kv_meta, [102], [12])]
     assert pending.local_blocks == [10, 11, 12]
     assert pending.cached_prefix_block_count == 2
+    # The continuation pages are zeroed by the publish ahead of the next forward.
+    engine.context._zero_pending_kv_pages()
     values = engine.context.memory_buffer[1, :, pending.continuation_blocks]
     assert pending.continuation_blocks == [13] and torch.count_nonzero(values) == 0
     assert torch.count_nonzero(engine.context.memory_buffer != 7) == values.numel()
@@ -1624,6 +1768,49 @@ def test_nixl_handoff_reuses_decode_cached_prefix(handoff_loop):
     admit.assert_called_once_with(
         engine.context, engine.get_request(5), [10, 11, 12], [13], [99], ssm_state_idx=None
     )
+
+
+def test_released_continuation_block_keeps_a_later_imports_kv(handoff_loop):
+    """Zeroing queued for an aborted import's block must not reach the next owner's import.
+
+    Nothing publishes on an idle decode engine, so A's continuation block is still queued for
+    zeroing when A is aborted. The allocator hands it back to B as B's last imported block,
+    and the publish ahead of B's first decode must keep the KV the transfer wrote there.
+    """
+    engine = _HandoffHarness(handoff_loop)
+    engine.context.prefix_cache_lru_clock = 0
+    allocator = KVBlockAllocator(
+        engine.context,
+        pool_size=16,
+        paused_limit=0,
+        pc_state=PrefixCacheBlockState(16, PrefixCachingEvictionPolicy.REF_ZERO),
+        prefix_cache_registry=engine.context.prefix_cache_registry,
+    )
+    engine.context.kv_block_allocator = allocator
+    engine._notify_request_aborted = mock.Mock()
+    params = SamplingParams(num_tokens_to_generate=2)
+
+    # A's prompt fills its block, so its first decode token needs a continuation block.
+    engine.add_request_with_kv_handoff(7, [1, 2, 3, 4], params, {"resume_tokens": [99]}, [100])
+    (continuation_block,) = engine._pending_kv_imports[0].continuation_blocks
+    assert engine.abort_kv_handoff(7)
+    engine._handoff_completion_notifications[7] = (False, True)
+    engine._admit_pending_kv_imports()
+    assert not engine._pending_kv_imports and allocator.get_total_used() == 0
+
+    # B's partial last block holds its first decode token, so B only imports.
+    engine.add_request_with_kv_handoff(
+        8, [5, 6, 7, 8, 9, 10, 11], params, {"resume_tokens": [99]}, [200, 201]
+    )
+    pending = engine._pending_kv_imports[0]
+    assert pending.continuation_blocks == [] and pending.local_blocks[-1] == continuation_block
+    for block in pending.local_blocks:  # the transfer writes B's prompt KV
+        engine.context.memory_buffer[:, :, block] = 3.0
+
+    engine.context._zero_pending_kv_pages()
+
+    assert torch.all(engine.context.memory_buffer[:, :, pending.local_blocks] == 3.0)
+    _drain_loop(handoff_loop)
 
 
 def test_decode_handoff_defers_until_kv_capacity_is_available(handoff_loop):
@@ -1718,7 +1905,7 @@ def test_nixl_handoff_trims_pipeline_stage_block_lists(handoff_loop):
     hashes = compute_block_hashes_batched(torch.tensor(prompt), engine.context.block_size_tokens)
     cached = engine.context.kv_block_allocator.allocate_memory_blocks(1)
     engine.context.kv_block_allocator.release_memory_blocks(cached)
-    engine.context.kv_block_allocator.kv_hash_to_block_id[hashes[0]] = int(cached[0])
+    engine.context.kv_block_allocator.registry.kv_hash_to_block_id[hashes[0]] = int(cached[0])
     kv_meta = {
         "resume_tokens": [99],
         "pp_metas": [
@@ -1744,7 +1931,7 @@ def test_nixl_handoff_trims_per_rank_block_lists(handoff_loop):
     hashes = compute_block_hashes_batched(torch.tensor(prompt), engine.context.block_size_tokens)
     cached = engine.context.kv_block_allocator.allocate_memory_blocks(1)
     engine.context.kv_block_allocator.release_memory_blocks(cached)
-    engine.context.kv_block_allocator.kv_hash_to_block_id[hashes[0]] = int(cached[0])
+    engine.context.kv_block_allocator.registry.kv_hash_to_block_id[hashes[0]] = int(cached[0])
     kv_meta = {
         "resume_tokens": [99],
         "tp_metas": [{"rank": 0, "block_ids": [100, 101]}, {"rank": 1, "block_ids": [200, 201]}],
@@ -1781,7 +1968,7 @@ def test_nccl_handoff_reuses_decode_cached_prefix(handoff_loop):
     engine._notify_kv_transfer_ready = lambda *_: events.append("ready")
     prompt = [3] * 8
     hashes = compute_block_hashes_batched(torch.tensor(prompt), engine.context.block_size_tokens)
-    engine.context.kv_block_allocator.kv_hash_to_block_id[hashes[0]] = 4
+    engine.context.kv_block_allocator.registry.kv_hash_to_block_id[hashes[0]] = 4
 
     kv_meta = {"request_id": 9, "resume_tokens": [99]}
     engine.add_request_with_kv_handoff(
@@ -1801,7 +1988,7 @@ def test_fully_cached_handoff_skips_kv_but_imports_ssm(handoff_loop, is_push, hy
     engine._notify_kv_transfer_ready = mock.Mock()
     prompt = [4] * 8
     hashes = compute_block_hashes_batched(torch.tensor(prompt), engine.context.block_size_tokens)
-    engine.context.kv_block_allocator.kv_hash_to_block_id.update(zip(hashes, [4, 5]))
+    engine.context.kv_block_allocator.registry.kv_hash_to_block_id.update(zip(hashes, [4, 5]))
 
     meta = {
         "request_id": 10,
@@ -1852,15 +2039,26 @@ def test_decode_role_rejects_prompt_scheduling(handoff_loop):
 
 
 @pytest.mark.parametrize(
-    "mode, routing_replay, error",
+    "mode, routing_replay, dsa, error",
     [
-        (KVCacheManagementMode.OFFLOAD, False, "requires kv_cache_management_mode='persist'"),
-        (KVCacheManagementMode.RECOMPUTE, False, "requires kv_cache_management_mode='persist'"),
-        (KVCacheManagementMode.PERSIST, True, "does not support MoE routing replay"),
+        (
+            KVCacheManagementMode.OFFLOAD,
+            False,
+            False,
+            "requires kv_cache_management_mode='persist'",
+        ),
+        (
+            KVCacheManagementMode.RECOMPUTE,
+            False,
+            False,
+            "requires kv_cache_management_mode='persist'",
+        ),
+        (KVCacheManagementMode.PERSIST, True, False, "does not support MoE routing replay"),
+        (KVCacheManagementMode.PERSIST, False, True, "does not support DSA models"),
     ],
 )
 @pytest.mark.parametrize("role", ["prefill", "decode"])
-def test_transfer_rejects_unsupported_cache_state(mode, routing_replay, error, role):
+def test_transfer_rejects_unsupported_cache_state(mode, routing_replay, dsa, error, role):
     engine = object.__new__(InferenceStateHandoffMixin)
     engine._initialize_disaggregation_state()
     engine.context = SimpleNamespace(
@@ -1868,6 +2066,7 @@ def test_transfer_rejects_unsupported_cache_state(mode, routing_replay, error, r
         is_hybrid_model=False,
         kv_cache_management_mode=mode,
         moe_enable_routing_replay=routing_replay,
+        cache_dsa_indexer_keys=dsa,
     )
     with pytest.raises(ValueError, match=error):
         engine.setup_kv_transfer(role)
@@ -2022,3 +2221,96 @@ def test_hybrid_handoff_uses_mirrored_slots_without_request_collectives():
         is not requests[1].disaggregated_params["kv_meta"]
     )
     assert all("ssm" not in meta for meta in engine._kv_peer_metas)
+
+
+class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
+    """Prefill engine shell that drives the real coordinator loop on scripted work."""
+
+    def __init__(self, *, ep_world_size, peer_work, iterations, dummy_forward) -> None:
+        self._initialize_disaggregation_state()
+        self._kv_transfer_role = "prefill"
+        self.state = EngineState.RUNNING
+        self.rank = 0
+        self.tp_ep_world_size = ep_world_size
+        self.ep_consensus_interval = 20
+        self._ep_consensus_loop_counter = 0
+        self._last_ep_consensus = (0, False)
+        self.use_synchronous_zmq_collectives = False
+        self.waiting_request_ids = deque([7])
+        self.context = SimpleNamespace(
+            step_count=0, prefix_cache_lru_clock=0, get_active_request_count=lambda: 0
+        )
+        self.controller = SimpleNamespace(dummy_forward=dummy_forward)
+        self.step_start_event = mock.Mock()
+        self.step_end_event = mock.Mock()
+        self.step_calls = 0
+        self.all_reduce_inputs = []
+        self._peer_work = peer_work
+        self._iterations_left = iterations
+        if ep_world_size > 1:
+            self.expert_parallel_zmq_communicator = SimpleNamespace(
+                all_reduce_max=self._all_reduce_max
+            )
+
+    async def _all_reduce_max(self, local_work, consensus, async_op):
+        self.all_reduce_inputs.append(local_work)
+        return max(local_work, self._peer_work), consensus
+
+    def schedule_requests(self):
+        self._iterations_left -= 1
+        if self._iterations_left < 0:
+            self.state = EngineState.STOPPING
+        return 0
+
+    async def async_step(self, *, verbose=False):
+        # The prompt finishes prefill in one step and leaves the batch; its detached
+        # recurrent-state slot stays pinned until decode releases the handoff.
+        self.step_calls += 1
+        self.waiting_request_ids.clear()
+        await asyncio.sleep(0)
+
+    async def shutdown(self):
+        return None
+
+
+def _run_coordinator_loop(engine, loop):
+    run = DynamicInferenceEngine.run_engine_with_coordinator.__wrapped__
+    loop.run_until_complete(asyncio.wait_for(run(engine, loop=loop), timeout=30))
+
+
+def test_idle_prefill_without_expert_parallelism_skips_dummy_forward(handoff_loop):
+    """A drained EP=1 engine must not act on a cached EP consensus.
+
+    Pending handoffs may hold every request-owned recurrent-state slot, and EP=1 reserves no
+    dummy slot, so a dummy forward here fails to allocate a slot and kills the engine.
+    """
+    dummy_forward = mock.Mock(
+        side_effect=AssertionError(
+            "No free recurrent-state slots for 1 expert-parallel dummy request(s)"
+        )
+    )
+    engine = _CoordinatorLoopPrefillEngine(
+        ep_world_size=1, peer_work=0, iterations=4, dummy_forward=dummy_forward
+    )
+
+    _run_coordinator_loop(engine, handoff_loop)
+
+    assert engine.step_calls == 1
+    dummy_forward.assert_not_called()
+    assert engine.context.step_count == 0
+    assert engine._last_ep_consensus == (0, False)
+
+
+def test_idle_expert_parallel_rank_keeps_amortized_consensus_dummy_forward(handoff_loop):
+    """EP>1 ranks still reuse consensus within the interval and join busy peers."""
+    dummy_forward = mock.Mock()
+    engine = _CoordinatorLoopPrefillEngine(
+        ep_world_size=2, peer_work=1, iterations=4, dummy_forward=dummy_forward
+    )
+
+    _run_coordinator_loop(engine, handoff_loop)
+
+    assert engine.all_reduce_inputs == [1]
+    assert engine.step_calls == 1
+    assert dummy_forward.call_count == 3
+    assert engine.context.step_count == 3
