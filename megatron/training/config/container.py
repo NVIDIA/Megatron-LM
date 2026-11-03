@@ -1193,6 +1193,10 @@ class PretrainConfigContainer(ConfigContainerBase):
             and self.optimizer.use_layer_wise_distributed_optimizer
         )
         if transformer is not None:
+            if self.optimizer.optimizer in ("muon_h", "muon_ht"):
+                transformer.muon_ht_init = True
+                transformer.muon_ht_radius = self.optimizer.muon_ht_radius
+                transformer.muon_ht_eps = self.optimizer.muon_ht_eps
             transformer.fp8_param = self.ddp.fp8_param_gather
             transformer.fp4_param = self.ddp.fp4_param_gather
             if transformer.virtual_pipeline_model_parallel_size is None:

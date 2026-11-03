@@ -1340,7 +1340,9 @@ def get_megatron_optimizer(
     # receives an explicit collection. See docs/developer/parallel-state-deprecation.md.
     if pg_collection is None:
         if config.optimizer in ('muon_h', 'muon_ht'):
-            raise ValueError(f"optimizer='{config.optimizer}' requires an explicit ProcessGroupCollection")
+            raise ValueError(
+                f"optimizer='{config.optimizer}' requires an explicit ProcessGroupCollection"
+            )
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
     # During setup, construction peers share compatibility errors and check that their norm
