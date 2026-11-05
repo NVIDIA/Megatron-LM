@@ -1,4 +1,5 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# License for these changes: BSD-3-Clause.
 
 """Selection of the vocab-parallel cross entropy a model binds."""
 
@@ -24,7 +25,23 @@ CrossEntropyTarget = Callable[
 target owning every reduction over ``tp_group``. Targets may *consume* ``logits``, replacing
 them with softmax intermediates or gradients, so a caller that needs them afterwards passes
 a clone.
+The opt-in ``tiled_te`` target preserves forward logits.
 """
+
+
+def _te_has_memory_efficient_cross_entropy() -> bool:
+    """Check TE 2.19's tiled/statistics CE and input-ownership API once at binding.
+
+    TE PR #3273 introduced both in 2.19. Development builds additionally need
+    the API probe: a version string alone cannot identify pre-merge builds.
+    """
+    from megatron.core.extensions import transformer_engine as te_extensions
+
+    return (
+        is_te_min_version("2.19.0.dev0")
+        and te_extensions.te_parallel_cross_entropy is not None
+        and getattr(te_extensions, "_TE_FUSED_PARALLEL_CE_OVERWRITE_INPUT", False)
+    )
 
 
 def select_cross_entropy(
@@ -37,10 +54,10 @@ def select_cross_entropy(
     Shared by every provider: the choice depends on the config, not on which backend supplies
     the rest of the model, which is how it behaved before this was a provider decision.
     """
-    if cross_entropy_fusion_impl not in ("native", "te", "liger"):
+    if cross_entropy_fusion_impl not in ("native", "te", "liger", "tiled_te"):
         raise ValueError(
             f"unknown cross_entropy_fusion_impl={cross_entropy_fusion_impl!r}. "
-            "Valid choices: native, te, liger"
+            "Valid choices: native, te, liger, tiled_te"
         )
     if not cross_entropy_loss_fusion:
         return unfused_cross_entropy
@@ -58,6 +75,17 @@ def select_cross_entropy(
         from megatron.core.ops.loss.liger_cross_entropy import liger_cross_entropy
 
         return liger_cross_entropy
+
+    if cross_entropy_fusion_impl == "tiled_te":
+        if _te_has_memory_efficient_cross_entropy():
+            return partial(
+                te_cross_entropy,
+                cuda_graph_capturable=cuda_graph_impl == "full_iteration",
+                overwrite_input=False,
+            )
+        from megatron.core.ops.loss.tiled_cross_entropy import triton_cross_entropy
+
+        return triton_cross_entropy
 
     # Full-iteration CUDA graphs capture the loss too, which TE only supports from 2.7.0.
     capturable = cuda_graph_impl == "full_iteration"

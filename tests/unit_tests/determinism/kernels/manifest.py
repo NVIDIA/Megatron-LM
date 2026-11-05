@@ -116,6 +116,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="MTP KD local sum-exp/KL reductions and recomputed student gradient; no teacher gradient.",
     ),
     KernelEntry(
+        name="tiled_cross_entropy",
+        sources=("megatron/core/ops/loss/tiled_cross_entropy.py",),
+        tests=(K + "test_tiled_cross_entropy.py",),
+        kind="triton",
+        notes="Fixed-order vocabulary tile reductions; replay loss and input gradients.",
+    ),
+    KernelEntry(
         name="csa_output_rope_reconstruction",
         sources=("megatron/core/ops/attention/csa/output_rope.py",),
         tests=(K + "test_csa_output_rope.py",),

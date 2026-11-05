@@ -1,4 +1,5 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# License for these changes: BSD-3-Clause.
 
 import warnings
 from dataclasses import dataclass, field
@@ -403,7 +404,7 @@ class ModelParallelConfig:
        Defaults to False.
     """
 
-    cross_entropy_fusion_impl: Literal['native', 'te', 'liger'] = 'native'
+    cross_entropy_fusion_impl: Literal['native', 'te', 'liger', 'tiled_te'] = 'native'
     """If 'native', MCore based CE loss fusion is used; if 'te', parallel CE from
        Transformer Engine is used; if 'liger', Liger's vocab-parallel CE is used.
        Liger requires the optional ``liger_kernel.megatron.LigerMegatronCrossEntropy``
@@ -411,6 +412,8 @@ class ModelParallelConfig:
        needs one more such buffer than 'native'. It gives tokens labelled -100 zero loss
        instead of their log-sum-exp (the loss mask removes them either way). Ignored when
        cross entropy loss fusion is disabled. Defaults to 'native'.
+       'tiled_te' prefers TE >= 2.19 memory-efficient cross entropy, falling back
+       to tiled TP1 Triton without a vocabulary-sized FP32 softmax buffer.
     """
 
     tp_comm_overlap_disable_qkv: bool = False
