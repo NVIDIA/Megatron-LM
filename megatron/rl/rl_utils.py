@@ -103,6 +103,7 @@ from megatron.rl.agent.api import (
 )
 from megatron.rl.agent.rollout_pipeline import RolloutPipeline
 from megatron.rl.agent.weighted_multi_task import WeightedMultiTask
+from megatron.rl.config import get_rl_run_config
 from megatron.rl.inference import ReturnsRaw
 from megatron.rl.inference.disagg import disagg_refit_pools
 from megatron.rl.inference.megatron import MegatronLocal
@@ -153,7 +154,7 @@ _INFERENCE_MODEL_IS_PAUSED = False
 
 def inference_model_alloc_context():
     """Return the allocation context for a separate RL inference model."""
-    rl_config = get_run_config().rl
+    rl_config = get_rl_run_config().rl
     uvm_level = rl_config.rl_inference_model_unified_memory_level
     if rl_config.rl_offload_inference_model_weights and uvm_level == 0 and HAVE_TORCH_MEMORY_SAVER:
         return torch_memory_saver.region(tag="rl_inference_model", enable_cpu_backup=True)
@@ -165,7 +166,7 @@ def inference_model_alloc_context():
 def refit_inference_model(model, inference_model, args) -> int:
     """Copy training weights and return the number of destination pools."""
 
-    rl_config = get_run_config().rl
+    rl_config = get_rl_run_config().rl
     num_dst_pools, dst_pool_index = disagg_refit_pools(args.inference_shards, args.world_size)
     prepare_swap_model_weights(
         src_model=model,
@@ -229,7 +230,7 @@ def _maybe_prefetch_separate_inference_model_weights(model_core, *, to_cpu: bool
     Gated by the run config's RL section; this assumes the separate inference model was allocated
     with UVM or torch_memory_saver when enabled.
     """
-    cfg = get_run_config()
+    cfg = get_rl_run_config()
     if not cfg.rl.rl_offload_inference_model_weights:
         return
 
@@ -460,7 +461,7 @@ def log_rl_throughput_metrics(args, batch_size, elapsed_time_per_iteration, iter
     Also logs metrics to wandb and stores them on RLRuntimeState for
     downstream consumers (e.g. RLProfiler).
     """
-    cfg = get_run_config()
+    cfg = get_rl_run_config()
     log_string = ''
     tokens_per_sec = None
     tokens_per_sec_per_gpu = None
@@ -470,8 +471,8 @@ def log_rl_throughput_metrics(args, batch_size, elapsed_time_per_iteration, iter
     actual_tokens_per_sec_per_gpu = None
     packing_efficiency = None
 
-    if cfg.model.transformer.max_seq_length_per_sample > 0:
-        tokens_per_iteration = batch_size * cfg.model.transformer.max_seq_length_per_sample
+    if get_run_config().model.transformer.max_seq_length_per_sample > 0:
+        tokens_per_iteration = batch_size * get_run_config().model.transformer.max_seq_length_per_sample
         tokens_per_sec = tokens_per_iteration / elapsed_time_per_iteration
         tokens_per_sec_per_gpu = tokens_per_sec / args.world_size
 
@@ -541,8 +542,8 @@ def log_rl_throughput_metrics(args, batch_size, elapsed_time_per_iteration, iter
         log_string += f' avg_seq_len: {avg_seq_length:.1f} |'
         if wandb_writer is not None:
             wandb_writer.log({'throughput/avg_seq_length': avg_seq_length}, iteration)
-    elif cfg.logger.log_throughput:
-        log_string += f' avg_seq_len: {cfg.model.transformer.max_seq_length_per_sample} |'
+    elif get_run_config().logger.log_throughput:
+        log_string += f' avg_seq_len: {get_run_config().model.transformer.max_seq_length_per_sample} |'
 
     return log_string
 
@@ -724,7 +725,7 @@ _ROLLOUT_BANK = None
 def maybe_get_rollout_bank(args):
     """Return the durable rollout bank singleton, creating it on first use."""
     global _ROLLOUT_BANK
-    cfg = get_run_config()
+    cfg = get_rl_run_config()
     if not cfg.rl.rl_durable_rollout_bank:
         logger.debug("Durable rollout bank is disabled; proceeding without it.")
         return None
@@ -735,7 +736,7 @@ def maybe_get_rollout_bank(args):
         from megatron.rl.rollout_bank import RolloutBank
 
         bank_dir = cfg.rl.rl_rollout_bank_dir or os.path.join(
-            cfg.checkpoint.save or ".", "rollout_bank"
+            get_run_config().checkpoint.save or ".", "rollout_bank"
         )
         _ROLLOUT_BANK = RolloutBank(bank_dir, max_bytes=cfg.rl.rl_rollout_bank_max_bytes)
         get_rl_runtime_state().rollout_bank = _ROLLOUT_BANK
@@ -844,7 +845,7 @@ def colocated_inference(
         Collected rollout groups (on rank 0) and the merged per-request metadata ledger.
     """
     args = get_args()
-    cfg = get_run_config()
+    cfg = get_rl_run_config()
     train_state = get_train_state()
     nvtx_range = get_nvtx_range()
 
@@ -886,7 +887,7 @@ def colocated_inference(
             verify_model_weights_swap(
                 train_model=model,
                 inference_model=inference_model,
-                padded_vocab_size=cfg.tokenizer.padded_vocab_size,
+                padded_vocab_size=get_run_config().tokenizer.padded_vocab_size,
                 atol=.1,
                 rtol=5e-4,
             )
@@ -995,7 +996,7 @@ def get_environment_rollouts(
     Returns:
         (GroupedRollouts, per-request metadata ledger)
     """
-    cfg = get_run_config()
+    cfg = get_rl_run_config()
     train_state = get_train_state()
     nvtx_range = get_nvtx_range()
     rank = torch.distributed.get_rank()
@@ -1379,7 +1380,7 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
     """
 
     args = get_args()
-    cfg = get_run_config()
+    cfg = get_rl_run_config()
     # Ensure packed_seq_params is always provided for CUDA graph signature consistency.
     # When sequence_packing is enabled, construct from packing config (max_sequences_per_bin).
     # When sequence_packing is disabled, construct a single-sequence default so the CUDA
@@ -2595,7 +2596,8 @@ def prepare_data_for_update(
         Tuple of (cycled iterator over dataset batches, group stats, example groups per env).
     """
     args = get_args()
-    cfg = get_run_config()
+    cfg = get_rl_run_config()
+    train_cfg = get_run_config().train
     nvtx_range = get_nvtx_range()
     runtime_state = get_rl_runtime_state()
 
@@ -2616,7 +2618,7 @@ def prepare_data_for_update(
 
     with nvtx_range("rl/prepare-data-for-update", time=True):
         with nvtx_range("rl/compute-group-stats", time=True):
-            group_stats = compute_group_stats(rollouts, tokenizer, cfg.model.transformer.max_seq_length_per_sample, request_ledger)
+            group_stats = compute_group_stats(rollouts, tokenizer, get_run_config().model.transformer.max_seq_length_per_sample, request_ledger)
 
         # Now split the rollouts across the data parallel ranks for training
         # This needs to be done at this point because we are about to calculate logprobs
@@ -2635,7 +2637,7 @@ def prepare_data_for_update(
         rollouts = [r for g in rollouts for r in g]
 
         # We might sample more than we consume in one step.
-        samples_ratio_per_step = cfg.train.global_batch_size / cfg.rl.grpo_samples_per_iteration
+        samples_ratio_per_step = train_cfg.global_batch_size / cfg.rl.grpo_samples_per_iteration
         assert samples_ratio_per_step <= 1, "You cannot use more data than you sampled."
 
         # Build training rows. A rollout collapses to one combined row when its turns form a
@@ -2663,7 +2665,7 @@ def prepare_data_for_update(
         # The rollout count is data-dependent (oversampling, group filtering), so it need not
         # divide evenly across ranks and microbatches. Pad to the next multiple of
         # (DP size * micro_batch_size) with inert rows (zero advantage, no loss contribution).
-        pad_to_multiple = data_parallel_world_size * cfg.train.micro_batch_size
+        pad_to_multiple = data_parallel_world_size * train_cfg.micro_batch_size
         if pad_n := -len(rows) % pad_to_multiple:
             rows = rows + [PAD_ROW] * pad_n
             advantages = global_advantages = torch.cat(
@@ -2688,7 +2690,7 @@ def prepare_data_for_update(
             trajs, generation_masks, inference_logprobs, seq_lengths = prepare_trajectories(
                 rows,
                 tokenizer,
-                cfg.model.transformer.max_seq_length_per_sample,
+                get_run_config().model.transformer.max_seq_length_per_sample,
                 cfg.rl.rl_skip_bos_token,
             )
         if not has_inference_logprobs:
@@ -2696,7 +2698,7 @@ def prepare_data_for_update(
         elif sequence_packing:
             # Pad each row to seq_length and stack; an all-PAD (all-None) local slice becomes an
             # all-zero [num_rows, seq_length] tensor so this rank still joins the all_gather.
-            inference_logprobs = _pad_nonnull_with_zeros(inference_logprobs, cfg.model.transformer.max_seq_length_per_sample)
+            inference_logprobs = _pad_nonnull_with_zeros(inference_logprobs, get_run_config().model.transformer.max_seq_length_per_sample)
 
         packing_context = None
         # Build trajectories based on sequence packing or standard processing
@@ -2707,7 +2709,7 @@ def prepare_data_for_update(
                     generation_masks,
                     inference_logprobs,
                     global_advantages,
-                    cfg.model.transformer.max_seq_length_per_sample,
+                    get_run_config().model.transformer.max_seq_length_per_sample,
                     cfg.rl.rl_sequence_packing_max_sequences_per_bin,
                     cfg.rl.rl_sequence_packing_algo,
                     seq_lengths=seq_lengths,
@@ -2740,9 +2742,9 @@ def prepare_data_for_update(
                 compute_position_ids = original_position_ids
                 data_loader = DataLoader(
                     TensorDataset(compute_trajs, compute_position_ids),
-                    batch_size=cfg.train.micro_batch_size,
+                    batch_size=train_cfg.micro_batch_size,
                 )
-                logprobs_batch_size = cfg.train.micro_batch_size
+                logprobs_batch_size = train_cfg.micro_batch_size
 
         def create_loader(*logprob_columns):
             """Reconfigure the microbatch calculator and build the loader over the batch."""
@@ -2812,7 +2814,7 @@ def prepare_data_for_update(
                     forward_backward_func=forward_backward_func,
                     packing_context=packing_context,
                     trajs_batch_size=len(compute_trajs),
-                    seq_length=cfg.model.transformer.max_seq_length_per_sample,
+                    seq_length=get_run_config().model.transformer.max_seq_length_per_sample,
                     logprobs_batch_size=logprobs_batch_size,
                     dtype=dtype,
                     pp_group=pp_group,
@@ -2831,7 +2833,7 @@ def prepare_data_for_update(
                     forward_backward_func=forward_backward_func,
                     packing_context=packing_context,
                     trajs_batch_size=len(compute_trajs),
-                    seq_length=cfg.model.transformer.max_seq_length_per_sample,
+                    seq_length=get_run_config().model.transformer.max_seq_length_per_sample,
                     logprobs_batch_size=logprobs_batch_size,
                     dtype=dtype,
                     pp_group=pp_group,
@@ -2863,7 +2865,7 @@ def prepare_data_for_update(
                             inference_logprobs=packing_context.original_inference_logprobs,
                             packing_info=packing_context.packing_info,
                             generation_masks=packing_context.original_generation_masks,
-                            bin_size=cfg.model.transformer.max_seq_length_per_sample,
+                            bin_size=get_run_config().model.transformer.max_seq_length_per_sample,
                         )
                     )
 
@@ -3016,7 +3018,7 @@ def evaluate_and_print_results_rl(
             grad buffers and restore to train mode. If None, uses model parameter.
     """
     args = get_args()
-    cfg = get_run_config()
+    cfg = get_rl_run_config()
     train_state = get_train_state()
 
     # TODO(vitalyk): I do not track eval loss as in training. We probably should.
@@ -3047,7 +3049,7 @@ def evaluate_and_print_results_rl(
                     rank_info=None,
                     generation_args={
                         'temperature': cfg.rl.rl_default_temperature,
-                        'max_tokens': cfg.model.transformer.max_seq_length_per_sample,
+                        'max_tokens': get_run_config().model.transformer.max_seq_length_per_sample,
                         'top_p': cfg.rl.rl_default_top_p,
                         'top_k': cfg.rl.rl_default_top_k,
                     },
@@ -3321,7 +3323,7 @@ def megatron_rl_inference_mode(
 
     """
     args = get_args()
-    cfg = get_run_config()
+    cfg = get_rl_run_config()
     train_state = get_train_state()
     loop = get_asyncio_loop()
     nvtx_range = get_nvtx_range()
