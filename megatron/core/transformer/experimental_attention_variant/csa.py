@@ -2052,6 +2052,13 @@ class _OutputInverseRope:
                 rope_seqlen, dtype=dtype, packed_seq=packed_seq, mscale=1.0
             )
             # position_ids supersedes the kernel's built-in CP row mapping.
+            # The backward may un-rotate the saved output in place: in
+            # DSv4HybridAttention the output only feeds the grouped ``wo_a``
+            # projection (torch einsum or TE ``BatchedLinear``), whose backward
+            # (dgrad and wgrad) runs before the sparse-attention backward unless
+            # wgrad is deferred. A deferred wgrad GEMM could read an aliasing
+            # input later, so stay out of place under ``delay_wgrad_compute``
+            # (or when the config does not say).
             self.fused_params = OutputRopeParams(
                 cos=cos,
                 sin=sin,
@@ -2062,6 +2069,7 @@ class _OutputInverseRope:
                 cp_size=1 if position_ids is not None else get_pg_size(self.cp_group),
                 position_ids=position_ids,
                 sbhd_batch_size=sbhd_batch_size,
+                undo_output_in_place=not getattr(self.config, "delay_wgrad_compute", True),
             )
         else:
             rope_result = attn.rotary_pos_emb(rope_seqlen, packed_seq=packed_seq)

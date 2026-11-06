@@ -144,11 +144,13 @@ _PATH_B_SHAPES = dict(sq=4, b=2, np_=2, d=512, skv=8, n_comp=4, idx_nh=4, idx_hd
 _PATH_B_TOPK = 128
 
 
-def _path_b_inputs(requires_grad=True, b=None):
+def _path_b_inputs(requires_grad=True, b=None, np_=None):
     """Differentiable Path B leaves plus ``(b, sq, win)`` window ids."""
     s = dict(_PATH_B_SHAPES)
     if b is not None:
         s['b'] = b
+    if np_ is not None:
+        s['np_'] = np_
     win_topk = dk.get_flash_mla_topk_alignment() - 2
     torch.manual_seed(0)
 
@@ -172,7 +174,7 @@ def _path_b_inputs(requires_grad=True, b=None):
     )
 
 
-def _install_path_b_mocks(b=None):
+def _install_path_b_mocks(b=None, np_=None):
     """Install the shared full cuDNN / FlashMLA stand-ins for SBHD Path B."""
     from tests.unit_tests.transformer.experimental_attention_variant.test_csa_fused_sparse_attention_dev import (  # pylint: disable=line-too-long
         _install_full_dsa_mock,
@@ -182,7 +184,7 @@ def _install_path_b_mocks(b=None):
     return _install_full_dsa_mock(
         b=s['b'] if b is None else b,
         sq=s['sq'],
-        np_=s['np_'],
+        np_=s['np_'] if np_ is None else np_,
         d=s['d'],
         n_comp=s['n_comp'],
         idx_nh=s['idx_nh'],
@@ -386,3 +388,85 @@ class TestFusedPathBLowering:
             runs[use_kernel] = (seen['window'], indexer_loss.clone())
         assert torch.equal(runs[True][0], runs[False][0])
         assert torch.equal(runs[True][1], runs[False][1])
+
+
+class TestOutputRopeUndoInPlace:
+    """``OutputRopeParams.undo_output_in_place`` removes the backward copy of O."""
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_in_place_undo_matches_copy_path(self, reset_lazy_kernel_state):
+        from tests.unit_tests.transformer.experimental_attention_variant.test_csa_fused_sparse_attention_dev import (  # pylint: disable=line-too-long
+            _make_rotation_cos_sin,
+            _make_small_flash_mla_stub,
+        )
+
+        s = _PATH_B_SHAPES
+        # 64 heads need no FlashMLA head padding, so the saved O is a dense buffer.
+        np_ = 64
+        pos_dim = 64
+        nope_dim = s['d'] - pos_dim
+        cos, sin = _make_rotation_cos_sin(s['sq'], pos_dim, 'cuda')
+        torch.manual_seed(7)
+        grad_out = torch.randn(s['sq'], s['b'], np_ * s['d'], dtype=torch.bfloat16, device='cuda')
+        unit = torch.ones((), device='cuda')
+
+        runs = {}
+        for in_place in (False, True):
+            dk._DSA = None
+            dk._flash_mla_sparse_fwd = None
+            fake_dsa, _ = _install_path_b_mocks(np_=np_)
+            dk._flash_mla_sparse_fwd = _make_small_flash_mla_stub()
+            captured = {}
+
+            def recording_backward(q, kv, out, dout, lse, attn_sink, topk_idxs, **kwargs):
+                captured['out'] = out.detach().clone()
+                captured['out_ptr'] = out.data_ptr()
+                captured['dout'] = dout.detach().clone()
+                scale = out.float().abs().mean() + dout.float().abs().mean()
+                return {
+                    'dq': torch.full_like(q, 1.0) * scale.to(q.dtype),
+                    'dkv': torch.full_like(kv, 1.0) * scale.to(kv.dtype),
+                    'd_sink': torch.full_like(attn_sink, 1.0) * scale,
+                }
+
+            fake_dsa.sparse_attention_backward_wrapper.side_effect = recording_backward
+            rope = dk.OutputRopeParams(
+                cos=cos,
+                sin=sin,
+                nope_dim=nope_dim,
+                pos_dim=pos_dim,
+                sbhd_batch_size=s['b'],
+                undo_output_in_place=in_place,
+            )
+            inputs = _path_b_inputs(np_=np_)
+            output, indexer_loss = _run_path_b(inputs, out_rope=rope)
+            rotated = output.detach().clone()
+            leaves = [inputs[k] for k in ('query', 'kv_full', 'attn_sink')]
+            grads = torch.autograd.grad(
+                [output, indexer_loss], leaves, [grad_out.clone(), unit], retain_graph=True
+            )
+            runs[in_place] = dict(grads=grads, captured=captured, rotated=rotated)
+
+            if in_place:
+                # The backward worked on the returned buffer itself...
+                assert captured['out_ptr'] == output.data_ptr()
+                # ...which now holds the un-rotated O the kernel was handed. The
+                # output is a view the Function returned and its storage was
+                # modified in place, so autograd refuses any differentiable view
+                # of it; read the values through ``detach()``.
+                assert torch.equal(output.detach().view_as(captured['out']), captured['out'])
+                with pytest.raises(RuntimeError, match="modified inplace"):
+                    output.view_as(captured['out'])
+                # Reusing the graph is refused instead of silently reading the
+                # un-rotated values.
+                with pytest.raises(RuntimeError, match="inplace operation"):
+                    torch.autograd.grad([output, indexer_loss], leaves, [grad_out.clone(), unit])
+            else:
+                assert captured['out_ptr'] != output.data_ptr()
+                assert torch.equal(output, rotated), "copy path modified the saved output"
+
+        assert torch.equal(runs[True]['rotated'], runs[False]['rotated'])
+        for key in ('out', 'dout'):
+            assert torch.equal(runs[True]['captured'][key], runs[False]['captured'][key]), key
+        for first, second in zip(runs[True]['grads'], runs[False]['grads']):
+            assert torch.equal(first, second)
