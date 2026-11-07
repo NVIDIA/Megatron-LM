@@ -847,7 +847,10 @@ class TestNativeProjRms:
 class TestFusedProjRmsComputeH:
     """Public fused proj_rms_compute_h dispatch/fallback plus numerical correctness."""
 
-    @pytest.mark.parametrize("M,n,K", [(256, 4, 4096), (64, 2, 512), (128, 4, 2048)])
+    # K >= 8192 takes the M-split grad_x/grad_weight kernel; smaller K the work-stealing one.
+    @pytest.mark.parametrize(
+        "M,n,K", [(256, 4, 4096), (64, 2, 512), (128, 4, 2048), (256, 4, 16384)]
+    )
     def test_fwd_bwd_vs_reference(self, M, n, K):
         """E2E: public fused fwd output and bwd grads must match the PyTorch reference."""
         from megatron.core.fusions.fused_mhc_kernels import fused_proj_rms_compute_h
@@ -1804,7 +1807,8 @@ class TestBackwardAccumulateKernels:
             assert torch.equal(accumulated[4], fresh[4])
 
     @_require_cutile
-    @pytest.mark.parametrize("s,b,n,C", [(4, 2, 4, 1024), (64, 1, 4, 4096)])
+    # C=3072: the accumulating launch's 2048-wide C tiles end in a partial tile.
+    @pytest.mark.parametrize("s,b,n,C", [(4, 2, 4, 1024), (64, 1, 4, 4096), (8, 1, 4, 3072)])
     def test_h_aggregate_bwd_accumulates_gx(self, s, b, n, C):
         from megatron.core.fusions.fused_mhc_kernels import _cutile_h_aggregate_bwd
 
@@ -1820,9 +1824,14 @@ class TestBackwardAccumulateKernels:
         assert torch.equal(gh, fresh_gh)
 
     @_require_cutile
-    @pytest.mark.parametrize("M,n,hidden", [(256, 4, 4096), (128, 4, 1024)])
+    @pytest.mark.parametrize(
+        "M,n,hidden", [(256, 4, 4096), (384, 4, 2048), (64, 4, 2048), (128, 4, 1024)]
+    )
     def test_proj_rms_compute_h_bwd_accumulates_grad_x(self, M, n, hidden):
-        """Covers both the K >= 8192 kernel and the small-K work-stealing kernel."""
+        """Covers both the K >= 8192 kernel and the small-K work-stealing kernel.
+
+        The K >= 8192 cases split the M loop 4, 2 and 1 ways.
+        """
         from megatron.core.fusions.fused_mhc_kernels import (
             _cutile_fused_compute_h_proj_rms_bwd,
             _cutile_proj_rms_compute_h_fwd,

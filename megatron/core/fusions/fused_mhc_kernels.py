@@ -1199,8 +1199,7 @@ if _CUTILE_AVAILABLE:
             acc = ct.sum(x_tile * h_tile, axis=1).astype(ct.float32)
             ct.store(out, index=(pid, j), tile=acc.astype(out.dtype))
 
-    @ct.kernel
-    def _ct_h_agg_bwd_kernel(
+    def _ct_h_agg_bwd_kernel_impl(
         go, x, h_pre, gx, gh, N: ConstInt, TILE_M: ConstInt, TILE_C: ConstInt, ACCUMULATE: ConstInt
     ):
         """gx = go * h_pre (``gx += go * h_pre`` in fp32 with ACCUMULATE), gh = sum_c go * x."""
@@ -1231,6 +1230,15 @@ if _CUTILE_AVAILABLE:
             # under torch.compile, and a bf16 product makes grad_h ~3x noisier.
             gh_acc += ct.sum(go_expanded.astype(ct.float32) * x_tile.astype(ct.float32), axis=2)
         ct.store(gh, index=(pid, 0), tile=gh_acc.astype(gh.dtype))
+
+    _ct_h_agg_bwd_kernel = ct.kernel(_ct_h_agg_bwd_kernel_impl)
+    # The accumulating launch moves 1.5x the bytes of the plain one, but with
+    # the plain launch's (4 rows x 1024) tiles it ran ~2x the cost of that extra
+    # read on GB200 (DSv4: sb=4096, n=4, C=7168; 87 us plain, 150 us
+    # accumulating). One row per block with wider C tiles and 4 resident CTAs
+    # per SM keeps enough loads in flight: 115 us. The plain launch does not
+    # gain from it.
+    _ct_h_agg_bwd_acc_kernel = ct.kernel(_ct_h_agg_bwd_kernel_impl, occupancy=4)
 
     def _cutile_h_aggregate_fwd(x: Tensor, h_pre: Tensor, out: Optional[Tensor] = None) -> Tensor:
         s, b, n, C = x.shape
@@ -1282,11 +1290,16 @@ if _CUTILE_AVAILABLE:
         h_flat = h_pre.view(sb, n)
 
         # Autotune disabled — causes cudaErrorLaunchFailure during training.
-        tm, tc = math.gcd(sb, 4), math.gcd(C, 1024)
+        if accumulate:
+            # Partial C tiles are fine: loads pad with zeros, stores drop
+            # out-of-bounds elements.
+            kernel, tm, tc = _ct_h_agg_bwd_acc_kernel, 1, min(2048, _next_power_of_2(C))
+        else:
+            kernel, tm, tc = _ct_h_agg_bwd_kernel, math.gcd(sb, 4), math.gcd(C, 1024)
         ct.launch(
             stream,
             (math.ceil(sb / tm),),
-            _ct_h_agg_bwd_kernel,
+            kernel,
             (go_flat, x_flat, h_flat, gx, gh, n, tm, tc, int(accumulate)),
         )
 
@@ -2281,7 +2294,7 @@ if _CUTILE_AVAILABLE:
 
         ct.store(GRAD_R_TOTAL, index=(tile_m_id, 0), tile=grad_r_total.astype(GRAD_R_TOTAL.dtype))
 
-    @ct.kernel
+    @ct.kernel(occupancy=2)
     def _ct_fused_grad_x_weight_kernel(
         X,  # [M, K]
         WEIGHT,  # [N, K]
@@ -2289,7 +2302,7 @@ if _CUTILE_AVAILABLE:
         GRAD_R_TOTAL,  # [M, 1] precomputed
         R,  # [M, 1]
         GRAD_X,  # [M, K] output
-        GRAD_WEIGHT,  # [N, K] output
+        GRAD_WEIGHT,  # [M_SPLITS, N, K] output (per-split partial sums)
         M: int,
         N: int,
         K: int,
@@ -2300,13 +2313,17 @@ if _CUTILE_AVAILABLE:
     ):
         """Compute grad_x and grad_weight simultaneously.
 
-        Grid: (ceil(K / TILE_SIZE_K),).
-        Each block handles one K-tile and loops over all M-tiles.
-        Per M-tile: computes and stores grad_x, accumulates grad_weight.
+        Grid: (ceil(K / TILE_SIZE_K), M_SPLITS); M_SPLITS must divide the
+        number of M-tiles. Each block handles one K-tile and loops over its
+        contiguous share of the M-tiles. Per M-tile: computes and stores
+        grad_x, accumulates grad_weight; each split stores its grad_weight
+        partial sum to GRAD_WEIGHT[split] for the host to reduce.
         With ACCUMULATE, grad_x is added (in fp32) to the values already in GRAD_X.
         """
         tile_k_id = ct.bid(0)
-        NUM_M_TILES = ct.cdiv(M, TILE_SIZE_M)
+        split = ct.bid(1)
+        tiles_per_split = ct.cdiv(M, TILE_SIZE_M) // ct.num_blocks(1)
+        first_tile = split * tiles_per_split
 
         # Load weight tile once — only depends on K-tile
         weight_tile = ct.load(
@@ -2315,30 +2332,16 @@ if _CUTILE_AVAILABLE:
 
         acc_grad_weight = ct.full((TILE_SIZE_K, TILE_SIZE_N), 0.0, dtype=ct.float32)
 
-        for tile_m_id in range(NUM_M_TILES):
-            grad_proj_tile = ct.load(
-                GRAD_PROJ,
-                index=(tile_m_id, 0),
-                shape=(TILE_SIZE_M, TILE_SIZE_N),
-                padding_mode=PAD_ZERO,
-            )
+        for i in range(tiles_per_split):
+            tile_m_id = first_tile + i
+            # Issue the two [TILE_SIZE_M, TILE_SIZE_K] streams first: the loop is
+            # latency-bound, and loading the old grad_x next to the store (after
+            # the MMA) left the accumulating launch ~25% slower than the plain one.
             x_tile = ct.load(
                 X,
                 index=(tile_m_id, tile_k_id),
                 shape=(TILE_SIZE_M, TILE_SIZE_K),
                 padding_mode=PAD_ZERO,
-            )
-            grad_r_total = ct.load(
-                GRAD_R_TOTAL, index=(tile_m_id, 0), shape=(TILE_SIZE_M, 1), padding_mode=PAD_ZERO
-            )
-            r_tile = ct.load(R, index=(tile_m_id, 0), shape=(TILE_SIZE_M, 1), padding_mode=PAD_ZERO)
-            r_tile = ct.astype(r_tile, ct.float32)
-
-            # grad_x = grad_proj @ weight + grad_r_total * x / (r * K)
-            inv_rK = 1.0 / (r_tile * K)
-            acc_grad_x = (grad_r_total * inv_rK) * ct.astype(x_tile, ct.float32)
-            acc_grad_x = ct.mma(
-                grad_proj_tile.astype(ct.tfloat32), weight_tile.astype(ct.tfloat32), acc=acc_grad_x
             )
             if ACCUMULATE:
                 grad_x_prev = ct.load(
@@ -2347,10 +2350,27 @@ if _CUTILE_AVAILABLE:
                     shape=(TILE_SIZE_M, TILE_SIZE_K),
                     padding_mode=PAD_ZERO,
                 )
-                grad_x_sum = acc_grad_x + ct.astype(grad_x_prev, ct.float32)
-                ct.store(GRAD_X, index=(tile_m_id, tile_k_id), tile=grad_x_sum.astype(GRAD_X.dtype))
-            else:
-                ct.store(GRAD_X, index=(tile_m_id, tile_k_id), tile=acc_grad_x.astype(GRAD_X.dtype))
+            grad_proj_tile = ct.load(
+                GRAD_PROJ,
+                index=(tile_m_id, 0),
+                shape=(TILE_SIZE_M, TILE_SIZE_N),
+                padding_mode=PAD_ZERO,
+            )
+            grad_r_total = ct.load(
+                GRAD_R_TOTAL, index=(tile_m_id, 0), shape=(TILE_SIZE_M, 1), padding_mode=PAD_ZERO
+            )
+            r_tile = ct.load(R, index=(tile_m_id, 0), shape=(TILE_SIZE_M, 1), padding_mode=PAD_ZERO)
+            r_tile = ct.astype(r_tile, ct.float32)
+
+            # grad_x = grad_proj @ weight + grad_r_total * x / (r * K) [+ grad_x_prev]
+            inv_rK = 1.0 / (r_tile * K)
+            acc_grad_x = (grad_r_total * inv_rK) * ct.astype(x_tile, ct.float32)
+            if ACCUMULATE:
+                acc_grad_x = acc_grad_x + ct.astype(grad_x_prev, ct.float32)
+            acc_grad_x = ct.mma(
+                grad_proj_tile.astype(ct.tfloat32), weight_tile.astype(ct.tfloat32), acc=acc_grad_x
+            )
+            ct.store(GRAD_X, index=(tile_m_id, tile_k_id), tile=acc_grad_x.astype(GRAD_X.dtype))
 
             # Accumulate grad_weight += x.T @ grad_proj
             acc_grad_weight = ct.mma(
@@ -2361,8 +2381,10 @@ if _CUTILE_AVAILABLE:
 
         ct.store(
             GRAD_WEIGHT,
-            index=(0, tile_k_id),
-            tile=acc_grad_weight.transpose().astype(GRAD_WEIGHT.dtype),
+            index=(split, 0, tile_k_id),
+            tile=ct.reshape(acc_grad_weight.transpose(), (1, TILE_SIZE_N, TILE_SIZE_K)).astype(
+                GRAD_WEIGHT.dtype
+            ),
         )
 
     @ct.kernel
@@ -2604,14 +2626,33 @@ if _CUTILE_AVAILABLE:
                         tile=accumulator_da.astype(GRAD_X.dtype),
                     )
 
-    def _fused_grad_x_weight_autotune_configs(N):
+    def _fused_grad_x_weight_m_splits(M: int, tile_m: int, max_splits: int = 4) -> int:
+        """Largest power-of-two M-split count <= ``max_splits`` dividing the M-tiles.
+
+        With one block per K-tile the grid is too small to cover the SMs (224
+        blocks for K=28672), so the M loop is split across the grid's second
+        axis. Every split must own the same whole number of M-tiles.
+        """
+        num_m_tiles = math.ceil(M / tile_m)
+        splits = max_splits
+        while splits > 1 and num_m_tiles % splits != 0:
+            splits //= 2
+        return splits
+
+    def _fused_grad_x_weight_autotune_configs(M, N):
         """Autotune search space for fused grad_x + grad_weight kernel."""
         TILE_N = _next_power_of_2(N)
         tile_ms = (32, 64, 128)
         tile_ks = (32, 64, 128, 256)
         for tile_m in tile_ms:
             for tile_k in tile_ks:
-                yield {"TILE_SIZE_M": tile_m, "TILE_SIZE_N": TILE_N, "TILE_SIZE_K": tile_k}
+                for splits in sorted({1, _fused_grad_x_weight_m_splits(M, tile_m)}):
+                    yield {
+                        "TILE_SIZE_M": tile_m,
+                        "TILE_SIZE_N": TILE_N,
+                        "TILE_SIZE_K": tile_k,
+                        "M_SPLITS": splits,
+                    }
 
     _fused_grad_x_weight_best_cfg: dict = {}
 
@@ -2712,18 +2753,17 @@ if _CUTILE_AVAILABLE:
         )
 
         if K >= 8192:
-            # 1. Fused grad_x + grad_weight kernel — 1D grid (K-tiles), loops M
-            cache_key = ('grad_x_weight', M, N, K)
-            cached = _fused_grad_x_weight_best_cfg.get(cache_key)
-
-            if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
-                if cached is not None:
-                    tm, tn, tk = cached
+            # 1. Fused grad_x + grad_weight kernel — 2D grid (K-tiles, M-splits), loops M
+            def launch_grad_x_weight(tm, tn, tk, splits, grad_x_dst):
+                # One split writes grad_weight directly; more splits write fp32
+                # partials that are summed below in a fixed order (deterministic).
+                if splits == 1:
+                    grad_weight_dst = grad_weight.view(1, N, K)
                 else:
-                    tm, tn, tk = 128, TILE_N, 128
+                    grad_weight_dst = torch.empty(splits, N, K, dtype=torch.float32, device=dev)
                 ct.launch(
                     stream,
-                    (math.ceil(K / tk),),
+                    (math.ceil(K / tk), splits),
                     _ct_fused_grad_x_weight_kernel,
                     (
                         x,
@@ -2731,8 +2771,8 @@ if _CUTILE_AVAILABLE:
                         grad_proj_buf,
                         grad_r_total_buf,
                         r,
-                        grad_x,
-                        grad_weight,
+                        grad_x_dst,
+                        grad_weight_dst,
                         M,
                         N,
                         K,
@@ -2742,16 +2782,23 @@ if _CUTILE_AVAILABLE:
                         int(accumulate),
                     ),
                 )
-            else:
+                return grad_weight_dst
+
+            cache_key = ('grad_x_weight', M, N, K)
+            cached = _fused_grad_x_weight_best_cfg.get(cache_key)
+
+            if cached is None and _CUTILE_EXPERIMENTAL_AVAILABLE:
                 from types import SimpleNamespace
 
-                configs = [SimpleNamespace(**c) for c in _fused_grad_x_weight_autotune_configs(N)]
+                configs = [
+                    SimpleNamespace(**c) for c in _fused_grad_x_weight_autotune_configs(M, N)
+                ]
                 # Autotuning launches every config; an accumulating launch must run
                 # exactly once on the real buffer, so tune against a scratch copy.
                 grad_x_tune = torch.empty_like(grad_x) if accumulate else grad_x
                 tuned = ct_experimental.autotune_launch(
                     stream,
-                    grid_fn=lambda cfg: (math.ceil(K / cfg.TILE_SIZE_K),),
+                    grid_fn=lambda cfg: (math.ceil(K / cfg.TILE_SIZE_K), cfg.M_SPLITS),
                     kernel=_ct_fused_grad_x_weight_kernel,
                     args_fn=lambda cfg: (
                         x,
@@ -2760,7 +2807,7 @@ if _CUTILE_AVAILABLE:
                         grad_r_total_buf,
                         r,
                         grad_x_tune,
-                        grad_weight,
+                        torch.empty(cfg.M_SPLITS, N, K, dtype=torch.float32, device=dev),
                         M,
                         N,
                         K,
@@ -2772,32 +2819,20 @@ if _CUTILE_AVAILABLE:
                     search_space=configs,
                 )
                 best = tuned.tuned_config
-                _fused_grad_x_weight_best_cfg[cache_key] = (
-                    best.TILE_SIZE_M,
-                    best.TILE_SIZE_N,
-                    best.TILE_SIZE_K,
-                )
-                ct.launch(
-                    stream,
-                    (math.ceil(K / best.TILE_SIZE_K),),
-                    _ct_fused_grad_x_weight_kernel,
-                    (
-                        x,
-                        weight,
-                        grad_proj_buf,
-                        grad_r_total_buf,
-                        r,
-                        grad_x,
-                        grad_weight,
-                        M,
-                        N,
-                        K,
-                        best.TILE_SIZE_M,
-                        best.TILE_SIZE_N,
-                        best.TILE_SIZE_K,
-                        int(accumulate),
-                    ),
-                )
+                cached = (best.TILE_SIZE_M, best.TILE_SIZE_N, best.TILE_SIZE_K, best.M_SPLITS)
+                _fused_grad_x_weight_best_cfg[cache_key] = cached
+            if cached is None:
+                # Best on GB200 at the DSv4 shape (M=4096, K=28672) with and without
+                # ACCUMULATE: 206 -> 91 us plain, 253 -> 157 us accumulating, versus
+                # the former single-split (128, 128) default.
+                tm = 64
+                cached = (tm, TILE_N, 128, _fused_grad_x_weight_m_splits(M, tm))
+            grad_weight_dst = launch_grad_x_weight(*cached, grad_x)
+            if grad_weight_dst.shape[0] > 1:
+                if grad_weight.dtype == torch.float32:
+                    torch.sum(grad_weight_dst, dim=0, out=grad_weight)
+                else:
+                    grad_weight.copy_(grad_weight_dst.sum(dim=0))
         else:
             num_sms = torch.cuda.get_device_properties("cuda").multi_processor_count
             ct.launch(
