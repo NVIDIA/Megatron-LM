@@ -26,6 +26,11 @@ backward then rebuilds ``y`` in fp32 from it.
 The formula assumes the RoPE tables are a pure rotation: ``cos[..., :E/2] == cos[..., E/2:]``,
 the same for ``sin``, and ``cos ** 2 + sin ** 2 == 1``. Callers must not use it with a YaRN
 ``mscale != 1``.
+
+Both kernels see each head as ``(nope_dim + emb_dim) // 2`` packed channel pairs (one int32 per
+two 16-bit channels, one int64 per two fp32 channels). A RoPE pair then lives in one word, so the
+whole head is processed with contiguous vector loads and stores and no register shuffles; the
+nope pairs simply get the identity rotation. ``nope_dim`` must therefore be even.
 """
 
 from typing import Optional
@@ -41,27 +46,66 @@ from megatron.core.fusions.fused_mla_yarn_rope_apply import (
 
 
 @triton.jit
-def _load_rope_tables(COS, SIN, token_idx, stride_cos_seq, stride_sin_seq, EMB_DIM: tl.constexpr):
-    """Load one token's cos/sin halves as fp32 ``[1, EMB_DIM // 2]`` rows."""
-    half = tl.arange(0, EMB_DIM // 2)
-    cos_row = COS + token_idx * stride_cos_seq
-    sin_row = SIN + token_idx * stride_sin_seq
-    cos_left = tl.load(cos_row + half).to(tl.float32)[None, :]
-    sin_left = tl.load(sin_row + half).to(tl.float32)[None, :]
-    cos_right = tl.load(cos_row + EMB_DIM // 2 + half).to(tl.float32)[None, :]
-    sin_right = tl.load(sin_row + EMB_DIM // 2 + half).to(tl.float32)[None, :]
+def _load_pair_rope_tables(
+    COS,
+    SIN,
+    token_idx,
+    stride_cos_seq,
+    stride_sin_seq,
+    NOPE_DIM: tl.constexpr,
+    EMB_DIM: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+):
+    """Per-pair fp32 ``[1, BLOCK_P]`` rotation tables covering a whole head.
+
+    Pair ``p`` holds channels ``(2p, 2p + 1)``. The nope pairs get the identity rotation
+    (cos 1, sin 0), so a whole head is rotated without splitting it into nope and rope parts.
+    """
+    pair = tl.arange(0, BLOCK_P) - NOPE_DIM // 2
+    is_emb = (pair >= 0) & (pair < EMB_DIM // 2)
+    cos_row = COS + token_idx * stride_cos_seq + pair
+    sin_row = SIN + token_idx * stride_sin_seq + pair
+    cos_left = tl.load(cos_row, mask=is_emb, other=1.0).to(tl.float32)[None, :]
+    sin_left = tl.load(sin_row, mask=is_emb, other=0.0).to(tl.float32)[None, :]
+    cos_right = tl.load(cos_row + EMB_DIM // 2, mask=is_emb, other=1.0).to(tl.float32)[None, :]
+    sin_right = tl.load(sin_row + EMB_DIM // 2, mask=is_emb, other=0.0).to(tl.float32)[None, :]
     return cos_left, sin_left, cos_right, sin_right
 
 
 @triton.jit
-def _rope_rotate(
-    x_emb, cos_left, sin_left, cos_right, sin_right, BLOCK_H: tl.constexpr, EMB_DIM: tl.constexpr
-):
-    """Rotate interleaved pairs ``(x[2i], x[2i + 1])``; returns the interleaved result."""
-    x_1, x_2 = tl.split(tl.reshape(x_emb, (BLOCK_H, EMB_DIM // 2, 2)))
-    x_left = x_1 * cos_left - x_2 * sin_left
-    x_right = x_1 * sin_right + x_2 * cos_right
-    return tl.interleave(x_left, x_right)
+def _unpack_pairs(v, DTYPE: tl.constexpr):
+    """Split packed ``(x[2p], x[2p + 1])`` words into two fp32 tensors (little endian)."""
+    if DTYPE == tl.float32:
+        lo = v.to(tl.int32).to(tl.float32, bitcast=True)
+        hi = (v >> 32).to(tl.int32).to(tl.float32, bitcast=True)
+    else:
+        lo = v.to(tl.int16).to(DTYPE, bitcast=True).to(tl.float32)
+        hi = (v >> 16).to(tl.int16).to(DTYPE, bitcast=True).to(tl.float32)
+    return lo, hi
+
+
+@triton.jit
+def _pack_pairs(lo, hi, DTYPE: tl.constexpr):
+    """Round two fp32 tensors to ``DTYPE`` and pack them as ``(lo, hi)`` channel pairs."""
+    if DTYPE == tl.float32:
+        lo_bits = lo.to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF
+        hi_bits = hi.to(tl.int32, bitcast=True).to(tl.int64)
+        packed = lo_bits | (hi_bits << 32)
+    else:
+        lo_bits = lo.to(DTYPE).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF
+        hi_bits = hi.to(DTYPE).to(tl.int16, bitcast=True).to(tl.int32)
+        packed = lo_bits | (hi_bits << 16)
+    return packed
+
+
+@triton.jit
+def _row_token_idx(pid_m, batch_size, seq_num, cu_seqlens_q, cp_rank, cp_size):
+    """RoPE table row of query row ``pid_m`` (SBHD or zigzag-CP THD)."""
+    if cu_seqlens_q is None:
+        token_idx = pid_m // batch_size
+    else:
+        token_idx = _get_thd_token_idx(cu_seqlens_q, pid_m, seq_num, cp_rank, cp_size)
+    return token_idx
 
 
 @triton.jit
@@ -86,48 +130,48 @@ def _q_rms_norm_rope_fwd_kernel(
     head_num: tl.constexpr,
     NOPE_DIM: tl.constexpr,
     EMB_DIM: tl.constexpr,
-    BLOCK_NOPE: tl.constexpr,
+    DTYPE: tl.constexpr,
+    BLOCK_P: tl.constexpr,
     STORE_RSTD: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     """Normalize ``BLOCK_H`` heads of one row and rotate their trailing ``EMB_DIM`` channels.
 
-    X/Y: ``[rows, head_num, NOPE_DIM + EMB_DIM]`` with unit stride in the last dim. Y may not
-    alias X. RSTD: ``[rows, head_num]`` fp32, written only when ``STORE_RSTD``.
+    X/Y: ``[rows, head_num, (NOPE_DIM + EMB_DIM) // 2]`` packed channel pairs (one int32 per
+    two 16-bit channels, one int64 per two fp32 channels), strides in pairs. Y may not alias
+    X. RSTD: ``[rows, head_num]`` fp32, written only when ``STORE_RSTD``. Working on packed
+    pairs keeps the RoPE pairing inside a thread, so loads and stores stay fully vectorized
+    without any register shuffles. The grid is flat with a row's head blocks adjacent.
     """
-    pid_m = tl.program_id(axis=0)
-    pid_head = tl.program_id(axis=1)
+    HEAD_DIM: tl.constexpr = NOPE_DIM + EMB_DIM
+    HEAD_BLOCKS: tl.constexpr = (head_num + BLOCK_H - 1) // BLOCK_H
+    pid = tl.program_id(axis=0)
+    pid_m = pid // HEAD_BLOCKS
+    pid_head = pid % HEAD_BLOCKS
 
-    if cu_seqlens_q is None:
-        token_idx = pid_m // batch_size
-    else:
-        token_idx = _get_thd_token_idx(cu_seqlens_q, pid_m, seq_num, cp_rank, cp_size)
-    cos_left, sin_left, cos_right, sin_right = _load_rope_tables(
-        COS, SIN, token_idx, stride_cos_seq, stride_sin_seq, EMB_DIM
+    token_idx = _row_token_idx(pid_m, batch_size, seq_num, cu_seqlens_q, cp_rank, cp_size)
+    cos_left, sin_left, cos_right, sin_right = _load_pair_rope_tables(
+        COS, SIN, token_idx, stride_cos_seq, stride_sin_seq, NOPE_DIM, EMB_DIM, BLOCK_P
     )
 
     heads = pid_head * BLOCK_H + tl.arange(0, BLOCK_H)
     head_valid = heads < head_num
-    head_mask = head_valid[:, None]
-    nope_idx = tl.arange(0, BLOCK_NOPE)[None, :]
-    nope_mask = head_mask & (nope_idx < NOPE_DIM)
-    emb_idx = NOPE_DIM + tl.arange(0, EMB_DIM)[None, :]
+    p_idx = tl.arange(0, BLOCK_P)[None, :]
+    mask = head_valid[:, None] & (p_idx < HEAD_DIM // 2)
 
     row = pid_m.to(tl.int64)
-    x_ptr = X + row * stride_x_row + heads[:, None] * stride_x_head
-    x_nope = tl.load(x_ptr + nope_idx, mask=nope_mask, other=0.0).to(tl.float32)
-    x_emb = tl.load(x_ptr + emb_idx, mask=head_mask, other=0.0).to(tl.float32)
+    x_ptr = X + row * stride_x_row + heads[:, None] * stride_x_head + p_idx
+    x_1, x_2 = _unpack_pairs(tl.load(x_ptr, mask=mask, other=0), DTYPE)
 
-    sum_sq = tl.sum(x_nope * x_nope, axis=1) + tl.sum(x_emb * x_emb, axis=1)
-    rstd = tl.rsqrt(sum_sq / (NOPE_DIM + EMB_DIM) + eps)
+    rstd = tl.rsqrt(tl.sum(x_1 * x_1 + x_2 * x_2, axis=1) / HEAD_DIM + eps)
     r = rstd[:, None]
 
     # RoPE and the per-head scale commute; rotate first and round once at the store.
-    y_emb = _rope_rotate(x_emb, cos_left, sin_left, cos_right, sin_right, BLOCK_H, EMB_DIM) * r
+    y_1 = (x_1 * cos_left - x_2 * sin_left) * r
+    y_2 = (x_1 * sin_right + x_2 * cos_right) * r
 
-    y_ptr = Y + row * stride_y_row + heads[:, None] * stride_y_head
-    tl.store(y_ptr + nope_idx, (x_nope * r).to(Y.dtype.element_ty), mask=nope_mask)
-    tl.store(y_ptr + emb_idx, y_emb.to(Y.dtype.element_ty), mask=head_mask)
+    y_ptr = Y + row * stride_y_row + heads[:, None] * stride_y_head + p_idx
+    tl.store(y_ptr, _pack_pairs(y_1, y_2, DTYPE), mask=mask)
     if STORE_RSTD:
         tl.store(RSTD + row * head_num + heads, rstd, mask=head_valid)
 
@@ -154,86 +198,93 @@ def _q_rms_norm_rope_bwd_kernel(
     head_num: tl.constexpr,
     NOPE_DIM: tl.constexpr,
     EMB_DIM: tl.constexpr,
-    BLOCK_NOPE: tl.constexpr,
+    DTYPE: tl.constexpr,
+    BLOCK_P: tl.constexpr,
     FROM_INPUT: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     """``dx = rstd * R^T (g - y * mean(g * y))`` for ``BLOCK_H`` heads of one row.
 
-    SRC is the forward output ``y`` or, when ``FROM_INPUT``, the forward input ``x`` from which
-    ``y`` is rebuilt in fp32. G and DX share strides and may alias (in-place backward).
+    Same packed-pair layout as the forward. SRC is the forward output ``y`` or, when
+    ``FROM_INPUT``, the forward input ``x`` from which ``y`` is rebuilt in fp32. G and DX share
+    strides and may alias (in-place backward).
     """
-    pid_m = tl.program_id(axis=0)
-    pid_head = tl.program_id(axis=1)
+    HEAD_DIM: tl.constexpr = NOPE_DIM + EMB_DIM
+    HEAD_BLOCKS: tl.constexpr = (head_num + BLOCK_H - 1) // BLOCK_H
+    pid = tl.program_id(axis=0)
+    pid_m = pid // HEAD_BLOCKS
+    pid_head = pid % HEAD_BLOCKS
 
-    if cu_seqlens_q is None:
-        token_idx = pid_m // batch_size
-    else:
-        token_idx = _get_thd_token_idx(cu_seqlens_q, pid_m, seq_num, cp_rank, cp_size)
-    cos_left, sin_left, cos_right, sin_right = _load_rope_tables(
-        COS, SIN, token_idx, stride_cos_seq, stride_sin_seq, EMB_DIM
+    token_idx = _row_token_idx(pid_m, batch_size, seq_num, cu_seqlens_q, cp_rank, cp_size)
+    cos_left, sin_left, cos_right, sin_right = _load_pair_rope_tables(
+        COS, SIN, token_idx, stride_cos_seq, stride_sin_seq, NOPE_DIM, EMB_DIM, BLOCK_P
     )
 
     heads = pid_head * BLOCK_H + tl.arange(0, BLOCK_H)
     head_valid = heads < head_num
-    head_mask = head_valid[:, None]
-    nope_idx = tl.arange(0, BLOCK_NOPE)[None, :]
-    nope_mask = head_mask & (nope_idx < NOPE_DIM)
-    emb_idx = NOPE_DIM + tl.arange(0, EMB_DIM)[None, :]
+    p_idx = tl.arange(0, BLOCK_P)[None, :]
+    mask = head_valid[:, None] & (p_idx < HEAD_DIM // 2)
 
     row = pid_m.to(tl.int64)
-    rstd = tl.load(RSTD + row * head_num + heads, mask=head_valid, other=0.0)
-    r = rstd[:, None]
+    r = tl.load(RSTD + row * head_num + heads, mask=head_valid, other=0.0)[:, None]
 
-    g_ptr = G + row * stride_g_row + heads[:, None] * stride_g_head
-    g_nope = tl.load(g_ptr + nope_idx, mask=nope_mask, other=0.0).to(tl.float32)
-    g_emb = tl.load(g_ptr + emb_idx, mask=head_mask, other=0.0).to(tl.float32)
-
-    src_ptr = SRC + row * stride_src_row + heads[:, None] * stride_src_head
-    s_nope = tl.load(src_ptr + nope_idx, mask=nope_mask, other=0.0).to(tl.float32)
-    s_emb = tl.load(src_ptr + emb_idx, mask=head_mask, other=0.0).to(tl.float32)
+    g_ptr = G + row * stride_g_row + heads[:, None] * stride_g_head + p_idx
+    g_1, g_2 = _unpack_pairs(tl.load(g_ptr, mask=mask, other=0), DTYPE)
+    src_ptr = SRC + row * stride_src_row + heads[:, None] * stride_src_head + p_idx
+    s_1, s_2 = _unpack_pairs(tl.load(src_ptr, mask=mask, other=0), DTYPE)
     if FROM_INPUT:
-        y_nope = s_nope * r
-        y_emb = _rope_rotate(s_emb, cos_left, sin_left, cos_right, sin_right, BLOCK_H, EMB_DIM) * r
+        y_1 = (s_1 * cos_left - s_2 * sin_left) * r
+        y_2 = (s_1 * sin_right + s_2 * cos_right) * r
     else:
-        y_nope = s_nope
-        y_emb = s_emb
+        y_1 = s_1
+        y_2 = s_2
 
     # The inner product is rotation invariant, so it is taken in the rotated basis.
-    c = (tl.sum(g_nope * y_nope, axis=1) + tl.sum(g_emb * y_emb, axis=1)) / (NOPE_DIM + EMB_DIM)
-    c = c[:, None]
-    u_nope = g_nope - c * y_nope
-    u_emb = g_emb - c * y_emb
+    c = (tl.sum(g_1 * y_1 + g_2 * y_2, axis=1) / HEAD_DIM)[:, None]
+    u_1 = g_1 - c * y_1
+    u_2 = g_2 - c * y_2
 
     # Transposed rotation, same pairing as ``_mla_rope_bwd_kernel``.
-    u_left, u_right = tl.split(tl.reshape(u_emb, (BLOCK_H, EMB_DIM // 2, 2)))
-    dx_1 = u_left * cos_left + u_right * sin_right
-    dx_2 = u_right * cos_right - u_left * sin_left
-    dx_emb = tl.interleave(dx_1, dx_2) * r
+    dx_1 = (u_1 * cos_left + u_2 * sin_right) * r
+    dx_2 = (u_2 * cos_right - u_1 * sin_left) * r
 
-    dx_ptr = DX + row * stride_g_row + heads[:, None] * stride_g_head
-    tl.store(dx_ptr + nope_idx, (u_nope * r).to(DX.dtype.element_ty), mask=nope_mask)
-    tl.store(dx_ptr + emb_idx, dx_emb.to(DX.dtype.element_ty), mask=head_mask)
+    dx_ptr = DX + row * stride_g_row + heads[:, None] * stride_g_head + p_idx
+    tl.store(dx_ptr, _pack_pairs(dx_1, dx_2, DTYPE), mask=mask)
 
 
-_Q_NORM_ROPE_CONFIGS = [
-    triton.Config({"BLOCK_H": 1}, num_warps=4),
-    triton.Config({"BLOCK_H": 2}, num_warps=4),
-    triton.Config({"BLOCK_H": 4}, num_warps=4),
-    triton.Config({"BLOCK_H": 4}, num_warps=8),
-    triton.Config({"BLOCK_H": 8}, num_warps=8),
-]
+# Packed pairs per thread. The kernels are HBM bound; on GB200 ~16 pairs (64 B of bf16) per
+# thread with one or two warps per program keeps enough loads in flight to reach copy-level
+# bandwidth, while wider programs (more warps per head) lose ~2x to cross-warp reductions and
+# low per-thread memory parallelism. Overridable for benchmarking.
+_PAIRS_PER_THREAD = 16
 
-_autotuned_q_rms_norm_rope_fwd_kernel = triton.autotune(
-    configs=_Q_NORM_ROPE_CONFIGS, key=["head_num", "NOPE_DIM", "EMB_DIM", "STORE_RSTD"]
-)(_q_rms_norm_rope_fwd_kernel)
+_TL_DTYPES = {torch.bfloat16: tl.bfloat16, torch.float16: tl.float16, torch.float32: tl.float32}
+_PAIR_DTYPES = {2: torch.int32, 4: torch.int64}
 
-# The backward may run in place (DX aliases G), so autotuning must restore it between trials.
-_autotuned_q_rms_norm_rope_bwd_kernel = triton.autotune(
-    configs=_Q_NORM_ROPE_CONFIGS,
-    key=["head_num", "NOPE_DIM", "EMB_DIM", "FROM_INPUT"],
-    restore_value=["DX"],
-)(_q_rms_norm_rope_bwd_kernel)
+
+def _as_pairs(t: torch.Tensor):
+    """``(t', pairs)``: ``t`` (copied if misaligned) and its packed channel-pair view."""
+    pair_bytes = 2 * t.element_size()
+    if (
+        t.stride(-1) != 1
+        or t.data_ptr() % pair_bytes != 0
+        or any(stride % 2 != 0 for stride in t.stride()[:-1])
+    ):
+        t = t.contiguous()
+    return t, t.view(_PAIR_DTYPES[t.element_size()])
+
+
+def _launch_config(num_heads: int, pairs_per_head: int, min_warps: int = 1):
+    """``(BLOCK_P, head_blocks, meta)``: fixed launch shape from the head size (no autotune).
+
+    ``min_warps=2`` suits the input-rebuilding backward: with one-warp programs the per-SM block
+    limit caps residency at half occupancy, which its extra math cannot hide (271 vs 240 us).
+    """
+    block_p = triton.next_power_of_2(pairs_per_head)
+    num_warps = max(min_warps, min(8, block_p // (32 * _PAIRS_PER_THREAD)))
+    block_h = max(1, 32 * num_warps * _PAIRS_PER_THREAD // block_p)
+    block_h = min(block_h, triton.next_power_of_2(num_heads))
+    return block_p, triton.cdiv(num_heads, block_h), dict(BLOCK_H=block_h, num_warps=num_warps)
 
 
 def _layout_args(q: torch.Tensor, cu_seqlens_q: Optional[torch.Tensor]):
@@ -277,26 +328,24 @@ class _FusedQRMSNormRoPE(torch.autograd.Function):
             q.shape[-1] == num_heads * head_dim
         ), f"query last dim {q.shape[-1]} != num_heads ({num_heads}) * head_dim ({head_dim})"
         _check_tables(cos, sin, emb_dim)
+        assert nope_dim % 2 == 0, "nope_dim must be even so the RoPE pairs stay aligned"
         batch_size, seq_num = _layout_args(q, cu_seqlens_q)
 
-        x = q.reshape(-1, num_heads, head_dim)
-        if x.stride(-1) != 1:
-            x = x.contiguous()
+        assert q.dtype in _TL_DTYPES, f"unsupported query dtype {q.dtype}"
+        x, x_pairs = _as_pairs(q.reshape(-1, num_heads, head_dim))
         rows = x.shape[0]
 
         y = torch.empty((*q.shape[:-1], num_heads, head_dim), dtype=q.dtype, device=q.device)
-        y_flat = y.view(rows, num_heads, head_dim)
+        y_pairs = y.view(rows, num_heads, head_dim).view(_PAIR_DTYPES[y.element_size()])
         rstd = (
             torch.empty((rows, num_heads), dtype=torch.float32, device=q.device)
             if needs_grad
-            else y_flat
+            else y_pairs
         )
-        block_nope = triton.next_power_of_2(max(nope_dim, 1))
-
-        grid = lambda META: (rows, triton.cdiv(num_heads, META["BLOCK_H"]))
-        _autotuned_q_rms_norm_rope_fwd_kernel[grid](
-            x,
-            y_flat,
+        block_p, head_blocks, meta = _launch_config(num_heads, head_dim // 2)
+        _q_rms_norm_rope_fwd_kernel[(rows * head_blocks,)](
+            x_pairs,
+            y_pairs,
             rstd,
             cos,
             sin,
@@ -305,18 +354,20 @@ class _FusedQRMSNormRoPE(torch.autograd.Function):
             cu_seqlens_q,
             cp_rank,
             cp_size,
-            x.stride(0),
-            x.stride(1),
-            y_flat.stride(0),
-            y_flat.stride(1),
+            x_pairs.stride(0),
+            x_pairs.stride(1),
+            y_pairs.stride(0),
+            y_pairs.stride(1),
             cos.stride(0),
             sin.stride(0),
             eps,
             head_num=num_heads,
             NOPE_DIM=nope_dim,
             EMB_DIM=emb_dim,
-            BLOCK_NOPE=block_nope,
+            DTYPE=_TL_DTYPES[q.dtype],
+            BLOCK_P=block_p,
             STORE_RSTD=needs_grad,
+            **meta,
         )
 
         if needs_grad:
@@ -342,17 +393,17 @@ class _FusedQRMSNormRoPE(torch.autograd.Function):
         head_dim = ctx.nope_dim + ctx.emb_dim
 
         grad = grad.contiguous()
-        g = grad.view(-1, num_heads, head_dim)
-        src = src.reshape(-1, num_heads, head_dim)
-        rows = g.shape[0]
-        block_nope = triton.next_power_of_2(max(ctx.nope_dim, 1))
-
-        grid = lambda META: (rows, triton.cdiv(num_heads, META["BLOCK_H"]))
-        _autotuned_q_rms_norm_rope_bwd_kernel[grid](
-            g,
-            src,
+        g_pairs = grad.view(-1, num_heads, head_dim).view(_PAIR_DTYPES[grad.element_size()])
+        src_pairs = src.reshape(-1, num_heads, head_dim).view(_PAIR_DTYPES[src.element_size()])
+        rows = g_pairs.shape[0]
+        block_p, head_blocks, meta = _launch_config(
+            num_heads, head_dim // 2, min_warps=1 if ctx.save_output else 2
+        )
+        _q_rms_norm_rope_bwd_kernel[(rows * head_blocks,)](
+            g_pairs,
+            src_pairs,
             rstd,
-            g,
+            g_pairs,
             cos,
             sin,
             ctx.batch_size,
@@ -360,17 +411,19 @@ class _FusedQRMSNormRoPE(torch.autograd.Function):
             ctx.cu_seqlens_q,
             ctx.cp_rank,
             ctx.cp_size,
-            g.stride(0),
-            g.stride(1),
-            src.stride(0),
-            src.stride(1),
+            g_pairs.stride(0),
+            g_pairs.stride(1),
+            src_pairs.stride(0),
+            src_pairs.stride(1),
             cos.stride(0),
             sin.stride(0),
             head_num=num_heads,
             NOPE_DIM=ctx.nope_dim,
             EMB_DIM=ctx.emb_dim,
-            BLOCK_NOPE=block_nope,
+            DTYPE=_TL_DTYPES[grad.dtype],
+            BLOCK_P=block_p,
             FROM_INPUT=not ctx.save_output,
+            **meta,
         )
         return (grad.view(ctx.in_shape),) + (None,) * 11
 
