@@ -990,6 +990,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 state_dtypes=state_dtypes,
                 optimizer_owned_master_dtypes=optimizer_owned_master_dtypes,
             )
+
     def _get_model_param_range_map(self, param: torch.nn.Parameter):
         """
         Given a model param, get the index sub-range of the param that this
@@ -3384,6 +3385,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             ):
                 if bucket_group.param_gather_handle is not None:
                     model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=True)
+
         for shard_main_group, model_group in zip(
             self.shard_fp32_from_float16_groups, self.model_float16_groups
         ):
@@ -3411,11 +3413,22 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 *self._get_nvfp4_params_and_shard_fp32_from_nvfp4(), self.data_parallel_group
             )
 
-        # Staging params into the DDP param buffer invalidates any prior "already
-        # dispatched" state. The next forward pre-hook must run post-sync cleanup,
-        # especially when MXFP8 reuses grad_data as the param AG buffer.
+        # Staging params into this optimizer's DDP param buffers invalidates their prior
+        # "already dispatched" state. The next forward pre-hook must run post-sync cleanup,
+        # especially when MXFP8 reuses grad_data as the param AG buffer. Bucket groups of other
+        # optimizers on the same model chunk keep theirs: e.g. LayerWise groups published
+        # before their master weights were offloaded must not gather again.
+        own_buckets = {id(bucket) for buffer in self.buffers for bucket in buffer.buckets}
         for model_chunk in self.model_chunks:
-            model_chunk.reset_param_sync_dispatch_state()
+            model_chunk.reset_param_sync_dispatch_state(
+                bucket_groups=[
+                    bucket_group
+                    for bucket_group in (
+                        model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
+                    )
+                    if any(id(bucket) in own_buckets for bucket in bucket_group.buckets)
+                ]
+            )
 
     @staticmethod
     def _normalize_state_dict_for_grouped_params(state_dict_flat, model_chunk):
