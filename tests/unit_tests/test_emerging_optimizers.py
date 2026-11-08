@@ -632,11 +632,12 @@ def test_default_eopt_kwargs_betas_injection(monkeypatch, accepts_betas):
 # ``muon_expert_tp_mode`` gives the routed expert weights their own NS mode (default: follow
 # ``muon_tp_mode``). When the effective modes differ, _get_megatron_emerging_optimizer keys
 # the param groups by the routed-expert marker and buckets them so that
-# _create_emerging_optimizer runs once per weight family with the bucket flag ``is_expert``;
-# the ``muon`` builders derive mode, class and process-group axes from that one flag. With
-# equal modes (the default follow) nothing splits and the registry dispatch above is
-# untouched. These construct real optimizers on tiny params at the strict defaults
-# (ns_batch_size=1), which every emerging-optimizers release supports; no distributed init.
+# _create_emerging_optimizer runs once per weight family with the bucket flag
+# ``is_expert_bucket``; the ``muon`` builders derive mode, class and process-group axes from
+# that one flag. With equal modes (the default follow) nothing splits and the registry
+# dispatch above is untouched. These construct real optimizers on tiny params at the strict
+# defaults (ns_batch_size=1), which every emerging-optimizers release supports; no
+# distributed init.
 
 
 class _HybridPGStub:
@@ -650,7 +651,9 @@ class _HybridPGStub:
         self.expt_tp = object()
 
 
-def _hybrid_cfg(tp_mode, expert_tp_mode=None, split_qkv=False) -> OptimizerConfig:
+def _hybrid_cfg(
+    tp_mode, expert_tp_mode=None, split_qkv=False, split_qkv_per_head=False
+) -> OptimizerConfig:
     """A muon config that passes ``OptimizerConfig.validate()`` (the layer_sharded rules)."""
     cfg = OptimizerConfig(
         optimizer='muon',
@@ -658,6 +661,7 @@ def _hybrid_cfg(tp_mode, expert_tp_mode=None, split_qkv=False) -> OptimizerConfi
         muon_tp_mode=tp_mode,
         muon_expert_tp_mode=expert_tp_mode,
         muon_split_qkv=split_qkv,
+        muon_split_qkv_per_head=split_qkv_per_head,
     )
     cfg.validate()
     return cfg
@@ -676,16 +680,16 @@ def _hybrid_group(is_expert: bool, is_expert_parallel=None, optimizer=None):
     return group
 
 
-def _create_bucket(cfg, is_expert, pg_collection=None):
+def _create_bucket(cfg, is_expert_bucket, pg_collection=None):
     """Build one bucket the way _get_megatron_emerging_optimizer does: the bucket flag is
     passed explicitly, never re-inferred from the groups."""
     optimizer, init_state_fn = eo_mod._create_emerging_optimizer(
         cfg,
-        [_hybrid_group(is_expert)],
+        [_hybrid_group(is_expert_bucket)],
         'muon',
         [_DispatchChunk()],
         pg_collection,
-        is_expert=is_expert,
+        is_expert_bucket=is_expert_bucket,
     )
     assert init_state_fn is eo_mod._EMERGING_OPTIMIZERS['muon'].init_state_fn
     return optimizer
@@ -695,11 +699,11 @@ def test_hybrid_routes_buckets_to_different_classes():
     cfg = _hybrid_cfg('auto', 'layer_sharded')
     assert muon_modes_are_hybrid(cfg)
 
-    dense_opt = _create_bucket(cfg, is_expert=False)
+    dense_opt = _create_bucket(cfg, is_expert_bucket=False)
     assert type(dense_opt) is eo_mod.TensorParallelMuon
     assert dense_opt.tp_mode == 'auto', "dense bucket must honor muon_tp_mode"
 
-    expert_opt = _create_bucket(cfg, is_expert=True)
+    expert_opt = _create_bucket(cfg, is_expert_bucket=True)
     assert isinstance(expert_opt, LayerShardedMuon)
     # 'layer_sharded' is the registry selector; the class receives the bitwise reference
     # mode for its delegated (fallback/degenerate) paths.
@@ -709,21 +713,21 @@ def test_hybrid_routes_buckets_to_different_classes():
 def test_hybrid_buckets_get_their_domain_groups_and_class():
     pgs = _HybridPGStub()
     expert_opt = _create_bucket(
-        _hybrid_cfg('auto', 'layer_sharded'), is_expert=True, pg_collection=pgs
+        _hybrid_cfg('auto', 'layer_sharded'), is_expert_bucket=True, pg_collection=pgs
     )
     assert expert_opt.gtp_remat_group is pgs.expt_gtp_remat
     assert expert_opt.tp_group is pgs.expt_tp
 
     # Reverse hybrid: the DENSE bucket's LayerShardedMuon keeps the dense domain.
     dense_opt = _create_bucket(
-        _hybrid_cfg('layer_sharded', 'duplicated'), is_expert=False, pg_collection=pgs
+        _hybrid_cfg('layer_sharded', 'duplicated'), is_expert_bucket=False, pg_collection=pgs
     )
     assert isinstance(dense_opt, LayerShardedMuon)
     assert dense_opt.gtp_remat_group is pgs.gtp_remat
     assert dense_opt.tp_group is pgs.tp
     # ... and its expert bucket is a TensorParallelMuon running the expert mode.
     expert_opt = _create_bucket(
-        _hybrid_cfg('layer_sharded', 'duplicated'), is_expert=True, pg_collection=pgs
+        _hybrid_cfg('layer_sharded', 'duplicated'), is_expert_bucket=True, pg_collection=pgs
     )
     assert type(expert_opt) is eo_mod.TensorParallelMuon
     assert expert_opt.tp_mode == 'duplicated'
@@ -744,61 +748,67 @@ def test_expert_mode_equal_to_dense_is_not_hybrid(tp_mode, expert_tp_mode):
     cfg = _hybrid_cfg(tp_mode, expert_tp_mode)
     assert not muon_modes_are_hybrid(cfg)
     expected = LayerShardedMuon if tp_mode == 'layer_sharded' else eo_mod.TensorParallelMuon
-    for is_expert in (False, True):
-        optimizer = _create_bucket(cfg, is_expert)
-        assert isinstance(optimizer, expected), f"tp_mode={tp_mode}, is_expert={is_expert}"
+    for is_expert_bucket in (False, True):
+        optimizer = _create_bucket(cfg, is_expert_bucket)
+        assert isinstance(
+            optimizer, expected
+        ), f"tp_mode={tp_mode}, is_expert_bucket={is_expert_bucket}"
         if expected is eo_mod.TensorParallelMuon:
             assert optimizer.tp_mode == tp_mode
 
 
-def test_hybrid_expert_bucket_tolerates_split_qkv():
-    """Under hybrid modes split-QKV may stay on for the dense (TensorParallelMuon) bucket;
-    the expert LayerShardedMuon bucket, which owns no QKV, gets it forced off instead of
-    tripping the constructor reject."""
-    cfg = _hybrid_cfg('auto', 'layer_sharded', split_qkv=True)
-    dense_opt = _create_bucket(cfg, is_expert=False)
+@pytest.mark.parametrize("split_qkv_per_head", [False, True])
+def test_hybrid_expert_bucket_tolerates_split_qkv(split_qkv_per_head):
+    """Under hybrid modes split-QKV (per projection or per head) may stay on for the dense
+    (TensorParallelMuon) bucket; the expert LayerShardedMuon bucket, which owns no QKV, gets
+    it forced off instead of tripping the layer-sharded rejects."""
+    cfg = _hybrid_cfg(
+        'auto', 'layer_sharded', split_qkv=True, split_qkv_per_head=split_qkv_per_head
+    )
+    dense_opt = _create_bucket(cfg, is_expert_bucket=False)
     assert dense_opt.split_qkv is True, "dense bucket must keep split-QKV"
-    expert_opt = _create_bucket(cfg, is_expert=True)
+    assert dense_opt.split_qkv_per_head is split_qkv_per_head
+    expert_opt = _create_bucket(cfg, is_expert_bucket=True)
     assert isinstance(expert_opt, LayerShardedMuon)
     assert expert_opt.split_qkv is False
 
 
 def test_bucketing_splits_on_the_two_expert_notions():
-    """_bucket_emerging_param_groups: the communication flag splits only off the layer-wise
-    path; the semantic flag splits the primary Muon optimizer only under hybrid modes; scalar
+    """_bucket_emerging_param_groups: the communication flag splits every group except the
+    primary optimizer's on the layer-wise path (the sibling DistributedOptimizers keep it);
+    the semantic flag splits the primary Muon optimizer only under hybrid modes; scalar
     groups never split on it. The EP=1 routed expert (allreduce=True, so not expert-parallel)
     is the corner case the semantic flag exists for."""
     dense = _hybrid_group(False)
     routed = _hybrid_group(True)  # EP>1: both flags set
     routed_ep1 = _hybrid_group(True, is_expert_parallel=False)  # EP=1, matching sizes
     scalar = _hybrid_group(False, optimizer='adam')
-    groups = [dense, routed, routed_ep1, scalar]
+    scalar_routed = _hybrid_group(True, optimizer='adam')  # EP>1 scalar of an expert
+    groups = [dense, routed, routed_ep1, scalar, scalar_routed]
+    scalar_buckets = {('adam', False, False), ('adam', True, False)}
 
-    # Layer-wise + hybrid: the comm split is collapsed, the semantic split applies to muon.
+    # Layer-wise + hybrid: the comm split is collapsed and the semantic split applies, both
+    # for muon only.
     buckets = _bucket_emerging_param_groups(
         groups, 'muon', use_layer_wise=True, use_hybrid_muon_modes=True
     )
-    assert set(buckets) == {('muon', False, False), ('muon', False, True), ('adam', False, False)}
+    assert set(buckets) == {('muon', False, False), ('muon', False, True)} | scalar_buckets
     assert buckets[('muon', False, True)] == [routed, routed_ep1]
     assert buckets[('muon', False, False)] == [dense]
 
-    # Layer-wise, not hybrid: one bucket per optimizer name, as before this flag existed.
+    # Layer-wise, not hybrid: one muon bucket, as before this flag existed.
     buckets = _bucket_emerging_param_groups(
         groups, 'muon', use_layer_wise=True, use_hybrid_muon_modes=False
     )
-    assert set(buckets) == {('muon', False, False), ('adam', False, False)}
+    assert set(buckets) == {('muon', False, False)} | scalar_buckets
 
     # Plain path + hybrid: the comm flag splits too; the EP=1 expert shares the dense comm
     # groups (grad stats over mp) but still gets the expert mode.
     buckets = _bucket_emerging_param_groups(
         groups, 'muon', use_layer_wise=False, use_hybrid_muon_modes=True
     )
-    assert set(buckets) == {
-        ('muon', False, False),
-        ('muon', True, True),
-        ('muon', False, True),
-        ('adam', False, False),
-    }
+    muon_buckets = {('muon', False, False), ('muon', True, True), ('muon', False, True)}
+    assert set(buckets) == muon_buckets | scalar_buckets
 
 
 @pytest.mark.skipif(
