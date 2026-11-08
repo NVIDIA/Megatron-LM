@@ -3,8 +3,9 @@ import copy
 import logging
 import warnings
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import astuple
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 from torch.optim import SGD as CPUSGD
@@ -328,7 +329,7 @@ def _get_param_groups(
     process_group: Optional[torch.distributed.ProcessGroup] = None,
     param_norm_check: Optional[ParamNormCheck] = None,
     *,
-    expert_param_fn: Optional[Callable[[torch.nn.Parameter], bool]] = None,
+    expert_param_fn: Callable[[torch.nn.Parameter], bool] | None = None,
 ) -> List[Dict]:
     """Create parameter groups for optimizer.
 
@@ -352,7 +353,7 @@ def _get_param_groups(
         param_norm_check (Optional[ParamNormCheck]): records whether any rank of
             ``process_group`` has a parameter norm recipe, so that all of them check it, and
             raises the setup errors that any of them has recorded so far.
-        expert_param_fn (Optional[Callable[[torch.nn.Parameter], bool]]): semantic
+        expert_param_fn (Callable[[torch.nn.Parameter], bool] | None): semantic
             routed-expert predicate. When given, the groups are additionally keyed by it and
             carry ``is_expert``, so dense and routed-expert weights never share a group even
             when they share process groups (EP=1 with matching dense/expert TP and GTP sizes,
@@ -542,8 +543,8 @@ def _is_routed_expert_param(param: torch.nn.Parameter) -> bool:
 
 
 def _bucket_emerging_param_groups(
-    param_groups: List[Dict], eopt_name: str, use_layer_wise: bool, hybrid_muon_modes: bool
-) -> Dict[Tuple[str, bool, bool], List[Dict]]:
+    param_groups: list[dict], eopt_name: str, use_layer_wise: bool, use_hybrid_muon_modes: bool
+) -> defaultdict[tuple[str, bool, bool], list[dict]]:
     """Bucket param groups by ``(optimizer_name, is_expert_parallel, is_expert)``; one base
     optimizer is built per bucket.
 
@@ -557,12 +558,14 @@ def _bucket_emerging_param_groups(
     dense/expert modes, so each weight family gets the base optimizer its mode selects.
     Scalar (adam/lion) groups never split on it.
     """
-    grouped: Dict[Tuple[str, bool, bool], List[Dict]] = defaultdict(list)
+    grouped: defaultdict[tuple[str, bool, bool], list[dict]] = defaultdict(list)
     for group in param_groups:
         opt_name = group.get('optimizer', eopt_name)
         owned_by_layer_wise = use_layer_wise and opt_name == eopt_name
         is_expert_parallel = bool(group['is_expert_parallel']) and not owned_by_layer_wise
-        is_expert = hybrid_muon_modes and opt_name == 'muon' and bool(group.get('is_expert', False))
+        is_expert = (
+            use_hybrid_muon_modes and opt_name == 'muon' and bool(group.get('is_expert', False))
+        )
         grouped[(opt_name, is_expert_parallel, is_expert)].append(group)
     return grouped
 
@@ -1081,17 +1084,17 @@ def _get_megatron_emerging_optimizer(
     # Muon modes the groups are additionally keyed by the routed-expert marker, so EP=1
     # experts (allreduce=True, otherwise grouped with the dense weights) still form their own
     # groups and reach the expert bucket.
-    hybrid_muon_modes = eopt_name == 'muon' and muon_modes_are_hybrid(config)
+    use_hybrid_muon_modes = eopt_name == 'muon' and muon_modes_are_hybrid(config)
     all_param_groups = _get_param_groups(
         model_chunks,
         config,
         config_overrides,
         param_group_process_group,
         param_norm_check,
-        expert_param_fn=_is_routed_expert_param if hybrid_muon_modes else None,
+        expert_param_fn=_is_routed_expert_param if use_hybrid_muon_modes else None,
     )
     grouped_param_groups = _bucket_emerging_param_groups(
-        all_param_groups, eopt_name, use_layer_wise, hybrid_muon_modes
+        all_param_groups, eopt_name, use_layer_wise, use_hybrid_muon_modes
     )
     if use_layer_wise and any(
         # A separate DistributedOptimizer with byte-level sharding handles any group
