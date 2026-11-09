@@ -23,6 +23,7 @@ from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_spec,
+    get_gpt_mtp_block_spec,
     get_mlp_module_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
@@ -36,6 +37,54 @@ from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_fa_min_version, is_te_min_version
 from tests.unit_tests.test_utilities import Utils
+
+
+@pytest.mark.parametrize("mtp_num_layers", [None, 1])
+@pytest.mark.parametrize("tied", [False, True])
+def test_zero_out_wgrad_on_tied_embedding_mtp_stage(tied, mtp_num_layers):
+    """With PP > 1, ``zero_out_wgrad`` marks the embedding weight on the MTP stage of tied
+    embeddings: its MTP lookup (fused into main_grad, setting the sticky
+    ``grad_added_to_main_grad``) shares the weight with the output layers, whose weight gradient
+    fused linear cross entropy returns through ``param.grad``. Without the flag the DDP hook
+    drops that gradient. No other PP > 1 stage gets the flag.
+    """
+    Utils.initialize_model_parallel(pipeline_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=64,
+            num_attention_heads=4,
+            pipeline_model_parallel_size=2,
+            pipeline_dtype=torch.bfloat16,
+            mtp_num_layers=mtp_num_layers,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+        )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        layer_spec = get_gpt_layer_with_transformer_engine_spec()
+        mtp_spec = (
+            get_gpt_mtp_block_spec(config, layer_spec, use_transformer_engine=True)
+            if mtp_num_layers
+            else None
+        )
+        model = GPTModel(
+            config,
+            layer_spec,
+            vocab_size=128,
+            max_sequence_length=16,
+            pre_process=parallel_state.is_pipeline_first_stage(),
+            post_process=parallel_state.is_pipeline_last_stage(),
+            share_embeddings_and_output_weights=tied,
+            mtp_block_spec=mtp_spec,
+            pg_collection=pg_collection,
+        )
+        assert model.mtp_process == (bool(mtp_num_layers) and model.post_process)
+        expected = {"embedding.word_embeddings.weight"} if tied and model.mtp_process else set()
+        flagged = {n for n, p in model.named_parameters() if getattr(p, "zero_out_wgrad", False)}
+        assert flagged == expected
+    finally:
+        Utils.destroy_model_parallel()
 
 
 class TestGPTModel:

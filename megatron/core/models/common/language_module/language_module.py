@@ -212,6 +212,16 @@ class LanguageModule(MegatronModule):
         # The shared embedding weights need to be materialized before they are all-reduced.
         self._materialize_shared_embedding_weight()
 
+        # With tied embeddings the MTP stage also uses the embedding weight in an output layer:
+        # its MTP lookup and the main and MTP output layers share it in one backward. A consumer
+        # that fuses its wgrad into main_grad (the fused lookup, the output linear) sets the
+        # sticky grad_added_to_main_grad, after which the DDP hook ignores param.grad, so the
+        # gradient that fused linear cross entropy (or an unfused lookup) returns through
+        # param.grad would be dropped. zero_out_wgrad makes the lookup unfused, the linear
+        # dummies zero, and the hook add param.grad, as at PP=1 above.
+        if self.share_embeddings_and_output_weights and getattr(self, 'mtp_process', False):
+            self.shared_embedding_or_output_weight().zero_out_wgrad = True
+
         if (
             is_vp_first_stage(self.vp_stage, self.vp_size)
             and is_pp_first_stage(self.pp_group)
