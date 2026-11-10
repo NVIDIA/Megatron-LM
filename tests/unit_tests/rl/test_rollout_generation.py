@@ -69,6 +69,51 @@ async def test_megatron_local_preserves_explicit_greedy_temperature(
     assert client.chat.completions.create.await_args.kwargs["temperature"] == expected_temperature
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "top_k, expected_top_k",
+    [(None, 20), (-1, 0), (0, 0), (5, 5)],
+    ids=["unset", "rl-default-disabled", "disabled", "explicit"],
+)
+async def test_megatron_local_samples_with_requested_top_k(monkeypatch, top_k, expected_top_k):
+    """The requested top_k must reach the server and win over the model's
+    generation_config default; an unset top_k keeps that default."""
+    monkeypatch.setattr("megatron.rl.inference.megatron.get_run_config", lambda: MagicMock())
+    monkeypatch.setattr("megatron.rl.inference.megatron.get_tokenizer", lambda: MagicMock(bos=None))
+    from megatron.core.inference.text_generation_server.dynamic_text_gen_server.endpoints.common import (
+        parse_sampling_params,
+    )
+
+    choice = MagicMock(finish_reason="stop")
+    choice.message.model_dump.return_value = {"role": "assistant", "content": "response"}
+    choice.message.raw_text = "response"
+    choice.message.prompt_token_ids = [1]
+    choice.message.generation_token_ids = [2]
+    choice.message.generation_log_probs = [0.0]
+
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(
+        return_value=MagicMock(id="completion-id", choices=[choice])
+    )
+    server = MegatronLocal(host="localhost", port=0)
+    server._openai_client = client
+    request = InferenceRequest(
+        prompt=[LLMChatMessage(role="user", content="prompt")],
+        generation_args={"temperature": 1.0, "top_p": 0.0, "top_k": top_k},
+    )
+
+    await server.base_generate(request)
+
+    kwargs = client.chat.completions.create.await_args.kwargs
+    body = {k: v for k, v in kwargs.items() if k != "extra_body"} | kwargs["extra_body"]
+    # A Qwen-style model whose generation_config.json declares top_k=20.
+    tokenizer = MagicMock(generation_config={"temperature": 0.7, "top_p": 0.8, "top_k": 20})
+    params, _ = parse_sampling_params(
+        body, {}, tokenizer, completions_mode=False, return_prompt_tokens=True
+    )
+    assert params.top_k == expected_top_k
+
+
 class MockInferenceInterface(ReturnsRaw):
     """Mock raw-text inference interface with configurable per-prompt delays.
 
