@@ -85,9 +85,15 @@ class TECudaGraphOffloadingInterface:
 
     def forward_record(self) -> None:
         """Record the forward event for cuda graph capture."""
+        from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+            _is_te_slot_graph_capturing,
+        )
+
         mgr = self._manager
         torch.cuda.current_stream().record_event(self._cuda_graph_event)
-        torch.cuda.current_stream().wait_stream(mgr.d2h_stream)
+        # Slot hooks join their own transfers, not the legacy group's stream work.
+        if not _is_te_slot_graph_capturing():
+            torch.cuda.current_stream().wait_stream(mgr.d2h_stream)
 
     @staticmethod
     def backward_record(tensor) -> torch.Tensor:
@@ -127,7 +133,10 @@ class TECudaGraphBackwardReloadSyncFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         """Queue the event and H2D join at the current TE callable's GraphTask tail."""
-        from megatron.core.pipeline_parallel.fine_grained_activation_offload import debug_rank
+        from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+            _is_te_slot_graph_capturing,
+            debug_rank,
+        )
 
         debug_rank("TECudaGraphBackwardReloadSyncFunction backward")
 
@@ -137,11 +146,13 @@ class TECudaGraphBackwardReloadSyncFunction(torch.autograd.Function):
             current_stream = torch.cuda.current_stream()
             # TE uses this external event to synchronize the main stream after
             # replay. Record it only after the entire GraphTask, including all
-            # requested parameter and input gradients, has completed. The following
-            # H2D join remains after the event so next-group reload can overlap
-            # main-stream work while still belonging to the captured graph.
+            # requested parameter and input gradients, has completed.
             current_stream.record_event(off_interface.cuda_graph_event())
-            current_stream.wait_stream(mgr.h2d_stream)
+            # The H2D join follows the event so next-group reload can overlap main-stream
+            # work while still belonging to the captured graph. Slot hooks join their own
+            # transfers, not the legacy group's stream work.
+            if not _is_te_slot_graph_capturing():
+                current_stream.wait_stream(mgr.h2d_stream)
 
         # TE warms up and captures every callable with a separate autograd.backward(),
         # so this callback runs before that callable's backward capture context closes.

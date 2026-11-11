@@ -1084,7 +1084,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             )
 
         self.attn_norm_manager = self.off_interface(
-            self.offload_attn_norm and recompute_context is None, hidden_states, "attn_norm"
+            self.offload_attn_norm and recompute_context is None,
+            hidden_states,
+            "attn_norm",
+            owner=self,
         )
         if input_is_normalized:
             # AttnRes norm fusion: the depth aggregation already applied input_layernorm
@@ -1363,6 +1366,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             self.offload_mlp_norm and residual_stream_recompute_context is None,
             hidden_states,
             "mlp_norm",
+            owner=self,
         )
         if input_is_normalized:
             # AttnRes norm fusion: the depth aggregation already applied pre_mlp_layernorm
