@@ -1240,6 +1240,7 @@ def get_global_unique_param_name(model_chunks, param):
     Returns:
         The global unique parameter name.
     """
+
     param_name = None
     for model in model_chunks:
         for name, p in model.named_parameters():
