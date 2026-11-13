@@ -650,6 +650,9 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     gather buffers' contents are forgotten and the recorded prefetch plans are built. Shards may
     therefore change only after it (finalize_model_grads calls it before the optimizer step).
     """
+    # Whole-step capture finalizes the accumulation too: it is part of the captured step, and
+    # skipping it would drop a wgrad that the accumulation window left for the fence to flush.
+    run_accum_fence = _FULL_ITERATION or not torch.cuda.is_current_stream_capturing()
     # Before wait_async_comms(), which waits without adding; also while capturing, or an in-flight
     # RS would be lost. The adds run on this stream, so they precede any DP collective that their
     # grad-ready dispatches.
@@ -665,7 +668,7 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     _end_gather_iteration()
     # AFTER the joins: this fires grad-ready, which can dispatch a DP collective that would
     # race peers' main_grad.add_ still queued on rs_stream.
-    if not torch.cuda.is_current_stream_capturing():
+    if run_accum_fence:
         _finalize_wgrad_accumulation()
     # The per-layer CG runner replay streams exist only in the eager / per-layer-CG path; under
     # whole-step capture there are no runners, so stop here while capturing.
@@ -3030,14 +3033,18 @@ class GTPShardedParam(torch.nn.Parameter):
         return self.wgrad_reduce_scatter(wgrads, nvtx_label=nvtx_label)
 
     def _can_accumulate_wgrad(self) -> bool:
-        """Eligibility, not state: opted in, and not on a graphed or ring-slot path.
+        """Eligibility, not state: opted in, and not on a partially graphed or ring-slot path.
 
         Whether it IS accumulating right now is ``_wgrad_accum_buf is not None``.
         """
         if not self._wgrad_accum_enabled:
             return False
-        # A graph bakes in the schedule and the ring slot owns its own lifecycle.
-        if _chain_is_graphed(self.chain_id) or torch.cuda.is_current_stream_capturing():
+        # A partial graph bakes in one backward's schedule, and the ring slot owns its own
+        # lifecycle. A full-iteration graph holds every forward and backward of the step and
+        # its fence, so the whole accumulation window is inside the capture and replays as is.
+        if not _FULL_ITERATION and (
+            _chain_is_graphed(self.chain_id) or torch.cuda.is_current_stream_capturing()
+        ):
             return False
         return getattr(self, "_gtp_graph_wgrad_ring_slot", None) is None
 
