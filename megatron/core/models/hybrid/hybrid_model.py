@@ -32,6 +32,7 @@ from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
+    check_shared_prefix_mtp,
     mtp_on_this_rank,
     process_mtp_loss,
 )
@@ -751,6 +752,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             self.preprocess_for_paged_stash()
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        check_shared_prefix_mtp(packed_seq_params, self.config)
 
         in_inference_mode = InferenceMode.is_active()
         if self._has_custom_layers and (inference_context is not None or in_inference_mode):
