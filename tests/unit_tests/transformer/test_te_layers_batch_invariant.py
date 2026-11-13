@@ -16,6 +16,7 @@ from megatron.core.extensions.transformer_engine import (
 )
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.custom_layers import batch_invariant_kernels as bik
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     assert_te_supports_batch_invariant_attention,
     get_batch_invariant_backend,
@@ -865,22 +866,52 @@ def test_te_native_device_metadata_workspace(monkeypatch, supported):
 # ============================================================================
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_matmul_out_writes_batch_invariant_result_in_place():
-    """`torch.matmul(..., out=buf)` (aten::mm.out) gives the batch-invariant GEMM's bits and
-    writes them into ``buf``, e.g. a symmetric-memory buffer, with no extra copy."""
-    torch.manual_seed(0)
-    x = torch.randn(48, 2, 1024, device="cuda", dtype=torch.bfloat16)
-    w = torch.randn(768, 1024, device="cuda", dtype=torch.bfloat16)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("case", ["rows", "addmm", "resized", "aliased"])
+def test_gemm_out_overloads_run_the_substituted_kernel(monkeypatch, dtype, case):
+    """`torch.matmul(..., out=)` and `torch.addmm(..., out=)` reach `aten::mm.out` and
+    `aten::addmm.out`, operators of their own that the mode substitutes too: the product has
+    the bits of the same product without `out=`. The kernel writes a suitable `out` itself;
+    an `out` that must be resized or that is an operand receives a copy of the kernel's own
+    result."""
+    torch.manual_seed(7)
+    a = torch.randn(37, 128, **_device(dtype))
+    weight = torch.randn(256, 128, **_device(dtype))
+    square = torch.randn(128, 128, **_device(dtype))
+    bias = torch.randn(256, **_device(dtype))
+    buffer = torch.zeros(64, 256, **_device(dtype))
+    product, out, written_by_kernel = {
+        # The LM-head shape: a 3-D input into rows of a larger buffer, with a strided weight.
+        "rows": (
+            lambda out: torch.matmul(a.unsqueeze(1), weight.t(), out=out),
+            buffer[:37, None],
+            True,
+        ),
+        "addmm": (lambda out: torch.addmm(bias, a, weight.t(), out=out), buffer[:37], True),
+        "resized": (lambda out: torch.mm(a, weight.t(), out=out), a.new_empty(0), False),
+        "aliased": (lambda out: torch.mm(a, square, out=out), a, False),
+    }[case]
+
+    launches = []  # Per kernel launch, the tensor it was told to write (None: its own).
+    triton_gemm = bik.matmul_persistent
+
+    def witness(a, b, bias=None, out=None):
+        launches.append(out)
+        return triton_gemm(a, b, bias=bias, out=out)
+
+    monkeypatch.setattr(bik, "matmul_persistent", witness)
+
     with set_batch_invariant_mode(True, backend="triton"):
-        ref = torch.matmul(x, w.t())
-        storage = torch.empty(
-            2 * x.shape[0] * x.shape[1] * w.shape[0], device="cuda", dtype=x.dtype
-        )
-        out = storage[: ref.numel()].view(ref.shape)
-        result = torch.matmul(x, w.t(), out=out)
-    assert result.data_ptr() == out.data_ptr()
-    assert torch.equal(out, ref)
+        expected = product(None)  # The substituted `aten::mm` / `aten::addmm`.
+        launches.clear()
+        output = product(out)
+        wrote_out = [t is not None and t.data_ptr() == out.data_ptr() for t in launches]
+        with pytest.raises(RuntimeError, match="dtype"):  # As the native kernel does.
+            product(torch.empty_like(expected, dtype=torch.float64))
+
+    assert output is out and torch.equal(out, expected)
+    assert wrote_out == [written_by_kernel]
+    assert not buffer[37:].any()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
