@@ -6,7 +6,8 @@ Inference kernels do not feed the training loss, but RL rollouts and batch-invar
 inference depend on them replaying bit-exactly. Covered here: KV-cache tensor ops and the
 fused KV append, the inference MoE activations and MXFP8 quantisation, the inference MoE
 permute/unpermute (batch-invariant path bit-exact; the atomic default path is the negative
-control), the FlashInfer per-token NVFP4 quantizer and MoE, the vLLM-derived fused MoE GEMM
+control), the FlashInfer per-token NVFP4 quantizer and MoE, the FlashInfer TRT-LLM routed BF16
+MoE, the vLLM-derived fused MoE GEMM
 and top-k sum, the batch-invariant GEMM / log-softmax / mean kernels, the CUDA-graph
 routing-map padding mask, and the zeroing of padding-token rows. Multi-rank NVLS
 symmetric-memory collectives are exempted in the manifest (they need NVLink peers).
@@ -492,6 +493,45 @@ def test_flashinfer_routing_pack_replays():
     assert_replays_bit_exact(
         fn, (routing_map, probs), backward=False, what="pack_routed_mxfp8_routing"
     )
+
+
+def test_flashinfer_trtllm_bf16_moe_replays():
+    """The routed BF16 kernel combines each live token's experts in a fixed order, in its own
+    finalize and in the stand-in for its device count alike, so replays are exact."""
+    from megatron.core.inference.moe.flashinfer_trtllm_bf16 import (
+        HAVE_FLASHINFER_TRTLLM_BF16,
+        flashinfer_trtllm_bf16_moe,
+        prepare_trtllm_bf16_weights,
+    )
+
+    if torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("the TRT-LLM routed BF16 MoE requires Blackwell")
+    if not HAVE_FLASHINFER_TRTLLM_BF16:
+        pytest.skip("FlashInfer's TRT-LLM routed BF16 MoE is unavailable")
+    seeded()
+    experts, tokens, valid, topk, hidden = 8, 384, 300, 4, 512
+    fc1, fc2 = (
+        prepare_trtllm_bf16_weights(
+            (torch.randn(experts, hidden, hidden, device="cuda") * 0.05).bfloat16()
+        )
+        for _ in range(2)
+    )
+    x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    routes = torch.rand(tokens, experts, device="cuda").topk(topk).indices
+    probs = torch.rand(tokens, topk, device="cuda")
+    # Relu2, every expert local, into one fp32 buffer with a device count below its rows.
+    arguments = dict(num_experts=experts, local_expert_offset=0, activation_type=6)
+    arguments.update(
+        out=torch.zeros(tokens, hidden, device="cuda"), valid_tokens=_dev_scalar(valid)
+    )
+
+    def run(x):
+        return flashinfer_trtllm_bf16_moe(x, routes, probs, fc1, fc2, **arguments)[:valid]
+
+    with torch.no_grad():
+        assert_replays_bit_exact(
+            run, (x,), replays=3, backward=False, what="FlashInfer TRT-LLM BF16 MoE"
+        )
 
 
 @pytest.mark.skipif(not hasattr(torch, "float8_e8m0fnu"), reason="needs torch float8 e8m0 dtype")

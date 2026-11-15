@@ -1,13 +1,16 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """TEMPORARY: FlashInfer's MoE kernels with a device-side `num_active_tokens` argument.
 
-FlashInfer is adding the matching `num_active_tokens` argument to the two kernels Megatron calls:
+FlashInfer is adding the matching `num_active_tokens` argument to the three kernels Megatron
+calls:
 
 - `cutlass_fused_moe` (bf16 experts, and MXFP8 experts with the tanh-clamped activation):
   flashinfer-ai/flashinfer#6783, which also has to accept the fp32 `output` for MXFP8 activations
-- `trtllm_fp8_block_scale_routed_moe` (MXFP8 experts): flashinfer-ai/flashinfer#6784
+- `trtllm_fp8_block_scale_routed_moe` (MXFP8 experts) and `trtllm_bf16_routed_moe` (bf16 experts
+  with `inference_flashinfer_bf16_backend='trtllm'`): flashinfer-ai/flashinfer#6784, which also
+  lets both finalize into an fp32 `output`
 
-Until a FlashInfer release ships them, this module exports both kernels under their own names,
+Until a FlashInfer release ships them, this module exports the kernels under their own names,
 taking the arguments Megatron passes them. When the installed FlashInfer accepts
 `num_active_tokens` the call is forwarded unchanged. Otherwise the kernel runs without its own
 finalize and a persistent Triton kernel finalizes the live rows into `output`; rows at or beyond
@@ -20,7 +23,9 @@ UNWIND, once `pyproject.toml` requires a FlashInfer release that ships both chan
 2. `megatron/core/inference/moe/flashinfer_mxfp8.py`:
     import `cutlass_fused_moe` and `trtllm_fp8_block_scale_routed_moe` from `flashinfer.fused_moe`
     instead of this module.
-3. Delete this file, `tests/unit_tests/determinism/kernels/test_flashinfer_active_tokens.py` and
+3. `megatron/core/inference/moe/flashinfer_trtllm_bf16.py`:
+    import `trtllm_bf16_routed_moe` from `flashinfer.fused_moe` instead of this module.
+4. Delete this file, `tests/unit_tests/determinism/kernels/test_flashinfer_active_tokens.py` and
    the `inference_flashinfer_active_tokens` entry of
    `tests/unit_tests/determinism/kernels/manifest.py`.
 """
@@ -42,6 +47,12 @@ try:
 except ImportError:
     _cutlass_fused_moe = None
     _trtllm_fp8_block_scale_routed_moe = None
+
+try:
+    from flashinfer.fused_moe import trtllm_bf16_routed_moe as _trtllm_bf16_routed_moe
+except ImportError:
+    _trtllm_bf16_routed_moe = None
+HAVE_TRTLLM_BF16_ROUTED_MOE = _trtllm_bf16_routed_moe is not None
 
 try:
     import triton
@@ -69,6 +80,7 @@ def _accepts_num_active_tokens(kernel) -> bool:
 
 CUTLASS_MOE_HAS_ACTIVE_TOKENS = _accepts_num_active_tokens(_cutlass_fused_moe)
 ROUTED_MOE_HAS_ACTIVE_TOKENS = _accepts_num_active_tokens(_trtllm_fp8_block_scale_routed_moe)
+BF16_ROUTED_MOE_HAS_ACTIVE_TOKENS = _accepts_num_active_tokens(_trtllm_bf16_routed_moe)
 
 
 def _require_triton() -> None:
@@ -336,6 +348,71 @@ def trtllm_fp8_block_scale_routed_moe(
     if num_active_tokens is None:
         return kernel(do_finalize=do_finalize, output=output)
     if ROUTED_MOE_HAS_ACTIVE_TOKENS:
+        return kernel(do_finalize=do_finalize, output=output, num_active_tokens=num_active_tokens)
+    assert (
+        do_finalize and output is not None
+    ), "the emulated num_active_tokens needs do_finalize=True and an fp32 output buffer"
+    # do_finalize=False returns [gemm2_output, expert_weights, expanded_idx_to_permuted_idx].
+    gemm2_output, _, expanded_idx = kernel(do_finalize=False)
+    finalize_routed_rows(gemm2_output, expanded_idx, topk_ids, num_active_tokens, output)
+    return output
+
+
+def trtllm_bf16_routed_moe(
+    *,
+    topk_ids: torch.Tensor,
+    hidden_states: torch.Tensor,
+    gemm1_weights: torch.Tensor,
+    gemm2_weights: torch.Tensor,
+    num_experts: int,
+    top_k: int,
+    n_group: int | None,
+    topk_group: int | None,
+    intermediate_size: int,
+    local_expert_offset: int,
+    local_num_experts: int,
+    routed_scaling_factor: float | None,
+    weight_layout: int,
+    activation_type: int,
+    routing_method_type: int = 0,
+    use_shuffled_weight: bool = True,
+    tune_max_num_tokens: int = 8192,
+    do_finalize: bool = True,
+    output: torch.Tensor | None = None,
+    num_active_tokens: torch.Tensor | None = None,
+):
+    """`flashinfer.fused_moe.trtllm_bf16_routed_moe` with `num_active_tokens`.
+
+    Keyword-only, with packed `topk_ids`. Forwarded unchanged when FlashInfer accepts the argument,
+    or when it is None. Otherwise the kernel runs with `do_finalize=False` and
+    `finalize_routed_rows` combines the FC2 rows of the live tokens into the fp32 `output`.
+    Returns `output`, as the finalized kernel does.
+    """
+    if _trtllm_bf16_routed_moe is None:
+        raise RuntimeError("flashinfer-python is required for trtllm_bf16_routed_moe.")
+    kernel = functools.partial(
+        _trtllm_bf16_routed_moe,
+        topk_ids=topk_ids,
+        hidden_states=hidden_states,
+        gemm1_weights=gemm1_weights,
+        gemm2_weights=gemm2_weights,
+        num_experts=num_experts,
+        top_k=top_k,
+        n_group=n_group,
+        topk_group=topk_group,
+        intermediate_size=intermediate_size,
+        local_expert_offset=local_expert_offset,
+        local_num_experts=local_num_experts,
+        routed_scaling_factor=routed_scaling_factor,
+        routing_method_type=routing_method_type,
+        use_shuffled_weight=use_shuffled_weight,
+        weight_layout=weight_layout,
+        tune_max_num_tokens=tune_max_num_tokens,
+        activation_type=activation_type,
+    )
+    if num_active_tokens is None:
+        return kernel(do_finalize=do_finalize, output=output)
+    if BF16_ROUTED_MOE_HAS_ACTIVE_TOKENS:
         return kernel(do_finalize=do_finalize, output=output, num_active_tokens=num_active_tokens)
     assert (
         do_finalize and output is not None

@@ -101,7 +101,12 @@ except ImportError:
     HAVE_FLASHINFER = False
 
 from megatron.core.inference.moe import ActivationType as McoreActivationType
-from megatron.core.inference.moe import InferenceGroupedGemmBackend, mcore_fused_moe, vllm_fused_moe
+from megatron.core.inference.moe import (
+    InferenceFlashInferBF16Backend,
+    InferenceGroupedGemmBackend,
+    mcore_fused_moe,
+    vllm_fused_moe,
+)
 
 # UNWIND(flashinfer num_active_tokens): once flashinfer-ai/flashinfer#6783 ships,
 # import cutlass_fused_moe from flashinfer.fused_moe instead.
@@ -121,6 +126,12 @@ from megatron.core.inference.moe.flashinfer_nvfp4 import (
     flashinfer_routed_nvfp4_moe,
     prepare_routed_nvfp4_weights,
     require_flashinfer_routed_nvfp4,
+)
+from megatron.core.inference.moe.flashinfer_trtllm_bf16 import (
+    FlashInferTrtllmBF16Weight,
+    flashinfer_trtllm_bf16_moe,
+    prepare_trtllm_bf16_weights,
+    require_flashinfer_trtllm_bf16,
 )
 
 logger = logging.getLogger(__name__)
@@ -1446,8 +1457,9 @@ class InferenceGroupedMLP(TEGroupedMLP):
     Inherits from TEGroupedMLP to reuse weight initialization and checkpoint compatibility.
     Supports three forward paths:
     - Training: delegates to parent TEGroupedMLP
-    - Inference + FlashInfer: CUTLASS fused MoE for BF16 and tanh-clamped MXFP8,
-      routed block-scale MoE for other MXFP8 activations and per-token NVFP4
+    - Inference + FlashInfer: CUTLASS fused MoE for BF16 (or the TRT-LLM routed BF16 MoE with
+      inference_flashinfer_bf16_backend='trtllm') and tanh-clamped MXFP8, routed block-scale
+      MoE for other MXFP8 activations and per-token NVFP4
     - Inference + torch: torch.nn.functional.grouped_mm with GPU-resident cumsum offsets
     - Inference + vLLM: Triton fused MoE for BF16, MCore scaled grouped GEMM for MXFP8
     """
@@ -1478,6 +1490,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
         self.inference_grouped_gemm_backend = config.inference_grouped_gemm_backend
         self._nvfp4_recipe = config.inference_moe_nvfp4_recipe
         self._nvfp4_weights = None
+        self._flashinfer_bf16_backend = config.inference_flashinfer_bf16_backend
 
         if self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER:
             if not HAVE_FLASHINFER:
@@ -1485,6 +1498,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
                     "flashinfer-python is required when inference_grouped_gemm_backend="
                     "'flashinfer'."
                 )
+            if self._flashinfer_bf16_backend == InferenceFlashInferBF16Backend.TRTLLM:
+                require_flashinfer_trtllm_bf16()
             self._flashinfer_activation_type = self._resolve_flashinfer_activation_type()
 
         self._mcore_activation_type = self._resolve_mcore_activation_type()
@@ -1736,15 +1751,32 @@ class InferenceGroupedMLP(TEGroupedMLP):
         prepare_routed_nvfp4_weights(self._fc1_weight, self._fc2_weight, out=self._nvfp4_weights)
         return True
 
-    def refresh_cache(self) -> None:
-        """Requantize the per-token NVFP4 expert weights after a refit.
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def refresh_flashinfer_trtllm_bf16_weights(self) -> bool:
+        """Re-derive the TRT-LLM BF16 expert weights in place after the canonical stacks change.
 
-        Refit writes the BF16 stacks, so without this the NVFP4 kernel keeps
-        serving the weights quantized at the first forward.
+        Returns whether derived FlashInfer weights were refreshed.
+        """
+        if not self._concatenated_weights_built or not isinstance(
+            self._fc1_weight, FlashInferTrtllmBF16Weight
+        ):
+            return False
+        prepare_trtllm_bf16_weights(self._fc1_canonical_weight, out=self._fc1_weight)
+        prepare_trtllm_bf16_weights(self._fc2_canonical_weight, out=self._fc2_weight)
+        return True
+
+    def refresh_cache(self) -> None:
+        """Re-derive the FlashInfer expert weights built from the BF16 stacks after a refit.
+
+        Refit writes the BF16 stacks, so without this the NVFP4 or TRT-LLM BF16 kernel
+        keeps serving the weights derived at the first forward.
         """
         super().refresh_cache()
-        if self.refresh_flashinfer_nvfp4_weights():
-            # Requantization is asynchronous. Synchronize before another stream replays
+        refreshed = self.refresh_flashinfer_nvfp4_weights()
+        refreshed = self.refresh_flashinfer_trtllm_bf16_weights() or refreshed
+        if refreshed:
+            # Re-derivation is asynchronous. Synchronize before another stream replays
             # graphs that read these derived weight buffers.
             torch.cuda.synchronize()
 
@@ -1752,16 +1784,19 @@ class InferenceGroupedMLP(TEGroupedMLP):
     def _build_concatenated_weights(self):
         """Create big contiguous weight tensors that share storage with TE's per-expert parameters.
 
-        Creates _fc1_weight and _fc2_weight as contiguous tensors of shape
-        [num_experts, out_features, in_features]. Instead of replacing TE's parameters
-        (which breaks TE's internal bookkeeping), we redirect each parameter's .data
-        to be a view into the contiguous buffer. The nn.Parameter objects themselves
-        remain untouched in TE's module, preserving FP8 scaling state, etc.
+        Creates contiguous stacks of shape [num_experts, out_features, in_features]. Instead of
+        replacing TE's parameters (which breaks TE's internal bookkeeping), we redirect each
+        parameter's .data to be a view into the contiguous buffer. The nn.Parameter objects
+        themselves remain untouched in TE's module, preserving FP8 scaling state, etc.
 
         This allows:
         - TE's forward to work correctly (same Parameter objects, same internal state)
         - Training updates to flow through (param.data is a view into the big tensor)
         - torch.nn.functional.grouped_mm / FlashInfer to use the big tensor directly
+
+        The stacks are _fc1_weight/_fc2_weight, except with inference_flashinfer_bf16_backend=
+        'trtllm': then they are _fc1_canonical_weight/_fc2_canonical_weight (the refit
+        destination) and _fc1_weight/_fc2_weight are the kernel's derived BlockMajorK copies.
         """
         # Get device/dtype from existing TE weights
         device = self.linear_fc1.weight0.device
@@ -1771,8 +1806,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
         fc2_shape = self.linear_fc2.weight0.shape
 
         # Create big contiguous tensors
-        _fc1_weight = torch.empty(self.num_local_experts, *fc1_shape, device=device, dtype=dtype)
-        _fc2_weight = torch.empty(self.num_local_experts, *fc2_shape, device=device, dtype=dtype)
+        fc1_stack = torch.empty(self.num_local_experts, *fc1_shape, device=device, dtype=dtype)
+        fc2_stack = torch.empty(self.num_local_experts, *fc2_shape, device=device, dtype=dtype)
 
         # Copy existing TE weights into big tensors, then point param.data to the views
         for i in range(self.num_local_experts):
@@ -1780,17 +1815,39 @@ class InferenceGroupedMLP(TEGroupedMLP):
             fc2_param = getattr(self.linear_fc2, f'weight{i}')
 
             # Copy initialized data into contiguous buffer
-            _fc1_weight[i].copy_(fc1_param.data)
-            _fc2_weight[i].copy_(fc2_param.data)
+            fc1_stack[i].copy_(fc1_param.data)
+            fc2_stack[i].copy_(fc2_param.data)
 
             # Redirect param.data to view into contiguous buffer.
             # The nn.Parameter object stays the same — TE's internal state is preserved.
-            fc1_param.data = _fc1_weight[i]
-            fc2_param.data = _fc2_weight[i]
+            fc1_param.data = fc1_stack[i]
+            fc2_param.data = fc2_stack[i]
 
         # Register big tensors as non-persistent buffers (for .to() device movement, not saved)
-        self.register_buffer('_fc1_weight', _fc1_weight, persistent=False)
-        self.register_buffer('_fc2_weight', _fc2_weight, persistent=False)
+        if (
+            self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
+            and self._flashinfer_bf16_backend == InferenceFlashInferBF16Backend.TRTLLM
+        ):
+            self.register_buffer('_fc1_canonical_weight', fc1_stack, persistent=False)
+            self.register_buffer('_fc2_canonical_weight', fc2_stack, persistent=False)
+            self._fc1_weight = prepare_trtllm_bf16_weights(fc1_stack)
+            self._fc2_weight = prepare_trtllm_bf16_weights(fc2_stack)
+            logger.info(
+                "Prepared FlashInfer TRT-LLM BF16 expert weights: experts=%d "
+                "fc1 (%d, %d)->(%d, %d) fc2 (%d, %d)->(%d, %d)",
+                self.num_local_experts,
+                self._fc1_weight.logical_rows,
+                self._fc1_weight.logical_cols,
+                self._fc1_weight.padded_rows,
+                self._fc1_weight.padded_cols,
+                self._fc2_weight.logical_rows,
+                self._fc2_weight.logical_cols,
+                self._fc2_weight.padded_rows,
+                self._fc2_weight.padded_cols,
+            )
+        else:
+            self.register_buffer('_fc1_weight', fc1_stack, persistent=False)
+            self.register_buffer('_fc2_weight', fc2_stack, persistent=False)
         self._uses_mxfp8_weights = False
 
     def build_inference_weights(self) -> None:
@@ -1891,6 +1948,26 @@ class InferenceGroupedMLP(TEGroupedMLP):
                 local_expert_offset=self.ep_group.rank() * self.num_local_experts,
                 activation_type=self._flashinfer_activation_type.value,
                 out=(NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None),
+                token_capacity=self._flashinfer_mxfp8_token_capacity,
+                use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
+            )
+            return output, None
+        if isinstance(self._fc1_weight, FlashInferTrtllmBF16Weight):
+            if not isinstance(self._fc2_weight, FlashInferTrtllmBF16Weight):
+                raise TypeError("FC1 and FC2 must use the same FlashInfer BF16 format")
+            # The routed kernel finalizes the live rows in fp32: into the NVLS RSV buffer when
+            # there is one, else into a fresh buffer that token_combine takes.
+            output = flashinfer_trtllm_bf16_moe(
+                hidden_states,
+                routing_map,
+                probs,
+                self._fc1_weight,
+                self._fc2_weight,
+                num_experts=self.num_local_experts * self.ep_group.size(),
+                local_expert_offset=self.ep_group.rank() * self.num_local_experts,
+                activation_type=self._flashinfer_activation_type.value,
+                valid_tokens=InferenceAllGatherDispatcherBase._valid_tokens(),
+                out=NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None,
                 token_capacity=self._flashinfer_mxfp8_token_capacity,
                 use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
             )

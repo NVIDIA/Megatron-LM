@@ -38,3 +38,36 @@ class InferenceGroupedGemmBackend(enum.Enum):
             raise ValueError(
                 f"inference_grouped_gemm_backend must be one of {choices}, got {value!r}"
             ) from error
+
+
+class InferenceFlashInferBF16Backend(enum.Enum):
+    """FlashInfer kernel for BF16 expert weights during inference.
+
+    The string values match the ``inference_flashinfer_bf16_backend`` config field.
+    """
+
+    CUTLASS = "cutlass"
+    TRTLLM = "trtllm"
+
+    @classmethod
+    def from_config(
+        cls, value: str | InferenceFlashInferBF16Backend
+    ) -> InferenceFlashInferBF16Backend:
+        """Convert a config value to a FlashInfer BF16 expert backend.
+
+        Args:
+            value: Backend name or an already-converted enum member.
+
+        Returns:
+            The corresponding FlashInfer BF16 expert backend.
+
+        Raises:
+            ValueError: If ``value`` is not a supported backend.
+        """
+        try:
+            return cls(value)
+        except ValueError as error:
+            choices = ", ".join(repr(backend.value) for backend in cls)
+            raise ValueError(
+                f"inference_flashinfer_bf16_backend must be one of {choices}, got {value!r}"
+            ) from error

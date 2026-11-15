@@ -5,6 +5,8 @@ The forwarding tests run on CPU against fake kernels; the emulation and replay t
 and Triton; the parity tests run the real kernels and need Blackwell and FlashInfer.
 """
 
+import functools
+
 import pytest
 import torch
 
@@ -17,6 +19,11 @@ from megatron.core.inference.moe.flashinfer_mxfp8 import (
     flashinfer_routed_mxfp8_moe,
     prepare_cutlass_mxfp8_weights,
     prepare_routed_mxfp8_weights,
+)
+from megatron.core.inference.moe.flashinfer_trtllm_bf16 import (
+    HAVE_FLASHINFER_TRTLLM_BF16,
+    flashinfer_trtllm_bf16_moe,
+    prepare_trtllm_bf16_weights,
 )
 from megatron.core.inference.quantization.mxfp8_quantize import mxfp8_quantize_rows
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
@@ -58,6 +65,15 @@ ROUTED_ARGS = dict(
     routed_scaling_factor=None,
     fp8_quantization_type=1,
     activation_type=RELU2,
+)
+# The routed BF16 kernel takes no routing bias and no scales, and a weight layout (BlockMajorK).
+ROUTED_BF16_ARGS = dict(
+    {
+        key: value
+        for key, value in ROUTED_ARGS.items()
+        if key not in ("routing_bias", "fp8_quantization_type") and not key.endswith("_scale")
+    },
+    weight_layout=2,
 )
 
 
@@ -114,15 +130,35 @@ def _cutlass_mxfp8(**kwargs):
     )
 
 
-def _routed(**kwargs):
-    ids = torch.zeros(4, 2, dtype=torch.int32)
-    return shim.trtllm_fp8_block_scale_routed_moe(topk_ids=ids, top_k=2, **ROUTED_ARGS, **kwargs)
+# The routed wrappers: the real kernel's name, the probe's flag, the wrapper and its arguments.
+ROUTED = {
+    "mxfp8": (
+        "_trtllm_fp8_block_scale_routed_moe",
+        "ROUTED_MOE_HAS_ACTIVE_TOKENS",
+        shim.trtllm_fp8_block_scale_routed_moe,
+        ROUTED_ARGS,
+    ),
+    "bf16": (
+        "_trtllm_bf16_routed_moe",
+        "BF16_ROUTED_MOE_HAS_ACTIVE_TOKENS",
+        shim.trtllm_bf16_routed_moe,
+        ROUTED_BF16_ARGS,
+    ),
+}
+
+
+def _routed(experts, **kwargs):
+    _, _, wrapper, args = ROUTED[experts]
+    return wrapper(topk_ids=torch.zeros(4, 2, dtype=torch.int32), top_k=2, **args, **kwargs)
 
 
 KERNELS = {
     "cutlass": ("_cutlass_fused_moe", "CUTLASS_MOE_HAS_ACTIVE_TOKENS", _cutlass),
     "cutlass-mxfp8": ("_cutlass_fused_moe", "CUTLASS_MOE_HAS_ACTIVE_TOKENS", _cutlass_mxfp8),
-    "routed": ("_trtllm_fp8_block_scale_routed_moe", "ROUTED_MOE_HAS_ACTIVE_TOKENS", _routed),
+    **{
+        f"routed-{experts}": (real, flag, functools.partial(_routed, experts))
+        for experts, (real, flag, _, _) in ROUTED.items()
+    },
 }
 
 
@@ -197,8 +233,10 @@ def test_cutlass_emulation_combines_the_live_rows(monkeypatch):
 
 
 @requires_cuda_triton
-def test_routed_emulation_finalizes_the_live_rows(monkeypatch):
+@pytest.mark.parametrize("experts", list(ROUTED))
+def test_routed_emulation_finalizes_the_live_rows(monkeypatch, experts):
     """Without the argument: unfinalized kernel, live rows combined with the packed bf16 weights."""
+    real, flag, wrapper, args = ROUTED[experts]
     rows, valid, topk, hidden = 16, 10, 2, 160
     torch.manual_seed(3)
     experts = torch.randint(0, 8, (rows, topk), device="cuda", dtype=torch.int32)
@@ -212,20 +250,12 @@ def test_routed_emulation_finalizes_the_live_rows(monkeypatch):
     expanded_idx = torch.where(is_local, torch.cumsum(is_local.int(), 0) - 1, -1).int()
     gemm2_rows = torch.randn(int(is_local.sum()) + 3, 256, device="cuda", **BF16)
     seen = {}
-    monkeypatch.setattr(
-        shim,
-        "_trtllm_fp8_block_scale_routed_moe",
-        lambda **k: seen.update(k) or [gemm2_rows, None, expanded_idx],
-    )
-    monkeypatch.setattr(shim, "ROUTED_MOE_HAS_ACTIVE_TOKENS", False)
+    monkeypatch.setattr(shim, real, lambda **k: seen.update(k) or [gemm2_rows, None, expanded_idx])
+    monkeypatch.setattr(shim, flag, False)
     out = torch.full((rows, hidden), 7.0, device="cuda")
 
-    result = shim.trtllm_fp8_block_scale_routed_moe(
-        topk_ids=topk_ids,
-        top_k=topk,
-        output=out,
-        num_active_tokens=_count(valid, "cuda"),
-        **ROUTED_ARGS,
+    result = wrapper(
+        topk_ids=topk_ids, top_k=topk, output=out, num_active_tokens=_count(valid, "cuda"), **args
     )
 
     assert result is out and seen["do_finalize"] is False
@@ -344,22 +374,27 @@ def test_cutlass_emulation_matches_the_kernel_finalize(monkeypatch, experts):
 
 
 @requires_blackwell_routed
-def test_routed_emulation_matches_the_kernel_finalize(monkeypatch):
+@pytest.mark.parametrize("experts", list(ROUTED))
+def test_routed_emulation_matches_the_kernel_finalize(monkeypatch, experts):
     """The unfinalized real kernel plus `finalize_routed_rows` equals the kernel's own finalize on
-    the live rows; rows beyond the count stay untouched."""
-    monkeypatch.setattr(shim, "ROUTED_MOE_HAS_ACTIVE_TOKENS", False)
-    kernel, calls = shim._trtllm_fp8_block_scale_routed_moe, []
-    monkeypatch.setattr(
-        shim,
-        "_trtllm_fp8_block_scale_routed_moe",
-        lambda **kwargs: calls.append(kwargs) or kernel(**kwargs),
-    )
+    the live rows, for MXFP8 experts through `flashinfer_routed_mxfp8_moe` and for bf16 experts
+    through `flashinfer_trtllm_bf16_moe`; rows beyond the count stay untouched."""
+    if experts == "bf16" and not HAVE_FLASHINFER_TRTLLM_BF16:
+        pytest.skip("needs FlashInfer's TRT-LLM routed BF16 MoE")
+    real, flag, _, _ = ROUTED[experts]
+    prepare, moe = {
+        "mxfp8": (_routed_mxfp8_weight, flashinfer_routed_mxfp8_moe),
+        "bf16": (prepare_trtllm_bf16_weights, flashinfer_trtllm_bf16_moe),
+    }[experts]
+    monkeypatch.setattr(shim, flag, False)
+    kernel, calls = getattr(shim, real), []
+    monkeypatch.setattr(shim, real, lambda **kwargs: calls.append(kwargs) or kernel(**kwargs))
     seeded()
     num_experts, local_experts, hidden, inter, topk, rows, valid = 8, 2, 256, 256, 2, 512, 300
-    fc1 = _routed_mxfp8_weight(
+    fc1 = prepare(
         (torch.randn(local_experts, inter, hidden, device="cuda") / hidden**0.5).to(torch.bfloat16)
     )
-    fc2 = _routed_mxfp8_weight(
+    fc2 = prepare(
         (torch.randn(local_experts, hidden, inter, device="cuda") / inter**0.5).to(torch.bfloat16)
     )
     x = torch.randn(rows, hidden, device="cuda", **BF16)
@@ -369,7 +404,7 @@ def test_routed_emulation_matches_the_kernel_finalize(monkeypatch):
     probs = torch.rand(rows, topk, device="cuda")
     out = torch.full((rows, hidden), 7.0, device="cuda")
 
-    returned = flashinfer_routed_mxfp8_moe(
+    returned = moe(
         x,
         routing,
         probs,
