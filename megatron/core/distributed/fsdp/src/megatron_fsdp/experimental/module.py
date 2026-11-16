@@ -32,158 +32,17 @@ from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
 from .dbuffer import DBuffer
-from .indexed_order import IndexedOrder
-from .module_utils import get_parameter_owner
-from .parameter_group import FsdpParameterGroup, effective_dtype, get_containing_parameter_group
-from .placement import BlockAtomic, RowAtomic
-from .schedule import SchedulePolicy
-
-
-def _is_in_backward() -> bool:
-    """Return whether the current thread is executing an autograd GraphTask."""
-    return torch._C._current_graph_task_id() != -1
-
-
-class FsdpContext:
-    """Runtime stream and prefetch state shared by FSDP roots constructed together."""
-
-    allgather_stream: torch.cuda.Stream
-    reduce_scatter_stream: torch.cuda.Stream
-    # HFSDP/HSDP need explicit last-microbatch state. First-microbatch state is
-    # unnecessary because each parameter group tracks whether model_weight is stale
-    # after syncing from main_weight.
-    is_last_microbatch: bool
-    use_symmetric_memory: bool
-    unify_communication_stream: bool
-    # Static orders used to drive all-gather prefetch. We may want to switch to
-    # capturing runtime order if static module order proves too fragile. Each
-    # FsdpModule tracks its own materialized state via ``FsdpModule._unshard_event``.
-    forward_order: IndexedOrder["FsdpModule"]
-    backward_order: IndexedOrder["FsdpModule"]
-    # The optimizer runs on the current stream and must wait for reductions on
-    # this context's reduce-scatter stream. Each context owns its own stream, so
-    # independent roots sharing a context need only one completion callback.
-    _post_backward_hook_registered: bool
-    # Fused-wgrad reduce-scatter inputs whose reductions may still be running. They are dropped
-    # only after the current stream has waited for the reduce-scatter stream, so each buffer is
-    # freed on the stream that allocated it without record_stream().
-    _pending_fused_grad_buffers: list[DBuffer]
-
-    def __init__(
-        self,
-        device: torch.device,
-        use_symmetric_memory: bool = False,
-        unify_communication_stream: bool = False,
-        parameter_to_owner: dict[nn.Parameter, int] | None = None,
-    ) -> None:
-        """Create rank-local runtime state for FSDP modules on ``device``.
-
-        Args:
-            device: Device on which this context schedules communication.
-            use_symmetric_memory: Whether modules constructed in this context allocate
-                communication staging buffers from PyTorch's NCCL symmetric-memory pool.
-            unify_communication_stream: Whether all-gathers and reduce-scatters share one
-                communication stream to reduce peak transient memory.
-            parameter_to_owner: Construction-time TensorAtomic owner assignments. See
-                ``fully_shard_context``.
-        """
-        self.is_last_microbatch = True
-        self.use_symmetric_memory = use_symmetric_memory
-        self.unify_communication_stream = unify_communication_stream
-        self.forward_order = IndexedOrder()
-        self.backward_order = IndexedOrder()
-        self._post_backward_hook_registered = False
-        self._pending_fused_grad_buffers = []
-        # Construction-only; empty after finalization.
-        self._registered_modules: list[FsdpModule] = []
-        self.parameter_to_owner = parameter_to_owner
-        self._is_finalized = False
-        self.allgather_stream = torch.cuda.Stream(device)
-        if unify_communication_stream:
-            # A unified stream lets an all-gather reuse the storage released by a
-            # preceding reduce-scatter.
-            self.reduce_scatter_stream = self.allgather_stream
-        else:
-            self.reduce_scatter_stream = torch.cuda.Stream(device)
-
-    def register_module(self, module: "FsdpModule") -> None:
-        """Register a module constructed in this context."""
-        if self._is_finalized:
-            raise RuntimeError("Cannot register an FSDP module after its context is finalized.")
-        self._registered_modules.append(module)
-
-    def finalize(self) -> None:
-        """Finalize roots, names, and cross-root prefetch orders."""
-        if self._is_finalized:
-            raise RuntimeError("FSDP context is already finalized.")
-
-        children: set[FsdpModule] = set()
-        for module in self._registered_modules:
-            _collect_fsdp_children(cast(nn.Module, module), children)
-        # FsdpModules that are not descendants of any other FsdpModule.
-        roots = [module for module in self._registered_modules if module not in children]
-
-        for root in roots:
-            root._is_root = True
-            for name, module in cast(nn.Module, root).named_modules():
-                if not isinstance(module, FsdpModule):
-                    continue
-                module._name = name
-                self.forward_order.append(module)
-
-        for root in reversed(roots):
-            _collect_backward_order(cast(nn.Module, root), self.backward_order)
-
-        self._registered_modules.clear()
-        self.parameter_to_owner = None
-        self._is_finalized = True
-
-    def ensure_finalized(self) -> None:
-        """Raise if construction has not completed for this context."""
-        if not self._is_finalized:
-            raise RuntimeError(
-                "FSDP context is not finalized. Exit fully_shard_context before running forward."
-            )
-
-    def current_stream(self) -> torch.cuda.Stream:
-        """Current stream on this context's device."""
-        return torch.cuda.current_stream(self.allgather_stream.device)
-
-    def defer_fused_grad_buffer(self, buffer: DBuffer) -> None:
-        """Keep a fused gradient buffer alive until its reduce-scatter has completed."""
-        self._pending_fused_grad_buffers.append(buffer)
-
-    def release_fused_grad_buffers(self) -> None:
-        """Drop deferred fused gradient buffers.
-
-        Callers must first make the current stream wait for the reduce-scatter stream, so the
-        compute stream that allocated these buffers can safely reuse their memory.
-        """
-        self._pending_fused_grad_buffers.clear()
-
-    def post_backward(self) -> None:
-        """Order current-stream consumers after this context's gradient reductions."""
-        self.current_stream().wait_stream(self.reduce_scatter_stream)
-        self.release_fused_grad_buffers()
-        self._post_backward_hook_registered = False
-
-    def register_post_backward_hook(self) -> None:
-        """Register one context-level final callback for the current backward.
-
-        Multiple FSDP roots can share this context. Waiting for the
-        reduce-scatter stream in each root's ``post_backward()`` would prevent
-        one root's backward compute from overlapping another root's gradient
-        reductions. Wait once at context-level autograd completion instead.
-        """
-
-        if self._post_backward_hook_registered:
-            return
-        self._post_backward_hook_registered = True
-
-        # TODO(wujingyue): Switch to torch.autograd.graph.queue_callback() when Megatron-LM
-        # requires a PyTorch version that includes it:
-        # https://github.com/pytorch/pytorch/pull/193958
-        torch.autograd.Variable._execution_engine.queue_callback(self.post_backward)
+from .execution_order import ExecutionEvent, ExecutionOrder
+from .module_utils import get_parameter_owner, is_in_backward
+from .parameter_group import (
+    FsdpParameter,
+    FsdpParameterGroup,
+    effective_dtype,
+    get_containing_parameter_group,
+)
+from .phase import Phase
+from .placement import BlockAtomic, RowAtomic, ShardLayout
+from .schedule_policy import SchedulePolicy
 
 
 class FsdpModule:
@@ -194,9 +53,11 @@ class FsdpModule:
     _trainable_parameter_countdown: Countdown
     _num_trainable_parameters: int
     _schedule_policy: SchedulePolicy
-    # Recorded on the inner reduction stream after the groups' partial_grad for fused wgrads
-    # was last allocated and zeroed.
-    _partial_grad_event: torch.cuda.Event | None
+    # Reduce-scatter inputs that TE writes fused wgrads into, allocated before this module's
+    # backward starts and dropped once their reduction is queued.
+    _partial_grads: dict[FsdpParameterGroup, DBuffer]
+    # Recorded on the inner reduction stream after a partial_grad was last allocated and zeroed.
+    _partial_grad_allocated: torch.cuda.Event | None
     # ``phase`` is FORWARD between pre_forward() and post_forward(), BACKWARD
     # between pre_backward() and post_backward(), and RESTING otherwise. The only
     # exception is non-reentrant activation recomputation: it runs between pre_backward()
@@ -223,7 +84,8 @@ class FsdpModule:
                 See ``fully_shard``.
         """
         self._context = context
-        self._partial_grad_event = None
+        self._partial_grads = {}
+        self._partial_grad_allocated = None
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
         owned_parameters = _collect_owned_parameters(self)
@@ -530,22 +392,19 @@ class FsdpModule:
                 group.unshard_parameters(phase)
 
     def _preallocate_partial_grads(self) -> None:
-        """Allocate and zero the partial_grad that TE writes fused wgrads into, if not done yet."""
-        groups = [
-            group
-            for group in self._parameter_groups
-            if group.fuse_wgrad_accumulation
-            and group.requires_inner_reduction
-            and group.partial_grad is None
-        ]
-        if not groups:
-            return
-        reduce_scatter_stream = self.context.reduce_scatter_stream
-        with torch.cuda.stream(reduce_scatter_stream):
-            for group in groups:
-                group.partial_grad = group.allocate_partial_grad_buffer()
-                group.partial_grad.local_buffer.zero_()
-            self._partial_grad_event = inner_reduction_stream.record_event()
+        """Allocate and zero the partial_grads that TE writes fused wgrads into, if not done yet."""
+        inner_reduction_stream = self.context.inner_reduction_stream
+        for group in self._parameter_groups:
+            if (
+                group.fuse_wgrad_accumulation
+                and group.requires_inner_reduction
+                and group not in self._partial_grads
+            ):
+                with torch.cuda.stream(inner_reduction_stream):
+                    partial_grad = group.allocate_partial_grad_buffer()
+                    partial_grad.local_buffer.zero_()
+                    self._partial_grad_allocated = inner_reduction_stream.record_event()
+                self._partial_grads[group] = partial_grad
 
     def post_forward(self) -> None:
         """Return parameters to their sharded resting state after forward compute."""
@@ -620,18 +479,17 @@ class FsdpModule:
         prefetch = not context.is_recording_execution_order
         self.unshard(Phase.BACKWARD, prefetch=prefetch)
 
-        # TE writes fused wgrads into partial_grad, which the previous module in backward order
-        # allocated; the first module allocates its own. Wait for it even so: when that module is
-        # this one's parent, none of its reductions has run yet. Groups that need no DP-inner
-        # reduction have no partial_grad, and TE writes into main_grad instead.
+        # The previous module in backward order allocated this module's partial_grads; the first
+        # module allocates its own. Wait for them even so: when that module is this one's parent,
+        # none of its reductions has run yet.
         self._preallocate_partial_grads()
-        if self._partial_grad_event is not None:
-            current_stream.wait_event(self._partial_grad_event)
+        if self._partial_grad_allocated is not None:
+            current_stream.wait_event(self._partial_grad_allocated)
         for group in self._parameter_groups:
             if group.fuse_wgrad_accumulation:
-                group.bind_main_grad()
+                group.bind_main_grad(self._partial_grads.get(group))
         # Allocate the next module's while prefetching, ahead of this module's reduce-scatter, so
-        # that it is freed right after its own. unshard() advanced the order to that module.
+        # that they are freed right after their own. unshard() advanced the order to that module.
         if prefetch:
             next_event = context.execution_order.peek()
             if next_event is not None and next_event.phase is Phase.BACKWARD:
@@ -703,8 +561,7 @@ class FsdpModule:
         """
         current_stream = self.context.current_stream()
         inner_reduction_stream = self.context.inner_reduction_stream
-        partial_grad = group.partial_grad
-        group.partial_grad = None
+        partial_grad = self._partial_grads.pop(group, None)
         if partial_grad is None:
             with torch.cuda.stream(inner_reduction_stream):
                 partial_grad = group.allocate_partial_grad_buffer()

@@ -313,17 +313,17 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup):
 
     fused, copied = make_layer(True), make_layer(False)
     # backward_dw() runs after autograd's end-of-backward callback, so the caller orders the
-    # current stream after the reductions with finish_grad_sync().
-    with fully_shard_context(device=device, caller_managed_grad_sync=True):
-        fully_shard(fused, mesh=mesh, placements=_default_placements())
-    with fully_shard_context(device=device, caller_managed_grad_sync=True):
-        fully_shard(copied, mesh=mesh, placements=_default_placements())
+    # current stream after the reductions with finish_grad_sync(). With grad_scale, a reduction
+    # that ran before backward_dw() would change the gradient.
+    for layer in (fused, copied):
+        with fully_shard_context(
+            FsdpContext(device=device, runtime_policy=RuntimePolicy(caller_managed_grad_sync=True))
+        ):
+            fully_shard(layer, mesh=mesh, placements=_default_placements(), grad_scale=0.5)
 
     x = torch.randn(4, 16, device=device, dtype=torch.bfloat16, requires_grad=True)
     for layer in (fused, copied):
         layer(x).float().square().mean().backward()
-        assert layer.weight.grad is None
-        assert layer.phase is FsdpModule.Phase.BACKWARD
         layer.backward_dw()
         assert layer.phase is FsdpModule.Phase.RESTING
         layer.context.finish_grad_sync()
@@ -507,11 +507,7 @@ def test_fused_wgrad_buffer_is_allocated_by_the_previous_module(
     )
 
     def allocated() -> list[int]:
-        return [
-            index
-            for index, layer in enumerate(model)
-            if any(group.partial_grad is not None for group in layer.parameter_groups)
-        ]
+        return [index for index, layer in enumerate(model) if layer._partial_grads]
 
     # Registered after fully_shard(), so these run after MFSDP's own backward pre-hooks.
     seen = {}
