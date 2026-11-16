@@ -11,7 +11,7 @@ TELEMETRY_PATH = REPO_ROOT / "megatron/core/telemetry/telemetry.py"
 SCHEDULES_PATH = REPO_ROOT / "megatron/core/pipeline_parallel/schedules.py"
 P2P_PATH = REPO_ROOT / "megatron/core/pipeline_parallel/p2p_communication.py"
 ACTIVATION_OFFLOAD_PATH = (
-    REPO_ROOT / "megatron/core/pipeline_parallel/fine_grained_activation_offload.py"
+    REPO_ROOT / "megatron/core/activation_policy/offload/fine_grained_activation_offload.py"
 )
 DDP_PATH = REPO_ROOT / "megatron/core/distributed/distributed_data_parallel.py"
 TRANSFORMER_LAYER_PATH = REPO_ROOT / "megatron/core/transformer/transformer_layer.py"
