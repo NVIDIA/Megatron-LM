@@ -87,7 +87,7 @@ def test_evaluate_weights_valid_tokens_across_batches_ranks_and_iterations(
             training_mod, "get_tensor_shapes_adjust_fn_for_distillation", distillation, create=True
         ),
         mock.patch.object(training_mod, "ft_integration"),
-        mock.patch.object(training_mod, "_otel_managed_span", return_value=mock.MagicMock()),
+        mock.patch.object(training_mod._otel, "managed_span", return_value=mock.MagicMock()),
         mock.patch.object(
             training_mod,
             "wrap_data_iterator",
