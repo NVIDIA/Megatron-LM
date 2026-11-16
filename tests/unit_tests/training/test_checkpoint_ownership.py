@@ -376,7 +376,8 @@ def test_finalize_derives_the_conversion_exit_flag_once(
     assert len(warnings_log) == (0 if inference else 1)
 
 
-def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, warnings_log):
+@pytest.mark.parametrize("skip", ["skip_train", "rl_skip_optimizer"])
+def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, warnings_log, skip):
     """What validate_args used to warn about and rewrite is rejected by validate() (as
     Megatron-Bridge does): an asynchronous distributed save without the persistent worker, a
     replication jump without replication. The legacy conditions still bound the rules."""
@@ -395,16 +396,17 @@ def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, 
     zero_jump.validate()
     zero_jump.finalize()
     assert zero_jump.checkpoint.replication_jump == 0
-    # --skip-train only evaluates, under an RL step too (rollout collection without updates is
-    # --rl-rollout-only, which keeps its optimizer): the optimizer load is disabled, once.
-    run_config.validation.skip_train = True
+    # A run that builds no optimizer has no optimizer state to load: --skip-train (under an RL
+    # step too) and --rl-skip-optimizer disable the load, once.
+    run_config.validation.skip_train = skip == "skip_train"
     run_config.rl.perform_rl_step = True
+    run_config.rl.rl_skip_optimizer = skip == "rl_skip_optimizer"
     run_config.train.micro_batch_size = 1
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", Namespace(batch_parallel_size=1))
     monkeypatch.setattr(run_config, "_validate_rl_config", lambda *a, **k: None)
     run_config.finalize()
     assert run_config.checkpoint.load_optim is False
-    assert warnings_log == ['enabling --no-load-optim when skipping training.']
+    assert warnings_log == ['enabling --no-load-optim: the run builds no optimizer.']
 
 
 def test_set_global_variables_finalizes_an_inference_container(monkeypatch):

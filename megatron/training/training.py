@@ -1753,7 +1753,6 @@ def pretrain(
                 if model_pg_collection is not None
                 else ProcessGroupCollection.use_mpu_process_groups()
             ),
-            run_train_loop_without_updates=run_train_loop_without_updates,
         )
     timers('model-and-optimizer-setup').stop()
     print_datetime('after model, optimizer, and learning rate ' 'scheduler are built')
@@ -2489,7 +2488,6 @@ def setup_model_and_optimizer(
     *,
     cfg_container: PretrainConfigContainer | None = None,
     pg_collection: ProcessGroupCollection | MultiModuleProcessGroupCollection | None = None,
-    run_train_loop_without_updates: bool = False,
 ):
     """Setup model and optimizer."""
     # Temporary args/config duplication during the training-loop refactor:
@@ -2500,9 +2498,7 @@ def setup_model_and_optimizer(
     timers = get_timers()
     one_logger = get_one_logger()
 
-    build_optimizer = not cfg.validation.skip_train and not (
-        run_train_loop_without_updates and not cfg.checkpoint.load_optim
-    )
+    build_optimizer = cfg.builds_optimizer()
     wrap_with_ddp = build_optimizer
 
     # A typed model config owns inputs without replacing an explicit application callback.

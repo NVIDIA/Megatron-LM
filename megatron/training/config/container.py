@@ -368,6 +368,11 @@ class PretrainConfigContainer(ConfigContainerBase):
         """Return independent batch partitions, including GTP batch shards but not CP."""
         return self.get_parallel_layout(self.get_model_world_size()).batch_parallel_size
 
+    def builds_optimizer(self) -> bool:
+        """Whether setup builds the optimizer and its DDP wrapper."""
+        rl_skips_optimizer = self.rl.perform_rl_step and self.rl.rl_skip_optimizer
+        return not (self.validation.skip_train or rl_skips_optimizer)
+
     def _optimizer_with_model_precision(self) -> OptimizerConfig:
         """Return an optimizer copy with authoritative model precision, without mutation."""
         precision = {
@@ -707,7 +712,6 @@ class PretrainConfigContainer(ConfigContainerBase):
             train_iters=self.train.train_iters,
             train_samples=self.train.train_samples,
             skip_train=self.validation.skip_train,
-            load_optim=self.checkpoint.load_optim,
             save_interval=self.checkpoint.save_interval,
             exit_interval=self.train.exit_interval,
             # The rollout deployment (inference shards, model CP) is not a pretrain section;
@@ -926,16 +930,16 @@ class PretrainConfigContainer(ConfigContainerBase):
             )
 
     def _finalize(self) -> None:
-        # Checkpoint derivations first: the RL check below reads the derived load_optim. The
-        # conditions are validate_args', and the warning fires only when a value changes, so a CLI
-        # run, whose arguments validate_args already normalized, stays silent.
+        # Checkpoint derivations. The conditions are validate_args', and the warning fires only
+        # when a value changes, so a CLI run, whose arguments validate_args already normalized,
+        # stays silent.
         if self.checkpoint.ckpt_convert_format is not None:
             # A conversion run exits instead of training from random weights.
             self.checkpoint.exit_on_missing_checkpoint = True
-        if self.validation.skip_train and self.checkpoint.load_optim:
+        if not self.builds_optimizer() and self.checkpoint.load_optim:
             from megatron.training.utils import warn_rank_0
 
-            warn_rank_0('enabling --no-load-optim when skipping training.')
+            warn_rank_0('enabling --no-load-optim: the run builds no optimizer.')
             self.checkpoint.load_optim = False
         dataset = self.data.dataset
         transformer = self.model.transformer
