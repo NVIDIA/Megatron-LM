@@ -3045,8 +3045,9 @@ def _add_distributed_args(parser):
     group.add_argument('--megatron-fsdp-version', type=int, default=1, choices=[1, 2],
                        help='Megatron-FSDP implementation version. Defaults to 1.')
     group.add_argument('--overlap-outer-communication', action='store_true',
-                       help="Overlap outer-DP and inner-DP gradient reductions "
-                            "with Megatron-FSDP v2.")
+                       help="Overlap outer-DP with inner-DP communication in "
+                            "Megatron-FSDP v2: gradient reductions, and the "
+                            "post-optimizer parameter all-gathers.")
     group.add_argument('--layer-wise-param-layout', type=str,
                        default='padded', choices=LAYER_WISE_PARAM_LAYOUTS,
                        help='Layout of LayerWise-managed parameters. padded (default) uses '
