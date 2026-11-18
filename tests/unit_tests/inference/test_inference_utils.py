@@ -89,6 +89,9 @@ class TestInferenceUtils:
         moe_layers = [SimpleNamespace(), SimpleNamespace(_inference_token_dispatcher=dispatcher)]
         monkeypatch.setattr(inference_utils, "moe_layer_cache", moe_layers)
         monkeypatch.setattr(inference_utils, "_moe_metadata_sync_initialized", False)
+        # Keep the installed cache: a cache owner left by an earlier test would make a
+        # per-model cache rebuild it from the empty module below.
+        monkeypatch.setattr(inference_utils, "_moe_layer_cache_owner", None, raising=False)
 
         inference_utils.set_moe_metadata_sync(torch.nn.Module())
 
