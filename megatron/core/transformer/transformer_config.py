@@ -1673,6 +1673,10 @@ class TransformerConfig(ModelParallelConfig):
     its FSDP backward-pre hook can gather weights before replay. A Shortcut-MoE
     pair stays in one region and must share an FSDP owner for replayed parameters.
     Shorter regions retain more residual-stream boundary activations.
+
+    With ``moe_shortcut_wide_residual_norm_fusion`` the fused seams replay residuals
+    themselves instead: N is the number of seams per replay interval, ``None`` or 1 disables
+    replay, and ``"residual_stream"`` must not be in ``recompute_modules`` (it is rejected).
     """
 
     ####################
