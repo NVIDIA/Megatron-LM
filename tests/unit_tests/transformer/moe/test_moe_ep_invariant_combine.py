@@ -253,7 +253,10 @@ def test_training_unpermute_backward(monkeypatch):
 
 @needs_cuda
 def test_inference_unpermute_same_bits_at_every_ep(monkeypatch):
-    from megatron.core.inference.moe import batch_invariant as inf_bi
+    from megatron.core.inference.moe.permute import unpermute_tokens
+    from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+        set_batch_invariant_mode,
+    )
 
     experts, topk, hidden, tokens = 64, 6, 512, 80
     idx, vals = _case(tokens, experts, topk, hidden, seed=4)
@@ -264,7 +267,18 @@ def test_inference_unpermute_same_bits_at_every_ep(monkeypatch):
     def rank_out(ep, rank, leaves):
         inv, (t, k) = _rank_inverse_map(idx, rank, experts // ep)
         y = vals[t, k].to(torch.bfloat16).contiguous()
-        return inf_bi.unpermute_tokens_in_expert_order(y, inv, valid, None, leaves)
+        with set_batch_invariant_mode(True):
+            if leaves is None:  # flag off: the dense map doubles as a slot map, one per expert
+                return unpermute_tokens(y, None, inv, tokens, valid)
+            return unpermute_tokens(
+                y,
+                None,
+                None,
+                tokens,
+                valid,
+                batch_invariant_inverse_map=inv,
+                ep_invariant_leaves=leaves,
+            )
 
     ref = rank_out(1, 0, eic.num_leaf_blocks(experts))
     n = valid.item()

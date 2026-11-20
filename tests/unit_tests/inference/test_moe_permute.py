@@ -667,23 +667,40 @@ class TestUnpermuteTokens:
         # Token 1 has two unit contributions in both layouts. Layout B adds a
         # huge unrelated token-0 contribution before it; token 1 must not drift.
         expert_output_a = torch.ones(2, hidden_dim, device="cuda", dtype=torch.bfloat16)
-        inverse_a = torch.tensor([[-1, -1], [0, 1]], dtype=torch.int32, device="cuda")
+        slots_a = _slot_map([[-1, -1], [0, 1]])
 
         expert_output_b = torch.ones(3, hidden_dim, device="cuda", dtype=torch.bfloat16)
         expert_output_b[0] = 1e20
-        inverse_b = torch.tensor([[0, -1], [1, 2]], dtype=torch.int32, device="cuda")
+        slots_b = _slot_map([[0, -1], [1, 2]])
 
         with set_batch_invariant_mode(True):
-            out_a = unpermute_tokens(
-                expert_output_a, None, None, 2, _vt(2), batch_invariant_inverse_map=inverse_a
-            )
-            out_b = unpermute_tokens(
-                expert_output_b, None, None, 2, _vt(2), batch_invariant_inverse_map=inverse_b
-            )
+            out_a = unpermute_tokens(expert_output_a, None, slots_a, 2, _vt(2))
+            out_b = unpermute_tokens(expert_output_b, None, slots_b, 2, _vt(2))
 
         expected = torch.full((hidden_dim,), 2.0, device="cuda")
         torch.testing.assert_close(out_a[1], expected, rtol=0.0, atol=0.0)
         torch.testing.assert_close(out_b[1], expected, rtol=0.0, atol=0.0)
+
+    def test_batch_invariant_unpermute_sums_in_expert_order(self):
+        """The fp64 chain runs in ascending row (local expert) order, whatever the slot order.
+
+        Rows 0, 1, 2 hold 2**60, 1 and -2**60. In row order the chain is 0.0 (2**60 + 1
+        rounds to 2**60 in fp64); adding the 1 last would give 1.0.
+        """
+        from megatron.core.inference.moe.permute import unpermute_tokens
+        from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+            set_batch_invariant_mode,
+        )
+
+        hidden_dim = 8
+        values = torch.tensor([2.0**60, 1.0, -(2.0**60)], device="cuda")
+        expert_output = values[:, None].expand(3, hidden_dim).to(torch.bfloat16).contiguous()
+        slot_map = _slot_map([[0, 1, 2, -1], [2, 0, 1, -1], [0, 2, -1, 1], [-1, 2, 1, 0]])
+
+        with set_batch_invariant_mode(True):
+            out = unpermute_tokens(expert_output, None, slot_map, 4, _vt(4))
+
+        assert torch.equal(out, torch.zeros(4, hidden_dim, device="cuda"))
 
 
 @pytest.mark.internal

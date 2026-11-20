@@ -65,26 +65,32 @@ class TestMxfp8QuantizeRows:
             _check_rows(x, n, data, scale)
 
 
-class TestUnpermuteInExpertOrderLiveTokens:
+class TestBatchInvariantUnpermuteLiveTokens:
     @pytest.mark.parametrize("valid", [1, 40, 1000])
     def test_matches_dense_reference(self, valid):
-        from megatron.core.inference.moe.batch_invariant import unpermute_tokens_in_expert_order
+        from megatron.core.inference.moe.permute import unpermute_tokens
+        from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+            set_batch_invariant_mode,
+        )
 
         torch.manual_seed(2)
         hidden, experts, topk, num_tokens = 512, 16, 4, 4096
         rows = valid * topk + 128 * experts
         expert_out = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
-        inverse = torch.full((num_tokens, experts), -1, device="cuda", dtype=torch.int32)
+        # Three of the four slots are local; the kernel adds a token's rows in ascending order.
+        slot_map = torch.full((num_tokens, topk), -1, device="cuda", dtype=torch.int32)
         pos = torch.randperm(rows, device="cuda")[: valid * topk].view(valid, topk).int()
-        eid = torch.stack([torch.randperm(experts, device="cuda")[:topk] for _ in range(valid)])
-        inverse[torch.arange(valid, device="cuda")[:, None], eid] = pos
+        pos[:, 1] = -1
+        slot_map[:valid] = pos
         out = torch.full((num_tokens, hidden), 7.0, device="cuda", dtype=torch.float32)
         valid_t = torch.tensor([valid], device="cuda", dtype=torch.int32)
-        unpermute_tokens_in_expert_order(expert_out, inverse, valid_t, out)
-        # Reference: fp64 sum in increasing local-expert order, rounded once to fp32.
+        with set_batch_invariant_mode(True):
+            unpermute_tokens(expert_out, None, slot_map, num_tokens, valid_t, out=out)
+        # Reference: fp64 sum in ascending row (= local expert) order, rounded once to fp32.
         ref = torch.zeros(valid, hidden, device="cuda", dtype=torch.float64)
-        for lid in range(experts):
-            p = inverse[:valid, lid].long()
+        ordered = pos.sort(dim=1).values
+        for k in range(topk):
+            p = ordered[:, k].long()
             m = p >= 0
             ref[m] += expert_out[p[m]].double()
         assert torch.equal(out[:valid], ref.float())

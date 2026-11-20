@@ -247,10 +247,11 @@ def mcore_fused_moe(
     )
 
     # --- Pre-processing: permute ---
-    # The permute also returns the one map the combine reads. Batch-invariant mode takes
-    # the inverse map, (token, local expert) -> expert-grouped row, to reduce in fixed
-    # expert order; the default path takes the slot map, (token, top-k slot) -> row (-1
-    # when the expert is not local), to gather in slot order.
+    # The permute also returns the one map the combine reads: the slot map, (token, top-k
+    # slot) -> expert-grouped row (-1 when the expert is not local), which the unpermute
+    # gathers through in both modes. Only moe_ep_invariant_combine, whose tree is keyed by
+    # expert id, takes the inverse map, (token, local expert) -> row, instead.
+    use_inverse_map = batch_invariant_kwargs is not None
     if use_fused_permute_quant:
         # Fused permute + MXFP8 quantize: single kernel produces MXFP8Tensor
         permuted = permute_and_quantize_mxfp8(
@@ -262,8 +263,8 @@ def mcore_fused_moe(
             valid_tokens,
             alignment=expert_alignment,
             zero_padding=batch_invariant_mode,
-            return_batch_invariant_inverse_map=batch_invariant_mode,
-            return_slot_map=not batch_invariant_mode,
+            return_batch_invariant_inverse_map=use_inverse_map,
+            return_slot_map=not use_inverse_map,
         )
     else:
         permuted = permute_tokens(
@@ -276,12 +277,12 @@ def mcore_fused_moe(
             alignment=expert_alignment,
             row_alignment=MXFP8_SCALE_ROW_BLOCK if use_mxfp8 else 1,
             zero_padding=batch_invariant_mode and use_mxfp8,
-            return_batch_invariant_inverse_map=batch_invariant_mode,
-            return_slot_map=not batch_invariant_mode,
+            return_batch_invariant_inverse_map=use_inverse_map,
+            return_slot_map=not use_inverse_map,
         )
     hidden_states, permuted_probs, permutation_map, offs, combine_map = permuted
-    batch_invariant_inverse_map = combine_map if batch_invariant_mode else None
-    slot_map = None if batch_invariant_mode else combine_map
+    batch_invariant_inverse_map = combine_map if use_inverse_map else None
+    slot_map = None if use_inverse_map else combine_map
 
     # --- FC1 -> activation -> FC2 ---
     # Quantize if MXFP8 path and hidden_states not already quantized (fused permute+quant
@@ -358,6 +359,8 @@ def mcore_fused_moe(
         )
 
     # --- Post-processing: unpermute ---
+    # One gather for both modes; batch-invariant mode sums in fp64 in expert order (its
+    # probs were applied before FC2), the default path sums prob * row in fp32.
     output = unpermute_tokens(
         fc2_output,
         None if batch_invariant_mode else permuted_probs,
