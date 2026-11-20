@@ -16,8 +16,8 @@ import importlib.metadata as importlib_metadata
 import logging
 import os
 import time
-from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -136,12 +136,40 @@ class NixlPullHandle:
     timeout_s: float = _POLL_TIMEOUT_S
     done: bool = False
     error: Optional[str] = None
+    # Transfers whose status query raised, mapped to (released, error summary).
+    # They are never queried again; ``released`` records whether releasing the
+    # NIXL handle proved the transfer can no longer access its buffers.
+    _raised: Dict[int, Tuple[bool, str]] = field(default_factory=dict, init=False, repr=False)
 
     @property
     def storage_safe(self) -> bool:
         """Whether every operation has stopped accessing its buffers."""
 
-        return self.done
+        return self.done and all(released for released, _ in self._raised.values())
+
+    def _settle_raised_xfer(self, index: int, ctx: str, exc: Exception) -> str:
+        """Retire a transfer whose status query raised; return its error summary.
+
+        NIXL raises (e.g. ``nixlInvalidParamError``) instead of returning ``"ERR"``
+        for some terminal failures. The query is not retried, since it keeps
+        raising. A raised status does not prove the transport stopped using the
+        buffers, so the handle is released, which cancels the transfer if it is
+        still active. The buffers are treated as safe only if that release
+        succeeds.
+        """
+        released = False
+        release = getattr(self.agent, "release_xfer_handle", None)
+        if release is not None:
+            try:
+                release(self.xfers[index])
+                released = True
+            except Exception:  # noqa: BLE001 - transport-specific release failure
+                logger.exception(
+                    "NIXL could not release failed transfer %s; retaining its buffers", ctx
+                )
+        summary = f"{ctx}: {type(exc).__name__}: {exc}"
+        self._raised[index] = (released, summary)
+        return summary
 
     def poll(self) -> bool:
         """Return True if every transfer has settled, without blocking."""
@@ -155,8 +183,17 @@ class NixlPullHandle:
 
         errors: List[str] = []
         pending: List[str] = []
-        for xfer, ctx in zip(self.xfers, self.contexts):
-            state = self.agent.check_xfer_state(xfer)
+        first_exc: Optional[Exception] = None
+        for index, (xfer, ctx) in enumerate(zip(self.xfers, self.contexts)):
+            if index in self._raised:
+                errors.append(self._raised[index][1])
+                continue
+            try:
+                state = self.agent.check_xfer_state(xfer)
+            except Exception as exc:  # noqa: BLE001 - NIXL raises terminal statuses
+                errors.append(self._settle_raised_xfer(index, ctx, exc))
+                first_exc = first_exc or exc
+                continue
             if state == "DONE":
                 continue
             if state == "ERR":
@@ -168,7 +205,7 @@ class NixlPullHandle:
             self.done = True
             if errors:
                 self.error = f"NIXL transfer failed ({', '.join(errors)})"
-                raise RuntimeError(self.error)
+                raise RuntimeError(self.error) from first_exc
             return True
         if time.perf_counter() - self.submitted_at > self.timeout_s:
             raise TimeoutError(
@@ -648,15 +685,16 @@ class NixlTransferBackend:
                 )
                 try:
                     cleanup.wait()
-                except TimeoutError:
-                    # Tell the owner not to recycle the destination storage while
-                    # an already-submitted transfer may still write to it.
-                    storage_safe = False
-                    unsafe_cleanup = cleanup
                 except Exception:
                     # Transfer errors are reported only after every submitted
                     # transfer has reached a terminal state.
                     pass
+                if not cleanup.storage_safe:
+                    # Tell the owner not to recycle the destination storage while
+                    # an already-submitted transfer may still write to it (timed
+                    # out, or failed without a successful NIXL handle release).
+                    storage_safe = False
+                    unsafe_cleanup = cleanup
             if isinstance(exc, TransferStartError):
                 if unsafe_cleanup is not None:
                     exc.resources = (unsafe_cleanup, exc.resources)

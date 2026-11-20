@@ -1485,12 +1485,15 @@ class InferenceStateHandoffMixin:
                 try:
                     handle.poll()
                 except Exception:
-                    # A terminal error can keep raising on subsequent polls.
-                    # Other KV/SSM handles still need polling to settle before
-                    # any storage can be reclaimed.
-                    logging.exception(
-                        "Polling quarantined KV import failed for request_id=%d", pending.request_id
-                    )
+                    # A terminal error can keep raising on subsequent polls, so
+                    # log it once per handle. Other KV/SSM handles still need
+                    # polling to settle before any storage can be reclaimed.
+                    if id(handle) not in pending.logged_poll_error_handles:
+                        pending.logged_poll_error_handles.add(id(handle))
+                        logging.exception(
+                            "Polling quarantined KV import failed for request_id=%d",
+                            pending.request_id,
+                        )
             if self._pending_destinations_safe(pending) and all(
                 handle.storage_safe for handle in handles
             ):
