@@ -98,7 +98,7 @@ on both processes. Supply `--eagle-streaming-valid-data` when using nonzero `--e
 For TP2, select two trainer GPUs and set `--nproc-per-node=2` and
 `--tensor-model-parallel-size 2`. Keep the teacher on a separate GPU. Each TP
 group reads one sample at its source and broadcasts the IDs, mask and features.
-An exhausted or failing source makes the training job fail through the normal
+A terminal error from the source rank exits the training job through the normal
 `torchrun` worker-failure path.
 
 Optional test data uses `--eagle-streaming-test-data`. To supervise only assistant tokens, use

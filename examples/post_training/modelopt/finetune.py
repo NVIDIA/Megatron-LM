@@ -18,7 +18,7 @@ from megatron.core import mpu, tensor_parallel
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt import GPTModel
 from megatron.core.parallel_state import get_context_parallel_group
-from megatron.core.utils import get_attr_wrapped_model
+from megatron.core.utils import unwrap_model
 from megatron.post_training.arguments import add_modelopt_args
 from megatron.post_training.loss_func import loss_func
 from megatron.post_training.model_config import (
@@ -600,7 +600,7 @@ def forward_step(data_iterator, model: GPTModel):
 
     args = get_args()
     streaming = args.eagle_streaming_server_urls is not None
-    if streaming and not get_attr_wrapped_model(model, "eagle_offline"):
+    if streaming and not getattr(unwrap_model(model), "eagle_offline", False):
         raise ValueError("Streaming requires a checkpoint converted for offline EAGLE.")
 
     # Get the batch.
