@@ -30,6 +30,7 @@ from megatron.core.transformer.transformer_layer_mixins import TECudaGraphTransf
 from megatron.core.utils import is_te_min_version, is_torch_min_version, unwrap_model
 from tests.unit_tests.ssm.test_gdn_offload_training import (
     _build_training_model,
+    _require_precision,
     _run_microbatches,
     _step_snapshot,
     _training_batches,
@@ -44,13 +45,24 @@ from tests.unit_tests.test_utilities import Utils
     reason="CUDA graph offloading requires PyTorch >= 2.9 and TE >= 2.14.",
 )
 @pytest.mark.parametrize(
-    "variant,fused,recompute_norm,whole_layer,delay,fraction,tp,pp,extra_scope",
+    "variant,fused,recompute_norm,whole_layer,delay,fraction,tp,pp,extra_scope,precision",
     [
-        pytest.param("gdn", True, False, False, False, 1.0, 1, 1, "core_attn", id="mixed-attn"),
-        pytest.param("gdn2", False, True, True, True, 0.5, 1, 1, None, id="gdn2-layer"),
-        pytest.param("gdn", False, False, True, False, 1.0, 1, 1, "mlp_norm", id="gdn-moe-norm"),
-        pytest.param("gdn2", False, False, False, False, 1.0, 2, 1, None, id="tp-sp"),
-        pytest.param("gdn2", False, False, True, True, 1.0, 1, 2, None, id="pp"),
+        pytest.param(
+            "gdn", True, False, False, False, 1.0, 1, 1, "core_attn", "bf16", id="mixed-attn"
+        ),
+        pytest.param("gdn2", False, True, True, True, 0.5, 1, 1, None, "bf16", id="gdn2-layer"),
+        pytest.param(
+            "gdn", False, False, True, False, 1.0, 1, 1, "mlp_norm", "bf16", id="gdn-moe-norm"
+        ),
+        pytest.param("gdn2", False, False, False, False, 1.0, 2, 1, None, "bf16", id="tp-sp"),
+        pytest.param("gdn2", False, False, True, True, 1.0, 1, 2, None, "bf16", id="pp"),
+        pytest.param(
+            "gdn", False, False, False, False, 1.0, 1, 1, None, "fp8-delayed", id="fp8-gdn"
+        ),
+        pytest.param(
+            "gdn2", False, True, True, False, 1.0, 1, 1, None, "fp8-tensorwise", id="fp8-gdn2"
+        ),
+        pytest.param("gdn2", False, True, True, False, 1.0, 1, 1, None, "fp4", id="fp4-three-arm"),
     ],
 )
 def test_gdn_offload_with_te_graphs(
@@ -63,9 +75,11 @@ def test_gdn_offload_with_te_graphs(
     tp: int,
     pp: int,
     extra_scope: str | None,
+    precision: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Compare complete optimizer states after captured backward on changing inputs."""
+    _require_precision(precision)
     if Utils.world_size % (tp * pp):
         pytest.skip("This topology requires two GPUs.")
     if variant == "gdn2":
@@ -73,6 +87,8 @@ def test_gdn_offload_with_te_graphs(
     if fused:
         pytest.importorskip("causal_conv1d", minversion="1.6.1")
         monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
+    from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+
     monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
     Utils.initialize_model_parallel(tp, pp)
     initialize_rng_tracker(use_te_rng_tracker=True, force_reset=True)
@@ -125,7 +141,13 @@ def test_gdn_offload_with_te_graphs(
     try:
         groups = ProcessGroupCollection.use_mpu_process_groups()
         references = []
-        for enabled in (False, True):
+        arms = (
+            [(False, False), (True, False), (True, True)]
+            if precision == "fp4"
+            else [(True, False), (True, True)]
+        )
+        for capture_graphs, enabled in arms:
+            FP8GlobalStateManager.reset()
             off_interface.reset_instance()
             replayed_layers.clear()
             config = replace(
@@ -139,6 +161,7 @@ def test_gdn_offload_with_te_graphs(
                     recompute_norm,
                     fused_pre_gdr=fused,
                     variant=variant,
+                    precision=precision,
                 ),
                 fine_grained_activation_offloading=enabled,
                 offload_modules=(
@@ -149,6 +172,7 @@ def test_gdn_offload_with_te_graphs(
                 cuda_graph_warmup_steps=1,
                 use_te_rng_tracker=True,
                 delay_offload_until_cuda_graph=delay,
+                disable_parameter_transpose_cache=precision == "fp4",
             )
             if moe_norm:
                 config = replace(
@@ -191,7 +215,7 @@ def test_gdn_offload_with_te_graphs(
             states = []
             num_steps = config.cuda_graph_warmup_steps + 2
             for step in range(num_steps):
-                if step == config.cuda_graph_warmup_steps:
+                if capture_graphs and step == config.cuda_graph_warmup_steps:
                     helper = TECudaGraphHelper(
                         models, config, 128, 1, optimizers=[optimizer], pg_collection=groups
                     )
@@ -204,7 +228,9 @@ def test_gdn_offload_with_te_graphs(
                 batches = _training_batches(generator, groups, 4)
                 losses = _run_microbatches(schedule, models, optimizer, groups, batches)
                 states.append(_step_snapshot(models, optimizer, losses))
-            assert len(replayed_layers) == len(unwrap_model(models[0]).decoder.layers)
+            assert len(replayed_layers) == (
+                len(unwrap_model(models[0]).decoder.layers) if capture_graphs else 0
+            )
             if enabled and mixed:
                 assert mixed_scopes == {"recurrence", "attention"}
             assert len(pool_checks) == num_steps
@@ -212,13 +238,15 @@ def test_gdn_offload_with_te_graphs(
                 if moe_norm:
                     assert {"gdn_core_attn", "mlp_norm"} <= captured_groups
                 assert (manager.offload_summary_total_bytes > 0) == (fraction > 0)
+            if references:
                 if fused:
                     torch.testing.assert_close(states, references, rtol=1e-5, atol=1e-8)
                 else:
                     assert not any(diff(references, states))
             else:
                 references = states
-            helper.delete_cuda_graphs()
+            if helper is not None:
+                helper.delete_cuda_graphs()
             helper = None
             del models, optimizer, states
             torch.cuda.synchronize()
