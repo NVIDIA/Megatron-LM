@@ -499,6 +499,13 @@ class PretrainConfigContainer(ConfigContainerBase):
                 raise ValueError("GTP sequence sharding uses Megatron DDP, not FSDP")
             if self.dist.use_tp_pp_dp_mapping:
                 raise ValueError("GTP sequence sharding does not support TP-PP-DP mapping")
+        if transformer.gtp_remat_hold_output_layer_gather and getattr(
+            self.model, "share_embeddings_and_output_weights", False
+        ):
+            raise ValueError(
+                "gtp_remat_hold_output_layer_gather requires untied embeddings and output "
+                "weights (--untie-embeddings-and-output-weights)"
+            )
         self._validate_checkpoint()
         if self.fault_tolerance.enable_ft_package and not self.checkpoint.save:
             raise ValueError("checkpointing save dir must be set to enable fault tolerance")

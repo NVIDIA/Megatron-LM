@@ -109,6 +109,12 @@ class ModelParallelConfig:
     prefetch chains batch, and only into the gather buffers the per-weight prefetch already uses,
     so training is bit-identical with it on or off."""
 
+    gtp_remat_hold_output_layer_gather: bool = False
+    """Gather the untied BF16 GTP_remat output-layer weight once per step and serve every head
+    consume (the main head and each MTP depth, forward and dgrad) from that gather, instead of
+    gathering it again for each consume. Costs one full output-layer weight of device memory,
+    held from the step's first head forward to the end of its backward. Bit-identical."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -675,6 +681,13 @@ class ModelParallelConfig:
                     f"{name} requires GTP_remat: tensor_parallel_num_weight_shards above "
                     "tensor_model_parallel_size, or expert_tensor_parallel_num_weight_shards "
                     "above expert_tensor_parallel_size"
+                )
+        # The output layer is sharded on the dense axis only.
+        for name in ("gtp_remat_hold_output_layer_gather",):
+            if getattr(self, name) and self.gtp_weight_remat_size == 1:
+                raise ValueError(
+                    f"{name} requires dense GTP_remat: tensor_parallel_num_weight_shards above "
+                    "tensor_model_parallel_size"
                 )
 
         if self.pipeline_model_parallel_size > 1:

@@ -57,7 +57,12 @@ from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     uses_gtp_symm_pool,
 )
 from megatron.core.tensor_parallel.gtp_wgrad_accumulation import WgradAccumulationWindow
-from megatron.core.utils import ensure_params_ready, log_single_rank, resolve_gtp_pad_for_alignment
+from megatron.core.utils import (
+    ensure_params_ready,
+    log_on_each_pipeline_stage,
+    log_single_rank,
+    resolve_gtp_pad_for_alignment,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -450,6 +455,18 @@ class GTPWeightState(Enum):
 _GTP_CACHE = None
 _GTP_PARAMS = []
 
+# Weights holding their step's gather (see GTPShardedParam._hold_gather). Released at the grad
+# reduction fence, before the optimizer changes the shards.
+_GTP_HELD_GATHERS: set = set()
+
+
+def _release_held_gathers() -> None:
+    """Drop every weight's held gather (at the end of the step's backward)."""
+    for param in _GTP_HELD_GATHERS:
+        param._held_gather = None
+    _GTP_HELD_GATHERS.clear()
+
+
 # Global set of GTPShardedParam with in-flight async comms (AG or RS).
 _inflight_comm_params: set = set()
 _AG_STREAMS: Dict[str, torch.cuda.Stream] = {}
@@ -640,6 +657,7 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     # race peers' main_grad.add_ still queued on rs_stream.
     if not torch.cuda.is_current_stream_capturing():
         _finalize_wgrad_accumulation()
+        _release_held_gathers()
     # The per-layer CG runner replay streams exist only in the eager / per-layer-CG path; under
     # whole-step capture there are no runners, so stop here while capturing.
     if torch.cuda.is_current_stream_capturing():
@@ -683,6 +701,9 @@ class GTPRematConfig:
     # Prefetch the eager weights of one main-stack block (per process group) with one coalesced
     # all-gather instead of one per weight. See GTPShardedParam._gather_batch_members.
     block_weight_gather: bool = False
+    # Gather the untied BF16 output-layer weight once per step and serve every head consume
+    # (main and each MTP depth, forward and dgrad) from it. See tag_gtp_params_with_names.
+    hold_output_layer_gather: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -712,6 +733,28 @@ def tag_gtp_params_with_names(model):
             # output_layer ONLY: the one GTP weight taking several backwards that also runs
             # mcore's linear backward. TE-backed weights never consume the flag.
             param._wgrad_accum_enabled = accum_ok and name.endswith("output_layer.weight")
+            # The untied output layer is read by every head (main and each MTP depth), forward
+            # and dgrad. A BF16 gather is the same bytes in both directions, so one per step
+            # serves them all.
+            # Not under a full-iteration CUDA graph, whose replay skips this host-side state.
+            param._hold_step_gather = (
+                GTP_CONFIG.hold_output_layer_gather
+                and not _FULL_ITERATION
+                and name.endswith("output_layer.weight")
+                and not getattr(param, "_gtp_native_fp8", False)
+            )
+            if (
+                GTP_CONFIG.hold_output_layer_gather
+                and name.endswith("output_layer.weight")
+                and not param._hold_step_gather
+            ):
+                log_on_each_pipeline_stage(
+                    logger,
+                    logging.WARNING,
+                    "gtp_remat_hold_output_layer_gather: %s is native FP8 (fp8_param_gather), "
+                    "so every head consume gathers it again",
+                    name,
+                )
 
 
 def configure_gtp_remat_from_recipe(
@@ -722,6 +765,7 @@ def configure_gtp_remat_from_recipe(
     calculate_per_token_loss=False,
     reduce_scatter_with_fp32_accumulation=False,
     block_weight_gather=False,
+    hold_output_layer_gather=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -735,6 +779,7 @@ def configure_gtp_remat_from_recipe(
         check_param_states=False,
         reduce_scatter_with_fp32_accumulation=reduce_scatter_with_fp32_accumulation,
         block_weight_gather=block_weight_gather,
+        hold_output_layer_gather=hold_output_layer_gather,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
 
@@ -1339,6 +1384,11 @@ def _init_gtp_runtime_attrs(obj):
     obj._wgrad_accum_enabled = False  # static per-weight opt-in
     obj._wgrad_accum_buf = None  # the buffer being summed into; non-None == a flush is owed
     obj._wgrad_accum_window = WgradAccumulationWindow()
+    # One gather per step for every consume (set by tag_gtp_params_with_names). _held_gather:
+    # the buffers (one per weight) holding this step's gather, None until the step's first
+    # consume gathers and again from the grad reduction fence on.
+    obj._hold_step_gather = False
+    obj._held_gather = None
     # Chain identity (GRAPHED/UNGRAPHED). Defaults to UNGRAPHED; classify_gtp_chains(model)
     # walks the model at init (after set_cuda_graph_modules) and reclassifies on param name +
     # active cuda_graph_modules.
@@ -1654,7 +1704,11 @@ class GTPShardedParam(torch.nn.Parameter):
                 self.expert_idx,
                 reduce_scatter,
             )
-        if _chain_is_grouped(self.chain_id):
+        if getattr(self, "_hold_step_gather", False) and not reduce_scatter:
+            # Its own buffer: the gather must outlive every same-shaped weight's gathers between
+            # its first consume and the step's last.
+            key = key + ("held", self._debug_name)
+        elif _chain_is_grouped(self.chain_id):
             # Chain identity above keeps fc1/fc2 apart; parity alternates consecutive
             # blocks between two buffers.
             key = key + (self._double_buffer_parity(),)
@@ -1938,6 +1992,21 @@ class GTPShardedParam(torch.nn.Parameter):
         result = [r.detach().requires_grad_(w.requires_grad) for r, w in zip(result, self._weights)]
         return result if self.is_routed_expert else result[0]
 
+    def _hold_gather(self) -> None:
+        """Hold the forward gather just consumed, for the rest of the step's consumes."""
+        cache = get_global_GTP_cache()
+        self._held_gather = [cache.get(w._ag_ticket_fwd) for w in self._weights]
+        _GTP_HELD_GATHERS.add(self)
+
+    def _get_held_weight(self):
+        """Return the step's held gather. Its gather's ag_event orders this consume after it."""
+        self.ag_event.wait()
+        result = [
+            self._strip_padding(b).detach().requires_grad_(w.requires_grad)
+            for b, w in zip(self._held_gather, self._weights)
+        ]
+        return result if self.is_routed_expert else result[0]
+
     def _prefetch_available(self) -> bool:
         """True when an all-gather was actually issued for THIS consume (either direction).
 
@@ -2145,6 +2214,12 @@ class GTPShardedParam(torch.nn.Parameter):
         """
         if target._gather_batch_leader is not None:
             return  # already in flight inside its block's batch
+        if target._hold_step_gather and (
+            target._held_gather is not None or target._prefetch_handle is not None
+        ):
+            # Held, or in flight: an issuer re-consumed within the pass (the MTP layer, once per
+            # depth) would re-issue the same gather.
+            return
         members = target._gather_batch_members(fwd, issuer=self)
         if len(members) > 1:
             target._all_gather_batch(members, fwd, nvtx_label=nvtx_label)
@@ -2243,8 +2318,12 @@ class GTPShardedParam(torch.nn.Parameter):
 
         # A successor's prefetch or a peek's own AG: either way an AG was issued for this
         # consume (the chain tail only ever has the latter).
+        held = False
         if GTP_CONFIG.weight_prefetch and self._prefetch_available():
             result = self._get_prefetched_weight(False)
+        elif self._held_gather is not None:
+            result = self._get_held_weight()
+            held = True
         else:
             result = self._all_gather_weight_on_demand(False)
 
@@ -2263,7 +2342,7 @@ class GTPShardedParam(torch.nn.Parameter):
             for w in self._weights:
                 w._set_state(GTPWeightState.NONE)
 
-        if GTP_CONFIG.weight_prefetch and self.next_w is not None:
+        if GTP_CONFIG.weight_prefetch and self.next_w is not None and not held:
             cache = get_global_GTP_cache()
             for w in self._weights:
                 cache.release(w._ag_ticket_bwd)
@@ -2299,6 +2378,10 @@ class GTPShardedParam(torch.nn.Parameter):
             # A predecessor's prefetch or a peek's own AG (chain head, first iteration, MTP
             # second consume): an AG was issued for this consume either way.
             result = self._get_prefetched_weight(True)
+            if self._hold_step_gather:
+                self._hold_gather()
+        elif not in_recompute and self._held_gather is not None:
+            result = self._get_held_weight()
         elif use_recompute_chain:
             # Recompute chain head. It still needs the recompute buffer, and on the first
             # backward the chain links do not exist yet, so take the predecessor from the cursor.
@@ -2314,6 +2397,8 @@ class GTPShardedParam(torch.nn.Parameter):
             # On-demand: fwd chain head or first-iter build. Deliberately called with the
             # original signature so the recompute plumbing never perturbs the fwd path.
             result = self._all_gather_weight_on_demand(True)
+            if self._hold_step_gather and not in_recompute:
+                self._hold_gather()
 
         # Prefetch next weight on the matching chain.
         if (
@@ -3445,6 +3530,7 @@ def reset_gtp_state():
         param._wgrad_accum_buf = None
         param._wgrad_accum_window.reset()
     _GTP_PENDING_WGRAD_ACCUM.clear()
+    _release_held_gathers()
     clear_graph_wgrad_rings()
     clear_eager_wgrad_rings()
     for param in _GTP_PARAMS:

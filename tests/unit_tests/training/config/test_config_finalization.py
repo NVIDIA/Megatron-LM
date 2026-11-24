@@ -669,3 +669,11 @@ def test_ddp_bucket_resolution_is_idempotent_and_round_trips(
         restored.ddp.num_buckets = 4
         restored.ddp.resolve_bucket_size(num_parameters=8192, data_parallel_size=2)
         assert restored.ddp.bucket_size == (2048 if overlap else None)
+
+
+def test_hold_output_layer_gather_requires_untied_output_layer(run_config):
+    run_config.model.transformer.gtp_remat_hold_output_layer_gather = True
+    run_config.validate()
+    run_config.model.share_embeddings_and_output_weights = True
+    with pytest.raises(ValueError, match="gtp_remat_hold_output_layer_gather requires untied"):
+        run_config.validate()

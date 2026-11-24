@@ -4265,7 +4265,7 @@ class TransformerConfig(ModelParallelConfig):
         ], f"Invalid cuda graph implementation: {self.cuda_graph_impl}"
 
         if self.cuda_graph_impl == "full_iteration":
-            for name in ("gtp_remat_block_weight_gather",):
+            for name in ("gtp_remat_block_weight_gather", "gtp_remat_hold_output_layer_gather"):
                 if getattr(self, name):
                     raise ValueError(
                         f"{name} requires cuda_graph_impl other than 'full_iteration', whose "

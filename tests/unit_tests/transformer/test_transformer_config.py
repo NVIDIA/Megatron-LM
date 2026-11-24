@@ -858,7 +858,9 @@ def test_dynamic_cp_rejects_unsupported_config(overrides, message):
         )
 
 
-@pytest.mark.parametrize("flag", ["gtp_remat_block_weight_gather"])
+@pytest.mark.parametrize(
+    "flag", ["gtp_remat_block_weight_gather", "gtp_remat_hold_output_layer_gather"]
+)
 def test_gtp_remat_gather_flags_reject_full_iteration_cuda_graph(flag):
     kwargs = dict(
         num_layers=2,

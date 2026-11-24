@@ -166,3 +166,10 @@ def test_gtp_remat_gather_flags_require_gtp_remat(flag):
         ModelParallelConfig(**{flag: True})
     ModelParallelConfig(tensor_parallel_num_weight_shards=2, **{flag: True})
     ModelParallelConfig(expert_tensor_parallel_num_weight_shards=2, **{flag: True})
+
+
+@pytest.mark.parametrize("flag", ["gtp_remat_hold_output_layer_gather"])
+def test_gtp_remat_gather_flags_require_dense_gtp_remat(flag):
+    with pytest.raises(ValueError, match=f"{flag} requires dense GTP_remat"):
+        ModelParallelConfig(expert_tensor_parallel_num_weight_shards=2, **{flag: True})
+    ModelParallelConfig(tensor_parallel_num_weight_shards=2, **{flag: True})

@@ -56,9 +56,16 @@ def _expert_parallel_kwargs(moe, world_size):
 
 
 def _build_mtp_gpt_model(
-    repeated_layer=False, moe=False, kv_channels=HIDDEN // NUM_HEADS, ffn_hidden_size=FFN_HIDDEN
+    repeated_layer=False,
+    moe=False,
+    kv_channels=HIDDEN // NUM_HEADS,
+    ffn_hidden_size=FFN_HIDDEN,
+    early_backward=False,
 ):
     """Full GPTModel (embedding + decoder + output_layer) with an MTP block attached.
+
+    ``early_backward`` runs each MTP head's backward inside the forward
+    (``--mtp-loss-early-backward``), interleaving the output layer's forward and dgrad consumes.
 
     ``moe=True`` puts grouped experts in both the decoder and the MTP layer, which is what puts
     weights on the ``GTP_remat_grouped_fc1/fc2`` chains -- a separate code path from the dense
@@ -103,6 +110,7 @@ def _build_mtp_gpt_model(
         attention_backend=AttnBackend.unfused,
         mtp_num_layers=MTP_NUM_LAYERS,
         mtp_use_repeated_layer=repeated_layer,
+        mtp_loss_early_backward=early_backward,
         mtp_loss_scaling_factor=0.1,
         **moe_kwargs,
     )
@@ -622,6 +630,116 @@ def _worker_repeated_consume_all_gathers(rank, world_size, port, repeated_layer=
     )
 
 
+def _worker_held_gathers(rank, world_size, port, config_key, holds, build_kwargs):
+    """One all-gather per step of each held weight serves all its consumes, fwd and dgrad.
+
+    Trains two iterations of two microbatches twice, with ``GTP_CONFIG.<config_key>`` off and
+    on. With it on, every weight ``holds(name)`` selects must be tagged and gathered exactly
+    once per iteration; the off run must gather some of them more than once (otherwise the
+    comparison is vacuous). Every loss and gradient must match bit for bit: both runs read the
+    same gathered bytes.
+    """
+    from collections import Counter
+
+    from megatron.core import parallel_state as ps
+    from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+        GTP_CONFIG,
+        update_gtp_config,
+    )
+    from megatron.core.tensor_parallel.gtp_api import classify_gtp_remat_chains
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+
+    P = GTPShardedParam
+    o_prepare = P._prepare_gather
+    gathers = Counter()
+
+    # Every gather (prefetch, on-demand, batched) prepares its buffers here once.
+    def prepare(self, async_op, fwd, recompute=False, recompute_prev=None):
+        if not recompute:
+            gathers[self._debug_name] += 1
+        return o_prepare(self, async_op, fwd, recompute=recompute, recompute_prev=recompute_prev)
+
+    saved_pad = GTP_CONFIG.pad_for_alignment
+    losses, grads, per_iter = {}, {}, {}
+    try:
+        GTP_CONFIG.pad_for_alignment = 0
+        P._prepare_gather = prepare
+        for phase, hold in (("per_consume", False), ("held", True)):
+            update_gtp_config(**{config_key: hold})
+            ps.destroy_model_parallel()
+            ps.initialize_model_parallel(
+                tensor_model_parallel_size=1,
+                pipeline_model_parallel_size=1,
+                gtp_remat_size=world_size,
+                **_expert_parallel_kwargs(build_kwargs.get("moe", False), world_size),
+            )
+            model_parallel_cuda_manual_seed(42)
+            torch.manual_seed(42)
+            model = _build_mtp_gpt_model(**build_kwargs)
+            classify_gtp_remat_chains([model])
+            held = {
+                n: p
+                for n, p in model.named_parameters()
+                if isinstance(p, GTPShardedParam) and holds(n)
+            }
+            assert held, "no GTP weight selected to hold: the test would be vacuous"
+            tagged = {n for n, p in held.items() if p._hold_step_gather}
+            assert tagged == (set(held) if hold else set()), (hold, tagged)
+            losses[phase], per_iter[phase] = [], []
+            for _ in range(2):
+                gathers.clear()
+                losses[phase].append(_forward_backward(model, microbatches=2))
+                per_iter[phase].append({n: gathers[n] for n in held if gathers[n]})
+            grads[phase] = _gathered_main_grads(model)
+            del model, held
+            ps.destroy_model_parallel()
+            GTPShardedParam._chain_state.clear()
+            GTPShardedParam._recompute_chain_state.clear()
+            GTPShardedParam._link_tables_flushed = False
+    finally:
+        P._prepare_gather = o_prepare
+        update_gtp_config(**{config_key: False})
+        GTP_CONFIG.pad_for_alignment = saved_pad
+
+    print(f"[held-gather] gathers per iteration {per_iter}", flush=True)
+    for it, counts in enumerate(per_iter["held"]):
+        assert counts and set(counts.values()) == {1}, f"iteration {it}: {counts}"
+    assert any(n > 1 for n in per_iter["per_consume"][1].values()), "comparison is vacuous"
+    assert losses["held"] == losses["per_consume"], losses
+    for name, ref in grads["per_consume"].items():
+        assert torch.equal(grads["held"][name], ref), f"{name}: gradient differs with the hold"
+
+
+def _worker_native_fp8_hold_warns(rank, world_size, port, caplog, config_key):
+    """A weight the hold selects but cannot hold (native FP8) keeps its gathers, with a warning.
+
+    The warning is logged on the first rank of each pipeline stage (global rank 0 here).
+    """
+    import logging
+
+    from megatron.core import parallel_state as ps
+    from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+
+    ps.destroy_model_parallel()
+    ps.initialize_model_parallel(
+        tensor_model_parallel_size=1, pipeline_model_parallel_size=1, gtp_remat_size=world_size
+    )
+    model = torch.nn.Module()
+    model.output_layer = torch.nn.Linear(HIDDEN, VOCAB, bias=False, device='cuda')
+    gtp.wrap_module_params_gtp(model.output_layer, ["weight"], ps.get_gtp_weight_remat_group())
+    weight = model.output_layer.weight
+    weight._gtp_native_fp8 = True
+    gtp.update_gtp_config(**{config_key: True})
+    try:
+        with caplog.at_level(logging.WARNING, logger=gtp.logger.name):
+            gtp.tag_gtp_params_with_names(model)
+    finally:
+        gtp.update_gtp_config(**{config_key: False})
+        ps.destroy_model_parallel()
+    assert not weight._hold_step_gather
+    assert (f"{config_key}: output_layer.weight is native FP8" in caplog.text) == (rank == 0)
+
+
 def _worker_ddp_grad_ready_counts(rank, world_size, port, repeated_layer=False, accumulate=False):
     """A weight consumed N times per forward fires DDP grad-ready N times, not once.
 
@@ -904,6 +1022,31 @@ class TestGTPMTP:
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires 4 CUDA devices")
         _run_distributed(_worker_repeated_consume_all_gathers, 4, repeated_layer, moe)
+
+    @pytest.mark.parametrize("early_backward", [False, True], ids=["late_bwd", "early_bwd"])
+    @pytest.mark.parametrize("repeated_layer", [False, True])
+    def test_output_layer_gathered_once_per_step(self, repeated_layer, early_backward):
+        """The output layer's every head consume reads one gather per step, unchanged numerics.
+
+        The default VOCAB == HIDDEN gives the output layer the shape of the attention
+        projections; the hold's own buffer key keeps their gathers off it.
+        """
+        if torch.cuda.device_count() < 4:
+            pytest.skip("Requires 4 CUDA devices")
+        _run_distributed(
+            _worker_held_gathers,
+            4,
+            "hold_output_layer_gather",
+            lambda name: name == "output_layer.weight",
+            dict(repeated_layer=repeated_layer, early_backward=early_backward),
+        )
+
+    @pytest.mark.parametrize("config_key", ["hold_output_layer_gather"])
+    def test_native_fp8_weight_is_not_held_and_warns(self, caplog, config_key):
+        """A native-FP8 weight selected for a hold keeps its gathers, and a warning says so."""
+        if torch.cuda.device_count() < 4:
+            pytest.skip("Requires 4 CUDA devices")
+        _run_distributed(_worker_native_fp8_hold_warns, 4, caplog, config_key)
 
     @pytest.mark.parametrize("repeated_layer", [False, True])
     def test_ddp_grad_ready_counts_with_wgrad_accum(self, repeated_layer):
