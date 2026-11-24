@@ -170,3 +170,41 @@ def test_offline_mode_follows_the_model_config(original_num_layers, expected):
     )
     with patch.object(finetune, "get_run_config", return_value=cfg):
         assert finetune._is_offline_model() is expected
+
+
+@pytest.mark.parametrize("pattern", [None, "*-", ":*-:"])
+@pytest.mark.parametrize("resample", [False, True])
+def test_finetune_passes_training_depth(monkeypatch, pattern, resample):
+    from unittest.mock import Mock
+
+    from megatron.core.pipeline_parallel import schedules
+    from megatron.training.state import TrainState
+
+    config = Namespace(
+        model=Namespace(
+            transformations=None,
+            hybrid_layer_pattern=pattern,
+            n_loops_distribution="1:1,3:1",
+            resample_loops_per_microbatch=resample,
+        )
+    )
+    batch = dict.fromkeys(("tokens", "labels", "loss_mask", "attention_mask", "position_ids"))
+    train_state = TrainState(iteration=0)
+    indices = iter((0, 1, 0))
+    monkeypatch.setattr(schedules, "get_current_forward_microbatch", lambda: next(indices))
+    monkeypatch.setattr(finetune, "get_run_config", lambda: config)
+    monkeypatch.setattr(finetune, "get_batch", lambda _: batch)
+    monkeypatch.setattr(finetune, "get_timers", Mock)
+    monkeypatch.setattr(finetune, "get_train_state", lambda: train_state)
+    model = Mock(training=True)
+
+    finetune.forward_step(None, model)
+    finetune.forward_step(None, model)
+    train_state.iteration += 1
+    finetune.forward_step(None, model)
+
+    if pattern == ":*-:":
+        expected = [1, 3, 3] if resample else [3, 3, 1]
+        assert [call.kwargs["n_loops"] for call in model.call_args_list] == expected
+    else:
+        assert all("n_loops" not in call.kwargs for call in model.call_args_list)

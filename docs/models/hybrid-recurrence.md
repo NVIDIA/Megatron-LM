@@ -42,12 +42,12 @@ The training caller selects the depth and passes it to the model as `n_loops`.
 The model does not read the distribution or the training iteration. Without an
 explicit count, a direct Core forward runs one pass.
 
-`pretrain_hybrid.py` uses the checkpointed `TrainState.iteration` to seed a
-local Python RNG and draw a count from the configured weights. By default,
-every model- and data-parallel rank uses the same seed. All microbatches in an
-optimizer step reuse that depth, and every region on a rank uses it. Restarts
-and retries with the same step and policy reproduce the count without sampler
-state.
+`pretrain_hybrid.py`, ModelOpt's `finetune.py`, and `pretrain_hybrid_flex.py`
+use the checkpointed `TrainState.iteration` to seed a local Python RNG and draw
+a count from the configured weights. By default, every model- and data-parallel
+rank uses the same seed. All microbatches in an optimizer step reuse that depth,
+and every region on a rank uses it. Restarts and retries with the same step and
+policy reproduce the count without sampler state.
 
 Use `--resample-loops-per-microbatch` to draw a loop count for each training
 microbatch. The seed combines the optimizer step and the schedule's zero-based

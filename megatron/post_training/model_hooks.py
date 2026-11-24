@@ -30,6 +30,7 @@ from megatron.post_training.checkpointing import load_modelopt_state
 from megatron.post_training.optimizer import install_lsq_optimizer_overrides
 from megatron.training import print_rank_0
 from megatron.training.checkpointing import resolve_checkpoint_load_dir
+from megatron.training.recurrence import recurrence_forward_kwargs
 
 PreWrapHook = Callable[[list[MegatronModule]], list[MegatronModule]]
 
@@ -213,12 +214,24 @@ def _build_teacher(student_model_config, distillation, model):
     pg_collection = getattr(model, "pg_collection", None)
     if pg_collection is None:
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-    return builder.build_model(
+    teacher = builder.build_model(
         pg_collection,
         pre_process=model.pre_process,
         post_process=model.post_process,
         vp_stage=getattr(model, "vp_stage", None),
     )
+    teacher_depth = recurrence_forward_kwargs(teacher_model_config, training=False)
+    student_is_recurrent = ":" in (getattr(student_model_config, "hybrid_layer_pattern", None) or "")
+    if teacher_depth or student_is_recurrent:
+        # ModelOpt forwards the same kwargs to both models. A teacher uses its
+        # own evaluation depth, never the student's sampled training depth.
+        def set_teacher_depth(_module, args, kwargs):
+            kwargs = dict(kwargs)
+            kwargs.pop("n_loops", None)
+            return args, {**kwargs, **teacher_depth}
+
+        teacher.register_forward_pre_hook(set_teacher_depth, with_kwargs=True)
+    return teacher
 
 
 def kd_convert_hook(student_model_config, distillation, remap_te_layernorm: bool) -> PreWrapHook:

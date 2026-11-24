@@ -81,6 +81,32 @@ class TestDistillationConfigFromArgs:
         )
         assert student.transformer.num_layers == 2  # the student config is untouched
 
+    @pytest.mark.parametrize(
+        "teacher_yaml, expected_policy",
+        [
+            ({"hybrid_layer_pattern": "*-"}, (None, None)),
+            ({}, ("1:1,4:1", 2)),
+            ({"n_loops_distribution": "3:1", "inference_n_loops": 3}, ("3:1", 3)),
+        ],
+    )
+    def test_hybrid_teacher_inherits_loop_policy_only_with_boundaries(
+        self, tmp_path, teacher_yaml, expected_policy
+    ):
+        config_path = tmp_path / "teacher.yaml"
+        config_path.write_text(yaml.safe_dump(teacher_yaml))
+        args = make_modelopt_test_args(
+            hybrid_layer_pattern=":*-:",
+            n_loops_distribution="1:1,4:1",
+            inference_n_loops=2,
+            export_kd_teacher_load=str(tmp_path),
+            export_kd_teacher_model_config=str(config_path),
+        )
+        student = mc.modelopt_model_config_from_args(args)
+        teacher = mc.distillation_config_from_args(args, student).teacher_model
+
+        assert (teacher.n_loops_distribution, teacher.inference_n_loops) == expected_policy
+        assert (student.n_loops_distribution, student.inference_n_loops) == ("1:1,4:1", 2)
+
     def test_loss_yaml_is_passed_through_unchanged(self, tmp_path):
         # Fields follow the installed ModelOpt version, so unknown keys are not rejected here.
         kd_yaml = tmp_path / "kd.yaml"
@@ -578,6 +604,29 @@ class TestBuildTeacher:
         # The student config itself is untouched.
         assert student.transformer.num_layers == 4
         assert len(student.pre_wrap_hooks) == 1
+
+    @pytest.mark.parametrize("teacher_pattern, expected", [("*-", None), (":*-:", 2)])
+    def test_teacher_uses_own_evaluation_depth(self, teacher_pattern, expected):
+        config = TransformerConfig(num_layers=2, hidden_size=128, num_attention_heads=1)
+        student = HybridModelConfig(transformer=config, hybrid_layer_pattern=":*-:", vocab_size=32)
+        teacher_config = HybridModelConfig(
+            transformer=config,
+            hybrid_layer_pattern=teacher_pattern,
+            n_loops_distribution="1:1,6:1" if expected else None,
+            inference_n_loops=expected,
+        )
+        distillation = DistillationConfig(
+            teacher_load="/ckpt/teacher", teacher_model=teacher_config
+        )
+        student_stage = Mock(pre_process=True, post_process=True, vp_stage=None)
+
+        class Teacher(torch.nn.Module):
+            def forward(self, *, n_loops=None):
+                return n_loops
+
+        with patch.object(HybridModelBuilder, "build_model", return_value=Teacher()):
+            teacher = model_hooks._build_teacher(student, distillation, student_stage)
+        assert teacher(n_loops=3) == expected
 
 
 class TestOnModelInitDevice:

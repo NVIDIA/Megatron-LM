@@ -57,6 +57,7 @@ from megatron.training.datasets.providers import build_gpt_datasets
 from megatron.training.datasets.utils import get_dataset_input_length
 from megatron.training.global_vars import get_run_config, set_run_config
 from megatron.training.models.base import compose_hooks
+from megatron.training.recurrence import recurrence_forward_kwargs
 from megatron.training.utils import is_first_or_last_pipeline_stage
 
 # modelopt distillation
@@ -479,9 +480,18 @@ def forward_step(data_iterator, model: HybridModel):
         )
         flextron_kwargs = {'budget': selected_budget}
 
+    config = get_run_config().model
+    train_state = get_train_state()
+    recurrence_kwargs = recurrence_forward_kwargs(
+        config,
+        training=model.training,
+        step=train_state.iteration if train_state is not None else None,
+    )
+
     with stimer:
-        output_tensor = model(tokens, position_ids, attention_mask,
-                              labels=labels, **flextron_kwargs)
+        output_tensor = model(
+            tokens, position_ids, attention_mask, labels=labels, **recurrence_kwargs, **flextron_kwargs
+        )
 
     # [ModelOpt]: model is needed to access ModelOpt distillation losses
     return output_tensor, partial(loss_func, loss_mask, model=model, selected_budget=selected_budget)

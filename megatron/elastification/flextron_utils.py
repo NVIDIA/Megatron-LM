@@ -394,6 +394,7 @@ def inject_flextron_forward_logic(model):
         runtime_gather_output=None,
         *,
         inference_params=None,
+        n_loops=None,
         **flextron_kwargs,
     ):
 
@@ -448,6 +449,7 @@ def inject_flextron_forward_logic(model):
             inference_context=inference_context,
             runtime_gather_output=runtime_gather_output,
             inference_params=inference_params,
+            **({"n_loops": n_loops} if n_loops is not None else {}),
         )
 
         # Handle return values based on training mode and flextron settings
