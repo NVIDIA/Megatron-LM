@@ -351,6 +351,11 @@ class LoggerConfig:
     log_params_norm: bool = False
     """If set, calculate and log parameters norm."""
 
+    defer_loss_log_reads: bool = False
+    """If set, the stdout line of a log point reads its loss averages from the device with one
+    non-blocking copy and is printed at the next log point (or at the end of training), so the
+    training loop never waits on the device to log. The printed values are unchanged."""
+
     log_throughput: bool = False
     """If set, calculate and log throughput per GPU."""
 

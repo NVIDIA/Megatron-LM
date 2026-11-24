@@ -3491,6 +3491,55 @@ def _get_indexer_logging_layer_counts(model_config) -> tuple[int, int | None]:
     return tracker_layers, 0 if transformer_cfg.csa_dense_mode else indexer_layers
 
 
+def _zero_loss_sum() -> torch.Tensor:
+    """A fresh loss sum for training_log, filled on the device (no host copy, no sync)."""
+    return torch.zeros(1, dtype=torch.float, device='cuda')
+
+
+class _DeferredLogLine:
+    """training_log's stdout line, completed once its loss sums reach the host.
+
+    ``defer`` stacks the line's loss sums into one device tensor and starts one non-blocking
+    copy of it to pinned memory, instead of one ``.item()`` (a stream sync) per key; the
+    previous deferred line is printed first. ``flush`` waits for that copy and hands the host
+    values to the line's ``emit``. The values are those ``.item()`` would return; with
+    ``--defer-loss-log-reads`` only the moment the line prints moves, to the next log point.
+    """
+
+    def __init__(self):
+        self.pending = None
+
+    def defer(self, loss_sums: list, emit: Callable[[list], None]) -> None:
+        """Print the pending line, then start the read of ``loss_sums`` (one-element tensors)
+        and hold ``emit`` for the next ``flush``."""
+        self.flush()
+        host = copied = None
+        if loss_sums:
+            assert all(t.numel() == 1 for t in loss_sums), "a logged loss sum is one scalar"
+            # cat promotes exactly (bf16/fp32 -> fp32), and fp64 holds any of them exactly:
+            # the host floats equal what ``.item()`` returns.
+            stacked = torch.cat([t.detach().reshape(1) for t in loss_sums]).to(torch.float64)
+            host = torch.empty(len(loss_sums), dtype=torch.float64, pin_memory=True)
+            host.copy_(stacked, non_blocking=True)
+            copied = torch.cuda.Event()
+            copied.record()
+        self.pending = (host, copied, emit)
+
+    def flush(self) -> None:
+        """Print the pending line, if any."""
+        if self.pending is None:
+            return
+        host, copied, emit = self.pending
+        self.pending = None
+        if copied is not None:
+            copied.synchronize()
+        emit([] if host is None else host.tolist())
+
+
+_DEFERRED_LOG_LINE = _DeferredLogLine()
+"""Per process: the training_log line whose loss sums are still being read."""
+
+
 def training_log(
     loss_dict,
     total_loss_dict,
@@ -3549,10 +3598,10 @@ def training_log(
     got_nan = False
     for key in loss_dict:
         if not skipped_iter:
-            total_loss_dict[key] = (
-                total_loss_dict.get(key, torch.tensor([0.0], dtype=torch.float, device='cuda'))
-                + loss_dict[key]
-            )
+            # A missing sum starts from a device fill, not a host tensor copied in (a sync).
+            if key not in total_loss_dict:
+                total_loss_dict[key] = _zero_loss_sum()
+            total_loss_dict[key] = total_loss_dict[key] + loss_dict[key]
         else:
             value = loss_dict[key].float().sum().item()
             is_nan = value == float('inf') or value == -float('inf') or value != value
@@ -3861,35 +3910,30 @@ def training_log(
             log_string += f' learning rate: {learning_rate:.6E} |'
         log_string += f' global batch size: {batch_size:5d} |'
 
-        # OTel: snapshot the accumulator state BEFORE it is torn down. The loop directly
-        # below zeroes each loss tensor when should_reset, and the should_reset block
-        # further down zeroes advanced/skipped/nan_iters -- so anything read after that
-        # point sees 0.0 loss and 0 skipped iterations on EVERY export, which is exactly
-        # what the metrics emission (further below, where the other emission inputs like
-        # `throughput` are in scope) used to do. Take the values here and emit them there.
-        # The .item() is a device sync, so it stays inside the telemetry guard and is not
-        # paid at all when telemetry is off -- the same guard the emission itself uses.
+        # OTel: snapshot the accumulator state BEFORE it is torn down. The loss sums are
+        # zeroed just below when should_reset, and the should_reset block further down zeroes
+        # advanced/skipped/nan_iters -- so anything read after that point sees 0.0 loss and 0
+        # skipped iterations on EVERY export. The losses reach the emission through the
+        # deferred line (its averages); the skipped count is taken here.
         _otel_telemetry_log = get_telemetry()
-        _otel_loss_snapshot = None
         _otel_skipped_iters_snapshot = 0
         if _otel_telemetry_log is not None and _otel_telemetry_log.is_exporting:
-            _meta_keys = (advanced_iters_key, skipped_iters_key, nan_iters_key)
-            _loss_keys = [k for k in total_loss_dict if k not in _meta_keys]
-            if _loss_keys:
-                _otel_loss_snapshot = total_loss_dict[_loss_keys[0]].item() / float(
-                    max(1, total_loss_dict.get(advanced_iters_key, 1))
-                )
             _otel_skipped_iters_snapshot = int(total_loss_dict.get(skipped_iters_key, 0))
 
-        for key in total_loss_dict:
-            if key not in [advanced_iters_key, skipped_iters_key, nan_iters_key]:
-                avg = total_loss_dict[key].item() / float(
-                    max(1, total_loss_dict[advanced_iters_key])
-                )
-                if avg >= 0.0:
-                    log_string += ' {}: {:.6E} |'.format(key, avg)
-                if should_reset:
-                    total_loss_dict[key] = torch.tensor([0.0], dtype=torch.float, device='cuda')
+        # The loss sums leave the device in one non-blocking copy (_DeferredLogLine); the
+        # line that prints them is completed below, or at the next log point with
+        # --defer-loss-log-reads.
+        loss_keys = [
+            key
+            for key in total_loss_dict
+            if key not in [advanced_iters_key, skipped_iters_key, nan_iters_key]
+        ]
+        loss_sums = [total_loss_dict[key] for key in loss_keys]
+        loss_divisor = float(max(1, total_loss_dict[advanced_iters_key]))
+        if should_reset:
+            for key in loss_keys:
+                total_loss_dict[key] = _zero_loss_sum()
+        loss_string_at = len(log_string)
         if cfg.model.transformer.num_moe_experts is not None and moe_log_string:
             log_string += moe_log_string
         log_string += f' loss scale: {loss_scale:.1f} |'
@@ -3929,30 +3973,47 @@ def training_log(
         callback_manager.callback_context.throughput = throughput if cfg.logger.log_throughput else None
         callback_manager.trigger("on_log")
         log_string += "".join(log_fragments)
-        print_rank_last(log_string)
+        head, tail = log_string[:loss_string_at], log_string[loss_string_at:]
 
-        # OTel: emit training metrics at log interval (export rank only). Loss and
-        # skipped-iteration counts come from the snapshot taken above, before the
-        # accumulators were reset; everything else is still live at this point.
+        # OTel: emit training metrics at log interval (export rank only), with the line. The
+        # skipped-iteration count comes from the snapshot taken above, before the accumulators
+        # were reset; everything else is taken now.
+        otel_metrics = None
         if _otel_telemetry_log is not None and _otel_telemetry_log.is_exporting:
-            from megatron.core.telemetry.training_metrics import record_training_metrics
-            _avg_loss = _otel_loss_snapshot
-            _tokens_per_sec = (
-                batch_size * get_training_data_sequence_length(cfg) / elapsed_time_per_iteration
-                if elapsed_time_per_iteration > 0 else None
-            )
-            _mem_gb = torch.cuda.max_memory_allocated() / (1024 ** 3) if torch.cuda.is_available() else None
-            record_training_metrics(
+            otel_metrics = dict(
                 meter=_otel_telemetry_log.meter,
                 step_duration_ms=elapsed_time_per_iteration * 1000.0,
-                loss=_avg_loss,
                 throughput_tflops=throughput if cfg.logger.log_throughput else None,
                 grad_norm=grad_norm,
                 learning_rate=learning_rate,
                 skipped_iters=_otel_skipped_iters_snapshot,
-                tokens_per_sec=_tokens_per_sec,
-                memory_allocated_gb=_mem_gb,
+                tokens_per_sec=(
+                    batch_size * get_training_data_sequence_length(cfg) / elapsed_time_per_iteration
+                    if elapsed_time_per_iteration > 0 else None
+                ),
+                memory_allocated_gb=(
+                    torch.cuda.max_memory_allocated() / (1024 ** 3)
+                    if torch.cuda.is_available() else None
+                ),
             )
+
+        def emit(sums):
+            """Print the line with the loss averages; the OTel metrics go with it."""
+            averages = [total / loss_divisor for total in sums]
+            losses = ''.join(
+                ' {}: {:.6E} |'.format(key, avg)
+                for key, avg in zip(loss_keys, averages)
+                if avg >= 0.0
+            )
+            print_rank_last(head + losses + tail)
+            if otel_metrics is not None:
+                from megatron.core.telemetry.training_metrics import record_training_metrics
+
+                record_training_metrics(loss=averages[0] if averages else None, **otel_metrics)
+
+        _DEFERRED_LOG_LINE.defer(loss_sums, emit)
+        if not cfg.logger.defer_loss_log_reads:
+            _DEFERRED_LOG_LINE.flush()
 
         reported_memory_in_this_iteration = False
         if report_memory_flag:
@@ -5395,6 +5456,9 @@ def train(
         )
         if should_exit:
             break
+
+    # The last log point's line, which no later log point prints.
+    _DEFERRED_LOG_LINE.flush()
 
     # Early-exit paths (exit-duration / exit-interval / signal handler) sys.exit()
     # below before the normal-path logging, so record the train-loop finish time here.
