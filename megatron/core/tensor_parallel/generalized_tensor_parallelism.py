@@ -388,11 +388,12 @@ def classify_gtp_chains(model) -> None:
     With ``GTP_CONFIG.block_weight_gather``, also tags every eager main-stack weight with its
     gather block (block index, process group), which ``_gather_batch_members`` uses to gather a
     block in one call, and pairs the routed fc1/fc2 weights of each block as partners. Warns
-    when it tags none (every main-stack layer CUDA-graphed, or no ``decoder.layers``).
+    when it tags none (every main-stack layer CUDA-graphed, or no ``decoder.layers``), and with
+    ``GTP_CONFIG.block_entry_gather`` when it tags no dense weight.
     """
     conflicts = []
     routed_leaders = defaultdict(list)
-    tagged = False
+    tagged = dense_tagged = False
     for name, param in model.named_parameters():
         if not is_gtp_param(param):
             continue
@@ -419,6 +420,8 @@ def classify_gtp_chains(model) -> None:
         if block is not None and not _chain_is_graphed(target):
             param._gather_block = (block, id(param.group))
             tagged = True
+            if not (_chain_is_grouped(target) or param.is_routed_expert):
+                dense_tagged = True
             if param.weight_list is not None and _chain_is_grouped(target):
                 routed_leaders[param._gather_block].append(param)
     for leaders in routed_leaders.values():
@@ -430,6 +433,13 @@ def classify_gtp_chains(model) -> None:
             logging.WARNING,
             "gtp_remat_block_weight_gather: no eager main-stack (decoder.layers) GTP_remat "
             "weight (every layer is CUDA-graphed), so every weight keeps its own gather",
+        )
+    if GTP_CONFIG.block_entry_gather and not dense_tagged:
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            "gtp_remat_block_entry_weight_gather: no eager dense main-stack GTP_remat weight "
+            "(every dense layer is CUDA-graphed), so no gather is issued at a layer entry",
         )
     if conflicts:
         raise RuntimeError(
@@ -764,6 +774,9 @@ class GTPRematConfig:
     # Gather the BF16 weights of a repeated MTP layer (--mtp-use-repeated-layer) once per step
     # and serve every depth (forward and dgrad) from it. See tag_gtp_params_with_names.
     hold_mtp_layer_gather: bool = False
+    # With block_weight_gather: key the dense gather buffers by main-stack block parity and issue
+    # the next block's batch at this block's first consume. See _issue_block_entry_gather.
+    block_entry_gather: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -860,6 +873,7 @@ def configure_gtp_remat_from_recipe(
     hold_output_layer_gather=False,
     forward_lookahead_gather=False,
     hold_mtp_layer_gather=False,
+    block_entry_gather=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -876,6 +890,7 @@ def configure_gtp_remat_from_recipe(
         hold_output_layer_gather=hold_output_layer_gather,
         forward_lookahead_gather=forward_lookahead_gather,
         hold_mtp_layer_gather=hold_mtp_layer_gather,
+        block_entry_gather=block_entry_gather,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
 
@@ -1461,6 +1476,9 @@ def _init_gtp_runtime_attrs(obj):
     obj._gather_block = None
     obj._gather_partner = None
     obj._gather_batch_leader = None
+    # The handle _issue_block_entry_gather issued for this weight (it leads that batch), which
+    # the per-weight issue at its chain predecessor's consume then leaves in flight.
+    obj._block_entry_handle = None
     # Recompute-forward prefetch chain: a SEPARATE chain (own slot) for weights re-gathered
     # rowwise during an activation-recompute forward in backward. Distinct from the
     # state/_prefetch_handle/ag_event above so it never clobbers the concurrent columnwise
@@ -1819,6 +1837,19 @@ class GTPShardedParam(torch.nn.Parameter):
             # Gather buffers only: an eager RS output is owned by one ticket at a time (see
             # release), so adjacent reduce-scatters cannot collide.
             key = key + (self._buf_parity,)
+        if GTP_CONFIG.block_entry_gather and not (
+            self._hold_step_gather
+            or _chain_is_grouped(self.chain_id)
+            or self.is_routed_expert
+            or reduce_scatter
+            or recompute
+        ):
+            # Main-stack block index mod 2, beside the parity above: block b+1's gathers then
+            # alias only block b-1's buffers, whose GEMMs are queued before block b's entry,
+            # so _issue_block_entry_gather can issue them there. Blockless (MTP, head) weights
+            # take residue 0 and open no third set.
+            block = self._gather_block
+            key = key + ("block", block[0] % 2 if block is not None else 0)
         if recompute:
             # Two components, guarding two different collisions:
             #   "recompute" keeps these buffers away from the fwd ones, which may still hold a
@@ -2404,6 +2435,11 @@ class GTPShardedParam(torch.nn.Parameter):
         """
         if target._gather_batch_leader is not None:
             return  # already in flight inside its block's batch
+        handle = target._prefetch_handle
+        if handle is not None and handle is target._block_entry_handle:
+            # Leads the batch issued at the previous block's entry (_issue_block_entry_gather).
+            # Only that handle: any other one still in flight is replaced as before.
+            return
         if target._hold_step_gather and (
             target._held_gather is not None or target._prefetch_handle is not None
         ):
@@ -2416,6 +2452,63 @@ class GTPShardedParam(torch.nn.Parameter):
         else:
             _, handle = target._all_gather_weight(async_op=True, fwd=fwd, nvtx_label=nvtx_label)
             target._prefetch_handle = handle
+
+    def _issue_block_entry_gather(self, fwd: bool) -> None:
+        """At this main-stack block's first dense consume, issue the next block's dense batch.
+
+        "Next" and "first" follow chain direction (``next_w`` forward, ``prev_w`` backward).
+        The block-index residue in the cache key gives the next block buffers that alias only
+        the block before this one, whose GEMMs the compute stream has queued before this
+        consume, and _enter_ag_stream orders the gather after them. ``taken`` holds every
+        buffer this block has yet to read; the batch stops at the first weight that shares one
+        and the rest keeps its per-weight prefetch. Never during a recompute forward: that runs
+        on its own _recompute_* chain and must not touch the bwd chain's _prefetch_handle.
+        """
+        block = self._gather_block
+        if (
+            not GTP_CONFIG.block_entry_gather
+            or block is None
+            or in_activation_recompute_phase()
+            or _chain_is_grouped(self.chain_id)
+            or self.is_routed_expert
+        ):
+            return
+        before = self.prev_w if fwd else self.next_w
+        if before is not None and before._gather_block == block:
+            return  # not the block's first consume
+        taken = set()
+        weight = self
+        while weight is not None and weight._gather_block == block:
+            ids = weight._gather_buffer_ids(fwd)
+            if ids is None:
+                return
+            taken.update(ids)
+            weight = weight.next_w if fwd else weight.prev_w
+        target = weight
+        if (
+            target is None
+            or target._gather_block is None
+            or target._gather_block[1] != block[1]
+            or target._hold_step_gather
+        ):
+            return
+        members = []
+        weight = target
+        while weight is not None and weight._gather_block == target._gather_block:
+            ids = weight._batchable_buffer_ids(fwd, taken)
+            if ids is None:
+                break
+            taken.update(ids)
+            members.append(weight)
+            weight = weight.next_w if fwd else weight.prev_w
+        if len(members) > 1:
+            target._all_gather_batch(members, fwd)
+        elif members:
+            _, handle = target._all_gather_weight(async_op=True, fwd=fwd)
+            target._prefetch_handle = handle
+        else:
+            return
+        target._block_entry_handle = target._prefetch_handle
 
     def _all_gather_batch(self, members, fwd, nvtx_label=None):
         """Prefetch ``members`` (``self`` first) in one coalesced all-gather, data and scales.
@@ -2517,6 +2610,8 @@ class GTPShardedParam(torch.nn.Parameter):
         else:
             result = self._all_gather_weight_on_demand(False)
 
+        if GTP_CONFIG.weight_prefetch:
+            self._issue_block_entry_gather(fwd=False)
         if (
             GTP_CONFIG.weight_prefetch
             and self.prev_w is not None
@@ -2603,6 +2698,8 @@ class GTPShardedParam(torch.nn.Parameter):
             if seq is not None and seq > 1 and self.prefetch_initialized:
                 self._learn_lookahead(seq)
 
+        if not in_recompute and GTP_CONFIG.weight_prefetch:
+            self._issue_block_entry_gather(fwd=fwd)
         # Prefetch next weight on the matching chain.
         if (
             use_recompute_chain

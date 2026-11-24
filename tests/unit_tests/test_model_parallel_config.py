@@ -175,8 +175,19 @@ def test_gtp_remat_gather_flags_require_gtp_remat(flag):
     ModelParallelConfig(expert_tensor_parallel_num_weight_shards=2, **{flag: True})
 
 
-@pytest.mark.parametrize("flag", ["gtp_remat_hold_output_layer_gather"])
+@pytest.mark.parametrize(
+    "flag", ["gtp_remat_hold_output_layer_gather", "gtp_remat_block_entry_weight_gather"]
+)
 def test_gtp_remat_gather_flags_require_dense_gtp_remat(flag):
+    # The block-entry gather also needs the block gather; set it for every flag.
+    kwargs = {flag: True, "gtp_remat_block_weight_gather": True}
     with pytest.raises(ValueError, match=f"{flag} requires dense GTP_remat"):
-        ModelParallelConfig(expert_tensor_parallel_num_weight_shards=2, **{flag: True})
-    ModelParallelConfig(tensor_parallel_num_weight_shards=2, **{flag: True})
+        ModelParallelConfig(expert_tensor_parallel_num_weight_shards=2, **kwargs)
+    ModelParallelConfig(tensor_parallel_num_weight_shards=2, **kwargs)
+
+
+def test_block_entry_weight_gather_requires_block_weight_gather():
+    with pytest.raises(ValueError, match="requires gtp_remat_block_weight_gather"):
+        ModelParallelConfig(
+            tensor_parallel_num_weight_shards=2, gtp_remat_block_entry_weight_gather=True
+        )

@@ -4,7 +4,9 @@
 
 Launch with ``torchrun --nproc-per-node=4 -m pytest``. The batched prefetch only regroups
 collectives into buffers the per-weight prefetch already uses, so training must be
-bit-identical with ``--gtp-remat-block-weight-gather`` on and off. The model has same-shaped
+bit-identical with ``--gtp-remat-block-weight-gather`` on and off, and with
+``--gtp-remat-block-entry-weight-gather`` issuing each layer's batch at the previous layer's
+first consume (on layer-parity gather buffers). The model has same-shaped
 weights in one layer (the attention projection and the shared-expert fc2), so the
 buffer-sharing split is exercised; EGTP-sharded routed experts, so the fc1/fc2 partner batch
 is too; and an MTP layer, whose forward re-consumes the embedding after layer 0 has run.
@@ -51,29 +53,45 @@ _COMMON = dict(
 )
 
 
-def _run(harness, block_weight_gather, batches):
-    """Train the harness model and record (fwd, member names) of each batched prefetch."""
-    original = gtp.GTPShardedParam._all_gather_batch
+def _run(harness, batches, entries, block_weight_gather, block_entry_weight_gather=False):
+    """Train the harness model.
 
-    def recording(self, members, fwd, nvtx_label=None):
+    Records (fwd, member names) of each batched prefetch in ``batches``, and (fwd, issuing
+    weight, target weight) of each gather issued at a block entry in ``entries``.
+    """
+    original_batch = gtp.GTPShardedParam._all_gather_batch
+    original_entry = gtp.GTPShardedParam._issue_block_entry_gather
+
+    def recording_batch(self, members, fwd, nvtx_label=None):
         batches.append((fwd, [m._debug_name for m in members]))
-        return original(self, members, fwd, nvtx_label=nvtx_label)
+        return original_batch(self, members, fwd, nvtx_label=nvtx_label)
+
+    def recording_entry(self, fwd):
+        handles = {id(w): w._prefetch_handle for w in gtp._GTP_PARAMS}
+        original_entry(self, fwd)
+        for w in gtp._GTP_PARAMS:
+            if w._prefetch_handle is not None and w._prefetch_handle is not handles.get(id(w)):
+                entries.append((fwd, self._debug_name, w._debug_name))
 
     # Native-FP8 GTP params use cached subclasses holding copies of GTPShardedParam's methods;
     # subclasses built later copy the patched one.
-    for cls in [gtp.GTPShardedParam, *gtp._GTP_NATIVE_FP8_SUBCLASSES.values()]:
-        cls._all_gather_batch = recording
+    patched = [gtp.GTPShardedParam, *gtp._GTP_NATIVE_FP8_SUBCLASSES.values()]
+    for cls in patched:
+        cls._all_gather_batch = recording_batch
+        cls._issue_block_entry_gather = recording_entry
     try:
         return harness._run_test_helper(
             recipe="mxfp8",
             fp8_param_gather=True,
             gtp_remat_block_weight_gather=block_weight_gather,
+            gtp_remat_block_entry_weight_gather=block_entry_weight_gather,
             **_COMMON,
         )
     finally:
         for cls in [gtp.GTPShardedParam, *gtp._GTP_NATIVE_FP8_SUBCLASSES.values()]:
-            cls._all_gather_batch = original
-        gtp.update_gtp_config(block_weight_gather=False)
+            cls._all_gather_batch = original_batch
+            cls._issue_block_entry_gather = original_entry
+        gtp.update_gtp_config(block_weight_gather=False, block_entry_gather=False)
 
 
 def test_main_stack_block():
@@ -87,7 +105,7 @@ def test_main_stack_block():
 
 @pytest.mark.parametrize("graphed", [True, False], ids=["graphed", "eager"])
 def test_warns_without_eager_main_stack_weight(caplog, graphed):
-    """With every main-stack layer CUDA-graphed nothing batches, and rank 0 warns."""
+    """With every main-stack layer CUDA-graphed nothing batches, and rank 0 warns (each flag)."""
     if Utils.world_size != 4:
         pytest.skip("Requires exactly 4 torchrun ranks")
     Utils.initialize_model_parallel()
@@ -96,7 +114,7 @@ def test_warns_without_eager_main_stack_weight(caplog, graphed):
     model.decoder.layers = torch.nn.ModuleList([torch.nn.Module()])
     mixer = model.decoder.layers[0].mixer = torch.nn.Linear(32, 64, bias=False, device="cuda")
     gtp.wrap_module_params_gtp(mixer, ["weight"], torch.distributed.new_group(list(range(4))))
-    gtp.update_gtp_config(block_weight_gather=True)
+    gtp.update_gtp_config(block_weight_gather=True, block_entry_gather=True)
     gtp.set_cuda_graph_modules(
         ["mamba"] if graphed else None, cuda_graph_impl="local" if graphed else "none"
     )
@@ -104,7 +122,7 @@ def test_warns_without_eager_main_stack_weight(caplog, graphed):
         with caplog.at_level(logging.WARNING, logger=gtp.logger.name):
             gtp.classify_gtp_chains(model)
     finally:
-        gtp.update_gtp_config(block_weight_gather=False)
+        gtp.update_gtp_config(block_weight_gather=False, block_entry_gather=False)
         gtp.set_cuda_graph_modules(None)
         gtp.reset_gtp_state()
         gtp._GTP_PARAMS.clear()
@@ -112,6 +130,7 @@ def test_warns_without_eager_main_stack_weight(caplog, graphed):
     assert (mixer.weight._gather_block is None) == graphed
     expected = graphed and torch.distributed.get_rank() == 0
     assert ("gtp_remat_block_weight_gather: no eager" in caplog.text) == expected, caplog.text
+    assert ("gtp_remat_block_entry_weight_gather: no eager" in caplog.text) == expected
 
 
 @pytest.mark.launch_on_gb200
@@ -129,14 +148,15 @@ def test_block_batched_prefetch_is_bit_identical():
     harness.setup_method(None)
     harness.micro_batch_size = 1
     try:
-        batches, unbatched = [], []
-        loss_batched = _run(harness, True, batches)
-        loss_per_weight = _run(harness, False, unbatched)
+        batches, unbatched, entries = [], [], []
+        loss_batched = _run(harness, batches, entries, True)
+        loss_per_weight = _run(harness, unbatched, entries, False)
     finally:
         harness.teardown_method(None)
         gtp.update_gtp_config(pad_for_alignment=16, calculate_per_token_loss=False)
 
     assert not unbatched, f"batched prefetch issued with the flag off: {unbatched}"
+    assert not entries, f"block-entry gather issued with its flag off: {entries}"
     assert torch.isfinite(loss_batched).all(), loss_batched
     assert torch.equal(loss_batched, loss_per_weight), (loss_batched, loss_per_weight)
     assert any(fwd for fwd, _ in batches), "no forward block batch was issued"
@@ -149,3 +169,42 @@ def test_block_batched_prefetch_is_bit_identical():
     for _, names in batches:
         blocks = {gtp._main_stack_block(n) for n in names}
         assert len(blocks) == 1 and None not in blocks, f"batch spans blocks: {names}"
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(
+    get_device_arch_version() < 10, reason="MXFP8 is supported since Blackwell architecture"
+)
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.skipif(not is_te_min_version("2.3.0.dev0"), reason="TE 2.3.0.dev0 is required")
+def test_block_entry_gather_is_bit_identical():
+    """Issuing each layer's batch at the previous layer's entry trains identically.
+
+    The four-layer model makes layer i+1's gather reuse layer i-1's parity buffers. The gathers
+    issued at a layer's first consume target the next layer (forward and backward) and no other.
+    """
+    if Utils.world_size != 4:
+        pytest.skip("Requires exactly 4 torchrun ranks for GTP2 x DP2 and EP2 x EGTP2")
+
+    harness = _FP8ParamHarness()
+    harness.setup_method(None)
+    harness.micro_batch_size = 1
+    try:
+        batches, entries = [], []
+        loss_entry = _run(harness, batches, entries, True, block_entry_weight_gather=True)
+        loss_per_weight = _run(harness, [], [], False)
+    finally:
+        harness.teardown_method(None)
+        gtp.update_gtp_config(pad_for_alignment=16, calculate_per_token_loss=False)
+
+    assert torch.isfinite(loss_entry).all(), loss_entry
+    assert torch.equal(loss_entry, loss_per_weight), (loss_entry, loss_per_weight)
+    assert any(fwd for fwd, _, _ in entries), "no forward block-entry gather was issued"
+    assert any(not fwd for fwd, _, _ in entries), "no backward block-entry gather was issued"
+    for fwd, issuer, target in entries:
+        step = 1 if fwd else -1
+        assert gtp._main_stack_block(target) == gtp._main_stack_block(issuer) + step, (
+            fwd,
+            issuer,
+            target,
+        )

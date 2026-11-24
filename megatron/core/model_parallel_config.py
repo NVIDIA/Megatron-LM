@@ -130,6 +130,13 @@ class ModelParallelConfig:
     device memory, held from the layer's first forward to the end of the step's backward.
     Bit-identical."""
 
+    gtp_remat_block_entry_weight_gather: bool = False
+    """With gtp_remat_block_weight_gather, issue each main-stack layer's dense weight all-gather
+    at the previous layer's first dense consume (forward and backward), instead of at the
+    consume of the previous layer's last weight, so it no longer queues behind that layer's own
+    work. The dense gather buffers are keyed by layer index mod 2, so layer i+1's gather reuses
+    only layer i-1's buffers; this costs a second set of dense gather buffers. Bit-identical."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -701,13 +708,17 @@ class ModelParallelConfig:
                     "tensor_model_parallel_size, or expert_tensor_parallel_num_weight_shards "
                     "above expert_tensor_parallel_size"
                 )
-        # The output layer is sharded on the dense axis only.
-        for name in ("gtp_remat_hold_output_layer_gather",):
+        # The output layer and the dense main-stack weights are sharded on the dense axis only.
+        for name in ("gtp_remat_hold_output_layer_gather", "gtp_remat_block_entry_weight_gather"):
             if getattr(self, name) and self.gtp_weight_remat_size == 1:
                 raise ValueError(
                     f"{name} requires dense GTP_remat: tensor_parallel_num_weight_shards above "
                     "tensor_model_parallel_size"
                 )
+        if self.gtp_remat_block_entry_weight_gather and not self.gtp_remat_block_weight_gather:
+            raise ValueError(
+                "gtp_remat_block_entry_weight_gather requires gtp_remat_block_weight_gather"
+            )
 
         if self.pipeline_model_parallel_size > 1:
             if self.pipeline_dtype is None:
