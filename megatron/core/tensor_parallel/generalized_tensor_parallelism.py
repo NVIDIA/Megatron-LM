@@ -1503,6 +1503,9 @@ def _init_gtp_runtime_attrs(obj):
     # consume gathers and again from the grad reduction fence on.
     obj._hold_step_gather = False
     obj._held_gather = None
+    # The tensor a consume returns, per GTP-cache ticket: (slot buffer, its stripped detached
+    # leaf), kept while the slot holds that buffer (see _consume_weights).
+    obj._consume_memo = {}
     # Forward-phase lookahead gather (see _issue_lookahead): (gathered tensors, seq of the
     # consume it serves), None while none is in flight; the event recorded when it completes.
     obj._lookahead = None
@@ -2222,11 +2225,44 @@ class GTPShardedParam(torch.nn.Parameter):
     def _get_held_weight(self):
         """Return the step's held gather. Its gather's ag_event orders this consume after it."""
         self.ag_event.wait()
-        result = [
-            self._strip_padding(b).detach().requires_grad_(w.requires_grad)
+        slots = get_global_GTP_cache()._slots
+        tickets = [
+            (
+                w._ag_ticket_fwd
+                if w._ag_ticket_fwd is not None and slots[w._ag_ticket_fwd].buf is b
+                else None
+            )
             for b, w in zip(self._held_gather, self._weights)
         ]
+        result = self._consume_weights(self._held_gather, tickets)
         return result if self.is_routed_expert else result[0]
+
+    def _consume_weights(self, buffers, tickets):
+        """Return the tensors a consume hands out: each buffer stripped, as a detached leaf.
+
+        A buffer that is its ticket's GTP-cache slot (``tickets`` entry not None) keeps its
+        leaf for the next consume of that ticket: the slot keeps its buffer across steps, so
+        the leaf is built once per buffer, and rebuilt when the slot holds a different one.
+        The gathers write the buffer in place, so the leaf reads each step's weights. Autograd
+        never writes the leaf's ``.grad``: consumers read it inside an autograd Function, whose
+        backward sends the wgrad to main_grad, or pass a frozen (no-grad) weight. A
+        transient buffer gets a new leaf and is not kept, so it is freed with its consume; so
+        does a padded NVFP4 buffer, whose stripped columnwise data is a copy, not a view.
+        """
+        memo = self._consume_memo
+        result = []
+        for b, w, ticket in zip(buffers, self._weights, tickets):
+            if self.pad_length and isinstance(b, NVFP4TensorStorage):
+                ticket = None  # Stripping NVFP4 padding copies the columnwise data.
+            kept = memo.get(ticket) if ticket is not None else None
+            if kept is not None and kept[0] is b:
+                result.append(kept[1])
+                continue
+            leaf = self._strip_padding(b).detach().requires_grad_(w.requires_grad)
+            if ticket is not None:
+                memo[ticket] = (b, leaf)
+            result.append(leaf)
+        return result
 
     def _prefetch_available(self) -> bool:
         """True when an all-gather was actually issued for THIS consume (either direction).
@@ -2294,15 +2330,9 @@ class GTPShardedParam(torch.nn.Parameter):
             self.ag_event.wait()
 
         # Retrieve prefetched results from cache
-        result = []
         cache = get_global_GTP_cache()
-        for w in self._weights:
-            ticket = w._ag_ticket_fwd if fwd else w._ag_ticket_bwd
-            result.append(cache.get(ticket))
-
-        result = [self._strip_padding(r) for r in result]
-
-        result = [r.detach().requires_grad_(w.requires_grad) for r, w in zip(result, self._weights)]
+        tickets = [w._ag_ticket_fwd if fwd else w._ag_ticket_bwd for w in self._weights]
+        result = self._consume_weights([cache.get(t) for t in tickets], tickets)
         return result if self.is_routed_expert else result[0]
 
     def _peek_gathered_weight(self, fwd: bool):
@@ -3823,7 +3853,9 @@ class GTPEmbeddingWeight(torch.autograd.Function):
     def forward(ctx, weight):
         """All-gather the full embedding weight across the GTP group for the lookup."""
         ctx.save_for_backward(weight)
-        return weight.all_gather_and_prefetch(fwd=True)
+        # A fresh alias: the consume may return a leaf kept across steps (see
+        # _consume_weights), which must not become this Function's output.
+        return weight.all_gather_and_prefetch(fwd=True).detach()
 
     @staticmethod
     def backward(ctx, grad_output):
