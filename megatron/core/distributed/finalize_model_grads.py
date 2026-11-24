@@ -25,7 +25,7 @@ from megatron.core.pipeline_parallel.utils import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 
-from .. import parallel_state
+from .. import cute_dsl_multi_tensor_cast, parallel_state
 from ..transformer.moe.moe_utils import (
     get_updated_expert_bias,
     get_updated_expert_bias_with_quantile,
@@ -495,11 +495,16 @@ def _update_router_expert_bias_with_quantile(
     updated_bias, updated_bin_bounds = get_updated_expert_bias_with_quantile(
         stacked_histogram, stacked_bin_bounds, stacked_bias, config.moe_router_topk
     )
-    for bias, bounds, next_bias, next_bounds in zip(
-        expert_bias_list, qb_bin_bounds_list, updated_bias, updated_bin_bounds
+    # Every router's bias and bin bounds in one table launch (one copy_ each without it).
+    if not cute_dsl_multi_tensor_cast.copy_(
+        expert_bias_list + qb_bin_bounds_list, [*updated_bias, *updated_bin_bounds]
     ):
-        bias.copy_(next_bias)
-        bounds.copy_(next_bounds)
+        for bias, bounds, next_bias, next_bounds in zip(
+            expert_bias_list, qb_bin_bounds_list, updated_bias, updated_bin_bounds
+        ):
+            bias.copy_(next_bias)
+            bounds.copy_(next_bounds)
+    for bounds in qb_bin_bounds_list:
         if mark_qb_bin_bounds_validated is not None and bounds.is_cuda:
             mark_qb_bin_bounds_validated(bounds)
 

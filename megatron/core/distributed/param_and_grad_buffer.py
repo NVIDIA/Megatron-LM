@@ -288,6 +288,8 @@ class _ParamAndGradBucketGroup:
         # collective, so the predecessor's intermediate all-to-all buffer is freed before the new
         # one is allocated.
         self.previous_grad_reduce_bucket_group = None
+        # Called before the group's grad sync reads its grads (the DDP's deferred grad adds).
+        self.before_grad_sync = None
 
         if self.ddp_config.num_distributed_optimizer_instances > 1:
             self.inter_distributed_optimizer_instance_group = None
@@ -714,6 +716,8 @@ class _ParamAndGradBucketGroup:
         communication call. When ddp_config.overlap_grad_reduce is set to False, makes
         synchronous call.
         """
+        if self.before_grad_sync is not None:
+            self.before_grad_sync()
         if self.is_first_batch and self.grad_reduce_handle is not None:
             # Make this start_grad_sync call a no-op if in first batch and collective has
             # already been dispatched.

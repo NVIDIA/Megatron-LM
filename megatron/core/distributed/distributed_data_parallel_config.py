@@ -112,6 +112,15 @@ class DistributedDataParallelConfig:
     """If true, reuse the grad buffer for param AG when using mxfp8 recipe. Should be 
        set to True only when fp8_recipe is mxfp8 and fp8_param_gather is True."""
 
+    use_cute_dsl_multi_tensor_cast: bool = False
+    """If true, run per-tensor casts, copies and adds over lists of tensors known together as one
+    table-driven CuTe DSL launch per list: the MXFP8 re-quantize of a param bucket after its
+    all-gather, the distributed optimizer's grad casts and param staging of a deferred update
+    (``overlap_param_update_with_forward``), the backward hook's grad adds of 1-D params
+    (batched per layer) and the routers' expert-bias updates. Results are bitwise identical.
+    Needs an SM100+ GPU and ``nvidia-cutlass-dsl``; otherwise it warns and the per-tensor paths
+    run."""
+
     use_megatron_fsdp: bool = False
     """If true, use the FSDP code path for DDP."""
 

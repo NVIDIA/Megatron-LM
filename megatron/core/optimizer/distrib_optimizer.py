@@ -38,7 +38,7 @@ except ImportError:
 
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 
-from .. import tensor_parallel
+from .. import cute_dsl_multi_tensor_cast, tensor_parallel
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..dist_checkpointing import ShardedTensor
 from ..dist_checkpointing.dict_utils import nested_values
@@ -333,6 +333,10 @@ class _ParamUpdatePlanEntry:
     # Param-buffer shards and the main params staged into them.
     staging_dst: List[torch.Tensor] = None
     staging_src: List[torch.Tensor] = None
+    # One-launch table forms of the grad cast (destinations relative to the cast allocation) and
+    # of the staging copy (cute_dsl_multi_tensor_cast.prepare_copy); None runs _foreach_copy_.
+    cast_copy: Any = None
+    staging_copy: Any = None
     # Recorded once a deferred update has staged the group's params.
     event: Any = None
 
@@ -3866,15 +3870,18 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             cast = torch.empty(
                 entry.cast_numel, dtype=torch.float32, device=entry.cast_regions[0].src.device
             )
-            # One vectorized multi_tensor launch; a bf16->fp32 copy_ takes the unvectorized
-            # dynamic-cast path at about half the bandwidth.
-            torch._foreach_copy_(
-                [
-                    cast[region.offset : region.offset + region.src.numel()]
-                    for region in entry.cast_regions
-                ],
-                [region.src for region in entry.cast_regions],
-            )
+            if entry.cast_copy is not None:
+                entry.cast_copy(cast.data_ptr())
+            else:
+                # One vectorized multi_tensor launch; a bf16->fp32 copy_ takes the unvectorized
+                # dynamic-cast path at about half the bandwidth.
+                torch._foreach_copy_(
+                    [
+                        cast[region.offset : region.offset + region.src.numel()]
+                        for region in entry.cast_regions
+                    ],
+                    [region.src for region in entry.cast_regions],
+                )
             if cast.data_ptr() != entry.cast_base:
                 for launch in entry.adam:
                     launch.set_cast_grad_base(cast.data_ptr())
@@ -3887,7 +3894,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             for bucket in entry.buckets:
                 bucket.param_update_pending = False
         if stage and entry.staging_dst:
-            torch._foreach_copy_(entry.staging_dst, entry.staging_src)
+            if entry.staging_copy is not None:
+                entry.staging_copy()
+            else:
+                torch._foreach_copy_(entry.staging_dst, entry.staging_src)
 
     def flush_deferred_param_updates(self) -> None:
         """Complete the deferred updates now (for an explicit param sync, a forward without
@@ -4133,6 +4143,23 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 self._param_buffer_shard(model_param) for model_param, _ in entry.staging
             ]
             entry.staging_src = [main_param for _, main_param in entry.staging]
+            # The grad cast and the staging as one table launch each (the table addresses the
+            # grad-buffer ranges, the cast allocation's offsets and the staging pairs, all fixed
+            # for the plan's signature).
+            entry.cast_copy = (
+                cute_dsl_multi_tensor_cast.prepare_copy(
+                    [region.src for region in entry.cast_regions],
+                    dst_offsets=[4 * region.offset for region in entry.cast_regions],
+                    dst_dtype=torch.float32,
+                )
+                if entry.cast_regions
+                else None
+            )
+            entry.staging_copy = (
+                cute_dsl_multi_tensor_cast.prepare_copy(entry.staging_src, entry.staging_dst)
+                if entry.staging_dst
+                else None
+            )
             if entry.serial:
                 serial_staging_dst += entry.staging_dst
                 serial_staging_src += entry.staging_src

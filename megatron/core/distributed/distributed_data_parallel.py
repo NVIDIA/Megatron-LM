@@ -8,6 +8,7 @@ from typing import Optional
 
 import torch
 
+from .. import cute_dsl_multi_tensor_cast
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..optimizer.param_layout import FullParamLayout
 from ..process_groups_config import ProcessGroupCollection
@@ -494,6 +495,19 @@ class DistributedDataParallel(_BaseDataParallel):
 
             self.module.apply(unmap_weight_tensor)
 
+        # The backward hook's grad adds of 1-D params, batched per layer into one launch and
+        # issued before each bucket group's grad sync (None: one add_ per param).
+        if self.ddp_config.use_cute_dsl_multi_tensor_cast:
+            cute_dsl_multi_tensor_cast.enable()
+        self.deferred_grad_adds = cute_dsl_multi_tensor_cast.deferred_grad_adds(
+            (name, param)
+            for name, param in self.module.named_parameters()
+            if param in self.param_to_bucket_group
+        )
+        if self.deferred_grad_adds is not None:
+            for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+                bucket_group.before_grad_sync = self.deferred_grad_adds.flush
+
         # Register backward hook.
         # Accumulation function for the gradients need to be stored so they
         # don't go out of scope.
@@ -638,7 +652,11 @@ class DistributedDataParallel(_BaseDataParallel):
                 if param.grad is not None and (
                     not param.grad_added_to_main_grad or getattr(param, 'zero_out_wgrad', False)
                 ):
-                    param.main_grad.add_(param.grad.data)
+                    deferred = self.deferred_grad_adds
+                    if deferred is not None and deferred.covers(param, param.grad.data):
+                        deferred.add(param, param.grad.data)
+                    else:
+                        param.main_grad.add_(param.grad.data)
                 param.grad = None
 
                 if self.ddp_config.overlap_grad_reduce:
@@ -714,6 +732,11 @@ class DistributedDataParallel(_BaseDataParallel):
             )
             bucket_group.param_gather_dispatched = False
 
+    def flush_deferred_grad_adds(self):
+        """Issue the backward hook's queued grad adds (see ``deferred_grad_adds``)."""
+        if self.deferred_grad_adds is not None:
+            self.deferred_grad_adds.flush()
+
     @_otel_trace_fn('communication', 'megatron.grad_sync.start')
     def start_grad_sync(self, *unused):
         """
@@ -724,6 +747,7 @@ class DistributedDataParallel(_BaseDataParallel):
         calls. When overlap_grad_reduce is set to False, calls synchronous
         communication ops.
         """
+        self.flush_deferred_grad_adds()
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.start_grad_sync()
 
@@ -737,6 +761,7 @@ class DistributedDataParallel(_BaseDataParallel):
         calls to complete. When overlap_grad_reduce is set to False, calls synchronous
         communication ops.
         """
+        self.flush_deferred_grad_adds()
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
 
@@ -755,6 +780,7 @@ class DistributedDataParallel(_BaseDataParallel):
         Zeros out all grad buffers. Needs to be called at the beginning of each
         training iteration.
         """
+        self.flush_deferred_grad_adds()
         if getattr(self.config, 'cuda_graph_impl', 'none') != 'transformer_engine':
             # Don't reset grad_added_to_main_grad when CUDA Graph is used.
             # Because in CUDA Graph it no longer has the opportunity to set it back

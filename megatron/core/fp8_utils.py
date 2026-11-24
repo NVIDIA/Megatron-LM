@@ -10,6 +10,7 @@ from typing import List, Optional, Union
 
 import torch
 
+from megatron.core import cute_dsl_multi_tensor_cast
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
 from megatron.core.tensor_parallel import (
     ColumnParallelLinear,
@@ -248,7 +249,9 @@ def copy_tensors_to_quantized_params(params: List[torch.Tensor], srcs: List[torc
     """List form of :func:`copy_tensor_to_quantized_param`, for a whole bucket of params.
 
     Same values, minus the per-param ``copy_`` and tensor-subclass dispatch: the quantizer is
-    resolved up front and called directly. Cast kernels are unchanged, one per param. Worth it
+    resolved up front and called directly. With the CuTe DSL table kernels
+    (``cute_dsl_multi_tensor_cast``) the bucket's MXFP8 casts run as one launch writing every
+    param's own buffers (bitwise TE's casts); otherwise one TE cast kernel per param. Worth it
     because those casts are small and issuing them is expensive, and under
     --reuse-grad-buf-for-mxfp8-param-ag they run inside the forward pass.
 
@@ -278,6 +281,8 @@ def copy_tensors_to_quantized_params(params: List[torch.Tensor], srcs: List[torc
         dsts_to_cast.append(dst)
         quantizers.append(quantizer)
 
+    if cute_dsl_multi_tensor_cast.quantize_mxfp8(srcs_to_cast, dsts_to_cast, quantizers):
+        return
     # Equivalent to dst.copy_(src), but entered directly instead of via the aten::copy_ op,
     # QuantizedTensor.__torch_dispatch__ (type and usage checks) and dst.quantize_(src).
     for src, quantizer, dst in zip(srcs_to_cast, quantizers, dsts_to_cast):
