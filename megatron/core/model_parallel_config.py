@@ -115,6 +115,14 @@ class ModelParallelConfig:
     gathering it again for each consume. Costs one full output-layer weight of device memory,
     held from the step's first head forward to the end of its backward. Bit-identical."""
 
+    gtp_remat_forward_lookahead_gather: bool = False
+    """Issue the GTP_remat forward weight all-gathers that no chain neighbour prefetches (chain
+    heads such as the first routed-expert layer's, and weights consumed more than once per
+    forward such as a repeated MTP layer's) one consume ahead, on the all-gather stream, instead
+    of synchronously at the consume. The first forward of a run learns the consume order. A
+    lookahead gathers into the weight's own cache buffer when no other weight shares it, else
+    into a transient buffer freed after the consume. Bit-identical."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -675,7 +683,7 @@ class ModelParallelConfig:
             setattr(self, name, normalize_gtp_nccl_ub(getattr(self, name)))
 
         gtp_remat = self.gtp_weight_remat_size > 1 or self.expert_gtp_weight_remat_size > 1
-        for name in ("gtp_remat_block_weight_gather",):
+        for name in ("gtp_remat_block_weight_gather", "gtp_remat_forward_lookahead_gather"):
             if getattr(self, name) and not gtp_remat:
                 raise ValueError(
                     f"{name} requires GTP_remat: tensor_parallel_num_weight_shards above "

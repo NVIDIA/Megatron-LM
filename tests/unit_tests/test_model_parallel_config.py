@@ -160,7 +160,9 @@ def test_packed_padding_preserves_sequence_parallel_divisibility(
             ModelParallelConfig(sequence_parallel=True, **kwargs)
 
 
-@pytest.mark.parametrize("flag", ["gtp_remat_block_weight_gather"])
+@pytest.mark.parametrize(
+    "flag", ["gtp_remat_block_weight_gather", "gtp_remat_forward_lookahead_gather"]
+)
 def test_gtp_remat_gather_flags_require_gtp_remat(flag):
     with pytest.raises(ValueError, match=f"{flag} requires GTP_remat"):
         ModelParallelConfig(**{flag: True})

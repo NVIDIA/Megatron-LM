@@ -173,6 +173,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "gtp_expert_remat_nccl_ub": None,
     "gtp_remat_block_weight_gather": False,
     "gtp_remat_hold_output_layer_gather": False,
+    "gtp_remat_forward_lookahead_gather": False,
     "glu_linear_offset": 0.0,
     "grad_scale_func": None,
     "mtp_grad_scale_func": None,

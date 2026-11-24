@@ -142,6 +142,7 @@ def _forward_backward(model, main_grad_dtype=torch.float32, microbatches=1):
     iteration rather than a single microbatch.
     """
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+        begin_gtp_forward,
         finalize_gtp_forward_counts,
         wait_for_gtp_grad_reduction_on_current_stream,
     )
@@ -156,6 +157,8 @@ def _forward_backward(model, main_grad_dtype=torch.float32, microbatches=1):
         # Fresh data per microbatch: identical batches would hide an ordering bug.
         input_ids = torch.randint(0, VOCAB, (BATCH, SEQ), device='cuda', generator=gen)
         labels = torch.randint(0, VOCAB, (BATCH, SEQ), device='cuda', generator=gen)
+        # What the pipeline schedule does before each forward (a no-op unless lookahead is on).
+        begin_gtp_forward()
         # TE rejects fp32 activations against bf16 params outside an autocast region.
         with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
             loss = model(input_ids, position_ids, attention_mask=None, labels=labels).mean()
@@ -740,6 +743,68 @@ def _worker_native_fp8_hold_warns(rank, world_size, port, caplog, config_key):
     assert (f"{config_key}: output_layer.weight is native FP8" in caplog.text) == (rank == 0)
 
 
+def _worker_forward_lookahead(rank, world_size, port, repeated_layer, moe):
+    """Forward lookahead gathers train bit-identically, and the re-consumes do take them.
+
+    Trains three iterations of two microbatches with ``forward_lookahead_gather`` off and on.
+    The first iteration learns the consume order; from the second on, the repeated MTP layer's
+    re-consumes (and, with MoE, the first routed-expert layer's chain heads) take a lookahead
+    gather instead of gathering on demand.
+    """
+    from megatron.core import parallel_state as ps
+    from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+        GTP_CONFIG,
+        update_gtp_config,
+    )
+    from megatron.core.tensor_parallel.gtp_api import classify_gtp_remat_chains
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+
+    P = GTPShardedParam
+    o_take = P._take_lookahead
+    taken = []
+
+    def take(self):
+        taken.append(self._debug_name)
+        return o_take(self)
+
+    saved_pad = GTP_CONFIG.pad_for_alignment
+    losses, grads = {}, {}
+    try:
+        GTP_CONFIG.pad_for_alignment = 0
+        P._take_lookahead = take
+        for enabled in (False, True):
+            update_gtp_config(forward_lookahead_gather=enabled)
+            ps.destroy_model_parallel()
+            ps.initialize_model_parallel(
+                tensor_model_parallel_size=1,
+                pipeline_model_parallel_size=1,
+                gtp_remat_size=world_size,
+                **_expert_parallel_kwargs(moe, world_size),
+            )
+            model_parallel_cuda_manual_seed(42)
+            torch.manual_seed(42)
+            model = _build_mtp_gpt_model(repeated_layer, moe)
+            classify_gtp_remat_chains([model])
+            losses[enabled] = [_forward_backward(model, microbatches=2) for _ in range(3)]
+            grads[enabled] = _gathered_main_grads(model)
+            del model
+            ps.destroy_model_parallel()
+            GTPShardedParam._chain_state.clear()
+            GTPShardedParam._recompute_chain_state.clear()
+            GTPShardedParam._link_tables_flushed = False
+    finally:
+        P._take_lookahead = o_take
+        update_gtp_config(forward_lookahead_gather=False)
+        GTP_CONFIG.pad_for_alignment = saved_pad
+
+    print(f"[lookahead] taken {sorted(set(taken))}", flush=True)
+    if repeated_layer:
+        assert any(n.startswith("mtp.") for n in taken), f"no MTP re-consume took one: {taken}"
+    assert losses[True] == losses[False], losses
+    for name, ref in grads[False].items():
+        assert torch.equal(grads[True][name], ref), f"{name}: gradient differs with lookahead"
+
+
 def _worker_ddp_grad_ready_counts(rank, world_size, port, repeated_layer=False, accumulate=False):
     """A weight consumed N times per forward fires DDP grad-ready N times, not once.
 
@@ -1047,6 +1112,14 @@ class TestGTPMTP:
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires 4 CUDA devices")
         _run_distributed(_worker_native_fp8_hold_warns, 4, caplog, config_key)
+
+    @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
+    @pytest.mark.parametrize("repeated_layer", [False, True])
+    def test_forward_lookahead_is_bit_identical(self, repeated_layer, moe):
+        """On-demand forward gathers issued one consume ahead give unchanged numerics."""
+        if torch.cuda.device_count() < 4:
+            pytest.skip("Requires 4 CUDA devices")
+        _run_distributed(_worker_forward_lookahead, 4, repeated_layer, moe)
 
     @pytest.mark.parametrize("repeated_layer", [False, True])
     def test_ddp_grad_ready_counts_with_wgrad_accum(self, repeated_layer):

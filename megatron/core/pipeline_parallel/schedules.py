@@ -507,6 +507,12 @@ def forward_step(
     set_input_tensor = get_attr_wrapped_model(model, "set_input_tensor")
     set_input_tensor(input_tensor)
 
+    if getattr(config, 'gtp_remat_forward_lookahead_gather', False):
+        # Number this forward's GTP weight consumes for the lookahead gathers.
+        from megatron.core.tensor_parallel.gtp_api import begin_gtp_forward
+
+        begin_gtp_forward()
+
     # With mtp_loss_early_backward the MTP heads run their backward inside the forward pass,
     # so the MTP loss scale must already be current before the model is called. The scale is
     # refreshed again after the forward (below) for the deferred path.

@@ -467,6 +467,49 @@ def _release_held_gathers() -> None:
     _GTP_HELD_GATHERS.clear()
 
 
+# Forward-phase lookahead gathers (see GTPShardedParam._issue_lookahead). A forward phase runs
+# from begin_gtp_forward() to the first output-layer consume; its non-recompute consumes are
+# numbered from 1 in "seq", and "last" is the weight consumed at "seq". "idle_fences" counts the
+# grad reduction fences reached before any lookahead was learned (a warning at the second).
+_FWD_CONSUMES = {"seq": 0, "phase": False, "last": None, "idle_fences": 0}
+# Learned from on-demand forward-phase consumes: the seq of the consume that issues a lookahead
+# -> [(issuing weight, target weight)].
+_LOOKAHEAD_AT: Dict[int, list] = {}
+# Weights holding an issued lookahead gather that their consume has not taken yet.
+_GTP_LOOKAHEADS: set = set()
+
+
+def begin_gtp_forward() -> None:
+    """Mark the start of a model forward: its forward-phase consumes are numbered from here.
+
+    A no-op unless ``GTP_CONFIG.forward_lookahead_gather`` is set.
+    """
+    if not GTP_CONFIG.forward_lookahead_gather:
+        return
+    _drop_lookaheads()
+    _FWD_CONSUMES.update(seq=0, phase=True, last=None)
+
+
+def _drop_lookaheads() -> None:
+    """Order the current stream after, and drop, every lookahead gather no consume took."""
+    stream = torch.cuda.current_stream()
+    for param in _GTP_LOOKAHEADS:
+        stream.wait_event(param._lookahead_event)
+        param._lookahead = None
+    _GTP_LOOKAHEADS.clear()
+
+
+def _transient_gather_buffer(param, dtype) -> torch.Tensor:
+    """Return a forward (rowwise) gather output in caching-allocator memory, outside the cache."""
+    shape = param._unsharded_shape_padded
+    device = torch.cuda.current_device()
+    if isinstance(dtype, torch.dtype):
+        return torch.empty(shape, dtype=dtype, device=device)
+    quantizer = getattr(param, "_gtp_gather_quantizer", None) or param._quantizer
+    quantizer.set_usage(rowwise=True, columnwise=False)
+    return quantizer.make_empty(shape, dtype=torch.bfloat16, device=device)
+
+
 # Global set of GTPShardedParam with in-flight async comms (AG or RS).
 _inflight_comm_params: set = set()
 _AG_STREAMS: Dict[str, torch.cuda.Stream] = {}
@@ -658,6 +701,17 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     if not torch.cuda.is_current_stream_capturing():
         _finalize_wgrad_accumulation()
         _release_held_gathers()
+        _drop_lookaheads()
+        _FWD_CONSUMES.update(phase=False, last=None)
+        if GTP_CONFIG.forward_lookahead_gather and not _LOOKAHEAD_AT:
+            _FWD_CONSUMES["idle_fences"] += 1
+            if _FWD_CONSUMES["idle_fences"] == 2:
+                log_single_rank(
+                    logger,
+                    logging.WARNING,
+                    "gtp_remat_forward_lookahead_gather: two steps had no eager forward gather "
+                    "on demand past a forward's first consume, so none is issued ahead",
+                )
     # The per-layer CG runner replay streams exist only in the eager / per-layer-CG path; under
     # whole-step capture there are no runners, so stop here while capturing.
     if torch.cuda.is_current_stream_capturing():
@@ -704,6 +758,9 @@ class GTPRematConfig:
     # Gather the untied BF16 output-layer weight once per step and serve every head consume
     # (main and each MTP depth, forward and dgrad) from it. See tag_gtp_params_with_names.
     hold_output_layer_gather: bool = False
+    # Issue the forward gathers that would otherwise run synchronously at their consume (chain
+    # heads, re-consumed weights) one consume ahead. See GTPShardedParam._issue_lookahead.
+    forward_lookahead_gather: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -733,10 +790,12 @@ def tag_gtp_params_with_names(model):
             # output_layer ONLY: the one GTP weight taking several backwards that also runs
             # mcore's linear backward. TE-backed weights never consume the flag.
             param._wgrad_accum_enabled = accum_ok and name.endswith("output_layer.weight")
+            # The first output-layer consume ends a forward's lookahead phase (begin_gtp_forward).
+            param._ends_forward_phase = name.endswith("output_layer.weight")
             # The untied output layer is read by every head (main and each MTP depth), forward
             # and dgrad. A BF16 gather is the same bytes in both directions, so one per step
-            # serves them all.
-            # Not under a full-iteration CUDA graph, whose replay skips this host-side state.
+            # serves them all. Not under a full-iteration CUDA graph, whose replay skips this
+            # host-side state.
             param._hold_step_gather = (
                 GTP_CONFIG.hold_output_layer_gather
                 and not _FULL_ITERATION
@@ -766,6 +825,7 @@ def configure_gtp_remat_from_recipe(
     reduce_scatter_with_fp32_accumulation=False,
     block_weight_gather=False,
     hold_output_layer_gather=False,
+    forward_lookahead_gather=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -780,6 +840,7 @@ def configure_gtp_remat_from_recipe(
         reduce_scatter_with_fp32_accumulation=reduce_scatter_with_fp32_accumulation,
         block_weight_gather=block_weight_gather,
         hold_output_layer_gather=hold_output_layer_gather,
+        forward_lookahead_gather=forward_lookahead_gather,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
 
@@ -1389,6 +1450,11 @@ def _init_gtp_runtime_attrs(obj):
     # consume gathers and again from the grad reduction fence on.
     obj._hold_step_gather = False
     obj._held_gather = None
+    # Forward-phase lookahead gather (see _issue_lookahead): (gathered tensors, seq of the
+    # consume it serves), None while none is in flight; the event recorded when it completes.
+    obj._lookahead = None
+    obj._lookahead_event = torch.cuda.Event()
+    obj._ends_forward_phase = False
     # Chain identity (GRAPHED/UNGRAPHED). Defaults to UNGRAPHED; classify_gtp_chains(model)
     # walks the model at init (after set_cuda_graph_modules) and reclassifies on param name +
     # active cuda_graph_modules.
@@ -1881,8 +1947,10 @@ class GTPShardedParam(torch.nn.Parameter):
         ag_stream.wait_event(outer_sync_event)
         return torch.cuda.stream(ag_stream)
 
-    def _prepare_gather(self, async_op, fwd, recompute=False, recompute_prev=None):
+    def _prepare_gather(self, async_op, fwd, recompute=False, recompute_prev=None, transient=False):
         """Steps 0-4 of _all_gather_weight: the gather inputs, quantizers and output buffers.
+
+        ``transient`` (forward only): fresh output buffers outside the GTP cache.
 
         Returns:
             ``(weights, gather_weights, quantizers, out_buffers)``.
@@ -1935,6 +2003,9 @@ class GTPShardedParam(torch.nn.Parameter):
         if dtypes is None:
             dtypes = [q.dtype if q is not None else w.dtype for q, w in zip(quantizers, weights)]
             self._cached_dtypes = dtypes
+        if transient:
+            out_buffers = [_transient_gather_buffer(p, dt) for p, dt in zip(weights, dtypes)]
+            return weights, gather_weights, quantizers, out_buffers
         out_buffers = []
         cache = get_global_GTP_cache()
         # Match experts index-for-index: the cache key carries expert_idx, so expert k collides
@@ -1991,6 +2062,83 @@ class GTPShardedParam(torch.nn.Parameter):
         result = [self._strip_padding(r) for r in result]
         result = [r.detach().requires_grad_(w.requires_grad) for r, w in zip(result, self._weights)]
         return result if self.is_routed_expert else result[0]
+
+    def _learn_lookahead(self, seq: int) -> None:
+        """Have the previous forward-phase consume issue this weight's gather from now on.
+
+        Called on an on-demand forward-phase consume at ``seq`` (a chain head, or a re-consume
+        no chain neighbour prefetches); the weight consumed at ``seq - 1`` issues it next time.
+        Eager chains only: a captured graph would replay the issue without this host state.
+        """
+        issuer = _FWD_CONSUMES["last"]
+        if issuer is None or _chain_is_graphed(self.chain_id) or _chain_is_graphed(issuer.chain_id):
+            return
+        entries = _LOOKAHEAD_AT.setdefault(seq - 1, [])
+        if not any(i is issuer and t is self for i, t in entries):
+            entries.append((issuer, self))
+
+    def _lookahead_into_slot(self) -> bool:
+        """Whether this weight's lookahead may gather into its own forward cache slots.
+
+        It may when no other weight's ticket shares them: between the issue and the consume
+        only this weight's own consumes read them, and those read the bytes the lookahead
+        writes (the shards do not change inside a forward). A re-consumed weight (the repeated
+        MTP layer's) must: the module consuming it first may keep that tensor for its backward,
+        which aliases the slot, so a transient buffer would stay live to the memory peak.
+        """
+        cache = get_global_GTP_cache()
+        return all(
+            w._ag_ticket_fwd is not None and cache.owns_exclusively(w._ag_ticket_fwd)
+            for w in self._weights
+        )
+
+    def _issue_lookahead(self, seq: int) -> None:
+        """Async-gather this weight for its forward-phase consume at ``seq``, one consume ahead.
+
+        The gather runs on the chain's ag_stream into the weight's own forward cache slots when
+        it holds them alone (``_lookahead_into_slot``), else into transient buffers (caching
+        allocator, freed once that consume's GEMMs have read them), never into a new slot.
+        """
+        _, gather_weights, quantizers, out_buffers = self._prepare_gather(
+            True, True, transient=not self._lookahead_into_slot()
+        )
+        gtp_remat_group = self._gtp_remat_group()
+        with self._enter_ag_stream(gtp_remat_group):
+            if len(gather_weights) > 1:
+                results, handle = grouped_gather_along_first_dim(
+                    gather_weights,
+                    gtp_remat_group,
+                    async_op=True,
+                    quantizers=quantizers,
+                    output_tensors=out_buffers,
+                )
+            else:
+                result, handle = gather_along_first_dim(
+                    gather_weights[0],
+                    gtp_remat_group,
+                    quantizer=quantizers[0],
+                    async_op=True,
+                    output_tensor=out_buffers[0],
+                )
+                results = [result]
+            # Record completion at issue time, as _all_gather_weight does.
+            if handle is not None:
+                handle.wait()
+            self._lookahead_event.record()
+        self._lookahead = (results, seq)
+        _GTP_LOOKAHEADS.add(self)
+
+    def _take_lookahead(self):
+        """Return this consume's lookahead gather; the current stream waits on it here."""
+        results, _ = self._lookahead
+        self._lookahead = None
+        _GTP_LOOKAHEADS.discard(self)
+        torch.cuda.current_stream().wait_event(self._lookahead_event)
+        results = [self._strip_padding(r) for r in results]
+        results = [
+            r.detach().requires_grad_(w.requires_grad) for r, w in zip(results, self._weights)
+        ]
+        return results if self.is_routed_expert else results[0]
 
     def _hold_gather(self) -> None:
         """Hold the forward gather just consumed, for the rest of the step's consumes."""
@@ -2371,6 +2519,14 @@ class GTPShardedParam(torch.nn.Parameter):
         if not in_recompute and not type(self)._recompute_link_tables_flushed:
             type(self).flush_recompute_link_tables()
 
+        # Number the forward-phase consumes; the first output-layer consume ends the phase.
+        seq = None
+        if not in_recompute and _FWD_CONSUMES["phase"]:
+            if self._ends_forward_phase:
+                _FWD_CONSUMES["phase"] = False
+            else:
+                seq = _FWD_CONSUMES["seq"] = _FWD_CONSUMES["seq"] + 1
+
         # Consume current weight.
         if use_recompute_chain and self._recompute_prev is not None:
             result = self._get_recompute_prefetched_weight()
@@ -2393,12 +2549,17 @@ class GTPShardedParam(torch.nn.Parameter):
                     or type(self)._get_recompute_chain_state(self.chain_id)["last_weight"]
                 ),
             )
+        elif seq is not None and self._lookahead is not None and self._lookahead[1] == seq:
+            # A forward-phase on-demand consume, gathered one consume ahead.
+            result = self._take_lookahead()
         else:
             # On-demand: fwd chain head or first-iter build. Deliberately called with the
             # original signature so the recompute plumbing never perturbs the fwd path.
             result = self._all_gather_weight_on_demand(True)
             if self._hold_step_gather and not in_recompute:
                 self._hold_gather()
+            if seq is not None and seq > 1 and self.prefetch_initialized:
+                self._learn_lookahead(seq)
 
         # Prefetch next weight on the matching chain.
         if (
@@ -2416,6 +2577,13 @@ class GTPShardedParam(torch.nn.Parameter):
             # Pre-AG work on caller; NCCL wrap lives at the collective site
             # inside _all_gather_weight. See all_gather_and_prefetch_bwd.
             self._issue_prefetch(self.next_w, fwd=fwd, nvtx_label=nvtx_label)
+
+        # Issue the lookahead gathers of the next forward-phase consume.
+        if seq is not None:
+            for issuer, target in _LOOKAHEAD_AT.get(seq, ()):
+                if issuer is self and target._lookahead is None:
+                    target._issue_lookahead(seq + 1)
+            _FWD_CONSUMES["last"] = self
 
         # Unsharded tensor returned, no pending work → reset state to NONE. Skip during recompute:
         # a bwd-chain prefetch may hold an in-flight AG state this weight's later dgrad needs.
@@ -3180,6 +3348,8 @@ class GTPWeightCache:
         self._slots: Dict[int, _TicketSlot] = {}
         self._next_ticket: int = 0
         self._total_bytes: int = 0  # running total of allocated bytes
+        # owns_exclusively() answers, valid until get() assigns a buffer or clear() drops them.
+        self._exclusive: Dict[int, bool] = {}
         self.key_to_allocate_func = {}
 
     @staticmethod
@@ -3268,6 +3438,7 @@ class GTPWeightCache:
         """Return the buffer for *ticket*, lazily allocating if needed."""
         slot = self._slots[ticket]
         if slot.buf is None:
+            self._exclusive.clear()
             pool = self._pool[slot.key]
             slot.buf = (
                 pool.pop()
@@ -3284,6 +3455,19 @@ class GTPWeightCache:
             )
 
         return slot.buf
+
+    def owns_exclusively(self, ticket: int) -> bool:
+        """Return True when *ticket* holds a buffer that no other weight's ticket holds.
+
+        Tickets of the same weight do not count: a weight's first consume reserves a forward
+        ticket on demand and its chain set-up reserves another, which takes the same buffer.
+        """
+        if ticket not in self._exclusive:
+            owner = self._slots[ticket]
+            self._exclusive[ticket] = owner.buf is not None and all(
+                slot.param is owner.param for slot in self._slots.values() if slot.buf is owner.buf
+            )
+        return self._exclusive[ticket]
 
     def release(self, ticket: int):
         """Release a reusable buffer to the pool while keeping its ticket valid.
@@ -3315,6 +3499,7 @@ class GTPWeightCache:
         for slot in self._slots.values():
             slot.buf = None
         self._pool.clear()
+        self._exclusive.clear()
         self._total_bytes = 0
 
 
@@ -3531,6 +3716,9 @@ def reset_gtp_state():
         param._wgrad_accum_window.reset()
     _GTP_PENDING_WGRAD_ACCUM.clear()
     _release_held_gathers()
+    _drop_lookaheads()
+    _LOOKAHEAD_AT.clear()
+    _FWD_CONSUMES.update(seq=0, phase=False, last=None, idle_fences=0)
     clear_graph_wgrad_rings()
     clear_eager_wgrad_rings()
     for param in _GTP_PARAMS:

@@ -2590,6 +2590,7 @@ def setup_model_and_optimizer(
             reduce_scatter_with_fp32_accumulation=cfg.ddp.gtp_remat_reduce_scatter_with_fp32_accumulation,
             block_weight_gather=cfg.model.transformer.gtp_remat_block_weight_gather,
             hold_output_layer_gather=cfg.model.transformer.gtp_remat_hold_output_layer_gather,
+            forward_lookahead_gather=cfg.model.transformer.gtp_remat_forward_lookahead_gather,
         )
 
         if cfg.model.transformer.gtp_remat_nccl_ub:
