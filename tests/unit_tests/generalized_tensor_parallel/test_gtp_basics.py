@@ -1979,7 +1979,15 @@ class TestGTPCaptureParamReadiness:
 
         first = object()
         second = object()
-        param = type("Param", (), {"_debug_name": "weight", "_weights": (first, second)})()
+        param = type(
+            "Param",
+            (),
+            {
+                "_debug_name": "weight",
+                "_weights": (first, second),
+                "_prepare_gather": GTPShardedParam._prepare_gather,
+            },
+        )()
         readiness_calls = []
 
         monkeypatch.setattr(gtp_module, "nvtx_range_push", lambda _: None)
@@ -2054,6 +2062,7 @@ class TestGTPCaptureParamReadiness:
             (),
             {
                 "_already_ag_drained": True,
+                "_gather_batch_leader": None,
                 "_weights": (),
                 "ag_event": FakeEvent(),
                 "_wait_param_gather": lambda self: calls.append("handle_wait"),

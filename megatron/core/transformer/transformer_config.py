@@ -4264,6 +4264,14 @@ class TransformerConfig(ModelParallelConfig):
             "full_iteration",
         ], f"Invalid cuda graph implementation: {self.cuda_graph_impl}"
 
+        if self.cuda_graph_impl == "full_iteration":
+            for name in ("gtp_remat_block_weight_gather",):
+                if getattr(self, name):
+                    raise ValueError(
+                        f"{name} requires cuda_graph_impl other than 'full_iteration', whose "
+                        "graph captures every GTP_remat weight gather"
+                    )
+
         if self.cuda_graph_thd_max_packed_sequences is not None:
             assert self.sequence_packing_scheduler == "dp_balanced"
             assert not self.dynamic_context_parallel

@@ -856,3 +856,17 @@ def test_dynamic_cp_rejects_unsupported_config(overrides, message):
             sequence_packing_scheduler="default_dynamic_cp",
             **overrides,
         )
+
+
+@pytest.mark.parametrize("flag", ["gtp_remat_block_weight_gather"])
+def test_gtp_remat_gather_flags_reject_full_iteration_cuda_graph(flag):
+    kwargs = dict(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=4,
+        tensor_parallel_num_weight_shards=2,
+        **{flag: True},
+    )
+    TransformerConfig(cuda_graph_impl="local", **kwargs)
+    with pytest.raises(ValueError, match=f"{flag} requires cuda_graph_impl"):
+        TransformerConfig(cuda_graph_impl="full_iteration", **kwargs)

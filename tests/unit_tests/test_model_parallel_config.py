@@ -158,3 +158,11 @@ def test_packed_padding_preserves_sequence_parallel_divisibility(
     else:
         with pytest.raises(AssertionError, match="sequence-parallel TP divisibility"):
             ModelParallelConfig(sequence_parallel=True, **kwargs)
+
+
+@pytest.mark.parametrize("flag", ["gtp_remat_block_weight_gather"])
+def test_gtp_remat_gather_flags_require_gtp_remat(flag):
+    with pytest.raises(ValueError, match=f"{flag} requires GTP_remat"):
+        ModelParallelConfig(**{flag: True})
+    ModelParallelConfig(tensor_parallel_num_weight_shards=2, **{flag: True})
+    ModelParallelConfig(expert_tensor_parallel_num_weight_shards=2, **{flag: True})

@@ -103,6 +103,12 @@ class ModelParallelConfig:
     )
     """Like gtp_remat_nccl_ub but for the routed-expert (EGTP) groups."""
 
+    gtp_remat_block_weight_gather: bool = False
+    """Prefetch the GTP_remat weights of one main-stack layer (per process group) with one
+    coalesced all-gather instead of one all-gather per weight. Only eager (not CUDA-graphed)
+    prefetch chains batch, and only into the gather buffers the per-weight prefetch already uses,
+    so training is bit-identical with it on or off."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -661,6 +667,15 @@ class ModelParallelConfig:
 
         for name in ("gtp_remat_nccl_ub", "gtp_expert_remat_nccl_ub"):
             setattr(self, name, normalize_gtp_nccl_ub(getattr(self, name)))
+
+        gtp_remat = self.gtp_weight_remat_size > 1 or self.expert_gtp_weight_remat_size > 1
+        for name in ("gtp_remat_block_weight_gather",):
+            if getattr(self, name) and not gtp_remat:
+                raise ValueError(
+                    f"{name} requires GTP_remat: tensor_parallel_num_weight_shards above "
+                    "tensor_model_parallel_size, or expert_tensor_parallel_num_weight_shards "
+                    "above expert_tensor_parallel_size"
+                )
 
         if self.pipeline_model_parallel_size > 1:
             if self.pipeline_dtype is None:

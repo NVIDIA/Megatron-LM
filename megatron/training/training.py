@@ -2588,6 +2588,7 @@ def setup_model_and_optimizer(
             fp8=cfg.model.transformer.fp8 is not None,
             calculate_per_token_loss=cfg.model.transformer.calculate_per_token_loss,
             reduce_scatter_with_fp32_accumulation=cfg.ddp.gtp_remat_reduce_scatter_with_fp32_accumulation,
+            block_weight_gather=cfg.model.transformer.gtp_remat_block_weight_gather,
         )
 
         if cfg.model.transformer.gtp_remat_nccl_ub:
