@@ -194,6 +194,24 @@ def scale_grads_fp32(
     )
 
 
+def clip_coefficient_fp32(
+    max_norm: Union[int, float],
+    total_norm: Union[float, torch.Tensor],
+    grad_scaling: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """The one-element fp32 CUDA tensor the clip multiplies the grads by.
+
+    ``min(max_norm / (total_norm + 1e-6), 1)``, times ``grad_scaling`` when given: a deferred
+    fp32 factor the grads have not been multiplied by yet (``total_norm`` already includes it).
+    """
+    clip_coeff = torch.as_tensor(
+        max_norm / (total_norm + 1.0e-6), dtype=torch.float32, device='cuda'
+    ).clamp_max(1.0)
+    if grad_scaling is not None:
+        clip_coeff = clip_coeff * grad_scaling
+    return clip_coeff.to(torch.float32).reshape(1)
+
+
 def clip_grad_by_total_norm_fp32(
     parameters: Union[List[torch.Tensor], torch.Tensor],
     max_norm: Union[int, float],
@@ -219,10 +237,11 @@ def clip_grad_by_total_norm_fp32(
             folded into the clip scalar, so the one pass applies both. Defaults to None.
     """
     if grad_scaling is not None:
-        clip_coeff = torch.as_tensor(
-            max_norm / (total_norm + 1.0e-6), dtype=torch.float32, device='cuda'
-        ).clamp_max(1.0)
-        scale_grads_fp32(parameters, clip_coeff * grad_scaling, use_decoupled_grad)
+        scale_grads_fp32(
+            parameters,
+            clip_coefficient_fp32(max_norm, total_norm, grad_scaling),
+            use_decoupled_grad,
+        )
         return
 
     grads = _fp32_grads(parameters, use_decoupled_grad)

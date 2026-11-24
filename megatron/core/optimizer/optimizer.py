@@ -50,6 +50,7 @@ from ..optimizer_param_scheduler import ParamGroupOverride as _ParamGroupOverrid
 from ..transformer.module import param_is_not_shared
 from ..utils import get_model_config, log_single_rank
 from .clip_grads import (
+    clip_coefficient_fp32,
     clip_grad_by_total_norm_fp32,
     count_zeros_fp32,
     count_zeros_in_tensors,
@@ -439,7 +440,7 @@ class MegatronOptimizer(ABC):
                 # Megatron-FSDP gradients are DTensors.
                 grad = param.grad._local_tensor if param.grad is not None else None
             else:
-                grad = param.grad
+                grad = self._main_grad_for_norm(param)
             grad_not_none = grad is not None
             is_not_shared = param_is_not_shared(param)
             is_not_tp_duplicate = tensor_parallel.param_is_not_tensor_parallel_duplicate(
@@ -455,6 +456,10 @@ class MegatronOptimizer(ABC):
             if grad_not_none and is_not_shared and is_not_tp_duplicate and is_not_gtp_duplicate:
                 grads_for_norm.append(grad)
         return grads_for_norm
+
+    def _main_grad_for_norm(self, param: torch.Tensor) -> Optional[torch.Tensor]:
+        """The gradient of ``param`` that the grad norm reads."""
+        return param.grad
 
     def get_grads_for_grad_norm(self, grad_norm_group: Optional[str] = None) -> List[torch.Tensor]:
         """Get gradients for norm computation.
@@ -1841,6 +1846,15 @@ class ChainedOptimizer(MegatronOptimizer):
             # this chain folds it into the grad norm and the clip scalar.
             for model_chunk in self.model_chunks:
                 model_chunk.fold_grad_scaling = True
+        from .distrib_optimizer import DistributedOptimizer
+
+        if chained_optimizers and all(
+            isinstance(opt, DistributedOptimizer) for opt in chained_optimizers
+        ):
+            # The chain hands each optimizer the clip scalar for its Adam to apply
+            # (adam_grad_scale) whenever that optimizer left its grads uncast.
+            for optimizer in chained_optimizers:
+                optimizer.defer_grad_cast_to_shares = True
 
     def _can_fold_grad_scaling(self) -> bool:
         """Whether --fold-per-token-grad-scale applies to this chain."""
@@ -2479,7 +2493,18 @@ class ChainedOptimizer(MegatronOptimizer):
                 else:
                     main_params.append(p)
 
-            if optimizer.config.clip_grad > 0.0:
+            if getattr(optimizer, 'grads_cast_in_shares', False):
+                # Its main grads are cast inside the per-bucket-group shares, whose Adam
+                # multiplies them by this scalar in fp32 registers instead of a scaling pass.
+                # Its plan holds no param of a separate grad-norm group.
+                assert not params_by_grad_norm_group
+                if optimizer.config.clip_grad > 0.0:
+                    optimizer.adam_grad_scale = clip_coefficient_fp32(
+                        optimizer.config.clip_grad, grad_norm, grad_scaling
+                    )
+                elif grad_scaling is not None:
+                    optimizer.adam_grad_scale = grad_scaling.to(torch.float32).reshape(1)
+            elif optimizer.config.clip_grad > 0.0:
                 if main_params:
                     clip_grad_by_total_norm_fp32(
                         main_params,

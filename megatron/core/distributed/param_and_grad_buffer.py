@@ -476,8 +476,8 @@ class _ParamAndGradBucketGroup:
         assert self.ddp_config.param_sync_via_bucket_group
 
         # The optimizer updates and stages this group's params on a side stream
-        # (DistributedOptimizer's deferred update, issued here at the latest, with the next few
-        # groups' updates); gather only after that. An overlapped
+        # (DistributedOptimizer's deferred update, issued here, at its deadline); gather only
+        # after that. An overlapped
         # gather is issued from a stream that waits on the update, so compute waits only in
         # finish_param_sync, on the gather itself.
         if self.param_update_queue is not None:

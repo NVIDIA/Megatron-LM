@@ -144,9 +144,15 @@ class _DeferredUpdateHarness(_Harness):
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 @pytest.mark.skipif(not is_te_min_version("2.3.0.dev0"), reason="TE 2.3.0.dev0 is required")
 @requires_kernels
+@pytest.mark.parametrize("clip_grad", [0.0, 1.0])
 @pytest.mark.parametrize("state_dict_at_step", [None, 3])
-def test_deferred_updates_match_serial_step_bitwise(state_dict_at_step):
-    """Losses, main params and Adam moments equal those of the serial step, bit for bit."""
+def test_deferred_updates_match_serial_step(clip_grad, state_dict_at_step):
+    """Losses, main params and Adam moments match those of the serial step.
+
+    Without clipping they are bitwise identical. With clipping, the deferred path reads the
+    clip norm from the bf16 grads in place, whose fp32 summation order can differ from that of
+    the serial path's fp32 copies in the last bit of the norm, and so of the clip coefficient.
+    """
     kwargs = dict(
         num_steps=8,
         num_layers=6,
@@ -156,6 +162,7 @@ def test_deferred_updates_match_serial_step_bitwise(state_dict_at_step):
         # bf16 grad buffers: with fp32 ones the reused bf16 param buffer aliases other buckets'
         # grads, so every update would stay at the step end.
         grad_reduce_in_bf16=True,
+        clip_grad=clip_grad,
     )
     runs = []
     for deferred in (False, True):
@@ -174,10 +181,15 @@ def test_deferred_updates_match_serial_step_bitwise(state_dict_at_step):
     # The first step runs without param-gather hooks, so it updates serially; every later step
     # defers into the next forward, except the one completed by the checkpoint read.
     assert deferred_steps == kwargs["num_steps"] - 2 - (state_dict_at_step is not None)
-    assert torch.equal(losses, serial_losses)
     assert len(state) == len(serial_state)
-    for ours, ref in zip(state, serial_state):
-        assert torch.equal(ours, ref)
+    if clip_grad == 0.0:
+        assert torch.equal(losses, serial_losses)
+        for ours, ref in zip(state, serial_state):
+            assert torch.equal(ours, ref)
+    else:
+        torch.testing.assert_close(losses, serial_losses, rtol=1e-5, atol=0)
+        for ours, ref in zip(state, serial_state):
+            torch.testing.assert_close(ours, ref, rtol=1e-4, atol=1e-7)
 
 
 def _overlap_optimizer_config(**overrides) -> OptimizerConfig:
@@ -235,6 +247,7 @@ def _overlap_run_config(run_config):
     [
         ("ddp", "grad_reduce_in_fp32", True, "bf16 grads (--grad-reduce-in-bf16)"),
         ("transformer", "cuda_graph_impl", "full_iteration", "no --cuda-graph-impl full_iteration"),
+        ("transformer", "mtp_detach_heads", True, "no --mtp-detach-heads"),
     ],
 )
 def test_requirements_across_sections_fail_at_startup(
@@ -256,6 +269,8 @@ def test_runtime_fallback_warns_once_naming_the_flag_and_why(caplog):
         config=_overlap_optimizer_config(),
         _param_update_plan=None,
         is_stub_optimizer=False,
+        defer_grad_cast_to_shares=False,
+        grad_scaler=None,
         ddp_config=types.SimpleNamespace(
             use_megatron_fsdp=False,
             overlap_param_gather=True,
@@ -273,6 +288,7 @@ def test_runtime_fallback_warns_once_naming_the_flag_and_why(caplog):
         return
     assert len(warnings) == 1
     assert warnings[0].startswith("--overlap-param-update-with-forward is set but not applied")
+    assert "a chained optimizer is not a DistributedOptimizer" in warnings[0]
     assert "no multi_tensor_adam" in warnings[0]
 
 

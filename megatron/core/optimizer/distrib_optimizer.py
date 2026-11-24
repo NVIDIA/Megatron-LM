@@ -75,6 +75,8 @@ from .cute_dsl_multi_tensor import prepare_adam as cute_dsl_prepare_adam
 from .grad_scaler import MegatronGradScaler
 from .optimizer import (
     MixedPrecisionOptimizer,
+    _get_param_grad_norm_group,
+    _is_separate_grad_norm_group,
     _missing_param_group_message,
     _zero_grad_group_helper,
     copy_optimizer_param_metadata,
@@ -209,23 +211,24 @@ class Range:
 # Deferred param update (overlap of the optimizer step with the next forward).
 #
 # With --overlap-param-gather, a bucket group's updated params are first read by its param
-# all-gather in the next forward. The Adam update, grad-buffer zeroing and param-buffer staging of
-# each bucket group therefore run on a side stream during that forward, in the forward's layer
-# order, and the group's all-gather waits on an event recorded after them. The clip norm and
-# everything before it stay at the step end; so does the update of the bucket groups holding
-# forward blocks 0-2, whose all-gathers the forward issues first.
+# all-gather in the next forward. Each bucket group's share of the update therefore runs on a side
+# stream during that forward, in the forward's layer order: the FP32 cast of its bf16 grads (one
+# copy per bucket, read straight from the grad buffer the next backward has not yet refilled),
+# the Adam update with the step's clip coefficient applied to the grads in registers, the
+# grad-buffer zeroing and the param-buffer staging. The group's all-gather waits on an event
+# recorded after them. The clip norm, which reads the bf16 grads in place, stays at the step end;
+# so do the shares of the bucket groups holding forward blocks 0-2, whose all-gathers the forward
+# issues first.
 #
 # Issuing is launch-only: every tensor list, CuTe DSL Adam table and event is built once with the
-# plan. The host issues the queue in chunks of _DEFERRED_UPDATES_PER_ISSUE: one before the
-# forward, then one from each param all-gather the forward starts (and always through the
-# gathered group's own update), so the forward's compute stream is fed between chunks while the
-# queue, and the cast-grad allocation it reads, is still drained within the first few gathers.
+# plan. Each share is issued at its deadline, by the param all-gather of its own bucket group (with
+# any earlier share not yet issued), so the side stream holds one group's share at a time rather
+# than running ahead of the gathers that wait on it, and one group's FP32 cast grads at a time are
+# allocated.
 
 # Bucket groups holding any param of the first _SERIAL_FORWARD_BLOCKS forward blocks (or the
 # embedding) are updated at the step end.
 _SERIAL_FORWARD_BLOCKS = 3
-# Deferred updates issued per chunk (before the forward, then per param all-gather).
-_DEFERRED_UPDATES_PER_ISSUE = 8
 _LAST_FORWARD_BLOCK = 1 << 30
 _DECODER_BLOCK = re.compile(r'(?:^|\.)decoder\.layers\.(\d+)\.')
 _PARAM_UPDATE_STREAM = None
@@ -278,8 +281,8 @@ def _adam_scalars(optimizer: torch.optim.Optimizer) -> List[Tuple]:
 class _AdamLaunch:
     """One param group's FP32 Adam over one bucket group's main params: a CuTe DSL Adam launch whose
     table holds the params and moments, and where its grads live. A grad is either a view of an
-    FP32 grad buffer (a fixed address) or the FP32 copy of a lower-precision grad, at a fixed
-    byte offset into the one allocation that holds every such copy of a step."""
+    FP32 grad buffer (a fixed address) or the FP32 cast of a bf16 grad, at a fixed byte offset
+    into the allocation its bucket group's share casts into."""
 
     group_index: int
     adam: Any
@@ -288,11 +291,19 @@ class _AdamLaunch:
     cast_grad_offsets: np.ndarray
 
     def set_cast_grad_base(self, base: int) -> None:
-        """Point the launch at the grads of a step whose cast-grad allocation starts at
-        ``base``."""
+        """Point the launch at the grads of a share whose cast allocation starts at ``base``."""
         self.adam.set_grads(
             np.where(self.grad_is_cast, self.cast_grad_offsets + base, self.fixed_grad_ptrs)
         )
+
+
+@dataclass
+class _CastRegion:
+    """A bf16 grad-buffer range holding this rank's grads of one bucket, and the FP32 element
+    offset its cast takes in its share's cast allocation."""
+
+    src: torch.Tensor
+    offset: int
 
 
 @dataclass
@@ -310,8 +321,13 @@ class _ParamUpdatePlanEntry:
     forward_block: int
     # Updated at the step end rather than deferred.
     serial: bool
-    # Built once the plan is final (_prepare_param_update_launches).
+    # Built once the plan is final (_build_param_update_plan).
     adam: List[_AdamLaunch] = None
+    # The bf16 grad ranges the share casts to FP32, the FP32 elements of its cast allocation,
+    # and the allocation base its launches point at.
+    cast_regions: List[_CastRegion] = None
+    cast_numel: int = 0
+    cast_base: int = 0
     # The grads the update reads: zeroed after it.
     grads_to_zero: List[torch.Tensor] = None
     # Param-buffer shards and the main params staged into them.
@@ -329,36 +345,30 @@ class _ParamUpdatePlan:
     # The param-buffer staging of the serial entries (the step-start staging while deferred).
     serial_staging_dst: List[torch.Tensor]
     serial_staging_src: List[torch.Tensor]
-    # A main param whose grad is a cast-grad copy (None if no grad is cast), the byte size of
-    # the step's cast-grad allocation, and the base the launches point at.
-    cast_grad_probe: Optional[torch.Tensor]
-    cast_grad_nbytes: int
-    cast_grad_base: int
     # Addresses the plan was built for (_param_update_signature).
     signature: Tuple
 
 
 @dataclass
 class _PendingParamUpdate:
-    """A deferred update: its plan entry and the Adam scalars of the step that deferred it."""
+    """A bucket group's share of a step's update: its plan entry, the step's Adam scalars, and
+    the FP32 device scalar its Adam multiplies the grads by (the clip coefficient with the
+    deferred grad factor; None for 1)."""
 
     entry: _ParamUpdatePlanEntry
     scalars: List[Tuple]
+    grad_scale: Optional[torch.Tensor]
 
 
 class _DeferredParamUpdateQueue:
-    """One step's deferred param updates in forward order, issued onto the side stream in
-    chunks, from before the forward and from the param all-gathers (``issue_for``, from
-    start_param_sync of any bucket group in ``bucket_groups``)."""
+    """One step's deferred param updates in forward order, each issued onto the side stream by
+    the param all-gather of its own bucket group (``issue_for``, from start_param_sync of any
+    bucket group in ``bucket_groups``), together with any earlier update not yet issued."""
 
-    def __init__(
-        self, updates: List[Tuple[Any, _PendingParamUpdate]], cast_grads: List, bucket_groups: List
-    ):
+    def __init__(self, updates: List[Tuple[Any, _PendingParamUpdate]], bucket_groups: List):
         self.updates = updates
         self.position = {id(update.entry.bucket_group): i for i, (_, update) in enumerate(updates)}
         self.issued = 0
-        # The cast-grad allocations the updates read, held until the last update is issued.
-        self.cast_grads = cast_grads
         self.bucket_groups = bucket_groups
         for bucket_group in bucket_groups:
             bucket_group.param_update_queue = self
@@ -377,7 +387,7 @@ class _DeferredParamUpdateQueue:
         with torch.cuda.stream(stream):
             while self.issued <= index:
                 optimizer, update = self.updates[self.issued]
-                optimizer._run_param_update(update, stage=True)
+                optimizer._run_param_update(update, zero=True, stage=True)
                 entry = update.entry
                 entry.event.record(stream)
                 entry.bucket_group.param_update_event = entry.event
@@ -385,13 +395,12 @@ class _DeferredParamUpdateQueue:
         if self.done:
             for bucket_group in self.bucket_groups:
                 bucket_group.param_update_queue = None
-            self.cast_grads = []
 
     def issue_for(self, bucket_group) -> None:
-        """Before ``bucket_group``'s param all-gather: issue the next chunk, and at least through
-        the group's own update."""
-        position = self.position.get(id(bucket_group), -1)
-        self.issue_through(max(position, self.issued - 1) + _DEFERRED_UPDATES_PER_ISSUE)
+        """Before ``bucket_group``'s param all-gather: issue its update (its deadline)."""
+        position = self.position.get(id(bucket_group))
+        if position is not None:
+            self.issue_through(position)
 
 
 def issue_deferred_param_updates(optimizers: List[Any]) -> None:
@@ -399,8 +408,8 @@ def issue_deferred_param_updates(optimizers: List[Any]) -> None:
 
     Called at the start of the forward, after the grad buffers were zeroed and the other params
     were staged. The updates run in the forward's layer order (block 0 first, dense before expert
-    on ties); each is followed by an event its bucket group's param all-gather waits on. The
-    first chunk is issued now, the rest from the param all-gathers of the forward.
+    on ties); each is issued by its bucket group's param all-gather, which waits on the event
+    recorded after it.
     """
     pending = [
         (update.entry.forward_block, index, optimizer, update)
@@ -412,15 +421,11 @@ def issue_deferred_param_updates(optimizers: List[Any]) -> None:
     pending.sort(key=lambda item: item[:2])
     stream = _param_update_stream()
     stream.wait_stream(torch.cuda.current_stream())
-    # The cast-grad allocations were made on the compute stream; keep the allocator from
-    # reusing them before the side stream has read them.
-    cast_grads = [
-        optimizer._pending_cast_grads
-        for optimizer in optimizers
-        if getattr(optimizer, '_pending_cast_grads', None) is not None
-    ]
-    for grads in cast_grads:
-        grads.record_stream(stream)
+    # The grad scales were made on the compute stream; keep the allocator from reusing them
+    # before the side stream has read them.
+    for grad_scale in {id(u.grad_scale): u.grad_scale for *_, u in pending}.values():
+        if grad_scale is not None:
+            grad_scale.record_stream(stream)
     bucket_groups = {
         id(entry.bucket_group): entry.bucket_group
         for optimizer in optimizers
@@ -429,16 +434,12 @@ def issue_deferred_param_updates(optimizers: List[Any]) -> None:
         if entry.bucket_group is not None
     }
     queue = _DeferredParamUpdateQueue(
-        [(optimizer, update) for _, _, optimizer, update in pending],
-        cast_grads,
-        list(bucket_groups.values()),
+        [(optimizer, update) for _, _, optimizer, update in pending], list(bucket_groups.values())
     )
     for optimizer in optimizers:
         if hasattr(optimizer, '_pending_param_updates'):
             optimizer._pending_param_updates = []
-            optimizer._pending_cast_grads = None
             optimizer._param_update_queue = queue
-    queue.issue_through(_DEFERRED_UPDATES_PER_ISSUE - 1)
 
 
 class DistributedOptimizer(MixedPrecisionOptimizer):
@@ -1097,12 +1098,20 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         super().__init__(optimizer, config, grad_scaler, init_state_fn)
         self.model_chunks = model_chunks
         # Deferred param update: the per-bucket-group plan (built on the first eligible step;
-        # False when this optimizer never defers), the updates awaiting the next forward with
-        # the cast-grad allocation they read, and the queue that issues them in that forward.
+        # False when this optimizer never defers), the plan this step updates through (set when
+        # its grads were left uncast for the shares), the updates awaiting the next forward, and
+        # the queue that issues them in that forward.
         self._param_update_plan = None
+        self._step_plan = None
         self._pending_param_updates = []
-        self._pending_cast_grads = None
         self._param_update_queue = None
+        # Set by a ChainedOptimizer that hands this optimizer its grad scale (adam_grad_scale)
+        # instead of scaling the main grads: only then may a step leave its grads uncast.
+        self.defer_grad_cast_to_shares = False
+        # This step's FP32 device scalar for the shares' Adam (clip coefficient with the
+        # deferred grad factor), and the bf16 grads of the main params left uncast (by id).
+        self.adam_grad_scale = None
+        self._uncast_grads = {}
         self.ddp_config = self.model_chunks[0].ddp_config
         for model_chunk in self.model_chunks:
             assert self.ddp_config == model_chunk.ddp_config
@@ -1467,7 +1476,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         tensors = [
             self.buffers[gbuf_index].grad_data[start:end] for gbuf_index, start, end in regions
         ]
-        tensors += [param.grad for param in separate_main_params]
+        tensors += [self._main_grad_for_norm(param) for param in separate_main_params]
         return num_counted, max_numel, tensors
 
     def _main_grads_are_grad_buffer_copies(self) -> bool:
@@ -3538,7 +3547,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Since this step follows a reduce-scatter through the DDP's grad
         buffer, this method is responsible for copying the updated grads
         from the grad buffer to the main shard's grad field.
+
+        When this step updates through the per-bucket-group plan, the lower-precision grads are
+        not cast here: each bucket group's share casts its own just before its Adam, and the
+        clip norm reads them in place (``_main_grad_for_norm``).
         """
+        self._uncast_grads = {}
+        self._step_plan = None
+        self.adam_grad_scale = None
         if self.is_stub_optimizer:
             return
 
@@ -3549,6 +3565,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             return
 
         if self._cudagraphed_grad_copy is None:
+            self._step_plan = self._get_param_update_plan()
             return self._copy_model_grads_to_main_grads_eager()
 
         self._cudagraphed_grad_copy.copy(
@@ -3594,6 +3611,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     elif shard_model_grad.dtype == torch.float32:
                         # ".float()" of an fp32 grad is the grad itself; keep the alias.
                         shard_main_param.grad = shard_model_grad
+                    elif self._step_plan is not None:
+                        shard_main_param.grad = None
+                        self._uncast_grads[id(shard_main_param)] = shard_model_grad
                     else:
                         cast_params.append(shard_main_param)
                         cast_grads.append(shard_model_grad)
@@ -3617,6 +3637,18 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             torch._foreach_copy_(main_grads, cast_grads)
             for shard_main_param, main_grad in zip(cast_params, main_grads):
                 shard_main_param.grad = main_grad
+
+    @property
+    def grads_cast_in_shares(self) -> bool:
+        """Whether this step's lower-precision grads were left uncast for the per-bucket-group
+        shares, whose Adam then takes the grad scale (``adam_grad_scale``) instead of the main
+        grads being scaled."""
+        return self._step_plan is not None
+
+    def _main_grad_for_norm(self, param: torch.Tensor) -> Optional[torch.Tensor]:
+        """The main grad of ``param`` as the grad norm reads it: the bf16 grad-buffer view when
+        the cast is left to the shares."""
+        return self._uncast_grads.get(id(param), param.grad)
 
     def _copy_main_params_to_model_params(self):
         """
@@ -3791,10 +3823,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
     def _step_inner_optimizer(self) -> None:
         """Update the main params.
 
-        Where the next forward gathers the updated params (``issue_deferred_param_updates``),
-        each bucket group's Adam update is deferred to that forward with this step's scalars;
-        the bucket groups of forward blocks 0-2 and any whose grads it cannot keep are updated
-        now. The per-element Adam math, its kernel and its hyperparameters are FusedAdam.step's.
+        When this step's grads were left uncast for the shares (``grads_cast_in_shares``), every
+        bucket group's share casts its grads and runs Adam with ``adam_grad_scale``: the shares
+        of forward blocks 0-2 and any whose grads the next forward cannot keep run now, the others
+        are deferred to that forward (``issue_deferred_param_updates``) with this step's scalars.
+        The per-element Adam math, its kernel and its hyperparameters are FusedAdam.step's.
         """
         queue = self._param_update_queue
         assert not self._pending_param_updates and (queue is None or queue.done), (
@@ -3802,43 +3835,57 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             "the grad-buffer reset of this step."
         )
         self._param_update_queue = None
-        plan = self._get_param_update_plan()
+        plan, grad_scale = self._step_plan, self.adam_grad_scale
+        self._step_plan = None
+        self.adam_grad_scale = None
         if plan is None:
             self.optimizer.step()
             return
         _advance_adam_steps(self.optimizer)
         scalars = _adam_scalars(self.optimizer)
-        cast_grads = None
-        if plan.cast_grad_probe is not None:
-            cast_grads = plan.cast_grad_probe.grad
-            storage = cast_grads.untyped_storage()
-            assert storage.nbytes() == plan.cast_grad_nbytes, "the cast-grad layout changed"
-            if storage.data_ptr() != plan.cast_grad_base:
-                # The launches last read their tables on the side stream.
-                torch.cuda.current_stream().wait_stream(_param_update_stream())
-                for entry in plan.entries:
-                    for launch in entry.adam:
-                        launch.set_cast_grad_base(storage.data_ptr())
-                plan.cast_grad_base = storage.data_ptr()
         for entry in plan.entries:
+            update = _PendingParamUpdate(entry, scalars, grad_scale)
             if entry.serial:
-                for launch in entry.adam:
-                    launch.adam(*scalars[launch.group_index])
+                self._run_param_update(update, zero=False, stage=False)
                 continue
-            self._pending_param_updates.append(_PendingParamUpdate(entry, scalars))
+            self._pending_param_updates.append(update)
             for bucket in entry.buckets:
                 bucket.param_update_pending = True
-        self._pending_cast_grads = cast_grads
 
-    def _run_param_update(self, update: _PendingParamUpdate, stage: bool) -> None:
-        """Run a deferred update on the current stream: Adam, then zero the grads it read (the
-        reset() skipped them), then optionally stage its float16 params into the param buffer."""
+    def _run_param_update(self, update: _PendingParamUpdate, zero: bool, stage: bool) -> None:
+        """Run a bucket group's share on the current stream.
+
+        Casts its bf16 grads to FP32 (one multi-tensor copy over its buckets, into an
+        allocation freed once the share is issued) and runs Adam with the step's grad scale;
+        then, for a deferred share, zeros the grads it read (the reset() skipped them) and
+        optionally stages its float16 params into the param buffer.
+        """
         entry = update.entry
+        cast = None
+        if entry.cast_regions:
+            cast = torch.empty(
+                entry.cast_numel, dtype=torch.float32, device=entry.cast_regions[0].src.device
+            )
+            # One vectorized multi_tensor launch; a bf16->fp32 copy_ takes the unvectorized
+            # dynamic-cast path at about half the bandwidth.
+            torch._foreach_copy_(
+                [
+                    cast[region.offset : region.offset + region.src.numel()]
+                    for region in entry.cast_regions
+                ],
+                [region.src for region in entry.cast_regions],
+            )
+            if cast.data_ptr() != entry.cast_base:
+                for launch in entry.adam:
+                    launch.set_cast_grad_base(cast.data_ptr())
+                entry.cast_base = cast.data_ptr()
         for launch in entry.adam:
-            launch.adam(*update.scalars[launch.group_index])
-        torch._foreach_zero_(entry.grads_to_zero)
-        for bucket in entry.buckets:
-            bucket.param_update_pending = False
+            launch.adam(*update.scalars[launch.group_index], grad_scale=update.grad_scale)
+        del cast
+        if zero:
+            torch._foreach_zero_(entry.grads_to_zero)
+            for bucket in entry.buckets:
+                bucket.param_update_pending = False
         if stage and entry.staging_dst:
             torch._foreach_copy_(entry.staging_dst, entry.staging_src)
 
@@ -3853,9 +3900,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         if queue is not None or self._pending_param_updates:
             torch.cuda.current_stream().wait_stream(_param_update_stream())
         for update in self._pending_param_updates:
-            self._run_param_update(update, stage=False)
+            self._run_param_update(update, zero=True, stage=False)
         self._pending_param_updates = []
-        self._pending_cast_grads = None
 
     def _get_param_update_plan(self) -> Optional[_ParamUpdatePlan]:
         """The per-bucket-group update plan, or None when this step updates serially through the
@@ -3869,10 +3915,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             optimizer = self.optimizer
             dtypes = getattr(optimizer, 'name_to_dtype_map', {})
             # The deferred updates are issued where train_step stages the MXFP8 param buffers
-            # of overlapped param gathers, by FusedAdam's FP32 (non-capturable) AdamW kernel.
+            # of overlapped param gathers, by FusedAdam's FP32 (non-capturable) AdamW kernel,
+            # with the grad scale a ChainedOptimizer hands over (no loss scaler).
             reasons = [
                 reason
                 for reason, unsupported in (
+                    (
+                        "a chained optimizer is not a DistributedOptimizer",
+                        not self.defer_grad_cast_to_shares,
+                    ),
+                    ("a loss scaler", self.grad_scaler is not None),
                     ("Megatron FSDP", self.ddp_config.use_megatron_fsdp),
                     ("no --overlap-param-gather", not self.ddp_config.overlap_param_gather),
                     (
@@ -3946,7 +3998,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
     def _build_param_update_plan(self):
         """Group the main params by DDP bucket group, in forward order, and build every launch,
         list and event of their updates. None until the optimizer states exist; False when the
-        CuTe DSL Adam kernel does not cover them."""
+        CuTe DSL Adam kernel does not cover them, or a param is clipped by a separate grad norm."""
         optimizer = self.optimizer
         model_of_main = {}
         for model_groups, main_groups, is_float16 in (
@@ -3968,7 +4020,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 state = optimizer.state.get(main_param)
                 if not state or main_param.dtype != torch.float32:
                     return None
-                if main_param.grad is None:
+                if _is_separate_grad_norm_group(_get_param_grad_norm_group(main_param)):
+                    logger.warning(
+                        "--overlap-param-update-with-forward is set but not applied: a param is "
+                        "clipped by a separate grad norm. Every step updates at the step end."
+                    )
                     return False
                 model_param, is_float16 = model_of_main[id(main_param)]
                 bucket_group = None
@@ -3976,8 +4032,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     bucket_group = model_chunk.param_to_bucket_group.get(model_param)
                     if bucket_group is not None:
                         break
-                gbuf_index, _, bucket_id = self.model_param_gbuf_map[model_param]
-                bucket = self.buffers[gbuf_index].buckets[bucket_id]
+                bucket = self._bucket_of(model_param)
                 entry = entries.get(id(bucket_group))
                 if entry is None:
                     entry = _ParamUpdatePlanEntry(
@@ -4005,19 +4060,50 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 self._param_buffer_staging_is_bucket_local(bucket) for bucket in entry.buckets
             )
 
-        # The FP32 copies of lower-precision grads share one allocation per step
-        # (_copy_model_grads_to_main_grads), at offsets fixed by the param order.
-        cast_grad_probe = None
-        cast_storage = None
+        # A share casts the bf16 grads of each of its buckets with one copy of the range they
+        # span in the grad buffer (this rank's shard, padding included) into its FP32 cast
+        # allocation; an FP32 grad is read in place.
         serial_staging_dst = []
         serial_staging_src = []
         for entry in plan:
             entry.adam = []
+            regions = {}
+            for params in entry.params_by_group.values():
+                for param in params:
+                    model_param = model_of_main[id(param)][0]
+                    grad = self._model_grad_shard(model_param)
+                    if grad.dtype == torch.float32:
+                        continue
+                    if grad.dtype != torch.bfloat16:
+                        return False
+                    bucket = self._bucket_of(model_param)
+                    start, end = grad.data_ptr(), grad.data_ptr() + 2 * grad.numel()
+                    lo, hi = regions.get(id(bucket), (bucket, start, end))[1:]
+                    regions[id(bucket)] = (bucket, min(lo, start), max(hi, end))
+            entry.cast_regions = []
+            region_of_bucket = {}
+            for bucket, start, end in regions.values():
+                grad_data = bucket.grad_data
+                if grad_data.dtype != torch.bfloat16:
+                    return False
+                first = (start - grad_data.data_ptr()) // 2
+                last = (end - grad_data.data_ptr()) // 2
+                if first < 0 or last > grad_data.numel():
+                    return False
+                region = _CastRegion(grad_data.view(-1)[first:last], entry.cast_numel)
+                entry.cast_regions.append(region)
+                region_of_bucket[id(bucket)] = (region, start)
+                # Keep every region's FP32 start 16-byte aligned for the vectorized Adam.
+                entry.cast_numel += -(-region.src.numel() // 4) * 4
             for group_index, params in entry.params_by_group.items():
-                grads = [param.grad for param in params]
+                model_params = [model_of_main[id(param)][0] for param in params]
+                grads = [self._model_grad_shard(model_param) for model_param in model_params]
+                grad_is_cast = np.array([grad.dtype != torch.float32 for grad in grads])
                 states = [optimizer.state[param] for param in params]
+                # A cast grad's table entry is pointed at its share's cast allocation before the
+                # share's first launch (entry.cast_base starts at 0); the param is a placeholder.
                 adam = cute_dsl_prepare_adam(
-                    grads,
+                    [p if cast else g for p, g, cast in zip(params, grads, grad_is_cast)],
                     params,
                     [state['exp_avg'] for state in states],
                     [state['exp_avg_sq'] for state in states],
@@ -4029,21 +4115,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         "list it does not take). Every step updates at the step end."
                     )
                     return False
-                grad_is_cast = np.array(
-                    [
-                        model_of_main[id(param)][0].main_grad.dtype != torch.float32
-                        for param in params
-                    ]
+                fixed_grad_ptrs = np.array(
+                    [0 if cast else grad.data_ptr() for grad, cast in zip(grads, grad_is_cast)],
+                    dtype=np.int64,
                 )
-                fixed_grad_ptrs = np.array([grad.data_ptr() for grad in grads], dtype=np.int64)
                 cast_grad_offsets = np.zeros(len(grads), dtype=np.int64)
                 for i in np.flatnonzero(grad_is_cast):
-                    storage = grads[i].untyped_storage()
-                    if cast_storage is None:
-                        cast_grad_probe, cast_storage = params[i], storage
-                    if storage.data_ptr() != cast_storage.data_ptr():
-                        return False
-                    cast_grad_offsets[i] = grads[i].data_ptr() - storage.data_ptr()
+                    region, start = region_of_bucket[id(self._bucket_of(model_params[i]))]
+                    cast_grad_offsets[i] = 4 * (region.offset + (grads[i].data_ptr() - start) // 2)
                 entry.adam.append(
                     _AdamLaunch(group_index, adam, fixed_grad_ptrs, grad_is_cast, cast_grad_offsets)
                 )
@@ -4089,20 +4168,20 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             entries=plan,
             serial_staging_dst=serial_staging_dst,
             serial_staging_src=serial_staging_src,
-            cast_grad_probe=cast_grad_probe,
-            cast_grad_nbytes=0 if cast_storage is None else cast_storage.nbytes(),
-            cast_grad_base=0 if cast_storage is None else cast_storage.data_ptr(),
             signature=self._param_update_signature(),
         )
 
+    def _bucket_of(self, model_param: torch.nn.Parameter):
+        """The DDP bucket holding ``model_param``."""
+        gbuf_index, _, bucket_id = self.model_param_gbuf_map[model_param]
+        return self.buffers[gbuf_index].buckets[bucket_id]
+
     @staticmethod
     def _grad_kept_for_deferred_update(model_param: torch.nn.Parameter, bucket) -> bool:
-        """Whether the main grad of ``model_param`` survives until a deferred update reads it: an
-        FP32 copy of a lower-precision grad (released only after that read), or FP32 storage
-        that only the grad-buffer reset of its own bucket zeros (which that update performs)."""
+        """Whether the main grad of ``model_param`` survives until a deferred update reads it:
+        storage that only the grad-buffer reset of its own bucket zeros (which that update
+        performs), or a separate FP32 main grad of the bucket."""
         grad = model_param.main_grad
-        if grad.dtype != torch.float32:
-            return True
         if any(grad is extra for extra in bucket.extra_main_grads):
             return True
         start = bucket.grad_data.data_ptr()

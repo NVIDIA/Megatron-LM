@@ -142,13 +142,13 @@ def test_l2norm_matches_te(kernels):
 
 
 @requires_kernels
-def test_l2norm_non_finite_sets_noop_and_bf16_falls_back(kernels):
+def test_l2norm_non_finite_sets_noop_and_fp16_falls_back(kernels):
     noop = torch.zeros(1, dtype=torch.int32, device="cuda")
     bad = [torch.randn(1000, device="cuda") for _ in range(5)]
     bad[3][7] = float("inf")
     kernels.multi_tensor_l2norm(bad, noop)
     assert noop.item() == 1
-    assert kernels.multi_tensor_l2norm([bad[0].bfloat16()], noop) is None
+    assert kernels.multi_tensor_l2norm([bad[0].half()], noop) is None
 
 
 @requires_kernels
@@ -183,3 +183,65 @@ def test_count_zeros_matches_count_nonzero(kernels):
     assert cute_dsl_multi_tensor.count_zeros(0, [buf[:10].to(torch.int32)]) is None
     assert cute_dsl_multi_tensor.count_zeros(0, [buf[:20:2]]) is None
     assert cute_dsl_multi_tensor.count_zeros(9, [buf[:0]]).item() == 9
+
+
+@requires_kernels
+def test_adam_grad_scale_matches_scale_pass(kernels):
+    """A device grad scale gives the bits of TE's scale pass followed by Adam; g is not written."""
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.optimizers import multi_tensor_applier
+
+    torch.manual_seed(0)
+    sizes = _sizes(200)
+    g = [torch.randn(n, device="cuda") * 1e-3 for n in sizes]
+    p = [torch.randn(n, device="cuda") * 0.02 for n in sizes]
+    m = [torch.randn(n, device="cuda") * 1e-4 for n in sizes]
+    v = [torch.rand(n, device="cuda") * 1e-7 for n in sizes]
+    p_ref, m_ref, v_ref = [[t.clone() for t in lst] for lst in (p, m, v)]
+    g_before = [t.clone() for t in g]
+    scale = torch.tensor([0.37 / 524288], device="cuda")
+    args = (8e-4, 0.9, 0.95, 1e-8, 5, 1, 0.1)
+    cute_dsl_multi_tensor.prepare_adam(g, p, m, v)(*args, grad_scale=scale)
+    scaled = [t.clone() for t in g]
+    noop = torch.zeros(1, dtype=torch.int32, device="cuda")
+    multi_tensor_applier(tex.multi_tensor_scale_tensor, noop, [scaled, scaled], scale)
+    cute_dsl_multi_tensor.prepare_adam(scaled, p_ref, m_ref, v_ref)(*args)
+    assert all(torch.equal(a, b) for a, b in zip(g, g_before))
+    for ours, ref in ((p, p_ref), (m, m_ref), (v, v_ref)):
+        assert all(torch.equal(a, b) for a, b in zip(ours, ref))
+
+
+@requires_kernels
+def test_l2norm_reads_bf16_in_place(kernels):
+    """bf16 lists (alone or mixed with fp32) give the fp32 kernel's norm of their fp32 copies."""
+    torch.manual_seed(0)
+    noop = torch.zeros(1, dtype=torch.int32, device="cuda")
+    g = [torch.randn(n, device="cuda") for n in _sizes(300)]
+    gb = [t.bfloat16() for t in g]
+    half = len(g) // 2
+    flat = torch.cat([t.view(-1) for t in gb])
+    views = list(flat.split([t.numel() for t in gb]))
+    cases = (
+        (gb, [t.float() for t in gb], True),
+        (gb[:half] + g[half:], [t.float() for t in gb[:half]] + g[half:], True),
+        # Views of one buffer are not all 16-byte aligned like their fp32 copies, so the vector
+        # widths and with them the fp32 summation order differ.
+        (views, list(flat.float().split([t.numel() for t in gb])), False),
+        ([flat[1 : 1 + 70001], flat[3 : 3 + 3 * CHUNK + 5]] + g[:3], None, False),
+    )
+    for lst, ref_lst, bitwise in cases:
+        ours = kernels.multi_tensor_l2norm(lst, noop)
+        exact = torch.sqrt(sum((t.double() ** 2).sum() for t in lst))
+        torch.testing.assert_close(ours.double(), exact.reshape(1), rtol=1e-5, atol=0)
+        if bitwise:
+            assert torch.equal(ours, kernels.multi_tensor_l2norm(ref_lst, noop))
+    assert noop.item() == 0
+    mixed = gb[:half] + g[half:]
+    first = kernels.multi_tensor_l2norm(mixed, noop)
+    for _ in range(3):
+        assert torch.equal(kernels.multi_tensor_l2norm(mixed, noop), first)
+    bad = [t.clone() for t in gb[:5]]
+    bad[2][9] = float("inf")
+    kernels.multi_tensor_l2norm(bad + g[:2], noop)
+    assert noop.item() == 1
+    assert kernels.multi_tensor_l2norm([g[0].half()], noop) is None

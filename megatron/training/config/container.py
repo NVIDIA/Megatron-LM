@@ -534,6 +534,8 @@ class PretrainConfigContainer(ConfigContainerBase):
             ValueError: naming the flag and every requirement it misses.
         """
         transformer = self.model.transformer
+        # The MTP heads' params then form a grad-norm group clipped separately.
+        separate_grad_norm = bool(transformer.mtp_detach_heads)
         requirements = {
             "--overlap-param-update-with-forward": (
                 optimizer.overlap_param_update_with_forward,
@@ -544,6 +546,7 @@ class PretrainConfigContainer(ConfigContainerBase):
                         "no --cuda-graph-impl full_iteration",
                         transformer.cuda_graph_impl != "full_iteration",
                     ),
+                    ("no --mtp-detach-heads", not separate_grad_norm),
                 ),
             )
         }

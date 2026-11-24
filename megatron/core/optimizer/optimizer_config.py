@@ -472,10 +472,14 @@ class OptimizerConfig:
     ``use_cute_dsl_multi_tensor``, the distributed optimizer with Adam in AdamW mode,
     ``overlap_param_gather``, ``reuse_grad_buf_for_mxfp8_param_ag``, bf16 without a loss scale,
     bf16 grads, and no precision-aware optimizer, optimizer CUDA graph, ``embedding_min_norm``,
-    Megatron FSDP or full-iteration CUDA graph (checked at startup). Where it still cannot apply
-    (the CuTe DSL kernels do not load, the wrapped optimizer is not Transformer Engine's FP32
-    FusedAdam), it warns and the step runs as usual. The
-    updates are numerically identical; only their timing changes."""
+    Megatron FSDP, full-iteration CUDA graph or separately clipped MTP heads (checked at
+    startup). Where it still cannot apply (the CuTe DSL kernels do not load, the wrapped
+    optimizer is not Transformer Engine's FP32 FusedAdam), it warns and the step runs as usual.
+    Each group's update also casts its own bf16 grads to fp32 just before its Adam, which
+    applies the clip coefficient in registers, and the clip norm reads the bf16 grads in place,
+    so no whole-shard fp32 grad copy or clip-scaling pass remains. Without clipping the result
+    is bitwise identical; with clipping the norm can differ in its last bit (fp32 summation
+    order)."""
 
     def validate(self) -> None:
         """Check optimizer-local settings without modifying the config."""

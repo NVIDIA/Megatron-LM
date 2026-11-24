@@ -12,9 +12,11 @@ squares then reduction for the norm.
 
 ``adam_impl`` and ``l2norm_impl`` wrap TE's callables with drop-ins of the same signature.
 They use the kernels only after ``enable`` succeeded (``OptimizerConfig.
-use_cute_dsl_multi_tensor``); a call the kernels do not cover (a non-fp32 tensor,
+use_cute_dsl_multi_tensor``); a call the kernels do not cover (another dtype,
 per-tensor norms, L2-mode Adam, another chunk size, or a call under CUDA graph capture, since
-the kernels upload their tensor table from a host buffer) falls through to TE unchanged.
+the kernels upload their tensor table from a host buffer) falls through to TE unchanged. The
+global L2 norm also covers a list holding bf16 tensors, read in place (the distributed
+optimizer's clip norm over its bf16 grad buffers).
 ``count_zeros`` counts the zeros of the ``--log-num-zeros-in-grad`` statistic in one launch per
 dtype; it returns None where the caller keeps its ``torch.count_nonzero`` path.
 """
@@ -119,9 +121,10 @@ def prepare_adam(
 
     Returns:
         A callable taking ``multi_tensor_adam``'s ``(lr, beta1, beta2, eps, step,
-        bias_correction, weight_decay)`` that issues one launch on the current stream, or None
-        when the kernels are not enabled or do not cover the lists. Every tensor must stay
-        alive and in place while the callable is used.
+        bias_correction, weight_decay)`` and an optional ``grad_scale`` (a one-element fp32
+        device tensor its Adam multiplies the grads by in registers) that issues one launch on
+        the current stream, or None when the kernels are not enabled or do not cover the lists.
+        Every tensor must stay alive and in place while the callable is used.
     """
     if _kernels is None:
         return None

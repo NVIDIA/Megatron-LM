@@ -40,7 +40,8 @@ def make_optimizer(dtype, reuse=True, precision_aware=False):
     optimizer.is_stub_optimizer = False
     optimizer.ddp_config = SimpleNamespace(use_megatron_fsdp=False)
     optimizer.config = SimpleNamespace(
-        use_precision_aware_optimizer_no_fp8_or_ds_fp8=precision_aware
+        use_precision_aware_optimizer_no_fp8_or_ds_fp8=precision_aware,
+        overlap_param_update_with_forward=False,
     )
     optimizer.model_float16_groups = [[model]]
     optimizer.model_fp32_groups = [[fp32]]
