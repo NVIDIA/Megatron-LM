@@ -864,6 +864,7 @@ def test_dynamic_cp_rejects_unsupported_config(overrides, message):
         "gtp_remat_block_weight_gather",
         "gtp_remat_hold_output_layer_gather",
         "gtp_remat_forward_lookahead_gather",
+        "gtp_remat_hold_mtp_layer_gather",
     ],
 )
 def test_gtp_remat_gather_flags_reject_full_iteration_cuda_graph(flag):
@@ -872,8 +873,24 @@ def test_gtp_remat_gather_flags_reject_full_iteration_cuda_graph(flag):
         hidden_size=32,
         num_attention_heads=4,
         tensor_parallel_num_weight_shards=2,
+        mtp_num_layers=1,
+        mtp_use_repeated_layer=True,
         **{flag: True},
     )
     TransformerConfig(cuda_graph_impl="local", **kwargs)
     with pytest.raises(ValueError, match=f"{flag} requires cuda_graph_impl"):
         TransformerConfig(cuda_graph_impl="full_iteration", **kwargs)
+
+
+def test_hold_mtp_layer_gather_requires_repeated_mtp_layer():
+    kwargs = dict(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=4,
+        tensor_parallel_num_weight_shards=2,
+        mtp_num_layers=1,
+        gtp_remat_hold_mtp_layer_gather=True,
+    )
+    TransformerConfig(mtp_use_repeated_layer=True, **kwargs)
+    with pytest.raises(ValueError, match="requires mtp_use_repeated_layer"):
+        TransformerConfig(**kwargs)

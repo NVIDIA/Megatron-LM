@@ -123,6 +123,13 @@ class ModelParallelConfig:
     lookahead gathers into the weight's own cache buffer when no other weight shares it, else
     into a transient buffer freed after the consume. Bit-identical."""
 
+    gtp_remat_hold_mtp_layer_gather: bool = False
+    """With --mtp-use-repeated-layer, gather each BF16 GTP_remat weight of the repeated MTP layer
+    once per step and serve every MTP depth (forward and dgrad) from that gather, instead of
+    gathering it again for each depth. Costs one gathered copy of the MTP layer's weights of
+    device memory, held from the layer's first forward to the end of the step's backward.
+    Bit-identical."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -683,7 +690,11 @@ class ModelParallelConfig:
             setattr(self, name, normalize_gtp_nccl_ub(getattr(self, name)))
 
         gtp_remat = self.gtp_weight_remat_size > 1 or self.expert_gtp_weight_remat_size > 1
-        for name in ("gtp_remat_block_weight_gather", "gtp_remat_forward_lookahead_gather"):
+        for name in (
+            "gtp_remat_block_weight_gather",
+            "gtp_remat_forward_lookahead_gather",
+            "gtp_remat_hold_mtp_layer_gather",
+        ):
             if getattr(self, name) and not gtp_remat:
                 raise ValueError(
                     f"{name} requires GTP_remat: tensor_parallel_num_weight_shards above "

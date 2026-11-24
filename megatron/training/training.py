@@ -2591,6 +2591,7 @@ def setup_model_and_optimizer(
             block_weight_gather=cfg.model.transformer.gtp_remat_block_weight_gather,
             hold_output_layer_gather=cfg.model.transformer.gtp_remat_hold_output_layer_gather,
             forward_lookahead_gather=cfg.model.transformer.gtp_remat_forward_lookahead_gather,
+            hold_mtp_layer_gather=cfg.model.transformer.gtp_remat_hold_mtp_layer_gather,
         )
 
         if cfg.model.transformer.gtp_remat_nccl_ub:

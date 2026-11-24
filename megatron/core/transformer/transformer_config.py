@@ -4269,12 +4269,15 @@ class TransformerConfig(ModelParallelConfig):
                 "gtp_remat_block_weight_gather",
                 "gtp_remat_hold_output_layer_gather",
                 "gtp_remat_forward_lookahead_gather",
+                "gtp_remat_hold_mtp_layer_gather",
             ):
                 if getattr(self, name):
                     raise ValueError(
                         f"{name} requires cuda_graph_impl other than 'full_iteration', whose "
                         "graph captures every GTP_remat weight gather"
                     )
+        if self.gtp_remat_hold_mtp_layer_gather and not self.mtp_use_repeated_layer:
+            raise ValueError("gtp_remat_hold_mtp_layer_gather requires mtp_use_repeated_layer")
 
         if self.cuda_graph_thd_max_packed_sequences is not None:
             assert self.sequence_packing_scheduler == "dp_balanced"

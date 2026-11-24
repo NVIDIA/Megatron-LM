@@ -761,6 +761,9 @@ class GTPRematConfig:
     # Issue the forward gathers that would otherwise run synchronously at their consume (chain
     # heads, re-consumed weights) one consume ahead. See GTPShardedParam._issue_lookahead.
     forward_lookahead_gather: bool = False
+    # Gather the BF16 weights of a repeated MTP layer (--mtp-use-repeated-layer) once per step
+    # and serve every depth (forward and dgrad) from it. See tag_gtp_params_with_names.
+    hold_mtp_layer_gather: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -784,6 +787,17 @@ def tag_gtp_params_with_names(model):
     # Until accumulation windows are chunk-aware, keep their per-consume reduction.
     pipeline_size = getattr(getattr(model, "config", None), "pipeline_model_parallel_size", 1)
     accum_ok = pipeline_size == 1
+    # The weights of a repeated MTP layer (--mtp-use-repeated-layer), read once per depth.
+    repeated_mtp = (
+        {
+            id(p)
+            for m in model.modules()
+            if getattr(m, "mtp_use_repeated_layer", False)
+            for p in m.parameters()
+        }
+        if GTP_CONFIG.hold_mtp_layer_gather
+        else set()
+    )
     for name, param in model.named_parameters():
         if is_gtp_param(param):
             param._debug_name = name
@@ -792,15 +806,17 @@ def tag_gtp_params_with_names(model):
             param._wgrad_accum_enabled = accum_ok and name.endswith("output_layer.weight")
             # The first output-layer consume ends a forward's lookahead phase (begin_gtp_forward).
             param._ends_forward_phase = name.endswith("output_layer.weight")
-            # The untied output layer is read by every head (main and each MTP depth), forward
-            # and dgrad. A BF16 gather is the same bytes in both directions, so one per step
-            # serves them all. Not under a full-iteration CUDA graph, whose replay skips this
-            # host-side state.
+            # The untied output layer is read by every head (main and each MTP depth), and a
+            # repeated MTP layer by every depth, forward and dgrad. A BF16 gather is the same
+            # bytes in both directions, so one per step serves them all. Not under a
+            # full-iteration CUDA graph, whose replay skips this host-side state.
             param._hold_step_gather = (
-                GTP_CONFIG.hold_output_layer_gather
-                and not _FULL_ITERATION
-                and name.endswith("output_layer.weight")
+                not _FULL_ITERATION
                 and not getattr(param, "_gtp_native_fp8", False)
+                and (
+                    (GTP_CONFIG.hold_output_layer_gather and name.endswith("output_layer.weight"))
+                    or (GTP_CONFIG.hold_mtp_layer_gather and id(param) in repeated_mtp)
+                )
             )
             if (
                 GTP_CONFIG.hold_output_layer_gather
@@ -814,6 +830,23 @@ def tag_gtp_params_with_names(model):
                     "so every head consume gathers it again",
                     name,
                 )
+    # A stage with the repeated MTP layer (any stage without pipelining) must hold some of it.
+    if (
+        GTP_CONFIG.hold_mtp_layer_gather
+        and (repeated_mtp or pipeline_size == 1)
+        and not any(
+            p._hold_step_gather
+            for p in model.parameters()
+            if is_gtp_param(p) and id(p) in repeated_mtp
+        )
+    ):
+        log_on_each_pipeline_stage(
+            logger,
+            logging.WARNING,
+            "gtp_remat_hold_mtp_layer_gather: no BF16 GTP_remat weight of a repeated MTP layer "
+            "(no MTP block, or native FP8 weights under fp8_param_gather), so every MTP depth "
+            "gathers its weights again",
+        )
 
 
 def configure_gtp_remat_from_recipe(
@@ -826,6 +859,7 @@ def configure_gtp_remat_from_recipe(
     block_weight_gather=False,
     hold_output_layer_gather=False,
     forward_lookahead_gather=False,
+    hold_mtp_layer_gather=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -841,6 +875,7 @@ def configure_gtp_remat_from_recipe(
         block_weight_gather=block_weight_gather,
         hold_output_layer_gather=hold_output_layer_gather,
         forward_lookahead_gather=forward_lookahead_gather,
+        hold_mtp_layer_gather=hold_mtp_layer_gather,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
 
@@ -2134,16 +2169,23 @@ class GTPShardedParam(torch.nn.Parameter):
         self._lookahead = None
         _GTP_LOOKAHEADS.discard(self)
         torch.cuda.current_stream().wait_event(self._lookahead_event)
+        if self._hold_step_gather:
+            self._hold_gather(results)
         results = [self._strip_padding(r) for r in results]
         results = [
             r.detach().requires_grad_(w.requires_grad) for r, w in zip(results, self._weights)
         ]
         return results if self.is_routed_expert else results[0]
 
-    def _hold_gather(self) -> None:
-        """Hold the forward gather just consumed, for the rest of the step's consumes."""
-        cache = get_global_GTP_cache()
-        self._held_gather = [cache.get(w._ag_ticket_fwd) for w in self._weights]
+    def _hold_gather(self, buffers=None) -> None:
+        """Hold the forward gather just consumed, for the rest of the step's consumes.
+
+        ``buffers``: its padded output, one per weight; default the weights' forward slots.
+        """
+        if buffers is None:
+            cache = get_global_GTP_cache()
+            buffers = [cache.get(w._ag_ticket_fwd) for w in self._weights]
+        self._held_gather = list(buffers)
         _GTP_HELD_GATHERS.add(self)
 
     def _get_held_weight(self):

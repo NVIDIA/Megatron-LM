@@ -713,7 +713,7 @@ def _worker_held_gathers(rank, world_size, port, config_key, holds, build_kwargs
         assert torch.equal(grads["held"][name], ref), f"{name}: gradient differs with the hold"
 
 
-def _worker_native_fp8_hold_warns(rank, world_size, port, caplog, config_key):
+def _worker_native_fp8_hold_warns(rank, world_size, port, caplog, config_key, message):
     """A weight the hold selects but cannot hold (native FP8) keeps its gathers, with a warning.
 
     The warning is logged on the first rank of each pipeline stage (global rank 0 here).
@@ -729,9 +729,14 @@ def _worker_native_fp8_hold_warns(rank, world_size, port, caplog, config_key):
     )
     model = torch.nn.Module()
     model.output_layer = torch.nn.Linear(HIDDEN, VOCAB, bias=False, device='cuda')
-    gtp.wrap_module_params_gtp(model.output_layer, ["weight"], ps.get_gtp_weight_remat_group())
-    weight = model.output_layer.weight
-    weight._gtp_native_fp8 = True
+    model.mtp = torch.nn.Module()
+    model.mtp.mtp_use_repeated_layer = True
+    model.mtp.layer = torch.nn.Linear(HIDDEN, HIDDEN, bias=False, device='cuda')
+    weights = []
+    for module in (model.output_layer, model.mtp.layer):
+        gtp.wrap_module_params_gtp(module, ["weight"], ps.get_gtp_weight_remat_group())
+        module.weight._gtp_native_fp8 = True
+        weights.append(module.weight)
     gtp.update_gtp_config(**{config_key: True})
     try:
         with caplog.at_level(logging.WARNING, logger=gtp.logger.name):
@@ -739,8 +744,9 @@ def _worker_native_fp8_hold_warns(rank, world_size, port, caplog, config_key):
     finally:
         gtp.update_gtp_config(**{config_key: False})
         ps.destroy_model_parallel()
-    assert not weight._hold_step_gather
-    assert (f"{config_key}: output_layer.weight is native FP8" in caplog.text) == (rank == 0)
+    assert not any(w._hold_step_gather for w in weights)
+    assert caplog.text.count("gtp_remat_hold_") == (rank == 0), caplog.text
+    assert (message in caplog.text) == (rank == 0), caplog.text
 
 
 def _worker_forward_lookahead(rank, world_size, port, repeated_layer, moe):
@@ -1106,12 +1112,35 @@ class TestGTPMTP:
             dict(repeated_layer=repeated_layer, early_backward=early_backward),
         )
 
-    @pytest.mark.parametrize("config_key", ["hold_output_layer_gather"])
-    def test_native_fp8_weight_is_not_held_and_warns(self, caplog, config_key):
+    @pytest.mark.parametrize(
+        "config_key,message",
+        [
+            ("hold_output_layer_gather", "output_layer.weight is native FP8"),
+            ("hold_mtp_layer_gather", "no BF16 GTP_remat weight of a repeated MTP layer"),
+        ],
+    )
+    def test_native_fp8_weight_is_not_held_and_warns(self, caplog, config_key, message):
         """A native-FP8 weight selected for a hold keeps its gathers, and a warning says so."""
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires 4 CUDA devices")
-        _run_distributed(_worker_native_fp8_hold_warns, 4, caplog, config_key)
+        _run_distributed(_worker_native_fp8_hold_warns, 4, caplog, config_key, message)
+
+    @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
+    def test_mtp_layer_weights_gathered_once_per_step(self, moe):
+        """The repeated MTP layer's weights: one gather per step, unchanged numerics.
+
+        With ``moe`` the routed experts of the MTP layer are held too, off their grouped
+        chains' double buffers.
+        """
+        if torch.cuda.device_count() < 4:
+            pytest.skip("Requires 4 CUDA devices")
+        _run_distributed(
+            _worker_held_gathers,
+            4,
+            "hold_mtp_layer_gather",
+            lambda name: name.startswith("mtp."),
+            dict(repeated_layer=True, moe=moe, early_backward=True),
+        )
 
     @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
     @pytest.mark.parametrize("repeated_layer", [False, True])
