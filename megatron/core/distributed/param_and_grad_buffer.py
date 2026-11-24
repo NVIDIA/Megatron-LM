@@ -58,6 +58,11 @@ def _param_gather_stream() -> torch.cuda.Stream:
     return _PARAM_GATHER_STREAM
 
 
+# Overlapped param all-gathers requested so far, each bucket group counted once
+# (first_param_sync_rank).
+_PARAM_SYNC_REQUESTS = 0
+
+
 try:
     if is_torch_min_version("1.13.0"):
         dist_all_gather_func = torch.distributed.all_gather_into_tensor
@@ -341,6 +346,10 @@ class _ParamAndGradBucketGroup:
         # The queue of deferred param updates that has yet to issue this group's update
         # (DistributedOptimizer); the group's param all-gather issues it first.
         self.param_update_queue = None
+        # Position of this group among the bucket groups in the order the forward first requests
+        # their overlapped param all-gathers (pre-hook or next-group dispatch); None until then.
+        # The distributed optimizer issues its deferred updates in this order.
+        self.first_param_sync_rank = None
         self.grad_reduce_handle = None
         # Per-iteration flag: True once finish_grad_sync has run this step. Lets a successor
         # bucket group early-drain its predecessor without the end-of-step finalize loop
@@ -476,6 +485,15 @@ class _ParamAndGradBucketGroup:
                 other settings if true.
         """
         assert self.ddp_config.param_sync_via_bucket_group
+
+        if (
+            self.first_param_sync_rank is None
+            and self.ddp_config.overlap_param_gather
+            and not force_sync
+        ):
+            global _PARAM_SYNC_REQUESTS
+            self.first_param_sync_rank = _PARAM_SYNC_REQUESTS
+            _PARAM_SYNC_REQUESTS += 1
 
         # The optimizer updates and stages this group's params on a side stream
         # (DistributedOptimizer's deferred update, issued here, at its deadline); gather only

@@ -123,6 +123,16 @@ class _DeferredUpdateHarness(_Harness):
             opt for opt in optimizer.chained_optimizers if isinstance(opt, DistributedOptimizer)
         ]
         self.deferred_steps += any(opt._param_update_queue is not None for opt in dist_optimizers)
+        for opt in dist_optimizers:
+            if opt._param_update_plan:
+                # Deferred updates follow the order the forward first requested the bucket
+                # groups' param all-gathers.
+                ranks = [
+                    entry.bucket_group.first_param_sync_rank
+                    for entry in opt._param_update_plan.entries
+                    if not entry.serial
+                ]
+                assert None not in ranks and ranks == sorted(ranks)
         if step == num_steps - 1:
             for opt in dist_optimizers:
                 opt.flush_deferred_param_updates()

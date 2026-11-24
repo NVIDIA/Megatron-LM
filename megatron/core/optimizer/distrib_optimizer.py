@@ -212,7 +212,9 @@ class Range:
 #
 # With --overlap-param-gather, a bucket group's updated params are first read by its param
 # all-gather in the next forward. Each bucket group's share of the update therefore runs on a side
-# stream during that forward, in the forward's layer order: the FP32 cast of its bf16 grads (one
+# stream during that forward, in the order the forward first requests the bucket groups' param
+# all-gathers (first_param_sync_rank, recorded by the first forward with param-gather pre-hooks):
+# the FP32 cast of its bf16 grads (one
 # copy per bucket, read straight from the grad buffer the next backward has not yet refilled),
 # the Adam update with the step's clip coefficient applied to the grads in registers, the
 # grad-buffer zeroing and the param-buffer staging. The group's all-gather waits on an event
@@ -317,7 +319,9 @@ class _ParamUpdatePlanEntry:
     params_by_group: Dict[int, List[torch.Tensor]]
     # (model param, main param) of the float16 params staged into the param buffer.
     staging: List[Tuple[torch.nn.Parameter, torch.Tensor]]
-    # Forward position of the group's first param (_forward_block).
+    # Forward position of the group: the decoder block of its first param (_forward_block) while
+    # the plan is built, then the order of its first param all-gather request
+    # (first_param_sync_rank; _LAST_FORWARD_BLOCK when never requested).
     forward_block: int
     # Updated at the step end rather than deferred.
     serial: bool
@@ -411,9 +415,9 @@ def issue_deferred_param_updates(optimizers: List[Any]) -> None:
     """Queue the deferred param updates of ``optimizers`` for the side stream.
 
     Called at the start of the forward, after the grad buffers were zeroed and the other params
-    were staged. The updates run in the forward's layer order (block 0 first, dense before expert
-    on ties); each is issued by its bucket group's param all-gather, which waits on the event
-    recorded after it.
+    were staged. The updates run in the order the forward first requests their bucket groups'
+    param all-gathers; each is issued by its bucket group's param all-gather, which waits on the
+    event recorded after it.
     """
     pending = [
         (update.entry.forward_block, index, optimizer, update)
@@ -3969,6 +3973,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 )
                 self._param_update_plan = False
                 return None
+        # Without param-gather pre-hooks (the first iteration) nothing would wait on the update,
+        # and the plan's order (first_param_sync_rank) is recorded by the first forward with them.
+        if not all(chunk.remove_forward_pre_hook_handles for chunk in self.model_chunks):
+            return None
         if (
             self._param_update_plan is None
             or self._param_update_plan.signature != self._param_update_signature()
@@ -3978,9 +3986,6 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self._param_update_plan = self._build_param_update_plan()
             if not self._param_update_plan:
                 return None
-        # Without param-gather pre-hooks (the first iteration) nothing would wait on the update.
-        if not all(chunk.remove_forward_pre_hook_handles for chunk in self.model_chunks):
-            return None
         return self._param_update_plan
 
     def _param_update_signature(self) -> Tuple:
@@ -4006,7 +4011,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         return tuple(signature)
 
     def _build_param_update_plan(self):
-        """Group the main params by DDP bucket group, in forward order, and build every launch,
+        """Group the main params by DDP bucket group, in the order the forward first requests
+        their param all-gathers (first_param_sync_rank), and build every launch,
         list and event of their updates. None until the optimizer states exist; False when the
         CuTe DSL Adam kernel does not cover them, or a param is clipped by a separate grad norm."""
         optimizer = self.optimizer
@@ -4064,11 +4070,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 )
                 entry.serial |= not self._grad_kept_for_deferred_update(model_param, bucket)
 
-        plan = sorted(entries.values(), key=lambda entry: entry.forward_block)
-        for entry in plan:
+        for entry in entries.values():
             entry.serial |= entry.forward_block < _SERIAL_FORWARD_BLOCKS or not all(
                 self._param_buffer_staging_is_bucket_local(bucket) for bucket in entry.buckets
             )
+            first_use = getattr(entry.bucket_group, 'first_param_sync_rank', None)
+            entry.forward_block = _LAST_FORWARD_BLOCK if first_use is None else first_use
+        plan = sorted(entries.values(), key=lambda entry: entry.forward_block)
 
         # A share casts the bf16 grads of each of its buckets with one copy of the range they
         # span in the grad buffer (this rank's shard, padding included) into its FP32 cast
@@ -4181,8 +4189,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             logging.WARNING,
             f"--overlap-param-update-with-forward: deferring the update of {len(deferred)} of "
             f"{len(plan)} bucket groups ({numel(deferred)} of {numel(plan)} main-param "
-            f"elements) into the next forward; forward blocks of the deferred groups: "
-            f"{[entry.forward_block for entry in deferred]}"
+            f"elements) into the next forward; first param all-gather request order of the "
+            f"deferred groups: {[entry.forward_block for entry in deferred]}"
             + (
                 ""
                 if deferred
