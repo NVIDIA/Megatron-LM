@@ -138,15 +138,135 @@ differs from the ordinary decoder: its body receives `2*h`, and its output is
 mixed with `h`. One-loop adaptation training is therefore expected after
 conversion.
 
+## Loop-conditioned modulation
+
+Choose `loop_conditioned_adaptive_delta_hybrid_stack_spec` for the
+adaptive-delta gate together with ELR §3.3 conditioning. The GDP variant is
+`loop_conditioned_adaptive_delta_gated_delta_product_stack_spec`, with GDP in
+the `M` slot. Matching `_inference_stack_spec` variants support full-sequence,
+uncached evaluation with the inference-optimized implementation.
+
+```bash
+--spec megatron.core.models.hybrid.hybrid_layer_specs loop_conditioned_adaptive_delta_hybrid_stack_spec
+--hybrid-layer-pattern 'G-:G-*G-:G-'
+--n-loops-distribution '1:1,2:1,4:1'
+--loop-conditioning-dim 256
+--loop-conditioning-rank 256
+--loop-conditioning-embedding-max-period 100
+```
+
+### Encode progress and budget
+
+For a region running `k` passes, pass `i` (counting from 1) has progress `i / k`
+and normalized budget `k / K`. By default, `K` is the largest count in
+`--n-loops-distribution`, or `1` if the distribution is omitted. For example,
+with `--n-loops-distribution '1:1,2:1,4:1'`, pass 2 of a four-pass run has
+progress `0.5` and budget `1`. Use `--loop-conditioning-max-loops` to override
+`K`. It is a fixed reference scale, not a depth limit. Checkpoints store and
+validate the resolved value. When changing the distribution on resume, keep `K`
+fixed by passing it explicitly or using `--use-checkpoint-args`.
+
+`encode(value)` uses a DiT-style scalar embedding. For `half =
+loop_conditioning_dim / 2` and frequency index `j` from `0` through `half - 1`,
+the angle is `value * max_period^(1 - j / half)` in radians. The encoding
+concatenates the cosines of all angles, then their sines.
+`--loop-conditioning-embedding-max-period` sets `max_period` (default `100`),
+the angle scale and base of the geometric frequency spacing. Keep it fixed when
+resuming a conditioned checkpoint; changing it changes the inputs to the trained
+encoder.
+
+The supplied loop-conditioned specs use one two-layer MLP per decoder stack. It
+produces a conditioning vector for each pass index, reused across all recurrent
+regions. The suffix uses the final pass's vector.
+
+In the pseudocode, `condition_encoder` is this MLP, and `concat` joins the two
+encodings:
+
+```text
+condition = condition_encoder(concat(encode(i / k), encode(k / K)))
+```
+
+### Modulate each residual branch
+
+`hidden` is the input to a residual branch. `normalize` is the backbone's input
+normalization, and `branch` is the attention, MLP, MoE, or Mamba/GDP computation
+including its output bias. Each branch owns four learned linear maps of
+`condition`: `input_scale`, `input_shift`, `correction_gate`, and
+`output_scale`. The `down` projection maps from hidden width to
+`loop_conditioning_rank`, and `up` maps back. The same maps and projections are
+reused on every pass through that layer. Here `*` is elementwise multiplication.
+
+```text
+normalized = normalize(hidden)
+modulated = (1 + input_scale(condition)) * normalized + input_shift(condition)
+correction = up(correction_gate(condition) * down(modulated))
+branch_output = branch(modulated + correction)
+output = hidden + (1 + output_scale(condition)) * branch_output
+```
+
+The supplied recipes separate fused normalization/projection modules to expose
+the normalized input. The final stack norm and vocabulary projection are
+unchanged.
+
+### Update the recurrent state
+
+`region_input` is the original input to this region and stays fixed across its
+passes. Each region owns four more learned linear maps of `condition`:
+`entry_scale`, `entry_shift`, `reinjection`, and `exit_scale`. `rms_norm`
+applies root-mean-square normalization at the region entry, separately from the
+layer norms above. `body` runs the region's layers with the same `condition` and
+returns the candidate state. `adaptive_delta_rate` is the sigmoid-times-softplus
+calculation for `beta` in [Adaptive-delta gate](#adaptive-delta-gate). It sees
+the original sum `combined`, not the modulated `body_input`.
+
+```text
+state = region_input
+for i in 1..k:
+    condition = condition_encoder(concat(encode(i / k), encode(k / K)))
+    combined = state + region_input
+    if i == 1:
+        body_input = combined
+        exit_offset = 1
+    else:
+        body_input = (1 + entry_scale(condition)) * rms_norm(combined)
+        body_input += entry_shift(condition) + reinjection(condition) * region_input
+        exit_offset = 0
+
+    candidate = body(body_input, condition)
+    beta = adaptive_delta_rate(combined)
+    update_rate = (exit_offset + exit_scale(condition)) * beta
+    state = state + update_rate * (candidate - state)
+```
+
+The prefix and MTP layers are unconditioned.
+
+All modulation heads start at zero; the encoder and low-rank bases start with
+random weights. Consequently, the first pass reproduces the gate-only update,
+and later passes have zero exit factors. With dropout disabled, this initially
+reproduces the adapted one-loop function at every requested depth in exact
+arithmetic. Floating-point kernel changes can introduce rounding differences.
+Backpropagation includes every pass; later exit heads can learn immediately, and
+zero-gradient paths keep all conditioning parameters participating even at one
+loop. Conditioning tensors are call-local, not cached module state.
+
+Conditioning parameters are replicated across tensor-parallel ranks. Like
+Megatron's duplicated linear layers, CUDA initialization uses a shared RNG
+stream; CPU initialization uses the standard shared CPU seed. No parameter
+broadcast is needed. With sequence parallelism, the existing
+replicated-parameter gradient reduction applies. Frequencies remain FP32 under
+the standard Float16Module wrapper. At hidden width 3072, conditioning
+dimension/rank 256, one recurrent region, and 24 recurrent plus 14 output
+layers, conditioning adds 155,627,520 parameters.
+
 ## Restarting with a different policy
 
 Recurrence changes the execution schedule, not module registration. Each
 physical layer remains registered exactly once under `decoder.layers.<index>`.
-Ordinary and distributed state dictionaries have the same layer keys and
-tensor shapes as the corresponding pattern without colons. A non-recurrent
-checkpoint can therefore seed ordinary, ungated recurrent training without
-converting its weights or optimizer layout. Adding the optional adaptive-delta
-gate introduces new parameters and uses the explicit import procedure below.
+Without conditioning, backbone layer keys and tensor shapes match the
+corresponding pattern without colons. A non-recurrent checkpoint can therefore
+seed ordinary, ungated recurrent training without converting weights or
+optimizer layout. Adding gates or conditioning introduces new parameters and
+requires an explicit import.
 
 Specify the desired distribution on **every restart**, including when using
 `--use-checkpoint-args`. The distribution is a runtime policy, not a model
@@ -215,6 +335,62 @@ Distributed callers must first validate source keys with
 `initialize_recurrence_gates=True` when constructing the target sharded model
 state. Never use that metadata when saving.
 
+### Importing a gate-only checkpoint into a conditioned model
+
+Select the matching conditioned recipe and initialize only the new conditioning
+modules:
+
+```bash
+--load /path/to/gated-warmup/checkpoints
+--use-checkpoint-args
+--spec megatron.core.models.hybrid.hybrid_layer_specs loop_conditioned_adaptive_delta_hybrid_stack_spec
+--hybrid-layer-pattern 'G-:G-*G-:G-'
+--n-loops-distribution '1:1,2:1,4:1'
+--loop-conditioning-dim 256
+--loop-conditioning-rank 256
+--loop-conditioning-embedding-max-period 100
+--init-loop-conditioning
+--finetune
+--save /path/to/conditioned/checkpoints
+```
+
+Persistent `torch` and `torch_dist` imports load the backbone and learned gates
+strictly. The ordinary importer remaps fused normalization weights into their
+separate modules; distributed tensor storage keys stay compatible. New norm
+auxiliary state is initialized, not backbone weights. Missing or incompatible
+backbone/gate tensors remain errors. With `--use-checkpoint-args`, the
+explicitly selected conditioned spec and conditioning settings take precedence
+for this import.
+
+Adding conditioning changes parameter registration and optimizer layout. The
+same fresh-optimizer requirements, scheduler/progress caveats, and restrictions
+on constant-structure/main-parameter imports as the gate import apply. Use
+`--finetune` or `--no-load-optim`. A checkpoint that already contains
+conditioning rejects `--init-loop-conditioning`, protecting learned parameters
+from reinitialization.
+
+You can also import an ordinary, non-recurrent HybridModel checkpoint directly
+into a conditioned recurrent model. Keep the physical layer order, add `:`
+boundaries, and use the conditioned spec with both `--init-recurrence-gates` and
+`--init-loop-conditioning` and a fresh optimizer. This lets you train both
+components without a separate gate-only run. Zero-initialized conditioning
+preserves the new gated one-pass function at every depth initially, not the
+ungated checkpoint's function. If you want an adapted one-pass baseline before
+training at mixed depths, train the gate alone first and then add conditioning.
+
+After saving, remove initialization flags and resume normally, preserving both
+gates and conditioning optimizer state. With `--use-checkpoint-args`, normal
+resume restores conditioning dimension, rank, reference budget, and embedding
+max period. A conditioned checkpoint cannot be silently loaded into an
+unconditioned recipe.
+
+Direct Core callers can apply `initialize_loop_conditioning_state(model, state)`
+from `megatron.core.models.hybrid.loop_conditioning` before a strict ordinary
+load and construct a fresh optimizer. Distributed callers first validate source
+keys with `validate_unconditioned_checkpoint_keys`, then construct the target
+state with load-only metadata `initialize_loop_conditioning=True`. Never use
+this metadata when saving.
+
 ## Initial scope
 
 The implementation supports multiple recurrent regions of different lengths with
@@ -240,7 +416,9 @@ wrong graph:
   state per logical loop, which is not implemented. Full-sequence evaluation
   without an inference context is supported.
 
-MTP patterns after `/` retain their existing semantics and are not repeated. Unmarked HybridModel configurations retain their existing
+Conditioned recipes additionally reject fused residual updates and
+cross-attention. MTP patterns after `/` retain their existing semantics and are
+not repeated. Unmarked HybridModel configurations retain their existing
 behavior. Throughput estimates based on unique layer counts do not include
 recurrent execution work.
 
@@ -250,8 +428,13 @@ recurrent execution work.
 uv run python -m torch.distributed.run --standalone --nproc-per-node 1 -m pytest -q \
   tests/unit_tests/models/hybrid/test_recurrence.py \
   tests/unit_tests/models/hybrid/test_recurrence_gate.py \
+  tests/unit_tests/models/hybrid/test_loop_conditioning.py \
   tests/unit_tests/ssm/test_hybrid_layer_allocation.py
 ```
+
+GDP backward kernels may require executable temporary storage for JIT
+compilation. If `/tmp` is mounted `noexec`, set `TMPDIR` to an executable
+scratch directory.
 
 Tests cover parsing, distribution validation, stateless step replay without
 changing global RNG state or using collectives, CLI-to-builder and training-step
@@ -276,3 +459,10 @@ and FP32 parameter retention. They cover explicit ordinary/distributed ungated
 imports, strict failure cases, ordinary optimizer continuation after a gated save,
 and both training checkpoint-loader formats. The existing ungated unroll tests
 are retained unchanged.
+
+Conditioning tests check the embedding/entry/exit/branch
+equations and gradients, zero-head imports at multiple depths, independent
+per-pass model copies, interleaved forward graphs, scope cleanup after
+exceptions, DDP accumulation, GDP and MoE backward participation,
+ordinary/distributed imports and resumes, optimizer continuation,
+reference-budget validation, and the Koi parameter count.

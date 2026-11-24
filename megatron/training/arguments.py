@@ -34,6 +34,7 @@ from megatron.training import global_vars
 from megatron.training.argument_utils import (  # noqa: F401 # pylint: disable=unused-import
     ArgumentGroupFactory,
     _default_config_from_args,
+    _loop_conditioning_config_from_args,
     _wide_residual_config_from_args,
     checkpoint_config_from_args,
     core_transformer_config_from_args,
@@ -823,13 +824,16 @@ def validate_args(args, defaults={}):
         if args.use_torch_fsdp2 or args.use_megatron_fsdp:
             raise ValueError("Hybrid recurrence does not yet support FSDP; use Megatron DDP")
 
-    if getattr(args, "init_recurrence_gates", False):
-        if not (args.load or args.pretrained_checkpoint):
-            raise ValueError("--init-recurrence-gates requires --load or --pretrained-checkpoint")
-        if not (args.finetune or args.no_load_optim):
-            raise ValueError("--init-recurrence-gates requires --finetune or --no-load-optim")
-        if not parse_hybrid_pattern(args.hybrid_layer_pattern).recurrent_layer_ranges:
-            raise ValueError("--init-recurrence-gates requires ':' recurrence boundaries")
+    _loop_conditioning_config_from_args(args, None)
+    for flag in ("init_recurrence_gates", "init_loop_conditioning"):
+        if getattr(args, flag, False):
+            option = "--" + flag.replace("_", "-")
+            if not (args.load or args.pretrained_checkpoint):
+                raise ValueError(f"{option} requires --load or --pretrained-checkpoint")
+            if not (args.finetune or args.no_load_optim):
+                raise ValueError(f"{option} requires --finetune or --no-load-optim")
+            if not parse_hybrid_pattern(args.hybrid_layer_pattern).recurrent_layer_ranges:
+                raise ValueError(f"{option} requires ':' recurrence boundaries")
 
     # === End of hybrid layer pattern: deprecation handling and validation ===
 
@@ -3567,6 +3571,18 @@ def _add_experimental_args(parser):
                        help="Loop count for whenever the model is in eval mode (e.g., inference "
                        "and evaluation). Defaults to the largest training-distribution count from "
                        "`--n-loops-distribution` when omitted.")
+    group.add_argument("--loop-conditioning-dim", type=int, default=256,
+                       help="Even conditioning/embedding width for a loop-conditioned spec.")
+    group.add_argument("--loop-conditioning-rank", type=int, default=256,
+                       help="Low-rank input-correction dimension for a loop-conditioned spec.")
+    group.add_argument("--loop-conditioning-max-loops", type=int, default=None,
+                       help="Fixed reference budget K in k/K. Defaults to the largest count in "
+                       "--n-loops-distribution (1 if omitted). Does not limit execution depth.")
+    group.add_argument("--loop-conditioning-embedding-max-period", type=float, default=100.0,
+                       help="Base and angle scale for the sinusoidal progress/budget embedding.")
+    group.add_argument("--init-loop-conditioning", action="store_true",
+                       help="Import a checkpoint without loop-conditioning parameters into a "
+                       "conditioned spec; requires --finetune or --no-load-optim.")
     group.add_argument("--init-recurrence-gates", action="store_true",
                        help="Import an ungated checkpoint into an adaptive-delta gated spec. "
                        "Initializes only the new gate parameters; requires --finetune or "

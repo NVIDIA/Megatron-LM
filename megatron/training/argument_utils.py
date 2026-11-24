@@ -718,6 +718,29 @@ def _hybrid_inference_stack_spec(spec: list[str], wide_residual: bool) -> Module
     return None
 
 
+def _loop_conditioning_config_from_args(args, stack_spec):
+    """Resolve scalar conditioning settings for a static stack recipe."""
+    from megatron.core.models.hybrid.loop_conditioning import LoopConditioningConfig
+
+    defaults = LoopConditioningConfig()
+    enabled = getattr(getattr(stack_spec, "submodules", None), "loop_conditioning", None) is not None
+    max_loops = getattr(args, "loop_conditioning_max_loops", None)
+    if enabled and max_loops is None:
+        from megatron.training.recurrence import LoopDistribution
+
+        policy = LoopDistribution.from_string(getattr(args, "n_loops_distribution", None))
+        max_loops = max(policy.counts)
+    config = LoopConditioningConfig(
+        conditioning_dim=getattr(args, "loop_conditioning_dim", defaults.conditioning_dim),
+        rank=getattr(args, "loop_conditioning_rank", defaults.rank),
+        max_loops=defaults.max_loops if max_loops is None else max_loops,
+        embedding_max_period=getattr(
+            args, "loop_conditioning_embedding_max_period", defaults.embedding_max_period
+        ),
+    )
+    return config if enabled or config != defaults else None
+
+
 def hybrid_config_from_args(
     args: Namespace,
     config: TransformerConfig | None = None,
@@ -773,6 +796,9 @@ def hybrid_config_from_args(
     kwargs["n_loops_distribution"] = getattr(args, "n_loops_distribution", None)
     kwargs["inference_n_loops"] = getattr(args, "inference_n_loops", None)
     kwargs["resample_loops_per_microbatch"] = getattr(args, "resample_loops_per_microbatch", False)
+    kwargs["loop_conditioning_config"] = _loop_conditioning_config_from_args(
+        args, kwargs.get("hybrid_stack_spec")
+    )
     kwargs["position_embedding_type"] = args.position_embedding_type
     kwargs["rotary_percent"] = args.rotary_percent
     kwargs["rotary_base"] = args.rotary_base
