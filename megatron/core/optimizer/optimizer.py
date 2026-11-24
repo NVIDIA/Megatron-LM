@@ -1042,7 +1042,7 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
                 barrier=self.config.barrier_with_L1_time
             )
         if not self.is_stub_optimizer:
-            self.optimizer.step()
+            self._step_inner_optimizer()
         if timers is not None:
             timers('optimizer-inner-step').stop()
 
@@ -1073,6 +1073,10 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
             timers('optimizer-copy-main-to-model-params').stop()
 
         return True
+
+    def _step_inner_optimizer(self) -> None:
+        """Update the main params with the wrapped optimizer."""
+        self.optimizer.step()
 
     def _post_optimizer_step(self) -> None:
         """Apply transforms to updated main parameters before staging model copies."""
@@ -2045,6 +2049,10 @@ class ChainedOptimizer(MegatronOptimizer):
     @torch.no_grad()
     def prepare_model_params_for_param_sync(self) -> None:
         """Stage params once per DDP model chunk before explicit param sync."""
+        for optimizer in self.chained_optimizers:
+            flush = getattr(optimizer, 'flush_deferred_param_updates', None)
+            if flush is not None:
+                flush()
         use_reused_grad_buffer = (
             self.config.reuse_grad_buf_for_mxfp8_param_ag and self.config.overlap_param_gather
         )

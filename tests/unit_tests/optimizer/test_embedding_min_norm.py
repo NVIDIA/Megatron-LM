@@ -223,7 +223,7 @@ def test_post_optimizer_transform_runs_before_model_copy():
     optimizer = SimpleNamespace(
         config=SimpleNamespace(timers=None, reuse_grad_buf_for_mxfp8_param_ag=False),
         is_stub_optimizer=False,
-        optimizer=SimpleNamespace(step=lambda: events.append("inner-step")),
+        _step_inner_optimizer=lambda: events.append("inner-step"),
         _post_optimizer_step=lambda: events.append("post-step"),
         _copy_main_params_to_model_params=lambda: events.append("model-copy"),
     )
@@ -249,7 +249,7 @@ def test_post_optimizer_transform_precedes_mxfp8_staging(overlap_param_gather, e
             overlap_param_gather=overlap_param_gather,
         ),
         is_stub_optimizer=False,
-        optimizer=SimpleNamespace(step=lambda: events.append("inner-step")),
+        _step_inner_optimizer=lambda: events.append("inner-step"),
         _post_optimizer_step=lambda: events.append("post-step"),
         _copy_main_params_to_param_buffer=lambda: events.append("param-buffer-copy"),
     )
@@ -263,7 +263,7 @@ def test_stub_optimizer_does_not_run_post_optimizer_transform():
     optimizer = SimpleNamespace(
         config=SimpleNamespace(timers=None, reuse_grad_buf_for_mxfp8_param_ag=False),
         is_stub_optimizer=True,
-        optimizer=SimpleNamespace(step=lambda: events.append("inner-step")),
+        _step_inner_optimizer=lambda: events.append("inner-step"),
         _post_optimizer_step=lambda: events.append("post-step"),
         _copy_main_params_to_model_params=lambda: events.append("model-copy"),
     )

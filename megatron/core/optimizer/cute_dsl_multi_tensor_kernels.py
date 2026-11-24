@@ -581,6 +581,25 @@ def _evict(key: tuple, entry_ref: weakref.ref) -> Callable:
     return cb
 
 
+def _host_table(first: list[torch.Tensor], lists: int) -> tuple[np.ndarray, int]:
+    """A ``lists``-list table for tensors shaped like ``first``, addresses still zero.
+
+    Returns the host table (``lists`` address rows, the numels, then the chunk map) and its
+    chunk count.
+    """
+    n = len(first)
+    numel = np.array([t.numel() for t in first], dtype=np.int64)
+    chunks = (numel + CHUNK - 1) // CHUNK
+    num_chunks = int(chunks.sum())
+    h = np.zeros((lists + 1) * n + num_chunks, dtype=np.int64)
+    h[lists * n : (lists + 1) * n] = numel
+    starts = np.cumsum(chunks) - chunks
+    tensor_of_chunk = np.repeat(np.arange(n, dtype=np.int64), chunks)
+    local = np.arange(num_chunks, dtype=np.int64) - np.repeat(starts, chunks)
+    h[(lists + 1) * n :] = (tensor_of_chunk << 32) | local
+    return h, num_chunks
+
+
 def _build(key, tensor_lists, fixed: int, dev: torch.device) -> _Table | None:
     first = tensor_lists[0]
     n = len(first)
@@ -588,17 +607,9 @@ def _build(key, tensor_lists, fixed: int, dev: torch.device) -> _Table | None:
     fixed_lists = tensor_lists[lists - fixed :]
     if not all(_f32(lst) for lst in fixed_lists):
         return None
-    numel = np.array([t.numel() for t in first], dtype=np.int64)
-    chunks = (numel + CHUNK - 1) // CHUNK
-    num_chunks = int(chunks.sum())
-    h = np.zeros((lists + 1) * n + num_chunks, dtype=np.int64)
+    h, num_chunks = _host_table(first, lists)
     for d in range(lists - fixed, lists):
         h[d * n : (d + 1) * n] = [t.data_ptr() for t in tensor_lists[d]]
-    h[lists * n : (lists + 1) * n] = numel
-    starts = np.cumsum(chunks) - chunks
-    tensor_of_chunk = np.repeat(np.arange(n, dtype=np.int64), chunks)
-    local = np.arange(num_chunks, dtype=np.int64) - np.repeat(starts, chunks)
-    h[(lists + 1) * n :] = (tensor_of_chunk << 32) | local
     e = _Table()
     e.meta = torch.from_numpy(h).to(dev)
     e.num_tensors = n
@@ -782,6 +793,15 @@ _LIB.impl("l2norm_table", _l2norm_table_meta, "Meta")
 _LIB.impl("count_zeros_table", _count_zeros_table_cuda, "CUDA")
 
 
+def _adam_scalars(beta1, beta2, step, bias_correction) -> tuple[float, float, float, float]:
+    """The betas and bias corrections as the kernel takes them (fp32-rounded, like TE)."""
+    b1 = float(np.float32(beta1))
+    b2 = float(np.float32(beta2))
+    bc1 = float(np.float32(1.0 - b1**step)) if bias_correction else 1.0
+    bc2 = float(np.float32(1.0 - b2**step)) if bias_correction else 1.0
+    return b1, b2, bc1, bc2
+
+
 def multi_tensor_adam(g, p, m, v, lr, beta1, beta2, eps, step, mode, bias_correction, weight_decay):
     """TE ``multi_tensor_adam`` over fp32 lists in one launch; False if not covered."""
     if mode != 1:
@@ -790,14 +810,71 @@ def multi_tensor_adam(g, p, m, v, lr, beta1, beta2, eps, step, mode, bias_correc
     if tab is None:
         return False
     meta, nt, nc, vec, stream = tab
-    b1 = float(np.float32(beta1))
-    b2 = float(np.float32(beta2))
-    bc1 = float(np.float32(1.0 - b1**step)) if bias_correction else 1.0
-    bc2 = float(np.float32(1.0 - b2**step)) if bias_correction else 1.0
+    b1, b2, bc1, bc2 = _adam_scalars(beta1, beta2, step, bias_correction)
     torch.ops.megatron_multi_tensor.adam_table(
         meta, _workspace(meta.device, stream), nt, nc, vec, lr, b1, b2, bc1, bc2, eps, weight_decay
     )
     return True
+
+
+class PreparedAdam:
+    """``multi_tensor_adam`` (AdamW mode) over tensor lists whose table is built once.
+
+    The param, exp_avg and exp_avg_sq addresses are written when it is built; the grad
+    addresses when it is built and again on every ``set_grads``. A call is then one launch,
+    with no host-side table work: the caller keeps every tensor alive, in place, for as long
+    as it calls it, and calls ``set_grads`` whenever a grad moves.
+    """
+
+    __slots__ = ("meta", "num_tensors", "num_chunks", "fixed_aligned", "vec")
+
+    def __init__(self, g, p, m, v):
+        n = len(g)
+        h, self.num_chunks = _host_table(g, 4)
+        for d, lst in enumerate((g, p, m, v)):
+            h[d * n : (d + 1) * n] = [t.data_ptr() for t in lst]
+        self.meta = torch.from_numpy(h).to(g[0].device)
+        self.num_tensors = n
+        self.fixed_aligned = not np.any(h[n : 4 * n] % 16)
+        self.vec = 4 if self.fixed_aligned and not np.any(h[:n] % 16) else 1
+
+    def set_grads(self, ptrs: np.ndarray) -> None:
+        """Rewrite the grad addresses (int64, one per tensor), ordered on the current stream."""
+        host = torch.from_numpy(np.ascontiguousarray(ptrs, dtype=np.int64)).pin_memory()
+        self.meta[: self.num_tensors].copy_(host, non_blocking=True)
+        self.vec = 4 if self.fixed_aligned and not np.any(ptrs % 16) else 1
+
+    def __call__(self, lr, beta1, beta2, eps, step, bias_correction, weight_decay) -> None:
+        """One Adam launch on the current stream, with ``multi_tensor_adam``'s scalars."""
+        b1, b2, bc1, bc2 = _adam_scalars(beta1, beta2, step, bias_correction)
+        stream = torch.cuda.current_stream(self.meta.device).cuda_stream
+        torch.ops.megatron_multi_tensor.adam_table(
+            self.meta,
+            _workspace(self.meta.device, stream),
+            self.num_tensors,
+            self.num_chunks,
+            self.vec,
+            lr,
+            b1,
+            b2,
+            bc1,
+            bc2,
+            eps,
+            weight_decay,
+        )
+
+
+def prepare_adam(g, p, m, v) -> PreparedAdam | None:
+    """A ``PreparedAdam`` over fp32 lists of equal length on one CUDA device; None otherwise."""
+    lists = (g, p, m, v)
+    n = len(g)
+    if not n or g[0].device.type != "cuda":
+        return None
+    dev = g[0].device
+    for lst in lists:
+        if len(lst) != n or not _f32(lst) or any(t.device != dev for t in lst):
+            return None
+    return PreparedAdam(g, p, m, v)
 
 
 def multi_tensor_l2norm(x, noop):

@@ -85,7 +85,10 @@ from megatron.core.optimizer import (
     get_mup_config_overrides,
     get_standard_config_overrides,
 )
-from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.distrib_optimizer import (
+    DistributedOptimizer,
+    issue_deferred_param_updates,
+)
 from megatron.core.optimizer.layer_wise_optimizer import (
     LayerWiseDistributedOptimizer,
     tag_params_for_buffer_routing,
@@ -3195,8 +3198,19 @@ def train_step(
             forward_pre_hook_enabled = len(model[0].remove_forward_pre_hook_handles) > 0
             full_cg_captured = FullCudaGraphWrapper.cuda_graph.get("training") is not None
             if forward_pre_hook_enabled or full_cg_captured:
+                if full_cg_captured:
+                    # A replayed graph runs no param-gather hook that could issue deferred
+                    # param updates: complete them before staging.
+                    for optim_instance in mxfp8_overlap_optimizers:
+                        optim_instance.flush_deferred_param_updates()
                 for optim_instance in mxfp8_overlap_optimizers:
                     optim_instance._copy_main_params_to_param_buffer()
+                # The previous step's deferred param updates run on a side stream; each bucket
+                # group's param all-gather waits on its update.
+                issue_deferred_param_updates(mxfp8_overlap_optimizers)
+            else:
+                for optim_instance in mxfp8_overlap_optimizers:
+                    optim_instance.flush_deferred_param_updates()
 
         if getattr(config, "sequence_packing_scheduler", None) is not None:
             if not has_wrapped_data_iterator:
@@ -3331,6 +3345,20 @@ def train_step(
             iteration=iteration,
             pg_collection=metric_pg_collection,
         )
+
+    # The params norm of the previous iteration, whose deferred updates this forward applied.
+    compute_params_norm = _deferred_params_norm.pop('compute', None)
+    if compute_params_norm is not None:
+        for optim_instance in getattr(optimizer, 'chained_optimizers', [optimizer]):
+            if isinstance(optim_instance, DistributedOptimizer):
+                optim_instance.flush_deferred_param_updates()
+        squared_norm = compute_params_norm()
+        _deferred_params_norm['squared'] = torch.empty(
+            squared_norm.shape, dtype=squared_norm.dtype, pin_memory=True
+        )
+        _deferred_params_norm['squared'].copy_(squared_norm, non_blocking=True)
+        _deferred_params_norm['copied'] = torch.cuda.Event()
+        _deferred_params_norm['copied'].record()
 
     # Update parameters.
 
@@ -3959,6 +3987,21 @@ def training_log(
         timers.log(timers_to_log, normalizer=cfg.logger.log_interval, reset=should_reset)
 
     return report_memory_flag
+
+
+# --log-params-norm with deferred param updates (DistributedOptimizer): 'compute' is set at the
+# log point of an iteration whose updates are deferred and run by the next train_step after its
+# forward; that step leaves the squared norm in pinned memory under 'squared' for the next log
+# point, with the event that completes its device-to-host copy under 'copied'.
+_deferred_params_norm = {}
+
+
+def _optimizer_defers_param_updates(optimizer) -> bool:
+    """Whether the last optimizer step left param updates for the next forward."""
+    return any(
+        getattr(optim_instance, '_pending_param_updates', None)
+        for optim_instance in getattr(optimizer, 'chained_optimizers', [optimizer])
+    )
 
 
 def _should_compute_params_norm(args, iteration, is_first_iteration):
@@ -5228,7 +5271,23 @@ def train(
                 # (~1.5s cold on the first iteration, ~10ms steady). Kept as a real
                 # cost span (it stalls the critical path), unlike passive monitors.
                 with _otel_managed_span('step', 'megatron.train.params_norm', is_goodput_span=True):
-                    params_norm = calc_params_l2_norm(model, pg_collection=pg_collection)
+                    if _optimizer_defers_param_updates(optimizer):
+                        # This iteration's updates run in the next forward: its norm is taken
+                        # there and printed at the next log point; print the previous one now.
+                        squared_norm = _deferred_params_norm.pop('squared', None)
+                        if squared_norm is not None:
+                            _deferred_params_norm.pop('copied').synchronize()
+                        params_norm = (
+                            None if squared_norm is None else squared_norm.item() ** 0.5
+                        )
+                        _deferred_params_norm['compute'] = functools.partial(
+                            calc_params_l2_norm,
+                            model,
+                            pg_collection=pg_collection,
+                            return_squared_tensor=True,
+                        )
+                    else:
+                        params_norm = calc_params_l2_norm(model, pg_collection=pg_collection)
             if optimizer is not None:
                 learning_rate = get_canonical_lr_for_logging(optimizer.param_groups)
             else:

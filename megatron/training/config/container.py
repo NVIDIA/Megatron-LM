@@ -515,6 +515,7 @@ class PretrainConfigContainer(ConfigContainerBase):
             moe_single_grouped_weight=transformer.moe_single_grouped_weight,
             virtual_pipeline_model_parallel_size=transformer.virtual_pipeline_model_parallel_size,
         )
+        self._validate_optimizer_step_flags(optimizer)
         self.scheduler.validate_run(
             train_iters=self.train.train_iters,
             train_samples=self.train.train_samples,
@@ -522,6 +523,34 @@ class PretrainConfigContainer(ConfigContainerBase):
             weight_decay=self.optimizer.weight_decay,
         )
         self._validate_data_section()
+
+    def _validate_optimizer_step_flags(self, optimizer: OptimizerConfig) -> None:
+        """Check the optimizer-step flags' requirements that span sections.
+
+        Args:
+            optimizer: The optimizer config with the model's precision.
+
+        Raises:
+            ValueError: naming the flag and every requirement it misses.
+        """
+        transformer = self.model.transformer
+        requirements = {
+            "--overlap-param-update-with-forward": (
+                optimizer.overlap_param_update_with_forward,
+                (
+                    ("no --use-megatron-fsdp", not self.ddp.use_megatron_fsdp),
+                    ("bf16 grads (--grad-reduce-in-bf16)", not self.ddp.grad_reduce_in_fp32),
+                    (
+                        "no --cuda-graph-impl full_iteration",
+                        transformer.cuda_graph_impl != "full_iteration",
+                    ),
+                ),
+            )
+        }
+        for flag, (enabled, conditions) in requirements.items():
+            unmet = [requirement for requirement, met in conditions if not met]
+            if enabled and unmet:
+                raise ValueError(f"{flag} requires " + ", ".join(unmet))
 
     def _validate_distillation(self) -> None:
         """Check distillation against the student model and training settings.

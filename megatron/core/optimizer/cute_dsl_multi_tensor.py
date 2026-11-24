@@ -103,6 +103,31 @@ def adam_impl(te_adam: Callable) -> Callable:
     return multi_tensor_adam
 
 
+def prepare_adam(
+    grads: List[torch.Tensor],
+    params: List[torch.Tensor],
+    exp_avgs: List[torch.Tensor],
+    exp_avg_sqs: List[torch.Tensor],
+) -> Optional[Callable]:
+    """Build an AdamW launch over these lists whose tensor table is uploaded once.
+
+    Args:
+        grads: fp32 grads; ``set_grads(addresses)`` on the result re-points them.
+        params: fp32 params, updated in place.
+        exp_avgs: fp32 first moments.
+        exp_avg_sqs: fp32 second moments.
+
+    Returns:
+        A callable taking ``multi_tensor_adam``'s ``(lr, beta1, beta2, eps, step,
+        bias_correction, weight_decay)`` that issues one launch on the current stream, or None
+        when the kernels are not enabled or do not cover the lists. Every tensor must stay
+        alive and in place while the callable is used.
+    """
+    if _kernels is None:
+        return None
+    return _kernels.prepare_adam(grads, params, exp_avgs, exp_avg_sqs)
+
+
 def l2norm_impl(te_l2norm: Callable) -> Callable:
     """Return a drop-in for ``multi_tensor_l2norm`` (TE, Apex or the local fallback).
 
