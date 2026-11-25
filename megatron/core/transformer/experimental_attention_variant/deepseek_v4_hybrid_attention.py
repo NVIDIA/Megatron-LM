@@ -714,20 +714,29 @@ class DSv4HybridAttention(Attention):
                 core_attn_out = torch.cat([content_part, rot_part], dim=-1)
             core_attn_out = core_attn_out.view(seq_len, core_attn_out.size(1), -1)
 
-        # Grouped output
-        core_attn_out = core_attn_out.view(
-            core_attn_out.size(0), core_attn_out.size(1), self.output_projection_local_groups, -1
-        )
-        core_attn_out = self._apply_linear_o_group_proj(core_attn_out)
-        core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
-
         # =================
         # Output. [sq, b, h]
         # =================
+        # The grouped output projection runs inside the attn_proj offload group. It saves its
+        # original input, the core-attention output, for the weight gradient, just as
+        # linear_proj does in standard attention; the group offloads that saved input and
+        # releases the core-attention output with it. Outside every group, the saved input kept
+        # the core-attention output on the GPU until backward despite activation offloading.
         attn_proj_manager = off_interface(self.offload_attn_proj, core_attn_out, "attn_proj")
         with attn_proj_manager as core_attn_out:
-            output, bias = self.linear_proj(core_attn_out)
-        output = attn_proj_manager.group_offload(output, forced_released_tensors=[core_attn_out])
+            # Grouped output
+            linear_proj_input = core_attn_out.view(
+                core_attn_out.size(0),
+                core_attn_out.size(1),
+                self.output_projection_local_groups,
+                -1,
+            )
+            linear_proj_input = self._apply_linear_o_group_proj(linear_proj_input)
+            linear_proj_input = linear_proj_input.reshape(*linear_proj_input.shape[:-2], -1)
+            output, bias = self.linear_proj(linear_proj_input)
+        output = attn_proj_manager.group_offload(
+            output, forced_released_tensors=[core_attn_out, linear_proj_input]
+        )
 
         return output, bias
 

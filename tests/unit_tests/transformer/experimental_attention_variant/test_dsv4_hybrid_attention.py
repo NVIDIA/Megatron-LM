@@ -827,6 +827,74 @@ class TestDSv4HybridAttentionForwardBackward:
             output, bias = attn(hidden_states=hidden, attention_mask=None)
             assert output.shape == (seq_len, batch_size, self.config.hidden_size)
 
+    @pytest.mark.parametrize("layer_number", [1, 2])
+    def test_attention_offloading_releases_grouped_projection_input(self, layer_number):
+        """core_attn + attn_proj offloading releases the grouped output projection's input.
+
+        The grouped output projection saves its original input, the core-attention output,
+        for the weight gradient. Offloading must move that saved input to the host and free
+        it on the device, and must not change outputs or gradients.
+        """
+        from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+            PipelineOffloadManager,
+        )
+
+        seq_len, batch_size = 256, 2
+        offload_config = _make_config(
+            dsa_indexer_loss_coeff=1.0,
+            fine_grained_activation_offloading=True,
+            offload_modules=["core_attn", "attn_proj"],
+            min_offloaded_tensor_size=0,
+        )
+        torch.manual_seed(_SEED)
+        model_parallel_cuda_manual_seed(_SEED)
+        ref_attn = _build_attention(
+            self.config, layer_number=layer_number, pg_collection=self.pg
+        ).cuda()
+        attn = _build_attention(
+            offload_config, layer_number=layer_number, pg_collection=self.pg
+        ).cuda()
+        with torch.no_grad():
+            for param, ref_param in zip(attn.parameters(), ref_attn.parameters(), strict=True):
+                param.copy_(ref_param)
+
+        grouped_projection_inputs = []
+        apply_grouped_projection = attn._apply_linear_o_group_proj
+
+        def record_grouped_projection_input(input_):
+            grouped_projection_inputs.append(input_)
+            return apply_grouped_projection(input_)
+
+        attn._apply_linear_o_group_proj = record_grouped_projection_input
+        hidden = torch.randn(seq_len, batch_size, self.config.hidden_size, dtype=torch.bfloat16)
+        results = []
+        try:
+            for current in (ref_attn, attn):
+                PipelineOffloadManager.reset_instance()
+                if current is attn:
+                    PipelineOffloadManager.get_instance().init_model_chunk_offload_handler(
+                        pp_rank=0, vp_size=1, vp_stage=0, min_offloaded_tensor_size=0
+                    )
+                current.train()
+                inputs = hidden.cuda().requires_grad_(True)
+                output, _ = current(hidden_states=inputs, attention_mask=None)
+                if current is attn:
+                    torch.cuda.synchronize()
+                    assert len(grouped_projection_inputs) == 1
+                    assert grouped_projection_inputs[0].untyped_storage().nbytes() == 0
+                output.float().sum().backward()
+                results.append(
+                    (output.detach(), inputs.grad, [p.grad for p in current.parameters()])
+                )
+        finally:
+            PipelineOffloadManager.reset_instance()
+
+        (ref_output, ref_input_grad, ref_grads), (output, input_grad, grads) = results
+        torch.testing.assert_close(output, ref_output, rtol=0, atol=0)
+        torch.testing.assert_close(input_grad, ref_input_grad, rtol=0, atol=0)
+        for grad, ref_grad in zip(grads, ref_grads, strict=True):
+            torch.testing.assert_close(grad, ref_grad, rtol=0, atol=0)
+
 
 # ===========================================================================
 # get_query_key_value_tensors tests
