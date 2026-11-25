@@ -26,7 +26,10 @@ from megatron.core.models.T5.t5_spec import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.training import get_args, get_timers, pretrain, print_rank_0
-from megatron.training.argument_utils import pretrain_cfg_container_from_args
+from megatron.training.argument_utils import (
+    pretrain_cfg_container_from_args,
+    root_cfg_container_from_args,
+)
 from megatron.training.arguments import parse_and_validate_args
 from megatron.training.global_vars import get_run_config, get_tokenizer, set_run_config
 from megatron.training.losses import build_loss_func, language_model_loss
@@ -287,7 +290,7 @@ if __name__ == "__main__":
 
     model_cfg = model_config_from_args(args, model_config_cls=T5ModelConfig)
     full_config = pretrain_cfg_container_from_args(args, model_cfg)
-    set_run_config(full_config)
+    set_run_config(root_cfg_container_from_args(args, full_config))
     pretrain(
         full_config,
         train_valid_test_datasets_provider,
