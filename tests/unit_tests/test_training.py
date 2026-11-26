@@ -268,6 +268,39 @@ def test_native_builder_uses_dist_and_ddp_configs(monkeypatch, run_config, fsdp2
     assert kwargs["use_megatron_fsdp"] is megatron_fsdp
 
 
+@pytest.mark.parametrize("collection_type", ["single", "multi_module", "none"])
+def test_optimizer_uses_run_process_groups(monkeypatch, run_config, collection_type):
+    pg_collection = None
+    if collection_type == "single":
+        pg_collection = training.ProcessGroupCollection()
+    elif collection_type == "multi_module":
+        pg_collection = training.MultiModuleProcessGroupCollection(
+            module_pgs={"language_model": training.ProcessGroupCollection()},
+            language_model_module_name="language_model",
+        )
+    args = SimpleNamespace(dump_param_to_param_group_map=None)
+    model = [torch.nn.Linear(1, 1)]
+    monkeypatch.setattr(training, "get_args", lambda: args)
+    monkeypatch.setattr(training, "get_timers", Mock())
+    monkeypatch.setattr(training, "get_one_logger", lambda: None)
+    monkeypatch.setattr(training, "is_gtp_remat_active", lambda config: False)
+    monkeypatch.setattr(training, "get_model", Mock(return_value=model))
+
+    class ReachedOptimizer(Exception):
+        pass
+
+    get_optimizer = Mock(side_effect=ReachedOptimizer)
+    monkeypatch.setattr(training, "get_megatron_optimizer", get_optimizer)
+    with pytest.raises(ReachedOptimizer):
+        training.setup_model_and_optimizer(
+            None, lambda: None, cfg_container=run_config, pg_collection=pg_collection
+        )
+
+    assert training.get_model.call_args.kwargs["pg_collection"] is pg_collection
+    expected = pg_collection if collection_type == "single" else None
+    assert get_optimizer.call_args.kwargs["pg_collection"] is expected
+
+
 @pytest.mark.parametrize("optimizer", [None, "optimizer"])
 @pytest.mark.parametrize("layer_wise", [False, True])
 def test_should_disable_forward_pre_hook_needs_a_live_optimizer(optimizer, layer_wise, run_config):

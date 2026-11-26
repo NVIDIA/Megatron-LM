@@ -2672,6 +2672,10 @@ def setup_model_and_optimizer(
             model,
             config_overrides=optim_cfg_overrides,
             use_gloo_process_groups=cfg.dist.use_gloo_process_groups,
+            # A MimoModel's optimizer builder takes each module's groups from the model.
+            pg_collection=(
+                pg_collection if isinstance(pg_collection, ProcessGroupCollection) else None
+            ),
             dump_param_to_param_group_map=args.dump_param_to_param_group_map,
         )
         opt_param_scheduler = get_optimizer_param_scheduler(optimizer)
