@@ -74,7 +74,6 @@ def add_megatron_arguments(parser: argparse.ArgumentParser):
     parser = _add_experimental_attention_variant_args(parser)
     parser = _add_heterogeneous_args(parser)
     parser = _add_logging_args(parser)
-    parser = _add_logits_distillation_args(parser)
     parser = _add_straggler_detector_args(parser)
     parser = _add_workload_inspector_server_args(parser)
     parser = _add_inference_args(parser)
@@ -3729,7 +3728,7 @@ def _add_varlen_dataset_args(parser):
                        'mean_seq_len=seq_length*3//4, lognormal_sigma=1.1.')
     return parser
 
-def _add_logits_distillation_args(parser):
+def add_logits_distillation_args(parser):
     from megatron.training.config.offline_distillation_config import (
         LogitsLoadConfig,
         LogitsSaveConfig,
