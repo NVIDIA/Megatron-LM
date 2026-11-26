@@ -236,9 +236,7 @@ def test_setup_callback(
     deployment = InferenceConfigContainer(
         model=None, checkpoint=CheckpointConfig(), inference=InferenceSetupConfig()
     )
-    callback = training_setup.RLSetupCallback(
-        deployment, model_provider="provider", model_type="type"
-    )
+    callback = training_setup.RLSetupCallback(deployment, model_type="type")
 
     callback.on_data_init_start(
         CallbackContext(model=["chunk"], optimizer=optimizer, checkpointing_context={"ckpt": 1})
@@ -246,7 +244,7 @@ def test_setup_callback(
 
     loop_runs = not skip_train
     loads_reference = loop_runs and not skip_logprobs
-    expected = [("inference", (deployment, args, "config(chunk)", "provider", "type"))]
+    expected = [("inference", (deployment, args, "config(chunk)", "type"))]
     if loads_reference:
         expected.append(("ref", (["chunk"], {"ckpt": 1}, args), {"rollout_only": rollout_only}))
     if loop_runs:
