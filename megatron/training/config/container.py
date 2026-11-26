@@ -506,6 +506,16 @@ class PretrainConfigContainer(ConfigContainerBase):
                 "gtp_remat_hold_output_layer_gather requires untied embeddings and output "
                 "weights (--untie-embeddings-and-output-weights)"
             )
+        # _finalize turns the grad NaN/Inf check off under these.
+        grad_nan_check = getattr(self.ddp, "check_for_nan_in_grad", False) and not (
+            self.dist.fake_process_group or (transformer.fp16 and not self.optimizer.loss_scale)
+        )
+        if transformer.gtp_remat_fused_wgrad_finite_check and not grad_nan_check:
+            raise ValueError(
+                "gtp_remat_fused_wgrad_finite_check requires the grad NaN/Inf check "
+                "(ddp.check_for_nan_in_grad, --check-for-nan-in-loss-and-grad), which FP16 "
+                "dynamic loss scaling and fake process groups turn off"
+            )
         self._validate_checkpoint()
         if self.fault_tolerance.enable_ft_package and not self.checkpoint.save:
             raise ValueError("checkpointing save dir must be set to enable fault tolerance")

@@ -417,8 +417,10 @@ class _ParamAndGradBucketGroup:
                 tracker_slots = {}
                 for param in self.params:
                     tracker = getattr(param, "_nonfinite_wgrad_tracker", None)
-                    if tracker is not None:
-                        tracker_slots.setdefault(tracker, set()).add(param._nonfinite_wgrad_slot)
+                    slot = getattr(param, "_nonfinite_wgrad_slot", None)
+                    # No slot: the tracker is read once per step, by the model-wide check.
+                    if tracker is not None and slot is not None:
+                        tracker_slots.setdefault(tracker, set()).add(slot)
                 self._nonfinite_wgrad_trackers = {
                     tracker: torch.tensor(
                         sorted(slots), dtype=torch.int64, device=tracker.flags.device

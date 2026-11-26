@@ -253,6 +253,7 @@ The table below covers every GTP-related CLI flag and Python knob. "Required" me
 | `--gtp-remat-forward-lookahead-gather` | **Optional** | Synchronous forward gathers at chain heads or repeated (MTP) layers | off | Issues the forward gathers no chain neighbour prefetches one consume ahead on the all-gather stream. The first forward learns the consume order. Uses the weight's own gather buffer when no other weight shares it, else a transient buffer. Bit-identical. Requires GTP_remat; rejected with `--cuda-graph-impl full_iteration`; warns when two steps leave nothing to issue ahead. |
 | `--gtp-remat-hold-mtp-layer-gather` | **Optional** | `--mtp-use-repeated-layer` with a BF16 MTP layer | off | Gathers each repeated-MTP-layer weight once per step and serves every depth's forward and dgrad from it. Holds one gathered copy of the layer's weights until the end of the backward. Bit-identical. Requires GTP_remat and `--mtp-use-repeated-layer`; rejected with `--cuda-graph-impl full_iteration`; warns when no BF16 GTP weight of the layer is found (native-FP8 weights are not held). |
 | `--gtp-remat-copy-first-wgrad-fold` | **Optional** | Large GTP wgrad folds into an FP32 main_grad | off | Cast-writes a weight's first reduce-scattered wgrad of the step into its zeroed main_grad instead of reading and adding it. Same values; a `-0.0` result stays `-0.0` instead of becoming `+0.0`. Requires GTP_remat; rejected with `--cuda-graph-impl full_iteration` or `transformer_engine`. CUDA-graphed folds keep the add (a warning reports a step with no copy). |
+| `--gtp-remat-fused-wgrad-finite-check` | **Optional** | GTP NaN/Inf wgrad checks on (the default) and their launches or host reads show in the step | off | Records the pre-reduce-scatter NaN/Inf flags with one CuTe DSL launch per reduce-scatter (SM100+ and `nvidia-cutlass-dsl`; ATen otherwise) and reads them once per step after the GTP fence instead of in every DDP bucket group's check. The kernel tests elements, so a finite wgrad whose L2 norm overflows is no longer flagged. Requires GTP_remat and the grad NaN/Inf check; rejected with `--cuda-graph-impl full_iteration`. Warns when the kernel cannot run, or once a wgrad falls back to ATen. |
 | `--gtp-remat-opt-in-modules` | **Optional** | MoE models with large `--moe-latent-size` | `[]` | Space-separated list of module tokens to opt in to GTP_remat sharding. Currently supported: `moe_latent_proj` (shards `fc1_latent_proj` / `fc2_latent_proj`; only beneficial when the latent size is large enough to amortize the all-gather). [§1.5](#15-opt-in-minimally-invasive-integration) |
 | `--fp8-param-gather` | **Required** | GTP + `--fp8-recipe mxfp8` | off | Gathers native MXFP8 shard directly; without it the grad-buffer reuse path is unavailable and `arguments.py` asserts. Always paired with `--reuse-grad-buf-for-mxfp8-param-ag`. [§1.3](#13-low-precision-gather-native-fp8--nvfp4-param) |
 | `--reuse-grad-buf-for-mxfp8-param-ag` | **Required** | GTP + `--fp8-recipe mxfp8` | off | Reuses the grad buffer for the MXFP8 all-gather (MXFP8 cannot map into the contiguous param buffer). Must accompany `--fp8-param-gather`. [§1.3](#13-low-precision-gather-native-fp8--nvfp4-param) |
@@ -364,6 +365,7 @@ update_gtp_config(
     hold_mtp_layer_gather=False,  # One gather per step of a repeated MTP layer; set before classify
     block_entry_gather=False,     # Issue a layer's batch at the previous layer's entry
     copy_first_wgrad_fold=False,  # Cast-write a weight's first wgrad fold of the step
+    fused_wgrad_finite_check=False,  # One-launch NaN/Inf wgrad record, read once per step
 )
 ```
 
@@ -667,6 +669,12 @@ The request goes through a **backend-agnostic** hook:
   omit `--no-check-for-nan-in-loss-and-grad`. For direct API use, pass
   `check_for_nan_in_wgrad=True` to `configure_gtp_remat_from_recipe(...)` before model
   construction (the API default is `False`).
+- **Cheaper form:** `--gtp-remat-fused-wgrad-finite-check` records the flags with one CuTe DSL
+  launch per reduce-scatter (SM100+ with `nvidia-cutlass-dsl`; the ATen record otherwise)
+  and reads them once per step, after the GTP fence, instead of in every DDP bucket group's
+  check. A non-finite wgrad then usually fails DDP's bucket grad-norm check first, which names
+  the bucket; the model-wide check names the weight. The kernel tests each element, so a
+  finite wgrad whose L2 norm overflows fp32 is no longer flagged.
 
 Under `--cuda-graph-impl=full_iteration` the tracker is not attached: the step's gradient
 checks are captured with it, and a check is a no-op during capture.

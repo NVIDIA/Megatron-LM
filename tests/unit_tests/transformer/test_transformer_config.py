@@ -896,7 +896,10 @@ def test_hold_mtp_layer_gather_requires_repeated_mtp_layer():
         TransformerConfig(**kwargs)
 
 
-@pytest.mark.parametrize("flag, extra", [("gtp_remat_copy_first_wgrad_fold", {})])
+@pytest.mark.parametrize(
+    "flag, extra",
+    [("gtp_remat_copy_first_wgrad_fold", {}), ("gtp_remat_fused_wgrad_finite_check", {})],
+)
 def test_gtp_remat_wgrad_flags_reject_full_iteration_cuda_graph(flag, extra):
     kwargs = dict(
         num_layers=2,

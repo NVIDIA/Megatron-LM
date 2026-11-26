@@ -677,3 +677,16 @@ def test_hold_output_layer_gather_requires_untied_output_layer(run_config):
     run_config.model.share_embeddings_and_output_weights = True
     with pytest.raises(ValueError, match="gtp_remat_hold_output_layer_gather requires untied"):
         run_config.validate()
+
+
+def test_fused_wgrad_finite_check_requires_the_grad_nan_check(run_config):
+    run_config.model.transformer.gtp_remat_fused_wgrad_finite_check = True
+    run_config.ddp.check_for_nan_in_grad = True
+    run_config.validate()
+    run_config.ddp.check_for_nan_in_grad = False
+    with pytest.raises(ValueError, match="gtp_remat_fused_wgrad_finite_check requires the grad"):
+        run_config.validate()
+    run_config.ddp.check_for_nan_in_grad = True
+    run_config.dist.fake_process_group = True  # Turns the check off.
+    with pytest.raises(ValueError, match="gtp_remat_fused_wgrad_finite_check requires the grad"):
+        run_config.validate()

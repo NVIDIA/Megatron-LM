@@ -143,6 +143,13 @@ class ModelParallelConfig:
     copy skips the read of main_grad. Values are identical, except that a -0.0 stays -0.0
     instead of becoming +0.0."""
 
+    gtp_remat_fused_wgrad_finite_check: bool = False
+    """With the GTP NaN/Inf wgrad check on (check_for_nan_in_grad), record the pre-reduce-scatter
+    flags with one CuTe DSL kernel launch per reduce-scatter (SM100+ with nvidia-cutlass-dsl;
+    the ATen record otherwise) and read them once per step, after the GTP grad-reduction fence,
+    instead of in every DDP bucket group's grad check. The kernel tests each element's exponent,
+    so a finite wgrad whose L2 norm overflows is not flagged."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -708,6 +715,7 @@ class ModelParallelConfig:
             "gtp_remat_forward_lookahead_gather",
             "gtp_remat_hold_mtp_layer_gather",
             "gtp_remat_copy_first_wgrad_fold",
+            "gtp_remat_fused_wgrad_finite_check",
         ):
             if getattr(self, name) and not gtp_remat:
                 raise ValueError(

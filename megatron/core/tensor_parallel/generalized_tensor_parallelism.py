@@ -758,6 +758,31 @@ def _nonfinite_wgrads_mismatch(initial: NonFiniteWgrads, current: NonFiniteWgrad
     return 0.0 if initial == current else 1.0
 
 
+def _load_wgrad_finite_kernel():
+    """Return the CuTe DSL non-finite flag kernel module, or None where it cannot run.
+
+    It needs CUDA on an SM100 or newer GPU and ``nvidia-cutlass-dsl``; otherwise this logs why
+    and the tracker keeps its ATen record.
+    """
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+        _warn_once(
+            "fused_wgrad_finite_check_kernel",
+            "gtp_remat_fused_wgrad_finite_check: the CuTe DSL flag kernel needs an SM100+ GPU, "
+            "so the wgrad NaN/Inf flags are recorded with ATen",
+        )
+        return None
+    try:
+        from megatron.core.tensor_parallel import gtp_wgrad_finite_kernel
+    except ImportError as e:
+        _warn_once(
+            "fused_wgrad_finite_check_kernel",
+            f"gtp_remat_fused_wgrad_finite_check: the CuTe DSL flag kernel is unavailable ({e}), "
+            "so the wgrad NaN/Inf flags are recorded with ATen",
+        )
+        return None
+    return gtp_wgrad_finite_kernel
+
+
 class GTPNonFiniteWgradTracker:
     """One device flag per GTP weight, set when its local wgrad is NaN or Inf before the
     gtp_remat reduce-scatter.
@@ -770,16 +795,51 @@ class GTPNonFiniteWgradTracker:
     One tracker covers every GTP weight of the model, and each GTP param holds a reference to
     it. Mid-backward DDP checks must select only their own weights, whose writers have been
     synchronized. A model-wide check is safe only after all GTP writer streams have joined.
+
+    With ``kernels`` (the CuTe DSL flag kernel module), a record is one launch that tests every
+    element's exponent, so a finite wgrad whose L2 norm overflows is not flagged.
     """
 
-    def __init__(self, names: List[str], device):
+    def __init__(self, names: List[str], device, kernels=None):
         self.names = list(names)
         self.flags = torch.zeros(len(self.names), dtype=torch.int32, device=device)
+        self.kernels = kernels
+        self.message = (
+            "found non-finite local wgrad before the gtp_remat reduce-scatter"
+            if kernels is not None
+            else "found non-finite local wgrad norm before the gtp_remat reduce-scatter"
+        )
+        self._slot_indices: Dict[Tuple[int, ...], torch.Tensor] = {}
 
-    def record(self, slots: torch.Tensor, wgrads: List[torch.Tensor]) -> None:
-        """Flag the weights at ``slots`` whose wgrads are non-finite, without a host sync."""
+    def slot_index(self, slots: Tuple[int, ...]) -> torch.Tensor:
+        """Return a cached device int64 copy of ``slots`` (build it before any capture)."""
+        index = self._slot_indices.get(slots)
+        if index is None:
+            index = torch.tensor(slots, dtype=torch.int64, device=self.flags.device)
+            self._slot_indices[slots] = index
+        return index
+
+    def record(self, slots: Tuple[int, ...], wgrads: List[torch.Tensor]) -> None:
+        """Flag the weights at ``slots`` whose wgrads are non-finite, without a host sync.
+
+        With the flag kernel and every wgrad supported by it, one launch reads each wgrad
+        once. Otherwise the call takes the batched ATen chain (``_foreach_norm``, then
+        ``index_add_``).
+        """
+        if self.kernels is not None:
+            if all(self.kernels.supported(w) for w in wgrads):
+                self.kernels.finite_flags(wgrads, slots, self.flags)
+                return
+            _warn_once(
+                "fused_wgrad_finite_check_fallback",
+                "gtp_remat_fused_wgrad_finite_check: a wgrad the flag kernel cannot take (not "
+                "fp32 or bf16, strided, misaligned, or an odd-length bf16 one) is checked with "
+                "ATen",
+            )
         norms = torch.stack(torch._foreach_norm(wgrads))
-        self.flags.index_add_(0, slots, (~torch.isfinite(norms)).to(self.flags.dtype))
+        self.flags.index_add_(
+            0, self.slot_index(slots), (~torch.isfinite(norms)).to(self.flags.dtype)
+        )
 
     def check(self, slots: torch.Tensor | None = None) -> None:
         """Validate and clear flags for weights whose writers the caller has synchronized.
@@ -791,15 +851,17 @@ class GTPNonFiniteWgradTracker:
         """
         if torch.cuda.is_current_stream_capturing():
             return
-        flags = self.flags if slots is None else self.flags.index_select(0, slots)
-        flagged = torch.nonzero(flags).flatten()
-        if slots is not None:
-            flagged = slots.index_select(0, flagged)
-        flagged = flagged.tolist()
-        if flagged:
-            if slots is None:
+        if slots is None:
+            # One device max is read; the flagged weights are listed only when it is set.
+            flagged = []
+            if self.flags.max().item():
+                flagged = torch.nonzero(self.flags).flatten().tolist()
                 self.flags.zero_()
-            else:
+        else:
+            flagged = slots.index_select(
+                0, torch.nonzero(self.flags.index_select(0, slots)).flatten()
+            ).tolist()
+            if flagged:
                 self.flags.index_fill_(0, slots, 0)
         # Local import: rerun_state_machine is a training-time dependency of this check only.
         from megatron.core.rerun_state_machine import get_rerun_state_machine
@@ -810,7 +872,7 @@ class GTPNonFiniteWgradTracker:
         get_rerun_state_machine().validate_result(
             result=NonFiniteWgrads(tuple((slot, self.names[slot]) for slot in flagged)),
             rejection_func=bool,
-            message="found non-finite local wgrad norm before the gtp_remat reduce-scatter",
+            message=self.message,
             comparison_func=_nonfinite_wgrads_mismatch,
             tolerance=0.0,
             fatal=True,
@@ -824,7 +886,12 @@ def attach_nonfinite_wgrad_tracker(model) -> None:
     ``_nonfinite_wgrad_tracker`` (the shared tracker) and ``_nonfinite_wgrad_slots`` (the slots of
     the weights its reduce-scatter covers: itself, or its routed experts' weight list).
     ``_nonfinite_wgrad_slot`` is the parameter's own slot, used by DDP checks even when its
-    reduce-scatter also records experts belonging to another bucket group. Each
+    reduce-scatter also records experts belonging to another bucket group.
+
+    With ``GTP_CONFIG.fused_wgrad_finite_check`` the tracker records with the CuTe DSL flag
+    kernel where it can run, and the params get no ``_nonfinite_wgrad_slot``: DDP's bucket
+    checks then leave the flags alone, and the model-wide check after the GTP fence reads them
+    once per step. Each
     module of ``model`` gets ``_gtp_nonfinite_wgrad_tracker`` (the tracker, or None), so that
     check_gtp_wgrads_finite need not walk the parameters.
     """
@@ -841,7 +908,12 @@ def attach_nonfinite_wgrad_tracker(model) -> None:
     if not named:
         return
     param_id_to_slot_mapping = {id(param): slot for slot, (_, param) in enumerate(named)}
-    tracker = GTPNonFiniteWgradTracker([name for name, _ in named], named[0][1].device)
+    once_per_step = GTP_CONFIG.fused_wgrad_finite_check
+    tracker = GTPNonFiniteWgradTracker(
+        [name for name, _ in named],
+        named[0][1].device,
+        kernels=_load_wgrad_finite_kernel() if once_per_step else None,
+    )
     for module in modules:
         module._gtp_nonfinite_wgrad_tracker = tracker
     for _, param in named:
@@ -855,10 +927,11 @@ def attach_nonfinite_wgrad_tracker(model) -> None:
         if any(slot is None for slot in slots):
             continue  # A weight outside this model: leave this reduce-scatter unchecked.
         param._nonfinite_wgrad_tracker = tracker
-        param._nonfinite_wgrad_slot = param_id_to_slot_mapping[id(param)]
-        param._nonfinite_wgrad_slots = torch.tensor(
-            slots, dtype=torch.int64, device=tracker.flags.device
-        )
+        if not once_per_step:
+            # Read by DDP's per-bucket-group checks; once per step, only the model check reads.
+            param._nonfinite_wgrad_slot = param_id_to_slot_mapping[id(param)]
+        param._nonfinite_wgrad_slots = tuple(slots)
+        tracker.slot_index(param._nonfinite_wgrad_slots)  # Built before any capture.
 
 
 def check_gtp_wgrads_finite(params) -> None:
@@ -1021,6 +1094,9 @@ class GTPRematConfig:
     # Cast-write a weight's first reduce-scattered wgrad of the step into its zeroed main_grad
     # instead of adding it. See _fold_wgrad_rs_into_main_grad.
     copy_first_wgrad_fold: bool = False
+    # With check_for_nan_in_wgrad: record the flags with one CuTe DSL launch per reduce-scatter
+    # and read them once per step, not per DDP bucket group. See attach_nonfinite_wgrad_tracker.
+    fused_wgrad_finite_check: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -1120,6 +1196,7 @@ def configure_gtp_remat_from_recipe(
     block_entry_gather=False,
     check_for_nan_in_wgrad=False,
     copy_first_wgrad_fold=False,
+    fused_wgrad_finite_check=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -1139,6 +1216,7 @@ def configure_gtp_remat_from_recipe(
         block_entry_gather=block_entry_gather,
         check_for_nan_in_wgrad=check_for_nan_in_wgrad,
         copy_first_wgrad_fold=copy_first_wgrad_fold,
+        fused_wgrad_finite_check=fused_wgrad_finite_check,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
 

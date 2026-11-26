@@ -193,7 +193,9 @@ def test_block_entry_weight_gather_requires_block_weight_gather():
         )
 
 
-@pytest.mark.parametrize("flag", ["gtp_remat_copy_first_wgrad_fold"])
+@pytest.mark.parametrize(
+    "flag", ["gtp_remat_copy_first_wgrad_fold", "gtp_remat_fused_wgrad_finite_check"]
+)
 def test_gtp_remat_wgrad_flags_require_gtp_remat(flag):
     with pytest.raises(ValueError, match=f"{flag} requires GTP_remat"):
         ModelParallelConfig(**{flag: True})
