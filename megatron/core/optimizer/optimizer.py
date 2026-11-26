@@ -1880,7 +1880,7 @@ class ChainedOptimizer(MegatronOptimizer):
     # This step's zero count when it comes from the grad-norm pass: its local term
     # (_fused_grad_norm_and_zeros_terms) or its reduced value (set_reduced_num_zeros).
     _num_zeros_term: Optional[torch.Tensor] = None
-    _reduced_num_zeros: Optional[int] = None
+    _reduced_num_zeros: Any = None
     # Whether the zero count's inputs hold exactly the grad-norm grads, keyed by their addresses
     # (replaced, never mutated).
     _zero_count_reads_norm_grads: Dict[Tuple, bool] = {}
@@ -2546,9 +2546,8 @@ class ChainedOptimizer(MegatronOptimizer):
     def local_grad_stats(self) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """This rank's terms of the grad norm and, with --log-num-zeros-in-grad, the zero count,
         before their SUM over the grad-stats group (``step_tail_unsupported_reason``): the
-        fp32 [1]
-        ``norm**2`` of every chained optimizer's grads and the int64 [1] count, from one read of
-        the grads where the norm kernel counts them too. Call after ``prepare_grads``."""
+        fp32 [1] ``norm**2`` of every chained optimizer's grads and the int64 [1] count, from one
+        read of the grads where the norm kernel counts them too. Call after ``prepare_grads``."""
         grads_for_norm = []
         for optimizer in self.chained_optimizers:
             grads_for_norm += optimizer.get_grads_for_grad_norm()
@@ -2559,12 +2558,14 @@ class ChainedOptimizer(MegatronOptimizer):
         return grad_norm_term_fp32(grads_for_norm), num_zeros
 
     def local_grad_stats_launcher(
-        self,
-    ) -> Optional[Callable[[], Tuple[torch.Tensor, torch.Tensor]]]:
+        self, with_nonfinite: bool = False
+    ) -> Optional[Callable[[], Tuple[torch.Tensor, ...]]]:
         """``local_grad_stats`` of this step's grads as a callable that issues the same norm
         kernel launch with its tensor table uploaded once, here: for a CUDA graph capture over
-        grads that stay in place. None where ``local_grad_stats`` does not take the norm and
-        the zero count from that one fused read. Call after ``prepare_grads``."""
+        grads that stay in place. With ``with_nonfinite`` it also returns, from the same read,
+        an int32 [1] that is 1 when any of those grads is NaN or Inf. None where
+        ``local_grad_stats`` does not take the norm and the zero count from that one fused read.
+        Call after ``prepare_grads``."""
         grads_for_norm = []
         for optimizer in self.chained_optimizers:
             grads_for_norm += optimizer.get_grads_for_grad_norm()
@@ -2579,8 +2580,9 @@ class ChainedOptimizer(MegatronOptimizer):
 
         def local_grad_stats():
             # grad_norm_term_and_zeros_fp32's terms.
-            grad_norm, nonzeros = launch()
-            return grad_norm**2.0, num_counted - nonzeros
+            grad_norm, nonzeros, nonfinite = launch()
+            stats = (grad_norm**2.0, num_counted - nonzeros)
+            return stats + (nonfinite,) if with_nonfinite else stats
 
         return local_grad_stats
 
@@ -2589,9 +2591,10 @@ class ChainedOptimizer(MegatronOptimizer):
         ``local_grad_stats`` norm terms over the grad-stats group (fp32 [1]). Device ops only."""
         return self._scaled_grad_norm(finish_grad_norm_fp32(norm_term))
 
-    def set_reduced_num_zeros(self, num_zeros: Optional[int]) -> None:
+    def set_reduced_num_zeros(self, num_zeros: Any) -> None:
         """Take the SUM of the ``local_grad_stats`` zero counts over the grad-stats group: it is
-        what the step's ``count_zeros`` returns."""
+        what the step's ``count_zeros`` returns. An int, or (a step tail that decides the update
+        on the device) the step's not-yet-read readback object, handed on unread; None clears."""
         self.grad_norms_by_group = {}
         self._reduced_num_zeros = num_zeros
 

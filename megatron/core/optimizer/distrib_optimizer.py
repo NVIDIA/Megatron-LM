@@ -930,6 +930,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     ]
                     model_fp32_params_this_group.append(model_param)
                     shard_fp32_params_this_group.append(shard_model_param)
+                    if config.overlap_param_update_with_forward:
+                        # The params norm reads an fp32 param from this rank's shard, whose
+                        # norm partials the deferred updates' fused Adam leaves, instead of a
+                        # whole-param L2 pass.
+                        model_param.params_norm_shard = shard_model_param
                     tensor_parallel.copy_tensor_model_parallel_attributes(
                         shard_model_param, model_param
                     )
@@ -1166,6 +1171,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # This step's FP32 device scalar for the shares' Adam (clip coefficient with the
         # deferred grad factor), and the bf16 grads of the main params left uncast (by id).
         self.adam_grad_scale = None
+        # A persistent int32 [1] device flag the shares' Adam reads (set by a ChainedOptimizer
+        # whose step tail decides the update on the device): nonzero, the step's Adam launches
+        # update nothing. None: every update is applied.
+        self.update_skip_flag = None
         self._uncast_grads = {}
         self.ddp_config = self.model_chunks[0].ddp_config
         for model_chunk in self.model_chunks:
@@ -1284,6 +1293,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     if param.type() in ['torch.cuda.HalfTensor', 'torch.cuda.BFloat16Tensor']:
                         param.main_param = None
                         param.main_param_sharded = True
+                    elif (
+                        config.overlap_param_update_with_forward
+                        and param.type() == 'torch.cuda.FloatTensor'
+                    ):
+                        # The params norm reads an fp32 param from this rank's shard, which the
+                        # shares' fused Adam updates (and leaves the norm partials of); None
+                        # until a shard is assigned here, as for the float16 main params.
+                        param.params_norm_shard = None
 
         # Optimizer ranges.
         self.model_param_group_index_map, self.opt_group_ranges = (
@@ -3927,6 +3944,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 launch.partial,
                 launch.partial_base,
                 stage,
+                self.update_skip_flag,
             )
         if zero:
             # Around a staging that covers whole buckets there is nothing left to zero.
@@ -4142,8 +4160,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 if adam is None:
                     logger.warning(
                         "--overlap-param-update-with-forward is set but not applied: the CuTe DSL "
-                        "Adam does not cover these params (its kernels did not load, or a tensor "
-                        "list it does not take). Every step updates at the step end."
+                        "fused Adam does not cover these params (its kernels did not load, or a "
+                        "tensor list it does not take). Every step updates at the step end."
                     )
                     return False
                 entry.adam.append(_AdamLaunch(group_index, adam, None, partial_chunks))

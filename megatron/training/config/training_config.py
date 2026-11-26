@@ -42,6 +42,14 @@ class TrainingConfig:
     or the CuTe DSL kernels did not apply, TE has no device-scalar scale kernel), it warns and the
     tail runs eagerly."""
 
+    step_tail_device_predicate: bool = False
+    """With ``step_tail_cuda_graph``, let the captured step tail decide the update on the device:
+    the clip norm's read of the reduced grads also flags NaN / Inf, the flag is summed with the
+    step's other scalars, and a nonzero sum (or a rerun request) sets a device flag every fused
+    Adam launch of the step reads, withholding the update on every rank. The host then reads the
+    step's scalars after the step, where it logs them, instead of before the optimizer step,
+    and fails there if the update was withheld. Applies only with the captured tail."""
+
     vision_pretraining_type: Literal["classify", "inpaint", "dino"] | None = None
     """Vision pretraining objective, or None when vision pretraining is disabled."""
 
@@ -162,6 +170,12 @@ class TrainingConfig:
                 self.step_tail_cuda_graph,
                 "--coalesce-step-tail-reductions",
                 self.coalesce_step_tail_reductions,
+            ),
+            (
+                "--step-tail-device-predicate",
+                self.step_tail_device_predicate,
+                "--step-tail-cuda-graph",
+                self.step_tail_cuda_graph,
             ),
         )
         for flag, enabled, requirement, met in requirements:

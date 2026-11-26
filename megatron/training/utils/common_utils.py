@@ -126,6 +126,9 @@ def _get_param_data(param, force_create_fp32_copy, bf16):
         if not force_create_fp32_copy:
             if getattr(param, 'main_param_sharded', False):
                 return getattr(param, 'main_param', None), True
+            if hasattr(param, 'params_norm_shard'):
+                # An fp32 param of a DistributedOptimizer: its shard on this rank, or None.
+                return param.params_norm_shard, True
             if hasattr(param, 'main_param'):
                 return param.main_param, False
         return param.data.float(), False

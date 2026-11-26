@@ -584,7 +584,7 @@ class PretrainConfigContainer(ConfigContainerBase):
                     ("--log-num-zeros-in-grad", optimizer.log_num_zeros_in_grad),
                     ("--timing-log-level 0", self.logger.timing_log_level == 0),
                 ),
-            )
+            ),
         }
         for flag, (enabled, conditions) in requirements.items():
             unmet = [requirement for requirement, met in conditions if not met]

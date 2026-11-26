@@ -284,6 +284,28 @@ def test_fused_adam_matches_cast_scale_adam_and_staging(kernels):
             assert torch.equal(norm, kernels.multi_tensor_l2norm(lst, noop))
         assert nonzeros.dtype is torch.int64
         assert nonzeros.item() == sum(int(torch.count_nonzero(t)) for t in lst)
+    # The same read flags any NaN / +Inf / -Inf (bf16 or fp32, vector body or scalar tail) and
+    # re-arms its counters after each launch.
+    assert kernels.multi_tensor_l2norm_nonzeros(gb + g[half:], noop)[2].item() == 0
+    for lst, (i, j), val in (
+        ([t.clone() for t in gb], (0, 1000), float("inf")),
+        ([t.clone() for t in gb], (-1, -1), float("-inf")),
+        ([t.clone() for t in g[half:]], (2, 77), float("nan")),
+        ([gbuf[1:70001].clone()], (0, 69998), float("inf")),
+    ):
+        lst[i].view(-1)[j] = val
+        nonfinite = kernels.multi_tensor_l2norm_nonzeros(lst, noop)[2]
+        assert nonfinite.dtype is torch.int32 and nonfinite.item() == 1
+        assert kernels.multi_tensor_l2norm_nonzeros(gb + g[half:], noop)[2].item() == 0
+    ws = kernels._workspace(dev, torch.cuda.current_stream(dev).cuda_stream)
+    assert ws.tolist() == [0, 0, 0]
+    # A withheld fused Adam writes nothing: params, moments, staging and partials keep their bits.
+    skip = torch.ones(1, dtype=torch.int32, device=dev)
+    before = [t.clone() for t in fp + fm + fv] + [sbuf.clone(), partial.clone()]
+    adam(*args, 6, 1, 0.1, scale, partial, 3, True, skip)
+    after = fp + fm + fv + [sbuf, partial]
+    assert all(torch.equal(a.view(torch.int8), b.view(torch.int8)) for a, b in zip(before, after))
+    assert ws.tolist() == [0, 0, 0]
 
 
 @requires_kernels

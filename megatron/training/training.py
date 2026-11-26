@@ -3167,6 +3167,82 @@ def _step_tail_host_terms(cfg, rerun_state_machine):
     return terms, rerun, train_time
 
 
+class _StepTailReadback:
+    """The scalars one step tail left in its pinned output, parsed once they are read.
+
+    ``resolve`` waits on the tail's completion event and parses the reduced scalars: the grad
+    norm as the float ``.item()`` gives, the zero count, the token count, the initial run's rerun
+    request (any rank), the exit-duration decision, and with the device predicate the world's
+    count of non-finite flags (the clip norm's read of the reduced grads). A step whose update
+    the predicate withheld fails here, on every rank alike.
+    """
+
+    def __init__(
+        self, runner, count, has_zeros, has_tokens, has_rerun, exit_time, has_predicate, deferred
+    ):
+        self.runner = runner
+        self.count = count
+        self.has_zeros = has_zeros
+        self.has_tokens = has_tokens
+        self.has_rerun = has_rerun
+        self.exit_time = exit_time  # (train_time,) with --exit-duration-in-mins, else None
+        self.has_predicate = has_predicate
+        self.deferred = deferred
+        self.values = None
+
+    def resolve(self):
+        """Read the scalars once.
+
+        Returns:
+            ``(grad_norm_float, num_zeros, rerun_requested)``.
+        """
+        if self.values is not None:
+            return self.values
+        runner = self.runner
+        runner.done.synchronize()
+        reduced = runner.out[: self.count].tolist()
+        if runner.pending is self:
+            runner.pending = None
+        position = 1
+        num_zeros = None
+        if self.has_zeros:
+            num_zeros = int(reduced[position])
+            position += 1
+        total_tokens = None
+        if self.has_tokens:
+            total_tokens = int(reduced[position])
+            position += 1
+        nonfinite = 0
+        if self.has_predicate:
+            nonfinite = int(reduced[position])
+            position += 1
+        rerun = False
+        if self.has_rerun:
+            rerun = reduced[position] > 0
+            position += 1
+        if self.exit_time is not None:
+            _STEP_TAIL['exit'] = (reduced[position] > 0, self.exit_time[0])
+        self.values = (_grad_norm_on_host(reduced[0], total_tokens), num_zeros, rerun)
+        if nonfinite or (self.deferred and rerun):
+            runner.raise_withheld(nonfinite, rerun)
+        return self.values
+
+    def for_log(self, log_num_zeros: bool):
+        """``(grad_norm, num_zeros_in_grad)`` as train_step returns them without the readback."""
+        grad_norm, num_zeros, _ = self.resolve()
+        if log_num_zeros and num_zeros is not None:
+            num_zeros = float(np.float32(num_zeros))
+        return grad_norm, num_zeros
+
+
+def _resolve_step_tail_readback(cfg, grad_norm, num_zeros_in_grad):
+    """train_step's ``(grad_norm, num_zeros_in_grad)``, read from its step tail where the host
+    left that read for after the step (a ``_StepTailReadback``)."""
+    if isinstance(grad_norm, _StepTailReadback):
+        return grad_norm.for_log(cfg.optimizer.log_num_zeros_in_grad)
+    return grad_norm, num_zeros_in_grad
+
+
 class _StepTail:
     """The step's tail after the DP grad sync, and its scalars in one all-reduce and one read.
 
@@ -3180,6 +3256,15 @@ class _StepTail:
     launches. The host terms enter through a pinned buffer written before the replay, and the
     reduced scalars leave through one written by it; the host reads them once, after the
     optimizer's grad bookkeeping (``prepare_grads``), which runs while the replay does.
+
+    With --step-tail-device-predicate the captured tail also decides the update on the device:
+    the clip norm's one read of the reduced grads flags any NaN / Inf among them and the
+    all-reduce sums that flag over the world; a nonzero sum, or a rerun request, sets the
+    persistent ``skip`` flag every fused Adam launch of the step reads, so the update is
+    withheld on every rank without a host decision. A replayed step returns before its scalars
+    are read: the train loop reads them where it logs them (``_StepTailReadback``) and fails
+    there if the update was withheld, while the host issues the optimizer step and the next
+    work behind the graph instead of waiting on it.
     """
 
     WARMUP_CALLS = 2
@@ -3200,19 +3285,67 @@ class _StepTail:
         self.host_state = ()
         self.cast_in_shares = False
         self.local_grad_stats = None
+        self.predicate_active = False
+        self.skip = None
+        self.local_nonfinite = None
+        self.pending = None
 
-    def _device(self, optimizer, tail, num_tokens, local_grad_stats, num_host, prepare):
-        """The tail's device work; returns ``(grad_norm, number of scalars, has zero count)``."""
+    def raise_withheld(self, nonfinite, rerun):
+        """Fail a step whose update the device predicate withheld (every rank reads the same
+        reduced counts), naming what this rank flagged."""
+        local = bool(self.local_nonfinite is not None and self.local_nonfinite.item())
+        raise RuntimeError(
+            f"Rank {torch.distributed.get_rank()}: the step tail withheld this step's update: "
+            f"{nonfinite} non-finite flag(s) over the world"
+            + (", a result validation requested a rerun" if rerun else "")
+            + f"; NaN/Inf in this rank's clip-norm read of the reduced grads: {local}"
+        )
+
+    def resolve_pending(self):
+        """Read the last replayed step's scalars if the train loop has not."""
+        if self.pending is not None:
+            self.pending.resolve()
+
+    def _device(
+        self,
+        optimizer,
+        tail,
+        num_tokens,
+        local_grad_stats,
+        num_host,
+        prepare,
+        predicate=False,
+        rerun_slot=None,
+    ):
+        """The tail's device work.
+
+        With ``predicate``, ``local_grad_stats`` also returns the clip read's non-finite flag
+        (None: built here, after ``prepare_grads``), the reduced flags join the scalars after the
+        token count, and ``skip`` is set from them and the rerun request at host term
+        ``rerun_slot``.
+
+        Returns:
+            ``(grad_norm, number of scalars, has zero count, predicate)``.
+        """
         if tail is not None:
             tail.run(num_tokens)
         if prepare:
             assert not optimizer.prepare_grads(), "no grad scaler: the grads are never non-finite"
             # The step consumes the update plan, so the capture reads this record of it.
             self.cast_in_shares = self._grads_cast_in_shares(optimizer)
-        norm_term, num_zeros = local_grad_stats()
+        if local_grad_stats is None:
+            local_grad_stats = optimizer.local_grad_stats_launcher(with_nonfinite=True)
+            assert local_grad_stats is not None, "the device predicate needs the fused clip read"
+        stats = local_grad_stats()
+        norm_term, num_zeros = stats[0], stats[1]
         device_terms = [norm_term] + ([num_zeros] if num_zeros is not None else [])
+        tokens_index = None
         if num_tokens is not None:
+            tokens_index = len(device_terms)
             device_terms.append(num_tokens)
+        if predicate:
+            self.local_nonfinite = stats[2]
+            device_terms.append(stats[2].to(torch.float64))
         count = len(device_terms) + num_host
         scalars = torch.empty(count, dtype=torch.float64, device='cuda')
         for i, term in enumerate(device_terms):
@@ -3221,12 +3354,18 @@ class _StepTail:
             scalars[len(device_terms) :].copy_(self.host_in[:num_host], non_blocking=True)
         torch.distributed.all_reduce(scalars, op=torch.distributed.ReduceOp.SUM)
         self.out[:count].copy_(scalars, non_blocking=True)
+        if predicate:
+            withheld = scalars[len(device_terms) - 1 : len(device_terms)] > 0
+            if rerun_slot is not None:
+                host = len(device_terms) + rerun_slot
+                withheld = withheld | (scalars[host : host + 1] > 0)
+            self.skip.copy_(withheld)
         if num_tokens is not None:
-            num_tokens.copy_(scalars[len(device_terms) - 1])
+            num_tokens.copy_(scalars[tokens_index])
             scale_grads_by_num_tokens(tail.model, num_tokens)
         grad_norm = optimizer.reduced_grad_norm(scalars[0:1].to(torch.float32))
         optimizer.prepare_adam_grad_scales(grad_norm)
-        return grad_norm, count, num_zeros is not None
+        return grad_norm, count, num_zeros is not None, predicate
 
     @staticmethod
     def _grads_cast_in_shares(optimizer) -> bool:
@@ -3238,15 +3377,18 @@ class _StepTail:
             if not getattr(opt, 'is_stub_optimizer', False) and opt.get_parameters()
         )
 
-    def _try_capture(self, cfg, optimizer, tail, num_host, key):
+    def _try_capture(self, cfg, optimizer, tail, num_host, key, rerun_slot):
         """On the capture step: capture the tail and replay it, and return its device result;
         run it eagerly where the norm's fused read cannot be captured; None (nothing ran) where
         it does not qualify. Never tried again after this step; where it is not captured, it
         warns why."""
+        predicate = cfg.train.step_tail_device_predicate
 
         def not_captured(reason):
             logger.warning(
-                "--step-tail-cuda-graph is set but not applied: %s. The step tail runs eagerly.",
+                "--step-tail-cuda-graph%s is set but not applied: %s. The step tail runs "
+                "eagerly.",
+                " (and with it --step-tail-device-predicate)" if predicate else "",
                 reason,
             )
 
@@ -3267,7 +3409,7 @@ class _StepTail:
         # Host bookkeeping only (the grads are cast in the shares): it may precede the tail.
         assert not optimizer.prepare_grads(), "no grad scaler: the grads are never non-finite"
         num_tokens = None if tail is None else tail.num_tokens
-        local_grad_stats = optimizer.local_grad_stats_launcher()
+        local_grad_stats = optimizer.local_grad_stats_launcher(with_nonfinite=predicate)
         if local_grad_stats is None:
             not_captured(
                 "one fused launch cannot read the grad norm and the zero count (the CuTe DSL "
@@ -3278,12 +3420,21 @@ class _StepTail:
             )
         if num_tokens is not None:
             self.tokens = num_tokens.clone()
+        if predicate:
+            self.skip = torch.zeros(1, dtype=torch.int32, device='cuda')
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(
             graph, stream=get_shared_capture_stream(), capture_error_mode='thread_local'
         ):
             self.result = self._device(
-                optimizer, tail, self.tokens, local_grad_stats, num_host, False
+                optimizer,
+                tail,
+                self.tokens,
+                local_grad_stats,
+                num_host,
+                False,
+                predicate,
+                rerun_slot,
             )
         # The host state the capture left for the step, set again after every replay.
         self.host_state = [
@@ -3296,6 +3447,12 @@ class _StepTail:
             ]
         # The graph reads the launcher's table and buffers: they live as long as it does.
         self.graph, self.key, self.local_grad_stats = graph, key, local_grad_stats
+        if predicate:
+            # From here the graph flags non-finite grads and the fused Adam reads its verdict.
+            self.predicate_active = True
+            for opt in optimizer.chained_optimizers:
+                if hasattr(opt, 'update_skip_flag'):
+                    opt.update_skip_flag = self.skip
         graph.replay()
         mark_quantile_bounds_validated()
         return self.result
@@ -3306,9 +3463,12 @@ class _StepTail:
         Returns:
             ``(grad_norm, grad_norm_float)``: the grad norm as the device tensor
             ``get_grad_norm`` returns and as the float its ``.item()`` gives (the same fp32
-            operations on the host).
+            operations on the host), or, for a replay that decides the update on the device,
+            the ``_StepTailReadback`` that reads it after the step.
         """
         assert len(deferred_tails) <= 1, "one grad scaling per step"
+        # The previous step's scalars are read before its buffers are written again.
+        self.resolve_pending()
         tail = deferred_tails[0] if deferred_tails else None
         num_tokens = None if tail is None else tail.num_tokens
         host_terms, rerun, train_time = _step_tail_host_terms(cfg, rerun_state_machine)
@@ -3316,9 +3476,10 @@ class _StepTail:
             self.host_in = torch.zeros(self.MAX_SCALARS, dtype=torch.float64, pin_memory=True)
             self.out = torch.zeros(self.MAX_SCALARS, dtype=torch.float64, pin_memory=True)
             self.done = torch.cuda.Event()
-        assert len(host_terms) + 3 <= self.MAX_SCALARS
+        assert len(host_terms) + 4 <= self.MAX_SCALARS
         # The previous step's copies of these buffers finished before its host read.
         self.host_in.numpy()[: len(host_terms)] = host_terms
+        rerun_slot = 0 if rerun else None
         key = (
             id(optimizer),
             None if tail is None else tuple(map(id, tail.model)),
@@ -3326,6 +3487,7 @@ class _StepTail:
             len(host_terms),
         )
         result = None
+        replayed = False
         if self.graph is not None and key == self.key:
             if self.tokens is not None:
                 self.tokens.copy_(num_tokens)
@@ -3335,38 +3497,53 @@ class _StepTail:
             for obj, name, value in self.host_state:
                 setattr(obj, name, value)
             result = self.result
+            replayed = True
         elif (
             cfg.train.step_tail_cuda_graph
             and self.graph is None
             and self.calls == self.WARMUP_CALLS
         ):
-            result = self._try_capture(cfg, optimizer, tail, len(host_terms), key)
+            result = self._try_capture(cfg, optimizer, tail, len(host_terms), key, rerun_slot)
         if result is None:
+            # Eager; once the graph decides on the device, so does this step.
             result = self._device(
-                optimizer, tail, num_tokens, optimizer.local_grad_stats, len(host_terms), True
+                optimizer,
+                tail,
+                num_tokens,
+                None if self.predicate_active else optimizer.local_grad_stats,
+                len(host_terms),
+                True,
+                self.predicate_active,
+                rerun_slot,
             )
-        grad_norm, count, has_zeros = result
+        grad_norm, count, has_zeros, predicate = result
         self.calls += 1
         self.done.record()
-        self.done.synchronize()
-        reduced = self.out[:count].tolist()
-
-        position = 1
-        num_zeros = None
-        if has_zeros:
-            num_zeros = int(reduced[position])
-            position += 1
-        total_tokens = None
-        if num_tokens is not None:
-            total_tokens = int(reduced[position])
-            position += 1
+        deferred = replayed and predicate
+        readback = _StepTailReadback(
+            self,
+            count,
+            has_zeros,
+            num_tokens is not None,
+            rerun,
+            (train_time,) if cfg.train.exit_duration_in_mins else None,
+            predicate,
+            deferred,
+        )
+        if deferred:
+            # Every rank goes on without a rerun; a requested one fails the readback, and the
+            # device predicate already withheld the update.
+            if rerun:
+                rerun_state_machine.set_reduced_rerun_request(False)
+            # count_zeros hands it on; the count is read with the grad norm.
+            optimizer.set_reduced_num_zeros(readback)
+            self.pending = readback
+            return grad_norm, readback
+        grad_norm_float, num_zeros, any_rerun = readback.resolve()
         if rerun:
-            rerun_state_machine.set_reduced_rerun_request(reduced[position] > 0)
-            position += 1
-        if cfg.train.exit_duration_in_mins:
-            _STEP_TAIL['exit'] = (reduced[position] > 0, train_time)
+            rerun_state_machine.set_reduced_rerun_request(any_rerun)
         optimizer.set_reduced_num_zeros(num_zeros)
-        return grad_norm, _grad_norm_on_host(reduced[0], total_tokens)
+        return grad_norm, grad_norm_float
 
 
 _STEP_TAIL_RUNNER = _StepTail()
@@ -3712,7 +3889,10 @@ def train_step(
         # are, the stats as fp32.
         assert update_successful
         grad_norm = grad_norm_float
-        if cfg.optimizer.log_num_zeros_in_grad:
+        if isinstance(grad_norm_float, _StepTailReadback):
+            # Read with the grad norm after the step (_resolve_step_tail_readback).
+            num_zeros_in_grad = None
+        elif cfg.optimizer.log_num_zeros_in_grad:
             num_zeros_in_grad = float(np.float32(num_zeros_in_grad))
     else:
         # when freezing sub-models we may have a mixture of successful and unsucessful ranks,
@@ -4850,6 +5030,7 @@ def checkpoint_and_decide_exit(
 
     # Exit based on duration.
     if cfg.train.exit_duration_in_mins:
+        _STEP_TAIL_RUNNER.resolve_pending()
         reduced = _STEP_TAIL.pop('exit', None)
         if reduced is not None:
             # Decided on every rank's clock by the training step's one all-reduce.
@@ -5492,6 +5673,11 @@ def train(
                         _step_span, {'megatron.skipped': bool(skipped_iter)}
                     )
 
+            if callback_manager.has_callbacks("on_train_step_end"):
+                # Callbacks see the step tail's scalars, read now if train_step left them.
+                grad_norm, num_zeros_in_grad = _resolve_step_tail_readback(
+                    cfg, grad_norm, num_zeros_in_grad
+                )
             callback_manager.callback_context.loss_dict = loss_dict
             callback_manager.callback_context.grad_norm = grad_norm
             callback_manager.callback_context.skipped_iter = bool(skipped_iter)
@@ -5678,6 +5864,10 @@ def train(
                 learning_rate = get_canonical_lr_for_logging(optimizer.param_groups)
             else:
                 learning_rate = None
+            # The step tail's scalars, where train_step left their read for after the step.
+            grad_norm, num_zeros_in_grad = _resolve_step_tail_readback(
+                cfg, grad_norm, num_zeros_in_grad
+            )
             # Per-iteration logging (throughput calc, tensorboard/wandb writes) --
             # uninstrumented per-iteration overhead outside the train_step span.
             with _otel_managed_span('step', 'megatron.train.log', is_goodput_span=True):

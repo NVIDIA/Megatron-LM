@@ -173,12 +173,13 @@ def l2norm_nonzeros(
     """
     if _kernels is None or torch.cuda.is_current_stream_capturing():
         return None
-    return _kernels.multi_tensor_l2norm_nonzeros(tensors, noop_flag)
+    ret = _kernels.multi_tensor_l2norm_nonzeros(tensors, noop_flag)
+    return None if ret is None else (ret[0], ret[1])
 
 
 def prepare_l2norm_nonzeros(
     tensors: List[torch.Tensor],
-) -> Optional[Callable[[], Tuple[torch.Tensor, torch.Tensor]]]:
+) -> Optional[Callable[[], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]]:
     """Build ``l2norm_nonzeros`` of these tensors as a launch a CUDA graph can capture.
 
     The callable issues the same kernel launch with a tensor table uploaded once, here, and
@@ -189,8 +190,9 @@ def prepare_l2norm_nonzeros(
         tensors: bf16 or fp32 CUDA tensors, which must stay in place while it is used.
 
     Returns:
-        A callable returning ``(norm, nonzeros)`` as ``l2norm_nonzeros`` does, or None where
-        ``l2norm_nonzeros`` returns None.
+        A callable returning ``(norm, nonzeros)`` as ``l2norm_nonzeros`` does and, from the
+        same read, an int32 [1] that is 1 when any element is NaN or Inf (else 0); or None
+        where ``l2norm_nonzeros`` returns None.
     """
     if _kernels is None or not tensors:
         return None
@@ -203,10 +205,10 @@ def prepare_l2norm_nonzeros(
     meta, num_tensors, num_chunks, vec = _kernels._mixed_l2norm_table(tensors, dev, stream)
     # Copies on this stream after the upload; the module's table cache may evict its own.
     meta = meta.clone()
-    workspace = torch.zeros(2, dtype=torch.int32, device=dev)  # counters the kernel re-zeroes
+    workspace = torch.zeros(3, dtype=torch.int32, device=dev)  # counters the kernel re-zeroes
     noop_flag = torch.zeros(1, dtype=torch.int, device=dev)
 
-    def launch() -> Tuple[torch.Tensor, torch.Tensor]:
+    def launch() -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return torch.ops.megatron_multi_tensor.l2norm_nonzeros_table(
             meta, workspace, noop_flag, num_tensors, num_chunks, vec
         )

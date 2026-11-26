@@ -8,15 +8,20 @@
 * The step-tail scalars reduced in one world all-reduce equal the separate reductions, eager and
   replayed from the step tail's CUDA graph, and the host grad norm is the float of the device
   grad norm.
-* The params norm from the fused Adam's partials is the L2 norm kernel's over the same params.
+* With the device predicate, the replayed step tail withholds the update on every rank (the
+  fused Adam's skip flag) when any rank flags a non-finite grad or requests a rerun, and its
+  scalars are read after the step, where a withheld update fails.
+* The params norm from the fused Adam's partials is the L2 norm kernel's over the same params,
+  and an fp32 param of a DistributedOptimizer is read from its shard.
 * The one-launch quantile update writes the torch chain's biases and bin bounds in place.
 * Each flag's requirements fail at startup where the config shows them, and where only the run
   does, the flag warns once, naming itself and the reason, and the step runs as before.
 
-The last three need GPUs (the reduction runs under torchrun); the norm launches and the quantile
+The GPU tests need GPUs (the reduction runs under torchrun); the norm launches and the quantile
 update also an SM100+ GPU and ``nvidia-cutlass-dsl``.
 """
 
+import gc
 import importlib
 import logging
 import re
@@ -118,10 +123,13 @@ class _Optimizer:
     """The ChainedOptimizer surface _StepTail uses: local terms read from its tensors, and the
     grad norm and Adam grad scale as device ops on the reduced term."""
 
-    def __init__(self, norm_term, num_zeros):
-        self.norm_term, self.num_zeros = norm_term, num_zeros
+    def __init__(self, norm_term, num_zeros, nonfinite=None):
+        self.norm_term, self.num_zeros, self.nonfinite = norm_term, num_zeros, nonfinite
         self.inner = types.SimpleNamespace(
-            grads_cast_in_shares=True, adam_grad_scale=None, get_parameters=lambda: [None]
+            grads_cast_in_shares=True,
+            adam_grad_scale=None,
+            update_skip_flag=None,
+            get_parameters=lambda: [None],
         )
         self.chained_optimizers = [self.inner]
         self.prepared = 0
@@ -134,8 +142,10 @@ class _Optimizer:
     def local_grad_stats(self):
         return self.norm_term * 1.0, self.num_zeros + 0
 
-    def local_grad_stats_launcher(self):
-        return self.local_grad_stats
+    def local_grad_stats_launcher(self, with_nonfinite=False):
+        if not with_nonfinite:
+            return self.local_grad_stats
+        return lambda: self.local_grad_stats() + (self.nonfinite + 0,)
 
     def reduced_grad_norm(self, norm_term):
         return norm_term.pow(0.5)
@@ -180,7 +190,11 @@ def test_step_tail_equals_the_separate_reductions_eager_captured_and_replayed(in
         tail_runs = torch.zeros(1, dtype=torch.int64, device="cuda")
         runner = training._StepTail()
         cfg = types.SimpleNamespace(
-            train=types.SimpleNamespace(exit_duration_in_mins=1e9, step_tail_cuda_graph=True),
+            train=types.SimpleNamespace(
+                exit_duration_in_mins=1e9,
+                step_tail_cuda_graph=True,
+                step_tail_device_predicate=False,
+            ),
             logger=types.SimpleNamespace(timing_log_level=0),
         )
         for step in range(6):
@@ -217,12 +231,108 @@ def test_step_tail_equals_the_separate_reductions_eager_captured_and_replayed(in
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPUs")
+def test_step_tail_device_predicate_withholds_the_update_and_reads_after_the_step():
+    """Eager calls read their scalars at once and leave the update to the host; from the
+    capture on, the graph sets the fused Adam's skip flag on every rank from the world's
+    non-finite flags and the rerun request, a replay returns a readback, and reading a withheld
+    step fails on every rank."""
+    from megatron.core.distributed.finalize_model_grads import DeferredStepTail
+    from megatron.training import training
+    from tests.unit_tests.test_utilities import Utils
+
+    if training.multi_tensor_scale_tensor_impl is None:
+        pytest.skip("the step tail is captured only with TE's multi_tensor_scale_tensor")
+    Utils.initialize_model_parallel()
+    try:
+        rank = torch.distributed.get_rank()
+        world = torch.distributed.get_world_size()
+        norm_term = torch.zeros(1, dtype=torch.float32, device="cuda")
+        num_zeros = torch.zeros(1, dtype=torch.int64, device="cuda")
+        nonfinite = torch.zeros(1, dtype=torch.int32, device="cuda")
+        optimizer = _Optimizer(norm_term, num_zeros, nonfinite)
+        rerun = _Rerun(True)
+        chunk = types.SimpleNamespace(fold_grad_scaling=True, pending_grad_scaling=None)
+        runner = training._StepTail()
+        cfg = types.SimpleNamespace(
+            train=types.SimpleNamespace(
+                exit_duration_in_mins=1e9,
+                step_tail_cuda_graph=True,
+                step_tail_device_predicate=True,
+            ),
+            logger=types.SimpleNamespace(timing_log_level=0),
+        )
+        # step: (clip read flags on the last rank, rerun on the last rank) -- each withheld
+        # once the graph decides.
+        faults = {4: (True, False), 8: (False, True)}
+        for step in range(10):
+            clip, request = faults.get(step, (False, False))
+            norm_term.fill_(0.5 + rank + step)
+            num_zeros.fill_(10**9 + 7 * rank + step)
+            nonfinite.fill_(int(clip and rank == world - 1))
+            num_tokens = torch.tensor(1000 + rank + 3 * step, dtype=torch.int, device="cuda")
+            rerun.rerun_requested = request and rank == world - 1
+            expected = {}
+            for name, value in (("norm", norm_term), ("zeros", num_zeros), ("tokens", num_tokens)):
+                expected[name] = value.clone()
+                torch.distributed.all_reduce(expected[name])
+            tail = DeferredStepTail([chunk], num_tokens, lambda tokens: None)
+            grad_norm, readback = runner(cfg, optimizer, rerun, [tail])
+            reference = expected["norm"].pow(0.5)
+            assert torch.equal(grad_norm, reference), step
+            host_norm = training._grad_norm_on_host(
+                expected["norm"].item(), expected["tokens"].item()
+            )
+            if step < training._StepTail.WARMUP_CALLS + 1:
+                # Eager and capturing calls: read now, update left to the host as at HEAD.
+                assert readback == host_norm, step
+                assert optimizer.reduced_zeros == expected["zeros"].item(), step
+                assert rerun.reduced is False
+                del rerun.reduced
+                if step < training._StepTail.WARMUP_CALLS:
+                    assert optimizer.inner.update_skip_flag is None
+                    continue
+                assert optimizer.inner.update_skip_flag is runner.skip
+                assert runner.skip.item() == 0
+                continue
+            assert isinstance(readback, training._StepTailReadback), step
+            assert optimizer.reduced_zeros is readback
+            assert getattr(rerun, "reduced", False) is False
+            rerun.__dict__.pop("reduced", None)
+            withheld = step in faults
+            assert runner.skip.item() == int(withheld), step
+            if withheld:
+                with pytest.raises(RuntimeError, match="withheld") as raised:
+                    readback.for_log(True)
+                del raised  # its traceback holds the graph: free it before the teardown
+                continue
+            zeros = float(np.float32(expected["zeros"].item()))
+            assert readback.for_log(True) == (host_norm, zeros), step
+            assert training._STEP_TAIL.pop("exit")[0] is False
+    finally:
+        # The graph holds a captured all-reduce: destroy it before its process group.
+        runner = readback = None
+        gc.collect()
+        torch.cuda.synchronize()
+        Utils.destroy_model_parallel()
+
+
+def test_params_norm_reads_an_fp32_param_from_its_optimizer_shard():
+    from megatron.training.utils.common_utils import _get_param_data
+
+    param = torch.nn.Parameter(torch.ones(8))
+    assert _get_param_data(param, False, True)[1] is False  # no DistributedOptimizer: HEAD
+    param.params_norm_shard = None  # another rank holds its shard
+    assert _get_param_data(param, False, True) == (None, True)
+    param.params_norm_shard = param.detach().view(-1)[2:6]
+    data, sharded = _get_param_data(param, False, True)
+    assert sharded and data is param.params_norm_shard
+
+
 @requires_kernels
 def test_prepared_l2norm_nonzeros_replays_the_per_call_launch():
     """The prepared norm-and-nonzeros launch, captured in a CUDA graph and replayed over tensors
-    changed in place, gives the per-call launch's values bitwise."""
-    import gc
-
+    changed in place, gives the per-call launch's values bitwise, and flags a NaN / Inf."""
     assert cute_dsl_multi_tensor.enable()
     torch.manual_seed(0)
     numels = [70001, 3, 65536 * 2, 4096]
@@ -232,7 +342,7 @@ def test_prepared_l2norm_nonzeros_replays_the_per_call_launch():
     launch = cute_dsl_multi_tensor.prepare_l2norm_nonzeros(tensors)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        norm, nonzeros = launch()
+        norm, nonzeros, nonfinite = launch()
     # The graph reads the launcher's table: only the launcher keeps it alive.
     gc.collect()
     torch.cuda.empty_cache()
@@ -245,6 +355,16 @@ def test_prepared_l2norm_nonzeros_replays_the_per_call_launch():
         ref_norm, ref_nonzeros = cute_dsl_multi_tensor.l2norm_nonzeros(tensors, noop)
         assert torch.equal(norm, ref_norm), step
         assert torch.equal(nonzeros, ref_nonzeros), step
+        assert nonfinite.item() == 0, step
+    # One NaN, then one -Inf, anywhere in the list sets the flag; the next clean read clears it.
+    for value, (t, i) in ((float("nan"), (0, 69999)), (float("-inf"), (4, 3)), (None, (0, 0))):
+        if value is not None:
+            saved = tensors[t][i].clone()
+            tensors[t][i] = value
+        graph.replay()
+        assert nonfinite.item() == (value is not None), value
+        if value is not None:
+            tensors[t][i] = saved
     del scratch, launch
 
 
@@ -345,12 +465,20 @@ def _warnings(caplog):
             "--coalesce-step-tail-reductions requires no vision pretraining",
         ),
         (dict(step_tail_cuda_graph=True), "--step-tail-cuda-graph requires --coalesce-step-tail"),
+        (
+            dict(coalesce_step_tail_reductions=True, step_tail_device_predicate=True),
+            "--step-tail-device-predicate requires --step-tail-cuda-graph",
+        ),
     ],
 )
 def test_training_section_requirements_fail_at_startup(fields, message):
     from megatron.training.config import TrainingConfig
 
-    TrainingConfig(coalesce_step_tail_reductions=True, step_tail_cuda_graph=True).validate()
+    TrainingConfig(
+        coalesce_step_tail_reductions=True,
+        step_tail_cuda_graph=True,
+        step_tail_device_predicate=True,
+    ).validate()
     with pytest.raises(ValueError, match=re.escape(message)):
         TrainingConfig(**fields).validate()
 
@@ -412,8 +540,9 @@ def test_step_tail_cuda_graph_requirements_fail_at_startup(run_config):
         (0, object(), False, "--overlap-param-update-with-forward did not apply"),
     ],
 )
+@pytest.mark.parametrize("predicate", [False, True])
 def test_step_tail_not_captured_warns_why(
-    monkeypatch, caplog, timing_log_level, scale_impl, cast_in_shares, reason
+    monkeypatch, caplog, timing_log_level, scale_impl, cast_in_shares, reason, predicate
 ):
     from megatron.training import training
 
@@ -421,14 +550,15 @@ def test_step_tail_not_captured_warns_why(
     runner = training._StepTail()
     runner.cast_in_shares = cast_in_shares
     cfg = types.SimpleNamespace(
-        train=types.SimpleNamespace(),
+        train=types.SimpleNamespace(step_tail_device_predicate=predicate),
         logger=types.SimpleNamespace(timing_log_level=timing_log_level),
     )
     with caplog.at_level(logging.WARNING):
-        assert runner._try_capture(cfg, None, None, 0, None) is None
+        assert runner._try_capture(cfg, None, None, 0, None, None) is None
     (warning,) = _warnings(caplog)
-    assert warning.startswith("--step-tail-cuda-graph is set but not applied")
-    assert reason in warning
+    assert warning.startswith("--step-tail-cuda-graph")
+    assert ("--step-tail-device-predicate" in warning) == predicate
+    assert "is set but not applied" in warning and reason in warning
 
 
 def test_step_tail_without_the_fused_grad_read_runs_eagerly_and_warns(monkeypatch, caplog):
@@ -440,14 +570,18 @@ def test_step_tail_without_the_fused_grad_read_runs_eagerly_and_warns(monkeypatc
     eager = object()
     monkeypatch.setattr(runner, "_device", lambda *args: eager)
     optimizer = types.SimpleNamespace(
-        prepare_grads=lambda: False, local_grad_stats_launcher=lambda: None, local_grad_stats=None
+        prepare_grads=lambda: False,
+        local_grad_stats_launcher=lambda with_nonfinite: None,
+        local_grad_stats=None,
     )
     cfg = types.SimpleNamespace(
-        train=types.SimpleNamespace(), logger=types.SimpleNamespace(timing_log_level=0)
+        train=types.SimpleNamespace(step_tail_device_predicate=True),
+        logger=types.SimpleNamespace(timing_log_level=0),
     )
     with caplog.at_level(logging.WARNING):
-        assert runner._try_capture(cfg, optimizer, None, 0, None) is eager
+        assert runner._try_capture(cfg, optimizer, None, 0, None, None) is eager
     (warning,) = _warnings(caplog)
+    assert "--step-tail-device-predicate" in warning
     assert "cannot read the grad norm and the zero count" in warning
     assert runner.graph is None
 

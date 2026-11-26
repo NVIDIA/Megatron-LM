@@ -453,6 +453,7 @@ def _fused_adam_kernel(
     meta: cute.Tensor,  # int64 fused table (_FR rows, then the chunk map)
     ws: cute.Tensor,  # int32 [2]: chunk counter, done counter (zero between launches)
     gscale: cute.Tensor,  # fp32 [1]: grad scale
+    skip: cute.Tensor,  # int32 [1]: nonzero: the launch updates nothing (a withheld step)
     partial: cute.Tensor,  # fp32: params-norm partial of chunk c at partial_base + c
     partial_base: cutlass.Int32,
     stage: cutlass.Int32,  # nonzero: write the bf16 staging of tensors that have one
@@ -479,116 +480,122 @@ def _fused_adam_kernel(
     omb1 = cutlass.Float32(1.0) - b1
     omb2 = cutlass.Float32(1.0) - b2
     gs = gscale.iterator.raw_ptr().load()
+    # A withheld step: no CTA takes a chunk or touches the counters, so the params, moments,
+    # staging and params-norm partials keep the last applied update and the counters stay zero.
+    withheld = skip.iterator.raw_ptr().load()
 
-    if tid == 0:
-        sp.store(cute.arch.atomic_add(wsp, cutlass.Int32(1), scope="gpu"))
-    prims.barrier_cta_sync(0)
-    parity = cutlass.Int32(0)
-    c = sp.load()
-    while c < num_chunks:
+    if withheld == 0:
         if tid == 0:
-            (sp + 1 - parity).store(cute.arch.atomic_add(wsp, cutlass.Int32(1), scope="gpu"))
-        t = cutlass.Int32((mp + _FR * num_tensors + c).load() >> 32)
-        kind = (mp + 5 * num_tensors + t).load()
-        staged = cutlass.Int32(stage != 0) * cutlass.Int32((mp + 6 * num_tensors + t).load() != 0)
-        s = cutlass.Float32(0.0)
-        if kind == 0:
-            if staged != 0:
-                s = _fused_adam_chunk(
-                    mp,
-                    num_tensors,
-                    c,
-                    tid,
-                    gs,
-                    lr,
-                    b1,
-                    b2,
-                    omb1,
-                    omb2,
-                    bc1,
-                    bc2,
-                    eps,
-                    wd,
-                    0,
-                    True,
-                    VEC,
-                )
-            else:
-                s = _fused_adam_chunk(
-                    mp,
-                    num_tensors,
-                    c,
-                    tid,
-                    gs,
-                    lr,
-                    b1,
-                    b2,
-                    omb1,
-                    omb2,
-                    bc1,
-                    bc2,
-                    eps,
-                    wd,
-                    0,
-                    False,
-                    VEC,
-                )
-        else:
-            if staged != 0:
-                s = _fused_adam_chunk(
-                    mp,
-                    num_tensors,
-                    c,
-                    tid,
-                    gs,
-                    lr,
-                    b1,
-                    b2,
-                    omb1,
-                    omb2,
-                    bc1,
-                    bc2,
-                    eps,
-                    wd,
-                    1,
-                    True,
-                    VEC,
-                )
-            else:
-                s = _fused_adam_chunk(
-                    mp,
-                    num_tensors,
-                    c,
-                    tid,
-                    gs,
-                    lr,
-                    b1,
-                    b2,
-                    omb1,
-                    omb2,
-                    bc1,
-                    bc2,
-                    eps,
-                    wd,
-                    1,
-                    False,
-                    VEC,
-                )
-        _block_sum(s, rp + parity * _NW, tid)
+            sp.store(cute.arch.atomic_add(wsp, cutlass.Int32(1), scope="gpu"))
         prims.barrier_cta_sync(0)
-        if tid == 0:
-            tot = cutlass.Float32(0.0)
-            for w in cutlass.range_constexpr(_NW):
-                tot = tot + (rp + parity * _NW + w).load()
-            (pp + partial_base + c).store(tot)
-        parity = 1 - parity
-        c = (sp + parity).load()
+        parity = cutlass.Int32(0)
+        c = sp.load()
+        while c < num_chunks:
+            if tid == 0:
+                (sp + 1 - parity).store(cute.arch.atomic_add(wsp, cutlass.Int32(1), scope="gpu"))
+            t = cutlass.Int32((mp + _FR * num_tensors + c).load() >> 32)
+            kind = (mp + 5 * num_tensors + t).load()
+            staged = cutlass.Int32(stage != 0) * cutlass.Int32(
+                (mp + 6 * num_tensors + t).load() != 0
+            )
+            s = cutlass.Float32(0.0)
+            if kind == 0:
+                if staged != 0:
+                    s = _fused_adam_chunk(
+                        mp,
+                        num_tensors,
+                        c,
+                        tid,
+                        gs,
+                        lr,
+                        b1,
+                        b2,
+                        omb1,
+                        omb2,
+                        bc1,
+                        bc2,
+                        eps,
+                        wd,
+                        0,
+                        True,
+                        VEC,
+                    )
+                else:
+                    s = _fused_adam_chunk(
+                        mp,
+                        num_tensors,
+                        c,
+                        tid,
+                        gs,
+                        lr,
+                        b1,
+                        b2,
+                        omb1,
+                        omb2,
+                        bc1,
+                        bc2,
+                        eps,
+                        wd,
+                        0,
+                        False,
+                        VEC,
+                    )
+            else:
+                if staged != 0:
+                    s = _fused_adam_chunk(
+                        mp,
+                        num_tensors,
+                        c,
+                        tid,
+                        gs,
+                        lr,
+                        b1,
+                        b2,
+                        omb1,
+                        omb2,
+                        bc1,
+                        bc2,
+                        eps,
+                        wd,
+                        1,
+                        True,
+                        VEC,
+                    )
+                else:
+                    s = _fused_adam_chunk(
+                        mp,
+                        num_tensors,
+                        c,
+                        tid,
+                        gs,
+                        lr,
+                        b1,
+                        b2,
+                        omb1,
+                        omb2,
+                        bc1,
+                        bc2,
+                        eps,
+                        wd,
+                        1,
+                        False,
+                        VEC,
+                    )
+            _block_sum(s, rp + parity * _NW, tid)
+            prims.barrier_cta_sync(0)
+            if tid == 0:
+                tot = cutlass.Float32(0.0)
+                for w in cutlass.range_constexpr(_NW):
+                    tot = tot + (rp + parity * _NW + w).load()
+                (pp + partial_base + c).store(tot)
+            parity = 1 - parity
+            c = (sp + parity).load()
 
-    if tid == 0:
-        done = cute.arch.atomic_add(wsp + 1, cutlass.Int32(1), sem="acq_rel", scope="gpu")
-        if done == nctas - 1:
-            wsp.store(cutlass.Int32(0))
-            (wsp + 1).store(cutlass.Int32(0))
+        if tid == 0:
+            done = cute.arch.atomic_add(wsp + 1, cutlass.Int32(1), sem="acq_rel", scope="gpu")
+            if done == nctas - 1:
+                wsp.store(cutlass.Int32(0))
+                (wsp + 1).store(cutlass.Int32(0))
 
 
 @cute.jit
@@ -596,6 +603,7 @@ def _fused_adam_host(
     meta: cute.Tensor,
     ws: cute.Tensor,
     gscale: cute.Tensor,
+    skip: cute.Tensor,
     partial: cute.Tensor,
     partial_base: cutlass.Int32,
     stage: cutlass.Int32,
@@ -616,6 +624,7 @@ def _fused_adam_host(
         meta,
         ws,
         gscale,
+        skip,
         partial,
         partial_base,
         stage,
@@ -804,13 +813,26 @@ def _chunk_sumsq(xp, n, tid, KIND: cutlass.Constexpr, VEC: cutlass.Constexpr):
 
 
 @cute.jit
+def _nonfinite(f, VEC: cutlass.Constexpr):
+    """Lanes of an fp32 vector that are NaN or +-Inf (not strictly between -Inf and +Inf)."""
+    pos = cutlass.Float32(float("inf"))
+    neg = cutlass.Float32(float("-inf"))
+    b = cutlass.Int32(0)
+    for i in cutlass.range_constexpr(VEC):
+        b = b + cutlass.Int32(1) - cutlass.Int32(f[i] < pos) * cutlass.Int32(f[i] > neg)
+    return b
+
+
+@cute.jit
 def _chunk_sumsq_nonzeros(xp, n, tid, KIND: cutlass.Constexpr, VEC: cutlass.Constexpr):
-    """``_chunk_sumsq`` (the same fp32 terms in the same order) and this thread's count of the
-    chunk's nonzero elements, tested as ``_count_kernel`` does on the exact fp32 values."""
+    """``_chunk_sumsq`` (the same fp32 terms in the same order), this thread's count of the
+    chunk's nonzero elements, tested as ``_count_kernel`` does on the exact fp32 values, and its
+    count of the chunk's non-finite (NaN / Inf) elements, tested on the same values."""
     nv = n // VEC
     groups = nv // (UNROLL * THREADS)
     s = cutlass.Float32(0.0)
     k = cutlass.Int32(0)
+    b = cutlass.Int32(0)
     for gi in range(groups):
         xs = []
         for u in cutlass.range_constexpr(UNROLL):
@@ -828,7 +850,15 @@ def _chunk_sumsq_nonzeros(xp, n, tid, KIND: cutlass.Constexpr, VEC: cutlass.Cons
             x1 = _load_f32(xp, nv * VEC + tid, KIND, 1)
             s = s + x1[0] * x1[0]
             k = k + _nonzeros(x1, 1)
-    return s, k
+    # A NaN / Inf element makes this thread's partial non-finite. Only then (or on an fp32
+    # overflow of finite squares) rescan this thread's elements with the exact element test.
+    if cutlass.Int32(s < cutlass.Float32(float("inf"))) == 0:
+        for i in range(tid, nv, THREADS):
+            b = b + _nonfinite(_load_f32(xp, i * VEC, KIND, VEC), VEC)
+        if cutlass.const_expr(VEC > 1):
+            if tid < n - nv * VEC:
+                b = b + _nonfinite(_load_f32(xp, nv * VEC + tid, KIND, 1), 1)
+    return s, k, b
 
 
 @cute.kernel
@@ -840,6 +870,7 @@ def _l2norm_mixed_kernel(
     noop: cute.Tensor,  # int32 [1]
     cpart: cute.Tensor,  # int32 [num_chunks]: nonzeros per chunk (COUNT)
     nonzeros: cute.Tensor,  # int64 [1]: nonzero elements of the list (COUNT)
+    nonfinite: cute.Tensor,  # int32 [1]: 1 if any element is NaN / Inf, else 0 (COUNT)
     num_tensors: cutlass.Int32,
     num_chunks: cutlass.Int32,
     COUNT: cutlass.Constexpr,
@@ -850,10 +881,12 @@ def _l2norm_mixed_kernel(
     slot = cutlass.Array(cutlass.Int32, 3, space=cutlass.AddressSpace.smem)
     red = cutlass.Array(cutlass.Float32, 2 * _NW, space=cutlass.AddressSpace.smem)
     ired = cutlass.Array(cutlass.Int32, 2 * _NW, space=cutlass.AddressSpace.smem)
+    bred = cutlass.Array(cutlass.Int32, _NW, space=cutlass.AddressSpace.smem)
     wide = cutlass.Array(cutlass.Int64, THREADS, space=cutlass.AddressSpace.smem)
     sp = slot.data_ptr()
     rp = red.data_ptr()
     ip = ired.data_ptr()
+    bp = bred.data_ptr()
     wp = wide.data_ptr()
     mp = meta.iterator.raw_ptr()
     wsp = ws.iterator.raw_ptr()
@@ -865,6 +898,7 @@ def _l2norm_mixed_kernel(
     prims.barrier_cta_sync(0)
     parity = cutlass.Int32(0)
     c = sp.load()
+    bt = cutlass.Int32(0)  # this thread's non-finite elements over its chunks (COUNT)
     while c < num_chunks:
         if tid == 0:
             (sp + 1 - parity).store(cute.arch.atomic_add(wsp, cutlass.Int32(1), scope="gpu"))
@@ -872,18 +906,20 @@ def _l2norm_mixed_kernel(
         kind = (mp + num_tensors + cutlass.Int32(packed >> 32)).load()
         s = cutlass.Float32(0.0)
         k = cutlass.Int32(0)
+        b = cutlass.Int32(0)
         if kind == 0:
             xp, n = _mixed_chunk(mp, num_tensors, c, 0, VEC)
             if cutlass.const_expr(COUNT):
-                s, k = _chunk_sumsq_nonzeros(xp, n, tid, 0, VEC)
+                s, k, b = _chunk_sumsq_nonzeros(xp, n, tid, 0, VEC)
             else:
                 s = _chunk_sumsq(xp, n, tid, 0, VEC)
         else:
             xb, nb = _mixed_chunk(mp, num_tensors, c, 1, VEC)
             if cutlass.const_expr(COUNT):
-                s, k = _chunk_sumsq_nonzeros(xb, nb, tid, 1, VEC)
+                s, k, b = _chunk_sumsq_nonzeros(xb, nb, tid, 1, VEC)
             else:
                 s = _chunk_sumsq(xb, nb, tid, 1, VEC)
+        bt = bt + b
         _block_sum(s, rp + parity * _NW, tid)
         if cutlass.const_expr(COUNT):
             _block_sum(k, ip + parity * _NW, tid)
@@ -901,6 +937,17 @@ def _l2norm_mixed_kernel(
         parity = 1 - parity
         c = (sp + parity).load()
 
+    if cutlass.const_expr(COUNT):
+        # The CTA's non-finite count joins ws[2] before its done-count release; the last CTA
+        # reads it after the acquire, writes the flag and re-arms ws[2].
+        _block_sum(bt, bp, tid)
+        prims.barrier_cta_sync(0)
+        if tid == 0:
+            bsum = cutlass.Int32(0)
+            for w in cutlass.range_constexpr(_NW):
+                bsum = bsum + (bp + w).load()
+            if bsum != 0:
+                cute.arch.atomic_add(wsp + 2, bsum, scope="gpu")
     if tid == 0:
         done = cute.arch.atomic_add(wsp + 1, cutlass.Int32(1), sem="acq_rel", scope="gpu")
         (sp + 2).store(cutlass.Int32(done == nctas - 1))
@@ -918,6 +965,10 @@ def _l2norm_mixed_kernel(
             ret.iterator.raw_ptr().store(cute.math.sqrt(tot))
             if cutlass.Int32(tot < cutlass.Float32(float("inf"))) == 0:
                 noop.iterator.raw_ptr().store(cutlass.Int32(1))
+            if cutlass.const_expr(COUNT):
+                bad = cute.arch.atomic_add(wsp + 2, cutlass.Int32(0), scope="gpu")
+                nonfinite.iterator.raw_ptr().store(cutlass.Int32(bad != 0))
+                (wsp + 2).store(cutlass.Int32(0))
         if cutlass.const_expr(COUNT):
             # The chunk counts in int64, as _count_kernel sums them (exact, deterministic).
             n64 = cutlass.Int64(0)
@@ -944,6 +995,7 @@ def _l2norm_mixed_host(
     noop: cute.Tensor,
     cpart: cute.Tensor,
     nonzeros: cute.Tensor,
+    nonfinite: cute.Tensor,
     num_tensors: cutlass.Int32,
     num_chunks: cutlass.Int32,
     nctas: cutlass.Int32,
@@ -952,7 +1004,18 @@ def _l2norm_mixed_host(
     VEC: cutlass.Constexpr,
 ) -> None:
     _l2norm_mixed_kernel(
-        meta, ws, partial, ret, noop, cpart, nonzeros, num_tensors, num_chunks, COUNT, VEC
+        meta,
+        ws,
+        partial,
+        ret,
+        noop,
+        cpart,
+        nonzeros,
+        nonfinite,
+        num_tensors,
+        num_chunks,
+        COUNT,
+        VEC,
     ).launch(
         grid=(nctas, 1, 1), block=(THREADS, 1, 1), min_blocks_per_mp=CTAS_PER_SM, stream=stream
     )
@@ -1203,6 +1266,7 @@ def compile_fused_adam(VEC: int = 4) -> Callable:
         _fake(cutlass.Int64),
         _fake(cutlass.Int32, 4),
         _fake(cutlass.Float32, 4),
+        _fake(cutlass.Int32, 4),
         _fake(cutlass.Float32, 4),
         cutlass.Int32(0),
         cutlass.Int32(0),
@@ -1235,6 +1299,7 @@ def compile_l2norm_mixed(COUNT: bool = False, VEC: int = 4) -> Callable:
         _fake(cutlass.Int32, 4),
         _fake(cutlass.Int32, 4),
         _fake(cutlass.Int64, 8),
+        _fake(cutlass.Int32, 4),
         cutlass.Int32(1),
         cutlass.Int32(1),
         cutlass.Int32(1),
@@ -1294,11 +1359,12 @@ _WS: dict[tuple[int, int], torch.Tensor] = {}
 
 
 def _workspace(device: torch.device, stream: int) -> torch.Tensor:
-    """Zeroed int32 [2] counters for ``stream``; kernels leave them zeroed."""
+    """Zeroed int32 [3] counters for ``stream`` (chunk, done, the counted L2 norm's non-finite
+    elements); kernels leave them zeroed."""
     key = (device.index, stream)
     ws = _WS.get(key)
     if ws is None:
-        ws = torch.zeros(2, dtype=torch.int32, device=device)
+        ws = torch.zeros(3, dtype=torch.int32, device=device)
         _WS[key] = ws
     return ws
 
@@ -1552,6 +1618,7 @@ def _fused_adam_table_cuda(
     meta,
     ws,
     gscale,
+    skip,
     partial,
     partial_base,
     stage,
@@ -1570,6 +1637,7 @@ def _fused_adam_table_cuda(
         meta,
         ws,
         gscale,
+        skip,
         partial,
         partial_base,
         int(stage),
@@ -1586,7 +1654,7 @@ def _fused_adam_table_cuda(
     )
 
 
-_UNUSED: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_UNUSED: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 
 def _l2norm_mixed_table_cuda(meta, ws, noop, num_tensors, num_chunks, vec):
@@ -1598,6 +1666,7 @@ def _l2norm_mixed_table_cuda(meta, ws, noop, num_tensors, num_chunks, vec):
         unused = _UNUSED[meta.device.index] = (
             torch.zeros(1, dtype=torch.int32, device=meta.device),
             torch.zeros(1, dtype=torch.int64, device=meta.device),
+            torch.zeros(1, dtype=torch.int32, device=meta.device),
         )
     compile_l2norm_mixed(False, vec)(
         meta,
@@ -1616,6 +1685,7 @@ def _l2norm_mixed_table_cuda(meta, ws, noop, num_tensors, num_chunks, vec):
 def _l2norm_nonzeros_table_cuda(meta, ws, noop, num_tensors, num_chunks, vec):
     ret = torch.empty(1, dtype=torch.float32, device=meta.device)
     nonzeros = torch.empty(1, dtype=torch.int64, device=meta.device)
+    nonfinite = torch.empty(1, dtype=torch.int32, device=meta.device)
     partial = torch.empty(num_chunks, dtype=torch.float32, device=meta.device)
     cpart = torch.empty(num_chunks, dtype=torch.int32, device=meta.device)
     compile_l2norm_mixed(True, vec)(
@@ -1626,15 +1696,20 @@ def _l2norm_nonzeros_table_cuda(meta, ws, noop, num_tensors, num_chunks, vec):
         noop,
         cpart,
         nonzeros,
+        nonfinite,
         num_tensors,
         num_chunks,
         _nctas(num_chunks, meta.device),
     )
-    return ret, nonzeros
+    return ret, nonzeros, nonfinite
 
 
 def _l2norm_nonzeros_table_meta(meta, ws, noop, num_tensors, num_chunks, vec):
-    return meta.new_empty((1,), dtype=torch.float32), meta.new_empty((1,), dtype=torch.int64)
+    return (
+        meta.new_empty((1,), dtype=torch.float32),
+        meta.new_empty((1,), dtype=torch.int64),
+        meta.new_empty((1,), dtype=torch.int32),
+    )
 
 
 def _gather_norm_table_cuda(addrs, seg, lists):
@@ -1681,13 +1756,14 @@ _LIB.define(
     "int num_chunks, int kind, int vec, int base, bool first) -> ()"
 )
 _LIB.define(
-    "fused_adam_table(Tensor meta, Tensor(a!) ws, Tensor gscale, Tensor(b!) partial, "
-    "int partial_base, bool stage, int num_tensors, int num_chunks, int vec, float lr, "
-    "float beta1, float beta2, float bc1, float bc2, float eps, float weight_decay) -> ()"
+    "fused_adam_table(Tensor meta, Tensor(a!) ws, Tensor gscale, Tensor skip, "
+    "Tensor(b!) partial, int partial_base, bool stage, int num_tensors, int num_chunks, "
+    "int vec, float lr, float beta1, float beta2, float bc1, float bc2, float eps, "
+    "float weight_decay) -> ()"
 )
 _LIB.define(
     "l2norm_nonzeros_table(Tensor meta, Tensor(a!) ws, Tensor(b!) noop, int num_tensors, "
-    "int num_chunks, int vec) -> (Tensor, Tensor)"
+    "int num_chunks, int vec) -> (Tensor, Tensor, Tensor)"
 )
 _LIB.define("gather_norm_table(Tensor addrs, Tensor seg, int lists) -> Tensor")
 _LIB.impl("adam_table", _adam_table_cuda, "CUDA")
@@ -1725,6 +1801,22 @@ def _adam_scalars(beta1, beta2, step, bias_correction) -> tuple[float, float, fl
     bc1 = float(np.float32(1.0 - b1**step)) if bias_correction else 1.0
     bc2 = float(np.float32(1.0 - b2**step)) if bias_correction else 1.0
     return b1, b2, bc1, bc2
+
+
+_ZEROS: dict[int, torch.Tensor] = {}
+
+
+def _skip_flag(device: torch.device, skip) -> torch.Tensor:
+    """The int32 [1] flag the fused Adam reads (nonzero: update nothing): ``skip``, or a cached
+    0."""
+    if skip is not None:
+        assert skip.dtype is torch.int32 and skip.numel() == 1, skip
+        assert skip.device == device, (skip.device, device)
+        return skip.reshape(1)
+    zero = _ZEROS.get(device.index)
+    if zero is None:
+        zero = _ZEROS[device.index] = torch.zeros(1, dtype=torch.int32, device=device)
+    return zero
 
 
 def multi_tensor_adam(g, p, m, v, lr, beta1, beta2, eps, step, mode, bias_correction, weight_decay):
@@ -1800,13 +1892,15 @@ class PreparedFusedAdam:
         partial,
         partial_base,
         stage,
+        skip=None,
     ) -> None:
         """One launch on the current stream with ``multi_tensor_adam``'s scalars.
 
         ``grad_scale``: a one-element fp32 tensor on the table's device (None for 1) that every
         grad is multiplied by in fp32 registers before the Adam terms; the grads are not
         written. Chunk ``c``'s params-norm partial goes to ``partial[partial_base + c]``. The
-        staging is written only when ``stage``.
+        staging is written only when ``stage``. ``skip``: a one-element int32 tensor on the
+        table's device (None for 0), read by the kernel; nonzero, the launch writes nothing.
         """
         b1, b2, bc1, bc2 = _adam_scalars(beta1, beta2, step, bias_correction)
         dev = self.meta.device
@@ -1815,6 +1909,7 @@ class PreparedFusedAdam:
             self.meta,
             _workspace(dev, stream),
             _grad_scale(dev, grad_scale),
+            _skip_flag(dev, skip),
             partial,
             partial_base,
             stage,
@@ -1888,9 +1983,10 @@ def multi_tensor_l2norm(x, noop):
 
 
 def multi_tensor_l2norm_nonzeros(x, noop):
-    """``(norm, nonzeros)``: the global L2 norm of a list of bf16 / fp32 tensors on one CUDA
-    device read in place (``multi_tensor_l2norm``'s bf16 path, the same value), and its count of
-    nonzero elements as an int64 [1], from the same read; None if not covered."""
+    """``(norm, nonzeros, nonfinite)``: the global L2 norm of a list of bf16 / fp32 tensors on
+    one CUDA device read in place (``multi_tensor_l2norm``'s bf16 path, the same value), its
+    count of nonzero elements as an int64 [1] and, as an int32 [1], 1 if any element is NaN or
+    Inf (else 0), from the same read; None if not covered."""
     if not x:
         return None
     dev = x[0].device
