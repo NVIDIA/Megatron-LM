@@ -2424,28 +2424,47 @@ class ChainedOptimizer(MegatronOptimizer):
         return self.grad_norms_by_group
 
     @torch.no_grad()
-    def step(self):
-        """ChainedOptimizer will step all optimizers one by one.
+    def prepare_grads_for_step(self) -> Tuple[bool, Optional[float]]:
+        """Prepare the gradients for the update and measure their norm: the first half of ``step``.
 
-        Parameters in a registered grad_norm_group are excluded from the main gradient
-        norm and clipped independently using their group norm.
+        Returns:
+            ``(found_inf_flag, grad_norm)``: whether the prepared gradients hold a NaN or Inf,
+            and otherwise the unclipped gradient norm ``step_with_prepared_grads`` takes.
         """
         self.grad_norms_by_group = {}
-        found_inf_flag = self.prepare_grads()
-        grad_scaling = self._pending_grad_scaling()
-        if found_inf_flag:
-            self._clear_pending_grad_scaling()
-            return False, None, None
-
+        if self.prepare_grads():
+            return True, None
         self._last_dsa_split_grad_norms = None
         if self.config.dsa_indexer_clip_grad is not None:
             indexer_grad_norm, non_indexer_grad_norm = self.get_dsa_split_grad_norms()
             self._last_dsa_split_grad_norms = (indexer_grad_norm, non_indexer_grad_norm)
-            grad_norm = math.sqrt(indexer_grad_norm**2 + non_indexer_grad_norm**2)
-        else:
-            if any(param_group.get('is_dsa_indexer', False) for param_group in self.param_groups):
-                self._last_dsa_split_grad_norms = self.get_dsa_split_grad_norms()
-            grad_norm = self.get_grad_norm()
+            return False, math.sqrt(indexer_grad_norm**2 + non_indexer_grad_norm**2)
+        if any(param_group.get('is_dsa_indexer', False) for param_group in self.param_groups):
+            self._last_dsa_split_grad_norms = self.get_dsa_split_grad_norms()
+        return False, self.get_grad_norm()
+
+    @torch.no_grad()
+    def step_with_prepared_grads(
+        self, found_inf_flag: bool, grad_norm: Optional[float]
+    ) -> Tuple[bool, Optional[float], Optional[float]]:
+        """Clip and update with the gradients ``prepare_grads_for_step`` prepared and measured.
+
+        Parameters in a registered grad_norm_group are excluded from the main gradient
+        norm and clipped independently using their group norm.
+
+        Args:
+            found_inf_flag: Whether the prepared gradients hold a NaN or Inf; the update is
+                then skipped.
+            grad_norm: The unclipped gradient norm of the prepared gradients.
+
+        Returns:
+            ``(update_successful, grad_norm, num_zeros_in_grad)`` as ``step`` returns them.
+        """
+        grad_scaling = self._pending_grad_scaling()
+        if found_inf_flag:
+            self._clear_pending_grad_scaling()
+            return False, None, None
+        assert grad_norm is not None, "finite prepared gradients need their norm"
         should_skip_update = False
 
         should_clip = any(
@@ -2467,6 +2486,7 @@ class ChainedOptimizer(MegatronOptimizer):
             # All members share this config (asserted in __init__).
             use_decoupled_grad = self._uses_decoupled_grad(parameters)
             if optimizer.config.dsa_indexer_clip_grad is not None:
+                indexer_grad_norm, non_indexer_grad_norm = self._last_dsa_split_grad_norms
                 indexer_clip_grad = optimizer.config.dsa_indexer_clip_grad
                 indexer_params, non_indexer_params = optimizer.get_dsa_split_parameters()
                 if non_indexer_params and optimizer.config.clip_grad > 0.0:
@@ -2548,6 +2568,12 @@ class ChainedOptimizer(MegatronOptimizer):
         update_successful = False if should_skip_update else self.step_with_ready_grads()
 
         return update_successful, grad_norm, num_zeros_in_grad
+
+    @torch.no_grad()
+    def step(self):
+        """ChainedOptimizer will step all optimizers one by one: ``prepare_grads_for_step``,
+        then ``step_with_prepared_grads``."""
+        return self.step_with_prepared_grads(*self.prepare_grads_for_step())
 
     def save_parameter_state(self, filename: str):
         """Save the distributed parameter states of all optimizers to a file.
