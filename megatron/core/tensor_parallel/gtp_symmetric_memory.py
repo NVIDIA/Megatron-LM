@@ -192,17 +192,23 @@ class RegisteredLIFOPool:
         dtype: torch.dtype,
         device: torch.device | str,
         group: dist.ProcessGroup,
+        wait: bool = True,
     ) -> torch.Tensor:
         """Return a buffer of ``shape`` from ``group``'s free list, allocating one if empty.
+
+        With ``wait`` False, the current stream does not wait for the buffer's prior use: the
+        caller orders its first write, by the completion event (or None) left on the returned
+        view as ``_gtp_wgrad_reuse_event``.
 
         Raises RuntimeError if a fresh allocation would be needed during CUDA-graph capture.
         """
         numel = int(math.prod(shape))
         bucket = self._free[(numel, dtype, group.group_name)]
+        ready_event = None
         if bucket:
             flat = bucket.pop()
             ready_event = getattr(flat, "_gtp_wgrad_reuse_event", None)
-            if ready_event is not None:
+            if wait and ready_event is not None:
                 torch.cuda.current_stream(device=device).wait_event(ready_event)
         else:
             if torch.cuda.is_current_stream_capturing():
@@ -238,6 +244,8 @@ class RegisteredLIFOPool:
                 flat = torch.empty(numel, dtype=dtype, device=device)
         out = flat.view(shape)
         out._gtp_symm_group = group  # marks the buffer as pool-owned; free() keys on this
+        if not wait:
+            out._gtp_wgrad_reuse_event = ready_event
         return out
 
     def has_free(

@@ -132,6 +132,7 @@ def test_fold_kernel_folds_what_it_takes_and_warns_once_for_the_rest(monkeypatch
         "late_chain_head_fold",
         "separate_rs_communicator",
         "wgrad_side_stream",
+        "hold_gdp_in_proj_wgrad",
     ],
 )
 def test_an_option_a_step_did_not_use_warns_once(monkeypatch, caplog, name):
@@ -292,3 +293,86 @@ def test_side_stream_gemms_count_as_used(monkeypatch):
     gtp_wgrad_stream.run(lambda: None, ())
     gtp._check_engagement()
     assert not gtp._WARNED
+
+
+def _gdp_stack_args():
+    """A GTP2 Gated Delta Product + MoE stack with two GDP mixers (MEME), Adam, MXFP8."""
+    from tests.unit_tests.generalized_tensor_parallel.test_gtp_fp8_param_gather import (
+        _gdp_moe_test_args,
+    )
+
+    args = _gdp_moe_test_args(True, num_weight_shards=2)
+    for key in [k for k in args if k.startswith("muon_")] + ["use_layer_wise_param_layout"]:
+        args.pop(key)
+    args.update(optimizer="adam", num_layers=4, hybrid_layer_pattern="MEME")
+    return args
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(
+    get_device_arch_version() < 10, reason="MXFP8 is supported since Blackwell architecture"
+)
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.skipif(not is_te_min_version("2.3.0.dev0"), reason="TE 2.3.0.dev0 is required")
+def test_held_gdp_in_proj_wgrad_trains_identically(monkeypatch, caplog):
+    """Holding the GDP in_proj wgrad GEMMs for the next GDP scan trains bit for bit the same.
+
+    One mixer's held GEMM is enqueued by the other mixer's scan hook; the last one by the fence.
+    """
+    from tests.unit_tests.generalized_tensor_parallel.test_gtp_fp8_param_gather import (
+        FLA_SEQUENCE_PACKING_REASON,
+        HAVE_GDP_DEPS,
+    )
+
+    if not HAVE_GDP_DEPS:
+        pytest.skip(
+            FLA_SEQUENCE_PACKING_REASON or "GDP needs mamba-ssm, einops, FLA, causal-conv1d"
+        )
+    if Utils.world_size != 4:
+        pytest.skip("Requires exactly 4 torchrun ranks")
+    from megatron.core.ssm import gated_delta_product
+    from megatron.core.tensor_parallel import gtp_wgrad_stream
+
+    # Deterministic causal-conv dweight, so two runs can match bit for bit.
+    monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
+    holds, scan_flushes = [], []
+    original_hold, original_flush = gtp_wgrad_stream.hold, gated_delta_product._flush_held_wgrad
+
+    def counting_hold(gemm, operands, out):
+        holds.append(True)
+        return original_hold(gemm, operands, out)
+
+    def counting_flush(grad):
+        scan_flushes.append(gtp_wgrad_stream._HELD is not None)
+        return original_flush(grad)
+
+    monkeypatch.setattr(gtp_wgrad_stream, "hold", counting_hold)
+    monkeypatch.setattr(gated_delta_product, "_flush_held_wgrad", counting_flush)
+    harness = _FP8ParamHarness()
+    harness.setup_method(None)
+    harness.seq_length = 128
+    harness.micro_batch_size = 1
+    try:
+        args = _gdp_stack_args()
+        with caplog.at_level(logging.WARNING):
+            held = harness._run_test_helper(
+                recipe="mxfp8",
+                gtp_remat_wgrad_side_stream=True,
+                gtp_remat_hold_gdp_in_proj_wgrad=True,
+                **args,
+            )
+        unused = [r.getMessage() for r in caplog.records if r.getMessage().startswith("gtp_remat_")]
+        assert not unused, unused
+        assert holds, "no in_proj wgrad GEMM was held"
+        assert any(scan_flushes), "no GDP scan enqueued a held GEMM"
+        plain = harness._run_test_helper(recipe="mxfp8", **args)
+    finally:
+        harness.teardown_method(None)
+        gtp.update_gtp_config(
+            pad_for_alignment=16,
+            calculate_per_token_loss=False,
+            wgrad_side_stream=False,
+            hold_gdp_in_proj_wgrad=False,
+        )
+    assert torch.isfinite(held).all(), held
+    assert torch.equal(held, plain), (held, plain)

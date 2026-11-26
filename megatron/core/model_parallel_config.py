@@ -183,6 +183,13 @@ class ModelParallelConfig:
     chain does not queue behind it; the weight's reduce-scatter is issued from that stream and
     the GTP grad-reduction fence joins it. Bitwise identical."""
 
+    gtp_remat_hold_gdp_in_proj_wgrad: bool = False
+    """With gtp_remat_wgrad_side_stream, hold each Gated Delta Product mixer's in_proj wgrad GEMM
+    and its GTP_remat reduce-scatter, and enqueue them on the wgrad side stream when the next GDP
+    layer's backward scan is about to launch, so they run beside the scan instead of ahead of it.
+    The reduce-scatter's fold into main_grad is owed late, like a chain head's. Bitwise
+    identical."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -785,6 +792,10 @@ class ModelParallelConfig:
         if self.gtp_remat_separate_rs_communicator and "rs" not in (self.gtp_remat_nccl_ub or ()):
             raise ValueError(
                 "gtp_remat_separate_rs_communicator requires gtp_remat_nccl_ub with rs"
+            )
+        if self.gtp_remat_hold_gdp_in_proj_wgrad and not self.gtp_remat_wgrad_side_stream:
+            raise ValueError(
+                "gtp_remat_hold_gdp_in_proj_wgrad requires gtp_remat_wgrad_side_stream"
             )
         if self.gtp_remat_device_grad_finite_check and not self.gtp_remat_fused_wgrad_finite_check:
             raise ValueError(

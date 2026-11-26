@@ -252,3 +252,10 @@ def test_wgrad_side_stream_requires_dense_gtp_remat():
             expert_tensor_parallel_num_weight_shards=2, gtp_remat_wgrad_side_stream=True
         )
     ModelParallelConfig(tensor_parallel_num_weight_shards=2, gtp_remat_wgrad_side_stream=True)
+
+
+def test_hold_gdp_in_proj_wgrad_requires_wgrad_side_stream():
+    kwargs = dict(tensor_parallel_num_weight_shards=2, gtp_remat_hold_gdp_in_proj_wgrad=True)
+    with pytest.raises(ValueError, match="requires gtp_remat_wgrad_side_stream"):
+        ModelParallelConfig(**kwargs)
+    ModelParallelConfig(gtp_remat_wgrad_side_stream=True, **kwargs)

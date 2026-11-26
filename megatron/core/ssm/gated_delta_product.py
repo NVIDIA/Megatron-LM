@@ -38,7 +38,7 @@ from megatron.core.ssm.gdp_context_parallel import GDPContextParallel
 from megatron.core.ssm.packed_seq_helpers import check_fla_sequence_packing_support, get_cu_seqlens
 from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
 from megatron.core.ssm.utils import _validate_dynamic_cp_head_geometry
-from megatron.core.tensor_parallel import get_cuda_rng_tracker
+from megatron.core.tensor_parallel import get_cuda_rng_tracker, gtp_wgrad_stream
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.module import (
@@ -134,6 +134,16 @@ from megatron.core.ssm.ops.gdp import (
 from megatron.core.ssm.ops.gdp.common import CHUNK_SIZE as GDP_INFERENCE_CHUNK_SIZE
 
 logger = logging.getLogger(__name__)
+
+
+def _flush_held_wgrad(grad: torch.Tensor) -> None:
+    """Backward hook on a GDP scan's output: enqueue a held in_proj wgrad GEMM beside the scan.
+
+    Args:
+        grad: The scan output's gradient, left unchanged.
+    """
+    del grad
+    gtp_wgrad_stream.flush()
 
 
 def _kernel_accepts_kwarg(kernel, name: str) -> bool:
@@ -416,6 +426,9 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             name=(name + f".in_proj") if name is not None else None,
         )
         setattr(self.in_proj.weight, "use_muon", False)
+        if config.gtp_remat_hold_gdp_in_proj_wgrad:
+            # Its wgrad GEMM runs beside the next GDP layer's backward scan (gtp_wgrad_stream).
+            setattr(self.in_proj.weight, gtp_wgrad_stream.DEFER_ATTR, True)
         if self.in_proj.bias is not None:
             setattr(self.in_proj.bias, "use_muon", False)
 
@@ -913,6 +926,10 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 cu_seqlens=cu_seqlens,
                 **self.gdp_kernel_extra_kwargs,
             )
+        if core_attn_out.requires_grad and gtp_wgrad_stream.hold_deferred():
+            # This scan's backward launches right after its output grad: a held in_proj wgrad
+            # GEMM (an earlier GDP layer's) starts there, beside it.
+            core_attn_out.register_hook(_flush_held_wgrad)
         if self.config.gdp_cutedsl_kernel:
             core_attn_out = rearrange(
                 core_attn_out, "(b l) (h p) -> b l h p", b=VKQ.shape[0], p=self.headdim

@@ -586,14 +586,30 @@ _wgrad_buf_pool: Dict[tuple, list] = {}
 _GTP_GROUPED_BUF_PARITY_COUNTER: Dict[tuple, int] = {}
 
 
-def _alloc_symmetric_wgrad_buffer(weight, dtype, device) -> torch.Tensor:
+def _alloc_symmetric_wgrad_buffer(weight, dtype, device, held=False) -> torch.Tensor:
     """Padded send buffer from the registered recycling pool, pad tail zeroed (the RS
-    sends the whole buffer, and a recycled buffer may hold stale rows)."""
+    sends the whole buffer, and a recycled buffer may hold stale rows).
+
+    ``held``: the buffer of a wgrad GEMM that gtp_wgrad_stream holds. Nothing is enqueued
+    here: the wait for the buffer's prior use and the pad zeroing go on the buffer
+    (``gtp_wgrad_stream.PREPARE_ATTR``), for the stream that runs the GEMM, right before it.
+    """
     buf = symmetric_wgrad_pool.alloc(
-        weight._unsharded_shape_padded, dtype, device, weight._rs_comm_group()
+        weight._unsharded_shape_padded, dtype, device, weight._rs_comm_group(), wait=not held
     )
-    if weight.pad_length:
-        buf[weight._unsharded_shape[0] :].zero_()
+    if not held:
+        if weight.pad_length:
+            buf[weight._unsharded_shape[0] :].zero_()
+        return buf
+    reuse_event = buf._gtp_wgrad_reuse_event
+
+    def prepare():
+        if reuse_event is not None:
+            torch.cuda.current_stream().wait_event(reuse_event)
+        if weight.pad_length:
+            buf[weight._unsharded_shape[0] :].zero_()
+
+    setattr(buf, gtp_wgrad_stream.PREPARE_ATTR, prepare)
     return buf
 
 
@@ -1189,6 +1205,12 @@ _ENGAGEMENT_CHECKS: Dict[str, Tuple[Callable[[], bool], str]] = {
         "buffer from TE Linear or LayerNormLinear outside a CUDA graph, so none ran on the side "
         "stream",
     ),
+    "hold_gdp_in_proj_wgrad": (
+        lambda: GTP_CONFIG.hold_gdp_in_proj_wgrad,
+        "gtp_remat_hold_gdp_in_proj_wgrad: no GDP in_proj wgrad GEMM of a step's backward was "
+        "held (that needs two Gated Delta Product mixers on this pipeline stage, with GTP_remat "
+        "in_proj weights outside CUDA graphs), so none ran beside a GDP scan",
+    ),
 }
 _ENGAGED: set = set()
 # Warnings already logged (by key), so each is logged once per process.
@@ -1227,6 +1249,10 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     runner's replay stream (its tail = captured Phase 2 main_grad.add_). Under whole-step capture
     there are no per-layer runners, so that second wait is skipped. No-op when GTP is inactive.
     """
+    if gtp_wgrad_stream.hold_deferred() and not torch.cuda.is_current_stream_capturing():
+        # Fold the owed late folds (an earlier held in_proj's among them) before the join
+        # issues the last held reduce-scatter, so its output does not stack on theirs.
+        _advance_late_folds(fold_all=True)
     # Side-stream wgrad GEMMs feed the folds and reduce-scatters below.
     gtp_wgrad_stream.join()
     # Before the drain: wait_async_comms() waits without adding, losing the result.
@@ -1333,6 +1359,9 @@ class GTPRematConfig:
     # Run dense GTP wgrad GEMMs (TE Linear / LayerNormLinear) on one side stream. See
     # gtp_wgrad_stream; set through configure_gtp_remat_from_recipe, which installs it.
     wgrad_side_stream: bool = False
+    # With wgrad_side_stream: hold a GDP in_proj's wgrad GEMM and reduce-scatter for the next
+    # GDP backward scan. See gtp_wgrad_stream.hold.
+    hold_gdp_in_proj_wgrad: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -1437,6 +1466,7 @@ def configure_gtp_remat_from_recipe(
     fused_wgrad_fold=False,
     late_chain_head_fold=False,
     wgrad_side_stream=False,
+    hold_gdp_in_proj_wgrad=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -1461,9 +1491,10 @@ def configure_gtp_remat_from_recipe(
         fused_wgrad_fold=fused_wgrad_fold,
         late_chain_head_fold=late_chain_head_fold,
         wgrad_side_stream=wgrad_side_stream,
+        hold_gdp_in_proj_wgrad=hold_gdp_in_proj_wgrad,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
-    gtp_wgrad_stream.install(enabled=wgrad_side_stream)
+    gtp_wgrad_stream.install(enabled=wgrad_side_stream, hold_deferred=hold_gdp_in_proj_wgrad)
 
     if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
         logger.info("> GTP_remat enabled. %s", GTP_CONFIG)
@@ -3451,6 +3482,13 @@ class GTPShardedParam(torch.nn.Parameter):
             ring_slot.wait_for_reader()
             return ring_slot.tensor[: self._unsharded_shape[0]]
 
+        # Its GEMM is held for the next GDP backward scan (gtp_wgrad_stream).
+        held = (
+            getattr(self, gtp_wgrad_stream.DEFER_ATTR, False)
+            and not self._wgrad_accum_enabled
+            and gtp_wgrad_stream.hold_deferred()
+            and gtp_wgrad_stream.active()
+        )
         # TODO: Merge the ring wgrad slot and symmetric wgrad slot into a single slot.
         rs_group = self._rs_comm_group()
         if uses_gtp_symm_pool(rs_group, collective="rs"):
@@ -3483,13 +3521,18 @@ class GTPShardedParam(torch.nn.Parameter):
                 # compute stream, so fence it or the GEMM clobbers an in-flight send.
                 self.rs_event.wait()
 
-            buf = _alloc_symmetric_wgrad_buffer(self, self.main_grad.dtype, self.device)
+            buf = _alloc_symmetric_wgrad_buffer(self, self.main_grad.dtype, self.device, held=held)
             self._wgrad_symm_slot = buf
             out = buf[: self._unsharded_shape[0]]
+            if held:
+                prepare = gtp_wgrad_stream.PREPARE_ATTR
+                setattr(out, prepare, getattr(buf, prepare))
+                delattr(buf, prepare)
         else:
             out = _wgrad_pool_get(self._unsharded_shape, self.main_grad.dtype, self.device)
-        # Marks a GEMM writing it as a GTP wgrad GEMM (gtp_wgrad_stream).
+        # Marks a GEMM writing it as a GTP wgrad GEMM (gtp_wgrad_stream), held or not.
         setattr(out, gtp_wgrad_stream.BUFFER_ATTR, True)
+        setattr(out, gtp_wgrad_stream.DEFER_ATTR, held)
         return out
 
     def register_ub_pool(self, pool: torch.cuda.MemPool) -> None:
@@ -3952,14 +3995,31 @@ class GTPShardedParam(torch.nn.Parameter):
 
         return send_bufs, release_bufs
 
-    def wgrad_reduce_scatter(self, wgrad, nvtx_label=None, async_op=None):
+    def wgrad_reduce_scatter(self, wgrad, nvtx_label=None, async_op=None, held=False):
         """Reduce-scatter wgrad(s): sync for the last weight, async+deferred for others.
         Accepts a single tensor (non-routed) or a list (routed experts).
+
+        A wgrad whose GEMM gtp_wgrad_stream holds is reduce-scattered when that GEMM is
+        enqueued (``held``). By then the chain predecessor's cascade has passed it, so its fold
+        is owed late, like a chain head's. Its own cascade step runs at the hold, where it would
+        run without the hold, so the chain successor folds and frees its buffers there.
 
         Returns:
             Single tensor or list for sync (last weight) — backward returns this.
             None or tuple of Nones for async — backward returns this.
         """
+        if gtp_wgrad_stream.holds(wgrad):
+            gtp_wgrad_stream.hold_finalize(
+                lambda: self.wgrad_reduce_scatter(wgrad, nvtx_label=nvtx_label, held=True)
+            )
+            if GTP_CONFIG.async_reduction:
+                self._drain_next_w_reduce_scatter()
+            return None
+        if hasattr(wgrad, gtp_wgrad_stream.PREPARE_ATTR):
+            raise RuntimeError(
+                f"[GTP] {self._debug_name}: its wgrad GEMM wrote a held send buffer without "
+                "being held, so it never waited for the buffer's prior use."
+            )
         batched = isinstance(wgrad, (list, tuple))
         wgrads = list(wgrad) if batched else [wgrad]
         weights = self._weights
@@ -3989,13 +4049,19 @@ class GTPShardedParam(torch.nn.Parameter):
 
         late_fold = False
         if async_op is None:
-            # An eager fp32-accum chain head may go async too; its fold is then owed late (see
-            # _GTP_LATE_FOLDS) instead of waiting on the compute stream right after issue.
+            # An eager fp32-accum chain head may go async too, and a held wgrad does; its fold
+            # is then owed late (see _GTP_LATE_FOLDS) instead of waiting on the compute stream
+            # right after issue.
             late_fold = (
-                GTP_CONFIG.late_chain_head_fold
-                and GTP_CONFIG.async_reduction
-                and self.prev_w is None
-                and self._rs_uses_fp32_accumulation()
+                GTP_CONFIG.async_reduction
+                and (
+                    held
+                    or (
+                        GTP_CONFIG.late_chain_head_fold
+                        and self.prev_w is None
+                        and self._rs_uses_fp32_accumulation()
+                    )
+                )
                 and not _chain_is_graphed(self.chain_id)
                 and not torch.cuda.is_current_stream_capturing()
             )
@@ -4014,6 +4080,13 @@ class GTPShardedParam(torch.nn.Parameter):
                 # Own communicator: fold at completion on the RS stream; the host side stays
                 # one RS later (_complete_rs_fold), where the cascade folds on the compute stream.
                 self._fold_on_rs_stream()
+                if held:
+                    # The late fold comes after the next held wgrad checks out its send buffer.
+                    # Hand this one back now, tagged with the fold's completion, so the pool
+                    # keeps one buffer; the next held GEMM waits for it (PREPARE_ATTR).
+                    self._release_wgrad_scratch(
+                        ("_wgrad_input_bufs",), ready_event=self._rs_fold_done
+                    )
             ret = tuple([None] * len(wgrads)) if batched else None
         else:
             # Sync reduce-scatter — reached as the natural chain-head case; the RS is
@@ -4033,16 +4106,16 @@ class GTPShardedParam(torch.nn.Parameter):
             self._release_wgrad_scratch(ready_event=self.rs_event)
             ret = result if batched else result[0]
 
-        if GTP_CONFIG.late_chain_head_fold:
-            # Issued after this one, so an owed fold never waits ahead of it on the NIC.
-            _advance_late_folds()
-            if late_fold:
-                _GTP_LATE_FOLDS.append([self, _LATE_FOLD_DEPTH])
+        # Issued after this one, so an owed fold never waits ahead of it on the NIC.
+        _advance_late_folds()
+        if late_fold:
+            _GTP_LATE_FOLDS.append([self, _LATE_FOLD_DEPTH])
+            if not held:
                 _ENGAGED.add("late_chain_head_fold")
 
         # Wait for last reduce scatter if it was async
         # Currently only support reduce scattering in reverse order
-        if GTP_CONFIG.async_reduction:
+        if GTP_CONFIG.async_reduction and not held:
             self._drain_next_w_reduce_scatter()
 
         return ret
