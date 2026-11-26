@@ -702,3 +702,16 @@ def test_device_grad_finite_check_requires_overlap_grad_reduce(run_config):
     run_config.ddp.overlap_grad_reduce = False
     with pytest.raises(ValueError, match="gtp_remat_device_grad_finite_check requires overlap"):
         run_config.validate()
+
+
+def test_late_chain_head_fold_requires_the_gtp_fp32_accumulation_reduce_scatter(run_config):
+    run_config.model.transformer.gtp_remat_late_chain_head_fold = True
+    run_config.ddp.gtp_remat_reduce_scatter_with_fp32_accumulation = True
+    run_config.validate()
+    run_config.ddp.grad_reduce_in_fp32 = True  # Turns the fp32-accumulation reduce-scatter off.
+    with pytest.raises(ValueError, match="gtp_remat_late_chain_head_fold requires"):
+        run_config.validate()
+    run_config.ddp.grad_reduce_in_fp32 = False
+    run_config.ddp.gtp_remat_reduce_scatter_with_fp32_accumulation = False
+    with pytest.raises(ValueError, match="gtp_remat_late_chain_head_fold requires"):
+        run_config.validate()

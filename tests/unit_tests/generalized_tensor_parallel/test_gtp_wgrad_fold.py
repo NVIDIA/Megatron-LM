@@ -122,7 +122,7 @@ def test_fold_kernel_folds_what_it_takes_and_warns_once_for_the_rest(monkeypatch
     assert len(_flag_warnings(caplog, "fused_wgrad_fold")) == 1
 
 
-@pytest.mark.parametrize("name", ["copy_first_wgrad_fold"])
+@pytest.mark.parametrize("name", ["copy_first_wgrad_fold", "late_chain_head_fold"])
 def test_an_option_a_step_did_not_use_warns_once(monkeypatch, caplog, name):
     """The GTP fence warns, once per process, about an option that is on but that a step's
     backward used nowhere; a step that used it stays quiet."""
@@ -141,7 +141,12 @@ def test_an_option_a_step_did_not_use_warns_once(monkeypatch, caplog, name):
 
 
 # GTP_CONFIG keys the fold options set; reset after every run.
-_FOLD_KEYS = ("copy_first_wgrad_fold", "fused_wgrad_fold", "reduce_scatter_with_fp32_accumulation")
+_FOLD_KEYS = (
+    "copy_first_wgrad_fold",
+    "fused_wgrad_fold",
+    "late_chain_head_fold",
+    "reduce_scatter_with_fp32_accumulation",
+)
 
 # Routed experts sharded four ways, with the fp32-accumulating reduce-scatter: its all-to-all
 # shards are what the fold kernel sums. BF16 grad reduction, since FP32 grad reduction turns the
@@ -152,6 +157,27 @@ _EGTP4_FP32_ACCUM = dict(
     gtp_remat_reduce_scatter_with_fp32_accumulation=True,
     grad_reduce_in_bf16=True,
 )
+
+
+class _LateWeight:
+    def __init__(self, folds):
+        self.folds = folds
+
+    def _fold_finished_reduce_scatter(self):
+        self.folds.append(self)
+
+
+def test_late_folds_run_two_reduce_scatters_later_or_at_the_fence(monkeypatch):
+    folds = []
+    first, second = _LateWeight(folds), _LateWeight(folds)
+    monkeypatch.setattr(gtp, "_GTP_LATE_FOLDS", [[first, gtp._LATE_FOLD_DEPTH]])
+    gtp._advance_late_folds()  # the next reduce-scatter
+    gtp._GTP_LATE_FOLDS.append([second, gtp._LATE_FOLD_DEPTH])
+    assert folds == []
+    gtp._advance_late_folds()  # the second one after first's
+    assert folds == [first]
+    gtp._advance_late_folds(fold_all=True)  # the fence
+    assert folds == [first, second] and not gtp._GTP_LATE_FOLDS
 
 
 def _train(**flags):
@@ -187,8 +213,15 @@ def _train(**flags):
             dict(gtp_remat_fused_wgrad_fold=True, gtp_remat_copy_first_wgrad_fold=True),
             _EGTP4_FP32_ACCUM,
         ),
+        (dict(gtp_remat_late_chain_head_fold=True), _EGTP4_FP32_ACCUM),
     ],
-    ids=["copy_first", "fused", "fused_fp32_accum", "fused_copy_first_fp32_accum"],
+    ids=[
+        "copy_first",
+        "fused",
+        "fused_fp32_accum",
+        "fused_copy_first_fp32_accum",
+        "late_head_fp32_accum",
+    ],
 )
 def test_fold_option_trains_identically(options, setup, caplog):
     """Each fold option trains to the same losses as the default fold, and is used."""

@@ -524,6 +524,17 @@ class PretrainConfigContainer(ConfigContainerBase):
                 "gtp_remat_device_grad_finite_check requires overlap_grad_reduce "
                 "(--overlap-grad-reduce)"
             )
+        # _finalize turns the fp32-accumulation reduce-scatter off under grad_reduce_in_fp32.
+        if transformer.gtp_remat_late_chain_head_fold and not (
+            getattr(self.ddp, "gtp_remat_reduce_scatter_with_fp32_accumulation", False)
+            and not self.ddp.grad_reduce_in_fp32
+        ):
+            raise ValueError(
+                "gtp_remat_late_chain_head_fold requires "
+                "gtp_remat_reduce_scatter_with_fp32_accumulation "
+                "(--gtp-remat-reduce-scatter-with-fp32-accumulation), which grad_reduce_in_fp32 "
+                "turns off"
+            )
         self._validate_checkpoint()
         if self.fault_tolerance.enable_ft_package and not self.checkpoint.save:
             raise ValueError("checkpointing save dir must be set to enable fault tolerance")

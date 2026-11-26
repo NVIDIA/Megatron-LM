@@ -164,6 +164,12 @@ class ModelParallelConfig:
     wgrad check on, the flag is set on the reduced shard after the reduce-scatter instead of on
     the local wgrad before it, so it no longer names the originating rank. Bitwise identical."""
 
+    gtp_remat_late_chain_head_fold: bool = False
+    """Issue an eager chain head's fp32-accumulation wgrad reduce-scatter (for example the first
+    routed-expert layer's) asynchronously and fold it into main_grad two reduce-scatters later, or
+    at the GTP grad-reduction fence, instead of waiting for it on the compute stream right after
+    issue. Bitwise identical."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -745,6 +751,19 @@ class ModelParallelConfig:
                     f"{name} requires dense GTP_remat: tensor_parallel_num_weight_shards above "
                     "tensor_model_parallel_size"
                 )
+        # The fp32-accumulation reduce-scatter runs on such a group only.
+        if self.gtp_remat_late_chain_head_fold and not any(
+            size > 2 and "rs" not in (nccl_ub or ())
+            for size, nccl_ub in (
+                (self.gtp_weight_remat_size, self.gtp_remat_nccl_ub),
+                (self.expert_gtp_weight_remat_size, self.gtp_expert_remat_nccl_ub),
+            )
+        ):
+            raise ValueError(
+                "gtp_remat_late_chain_head_fold requires a GTP_remat group of more than two ranks "
+                "whose reduce-scatter is not in symmetric memory (no rs in gtp_remat_nccl_ub or "
+                "gtp_expert_remat_nccl_ub)"
+            )
         if self.gtp_remat_device_grad_finite_check and not self.gtp_remat_fused_wgrad_finite_check:
             raise ValueError(
                 "gtp_remat_device_grad_finite_check requires gtp_remat_fused_wgrad_finite_check"

@@ -213,3 +213,23 @@ def test_device_grad_finite_check_requires_fused_wgrad_finite_check():
     with pytest.raises(ValueError, match="requires gtp_remat_fused_wgrad_finite_check"):
         ModelParallelConfig(**kwargs)
     ModelParallelConfig(gtp_remat_fused_wgrad_finite_check=True, **kwargs)
+
+
+def test_late_chain_head_fold_requires_an_fp32_accumulation_group():
+    """The fp32-accumulation reduce-scatter runs only on a group of more than two ranks
+    without a symmetric-memory reduce-scatter."""
+    flag = dict(gtp_remat_late_chain_head_fold=True)
+    for kwargs in (
+        dict(tensor_parallel_num_weight_shards=2, expert_tensor_parallel_num_weight_shards=2),
+        dict(tensor_parallel_num_weight_shards=4, gtp_remat_nccl_ub=["rs"]),
+        {},
+    ):
+        with pytest.raises(ValueError, match="gtp_remat_late_chain_head_fold requires a GTP"):
+            ModelParallelConfig(**kwargs, **flag)
+    ModelParallelConfig(tensor_parallel_num_weight_shards=4, gtp_remat_nccl_ub=["ag"], **flag)
+    ModelParallelConfig(
+        tensor_parallel_num_weight_shards=4,
+        gtp_remat_nccl_ub=["rs"],
+        expert_tensor_parallel_num_weight_shards=4,
+        **flag,
+    )

@@ -4277,7 +4277,11 @@ class TransformerConfig(ModelParallelConfig):
                         "graph captures every GTP_remat weight gather"
                     )
             # These change eager GTP_remat backward work only.
-            for name in ("gtp_remat_copy_first_wgrad_fold", "gtp_remat_fused_wgrad_finite_check"):
+            for name in (
+                "gtp_remat_copy_first_wgrad_fold",
+                "gtp_remat_fused_wgrad_finite_check",
+                "gtp_remat_late_chain_head_fold",
+            ):
                 if getattr(self, name):
                     raise ValueError(
                         f"{name} requires cuda_graph_impl other than 'full_iteration', whose "

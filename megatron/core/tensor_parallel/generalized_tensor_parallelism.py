@@ -730,6 +730,28 @@ class _ShardsOnlyWorkHandle:
             self.all_to_all_handle.wait()
 
 
+# Chain heads whose fp32-accumulation reduce-scatter is still owed its fold, as
+# [weight, wgrad reduce-scatters still to issue before the fold]. A chain head has no cascade
+# predecessor to fold it, so by default it reduce-scatters synchronously: the compute stream
+# waits on the all-to-all right after issuing it. With GTP_CONFIG.late_chain_head_fold its fold
+# runs _LATE_FOLD_DEPTH reduce-scatters later (or at the fence) instead.
+_GTP_LATE_FOLDS: list = []
+_LATE_FOLD_DEPTH = 2
+
+
+def _advance_late_folds(fold_all: bool = False) -> None:
+    """Count one more issued wgrad reduce-scatter against each owed late fold, and fold those
+    now due (every one with ``fold_all``, at the fence) on the current stream."""
+    due = []
+    for entry in _GTP_LATE_FOLDS:
+        entry[1] -= 1
+        if fold_all or entry[1] <= 0:
+            due.append(entry)
+    for entry in due:
+        _GTP_LATE_FOLDS.remove(entry)
+        entry[0]._fold_finished_reduce_scatter()
+
+
 def _collect_inflight_wgrad_reduce_scatters() -> None:
     """Add a still-running reduce-scatter's result into main_grad.
 
@@ -1105,7 +1127,12 @@ _ENGAGEMENT_CHECKS: Dict[str, Tuple[Callable[[], bool], str]] = {
         lambda: GTP_CONFIG.copy_first_wgrad_fold,
         "gtp_remat_copy_first_wgrad_fold: no wgrad fold of a step's backward found its "
         "main_grad still zero outside a CUDA graph, so every fold adds into main_grad",
-    )
+    ),
+    "late_chain_head_fold": (
+        lambda: GTP_CONFIG.late_chain_head_fold,
+        "gtp_remat_late_chain_head_fold: no chain head of a step's backward ran the "
+        "fp32-accumulation reduce-scatter outside a CUDA graph, so no fold was made late",
+    ),
 }
 _ENGAGED: set = set()
 # Warnings already logged (by key), so each is logged once per process.
@@ -1145,6 +1172,7 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     """
     # Before the drain: wait_async_comms() waits without adding, losing the result.
     if not torch.cuda.is_current_stream_capturing():
+        _advance_late_folds(fold_all=True)
         _collect_inflight_wgrad_reduce_scatters()
     wait_async_comms()
     cur = torch.cuda.current_stream()
@@ -1240,6 +1268,9 @@ class GTPRematConfig:
     # Fold reduce-scattered wgrads (and the fp32-accum all-to-all shards, unsummed) into
     # main_grad with one CuTe DSL launch per reduce-scatter. See _fold_wgrad_rs_kernel.
     fused_wgrad_fold: bool = False
+    # Make an eager fp32-accumulation chain head's wgrad reduce-scatter async and fold it two
+    # reduce-scatters later (or at the fence). See _GTP_LATE_FOLDS.
+    late_chain_head_fold: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -1342,6 +1373,7 @@ def configure_gtp_remat_from_recipe(
     fused_wgrad_finite_check=False,
     device_grad_finite_check=False,
     fused_wgrad_fold=False,
+    late_chain_head_fold=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -1364,6 +1396,7 @@ def configure_gtp_remat_from_recipe(
         fused_wgrad_finite_check=fused_wgrad_finite_check,
         device_grad_finite_check=device_grad_finite_check,
         fused_wgrad_fold=fused_wgrad_fold,
+        late_chain_head_fold=late_chain_head_fold,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
 
@@ -3597,6 +3630,19 @@ class GTPShardedParam(torch.nn.Parameter):
             ("_rs_a2a_bufs",), stream=torch.cuda.current_stream(), ready_event=ready_event
         )
 
+    def _rs_uses_fp32_accumulation(self) -> bool:
+        """Whether this weight's reduce-scatter is the fp32-accumulation all-to-all.
+
+        It is skipped at group size <= 2 and on symm-registered groups. Its shard sum stays FP32
+        all the way into main_grad.add_, so a BF16 main_grad rounds once per microbatch instead
+        of once into a BF16 output and again on the add.
+        """
+        return (
+            GTP_CONFIG.reduce_scatter_with_fp32_accumulation
+            and self.group.size() > 2
+            and not uses_gtp_symm_pool(self.group, collective="rs")
+        )
+
     def _reduce_scatter(self, wgrads, async_op, nvtx_label=None):
         """Reduce-scatter one or more wgrads → (outputs, handle, release_bufs). Single
         tensor: plain RS; multiple: coalesced RS. ``release_bufs`` are the send buffers
@@ -3625,11 +3671,7 @@ class GTPShardedParam(torch.nn.Parameter):
         # fp32-accum all-to-all: skipped at size <= 2 and on symm-registered groups. Its shard
         # sum stays FP32 all the way into main_grad.add_, so a BF16 main_grad rounds once per
         # microbatch instead of once into a BF16 output and again on the add.
-        fp32_accumulation = (
-            GTP_CONFIG.reduce_scatter_with_fp32_accumulation
-            and self.group.size() > 2
-            and not uses_gtp_symm_pool(self.group, collective="rs")
-        )
+        fp32_accumulation = self._rs_uses_fp32_accumulation()
 
         if async_op:
             dtypes = [torch.float32 if fp32_accumulation else w.dtype for w in wgrads]
@@ -3814,8 +3856,19 @@ class GTPShardedParam(torch.nn.Parameter):
             # Accounted for here, so the cascade below must not skip the next one.
             self._already_finalized = False
 
+        late_fold = False
         if async_op is None:
-            async_op = GTP_CONFIG.async_reduction and self.prev_w is not None
+            # An eager fp32-accum chain head may go async too; its fold is then owed late (see
+            # _GTP_LATE_FOLDS) instead of waiting on the compute stream right after issue.
+            late_fold = (
+                GTP_CONFIG.late_chain_head_fold
+                and GTP_CONFIG.async_reduction
+                and self.prev_w is None
+                and self._rs_uses_fp32_accumulation()
+                and not _chain_is_graphed(self.chain_id)
+                and not torch.cuda.is_current_stream_capturing()
+            )
+            async_op = GTP_CONFIG.async_reduction and (self.prev_w is not None or late_fold)
         if async_op:
             # Async RS (not last weight — deferred finish). Pre-RS work on caller; NCCL wrap
             # lives at the collective site inside _reduce_scatter (mirrors the AG prefetch sites).
@@ -3843,6 +3896,13 @@ class GTPShardedParam(torch.nn.Parameter):
             self._release_wgrad_scratch(ready_event=self.rs_event)
             ret = result if batched else result[0]
 
+        if GTP_CONFIG.late_chain_head_fold:
+            # Issued after this one, so an owed fold never waits ahead of it on the NIC.
+            _advance_late_folds()
+            if late_fold:
+                _GTP_LATE_FOLDS.append([self, _LATE_FOLD_DEPTH])
+                _ENGAGED.add("late_chain_head_fold")
+
         # Wait for last reduce scatter if it was async
         # Currently only support reduce scattering in reverse order
         if GTP_CONFIG.async_reduction:
@@ -3856,27 +3916,29 @@ class GTPShardedParam(torch.nn.Parameter):
             # Backward normally walks the chain in reverse, so next_w has already started its
             # reduce-scatter by now. That only holds while each weight is used once per forward.
             # MTP's second embedding lookup sits late in the forward, so the embedding's backward
-            # runs before decoder layer 0 has reduce-scattered anything -- check first.
-            waited = self.next_w._wait_reduce_scatter()
+            # runs before decoder layer 0 has reduce-scattered anything -- the fold checks first.
+            self.next_w._fold_finished_reduce_scatter()
 
-            if not waited:
-                pass  # next_w has not reduce-scattered yet, or something already finalized it
-            elif getattr(self.next_w, "_already_finalized", False):
-                self.next_w._already_finalized = False
-                # No fence needed here: nothing else shares these weights' vocab-sized
-                # bucket, and the one path that does re-pop them within this backward
-                # (get_wgrad_tensor's high-water guard) fences on rs_event itself.
-            else:
-                self.next_w.rs_event.wait()
-                cache = get_global_GTP_cache()
-                next_weights = self.next_w._weights
-                wgrads = [cache.get(w._rs_ticket) for w in next_weights]
-                nvtx_range_push(f"{self.next_w._debug_name}.gtp_wgrad_accum_deferred")
-                _fold_wgrad_rs_into_main_grad(self.next_w, wgrads)
-                nvtx_range_pop(f"{self.next_w._debug_name}.gtp_wgrad_accum_deferred")
-                for w in next_weights:
-                    self._handle_megatron_grad_accum(w)
-                    cache.release(w._rs_ticket)
+    def _fold_finished_reduce_scatter(self) -> None:
+        """Fold this weight's async reduce-scatter into main_grad on the current stream, after
+        waiting for it there, and fire grad-ready. Shared by the cascade and the late folds."""
+        if not self._wait_reduce_scatter():
+            return  # not reduce-scattered yet, or something already finalized it
+        if getattr(self, "_already_finalized", False):
+            self._already_finalized = False
+            # No fence needed here: nothing else shares these weights' vocab-sized
+            # bucket, and the one path that does re-pop them within this backward
+            # (get_wgrad_tensor's high-water guard) fences on rs_event itself.
+            return
+        self.rs_event.wait()
+        cache = get_global_GTP_cache()
+        wgrads = [cache.get(w._rs_ticket) for w in self._weights]
+        nvtx_range_push(f"{self._debug_name}.gtp_wgrad_accum_deferred")
+        _fold_wgrad_rs_into_main_grad(self, wgrads)
+        nvtx_range_pop(f"{self._debug_name}.gtp_wgrad_accum_deferred")
+        for w in self._weights:
+            self._handle_megatron_grad_accum(w)
+            cache.release(w._rs_ticket)
 
     def batched_wgrad_reduce_scatter(self, wgrad_list, nvtx_label=None):
         """Batched version of wgrad_reduce_scatter."""
@@ -4400,6 +4462,7 @@ def reset_gtp_state():
         param._wgrad_accum_buf = None
         param._wgrad_accum_window.reset()
     _GTP_PENDING_WGRAD_ACCUM.clear()
+    _GTP_LATE_FOLDS.clear()
     _release_held_gathers()
     _drop_lookaheads()
     _LOOKAHEAD_AT.clear()
