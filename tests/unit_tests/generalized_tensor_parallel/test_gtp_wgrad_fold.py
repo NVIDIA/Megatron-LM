@@ -317,7 +317,8 @@ def _gdp_stack_args():
 def test_held_gdp_in_proj_wgrad_trains_identically(monkeypatch, caplog):
     """Holding the GDP in_proj wgrad GEMMs for the next GDP scan trains bit for bit the same.
 
-    One mixer's held GEMM is enqueued by the other mixer's scan hook; the last one by the fence.
+    The second mixer's held GEMM is enqueued by the first mixer's scan hook. The first mixer's
+    is not held: no later scan would release it.
     """
     from tests.unit_tests.generalized_tensor_parallel.test_gtp_fp8_param_gather import (
         FLA_SEQUENCE_PACKING_REASON,
@@ -365,6 +366,8 @@ def test_held_gdp_in_proj_wgrad_trains_identically(monkeypatch, caplog):
         assert not unused, unused
         assert holds, "no in_proj wgrad GEMM was held"
         assert any(scan_flushes), "no GDP scan enqueued a held GEMM"
+        # Per step, one held GEMM (the second mixer's), released by the first mixer's scan.
+        assert len(holds) == sum(scan_flushes), (holds, scan_flushes)
         plain = harness._run_test_helper(recipe="mxfp8", **args)
     finally:
         harness.teardown_method(None)

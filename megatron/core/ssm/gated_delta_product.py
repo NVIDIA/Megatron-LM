@@ -936,6 +936,15 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             )
         return core_attn_out, final_state
 
+    def run_in_proj_wgrad_at_own_backward(self) -> None:
+        """Do not hold the in_proj wgrad GEMM: run it on the side stream at this mixer's own
+        backward, its reduce-scatter right after.
+
+        For the stack's first GDP mixer. Its backward is the stack's last GDP one, so no later
+        scan would release a held GEMM, and the end-of-backward fence would enqueue it.
+        """
+        setattr(self.in_proj.weight, gtp_wgrad_stream.DEFER_ATTR, False)
+
     def _chunkwise_packed_metadata(
         self,
         packed_seq_params: PackedSeqParams | None,

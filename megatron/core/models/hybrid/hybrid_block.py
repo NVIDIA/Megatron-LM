@@ -403,6 +403,15 @@ class HybridStack(MegatronModule):
                 layer = HyperConnectionHybridLayer(config=layer_config, layer=layer)
             self.layers.append(layer)
 
+        if self.config.gtp_remat_hold_gdp_in_proj_wgrad:
+            # The stack's first GDP mixer runs the last GDP backward: no later scan would
+            # release its held in_proj wgrad GEMM, so it runs at its own backward.
+            for module in self.layers.modules():
+                run_unheld = getattr(module, "run_in_proj_wgrad_at_own_backward", None)
+                if run_unheld is not None:
+                    run_unheld()
+                    break
+
         if self.config.cuda_graph_impl == "local":
             annotate_first_last_layer(self.layers)
 
