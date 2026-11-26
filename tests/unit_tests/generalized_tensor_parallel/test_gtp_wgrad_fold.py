@@ -126,7 +126,13 @@ def test_fold_kernel_folds_what_it_takes_and_warns_once_for_the_rest(monkeypatch
 
 
 @pytest.mark.parametrize(
-    "name", ["copy_first_wgrad_fold", "late_chain_head_fold", "separate_rs_communicator"]
+    "name",
+    [
+        "copy_first_wgrad_fold",
+        "late_chain_head_fold",
+        "separate_rs_communicator",
+        "wgrad_side_stream",
+    ],
 )
 def test_an_option_a_step_did_not_use_warns_once(monkeypatch, caplog, name):
     """The GTP fence warns, once per process, about an option that is on but that a step's
@@ -150,6 +156,7 @@ _FOLD_KEYS = (
     "copy_first_wgrad_fold",
     "fused_wgrad_fold",
     "late_chain_head_fold",
+    "wgrad_side_stream",
     "reduce_scatter_with_fp32_accumulation",
 )
 
@@ -219,6 +226,7 @@ def _train(**flags):
             _EGTP4_FP32_ACCUM,
         ),
         (dict(gtp_remat_late_chain_head_fold=True), _EGTP4_FP32_ACCUM),
+        (dict(gtp_remat_wgrad_side_stream=True), {}),
     ],
     ids=[
         "copy_first",
@@ -226,6 +234,7 @@ def _train(**flags):
         "fused_fp32_accum",
         "fused_copy_first_fp32_accum",
         "late_head_fp32_accum",
+        "wgrad_side_stream",
     ],
 )
 def test_fold_option_trains_identically(options, setup, caplog):
@@ -239,3 +248,47 @@ def test_fold_option_trains_identically(options, setup, caplog):
     off = _train(**setup)
     assert torch.isfinite(on).all(), on
     assert torch.equal(on, off), (on, off)
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(
+    get_device_arch_version() < 10, reason="MXFP8 is supported since Blackwell architecture"
+)
+@pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+@pytest.mark.skipif(not is_te_min_version("2.3.0.dev0"), reason="TE 2.3.0.dev0 is required")
+def test_wgrad_side_stream_routes_the_dense_wgrad_gemms(monkeypatch):
+    """With the option on, dense GTP wgrad GEMMs go through the side stream; off, none do."""
+    if Utils.world_size != 4:
+        pytest.skip("Requires exactly 4 torchrun ranks")
+    from megatron.core.tensor_parallel import gtp_wgrad_stream
+
+    routed = []
+    original = gtp_wgrad_stream.run
+
+    def counting(gemms, tensors):
+        routed.append(True)
+        return original(gemms, tensors)
+
+    monkeypatch.setattr(gtp_wgrad_stream, "run", counting)
+    _train(gtp_remat_wgrad_side_stream=True)
+    assert routed, "no wgrad GEMM was routed to the side stream"
+    routed.clear()
+    _train()
+    assert not routed, "wgrad GEMMs were routed with the option off"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_side_stream_gemms_count_as_used(monkeypatch):
+    """The GTP fence reads what the side stream ran since the last fence."""
+    from megatron.core.tensor_parallel import gtp_wgrad_stream
+
+    monkeypatch.setattr(gtp, "_ENGAGED", set())
+    monkeypatch.setattr(gtp, "_WARNED", set())
+    gtp_wgrad_stream.take_used()
+    gtp_wgrad_stream.run(lambda: None, ())
+    assert gtp_wgrad_stream.take_used() == {"wgrad_side_stream"}
+    assert gtp_wgrad_stream.take_used() == set()
+    _enable(monkeypatch, "wgrad_side_stream")
+    gtp_wgrad_stream.run(lambda: None, ())
+    gtp._check_engagement()
+    assert not gtp._WARNED

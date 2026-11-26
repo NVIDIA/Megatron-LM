@@ -177,6 +177,12 @@ class ModelParallelConfig:
     fold into main_grad runs on the reduce-scatter stream at completion; the DDP grad sync of
     its bucket waits on that fold's event instead of the compute stream. Bitwise identical."""
 
+    gtp_remat_wgrad_side_stream: bool = False
+    """Run the wgrad GEMM of every dense GTP_remat weight in TE Linear / LayerNormLinear on one side
+    stream, with its own cuBLAS workspace, after the compute stream's work so far, so the dgrad
+    chain does not queue behind it; the weight's reduce-scatter is issued from that stream and
+    the GTP grad-reduction fence joins it. Bitwise identical."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -756,6 +762,7 @@ class ModelParallelConfig:
             "gtp_remat_hold_output_layer_gather",
             "gtp_remat_block_entry_weight_gather",
             "gtp_remat_separate_rs_communicator",
+            "gtp_remat_wgrad_side_stream",
         ):
             if getattr(self, name) and self.gtp_weight_remat_size == 1:
                 raise ValueError(

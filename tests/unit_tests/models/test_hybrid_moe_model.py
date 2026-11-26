@@ -182,6 +182,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "gtp_remat_fused_wgrad_fold": False,
     "gtp_remat_late_chain_head_fold": False,
     "gtp_remat_separate_rs_communicator": False,
+    "gtp_remat_wgrad_side_stream": False,
     "glu_linear_offset": 0.0,
     "grad_scale_func": None,
     "mtp_grad_scale_func": None,

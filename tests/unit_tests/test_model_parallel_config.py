@@ -244,3 +244,11 @@ def test_separate_rs_communicator_requires_dense_symmetric_memory_reduce_scatter
             expert_tensor_parallel_num_weight_shards=2, gtp_remat_nccl_ub=["rs"], **flag
         )
     ModelParallelConfig(tensor_parallel_num_weight_shards=2, gtp_remat_nccl_ub=["rs"], **flag)
+
+
+def test_wgrad_side_stream_requires_dense_gtp_remat():
+    with pytest.raises(ValueError, match="gtp_remat_wgrad_side_stream requires dense GTP_remat"):
+        ModelParallelConfig(
+            expert_tensor_parallel_num_weight_shards=2, gtp_remat_wgrad_side_stream=True
+        )
+    ModelParallelConfig(tensor_parallel_num_weight_shards=2, gtp_remat_wgrad_side_stream=True)

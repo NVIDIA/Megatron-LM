@@ -36,6 +36,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 import torch
 from packaging.version import Version
 
+from megatron.core.tensor_parallel import gtp_wgrad_stream
 from megatron.core.tensor_parallel.gtp_cuda_graphs import (
     allocate_graph_wgrad_rings,
     clear_graph_wgrad_rings,
@@ -1182,6 +1183,12 @@ _ENGAGEMENT_CHECKS: Dict[str, Tuple[Callable[[], bool], str]] = {
         "gtp_remat_separate_rs_communicator: no dense GTP_remat wgrad reduce-scatter of a step's "
         "backward ran outside a CUDA graph, so none used the second communicator",
     ),
+    "wgrad_side_stream": (
+        lambda: GTP_CONFIG.wgrad_side_stream,
+        "gtp_remat_wgrad_side_stream: no wgrad GEMM of a step's backward wrote a GTP_remat wgrad "
+        "buffer from TE Linear or LayerNormLinear outside a CUDA graph, so none ran on the side "
+        "stream",
+    ),
 }
 _ENGAGED: set = set()
 # Warnings already logged (by key), so each is logged once per process.
@@ -1206,6 +1213,7 @@ def _warn_once(key: str, message: str) -> None:
 def _check_engagement() -> None:
     """Warn once about each option in _ENGAGEMENT_CHECKS that is on but that this step's
     backward used nowhere, then start the next step's record."""
+    _ENGAGED.update(gtp_wgrad_stream.take_used())
     for name, (enabled, message) in _ENGAGEMENT_CHECKS.items():
         if enabled() and name not in _ENGAGED:
             _warn_once(name, message)
@@ -1219,6 +1227,8 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     runner's replay stream (its tail = captured Phase 2 main_grad.add_). Under whole-step capture
     there are no per-layer runners, so that second wait is skipped. No-op when GTP is inactive.
     """
+    # Side-stream wgrad GEMMs feed the folds and reduce-scatters below.
+    gtp_wgrad_stream.join()
     # Before the drain: wait_async_comms() waits without adding, losing the result.
     if not torch.cuda.is_current_stream_capturing():
         _advance_late_folds(fold_all=True)
@@ -1320,6 +1330,9 @@ class GTPRematConfig:
     # Make an eager fp32-accumulation chain head's wgrad reduce-scatter async and fold it two
     # reduce-scatters later (or at the fence). See _GTP_LATE_FOLDS.
     late_chain_head_fold: bool = False
+    # Run dense GTP wgrad GEMMs (TE Linear / LayerNormLinear) on one side stream. See
+    # gtp_wgrad_stream; set through configure_gtp_remat_from_recipe, which installs it.
+    wgrad_side_stream: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -1423,6 +1436,7 @@ def configure_gtp_remat_from_recipe(
     device_grad_finite_check=False,
     fused_wgrad_fold=False,
     late_chain_head_fold=False,
+    wgrad_side_stream=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -1446,8 +1460,10 @@ def configure_gtp_remat_from_recipe(
         device_grad_finite_check=device_grad_finite_check,
         fused_wgrad_fold=fused_wgrad_fold,
         late_chain_head_fold=late_chain_head_fold,
+        wgrad_side_stream=wgrad_side_stream,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
+    gtp_wgrad_stream.install(enabled=wgrad_side_stream)
 
     if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
         logger.info("> GTP_remat enabled. %s", GTP_CONFIG)
@@ -3469,8 +3485,12 @@ class GTPShardedParam(torch.nn.Parameter):
 
             buf = _alloc_symmetric_wgrad_buffer(self, self.main_grad.dtype, self.device)
             self._wgrad_symm_slot = buf
-            return buf[: self._unsharded_shape[0]]
-        return _wgrad_pool_get(self._unsharded_shape, self.main_grad.dtype, self.device)
+            out = buf[: self._unsharded_shape[0]]
+        else:
+            out = _wgrad_pool_get(self._unsharded_shape, self.main_grad.dtype, self.device)
+        # Marks a GEMM writing it as a GTP wgrad GEMM (gtp_wgrad_stream).
+        setattr(out, gtp_wgrad_stream.BUFFER_ATTR, True)
+        return out
 
     def register_ub_pool(self, pool: torch.cuda.MemPool) -> None:
         """Register the external pool backing this param's all-gather input on its group."""
@@ -3983,9 +4003,10 @@ class GTPShardedParam(torch.nn.Parameter):
         if async_op:
             # Async RS (not last weight — deferred finish). Pre-RS work on caller; NCCL wrap
             # lives at the collective site inside _reduce_scatter (mirrors the AG prefetch sites).
-            _, rs_handle, release_bufs = self._reduce_scatter(
-                wgrads, async_op=True, nvtx_label=nvtx_label
-            )
+            with gtp_wgrad_stream.issue_context(async_op=True):
+                _, rs_handle, release_bufs = self._reduce_scatter(
+                    wgrads, async_op=True, nvtx_label=nvtx_label
+                )
             self._wgrad_rs_handle = GTPShardHandle(rs_handle, weights, reduce_scatter=True)
             # Cannot recycle yet: the async RS is still reading these on rs_stream.
             self._wgrad_input_bufs = release_bufs
@@ -3997,9 +4018,10 @@ class GTPShardedParam(torch.nn.Parameter):
         else:
             # Sync reduce-scatter — reached as the natural chain-head case; the RS is
             # complete on return, so the send buffers recycle immediately.
-            wgrads, _, release_bufs = self._reduce_scatter(
-                wgrads, async_op=False, nvtx_label=nvtx_label
-            )
+            with gtp_wgrad_stream.issue_context(async_op=False):
+                wgrads, _, release_bufs = self._reduce_scatter(
+                    wgrads, async_op=False, nvtx_label=nvtx_label
+                )
             self._record_wgrad_ring_slots_ready()
             nvtx_range_push(f"{nvtx_label}.gtp_wgrad_accum")
             _fold_wgrad_rs_into_main_grad(self, wgrads)
