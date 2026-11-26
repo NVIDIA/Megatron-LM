@@ -19,6 +19,19 @@ class TrainingConfig:
     This does not change gradient clipping or the optimizer's own norm calculation.
     """
 
+    coalesce_step_tail_reductions: bool = False
+    """Reduce the step's scalars in one world all-reduce and one host read: the grad-norm term,
+    the zero count (--log-num-zeros-in-grad), the per-token-loss token count (with
+    --fold-per-token-grad-scale), the rerun state machine's rerun request and the exit-duration
+    flag, instead of one collective and one host read each. The post-step model-parallel
+    reductions of the update result and the grad statistics are skipped, as every rank already
+    holds the same values. Requires the distributed optimizer (not the layer-wise one) without
+    Megatron FSDP, a loss scaler, a grad-norm skip threshold, DSA indexer clipping, separately
+    clipped MTP heads or vision pretraining, and --fold-per-token-grad-scale with
+    --calculate-per-token-loss (checked at startup). Where the grad statistics are not one SUM
+    over the world it warns and the step runs as usual; where the token count's data-parallel
+    group is not the world it warns and the count is reduced on its own."""
+
     vision_pretraining_type: Literal["classify", "inpaint", "dino"] | None = None
     """Vision pretraining objective, or None when vision pretraining is disabled."""
 
@@ -120,6 +133,24 @@ class TrainingConfig:
 
     iterations_to_skip: list[int] = field(default_factory=list)
     """List of 1-indexed iterations to skip during training, empty by default."""
+
+    def validate(self) -> None:
+        """Check the step-tail flags' requirements within this section.
+
+        Raises:
+            ValueError: naming the flag and the requirement it misses.
+        """
+        requirements = (
+            (
+                "--coalesce-step-tail-reductions",
+                self.coalesce_step_tail_reductions,
+                "no vision pretraining",
+                self.vision_pretraining_type is None,
+            ),
+        )
+        for flag, enabled, requirement, met in requirements:
+            if enabled and not met:
+                raise ValueError(f"{flag} requires {requirement}")
 
 
 @dataclass(kw_only=True)

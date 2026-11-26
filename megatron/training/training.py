@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 # Third-party.
+import numpy as np
 import torch
 import torch.distributed
 
@@ -46,6 +47,10 @@ from megatron.core import mpu, tensor_parallel
 from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
 from megatron.core.datasets.data_schedule import wrap_data_iterator
 from megatron.core.distributed import DistributedDataParallel as DDP
+from megatron.core.distributed.finalize_model_grads import (
+    defer_num_tokens_reduction,
+    scale_grads_by_num_tokens,
+)
 from megatron.core.distributed import (
     DistributedDataParallelConfig,
     TorchFullyShardedDataParallelConfig,
@@ -251,6 +256,7 @@ _STARTUP_TIMESTAMPS = {
 }
 
 stimer = StragglerDetector()
+logger = logging.getLogger(__name__)
 
 # Per-iteration packed-sequence (THD) accumulator. The tensor holds TWO stats,
 # both computed from the REAL ``cu_seqlens`` (i.e. unpadded sub-sequence lengths
@@ -3093,6 +3099,107 @@ def _reduce_microbatch_losses(losses_reduced, *, is_sft, sft_loss_log_mode, grou
     return loss_reduced
 
 
+_STEP_TAIL = {}
+"""Per process: 'supported', the world's agreement (settled by the first train_step) that every
+step reduces its tail scalars in one all-reduce (_reduce_step_tail_scalars); 'exit', the
+exit-duration decision the last of them reduced, for checkpoint_and_decide_exit."""
+
+
+def _step_tail_supported(cfg, optimizer) -> bool:
+    """Whether train_step reduces the step's scalars in one world all-reduce.
+
+    Requires --coalesce-step-tail-reductions and, on every rank, an optimizer whose grad
+    statistics are a world SUM and whose post-step reductions are redundant
+    (``ChainedOptimizer.step_tail_unsupported_reason``). A rank that cannot apply it warns why.
+    """
+    supported = _STEP_TAIL.get('supported')
+    if supported is None:
+        reason = None
+        if cfg.train.coalesce_step_tail_reductions:
+            if cfg.train.vision_pretraining_type is not None:
+                reason = "vision pretraining"
+            elif not hasattr(optimizer, 'step_tail_unsupported_reason'):
+                reason = "the optimizer is not a ChainedOptimizer"
+            else:
+                reason = optimizer.step_tail_unsupported_reason()
+            if reason is not None:
+                logger.warning(
+                    "--coalesce-step-tail-reductions is set but not applied: %s. Every step "
+                    "reduces its scalars separately.",
+                    reason,
+                )
+        local = cfg.train.coalesce_step_tail_reductions and reason is None
+        flag = torch.tensor([int(local)], dtype=torch.int, device='cuda')
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
+        supported = _STEP_TAIL['supported'] = bool(flag.item())
+    return supported
+
+
+def _grad_norm_on_host(norm_total: float, num_tokens: Optional[int]) -> float:
+    """The float ``.item()`` gives for the grad norm the device computes from the reduced fp64
+    norm term ``norm_total`` and token count: the same fp32 operations, each correctly rounded on
+    both sides (the fp64 -> fp32 cast, ``pow(0.5)`` (a sqrt), ``1.0 / clamp(n, 1)``
+    (``Tensor.__rtruediv__``: ``reciprocal()`` times 1.0) and the product)."""
+    grad_norm = np.sqrt(np.float32(norm_total))
+    if num_tokens is not None:
+        grad_norm = grad_norm * (np.float32(1.0) / np.float32(max(num_tokens, 1)))
+    return float(grad_norm)
+
+
+def _reduce_step_tail_scalars(cfg, optimizer, rerun_state_machine, deferred_num_tokens):
+    """Prepare the grads and reduce the step's scalars in one world all-reduce and one host read.
+
+    The SUM covers, as the separate reductions it replaces would: the grad-norm term and the zero
+    count (each a SUM over the world grad-stats group), the token counts finalize_model_grads
+    left (SUMs over its world DP group), the initial run's rerun request (any) and the
+    exit-duration flag (any).
+
+    Returns:
+        ``(grad_norm, grad_norm_float)``: the grad norm as the device tensor ``get_grad_norm``
+        returns and as the float its ``.item()`` gives (the same fp32 operations on the host).
+    """
+    assert not optimizer.prepare_grads(), "no grad scaler: the grads cannot be found non-finite"
+    norm_term, num_zeros = optimizer.local_grad_stats()
+    device_terms = [norm_term] + ([num_zeros] if num_zeros is not None else [])
+    device_terms += [num_tokens for _, num_tokens in deferred_num_tokens]
+    host_terms = []
+    rerun = rerun_state_machine.is_initial_run()
+    if rerun:
+        host_terms.append(float(rerun_state_machine.rerun_requested))
+    exit_duration = cfg.train.exit_duration_in_mins
+    if exit_duration:
+        train_time = (time.time() - _TRAIN_START_TIME) / 60.0
+        host_terms.append(float(train_time > exit_duration))
+    scalars = torch.empty(len(device_terms) + len(host_terms), dtype=torch.float64, device='cuda')
+    for i, term in enumerate(device_terms):
+        scalars[i].copy_(term.reshape(()))
+    if host_terms:
+        host = torch.tensor(host_terms, dtype=torch.float64, pin_memory=True)
+        scalars[len(device_terms) :].copy_(host, non_blocking=True)
+    torch.distributed.all_reduce(scalars, op=torch.distributed.ReduceOp.SUM)
+    reduced = scalars.tolist()
+
+    norm_total = scalars[0:1].to(torch.float32)
+    position = 1
+    if num_zeros is not None:
+        num_zeros = int(reduced[position])
+        position += 1
+    assert len(deferred_num_tokens) <= 1, "one grad scaling per step"
+    total_tokens = None
+    for model, num_tokens in deferred_num_tokens:
+        num_tokens.copy_(scalars[position])
+        scale_grads_by_num_tokens(model, num_tokens)
+        total_tokens = int(reduced[position])
+        position += 1
+    if rerun:
+        rerun_state_machine.set_reduced_rerun_request(reduced[position] > 0)
+        position += 1
+    if exit_duration:
+        _STEP_TAIL['exit'] = (reduced[position] > 0, train_time)
+    grad_norm = optimizer.set_reduced_grad_stats(norm_total, num_zeros)
+    return grad_norm, _grad_norm_on_host(reduced[0], total_tokens)
+
+
 def train_step(
     forward_step_func,
     data_iterator,
@@ -3147,7 +3254,16 @@ def train_step(
                                      (iteration + 1) % checkpoint.save_wgrads_interval == 0)
     save_dgrads_in_this_iteration = (checkpoint.save_dgrads_interval is not None and
                                      (iteration + 1) % checkpoint.save_dgrads_interval == 0)
+    # The step's scalars in one all-reduce (_reduce_step_tail_scalars); the host grad norm then.
+    step_tail = _step_tail_supported(cfg, optimizer)
+    grads_prepared = False
+    grad_norm = grad_norm_float = None
     while rerun_state_machine.should_run_forward_backward(rerun_data_iterator):
+        if grads_prepared:
+            # The forward-backward reruns: the prepared step is not taken.
+            optimizer.discard_prepared_grads()
+            grads_prepared = False
+
         # Set grad to zero.
         for model_chunk in model:
             model_chunk.zero_grad_buffer()
@@ -3266,7 +3382,14 @@ def train_step(
             if isinstance(model[0], FullyShardedDataParallelV2)
             else nullcontext()
         )
-        with grad_context, tensor_metric_context, _fb_cm, gradient_finalization_context:
+        num_tokens_cm = defer_num_tokens_reduction() if step_tail else nullcontext([])
+        with (
+            grad_context,
+            tensor_metric_context,
+            _fb_cm,
+            gradient_finalization_context,
+            num_tokens_cm as deferred_num_tokens,
+        ):
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
                 data_iterator=forward_backward_data_iterator,
@@ -3299,6 +3422,12 @@ def train_step(
         for model_chunk in model:
             model_chunk.force_all_reduce = False
 
+        if step_tail:
+            grad_norm, grad_norm_float = _reduce_step_tail_scalars(
+                cfg, optimizer, rerun_state_machine, deferred_num_tokens
+            )
+            grads_prepared = True
+
     def _save_state_dict(attr_name, label):
         # Collect state_dict of the given attribute for each parameter.
         state_dict = defaultdict(dict)
@@ -3319,6 +3448,8 @@ def train_step(
 
     should_checkpoint, should_exit, exit_code = rerun_state_machine.should_checkpoint_and_exit()
     if should_exit:
+        if grads_prepared:
+            optimizer.discard_prepared_grads()
         return {}, True, should_checkpoint, should_exit, exit_code, None, None, 0, None, scheduled_num_microbatches
 
     # Empty unused memory.
@@ -3368,7 +3499,12 @@ def train_step(
         if _otel_sg_enabled('optimizer') and _otel_step_tracer is not None else nullcontext()
     )
     with _opt_cm as _opt_span:
-        update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        if grads_prepared:
+            update_successful, grad_norm, num_zeros_in_grad = (
+                optimizer.step_with_prepared_grads(False, grad_norm)
+            )
+        else:
+            update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         if _opt_span is not None:
             _otel_set_attrs(_opt_span, {
                 "megatron.update_successful": bool(update_successful),
@@ -3397,18 +3533,29 @@ def train_step(
     # tokens (replicate dp_cp would report a 1/gtp_remat subsample -> per-step noisy). Display-only.
     dp_cp_group = getattr(pg_collection, 'dp_cp_gtp_remat', None) or pg_collection.dp_cp
     is_last_stage = is_pp_last_stage(pg_collection.pp)
-    # when freezing sub-models we may have a mixture of successful and unsucessful ranks,
-    # so we must gather across mp ranks
-    if cfg.train.check_optimizer_step_success:
-        update_successful = logical_and_across_model_parallel_group(update_successful, group=mp_group)
-    # grad_norm and num_zeros_in_grad will be None on ranks without trainable params,
-    # so we must gather across mp ranks
-    if not cfg.train.skip_sync_grad_norm_across_mp:
-        grad_norm = reduce_max_stat_across_model_parallel_group(grad_norm, group=mp_group)
-    if cfg.optimizer.log_num_zeros_in_grad:
-        num_zeros_in_grad = reduce_max_stat_across_model_parallel_group(
-            num_zeros_in_grad, group=mp_group
-        )
+    if step_tail:
+        # Every rank took these from the step's one all-reduce, and its update cannot fail
+        # (_step_tail_supported): the model-parallel MIN and MAX below would return them as they
+        # are, the stats as fp32.
+        assert update_successful
+        grad_norm = grad_norm_float
+        if cfg.optimizer.log_num_zeros_in_grad:
+            num_zeros_in_grad = float(np.float32(num_zeros_in_grad))
+    else:
+        # when freezing sub-models we may have a mixture of successful and unsucessful ranks,
+        # so we must gather across mp ranks
+        if cfg.train.check_optimizer_step_success:
+            update_successful = logical_and_across_model_parallel_group(
+                update_successful, group=mp_group
+            )
+        # grad_norm and num_zeros_in_grad will be None on ranks without trainable params,
+        # so we must gather across mp ranks
+        if not cfg.train.skip_sync_grad_norm_across_mp:
+            grad_norm = reduce_max_stat_across_model_parallel_group(grad_norm, group=mp_group)
+        if cfg.optimizer.log_num_zeros_in_grad:
+            num_zeros_in_grad = reduce_max_stat_across_model_parallel_group(
+                num_zeros_in_grad, group=mp_group
+            )
 
     # Vision momentum.
     if cfg.train.vision_pretraining_type == "dino":
@@ -4530,16 +4677,21 @@ def checkpoint_and_decide_exit(
 
     # Exit based on duration.
     if cfg.train.exit_duration_in_mins:
-        train_time = (time.time() - _TRAIN_START_TIME) / 60.0
-        done_cuda = torch.tensor(
-            [train_time > cfg.train.exit_duration_in_mins], dtype=torch.int, device='cuda'
-        )
-        # MAX all-reduce so every rank makes the SAME exit decision despite each
-        # reading its own wall-clock (a determinism guarantee, not a sync point).
-        # ~0.1ms and left unspanned: the GPU is already drained by here, and the
-        # real post-checkpoint wait is the cross-rank save skew at timers.log.
-        torch.distributed.all_reduce(done_cuda, op=torch.distributed.ReduceOp.MAX)
-        done = done_cuda.item()
+        reduced = _STEP_TAIL.pop('exit', None)
+        if reduced is not None:
+            # Decided on every rank's clock by the training step's one all-reduce.
+            done, train_time = reduced
+        else:
+            train_time = (time.time() - _TRAIN_START_TIME) / 60.0
+            done_cuda = torch.tensor(
+                [train_time > cfg.train.exit_duration_in_mins], dtype=torch.int, device='cuda'
+            )
+            # MAX all-reduce so every rank makes the SAME exit decision despite each
+            # reading its own wall-clock (a determinism guarantee, not a sync point).
+            # ~0.1ms and left unspanned: the GPU is already drained by here, and the
+            # real post-checkpoint wait is the cross-rank save skew at timers.log.
+            torch.distributed.all_reduce(done_cuda, op=torch.distributed.ReduceOp.MAX)
+            done = done_cuda.item()
         if done:
             if cfg.checkpoint.save and not saved_checkpoint:
                 save_checkpoint_and_time(

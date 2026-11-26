@@ -54,13 +54,57 @@ from .clip_grads import (
     clip_grad_by_total_norm_fp32,
     count_zeros_fp32,
     count_zeros_in_tensors,
+    finish_grad_norm_fp32,
     get_grad_norm_fp32,
+    grad_norm_term_and_zeros_fp32,
+    grad_norm_term_fp32,
     scale_grads_fp32,
 )
 from .grad_scaler import MegatronGradScaler
 from .optimizer_config import OptimizerConfig
 
 logger = getLogger(__name__)
+
+
+def _element_key(tensors: List[torch.Tensor]) -> Tuple:
+    """The addresses, sizes and dtypes of ``tensors``, as a cache key."""
+    return tuple((t.data_ptr(), t.numel(), t.dtype) for t in tensors)
+
+
+def _element_spans(tensors: List[torch.Tensor]) -> Optional[List[List]]:
+    """The memory ``tensors`` cover as sorted, merged ``[start, end, dtype]`` byte spans (each
+    tensor read as ``numel`` contiguous elements from its address); None when two overlap."""
+    spans = []
+    for start, end, dtype in sorted(
+        (t.data_ptr(), t.data_ptr() + t.numel() * t.element_size(), t.dtype)
+        for t in tensors
+        if t.numel()
+    ):
+        if spans and start < spans[-1][1]:
+            return None
+        if spans and start == spans[-1][1] and dtype == spans[-1][2]:
+            spans[-1][1] = end
+        else:
+            spans.append([start, end, dtype])
+    return spans
+
+
+def _spans_fill(inner: Optional[List[List]], outer: Optional[List[List]]) -> bool:
+    """Whether the ``_element_spans`` ``inner`` lie in ``outer`` (same dtypes) and every span of
+    ``outer`` holds at least one of them: ``outer`` is ``inner`` plus the gaps between them."""
+    if inner is None or outer is None:
+        return False
+    i = 0
+    for start, end, dtype in outer:
+        held = 0
+        while i < len(inner) and inner[i][0] < end:
+            if inner[i][0] < start or inner[i][1] > end or inner[i][2] != dtype:
+                return False
+            held += 1
+            i += 1
+        if not held:
+            return False
+    return i == len(inner)
 
 
 def _zero_grad_group_helper(
@@ -1819,6 +1863,14 @@ class ChainedOptimizer(MegatronOptimizer):
         chained_optimizers: a list of optimizers.
     """
 
+    # This step's zero count when it comes from the grad-norm pass: its local term
+    # (_fused_grad_norm_and_zeros_terms) or its reduced value (set_reduced_grad_stats).
+    _num_zeros_term: Optional[torch.Tensor] = None
+    _reduced_num_zeros: Optional[int] = None
+    # Whether the zero count's inputs hold exactly the grad-norm grads, keyed by their addresses
+    # (replaced, never mutated).
+    _zero_count_reads_norm_grads: Dict[Tuple, bool] = {}
+
     def __init__(self, chained_optimizers: List[MegatronOptimizer]):
         self.model_chunks = []
         # chained_optimizers would be empty in the case that a rank
@@ -2109,6 +2161,12 @@ class ChainedOptimizer(MegatronOptimizer):
 
         return found_inf_flag
 
+    def discard_prepared_grads(self) -> None:
+        """Drop the grad statistics of a prepared step that is not taken (its forward-backward
+        reruns)."""
+        self._num_zeros_term = None
+        self._reduced_num_zeros = None
+
     def _step(self) -> bool:
         """Step all optimizers in this chain."""
         success = True
@@ -2269,6 +2327,16 @@ class ChainedOptimizer(MegatronOptimizer):
             grads_for_norm = []
             for optimizer in self.chained_optimizers:
                 grads_for_norm += optimizer.get_grads_for_grad_norm()
+            fused = self._fused_grad_norm_and_zeros_terms(grads_for_norm)
+            if fused is not None:
+                # The zero count comes from this pass; count_zeros all-reduces it.
+                norm_term, self._num_zeros_term = fused
+                torch.distributed.all_reduce(
+                    norm_term,
+                    op=torch.distributed.ReduceOp.SUM,
+                    group=self.get_grad_stats_parallel_group(),
+                )
+                return finish_grad_norm_fp32(norm_term)
             grad_norm = get_grad_norm_fp32(
                 grads_for_norm, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
             )
@@ -2313,8 +2381,14 @@ class ChainedOptimizer(MegatronOptimizer):
 
     @torch.no_grad()
     def count_zeros(self):
+        if self._reduced_num_zeros is not None:
+            # Reduced with the step's other scalars (reduce_step_tail_scalars).
+            num_zeros, self._reduced_num_zeros = self._reduced_num_zeros, None
+            return num_zeros
         if self.grads_states_parallel_group_is_shared():
-            num_zeros = self._local_num_zeros_in_grads()
+            num_zeros, self._num_zeros_term = self._num_zeros_term, None
+            if num_zeros is None:
+                num_zeros = self._local_num_zeros_in_grads()
             if num_zeros is not None:
                 torch.distributed.all_reduce(
                     num_zeros,
@@ -2347,11 +2421,11 @@ class ChainedOptimizer(MegatronOptimizer):
                 )
             return num_zeros_in_grad
 
-    def _local_num_zeros_in_grads(self) -> Optional[torch.Tensor]:
-        """This rank's shared-group ``count_zeros_fp32`` count over every chained optimizer, as
-        one int64 tensor: duplicates filtered with the first optimizer's groups as that path
-        does, all optimizers' grads counted together; None unless every optimizer with
-        parameters provides its count inputs."""
+    def _num_zeros_count_inputs(self) -> Optional[Tuple[int, int, List[torch.Tensor]]]:
+        """``(num_counted, max_numel, tensors)`` of this rank's shared-group ``count_zeros_fp32``
+        count over every chained optimizer: duplicates filtered with the first optimizer's groups
+        as that path does, all optimizers' grads counted together; None unless every optimizer
+        with parameters provides its count inputs."""
         first = self.chained_optimizers[0]
         groups = tuple(
             getattr(first, name, None)
@@ -2364,11 +2438,114 @@ class ChainedOptimizer(MegatronOptimizer):
         ]
         if not optimizers or any(i is None for i in inputs):
             return None
-        return count_zeros_in_tensors(
+        return (
             sum(num_counted for num_counted, _, _ in inputs),
-            [tensor for _, _, tensors in inputs for tensor in tensors],
             max(max_numel for _, max_numel, _ in inputs),
+            [tensor for _, _, tensors in inputs for tensor in tensors],
         )
+
+    def _local_num_zeros_in_grads(self) -> Optional[torch.Tensor]:
+        """This rank's shared-group ``count_zeros_fp32`` count over every chained optimizer, as
+        one int64 tensor (see ``_num_zeros_count_inputs``); None without its inputs."""
+        inputs = self._num_zeros_count_inputs()
+        if inputs is None:
+            return None
+        num_counted, max_numel, tensors = inputs
+        return count_zeros_in_tensors(num_counted, tensors, max_numel)
+
+    def _fused_grad_norm_and_zeros_terms(
+        self, grads_for_norm: List[torch.Tensor]
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """With --log-num-zeros-in-grad, this rank's grad-norm term and zero count from the one
+        read of the grads by the norm kernel (``grad_norm_term_and_zeros_fp32``), when the
+        count's inputs hold the elements of ``grads_for_norm`` and, between them, only grad-buffer
+        padding (zeros, which the count already counts as such); else None."""
+        if not self.config.log_num_zeros_in_grad:
+            return None
+        inputs = self._num_zeros_count_inputs()
+        if inputs is None:
+            return None
+        num_counted, _, tensors = inputs
+        key = (_element_key(grads_for_norm), _element_key(tensors))
+        same = self._zero_count_reads_norm_grads.get(key)
+        if same is None:
+            same = _spans_fill(_element_spans(grads_for_norm), _element_spans(tensors))
+            self._zero_count_reads_norm_grads = {key: same}
+        if not same:
+            return None
+        return grad_norm_term_and_zeros_fp32(grads_for_norm, num_counted)
+
+    def step_tail_unsupported_reason(self) -> Optional[str]:
+        """Why a caller may not reduce this rank's grad statistics with its own scalars.
+
+        That is ``local_grad_stats`` then ``set_reduced_grad_stats``, with the post-step
+        reductions redundant: every chained optimizer is a DistributedOptimizer (its step always
+        succeeds) without a grad scaler, a grad-norm skip threshold, DSA indexer clipping or a
+        separate grad-norm group, and the grad statistics are one SUM over the world (a shared
+        grad-stats group of world size, counted from the grad buffers). Collective on first use.
+
+        Returns:
+            None where the step tail applies on this rank, else the first unmet condition.
+        """
+        from .distrib_optimizer import DistributedOptimizer
+
+        # Collective on first use (has_grad_norm_group): every rank asks.
+        separate_groups = [
+            name for name in SEPARATE_GRAD_NORM_GROUPS if self.has_grad_norm_group(name)
+        ]
+        if self.config.dsa_indexer_clip_grad is not None or any(
+            group.get('is_dsa_indexer', False) for group in self.param_groups
+        ):
+            # DSA indexer clipping computes its split norms separately.
+            return "DSA indexer clipping"
+        if separate_groups:
+            return f"a separate grad-norm group ({', '.join(separate_groups)})"
+        if not self.chained_optimizers or not all(
+            isinstance(optimizer, DistributedOptimizer)
+            and optimizer.grad_scaler is None
+            and not math.isfinite(optimizer.config.grad_norm_skip_threshold)
+            and not optimizer.ddp_config.use_megatron_fsdp
+            for optimizer in self.chained_optimizers
+        ):
+            return (
+                "a chained optimizer is not a DistributedOptimizer without a loss scaler, a "
+                "grad-norm skip threshold or Megatron FSDP"
+            )
+        if (
+            not self.grads_states_parallel_group_is_shared()
+            or torch.distributed.get_world_size(self.get_grad_stats_parallel_group())
+            != torch.distributed.get_world_size()
+        ):
+            return "the grad statistics are not reduced over one world-sized group"
+        if self.config.log_num_zeros_in_grad and self._num_zeros_count_inputs() is None:
+            return "--log-num-zeros-in-grad cannot count the zeros from the grad buffers"
+        return None
+
+    @torch.no_grad()
+    def local_grad_stats(self) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """This rank's terms of the grad norm and, with --log-num-zeros-in-grad, the zero count,
+        before their SUM over the grad-stats group (``step_tail_unsupported_reason``): the
+        fp32 [1]
+        ``norm**2`` of every chained optimizer's grads and the int64 [1] count, from one read of
+        the grads where the norm kernel counts them too. Call after ``prepare_grads``."""
+        grads_for_norm = []
+        for optimizer in self.chained_optimizers:
+            grads_for_norm += optimizer.get_grads_for_grad_norm()
+        fused = self._fused_grad_norm_and_zeros_terms(grads_for_norm)
+        if fused is not None:
+            return fused
+        num_zeros = self._local_num_zeros_in_grads() if self.config.log_num_zeros_in_grad else None
+        return grad_norm_term_fp32(grads_for_norm), num_zeros
+
+    def set_reduced_grad_stats(
+        self, norm_term: torch.Tensor, num_zeros: Optional[int]
+    ) -> torch.Tensor:
+        """Take the SUMs of ``local_grad_stats`` over the grad-stats group: returns the grad norm
+        ``get_grad_norm`` would (``norm_term`` the reduced fp32 [1] term), and the reduced zero
+        count is what the step's ``count_zeros`` returns."""
+        self.grad_norms_by_group = {}
+        self._reduced_num_zeros = num_zeros
+        return self._scaled_grad_norm(finish_grad_norm_fp32(norm_term))
 
     def has_grad_norm_group(self, grad_norm_group: str) -> bool:
         """Whether any chained optimizer owns params for a gradient-norm group.

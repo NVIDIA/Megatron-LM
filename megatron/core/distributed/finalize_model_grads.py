@@ -1,7 +1,9 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import logging
+from contextlib import contextmanager
 from functools import partial
-from typing import Callable, Dict, List, Optional, Union
+from typing import Callable, Dict, Iterator, List, Optional, Union
 
 import torch
 from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
@@ -29,6 +31,7 @@ from .. import cute_dsl_multi_tensor_cast, parallel_state
 from ..transformer.moe.moe_utils import (
     get_updated_expert_bias,
     get_updated_expert_bias_with_quantile,
+    prepare_quantile_update,
 )
 from ..transformer.transformer_config import TransformerConfig
 from ..utils import (
@@ -37,6 +40,75 @@ from ..utils import (
     get_pg_size,
     get_tensor_model_parallel_group_if_none,
 )
+
+logger = logging.getLogger(__name__)
+
+_DEFERRED_NUM_TOKENS: Optional[List] = None
+"""Set by ``defer_num_tokens_reduction``: where finalize_model_grads leaves its num-tokens."""
+
+_STEP_TAIL_INLINE_WARNED = False
+"""Whether finalize_model_grads warned that it reduced its token count under
+``defer_num_tokens_reduction``."""
+
+
+@contextmanager
+def defer_num_tokens_reduction() -> Iterator[List]:
+    """Let the caller reduce finalize_model_grads' token count with its other scalars.
+
+    Within it, finalize_model_grads leaves the all-reduce of ``num_tokens`` over its DP group,
+    and the grad scaling by it, to the caller when that DP group is the world group and every
+    model chunk folds the factor into its optimizer (``fold_grad_scaling``): it appends
+    ``(model, num_tokens)`` (this rank's count) to the yielded list instead. The caller
+    all-reduces each count in place, as that all-reduce would, then calls
+    ``scale_grads_by_num_tokens(model, num_tokens)``.
+
+    Yields:
+        The list of ``(model, num_tokens)`` left to the caller.
+    """
+    global _DEFERRED_NUM_TOKENS
+    assert _DEFERRED_NUM_TOKENS is None, "num-tokens reductions are already deferred"
+    _DEFERRED_NUM_TOKENS = []
+    try:
+        yield _DEFERRED_NUM_TOKENS
+    finally:
+        _DEFERRED_NUM_TOKENS = None
+
+
+def _step_tail_inline_reason(
+    model: List[torch.nn.Module],
+    num_tokens: Optional[torch.Tensor],
+    dp_cp_group: Optional[torch.distributed.ProcessGroup],
+) -> Optional[str]:
+    """Why finalize_model_grads reduces its token count under ``defer_num_tokens_reduction``:
+    the caller reduces it over the world and leaves its factor to the optimizer.
+
+    Returns:
+        None where the count is left to the caller, else the unmet condition.
+    """
+    if num_tokens is None:
+        return None
+    if get_pg_size(dp_cp_group) != torch.distributed.get_world_size():
+        return "the token count's data-parallel group is not the world"
+    if not all(getattr(model_chunk, 'fold_grad_scaling', False) for model_chunk in model):
+        return "a model chunk does not fold the per-token grad scale"
+    return None
+
+
+def scale_grads_by_num_tokens(model: List[torch.nn.Module], num_tokens: torch.Tensor) -> None:
+    """Scale the grads of ``model`` by 1 / ``num_tokens`` (the global count): for a model chunk
+    that folds the factor into its optimizer's grad norm and clip scalar
+    (``fold_grad_scaling``) as its ``pending_grad_scaling``, else in place."""
+    # Clamp to avoid div-by-zero without a host-side branch on a device tensor,
+    # which would otherwise cause a sync that is illegal during CUDA graph capture.
+    safe_num_tokens = torch.clamp(num_tokens, min=1)
+    scaling = 1.0 / safe_num_tokens
+    for model_chunk in model:
+        if getattr(model_chunk, 'fold_grad_scaling', False):
+            # The ChainedOptimizer folds the factor into its grad norm and clip scalar,
+            # whose pass delivers the scaled grads Adam loads: no pass over the buffers.
+            model_chunk.pending_grad_scaling = scaling
+        else:
+            model_chunk.scale_gradients(scaling)
 
 
 def _get_main_grad_attr(param: torch.nn.Parameter):
@@ -463,15 +535,68 @@ def _update_router_qb_beta(
         qb_beta.copy_(new_beta)
 
 
+_QB_UPDATE = {}
+"""The quantile routers' persistent stacked histogram (``'stack'``, each router's ``qb_histogram``
+a view of it) and their one-launch update (``'update'``), with the routers and tensors they hold
+(``'key'``); only the key where the launch does not cover those routers."""
+
+
+def _quantile_router_key(modules) -> tuple:
+    """The routers and the addresses of their bias, bin bounds and histogram."""
+    return tuple(
+        (id(m), m.expert_bias.data_ptr(), m.qb_bin_bounds.data_ptr(), m.qb_histogram.data_ptr())
+        for m in modules
+    )
+
+
+def _quantile_update_in_place(modules, reduction_groups, config) -> bool:
+    """The one-launch form of the update below (``moe_router_quantile_update_cute_dsl``).
+
+    The routers' histograms become views of one stacked buffer, so it is all-reduced in place
+    without a stack copy, and one launch writes every router's bias and bin bounds in place.
+    Returns False (nothing done) where the kernel is unavailable, and warns once per set of
+    routers.
+    """
+    key = _quantile_router_key(modules)
+    if _QB_UPDATE.get('key') != key:
+        update = prepare_quantile_update(
+            [m.expert_bias for m in modules],
+            [m.qb_bin_bounds for m in modules],
+            modules[0].qb_histogram.shape[-1],
+            config.moe_router_topk,
+        )
+        if update is None:
+            logger.warning(
+                "--moe-router-quantile-update-cute-dsl is set but not applied: the CuTe DSL "
+                "quantile update does not cover these routers (an SM100+ GPU and "
+                "nvidia-cutlass-dsl, fp32 contiguous biases and bin bounds on one device, at "
+                "most its maximum expert count). They update through the torch chain."
+            )
+            _QB_UPDATE.clear()
+            _QB_UPDATE['key'] = key
+        else:
+            # The routers accumulate into views of one buffer from now on.
+            stack = torch.stack([m.qb_histogram for m in modules], dim=0)
+            for module, histogram in zip(modules, stack):
+                module.qb_histogram = histogram
+            _QB_UPDATE.update(key=_quantile_router_key(modules), stack=stack, update=update)
+    if _QB_UPDATE.get('update') is None:
+        return False
+    stack = _QB_UPDATE['stack']
+    for group in reduction_groups:
+        if get_pg_size(group) > 1:
+            torch.distributed.all_reduce(stack, group=group)
+    _QB_UPDATE['update'](stack)
+    return True
+
+
 def _update_router_expert_bias_with_quantile(
     model: List[torch.nn.Module],
     config: TransformerConfig,
     reduction_groups: tuple[Optional[torch.distributed.ProcessGroup], ...] = (),
 ):
     """Pool K3 histograms and update every local router once per global batch."""
-    expert_bias_list = []
-    qb_histogram_list = []
-    qb_bin_bounds_list = []
+    modules = []
     for model_chunk in model:
         for module in get_attr_wrapped_model(model_chunk, 'modules')():
             if (
@@ -479,31 +604,35 @@ def _update_router_expert_bias_with_quantile(
                 and module.training
                 and not getattr(module, 'frozen_expert_bias', False)
             ):
-                expert_bias_list.append(module.expert_bias)
-                qb_histogram_list.append(module.qb_histogram)
-                qb_bin_bounds_list.append(module.qb_bin_bounds)
+                modules.append(module)
 
-    if not expert_bias_list:
+    if not modules:
         return
 
-    stacked_bias = torch.stack(expert_bias_list, dim=0)
-    stacked_histogram = torch.stack(qb_histogram_list, dim=0)
-    stacked_bin_bounds = torch.stack(qb_bin_bounds_list, dim=0)
-    for group in reduction_groups:
-        if get_pg_size(group) > 1:
-            torch.distributed.all_reduce(stacked_histogram, group=group)
-    updated_bias, updated_bin_bounds = get_updated_expert_bias_with_quantile(
-        stacked_histogram, stacked_bin_bounds, stacked_bias, config.moe_router_topk
-    )
-    # Every router's bias and bin bounds in one table launch (one copy_ each without it).
-    if not cute_dsl_multi_tensor_cast.copy_(
-        expert_bias_list + qb_bin_bounds_list, [*updated_bias, *updated_bin_bounds]
+    expert_bias_list = [module.expert_bias for module in modules]
+    qb_bin_bounds_list = [module.qb_bin_bounds for module in modules]
+    if not (
+        config.moe_router_quantile_update_cute_dsl
+        and _quantile_update_in_place(modules, reduction_groups, config)
     ):
-        for bias, bounds, next_bias, next_bounds in zip(
-            expert_bias_list, qb_bin_bounds_list, updated_bias, updated_bin_bounds
+        stacked_bias = torch.stack(expert_bias_list, dim=0)
+        stacked_histogram = torch.stack([module.qb_histogram for module in modules], dim=0)
+        stacked_bin_bounds = torch.stack(qb_bin_bounds_list, dim=0)
+        for group in reduction_groups:
+            if get_pg_size(group) > 1:
+                torch.distributed.all_reduce(stacked_histogram, group=group)
+        updated_bias, updated_bin_bounds = get_updated_expert_bias_with_quantile(
+            stacked_histogram, stacked_bin_bounds, stacked_bias, config.moe_router_topk
+        )
+        # Every router's bias and bin bounds in one table launch (one copy_ each without it).
+        if not cute_dsl_multi_tensor_cast.copy_(
+            expert_bias_list + qb_bin_bounds_list, [*updated_bias, *updated_bin_bounds]
         ):
-            bias.copy_(next_bias)
-            bounds.copy_(next_bounds)
+            for bias, bounds, next_bias, next_bounds in zip(
+                expert_bias_list, qb_bin_bounds_list, updated_bias, updated_bin_bounds
+            ):
+                bias.copy_(next_bias)
+                bounds.copy_(next_bounds)
     for bounds in qb_bin_bounds_list:
         if mark_qb_bin_bounds_validated is not None and bounds.is_cuda:
             mark_qb_bin_bounds_validated(bounds)
@@ -684,6 +813,8 @@ def finalize_model_grads(
     scale gradients by `num_tokens`.
     """
 
+    global _STEP_TAIL_INLINE_WARNED
+
     config = get_model_config(model[0])
     tp_dp_cp_group = None
     if pg_collection is not None:
@@ -835,17 +966,20 @@ def finalize_model_grads(
         last_rank = get_pp_last_rank(pp_group)
         torch.distributed.broadcast(num_tokens, src=last_rank, group=pp_group)
 
-        # all-reduce across DP ranks.
-        torch.distributed.all_reduce(num_tokens, group=dp_cp_group)
-
-        # Clamp to avoid div-by-zero without a host-side branch on a device tensor,
-        # which would otherwise cause a sync that is illegal during CUDA graph capture.
-        safe_num_tokens = torch.clamp(num_tokens, min=1)
-        scaling = 1.0 / safe_num_tokens
-        for model_chunk in model:
-            if getattr(model_chunk, 'fold_grad_scaling', False):
-                # The ChainedOptimizer folds the factor into its grad norm and clip scalar,
-                # whose pass delivers the scaled grads Adam loads: no pass over the buffers.
-                model_chunk.pending_grad_scaling = scaling
-            else:
-                model_chunk.scale_gradients(scaling)
+        inline_reason = None
+        if _DEFERRED_NUM_TOKENS is not None:
+            inline_reason = _step_tail_inline_reason(model, num_tokens, dp_cp_group)
+            if inline_reason is not None and not _STEP_TAIL_INLINE_WARNED:
+                _STEP_TAIL_INLINE_WARNED = True
+                logger.warning(
+                    "--coalesce-step-tail-reductions: the per-token-loss token count is reduced "
+                    "on its own: %s.",
+                    inline_reason,
+                )
+        if _DEFERRED_NUM_TOKENS is not None and inline_reason is None:
+            # The caller reduces it over the world with the step's other scalars.
+            _DEFERRED_NUM_TOKENS.append((model, num_tokens))
+        else:
+            # all-reduce across DP ranks.
+            torch.distributed.all_reduce(num_tokens, group=dp_cp_group)
+            scale_grads_by_num_tokens(model, num_tokens)

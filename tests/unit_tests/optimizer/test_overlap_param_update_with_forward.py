@@ -16,7 +16,6 @@ import logging
 import re
 import types
 
-import numpy as np
 import pytest
 import torch
 
@@ -47,52 +46,10 @@ requires_kernels = pytest.mark.skipif(
 )
 
 
-@requires_kernels
-def test_prepared_adam_matches_multi_tensor_adam():
-    """A prepared launch, re-pointed at fresh grads every step, equals the per-call kernel."""
-    assert cute_dsl_multi_tensor.enable()
-    from megatron.core.optimizer import cute_dsl_multi_tensor_kernels as kernels
-
-    torch.manual_seed(0)
-    # Multiples of 4 elements, so every view of one allocation stays 16-byte aligned.
-    sizes = [4, 776, 65536, 65540, 3 * 65536 + 8, 100_000]
-    p = [torch.randn(n, device="cuda") * 0.02 for n in sizes]
-    m = [torch.randn(n, device="cuda") * 1e-4 for n in sizes]
-    v = [torch.rand(n, device="cuda") * 1e-7 for n in sizes]
-    p_ref, m_ref, v_ref = [[t.clone() for t in lst] for lst in (p, m, v)]
-    total = sum(sizes)
-    # One allocation holds every grad, as the cast grads of a step do; the second step's lives
-    # at another address, the third's is misaligned (the vec=1 path).
-    grads = [torch.empty(total + 1, device="cuda") for _ in range(3)]
-    for buf in grads:
-        buf.normal_(std=1e-3)
-
-    def views(buf, offset=0):
-        out, start = [], offset
-        for n in sizes:
-            out.append(buf[start : start + n])
-            start += n
-        return out
-
-    prepared = cute_dsl_multi_tensor.prepare_adam(views(grads[0]), p, m, v)
-    assert prepared is not None
-    for step, (buf, offset) in enumerate(zip(grads, (0, 0, 1)), start=1):
-        g = views(buf, offset)
-        prepared.set_grads(np.array([t.data_ptr() for t in g], dtype=np.int64))
-        assert prepared.vec == (1 if offset else 4)
-        prepared(1e-3, 0.9, 0.95, 1e-8, step, 1, 0.1)
-        assert kernels.multi_tensor_adam(
-            g, p_ref, m_ref, v_ref, 1e-3, 0.9, 0.95, 1e-8, step, 1, 1, 0.1
-        )
-    for ours, ref in ((p, p_ref), (m, m_ref), (v, v_ref)):
-        for a, b in zip(ours, ref):
-            assert torch.equal(a, b)
-
-
-def test_prepare_adam_disabled_or_uncovered(monkeypatch):
+def test_prepare_fused_adam_disabled(monkeypatch):
     monkeypatch.setattr(cute_dsl_multi_tensor, "_kernels", None)
     lists = [[torch.zeros(4)] for _ in range(4)]
-    assert cute_dsl_multi_tensor.prepare_adam(*lists) is None
+    assert cute_dsl_multi_tensor.prepare_fused_adam(*lists, [None], [4]) is None
 
 
 class _DeferredUpdateHarness(_Harness):
@@ -160,11 +117,11 @@ class _DeferredUpdateHarness(_Harness):
 def test_deferred_updates_match_serial_step(clip_grad, state_dict_at_step, monkeypatch):
     """Losses, main params and Adam moments match those of the serial step.
 
-    Without clipping they are bitwise identical. With clipping, the deferred path reads the
-    clip norm from the bf16 grads in place, whose fp32 summation order can differ from that of
-    the serial path's fp32 copies in the last bit of the norm, and so of the clip coefficient;
-    MXFP8 rounding of the params amplifies that over the steps. The table-driven cast kernels
-    leave the deferred run bitwise unchanged.
+    The deferred path's fused Adam reads the bf16 grads in place, where the compiler contracts
+    its fp32 terms into FMAs differently from the fp32-grad path, and its clip norm reads them in
+    place in another fp32 summation order: both can differ from the serial step in the last
+    bit, which MXFP8 rounding of the params amplifies over the steps. The table-driven cast
+    kernels leave the deferred run bitwise unchanged.
     """
     kwargs = dict(
         num_steps=8,
@@ -205,14 +162,9 @@ def test_deferred_updates_match_serial_step(clip_grad, state_dict_at_step, monke
     assert torch.equal(cast_run[0], deferred_run[0])
     for ours, ref in zip(cast_run[1], deferred_run[1]):
         assert torch.equal(ours, ref)
-    if clip_grad == 0.0:
-        assert torch.equal(deferred_run[0], serial[0])
-        for ours, ref in zip(deferred_run[1], serial[1]):
-            assert torch.equal(ours, ref)
-    else:
-        torch.testing.assert_close(deferred_run[0], serial[0], rtol=1e-3, atol=0)
-        for ours, ref in zip(deferred_run[1], serial[1]):
-            torch.testing.assert_close(ours, ref, rtol=1e-2, atol=1e-5)
+    torch.testing.assert_close(deferred_run[0], serial[0], rtol=1e-3, atol=0)
+    for ours, ref in zip(deferred_run[1], serial[1]):
+        torch.testing.assert_close(ours, ref, rtol=1e-2, atol=1e-5)
 
 
 def _overlap_optimizer_config(**overrides) -> OptimizerConfig:

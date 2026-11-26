@@ -186,29 +186,104 @@ def test_count_zeros_matches_count_nonzero(kernels):
 
 
 @requires_kernels
-def test_adam_grad_scale_matches_scale_pass(kernels):
-    """A device grad scale gives the bits of TE's scale pass followed by Adam; g is not written."""
+def test_fused_adam_matches_cast_scale_adam_and_staging(kernels):
+    """The fused Adam against a grad cast, TE's scale pass, the fp32 Adam, the staging copy and
+    the L2 norm of the params; its zero count against ``torch.count_nonzero``."""
     import transformer_engine_torch as tex
     from transformer_engine.pytorch.optimizers import multi_tensor_applier
 
     torch.manual_seed(0)
-    sizes = _sizes(200)
-    g = [torch.randn(n, device="cuda") * 1e-3 for n in sizes]
-    p = [torch.randn(n, device="cuda") * 0.02 for n in sizes]
-    m = [torch.randn(n, device="cuda") * 1e-4 for n in sizes]
-    v = [torch.rand(n, device="cuda") * 1e-7 for n in sizes]
-    p_ref, m_ref, v_ref = [[t.clone() for t in lst] for lst in (p, m, v)]
-    g_before = [t.clone() for t in g]
-    scale = torch.tensor([0.37 / 524288], device="cuda")
-    args = (8e-4, 0.9, 0.95, 1e-8, 5, 1, 0.1)
-    cute_dsl_multi_tensor.prepare_adam(g, p, m, v)(*args, grad_scale=scale)
-    scaled = [t.clone() for t in g]
-    noop = torch.zeros(1, dtype=torch.int32, device="cuda")
-    multi_tensor_applier(tex.multi_tensor_scale_tensor, noop, [scaled, scaled], scale)
-    cute_dsl_multi_tensor.prepare_adam(scaled, p_ref, m_ref, v_ref)(*args)
-    assert all(torch.equal(a, b) for a, b in zip(g, g_before))
-    for ours, ref in ((p, p_ref), (m, m_ref), (v, v_ref)):
-        assert all(torch.equal(a, b) for a, b in zip(ours, ref))
+    dev = torch.device("cuda")
+    noop = torch.zeros(1, dtype=torch.int32, device=dev)
+    args = (8e-4, 0.9, 0.95, 1e-8)
+    sizes = _sizes(120)
+    g = [torch.randn(n, device=dev) * 1e-3 for n in sizes]
+    p = [torch.randn(n, device=dev) * 0.02 for n in sizes]
+    m = [torch.randn(n, device=dev) * 1e-4 for n in sizes]
+    v = [torch.rand(n, device=dev) * 1e-7 for n in sizes]
+    half = len(g) // 2
+    # bf16 grads as 8-byte aligned views of one grad buffer, as the distributed optimizer
+    # reads them in place, and fp32 grads for the rest; a bf16 staging view per bf16 grad.
+    starts = np.cumsum([0] + [-(-n // 4) * 4 for n in sizes[:half]])
+    gbuf = torch.zeros(int(starts[-1]), dtype=torch.bfloat16, device=dev)
+    gb = [gbuf[a : a + n] for a, n in zip(starts, sizes[:half])]
+    for view, src in zip(gb, g[:half]):
+        view.copy_(src)
+    gbuf[::7] = 0
+    grads = gb + [t.clone() for t in g[half:]]
+    sbuf = torch.zeros(int(starts[-1]), dtype=torch.bfloat16, device=dev)
+    staging = [sbuf[a : a + n] for a, n in zip(starts, sizes[:half])] + [None] * (len(g) - half)
+    scale = torch.tensor([0.37 / 524288], device=dev)
+    fp, fm, fv = [[t.clone() for t in lst] for lst in (p, m, v)]
+    rp, rm, rv = [[t.clone() for t in lst] for lst in (p, m, v)]
+    adam = cute_dsl_multi_tensor.prepare_fused_adam(grads, fp, fm, fv, staging, sizes)
+    assert adam is not None and adam.vec == 4
+    partial = torch.full((adam.num_chunks + 3,), float("nan"), device=dev)
+    grads_before = [t.clone() for t in grads]
+    adam(*args, 5, 1, 0.1, scale, partial, 3, True)
+    pre = [t.to(torch.float32, copy=True) for t in grads]
+    multi_tensor_applier(tex.multi_tensor_scale_tensor, noop, [pre, pre], scale)
+    assert kernels.multi_tensor_adam(pre, rp, rm, rv, *args, 5, 1, 1, 0.1)
+    assert all(torch.equal(a, b) for a, b in zip(grads, grads_before))
+    # fp32 grads: the bits of the table Adam. bf16 grads: the same terms on the exact fp32
+    # values, which the compiler may contract into FMAs differently (a last-bit difference).
+    for ours, ref in ((fp, rp), (fm, rm), (fv, rv)):
+        assert all(torch.equal(a, b) for a, b in zip(ours[half:], ref[half:]))
+        for a, b in zip(ours[:half], ref[:half]):
+            torch.testing.assert_close(a, b, rtol=0, atol=1e-5 * b.abs().max().item())
+    for view, ours in zip(staging[:half], fp[:half]):
+        assert torch.equal(view.view(torch.int16), ours.bfloat16().view(torch.int16))
+    # Partials gathered per list (any split of the params, in table order) give the L2 norm
+    # kernel's value over those params bit for bit.
+    base = partial.data_ptr() + 4 * 3
+    chunks = np.arange(adam.num_chunks)
+    lists = (list(range(0, len(g), 2)), list(range(1, len(g), 2)), list(range(len(g))))
+    addrs = np.concatenate([base + 4 * chunks[np.isin(adam.chunk_tensors, ids)] for ids in lists])
+    seg = np.cumsum([0] + [int(np.isin(adam.chunk_tensors, ids).sum()) for ids in lists])
+    norms = cute_dsl_multi_tensor.gather_norms(
+        torch.from_numpy(addrs.astype(np.int64)).to(dev), torch.from_numpy(seg).to(dev)
+    )
+    for k, ids in enumerate(lists):
+        assert torch.equal(
+            norms[k : k + 1], kernels.multi_tensor_l2norm([fp[i] for i in ids], noop)
+        )
+    # Norm limits: only the elements below each tensor's limit count; stage=False stages nothing.
+    limits = [max(0, n - 37 * (i % 3)) for i, n in enumerate(sizes)]
+    sp2, sm2, sv2 = [[t.clone() for t in lst] for lst in (p, m, v)]
+    adam2 = cute_dsl_multi_tensor.prepare_fused_adam(grads, sp2, sm2, sv2, staging, limits)
+    sbuf_before = sbuf.clone()
+    adam2(*args, 5, 1, 0.1, scale, partial, 0, False)
+    assert torch.equal(sbuf, sbuf_before)
+    addrs2 = torch.arange(adam2.num_chunks, device=dev, dtype=torch.int64) * 4 + partial.data_ptr()
+    got = cute_dsl_multi_tensor.gather_norms(
+        addrs2, torch.tensor([0, adam2.num_chunks], device=dev)
+    )
+    exact = torch.sqrt(sum((t[:lim].double() ** 2).sum() for t, lim in zip(sp2, limits)))
+    torch.testing.assert_close(got.double(), exact.reshape(1), rtol=1e-5, atol=0)
+    # A misaligned grad view takes the scalar path.
+    mis = [gbuf[1 : 1 + sizes[0]]]
+    mp1, mm1, mv1 = p[0].clone(), m[0].clone(), v[0].clone()
+    ap1, am1, av1 = p[0].clone(), m[0].clone(), v[0].clone()
+    adam3 = cute_dsl_multi_tensor.prepare_fused_adam(mis, [mp1], [mm1], [mv1], [None], sizes[:1])
+    assert adam3.vec == 1
+    adam3(*args, 5, 1, 0.1, scale, partial, 0, True)
+    pre = [mis[0].float()]
+    multi_tensor_applier(tex.multi_tensor_scale_tensor, noop, [pre, pre], scale)
+    assert kernels.multi_tensor_adam(pre, [ap1], [am1], [av1], *args, 5, 1, 1, 0.1)
+    for x, y in ((mp1, ap1), (mm1, am1), (mv1, av1)):
+        torch.testing.assert_close(x, y, rtol=0, atol=1e-5 * y.abs().max().item())
+    half_v = [t.half() for t in fv]
+    assert cute_dsl_multi_tensor.prepare_fused_adam(grads, fp, fm, half_v, staging, sizes) is None
+    # The clip norm's zero count, from the same read.
+    nan = [t.clone() for t in gb[:3]]
+    nan[1][5] = float("nan")
+    nan[2][0] = -0.0
+    for lst in (gb + g[half:], [gbuf[1:70001]], nan):
+        norm, nonzeros = cute_dsl_multi_tensor.l2norm_nonzeros(lst, noop)
+        if lst is not nan:
+            assert torch.equal(norm, kernels.multi_tensor_l2norm(lst, noop))
+        assert nonzeros.dtype is torch.int64
+        assert nonzeros.item() == sum(int(torch.count_nonzero(t)) for t in lst)
 
 
 @requires_kernels

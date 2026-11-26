@@ -200,6 +200,9 @@ class RerunStateMachine:
         # The flags below are per-rank flags that get all-reduced across all ranks
         # request to rerun iteration  because validation failed (1st re-run).
         self.rerun_requested: bool = False
+        # (local rerun_requested, its world reduction) when the caller reduced it after the
+        # initial run (set_reduced_rerun_request); taken by the next should_run_forward_backward.
+        self._reduced_rerun_request: Optional[Tuple[bool, bool]] = None
         # Request to checkpoint to re-run iteration on different GPU (2nd re-run).
         self.checkpoint_requested: bool = False
         # Request to restart job again from checkpoint because got the same GPU (3rd+ re-run).
@@ -256,6 +259,18 @@ class RerunStateMachine:
         """Method to get the operating mode"""
 
         return self.mode
+
+    def is_initial_run(self) -> bool:
+        """Whether the forward-backward that just ran is a step's initial run (the next
+        ``should_run_forward_backward`` reduces ``rerun_requested`` over the world)."""
+        return self.mode != RerunMode.DISABLED and self.state == RerunState.INITIAL_RUN
+
+    def set_reduced_rerun_request(self, any_requested: bool) -> None:
+        """The world's reduction of ``rerun_requested`` after the initial run, made by the caller
+        with other values in one all-reduce: the next ``should_run_forward_backward`` takes it
+        instead of reducing again."""
+        assert self.is_initial_run(), "only the initial run's rerun request is reduced"
+        self._reduced_rerun_request = (self.rerun_requested, any_requested)
 
     def _reduce_any(self, value: Union[bool, List[bool]]) -> Union[bool, Tuple[bool, ...]]:
         """
@@ -332,7 +347,12 @@ class RerunStateMachine:
             if self.mode == RerunMode.DISABLED:
                 self.state = RerunState.NOT_RUNNING_YET
                 return False
-            will_rerun = self._reduce_any(self.rerun_requested)
+            reduced, self._reduced_rerun_request = self._reduced_rerun_request, None
+            if reduced is not None:
+                assert reduced[0] == self.rerun_requested, "rerun request changed since reduced"
+                will_rerun = reduced[1]
+            else:
+                will_rerun = self._reduce_any(self.rerun_requested)
             if not will_rerun:
                 self.state = RerunState.NOT_RUNNING_YET
                 return False

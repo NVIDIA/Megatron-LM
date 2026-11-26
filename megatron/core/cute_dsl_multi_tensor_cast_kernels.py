@@ -28,8 +28,7 @@ x 8 columns (16-byte loads) and reduces the block amaxes with warp shuffles.
 Copy (``copy_table``): ``dst = src`` or ``dst += src`` over a list of contiguous
 tensors, fp32 / bf16 on either side, computed in fp32 and rounded to the destination
 (round-to-nearest-even) as ATen's ``copy_`` / ``add_`` do: the results are bit-identical.
-A destination address may be an offset from a base passed per launch (the optimizer's
-grad casts go into a fresh allocation each step). One CTA per 65,536-element chunk.
+One CTA per 65,536-element chunk.
 
 Table layouts (int64): MXFP8, per tensor the rows ``src, rowwise data, rowwise scale,
 columnwise data, columnwise scale, M, N, rowwise scale stride (or swizzle tiles),
@@ -51,7 +50,7 @@ Registered as ``torch.ops.megatron_multi_tensor_cast.mxfp8_cast_table``,
 """
 
 from functools import lru_cache
-from typing import Callable, Optional
+from typing import Callable
 
 import cutlass
 import cutlass.cute as cute
@@ -753,40 +752,6 @@ def copy_supported(t: torch.Tensor) -> bool:
     return t.is_cuda and t.dtype in _KINDS and t.is_contiguous()
 
 
-class PreparedCopy:
-    """``dst (+)= src`` over fixed lists of one (source, destination) dtype pair, its table
-    built once. Destinations are addresses, or byte offsets from the ``base`` each call passes.
-    """
-
-    __slots__ = ("meta", "num_tensors", "num_chunks", "src_kind", "dst_kind", "add", "vec")
-
-    def __init__(self, srcs, dsts=None, dst_offsets=None, dst_dtype=None, add=False):
-        n = len(srcs)
-        h, self.num_chunks = _chunk_table([s.numel() for s in srcs])
-        h[:n] = [s.data_ptr() for s in srcs]
-        h[n : 2 * n] = [d.data_ptr() for d in dsts] if dsts is not None else dst_offsets
-        self.src_kind = _KINDS[srcs[0].dtype]
-        self.dst_kind = _KINDS[dsts[0].dtype if dsts is not None else dst_dtype]
-        self.meta = torch.from_numpy(h).to(srcs[0].device)
-        self.num_tensors = n
-        self.add = bool(add)
-        self.vec = _vec(h[:n], h[n : 2 * n], self.src_kind, self.dst_kind)
-
-    def __call__(self, base: int = 0) -> None:
-        """Launch on the current stream (offset destinations are relative to ``base``)."""
-        vec = self.vec if base % 16 == 0 else 1
-        torch.ops.megatron_multi_tensor_cast.copy_table(
-            self.meta,
-            self.num_tensors,
-            self.num_chunks,
-            base,
-            self.src_kind,
-            self.dst_kind,
-            self.add,
-            vec,
-        )
-
-
 def _aligned(addrs, align: int) -> bool:
     return all(a % align == 0 for a in addrs)
 
@@ -833,30 +798,6 @@ def add_slots_(dsts, srcs) -> None:
     """``dsts[i] += srcs[i]`` for up to ``SLOTS`` pairs the caller has checked (contiguous fp32 /
     bf16 on one CUDA device, equal numels, one dtype per side): one launch, no table."""
     _copy_slots(list(zip(srcs, dsts)), _KINDS[srcs[0].dtype], _KINDS[dsts[0].dtype], True)
-
-
-def prepare_copy(
-    srcs, dsts=None, dst_offsets=None, dst_dtype=None, add=False
-) -> Optional[PreparedCopy]:
-    """A ``PreparedCopy`` over contiguous fp32 / bf16 tensors on one CUDA device, all sources of
-    one dtype and all destinations of one dtype; None otherwise."""
-    if not srcs:
-        return None
-    dev = srcs[0].device
-    if any(not copy_supported(s) or s.device != dev or s.dtype != srcs[0].dtype for s in srcs):
-        return None
-    if dsts is not None:
-        if len(dsts) != len(srcs) or any(
-            not copy_supported(d)
-            or d.device != dev
-            or d.dtype != dsts[0].dtype
-            or d.numel() != s.numel()
-            for d, s in zip(dsts, srcs)
-        ):
-            return None
-    elif dst_dtype not in _KINDS or len(dst_offsets) != len(srcs):
-        return None
-    return PreparedCopy(srcs, dsts, dst_offsets, dst_dtype, add)
 
 
 _TABLES: dict[tuple, torch.Tensor] = {}

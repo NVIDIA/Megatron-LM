@@ -475,11 +475,12 @@ class OptimizerConfig:
     Megatron FSDP, full-iteration CUDA graph or separately clipped MTP heads (checked at
     startup). Where it still cannot apply (the CuTe DSL kernels do not load, the wrapped
     optimizer is not Transformer Engine's FP32 FusedAdam), it warns and the step runs as usual.
-    Each group's update also casts its own bf16 grads to fp32 just before its Adam, which
-    applies the clip coefficient in registers, and the clip norm reads the bf16 grads in place,
-    so no whole-shard fp32 grad copy or clip-scaling pass remains. Without clipping the result
-    is bitwise identical; with clipping the norm can differ in its last bit (fp32 summation
-    order)."""
+    Each group's update is one fused Adam launch per param group that reads its bf16 grads in
+    place, applies the clip coefficient in registers, writes the bf16 param-buffer staging and
+    leaves the params-norm partials --log-params-norm reads; the clip norm reads the bf16 grads
+    in place, so no fp32 grad copy, clip-scaling pass, staging copy or params-norm pass remains.
+    Results can differ from the serial step in the last bit: on bf16 grads the Adam terms
+    contract into FMAs differently, and the clip norm sums in another fp32 order."""
 
     def validate(self) -> None:
         """Check optimizer-local settings without modifying the config."""

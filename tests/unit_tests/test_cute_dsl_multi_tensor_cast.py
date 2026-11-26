@@ -144,35 +144,6 @@ def test_quantizer_decides_usage_and_layout(rowwise, colwise, swizzled):
         _assert_mxfp8_equal(a, b, shape, swizzled)
 
 
-def test_prepare_copy_matches_foreach_copy():
-    torch.manual_seed(0)
-    numels = [70000, 4097, 128, 3 * 65536 + 4]
-    # Grad cast: bf16 ranges into a fresh fp32 allocation at 16-byte aligned offsets.
-    grads = [(torch.randn(n, device="cuda") * 1e3).to(torch.bfloat16) for n in numels]
-    offsets, total = [], 0
-    for g in grads:
-        offsets.append(total)
-        total += -(-g.numel() // 4) * 4
-    cast = mtc.prepare_copy(grads, dst_offsets=[4 * o for o in offsets], dst_dtype=torch.float32)
-    assert cast is not None
-    for _ in range(2):
-        buf = torch.empty(total, device="cuda")
-        ref = torch.empty(total, device="cuda")
-        cast(buf.data_ptr())
-        torch._foreach_copy_([ref[o : o + g.numel()] for o, g in zip(offsets, grads)], grads)
-        for o, g in zip(offsets, grads):
-            assert torch.equal(buf[o : o + g.numel()], ref[o : o + g.numel()])
-    # Param staging: fp32 main params into bf16 param-buffer shards (round to nearest even).
-    mains = [torch.randn(n, device="cuda") * 1e3 for n in numels]
-    mains[0][:3] = torch.tensor([float("inf"), float("nan"), 3.4e38])
-    shards = [torch.empty(n, device="cuda", dtype=torch.bfloat16) for n in numels]
-    stage = mtc.prepare_copy(mains, shards)
-    assert stage is not None
-    stage()
-    for m, s in zip(mains, shards):
-        assert torch.equal(s.view(torch.int16), m.to(torch.bfloat16).view(torch.int16))
-
-
 def test_copy_matches_copy_of_each():
     biases = [torch.randn(128, device="cuda") for _ in range(35)]
     bounds = [torch.randn(2, device="cuda") for _ in range(35)]
@@ -301,7 +272,6 @@ def test_disabled_paths_do_nothing(monkeypatch):
     monkeypatch.setattr(mtc, "_KERNELS", None)
     x = [torch.zeros(4, device="cuda")]
     assert not mtc.copy_(x, x)
-    assert mtc.prepare_copy(x, x) is None
     assert mtc.deferred_grad_adds([]) is None
     assert not mtc.quantize_mxfp8(x, x, [None])
 

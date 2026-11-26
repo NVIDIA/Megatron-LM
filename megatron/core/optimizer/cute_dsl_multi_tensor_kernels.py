@@ -35,6 +35,19 @@ Terms and dtypes follow TE (``adam.cu``, ``l2norm.cu``):
   kernel's per-thread element order, so on equally aligned lists it returns the norm of
   the fp32 copies bit for bit.
 
+Fused Adam (the distributed optimizer's per-bucket-group shares): the same Adam terms over
+a table whose grads are fp32 or bf16 (a bf16 grad-buffer view read in place and upconverted
+exactly in registers, the value its fp32 cast held; on such grads the compiler contracts the
+fp32 terms into FMAs differently from the fp32-grad code, so the moments and params can differ
+from the cast-then-Adam path in the last bit), whose updated params are optionally
+stored as bf16 to a staging address (the param-buffer shard, ``Tensor.copy_``'s rounding),
+and which writes per chunk the fp32 sum of squares of the updated params below each tensor's
+norm limit, in ``_l2norm_kernel``'s per-thread element order and block reduction. A gathered
+list of those partials reduced by ``gather_norms`` (``_l2norm_kernel``'s final reduction) is
+the L2 norm of the updated params of that list's tensors, the ``--log-params-norm`` pass this
+replaces. The mixed L2 norm optionally counts the nonzero elements it reads
+(``multi_tensor_l2norm_nonzeros``), the ``--log-num-zeros-in-grad`` count of the same grads.
+
 The tensor list reaches the kernel as an int64 table: per tensor the addresses of its
 ``D`` lists and its numel, then per chunk ``(tensor << 32) | chunk``. The table stays on
 the device between calls: Adam's is keyed by the identity of its moment tensors (whose
@@ -42,8 +55,11 @@ addresses it keeps), the L2 norm's by the numels, and each call re-reads and upl
 the other lists' addresses.
 
 Registered as ``torch.ops.megatron_multi_tensor.adam_table``,
-``torch.ops.megatron_multi_tensor.l2norm_table`` and
-``torch.ops.megatron_multi_tensor.l2norm_mixed_table``; ``multi_tensor_adam`` and
+``torch.ops.megatron_multi_tensor.fused_adam_table``,
+``torch.ops.megatron_multi_tensor.l2norm_table``,
+``torch.ops.megatron_multi_tensor.l2norm_mixed_table``,
+``torch.ops.megatron_multi_tensor.l2norm_nonzeros_table`` and
+``torch.ops.megatron_multi_tensor.gather_norm_table``; ``multi_tensor_adam`` and
 ``multi_tensor_l2norm`` build the table from tensor lists and call them. The mixed table has
 one more row, the dtype kind of every tensor (0 fp32, 1 bf16).
 
@@ -231,6 +247,394 @@ def _adam_host(
 
 
 # ---------------------------------------------------------------------------
+# Fused Adam: bf16 grads read in place, bf16 param staging, params-norm partials
+# ---------------------------------------------------------------------------
+
+_FR = 8
+"""Rows of a fused Adam table before its chunk map: the g / p / m / v addresses, the numels,
+the grad kinds (0 fp32, 1 bf16), the bf16 staging addresses (0: none) and the norm limits."""
+
+
+@cute.jit
+def _fused_adam_vec(
+    gp,
+    pp,
+    mp_,
+    vp,
+    dp,
+    idx,
+    nl,
+    s,
+    gs,
+    lr,
+    b1,
+    b2,
+    omb1,
+    omb2,
+    bc1,
+    bc2,
+    eps,
+    wd,
+    GK: cutlass.Constexpr,
+    ST: cutlass.Constexpr,
+    VEC: cutlass.Constexpr,
+):
+    """``_adam_vec`` on a grad of kind ``GK`` upconverted in registers; the updated params are
+    stored as bf16 at ``dp`` when ``ST``, and their squares below ``nl`` added to ``s`` in
+    ``_l2norm_kernel``'s per-thread order."""
+    g = _load_f32(gp, idx, GK, VEC) * gs
+    p = (pp + idx).load(count=VEC, alignment=4 * VEC)
+    m = (mp_ + idx).load(count=VEC, alignment=4 * VEC)
+    v = (vp + idx).load(count=VEC, alignment=4 * VEC)
+    m = m * b1 + g * omb1
+    v = v * b2 + g * omb2 * g
+    denom = cute.math.sqrt(v / bc2) + eps
+    upd = (m / bc1) / denom + p * wd
+    p = p - upd * lr
+    (pp + idx).store(p, alignment=4 * VEC)
+    (mp_ + idx).store(m, alignment=4 * VEC)
+    (vp + idx).store(v, alignment=4 * VEC)
+    if cutlass.const_expr(ST):
+        (dp + idx).store(p.to(cutlass.BFloat16), alignment=2 * VEC)
+    if idx + VEC <= nl:
+        s = s + (p * p).reduce("add")
+    else:
+        for i in cutlass.range_constexpr(VEC):
+            if idx + i < nl:
+                s = s + p[i] * p[i]
+    return s
+
+
+@cute.jit
+def _fused_adam_chunk(
+    mp,
+    num_tensors,
+    c,
+    tid,
+    gs,
+    lr,
+    b1,
+    b2,
+    omb1,
+    omb2,
+    bc1,
+    bc2,
+    eps,
+    wd,
+    GK: cutlass.Constexpr,
+    ST: cutlass.Constexpr,
+    VEC: cutlass.Constexpr,
+):
+    """Adam over chunk ``c`` of a fused table; returns this thread's params-norm partial."""
+    packed = (mp + _FR * num_tensors + c).load()
+    t = cutlass.Int32(packed >> 32)
+    off = (packed & cutlass.Int64(0xFFFFFFFF)) * CHUNK
+    n = (mp + 4 * num_tensors + t).load() - off
+    if n > CHUNK:
+        n = cutlass.Int64(CHUNK)
+    nl64 = (mp + 7 * num_tensors + t).load() - off
+    if nl64 > CHUNK:
+        nl64 = cutlass.Int64(CHUNK)
+    nl = cutlass.Int32(nl64)
+    gp = cute.make_ptr(
+        _L2_TYPES[GK],
+        (mp + t).load() + off * _L2_BYTES[GK],
+        cute.AddressSpace.gmem,
+        assumed_align=_L2_BYTES[GK] * VEC,
+    ).raw_ptr()
+    pp = cute.make_ptr(
+        cutlass.Float32,
+        (mp + num_tensors + t).load() + off * 4,
+        cute.AddressSpace.gmem,
+        assumed_align=4 * VEC,
+    ).raw_ptr()
+    mmp = cute.make_ptr(
+        cutlass.Float32,
+        (mp + 2 * num_tensors + t).load() + off * 4,
+        cute.AddressSpace.gmem,
+        assumed_align=4 * VEC,
+    ).raw_ptr()
+    vp = cute.make_ptr(
+        cutlass.Float32,
+        (mp + 3 * num_tensors + t).load() + off * 4,
+        cute.AddressSpace.gmem,
+        assumed_align=4 * VEC,
+    ).raw_ptr()
+    dp = cute.make_ptr(
+        cutlass.BFloat16,
+        (mp + 6 * num_tensors + t).load() + off * 2,
+        cute.AddressSpace.gmem,
+        assumed_align=2 * VEC,
+    ).raw_ptr()
+    n32 = cutlass.Int32(n)
+    nv = n32 // VEC
+    groups = nv // (UNROLL * THREADS)
+    s = cutlass.Float32(0.0)
+    for gi in range(groups):
+        for u in cutlass.range_constexpr(UNROLL):
+            idx = ((gi * UNROLL + u) * THREADS + tid) * VEC
+            s = _fused_adam_vec(
+                gp,
+                pp,
+                mmp,
+                vp,
+                dp,
+                idx,
+                nl,
+                s,
+                gs,
+                lr,
+                b1,
+                b2,
+                omb1,
+                omb2,
+                bc1,
+                bc2,
+                eps,
+                wd,
+                GK,
+                ST,
+                VEC,
+            )
+    for i in range(groups * UNROLL * THREADS + tid, nv, THREADS):
+        s = _fused_adam_vec(
+            gp,
+            pp,
+            mmp,
+            vp,
+            dp,
+            i * VEC,
+            nl,
+            s,
+            gs,
+            lr,
+            b1,
+            b2,
+            omb1,
+            omb2,
+            bc1,
+            bc2,
+            eps,
+            wd,
+            GK,
+            ST,
+            VEC,
+        )
+    if cutlass.const_expr(VEC > 1):
+        if tid < n32 - nv * VEC:
+            s = _fused_adam_vec(
+                gp,
+                pp,
+                mmp,
+                vp,
+                dp,
+                nv * VEC + tid,
+                nl,
+                s,
+                gs,
+                lr,
+                b1,
+                b2,
+                omb1,
+                omb2,
+                bc1,
+                bc2,
+                eps,
+                wd,
+                GK,
+                ST,
+                1,
+            )
+    return s
+
+
+@cute.kernel
+def _fused_adam_kernel(
+    meta: cute.Tensor,  # int64 fused table (_FR rows, then the chunk map)
+    ws: cute.Tensor,  # int32 [2]: chunk counter, done counter (zero between launches)
+    gscale: cute.Tensor,  # fp32 [1]: grad scale
+    partial: cute.Tensor,  # fp32: params-norm partial of chunk c at partial_base + c
+    partial_base: cutlass.Int32,
+    stage: cutlass.Int32,  # nonzero: write the bf16 staging of tensors that have one
+    num_tensors: cutlass.Int32,
+    num_chunks: cutlass.Int32,
+    lr: cutlass.Float32,
+    b1: cutlass.Float32,
+    b2: cutlass.Float32,
+    bc1: cutlass.Float32,
+    bc2: cutlass.Float32,
+    eps: cutlass.Float32,
+    wd: cutlass.Float32,
+    VEC: cutlass.Constexpr,
+) -> None:
+    tid, _, _ = cute.arch.thread_idx()
+    nctas, _, _ = cute.arch.grid_dim()
+    slot = cutlass.Array(cutlass.Int32, 2, space=cutlass.AddressSpace.smem)
+    red = cutlass.Array(cutlass.Float32, 2 * _NW, space=cutlass.AddressSpace.smem)
+    sp = slot.data_ptr()
+    rp = red.data_ptr()
+    mp = meta.iterator.raw_ptr()
+    wsp = ws.iterator.raw_ptr()
+    pp = partial.iterator.raw_ptr()
+    omb1 = cutlass.Float32(1.0) - b1
+    omb2 = cutlass.Float32(1.0) - b2
+    gs = gscale.iterator.raw_ptr().load()
+
+    if tid == 0:
+        sp.store(cute.arch.atomic_add(wsp, cutlass.Int32(1), scope="gpu"))
+    prims.barrier_cta_sync(0)
+    parity = cutlass.Int32(0)
+    c = sp.load()
+    while c < num_chunks:
+        if tid == 0:
+            (sp + 1 - parity).store(cute.arch.atomic_add(wsp, cutlass.Int32(1), scope="gpu"))
+        t = cutlass.Int32((mp + _FR * num_tensors + c).load() >> 32)
+        kind = (mp + 5 * num_tensors + t).load()
+        staged = cutlass.Int32(stage != 0) * cutlass.Int32((mp + 6 * num_tensors + t).load() != 0)
+        s = cutlass.Float32(0.0)
+        if kind == 0:
+            if staged != 0:
+                s = _fused_adam_chunk(
+                    mp,
+                    num_tensors,
+                    c,
+                    tid,
+                    gs,
+                    lr,
+                    b1,
+                    b2,
+                    omb1,
+                    omb2,
+                    bc1,
+                    bc2,
+                    eps,
+                    wd,
+                    0,
+                    True,
+                    VEC,
+                )
+            else:
+                s = _fused_adam_chunk(
+                    mp,
+                    num_tensors,
+                    c,
+                    tid,
+                    gs,
+                    lr,
+                    b1,
+                    b2,
+                    omb1,
+                    omb2,
+                    bc1,
+                    bc2,
+                    eps,
+                    wd,
+                    0,
+                    False,
+                    VEC,
+                )
+        else:
+            if staged != 0:
+                s = _fused_adam_chunk(
+                    mp,
+                    num_tensors,
+                    c,
+                    tid,
+                    gs,
+                    lr,
+                    b1,
+                    b2,
+                    omb1,
+                    omb2,
+                    bc1,
+                    bc2,
+                    eps,
+                    wd,
+                    1,
+                    True,
+                    VEC,
+                )
+            else:
+                s = _fused_adam_chunk(
+                    mp,
+                    num_tensors,
+                    c,
+                    tid,
+                    gs,
+                    lr,
+                    b1,
+                    b2,
+                    omb1,
+                    omb2,
+                    bc1,
+                    bc2,
+                    eps,
+                    wd,
+                    1,
+                    False,
+                    VEC,
+                )
+        _block_sum(s, rp + parity * _NW, tid)
+        prims.barrier_cta_sync(0)
+        if tid == 0:
+            tot = cutlass.Float32(0.0)
+            for w in cutlass.range_constexpr(_NW):
+                tot = tot + (rp + parity * _NW + w).load()
+            (pp + partial_base + c).store(tot)
+        parity = 1 - parity
+        c = (sp + parity).load()
+
+    if tid == 0:
+        done = cute.arch.atomic_add(wsp + 1, cutlass.Int32(1), sem="acq_rel", scope="gpu")
+        if done == nctas - 1:
+            wsp.store(cutlass.Int32(0))
+            (wsp + 1).store(cutlass.Int32(0))
+
+
+@cute.jit
+def _fused_adam_host(
+    meta: cute.Tensor,
+    ws: cute.Tensor,
+    gscale: cute.Tensor,
+    partial: cute.Tensor,
+    partial_base: cutlass.Int32,
+    stage: cutlass.Int32,
+    num_tensors: cutlass.Int32,
+    num_chunks: cutlass.Int32,
+    lr: cutlass.Float32,
+    b1: cutlass.Float32,
+    b2: cutlass.Float32,
+    bc1: cutlass.Float32,
+    bc2: cutlass.Float32,
+    eps: cutlass.Float32,
+    wd: cutlass.Float32,
+    nctas: cutlass.Int32,
+    stream,
+    VEC: cutlass.Constexpr,
+) -> None:
+    _fused_adam_kernel(
+        meta,
+        ws,
+        gscale,
+        partial,
+        partial_base,
+        stage,
+        num_tensors,
+        num_chunks,
+        lr,
+        b1,
+        b2,
+        bc1,
+        bc2,
+        eps,
+        wd,
+        VEC,
+    ).launch(
+        grid=(nctas, 1, 1), block=(THREADS, 1, 1), min_blocks_per_mp=CTAS_PER_SM, stream=stream
+    )
+
+
+# ---------------------------------------------------------------------------
 # L2 norm
 # ---------------------------------------------------------------------------
 
@@ -399,6 +803,34 @@ def _chunk_sumsq(xp, n, tid, KIND: cutlass.Constexpr, VEC: cutlass.Constexpr):
     return s
 
 
+@cute.jit
+def _chunk_sumsq_nonzeros(xp, n, tid, KIND: cutlass.Constexpr, VEC: cutlass.Constexpr):
+    """``_chunk_sumsq`` (the same fp32 terms in the same order) and this thread's count of the
+    chunk's nonzero elements, tested as ``_count_kernel`` does on the exact fp32 values."""
+    nv = n // VEC
+    groups = nv // (UNROLL * THREADS)
+    s = cutlass.Float32(0.0)
+    k = cutlass.Int32(0)
+    for gi in range(groups):
+        xs = []
+        for u in cutlass.range_constexpr(UNROLL):
+            idx = ((gi * UNROLL + u) * THREADS + tid) * VEC
+            xs.append(_load_f32(xp, idx, KIND, VEC))
+        for u in cutlass.range_constexpr(UNROLL):
+            s = s + (xs[u] * xs[u]).reduce("add")
+            k = k + _nonzeros(xs[u], VEC)
+    for i in range(groups * UNROLL * THREADS + tid, nv, THREADS):
+        x = _load_f32(xp, i * VEC, KIND, VEC)
+        s = s + (x * x).reduce("add")
+        k = k + _nonzeros(x, VEC)
+    if cutlass.const_expr(VEC > 1):
+        if tid < n - nv * VEC:
+            x1 = _load_f32(xp, nv * VEC + tid, KIND, 1)
+            s = s + x1[0] * x1[0]
+            k = k + _nonzeros(x1, 1)
+    return s, k
+
+
 @cute.kernel
 def _l2norm_mixed_kernel(
     meta: cute.Tensor,  # int64 table: addresses, kinds (0 fp32, 1 bf16), numels, chunk map
@@ -406,19 +838,27 @@ def _l2norm_mixed_kernel(
     partial: cute.Tensor,  # fp32 [num_chunks]
     ret: cute.Tensor,  # fp32 [1]
     noop: cute.Tensor,  # int32 [1]
+    cpart: cute.Tensor,  # int32 [num_chunks]: nonzeros per chunk (COUNT)
+    nonzeros: cute.Tensor,  # int64 [1]: nonzero elements of the list (COUNT)
     num_tensors: cutlass.Int32,
     num_chunks: cutlass.Int32,
+    COUNT: cutlass.Constexpr,
     VEC: cutlass.Constexpr,
 ) -> None:
     tid, _, _ = cute.arch.thread_idx()
     nctas, _, _ = cute.arch.grid_dim()
     slot = cutlass.Array(cutlass.Int32, 3, space=cutlass.AddressSpace.smem)
     red = cutlass.Array(cutlass.Float32, 2 * _NW, space=cutlass.AddressSpace.smem)
+    ired = cutlass.Array(cutlass.Int32, 2 * _NW, space=cutlass.AddressSpace.smem)
+    wide = cutlass.Array(cutlass.Int64, THREADS, space=cutlass.AddressSpace.smem)
     sp = slot.data_ptr()
     rp = red.data_ptr()
+    ip = ired.data_ptr()
+    wp = wide.data_ptr()
     mp = meta.iterator.raw_ptr()
     wsp = ws.iterator.raw_ptr()
     pp = partial.iterator.raw_ptr()
+    cp = cpart.iterator.raw_ptr()
 
     if tid == 0:
         sp.store(cute.arch.atomic_add(wsp, cutlass.Int32(1), scope="gpu"))
@@ -431,19 +871,33 @@ def _l2norm_mixed_kernel(
         packed = (mp + 3 * num_tensors + c).load()
         kind = (mp + num_tensors + cutlass.Int32(packed >> 32)).load()
         s = cutlass.Float32(0.0)
+        k = cutlass.Int32(0)
         if kind == 0:
             xp, n = _mixed_chunk(mp, num_tensors, c, 0, VEC)
-            s = _chunk_sumsq(xp, n, tid, 0, VEC)
+            if cutlass.const_expr(COUNT):
+                s, k = _chunk_sumsq_nonzeros(xp, n, tid, 0, VEC)
+            else:
+                s = _chunk_sumsq(xp, n, tid, 0, VEC)
         else:
             xb, nb = _mixed_chunk(mp, num_tensors, c, 1, VEC)
-            s = _chunk_sumsq(xb, nb, tid, 1, VEC)
+            if cutlass.const_expr(COUNT):
+                s, k = _chunk_sumsq_nonzeros(xb, nb, tid, 1, VEC)
+            else:
+                s = _chunk_sumsq(xb, nb, tid, 1, VEC)
         _block_sum(s, rp + parity * _NW, tid)
+        if cutlass.const_expr(COUNT):
+            _block_sum(k, ip + parity * _NW, tid)
         prims.barrier_cta_sync(0)
         if tid == 0:
             tot = cutlass.Float32(0.0)
             for w in cutlass.range_constexpr(_NW):
                 tot = tot + (rp + parity * _NW + w).load()
             (pp + c).store(tot)
+            if cutlass.const_expr(COUNT):
+                cnt = cutlass.Int32(0)
+                for w in cutlass.range_constexpr(_NW):
+                    cnt = cnt + (ip + parity * _NW + w).load()
+                (cp + c).store(cnt)
         parity = 1 - parity
         c = (sp + parity).load()
 
@@ -464,6 +918,19 @@ def _l2norm_mixed_kernel(
             ret.iterator.raw_ptr().store(cute.math.sqrt(tot))
             if cutlass.Int32(tot < cutlass.Float32(float("inf"))) == 0:
                 noop.iterator.raw_ptr().store(cutlass.Int32(1))
+        if cutlass.const_expr(COUNT):
+            # The chunk counts in int64, as _count_kernel sums them (exact, deterministic).
+            n64 = cutlass.Int64(0)
+            for i in range(tid, num_chunks, THREADS):
+                n64 = n64 + cutlass.Int64((cp + i).load())
+            (wp + tid).store(n64)
+            prims.barrier_cta_sync(0)
+            if tid == 0:
+                total = cutlass.Int64(0)
+                for w in range(THREADS):
+                    total = total + (wp + w).load()
+                nonzeros.iterator.raw_ptr().store(total)
+        if tid == 0:
             wsp.store(cutlass.Int32(0))
             (wsp + 1).store(cutlass.Int32(0))
 
@@ -475,14 +942,61 @@ def _l2norm_mixed_host(
     partial: cute.Tensor,
     ret: cute.Tensor,
     noop: cute.Tensor,
+    cpart: cute.Tensor,
+    nonzeros: cute.Tensor,
     num_tensors: cutlass.Int32,
     num_chunks: cutlass.Int32,
     nctas: cutlass.Int32,
     stream,
+    COUNT: cutlass.Constexpr,
     VEC: cutlass.Constexpr,
 ) -> None:
-    _l2norm_mixed_kernel(meta, ws, partial, ret, noop, num_tensors, num_chunks, VEC).launch(
+    _l2norm_mixed_kernel(
+        meta, ws, partial, ret, noop, cpart, nonzeros, num_tensors, num_chunks, COUNT, VEC
+    ).launch(
         grid=(nctas, 1, 1), block=(THREADS, 1, 1), min_blocks_per_mp=CTAS_PER_SM, stream=stream
+    )
+
+
+# ---------------------------------------------------------------------------
+# Norms from gathered per-chunk partials
+# ---------------------------------------------------------------------------
+
+
+@cute.kernel
+def _gather_norm_kernel(
+    addrs: cute.Tensor,  # int64: addresses of fp32 partials, list after list
+    seg: cute.Tensor,  # int64 [lists + 1]: list k's partials are addrs[seg[k]:seg[k + 1]]
+    out: cute.Tensor,  # fp32 [lists]: sqrt of each list's sum
+) -> None:
+    tid, _, _ = cute.arch.thread_idx()
+    k, _, _ = cute.arch.block_idx()
+    red = cutlass.Array(cutlass.Float32, _NW, space=cutlass.AddressSpace.smem)
+    rp = red.data_ptr()
+    ap = addrs.iterator.raw_ptr()
+    gp = seg.iterator.raw_ptr()
+    lo = cutlass.Int32((gp + k).load())
+    hi = cutlass.Int32((gp + k + 1).load())
+    s = cutlass.Float32(0.0)
+    # _l2norm_kernel's final reduction, over this list's partials in its chunk order.
+    for i in range(lo + tid, hi, THREADS):
+        x = cute.make_ptr(cutlass.Float32, (ap + i).load(), cute.AddressSpace.gmem, assumed_align=4)
+        s = s + x.raw_ptr().load()
+    _block_sum(s, rp, tid)
+    prims.barrier_cta_sync(0)
+    if tid == 0:
+        tot = cutlass.Float32(0.0)
+        for w in cutlass.range_constexpr(_NW):
+            tot = tot + (rp + w).load()
+        (out.iterator.raw_ptr() + k).store(cute.math.sqrt(tot))
+
+
+@cute.jit
+def _gather_norm_host(
+    addrs: cute.Tensor, seg: cute.Tensor, out: cute.Tensor, lists: cutlass.Int32, stream
+) -> None:
+    _gather_norm_kernel(addrs, seg, out).launch(
+        grid=(lists, 1, 1), block=(THREADS, 1, 1), stream=stream
     )
 
 
@@ -681,8 +1195,37 @@ def compile_l2norm(VEC: int = 4) -> Callable:
 
 
 @lru_cache(maxsize=None)
-def compile_l2norm_mixed(VEC: int = 4) -> Callable:
-    """Compile the mixed bf16 / fp32 L2-norm kernel (``VEC`` elements per access)."""
+def compile_fused_adam(VEC: int = 4) -> Callable:
+    """Compile the fused Adam kernel (``VEC`` elements per access)."""
+    f = cutlass.Float32(0.0)
+    return cute.compile(
+        _fused_adam_host,
+        _fake(cutlass.Int64),
+        _fake(cutlass.Int32, 4),
+        _fake(cutlass.Float32, 4),
+        _fake(cutlass.Float32, 4),
+        cutlass.Int32(0),
+        cutlass.Int32(0),
+        cutlass.Int32(1),
+        cutlass.Int32(1),
+        f,
+        f,
+        f,
+        f,
+        f,
+        f,
+        f,
+        cutlass.Int32(1),
+        make_fake_stream(use_tvm_ffi_env_stream=True),
+        VEC,
+        options="--enable-tvm-ffi",
+    )
+
+
+@lru_cache(maxsize=None)
+def compile_l2norm_mixed(COUNT: bool = False, VEC: int = 4) -> Callable:
+    """Compile the mixed bf16 / fp32 L2-norm kernel (``VEC`` elements per access), counting
+    the nonzero elements too when ``COUNT``."""
     return cute.compile(
         _l2norm_mixed_host,
         _fake(cutlass.Int64),
@@ -690,11 +1233,28 @@ def compile_l2norm_mixed(VEC: int = 4) -> Callable:
         _fake(cutlass.Float32, 4),
         _fake(cutlass.Float32, 4),
         _fake(cutlass.Int32, 4),
+        _fake(cutlass.Int32, 4),
+        _fake(cutlass.Int64, 8),
         cutlass.Int32(1),
         cutlass.Int32(1),
         cutlass.Int32(1),
         make_fake_stream(use_tvm_ffi_env_stream=True),
+        COUNT,
         VEC,
+        options="--enable-tvm-ffi",
+    )
+
+
+@lru_cache(maxsize=None)
+def compile_gather_norm() -> Callable:
+    """Compile the gathered-partials norm kernel."""
+    return cute.compile(
+        _gather_norm_host,
+        _fake(cutlass.Int64, 8),
+        _fake(cutlass.Int64, 8),
+        _fake(cutlass.Float32, 4),
+        cutlass.Int32(1),
+        make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
 
@@ -988,13 +1548,103 @@ def _l2norm_table_meta(meta, ws, noop, num_tensors, num_chunks, vec):
     return meta.new_empty((1,), dtype=torch.float32)
 
 
+def _fused_adam_table_cuda(
+    meta,
+    ws,
+    gscale,
+    partial,
+    partial_base,
+    stage,
+    num_tensors,
+    num_chunks,
+    vec,
+    lr,
+    beta1,
+    beta2,
+    bc1,
+    bc2,
+    eps,
+    wd,
+):
+    compile_fused_adam(vec)(
+        meta,
+        ws,
+        gscale,
+        partial,
+        partial_base,
+        int(stage),
+        num_tensors,
+        num_chunks,
+        lr,
+        beta1,
+        beta2,
+        bc1,
+        bc2,
+        eps,
+        wd,
+        _nctas(num_chunks, meta.device),
+    )
+
+
+_UNUSED: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
 def _l2norm_mixed_table_cuda(meta, ws, noop, num_tensors, num_chunks, vec):
     ret = torch.empty(1, dtype=torch.float32, device=meta.device)
     partial = torch.empty(num_chunks, dtype=torch.float32, device=meta.device)
-    compile_l2norm_mixed(vec)(
-        meta, ws, partial, ret, noop, num_tensors, num_chunks, _nctas(num_chunks, meta.device)
+    # The count arguments are unread without COUNT.
+    unused = _UNUSED.get(meta.device.index)
+    if unused is None:
+        unused = _UNUSED[meta.device.index] = (
+            torch.zeros(1, dtype=torch.int32, device=meta.device),
+            torch.zeros(1, dtype=torch.int64, device=meta.device),
+        )
+    compile_l2norm_mixed(False, vec)(
+        meta,
+        ws,
+        partial,
+        ret,
+        noop,
+        *unused,
+        num_tensors,
+        num_chunks,
+        _nctas(num_chunks, meta.device),
     )
     return ret
+
+
+def _l2norm_nonzeros_table_cuda(meta, ws, noop, num_tensors, num_chunks, vec):
+    ret = torch.empty(1, dtype=torch.float32, device=meta.device)
+    nonzeros = torch.empty(1, dtype=torch.int64, device=meta.device)
+    partial = torch.empty(num_chunks, dtype=torch.float32, device=meta.device)
+    cpart = torch.empty(num_chunks, dtype=torch.int32, device=meta.device)
+    compile_l2norm_mixed(True, vec)(
+        meta,
+        ws,
+        partial,
+        ret,
+        noop,
+        cpart,
+        nonzeros,
+        num_tensors,
+        num_chunks,
+        _nctas(num_chunks, meta.device),
+    )
+    return ret, nonzeros
+
+
+def _l2norm_nonzeros_table_meta(meta, ws, noop, num_tensors, num_chunks, vec):
+    return meta.new_empty((1,), dtype=torch.float32), meta.new_empty((1,), dtype=torch.int64)
+
+
+def _gather_norm_table_cuda(addrs, seg, lists):
+    out = torch.empty(lists, dtype=torch.float32, device=addrs.device)
+    compile_gather_norm()(addrs, seg, out, lists)
+    return out
+
+
+def _gather_norm_table_meta(addrs, seg, lists):
+    return addrs.new_empty((lists,), dtype=torch.float32)
 
 
 def _count_zeros_table_cuda(meta, ws, out, num_tensors, num_chunks, kind, vec, base, first):
@@ -1030,12 +1680,27 @@ _LIB.define(
     "count_zeros_table(Tensor meta, Tensor(a!) ws, Tensor(b!) out, int num_tensors, "
     "int num_chunks, int kind, int vec, int base, bool first) -> ()"
 )
+_LIB.define(
+    "fused_adam_table(Tensor meta, Tensor(a!) ws, Tensor gscale, Tensor(b!) partial, "
+    "int partial_base, bool stage, int num_tensors, int num_chunks, int vec, float lr, "
+    "float beta1, float beta2, float bc1, float bc2, float eps, float weight_decay) -> ()"
+)
+_LIB.define(
+    "l2norm_nonzeros_table(Tensor meta, Tensor(a!) ws, Tensor(b!) noop, int num_tensors, "
+    "int num_chunks, int vec) -> (Tensor, Tensor)"
+)
+_LIB.define("gather_norm_table(Tensor addrs, Tensor seg, int lists) -> Tensor")
 _LIB.impl("adam_table", _adam_table_cuda, "CUDA")
 _LIB.impl("l2norm_table", _l2norm_table_cuda, "CUDA")
 _LIB.impl("l2norm_table", _l2norm_table_meta, "Meta")
 _LIB.impl("l2norm_mixed_table", _l2norm_mixed_table_cuda, "CUDA")
 _LIB.impl("l2norm_mixed_table", _l2norm_table_meta, "Meta")
 _LIB.impl("count_zeros_table", _count_zeros_table_cuda, "CUDA")
+_LIB.impl("fused_adam_table", _fused_adam_table_cuda, "CUDA")
+_LIB.impl("l2norm_nonzeros_table", _l2norm_nonzeros_table_cuda, "CUDA")
+_LIB.impl("l2norm_nonzeros_table", _l2norm_nonzeros_table_meta, "Meta")
+_LIB.impl("gather_norm_table", _gather_norm_table_cuda, "CUDA")
+_LIB.impl("gather_norm_table", _gather_norm_table_meta, "Meta")
 
 
 _ONES: dict[int, torch.Tensor] = {}
@@ -1089,49 +1754,70 @@ def multi_tensor_adam(g, p, m, v, lr, beta1, beta2, eps, step, mode, bias_correc
     return True
 
 
-class PreparedAdam:
-    """``multi_tensor_adam`` (AdamW mode) over tensor lists whose table is built once.
+class PreparedFusedAdam:
+    """``multi_tensor_adam`` (AdamW mode) over fixed tensor lists in one launch per call, with
+    the grads read in place as fp32 or bf16, the updated params optionally staged as bf16, and
+    each chunk's params-norm partial written.
 
-    The param, exp_avg and exp_avg_sq addresses are written when it is built; the grad
-    addresses when it is built and again on every ``set_grads``. A call is then one launch,
-    with no host-side table work: the caller keeps every tensor alive, in place, for as long
-    as it calls it, and calls ``set_grads`` whenever a grad moves.
+    The table is built once from the tensors' addresses: the caller keeps every tensor alive and
+    in place for as long as it calls it. A bf16 grad upconverts exactly in registers, so the Adam
+    terms are those of its fp32 copy (contracted into FMAs differently: last-bit differences); a
+    staging tensor receives the bf16 rounding of the updated
+    param (``Tensor.copy_``'s); a norm limit ``l`` makes chunk ``c``'s partial the fp32 sum of
+    squares of the updated param's elements below ``l`` in that chunk, in ``_l2norm_kernel``'s
+    per-thread order.
     """
 
-    __slots__ = ("meta", "num_tensors", "num_chunks", "fixed_aligned", "vec")
+    __slots__ = ("meta", "num_tensors", "num_chunks", "vec", "chunk_tensors")
 
-    def __init__(self, g, p, m, v):
+    def __init__(self, g, p, m, v, staging, norm_limits):
         n = len(g)
-        h, self.num_chunks = _host_table(g, 4)
+        h, self.num_chunks = _host_table(g, _FR - 1)
         for d, lst in enumerate((g, p, m, v)):
             h[d * n : (d + 1) * n] = [t.data_ptr() for t in lst]
+        h[4 * n : 5 * n] = [t.numel() for t in g]
+        h[5 * n : 6 * n] = [_L2_KINDS[t.dtype] for t in g]
+        h[6 * n : 7 * n] = [0 if t is None else t.data_ptr() for t in staging]
+        h[7 * n : 8 * n] = norm_limits
         self.meta = torch.from_numpy(h).to(g[0].device)
         self.num_tensors = n
-        self.fixed_aligned = not np.any(h[n : 4 * n] % 16)
-        self.vec = 4 if self.fixed_aligned and not np.any(h[:n] % 16) else 1
-
-    def set_grads(self, ptrs: np.ndarray) -> None:
-        """Rewrite the grad addresses (int64, one per tensor), ordered on the current stream."""
-        host = torch.from_numpy(np.ascontiguousarray(ptrs, dtype=np.int64)).pin_memory()
-        self.meta[: self.num_tensors].copy_(host, non_blocking=True)
-        self.vec = 4 if self.fixed_aligned and not np.any(ptrs % 16) else 1
+        self.chunk_tensors = (h[_FR * n :] >> 32).astype(np.int64)
+        aligned = not np.any(h[n : 4 * n] % 16)
+        aligned &= all(t.data_ptr() % (4 * t.element_size()) == 0 for t in g)
+        aligned &= all(t is None or t.data_ptr() % 8 == 0 for t in staging)
+        self.vec = 4 if aligned else 1
 
     def __call__(
-        self, lr, beta1, beta2, eps, step, bias_correction, weight_decay, grad_scale=None
+        self,
+        lr,
+        beta1,
+        beta2,
+        eps,
+        step,
+        bias_correction,
+        weight_decay,
+        grad_scale,
+        partial,
+        partial_base,
+        stage,
     ) -> None:
-        """One Adam launch on the current stream, with ``multi_tensor_adam``'s scalars.
+        """One launch on the current stream with ``multi_tensor_adam``'s scalars.
 
-        ``grad_scale`` (a one-element fp32 tensor on the table's device, or None for 1)
-        multiplies every grad in fp32 registers before the Adam terms; the grads are not
-        written.
+        ``grad_scale``: a one-element fp32 tensor on the table's device (None for 1) that every
+        grad is multiplied by in fp32 registers before the Adam terms; the grads are not
+        written. Chunk ``c``'s params-norm partial goes to ``partial[partial_base + c]``. The
+        staging is written only when ``stage``.
         """
         b1, b2, bc1, bc2 = _adam_scalars(beta1, beta2, step, bias_correction)
         dev = self.meta.device
         stream = torch.cuda.current_stream(dev).cuda_stream
-        torch.ops.megatron_multi_tensor.adam_table(
+        torch.ops.megatron_multi_tensor.fused_adam_table(
             self.meta,
             _workspace(dev, stream),
             _grad_scale(dev, grad_scale),
+            partial,
+            partial_base,
+            stage,
             self.num_tensors,
             self.num_chunks,
             self.vec,
@@ -1145,17 +1831,39 @@ class PreparedAdam:
         )
 
 
-def prepare_adam(g, p, m, v) -> PreparedAdam | None:
-    """A ``PreparedAdam`` over fp32 lists of equal length on one CUDA device; None otherwise."""
-    lists = (g, p, m, v)
+def prepare_fused_adam(g, p, m, v, staging, norm_limits) -> PreparedFusedAdam | None:
+    """A ``PreparedFusedAdam`` over equal-length lists on one CUDA device: contiguous fp32 p / m
+    / v, fp32 or bf16 grads and bf16 staging tensors (None: not staged) of each param's numel,
+    and integer norm limits; None for lists it does not cover."""
     n = len(g)
     if not n or g[0].device.type != "cuda":
         return None
     dev = g[0].device
-    for lst in lists:
-        if len(lst) != n or not _f32(lst) or any(t.device != dev for t in lst):
+    if any(len(lst) != n for lst in (p, m, v, staging, norm_limits)):
+        return None
+    for lst in (p, m, v):
+        if not _f32(lst) or any(t.device != dev or not t.is_contiguous() for t in lst):
             return None
-    return PreparedAdam(g, p, m, v)
+    for gt, pt, st in zip(g, p, staging):
+        if gt.dtype not in _L2_KINDS or gt.device != dev or not gt.is_contiguous():
+            return None
+        if gt.numel() != pt.numel():
+            return None
+        if st is not None and (
+            st.dtype is not torch.bfloat16
+            or st.device != dev
+            or not st.is_contiguous()
+            or st.numel() != pt.numel()
+        ):
+            return None
+    return PreparedFusedAdam(g, p, m, v, staging, norm_limits)
+
+
+def gather_norms(addrs: torch.Tensor, seg: torch.Tensor) -> torch.Tensor:
+    """fp32 [len(seg) - 1]: entry ``k`` is the square root of the sum of the fp32 values at the
+    addresses ``addrs[seg[k]:seg[k + 1]]`` (int64 device tensors), reduced as
+    ``_l2norm_kernel`` reduces its chunk partials, in that order."""
+    return torch.ops.megatron_multi_tensor.gather_norm_table(addrs, seg, seg.numel() - 1)
 
 
 def multi_tensor_l2norm(x, noop):
@@ -1176,6 +1884,22 @@ def multi_tensor_l2norm(x, noop):
     meta, nt, nc, vec, stream = tab
     return torch.ops.megatron_multi_tensor.l2norm_table(
         meta, _workspace(meta.device, stream), noop, nt, nc, vec
+    )
+
+
+def multi_tensor_l2norm_nonzeros(x, noop):
+    """``(norm, nonzeros)``: the global L2 norm of a list of bf16 / fp32 tensors on one CUDA
+    device read in place (``multi_tensor_l2norm``'s bf16 path, the same value), and its count of
+    nonzero elements as an int64 [1], from the same read; None if not covered."""
+    if not x:
+        return None
+    dev = x[0].device
+    if dev.type != "cuda" or any(t.dtype not in _L2_KINDS or t.device != dev for t in x):
+        return None
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    meta, nt, nc, vec = _mixed_l2norm_table(x, dev, stream)
+    return torch.ops.megatron_multi_tensor.l2norm_nonzeros_table(
+        meta, _workspace(dev, stream), noop, nt, nc, vec
     )
 
 

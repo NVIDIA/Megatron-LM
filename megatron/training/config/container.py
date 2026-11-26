@@ -548,6 +548,31 @@ class PretrainConfigContainer(ConfigContainerBase):
                     ),
                     ("no --mtp-detach-heads", not separate_grad_norm),
                 ),
+            ),
+            "--coalesce-step-tail-reductions": (
+                self.train.coalesce_step_tail_reductions,
+                (
+                    (
+                        "--use-distributed-optimizer (not the layer-wise one)",
+                        optimizer.use_distributed_optimizer
+                        and not optimizer.use_layer_wise_distributed_optimizer
+                        and optimizer.optimizer in ("sgd", "adam"),
+                    ),
+                    ("no --use-megatron-fsdp", not self.ddp.use_megatron_fsdp),
+                    ("no --fp16", not optimizer.fp16),
+                    ("no --loss-scale", optimizer.loss_scale is None),
+                    (
+                        "no --grad-norm-skip-threshold",
+                        optimizer.grad_norm_skip_threshold == float("inf"),
+                    ),
+                    ("no --dsa-indexer-clip-grad", optimizer.dsa_indexer_clip_grad is None),
+                    ("no --mtp-detach-heads", not separate_grad_norm),
+                    (
+                        "--fold-per-token-grad-scale with --calculate-per-token-loss",
+                        optimizer.fold_per_token_grad_scale
+                        or not transformer.calculate_per_token_loss,
+                    ),
+                ),
             )
         }
         for flag, (enabled, conditions) in requirements.items():

@@ -2948,9 +2948,8 @@ def _add_mixed_precision_args(parser):
     group.add_argument('--reuse-grad-buf-for-mxfp8-param-ag', action='store_true',
                        help='If True, reuse the grad buffer for MXFP8 parameter all-gather.')
     group.add_argument('--use-cute-dsl-multi-tensor-cast', action='store_true',
-                       help='Run the MXFP8 param re-quantize of each bucket, the deferred '
-                       'optimizer updates\' grad casts and param staging, the 1-D params\' grad '
-                       'adds and the router expert-bias updates as one CuTe DSL launch per '
+                       help='Run the MXFP8 param re-quantize of each bucket, the 1-D params\' '
+                       'grad adds and the router expert-bias updates as one CuTe DSL launch per '
                        'tensor list (SM100+, needs nvidia-cutlass-dsl; bitwise identical).')
     group.add_argument('--mamba-training-ssm-states-dtype', type=str,
                        choices=['fp32', 'bf16'], default=None,

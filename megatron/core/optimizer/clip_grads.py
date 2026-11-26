@@ -2,7 +2,7 @@
 
 """Gradient clipping."""
 
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 
 import torch
 from torch import inf
@@ -112,21 +112,10 @@ def get_grad_norm_fp32(
         total_norm = total_norm_cuda[0].item()
 
     else:
-        total_norm = torch.zeros(1, dtype=torch.float, device='cuda')
-        if not grads_for_norm:
-            pass
-        elif norm_type == 2.0:
-            dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
-            # Use apex's multi-tensor applier for efficiency reasons.
-            # Multi-tensor applier takes a function and a list of list
-            # and performs the operation on that list all in one kernel.
-            grad_norm, _ = multi_tensor_applier(
-                l2_norm_impl, dummy_overflow_buf, [grads_for_norm], False  # no per-parameter norm
-            )
-            # Since we will be summing across data parallel groups,
-            # we need the pow(norm-type).
-            total_norm = grad_norm**norm_type
+        if norm_type == 2.0:
+            total_norm = grad_norm_term_fp32(grads_for_norm)
         else:
+            total_norm = torch.zeros(1, dtype=torch.float, device='cuda')
             for grad in grads_for_norm:
                 grad_norm = torch.norm(grad, norm_type)
                 total_norm += grad_norm**norm_type
@@ -139,12 +128,59 @@ def get_grad_norm_fp32(
         torch.distributed.all_reduce(
             total_norm, op=torch.distributed.ReduceOp.SUM, group=grad_stats_parallel_group
         )
-        if multi_tensor_scale_tensor_impl is not None:
-            total_norm = total_norm.pow(1.0 / norm_type)
-        else:
-            total_norm = total_norm.item() ** (1.0 / norm_type)
+        total_norm = finish_grad_norm_fp32(total_norm, norm_type)
 
     return total_norm
+
+
+def grad_norm_term_fp32(grads_for_norm: List[torch.Tensor]) -> torch.Tensor:
+    """The fp32 [1] term one rank contributes to the L2 grad norm before its all-reduce: the
+    ``norm**2`` of the local grads (zero for none)."""
+    if not grads_for_norm:
+        return torch.zeros(1, dtype=torch.float, device='cuda')
+    dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
+    # Use apex's multi-tensor applier for efficiency reasons.
+    # Multi-tensor applier takes a function and a list of list
+    # and performs the operation on that list all in one kernel.
+    grad_norm, _ = multi_tensor_applier(
+        l2_norm_impl, dummy_overflow_buf, [grads_for_norm], False  # no per-parameter norm
+    )
+    # Since we will be summing across data parallel groups,
+    # we need the pow(norm-type).
+    return grad_norm**2.0
+
+
+def finish_grad_norm_fp32(
+    total_norm: torch.Tensor, norm_type: Union[int, float] = 2
+) -> Union[torch.Tensor, float]:
+    """The p-norm from its all-reduced sum of ``norm**norm_type`` terms (``get_grad_norm_fp32``'s
+    last step): a device tensor where the device-scalar clip is available, else a float."""
+    if multi_tensor_scale_tensor_impl is not None:
+        return total_norm.pow(1.0 / norm_type)
+    return total_norm.item() ** (1.0 / norm_type)
+
+
+def grad_norm_term_and_zeros_fp32(
+    grads_for_norm: List[torch.Tensor], num_counted: int
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """The two terms one rank contributes to the L2 grad norm and the zero count, from one read.
+
+    Returns ``(norm_term, num_zeros)`` before their all-reduce: the fp32 [1] ``norm**2`` of the
+    local grads that ``get_grad_norm_fp32`` sums over its group, and ``num_counted`` minus the
+    nonzero elements of the same grads as an int64 [1] (``count_zeros_in_tensors``'s count when
+    it counts exactly these elements). Both come from the CuTe DSL norm kernel's single pass over
+    the grads; None where it does not cover them (the caller then counts in a pass of its own).
+    """
+    if not grads_for_norm or any(
+        get_data_parallel_group_if_dtensor(grad, None) is not None for grad in grads_for_norm
+    ):
+        return None
+    dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
+    fused = cute_dsl_multi_tensor.l2norm_nonzeros(grads_for_norm, dummy_overflow_buf)
+    if fused is None:
+        return None
+    grad_norm, nonzeros = fused
+    return grad_norm**2.0, num_counted - nonzeros
 
 
 def _fp32_grads(

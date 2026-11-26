@@ -2,12 +2,10 @@
 
 """Route per-tensor casts, copies and adds over known tensor lists to table-driven launches.
 
-Three call sites issue one small launch per tensor of a list they hold together:
+Two call sites issue one small launch per tensor of a list they hold together:
 
 * the MXFP8 re-quantize of a DDP param bucket after its all-gather
   (``fp8_utils.copy_tensors_to_quantized_params``): one TE cast per param;
-* the distributed optimizer's per-bucket-group grad cast (bf16 -> fp32) and param staging
-  (fp32 -> bf16) (``_run_param_update``): ``_foreach_copy_``, split by its 320-block cap;
 * the small parameter vectors' grad adds into their main grads (the DDP backward hook) and the
   routers' expert-bias / bin-bound updates: one ``add_`` / ``copy_`` per tensor.
 
@@ -207,45 +205,6 @@ def quantize_mxfp8(srcs: List[torch.Tensor], dsts: list, quantizers: list) -> bo
 # ---------------------------------------------------------------------------
 # Copies and adds
 # ---------------------------------------------------------------------------
-
-
-class PreparedCopy:
-    """``dst (+)= src`` over fixed tensor lists in one launch (see ``prepare_copy``)."""
-
-    __slots__ = ("_launch",)
-
-    def __init__(self, launch):
-        self._launch = launch
-
-    def __call__(self, base: int = 0) -> None:
-        """Launch on the current stream; offset destinations are relative to ``base``."""
-        self._launch(base)
-        CALLS["copy_table"] += 1
-
-
-def prepare_copy(
-    srcs: List[torch.Tensor],
-    dsts: Optional[List[torch.Tensor]] = None,
-    dst_offsets: Optional[List[int]] = None,
-    dst_dtype: Optional[torch.dtype] = None,
-) -> Optional[PreparedCopy]:
-    """Build a one-launch copy whose table is uploaded now.
-
-    Args:
-        srcs: Contiguous fp32 or bf16 sources of one dtype on one CUDA device.
-        dsts: Destinations of one dtype, one per source; or None to write ``dst_dtype``
-            elements at ``dst_offsets``.
-        dst_offsets: Byte offsets of the destinations from the base each call passes.
-        dst_dtype: The destination dtype when ``dsts`` is None.
-
-    Returns:
-        A ``PreparedCopy``, or None without the kernels or for lists they do not cover. The
-        tensors must stay in place while it is used.
-    """
-    if _KERNELS is None:
-        return None
-    launch = _KERNELS.prepare_copy(srcs, dsts, dst_offsets, dst_dtype)
-    return None if launch is None else PreparedCopy(launch)
 
 
 def copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> bool:
