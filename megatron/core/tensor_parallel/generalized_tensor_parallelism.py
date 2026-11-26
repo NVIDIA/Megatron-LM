@@ -31,7 +31,7 @@ from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Callable, Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 import torch
 from packaging.version import Version
@@ -689,6 +689,169 @@ def initialize_graph_wgrad_rings() -> None:
     )
 
 
+class NonFiniteWgrads:
+    """The GTP weights one check flagged, as ``(slot, name)`` pairs.
+
+    The rerun state machine compares and logs this as the result of the check. Equality uses
+    every pair, so a rerun reproduces only if exactly the same weights go non-finite again.
+    Printing lists at most five names, since a NaN can reach thousands of weights and every rank
+    logs the result.
+    """
+
+    __slots__ = ("weights",)
+
+    def __init__(self, weights: Tuple[Tuple[int, str], ...]):
+        self.weights = weights
+
+    def __bool__(self) -> bool:
+        return bool(self.weights)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, NonFiniteWgrads) and self.weights == other.weights
+
+    def __hash__(self) -> int:
+        return hash(self.weights)
+
+    def __repr__(self) -> str:
+        names = [name for _, name in self.weights]
+        shown = ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+        return f"{len(names)} GTP weight(s): {shown}" if names else "no GTP weights"
+
+
+def _nonfinite_wgrads_mismatch(initial: NonFiniteWgrads, current: NonFiniteWgrads) -> float:
+    """Rerun comparison for NonFiniteWgrads: 0.0 if the same weights were flagged, else 1.0."""
+    return 0.0 if initial == current else 1.0
+
+
+class GTPNonFiniteWgradTracker:
+    """One device flag per GTP weight, set when its local wgrad is NaN or Inf before the
+    gtp_remat reduce-scatter.
+
+    Each weight only ever adds to its own element, so recordings issued from different streams
+    (eager layers on the current stream, graphed layers on their CUDA-graph runner's replay
+    stream) never overwrite one another, and every offending weight is kept. The flags are
+    allocated before any capture, so captured graphs add into the same storage on replay.
+
+    One tracker covers every GTP weight of the model, and each GTP param holds a reference to
+    it. Mid-backward DDP checks must select only their own weights, whose writers have been
+    synchronized. A model-wide check is safe only after all GTP writer streams have joined.
+    """
+
+    def __init__(self, names: List[str], device):
+        self.names = list(names)
+        self.flags = torch.zeros(len(self.names), dtype=torch.int32, device=device)
+
+    def record(self, slots: torch.Tensor, wgrads: List[torch.Tensor]) -> None:
+        """Flag the weights at ``slots`` whose wgrads are non-finite, without a host sync."""
+        norms = torch.stack(torch._foreach_norm(wgrads))
+        self.flags.index_add_(0, slots, (~torch.isfinite(norms)).to(self.flags.dtype))
+
+    def check(self, slots: torch.Tensor | None = None) -> None:
+        """Validate and clear flags for weights whose writers the caller has synchronized.
+
+        ``slots`` selects the weights owned by a ready DDP bucket group. Other slots may still
+        be updated on other streams, so neither read nor clear them. Omit ``slots`` only after
+        joining all writer streams. Fails (fatal) if any selected weight was flagged, naming
+        it. No-op while capturing.
+        """
+        if torch.cuda.is_current_stream_capturing():
+            return
+        flags = self.flags if slots is None else self.flags.index_select(0, slots)
+        flagged = torch.nonzero(flags).flatten()
+        if slots is not None:
+            flagged = slots.index_select(0, flagged)
+        flagged = flagged.tolist()
+        if flagged:
+            if slots is None:
+                self.flags.zero_()
+            else:
+                self.flags.index_fill_(0, slots, 0)
+        # Local import: rerun_state_machine is a training-time dependency of this check only.
+        from megatron.core.rerun_state_machine import get_rerun_state_machine
+
+        # A rerun is paired with the initial run's validation by message and call count within
+        # the step. So validate on every check, flagged or not, under a fixed message, and carry
+        # the flagged weights in the result: a clean rerun then reads as not reproducible.
+        get_rerun_state_machine().validate_result(
+            result=NonFiniteWgrads(tuple((slot, self.names[slot]) for slot in flagged)),
+            rejection_func=bool,
+            message="found non-finite local wgrad norm before the gtp_remat reduce-scatter",
+            comparison_func=_nonfinite_wgrads_mismatch,
+            tolerance=0.0,
+            fatal=True,
+        )
+
+
+def attach_nonfinite_wgrad_tracker(model) -> None:
+    """Give every GTP weight of ``model`` a slot in one shared tracker.
+
+    Call after the model is built and before any CUDA-graph capture. Each GTP param gets
+    ``_nonfinite_wgrad_tracker`` (the shared tracker) and ``_nonfinite_wgrad_slots`` (the slots of
+    the weights its reduce-scatter covers: itself, or its routed experts' weight list).
+    ``_nonfinite_wgrad_slot`` is the parameter's own slot, used by DDP checks even when its
+    reduce-scatter also records experts belonging to another bucket group. Each
+    module of ``model`` gets ``_gtp_nonfinite_wgrad_tracker`` (the tracker, or None), so that
+    check_gtp_wgrads_finite need not walk the parameters.
+    """
+    modules = model if isinstance(model, list) else [model]
+    for module in modules:
+        module._gtp_nonfinite_wgrad_tracker = None
+    # Every chunk's parameter names start from the same prefix; tell the chunks apart in reports.
+    named = [
+        (f"chunk{index}.{name}" if len(modules) > 1 else name, param)
+        for index, module in enumerate(modules)
+        for name, param in module.named_parameters()
+        if is_gtp_param(param)
+    ]
+    if not named:
+        return
+    param_id_to_slot_mapping = {id(param): slot for slot, (_, param) in enumerate(named)}
+    tracker = GTPNonFiniteWgradTracker([name for name, _ in named], named[0][1].device)
+    for module in modules:
+        module._gtp_nonfinite_wgrad_tracker = tracker
+    for _, param in named:
+        # Every routed expert is flagged is_routed_expert, but only the group's first expert
+        # holds weight_list; the others never reduce-scatter themselves, so cover just their own.
+        weight_list = getattr(param, "weight_list", None)
+        weights = (
+            weight_list if getattr(param, "is_routed_expert", False) and weight_list else [param]
+        )
+        slots = [param_id_to_slot_mapping.get(id(weight)) for weight in weights]
+        if any(slot is None for slot in slots):
+            continue  # A weight outside this model: leave this reduce-scatter unchecked.
+        param._nonfinite_wgrad_tracker = tracker
+        param._nonfinite_wgrad_slot = param_id_to_slot_mapping[id(param)]
+        param._nonfinite_wgrad_slots = torch.tensor(
+            slots, dtype=torch.int64, device=tracker.flags.device
+        )
+
+
+def check_gtp_wgrads_finite(params) -> None:
+    """Check every tracker reachable from ``params`` (or a model or list of modules)."""
+    if isinstance(params, torch.nn.Module) or (
+        isinstance(params, list) and params and isinstance(params[0], torch.nn.Module)
+    ):
+        modules = params if isinstance(params, list) else [params]
+        if all(hasattr(module, "_gtp_nonfinite_wgrad_tracker") for module in modules):
+            # Recorded by attach_nonfinite_wgrad_tracker: no per-step walk of the parameters.
+            trackers = {}
+            for module in modules:
+                tracker = module._gtp_nonfinite_wgrad_tracker
+                if tracker is not None:
+                    trackers.setdefault(id(tracker), tracker)
+            for tracker in trackers.values():
+                tracker.check()
+            return
+        params = (param for module in modules for param in module.parameters())
+    trackers = {}
+    for param in params:
+        tracker = getattr(param, "_nonfinite_wgrad_tracker", None)
+        if tracker is not None:
+            trackers.setdefault(id(tracker), tracker)
+    for tracker in trackers.values():
+        tracker.check()
+
+
 def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     """Fence the current stream against all GTP backward grad work before the DP gradient sync.
 
@@ -777,6 +940,9 @@ class GTPRematConfig:
     # With block_weight_gather: key the dense gather buffers by main-stack block parity and issue
     # the next block's batch at this block's first consume. See _issue_block_entry_gather.
     block_entry_gather: bool = False
+    # Record whether any wgrad is NaN or Inf before its gtp_remat reduce-scatter, so the rank
+    # that produced it is reported before the collective spreads it to every gtp_remat peer.
+    check_for_nan_in_wgrad: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -874,6 +1040,7 @@ def configure_gtp_remat_from_recipe(
     forward_lookahead_gather=False,
     hold_mtp_layer_gather=False,
     block_entry_gather=False,
+    check_for_nan_in_wgrad=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -891,6 +1058,7 @@ def configure_gtp_remat_from_recipe(
         forward_lookahead_gather=forward_lookahead_gather,
         hold_mtp_layer_gather=hold_mtp_layer_gather,
         block_entry_gather=block_entry_gather,
+        check_for_nan_in_wgrad=check_for_nan_in_wgrad,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
 
@@ -968,6 +1136,10 @@ def classify_gtp_remat_chains(
     for model_module in models:
         tag_gtp_params_with_names(model_module)
         classify_gtp_chains(model_module)
+    # Not under a full-iteration CUDA graph: its checks run inside the capture, where they are
+    # no-ops, so nothing would ever read the flags.
+    if GTP_CONFIG.check_for_nan_in_wgrad and not _FULL_ITERATION:
+        attach_nonfinite_wgrad_tracker(model)
 
 
 def move_gtp_weights_to_symm_pool(model) -> None:
@@ -3092,6 +3264,10 @@ class GTPShardedParam(torch.nn.Parameter):
         to free once the collective has been waited on."""
         if nvtx_label is None:
             nvtx_label = self._debug_name + ".bwd" + (".async" if async_op else ".sync")
+
+        tracker = getattr(self, "_nonfinite_wgrad_tracker", None)
+        if tracker is not None:
+            tracker.record(self._nonfinite_wgrad_slots, wgrads)
 
         # MEAN reduce-scatter: pre-scale wgrad so the SUM collective yields the gtp_remat mean.
         self._prescale_wgrads_for_mean_rs(wgrads)

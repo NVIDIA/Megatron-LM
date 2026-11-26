@@ -22,6 +22,7 @@ try:
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
         attach_gtp_to_presharded_module,
         begin_gtp_forward,
+        check_gtp_wgrads_finite,
         classify_gtp_remat_chains,
         configure_gtp_remat_from_recipe,
         dequantize_gtp_native_fp8,
@@ -72,6 +73,7 @@ __all__ = [
     "GTPEmbeddingWeight",
     "attach_gtp_to_presharded_module",
     "begin_gtp_forward",
+    "check_gtp_wgrads_finite",
     "classify_gtp_remat_chains",
     "configure_gtp_remat_from_recipe",
     "dequantize_gtp_native_fp8",
