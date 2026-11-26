@@ -587,8 +587,8 @@ def _wgrad_pool_get(shape: tuple, dtype: torch.dtype, device) -> torch.Tensor:
 _GTP_PENDING_WGRAD_ACCUM: set = set()
 
 
-def _fold_wgrad_rs_into_main_grad(weights, wgrads) -> None:
-    """Add each weight's reduce-scattered wgrad into its main_grad.
+def _fold_wgrad_rs_into_main_grad(owner, wgrads) -> None:
+    """Add each of ``owner``'s weights' reduce-scattered wgrad into its main_grad.
 
     With ``GTP_CONFIG.copy_first_wgrad_fold``, a weight whose main_grad still holds
     zero_grad_buffer's zero (``_gtp_main_grad_zero``, set by its forward consume while DDP's
@@ -597,10 +597,18 @@ def _fold_wgrad_rs_into_main_grad(weights, wgrads) -> None:
     stays ``-0.0`` instead of becoming ``+0.0``). The fold clears the mark, so a later backward
     of the same weight, a later microbatch or an unmarked weight keeps the add.
 
+    With ``GTP_CONFIG.fused_wgrad_fold`` and the fold kernel loaded, see _fold_wgrad_rs_kernel.
+
     Args:
-        weights: The weights whose reduce-scatter finished.
-        wgrads: Their reduce-scattered wgrad shards, index-aligned with ``weights``.
+        owner: The GTP param whose reduce-scatter finished (one weight, or a routed-expert
+            group's first weight).
+        wgrads: The reduce-scattered wgrad shards, index-aligned with ``owner._weights``.
     """
+    weights = owner._weights
+    kernels = _wgrad_fold_kernel()
+    if kernels is not None:
+        _fold_wgrad_rs_kernel(kernels, owner, weights, wgrads)
+        return
     copy_dst, copy_src, add_dst, add_src = [], [], [], []
     for w, g in zip(weights, wgrads):
         if getattr(w, "_gtp_main_grad_zero", False):
@@ -620,6 +628,106 @@ def _fold_wgrad_rs_into_main_grad(weights, wgrads) -> None:
         add_dst[0].add_(add_src[0])
     elif add_dst:
         torch._foreach_add_(add_dst, add_src)
+
+
+_WGRAD_FOLD_KERNEL = {}
+
+
+def _wgrad_fold_kernel():
+    """Return the CuTe DSL fold kernel module when ``GTP_CONFIG.fused_wgrad_fold`` is set and it
+    can run (SM100+ GPU, ``nvidia-cutlass-dsl``), else None. Loaded once; the reason it is
+    unavailable is logged once."""
+    if not GTP_CONFIG.fused_wgrad_fold:
+        return None
+    if "module" not in _WGRAD_FOLD_KERNEL:
+        module = None
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+            _warn_once(
+                "fused_wgrad_fold_kernel",
+                "gtp_remat_fused_wgrad_fold: the CuTe DSL fold kernel needs an SM100+ GPU, so "
+                "the wgrad folds use ATen",
+            )
+        else:
+            try:
+                from megatron.core.tensor_parallel import gtp_wgrad_fold_kernel as module
+            except ImportError as e:
+                _warn_once(
+                    "fused_wgrad_fold_kernel",
+                    f"gtp_remat_fused_wgrad_fold: the CuTe DSL fold kernel is unavailable ({e}), "
+                    "so the wgrad folds use ATen",
+                )
+        _WGRAD_FOLD_KERNEL["module"] = module
+    return _WGRAD_FOLD_KERNEL["module"]
+
+
+_NO_FLAGS: Dict[int, torch.Tensor] = {}
+
+
+def _fold_wgrad_rs_kernel(kernels, owner, weights, wgrads) -> None:
+    """The fold as one kernel launch per (copy | add) group of ``owner``'s weights.
+
+    A weight whose fp32-accumulation reduce-scatter left its all-to-all shards unsummed
+    (``owner._rs_unsummed_shards``) is folded from those shards: the kernel sums the
+    ``group.size()`` shards in fp32 in ATen's order and writes main_grad, so the separate sum
+    and the fp32 reduce-scatter output copy are gone. Any other weight is folded from its
+    reduce-scatter output. Each weight's reduced shard also sets its non-finite flag in the
+    tracker, when one is attached. A weight the kernel does not support takes the ATen sum,
+    flag record and fold. The shards' scratch is released after the launches.
+    """
+    shards = owner._rs_unsummed_shards or [None] * len(weights)
+    assert len(shards) == len(weights), (len(shards), len(weights))
+    tracker = getattr(owner, "_nonfinite_wgrad_tracker", None)
+    if tracker is not None:
+        flags, slots = tracker.flags, owner._nonfinite_wgrad_slots
+    else:
+        device = weights[0].main_grad.device
+        flags = _NO_FLAGS.setdefault(device.index, torch.zeros(1, dtype=torch.int32, device=device))
+        slots = (-1,) * len(weights)
+    groups = {False: ([], [], [], []), True: ([], [], [], [])}
+    for w, g, x, slot in zip(weights, wgrads, shards, slots):
+        add = not getattr(w, "_gtp_main_grad_zero", False)
+        w._gtp_main_grad_zero = False
+        if not add:
+            _ENGAGED.add("copy_first_wgrad_fold")
+        src, rows = (x, owner.group.size()) if x is not None else (g, 1)
+        if kernels.supported(src, rows, w.main_grad):
+            for column, value in zip(groups[add], (src, w.main_grad, rows, slot)):
+                column.append(value)
+            continue
+        _warn_once(
+            "fused_wgrad_fold_fallback",
+            "gtp_remat_fused_wgrad_fold: a reduce-scatter result the fold kernel cannot take "
+            "(more than four fp32-accumulation shards, a size that is not a whole number of "
+            "16-byte vectors, or a misaligned tensor) is folded with ATen",
+        )
+        out = torch.sum(src.view(rows, -1), dim=0, dtype=torch.float32) if rows > 1 else src
+        out = out.view(w.main_grad.shape)
+        if tracker is not None:
+            tracker.record((slot,), [out])
+        if add:
+            w.main_grad.add_(out)
+        else:
+            w.main_grad.copy_(out)
+    for add, (srcs, dsts, rows, group_slots) in groups.items():
+        if srcs:
+            kernels.fold_(srcs, dsts, rows, group_slots, add, flags)
+    if owner._rs_unsummed_shards is not None:
+        folded = torch.cuda.Event()
+        folded.record()
+        owner._release_unsummed_shards(folded)
+
+
+class _ShardsOnlyWorkHandle:
+    """An fp32-accumulation reduce-scatter whose shard sum is left to the fold kernel: waiting
+    finishes the all-to-all only."""
+
+    def __init__(self, all_to_all_handle):
+        self.all_to_all_handle = all_to_all_handle
+
+    def wait(self):
+        """Wait for the all-to-all, if it is still this handle's to wait on."""
+        if self.all_to_all_handle is not None:
+            self.all_to_all_handle.wait()
 
 
 def _collect_inflight_wgrad_reduce_scatters() -> None:
@@ -804,11 +912,12 @@ class GTPNonFiniteWgradTracker:
         self.names = list(names)
         self.flags = torch.zeros(len(self.names), dtype=torch.int32, device=device)
         self.kernels = kernels
-        self.message = (
-            "found non-finite local wgrad before the gtp_remat reduce-scatter"
-            if kernels is not None
-            else "found non-finite local wgrad norm before the gtp_remat reduce-scatter"
-        )
+        if _wgrad_fold_kernel() is not None:
+            self.message = "found non-finite reduced wgrad shard after the gtp_remat reduce-scatter"
+        elif kernels is not None:
+            self.message = "found non-finite local wgrad before the gtp_remat reduce-scatter"
+        else:
+            self.message = "found non-finite local wgrad norm before the gtp_remat reduce-scatter"
         self._slot_indices: Dict[Tuple[int, ...], torch.Tensor] = {}
 
     def slot_index(self, slots: Tuple[int, ...]) -> torch.Tensor:
@@ -1128,6 +1237,9 @@ class GTPRematConfig:
     # With fused_wgrad_finite_check: flag the DDP grad buckets' and the forward loss's NaN/Inf
     # in the same tracker, instead of a host read per bucket group and per microbatch.
     device_grad_finite_check: bool = False
+    # Fold reduce-scattered wgrads (and the fp32-accum all-to-all shards, unsummed) into
+    # main_grad with one CuTe DSL launch per reduce-scatter. See _fold_wgrad_rs_kernel.
+    fused_wgrad_fold: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -1229,6 +1341,7 @@ def configure_gtp_remat_from_recipe(
     copy_first_wgrad_fold=False,
     fused_wgrad_finite_check=False,
     device_grad_finite_check=False,
+    fused_wgrad_fold=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -1250,6 +1363,7 @@ def configure_gtp_remat_from_recipe(
         copy_first_wgrad_fold=copy_first_wgrad_fold,
         fused_wgrad_finite_check=fused_wgrad_finite_check,
         device_grad_finite_check=device_grad_finite_check,
+        fused_wgrad_fold=fused_wgrad_fold,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
 
@@ -1891,6 +2005,8 @@ def _init_gtp_runtime_attrs(obj):
     obj.rs_event = torch.cuda.Event(external=True)
     obj._rs_ticket = None
     obj._rs_a2a_bufs = None  # all-to-all scratch held by an in-flight fp32-accum RS
+    # Per weight, the all-to-all shards an fp32-accum RS left for the fold kernel to sum.
+    obj._rs_unsummed_shards = None
     # Symmetric wgrad slot
     obj._wgrad_symm_slot = None
     # Padding
@@ -3350,7 +3466,7 @@ class GTPShardedParam(torch.nn.Parameter):
                 if finalize_grad:
                     cache = get_global_GTP_cache()
                     _fold_wgrad_rs_into_main_grad(
-                        self._weights, [cache.get(w._rs_ticket) for w in self._weights]
+                        self, [cache.get(w._rs_ticket) for w in self._weights]
                     )
                     for w in self._weights:
                         cache.release(w._rs_ticket)
@@ -3361,7 +3477,13 @@ class GTPShardedParam(torch.nn.Parameter):
                     for w in self._weights:
                         self._handle_megatron_grad_accum(w)
                     self._already_finalized = True
-        self._release_wgrad_scratch(stream=rs_stream, ready_event=self.rs_event)
+        if self._rs_unsummed_shards is None:
+            self._release_wgrad_scratch(stream=rs_stream, ready_event=self.rs_event)
+        else:
+            # Unsummed shards still owe their fold, which releases the all-to-all scratch.
+            self._release_wgrad_scratch(
+                ("_wgrad_input_bufs",), stream=rs_stream, ready_event=self.rs_event
+            )
         return waited
 
     def _release_wgrad_scratch(
@@ -3459,7 +3581,21 @@ class GTPShardedParam(torch.nn.Parameter):
         # Input to the deferred FP32 sum: held until the handle is waited on, then released by
         # _release_wgrad_scratch (from _wait_reduce_scatter, or inline on the sync path).
         self._rs_a2a_bufs = (self._rs_a2a_bufs or []) + [a2a_buf]
+        if _wgrad_fold_kernel() is not None:
+            # The fold kernel sums the shards straight into main_grad, so the handle only waits
+            # and the scratch is held until that fold (index-aligned with self._weights).
+            handle = _ShardsOnlyWorkHandle(handle.all_to_all_handle)
+            self._rs_unsummed_shards = (self._rs_unsummed_shards or []) + [a2a_buf]
         return out_buffer, handle
+
+    def _release_unsummed_shards(self, ready_event) -> None:
+        """Drop the fp32-accum shards an RS left to the fold kernel, freeing their scratch."""
+        if self._rs_unsummed_shards is None:
+            return
+        self._rs_unsummed_shards = None
+        self._release_wgrad_scratch(
+            ("_rs_a2a_bufs",), stream=torch.cuda.current_stream(), ready_event=ready_event
+        )
 
     def _reduce_scatter(self, wgrads, async_op, nvtx_label=None):
         """Reduce-scatter one or more wgrads → (outputs, handle, release_bufs). Single
@@ -3468,9 +3604,13 @@ class GTPShardedParam(torch.nn.Parameter):
         if nvtx_label is None:
             nvtx_label = self._debug_name + ".bwd" + (".async" if async_op else ".sync")
 
+        # With the fold kernel the flag is set on the reduced shard instead, by the fold.
         tracker = getattr(self, "_nonfinite_wgrad_tracker", None)
-        if tracker is not None:
+        if tracker is not None and _wgrad_fold_kernel() is None:
             tracker.record(self._nonfinite_wgrad_slots, wgrads)
+        # Shards an earlier RS left for a fold that never came (that result is dropped, as the
+        # summed output of such an RS would be).
+        self._release_unsummed_shards(self.rs_event)
 
         # MEAN reduce-scatter: pre-scale wgrad so the SUM collective yields the gtp_remat mean.
         self._prescale_wgrads_for_mean_rs(wgrads)
@@ -3552,7 +3692,8 @@ class GTPShardedParam(torch.nn.Parameter):
                 # caller on this path (recycled in wgrad_reduce_scatter).
                 handle.wait()
                 self.rs_event.record()
-                self._release_wgrad_scratch(("_rs_a2a_bufs",), ready_event=self.rs_event)
+                if self._rs_unsummed_shards is None:  # else the fold releases it
+                    self._release_wgrad_scratch(("_rs_a2a_bufs",), ready_event=self.rs_event)
                 return outputs, None, release_bufs
 
             if len(wgrads) == 1:
@@ -3693,7 +3834,7 @@ class GTPShardedParam(torch.nn.Parameter):
             )
             self._record_wgrad_ring_slots_ready()
             nvtx_range_push(f"{nvtx_label}.gtp_wgrad_accum")
-            _fold_wgrad_rs_into_main_grad(weights, wgrads)
+            _fold_wgrad_rs_into_main_grad(self, wgrads)
             nvtx_range_pop(f"{nvtx_label}.gtp_wgrad_accum")
             result = [self._handle_megatron_grad_accum(p) for p in weights]
             # The sync RS is complete: hand the inputs to the shared release path.
@@ -3731,7 +3872,7 @@ class GTPShardedParam(torch.nn.Parameter):
                 next_weights = self.next_w._weights
                 wgrads = [cache.get(w._rs_ticket) for w in next_weights]
                 nvtx_range_push(f"{self.next_w._debug_name}.gtp_wgrad_accum_deferred")
-                _fold_wgrad_rs_into_main_grad(next_weights, wgrads)
+                _fold_wgrad_rs_into_main_grad(self.next_w, wgrads)
                 nvtx_range_pop(f"{self.next_w._debug_name}.gtp_wgrad_accum_deferred")
                 for w in next_weights:
                     self._handle_megatron_grad_accum(w)
@@ -4128,7 +4269,7 @@ def wait_async_comms(
                 cache = get_global_GTP_cache()
                 param.rs_event.wait()
                 _fold_wgrad_rs_into_main_grad(
-                    param._weights, [cache.get(w._rs_ticket) for w in param._weights]
+                    param, [cache.get(w._rs_ticket) for w in param._weights]
                 )
                 for w in param._weights:
                     w._set_rs_state(GTPWeightState.NONE)

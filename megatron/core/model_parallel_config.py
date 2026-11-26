@@ -156,6 +156,14 @@ class ModelParallelConfig:
     once-per-step check names; instead of a host read per bucket group and per microbatch.
     Buckets synced at the end of the step (no overlap, or the first batch) keep the host check."""
 
+    gtp_remat_fused_wgrad_fold: bool = False
+    """Fold each GTP_remat wgrad reduce-scatter result into main_grad with one CuTe DSL kernel
+    launch per reduce-scatter (SM100+ with nvidia-cutlass-dsl; the ATen fold otherwise). With the
+    fp32-accumulation reduce-scatter (up to four ranks summed), the kernel sums the all-to-all
+    shards itself, so the separate shard sum and fp32 output copy are gone. With the GTP NaN/Inf
+    wgrad check on, the flag is set on the reduced shard after the reduce-scatter instead of on
+    the local wgrad before it, so it no longer names the originating rank. Bitwise identical."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -722,6 +730,7 @@ class ModelParallelConfig:
             "gtp_remat_hold_mtp_layer_gather",
             "gtp_remat_copy_first_wgrad_fold",
             "gtp_remat_fused_wgrad_finite_check",
+            "gtp_remat_fused_wgrad_fold",
         ):
             if getattr(self, name) and not gtp_remat:
                 raise ValueError(

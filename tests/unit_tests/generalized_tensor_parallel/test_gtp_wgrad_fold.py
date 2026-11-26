@@ -9,6 +9,7 @@ routed experts EP2 x EGTP2) with each option on and off.
 """
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -58,13 +59,15 @@ def test_first_fold_copies_and_later_folds_add(monkeypatch):
     monkeypatch.setattr(gtp, "_ENGAGED", set())
     marked, unmarked = _Weight(0.0, True), _Weight(1.0, False)
     wgrads = [torch.full((4,), -0.0, device="cuda"), torch.full((4,), 2.0, device="cuda")]
-    gtp._fold_wgrad_rs_into_main_grad([marked, unmarked], wgrads)
+    gtp._fold_wgrad_rs_into_main_grad(SimpleNamespace(_weights=[marked, unmarked]), wgrads)
     assert torch.equal(marked.main_grad, wgrads[0])
     assert torch.signbit(marked.main_grad).all(), "the copy keeps -0.0"
     assert torch.equal(unmarked.main_grad, torch.full((4,), 3.0, device="cuda"))
     assert not marked._gtp_main_grad_zero
     assert gtp._ENGAGED == {"copy_first_wgrad_fold"}
-    gtp._fold_wgrad_rs_into_main_grad([marked], [torch.full((4,), 5.0, device="cuda")])
+    gtp._fold_wgrad_rs_into_main_grad(
+        SimpleNamespace(_weights=[marked]), [torch.full((4,), 5.0, device="cuda")]
+    )
     assert torch.equal(marked.main_grad, torch.full((4,), 5.0, device="cuda")), "second fold adds"
 
 
@@ -79,6 +82,44 @@ def _flag_warnings(caplog, name):
 def _enable(monkeypatch, name):
     """Turn on the GTP option ``name`` as training would."""
     monkeypatch.setattr(gtp.GTP_CONFIG, name, True)
+
+
+def test_fold_kernel_without_sm100_warns_and_folds_with_aten(monkeypatch, caplog):
+    monkeypatch.setattr(gtp, "_WARNED", set())
+    monkeypatch.setattr(gtp, "_WGRAD_FOLD_KERNEL", {})
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (9, 0))
+    _enable(monkeypatch, "fused_wgrad_fold")
+    with caplog.at_level(logging.WARNING):
+        assert gtp._wgrad_fold_kernel() is None
+        assert gtp._wgrad_fold_kernel() is None
+    assert len(_flag_warnings(caplog, "fused_wgrad_fold")) == 1
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="The fold kernel needs an SM100+ GPU",
+)
+def test_fold_kernel_folds_what_it_takes_and_warns_once_for_the_rest(monkeypatch, caplog):
+    kernels = pytest.importorskip(
+        "megatron.core.tensor_parallel.gtp_wgrad_fold_kernel",
+        reason="The fold kernel needs nvidia-cutlass-dsl",
+    )
+    monkeypatch.setattr(gtp, "_WARNED", set())
+    monkeypatch.setattr(gtp, "_ENGAGED", set())
+    large, small = _Weight(0.0, True), _Weight(1.0, False)
+    large.main_grad = torch.zeros(4096, device="cuda")
+    owner = SimpleNamespace(_rs_unsummed_shards=None)
+    wgrad = torch.full((4096,), 2.0, dtype=torch.bfloat16, device="cuda")
+    odd = torch.full((4,), 2.0, device="cuda")  # Not a whole vector: ATen folds it.
+    with caplog.at_level(logging.WARNING):
+        gtp._fold_wgrad_rs_kernel(kernels, owner, [large], [wgrad])
+        assert not _flag_warnings(caplog, "fused_wgrad_fold")
+        gtp._fold_wgrad_rs_kernel(kernels, owner, [small], [odd])
+        gtp._fold_wgrad_rs_kernel(kernels, owner, [small], [odd])
+    assert torch.equal(large.main_grad, torch.full((4096,), 2.0, device="cuda"))
+    assert torch.equal(small.main_grad, torch.full((4,), 5.0, device="cuda"))
+    assert gtp._ENGAGED == {"copy_first_wgrad_fold"}, "the kernel's copy counts"
+    assert len(_flag_warnings(caplog, "fused_wgrad_fold")) == 1
 
 
 @pytest.mark.parametrize("name", ["copy_first_wgrad_fold"])
@@ -100,7 +141,17 @@ def test_an_option_a_step_did_not_use_warns_once(monkeypatch, caplog, name):
 
 
 # GTP_CONFIG keys the fold options set; reset after every run.
-_FOLD_KEYS = ("copy_first_wgrad_fold",)
+_FOLD_KEYS = ("copy_first_wgrad_fold", "fused_wgrad_fold", "reduce_scatter_with_fp32_accumulation")
+
+# Routed experts sharded four ways, with the fp32-accumulating reduce-scatter: its all-to-all
+# shards are what the fold kernel sums. BF16 grad reduction, since FP32 grad reduction turns the
+# fp32-accumulating reduce-scatter off.
+_EGTP4_FP32_ACCUM = dict(
+    expert_model_parallel_size=1,
+    expert_tensor_parallel_num_weight_shards=4,
+    gtp_remat_reduce_scatter_with_fp32_accumulation=True,
+    grad_reduce_in_bf16=True,
+)
 
 
 def _train(**flags):
@@ -108,7 +159,9 @@ def _train(**flags):
     harness.setup_method(None)
     harness.micro_batch_size = 1
     try:
-        return harness._run_test_helper(recipe="mxfp8", fp8_param_gather=True, **_COMMON, **flags)
+        return harness._run_test_helper(
+            recipe="mxfp8", fp8_param_gather=True, **{**_COMMON, **flags}
+        )
     finally:
         harness.teardown_method(None)
         gtp.update_gtp_config(
@@ -124,15 +177,27 @@ def _train(**flags):
 )
 @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
 @pytest.mark.skipif(not is_te_min_version("2.3.0.dev0"), reason="TE 2.3.0.dev0 is required")
-@pytest.mark.parametrize("option", ["gtp_remat_copy_first_wgrad_fold"])
-def test_fold_option_trains_identically(option, caplog):
+@pytest.mark.parametrize(
+    "options, setup",
+    [
+        (dict(gtp_remat_copy_first_wgrad_fold=True), {}),
+        (dict(gtp_remat_fused_wgrad_fold=True), {}),
+        (dict(gtp_remat_fused_wgrad_fold=True), _EGTP4_FP32_ACCUM),
+        (
+            dict(gtp_remat_fused_wgrad_fold=True, gtp_remat_copy_first_wgrad_fold=True),
+            _EGTP4_FP32_ACCUM,
+        ),
+    ],
+    ids=["copy_first", "fused", "fused_fp32_accum", "fused_copy_first_fp32_accum"],
+)
+def test_fold_option_trains_identically(options, setup, caplog):
     """Each fold option trains to the same losses as the default fold, and is used."""
     if Utils.world_size != 4:
-        pytest.skip("Requires exactly 4 torchrun ranks for GTP2 x DP2 and EP2 x EGTP2")
+        pytest.skip("Requires exactly 4 torchrun ranks")
     with caplog.at_level(logging.WARNING):
-        on = _train(**{option: True})
+        on = _train(**setup, **options)
     unused = [r.getMessage() for r in caplog.records if r.getMessage().startswith("gtp_remat_")]
     assert not unused, unused
-    off = _train()
+    off = _train(**setup)
     assert torch.isfinite(on).all(), on
     assert torch.equal(on, off), (on, off)
