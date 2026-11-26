@@ -27,6 +27,73 @@ from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers
 logger = logging.getLogger(__name__)
 
 
+def relink_param_gather_bucket_groups(
+    bucket_groups: list,
+    observed_order: Optional[list[int]],
+    process_group: Optional[torch.distributed.ProcessGroup] = None,
+) -> bool:
+    """Relink ``next_param_gather_bucket_group`` pointers to match an observed forward order.
+
+    Returns ``True`` when every rank in ``process_group`` (or the local rank when not
+    distributed) agrees on a complete permutation of ``range(len(bucket_groups))``.
+    Passing ``observed_order=None`` indicates this rank did not produce a valid order
+    (for example, after a failed forward); all participating ranks still enter any
+    collective check and keep existing pointers unchanged, returning ``False``.
+    """
+    num_groups = len(bucket_groups)
+    local_order: Optional[list[int]] = None if observed_order is None else list(observed_order)
+    if (
+        local_order is None
+        or len(local_order) != num_groups
+        or set(local_order) != set(range(num_groups))
+    ):
+        local_order = None
+
+    if (
+        process_group is not None
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        world_size = torch.distributed.get_world_size(process_group)
+        if world_size > 1:
+            gathered: list[Optional[list[int]]] = [None] * world_size
+            torch.distributed.all_gather_object(gathered, local_order, group=process_group)
+            if any(order is None or order != local_order for order in gathered):
+                return False
+
+    if local_order is None:
+        return False
+
+    for pos in range(num_groups - 1):
+        bucket_groups[local_order[pos]].next_param_gather_bucket_group = bucket_groups[
+            local_order[pos + 1]
+        ]
+    if num_groups > 0:
+        bucket_groups[local_order[-1]].next_param_gather_bucket_group = None
+    return True
+
+
+def _make_one_shot_call_wrapper(orig_call, runner):
+    """Wrap ``orig_call`` in a one-shot function that drops ``runner`` upon retirement.
+
+    If ``Module.compile()`` captures the wrapper into ``_compiled_call_impl``, calling the
+    returned retire function clears ``runner_box[0]`` so only ``orig_call`` remains reachable
+    from the underlying module.
+    """
+    runner_box = [runner]
+
+    def _wrapped_call(*args, **kwargs):
+        active_runner = runner_box[0]
+        if active_runner is None:
+            return orig_call(*args, **kwargs)
+        return active_runner(orig_call, args, kwargs)
+
+    def _retire() -> None:
+        runner_box[0] = None
+
+    return _wrapped_call, _retire
+
+
 class _BucketParamReadyCallback:
     """Publishes one bucket group's parameters on demand.
 
@@ -445,11 +512,9 @@ class DistributedDataParallel(_BaseDataParallel):
         # without use_distributed_optimizer.
         if self.ddp_config.overlap_param_gather:
             for bucket_groups in [self.bucket_groups, self.expert_parallel_bucket_groups]:
-                num_bucket_groups = len(bucket_groups)
-                for i in range(1, num_bucket_groups):
-                    bucket_groups[num_bucket_groups - i].next_param_gather_bucket_group = (
-                        bucket_groups[num_bucket_groups - i - 1]
-                    )
+                relink_param_gather_bucket_groups(
+                    bucket_groups, list(reversed(range(len(bucket_groups))))
+                )
 
         # Set `previous_grad_reduce_bucket_group` so each bucket group can drain its predecessor's
         # reduce-scatter at dispatch time. Only needed for reduce_scatter_with_fp32_accumulation,
@@ -613,6 +678,9 @@ class DistributedDataParallel(_BaseDataParallel):
 
     def _finish_param_sync_for_bucket_group(self, bucket_group):
         """Drain one bucket group's param all-gather and run its post-all-gather processing."""
+        recorder = getattr(self, "_param_gather_order_recorder", None)
+        if recorder is not None:
+            recorder(bucket_group)
         # If aligning param all-gather across pipeline stages, all-gather is dispatched
         # by start_param_sync calls in core/pipeline_parallelism/schedules.py.
         # If overlapping param all-gather with optimizer step, then all-gather has
@@ -877,3 +945,266 @@ class DistributedDataParallel(_BaseDataParallel):
 
         if synchronize:
             torch.cuda.synchronize()
+
+    def observe_param_gather_order_on_next_forward(self) -> None:
+        """Arm a one-shot local observer for ``overlap_param_gather`` forward readiness order.
+
+        Some models consume parameters in an order different from reverse parameter-registration
+        order (for example, absorbed MLA weights accessed via ``ensure_params_ready`` ahead of
+        their owning linear module). Calling this opt-in hook before a forward step records
+        parameter readiness calls (from DDP pre-hooks and ``PARAM_READY_CALLBACK_ATTR``
+        reads) across the wrapped module invocation and restores all wrappers even if forward or
+        any post-hook raises.
+
+        Unlike collective relinking, this observer performs **zero distributed collectives** during
+        forward execution or exception unwinding. Call
+        :meth:`apply_observed_param_gather_order` at a synchronized collective point across
+        participating ranks to validate agreement and update
+        ``next_param_gather_bucket_group``.
+
+        Notes:
+            - Intercepts standard PyTorch ``_compiled_call_impl`` / ``_call_impl`` module
+              dispatch. Custom ``__call__`` implementations that bypass both attributes (for
+              example, local CUDA graph replay) are outside this observer's scope.
+            - Calling this method twice before forward starts is an idempotent no-op. Calling it
+              from an ``always_call=True`` unwind hook during forward defers re-arming until
+              forward finishes unwinding.
+        """
+        if not self.ddp_config.overlap_param_gather:
+            return
+        if getattr(self, "_param_gather_order_probe_active", False):
+            request_rearm = getattr(self, "_param_gather_order_request_rearm", None)
+            if request_rearm is not None:
+                request_rearm()
+            return
+        self._arm_param_gather_order_probe(clear_observed=True)
+
+    def _arm_param_gather_order_probe(self, *, clear_observed: bool) -> None:
+        if clear_observed:
+            self._observed_param_gather_order = None
+
+        dense_groups = list(getattr(self, "bucket_groups", ()))
+        expert_groups = list(getattr(self, "expert_parallel_bucket_groups", ()))
+        dense_pos = {id(bg): idx for idx, bg in enumerate(dense_groups)}
+        expert_pos = {id(bg): idx for idx, bg in enumerate(expert_groups)}
+        dense_seen: dict[int, None] = {}
+        expert_seen: dict[int, None] = {}
+        in_call = False
+        retired = False
+        rearm_after_finish = False
+
+        def _record_group(bucket_group) -> None:
+            group_id = id(bucket_group)
+            if group_id in dense_pos:
+                dense_seen.setdefault(dense_pos[group_id], None)
+            elif group_id in expert_pos:
+                expert_seen.setdefault(expert_pos[group_id], None)
+
+        pre_hooks = []
+        borrowed_callbacks: dict[torch.nn.Parameter, tuple[object, object]] = {}
+
+        def _restore_hooks_and_callbacks() -> None:
+            for handle in pre_hooks:
+                handle.remove()
+            pre_hooks.clear()
+            for param, (wrapped, orig) in borrowed_callbacks.items():
+                if getattr(param, PARAM_READY_CALLBACK_ATTR, None) is wrapped:
+                    setattr(param, PARAM_READY_CALLBACK_ATTR, orig)
+            borrowed_callbacks.clear()
+
+        def _clear_probe_attrs() -> None:
+            self._param_gather_order_recorder = None
+            self._param_gather_order_in_call = False
+            self._param_gather_order_request_rearm = None
+            self._param_gather_order_cancel_probe = None
+            self._param_gather_order_probe_active = False
+
+        attr_name = ""
+        had_instance_attr = False
+        orig_instance_attr = None
+        probe_call = None
+        retire_probe = None
+
+        try:
+            if not getattr(self, "use_forward_hook", False):
+                # Lightweight DDP stubs that do not install DDP's pre-hook still emit readiness
+                # order via prepended module pre-hooks while the active probe is inside forward.
+                def _pre_hook(module, *_args) -> None:
+                    if getattr(self, "_param_gather_order_recorder", None) is None:
+                        return
+                    for param in module.parameters(recurse=False):
+                        bg = self.param_to_bucket_group.get(param)
+                        if bg is not None:
+                            _record_group(bg)
+
+                for submodule in self.module.modules():
+                    if any(
+                        param in self.param_to_bucket_group
+                        for param in submodule.parameters(recurse=False)
+                    ):
+                        pre_hooks.append(
+                            submodule.register_forward_pre_hook(_pre_hook, prepend=True)
+                        )
+
+            wrapped_callbacks: dict[tuple[int, int], object] = {}
+            for param, bg in self.param_to_bucket_group.items():
+                orig = getattr(param, PARAM_READY_CALLBACK_ATTR, None)
+                if orig is None:
+                    continue
+                cache_key = (id(orig), id(bg))
+                wrapped = wrapped_callbacks.get(cache_key)
+                if wrapped is None:
+
+                    def _make_wrapped(fn=orig, group=bg):
+                        def _wrapped_ready():
+                            recorder = getattr(self, "_param_gather_order_recorder", None)
+                            if recorder is not None:
+                                recorder(group)
+                            return fn()
+
+                        return _wrapped_ready
+
+                    wrapped = _make_wrapped()
+                    wrapped_callbacks[cache_key] = wrapped
+                borrowed_callbacks[param] = (wrapped, orig)
+                setattr(param, PARAM_READY_CALLBACK_ATTR, wrapped)
+
+            attr_name = (
+                "_compiled_call_impl"
+                if getattr(self.module, "_compiled_call_impl", None) is not None
+                else "_call_impl"
+            )
+            had_instance_attr = attr_name in self.module.__dict__
+            orig_instance_attr = self.module.__dict__.get(attr_name)
+            orig_call = getattr(self.module, attr_name)
+
+            def _cleanup() -> None:
+                nonlocal retired
+                retired = True
+                if retire_probe is not None:
+                    retire_probe()
+                self._param_gather_order_recorder = None
+                if self.module.__dict__.get(attr_name) is probe_call:
+                    if had_instance_attr:
+                        self.module.__dict__[attr_name] = orig_instance_attr
+                    else:
+                        self.module.__dict__.pop(attr_name, None)
+                _restore_hooks_and_callbacks()
+                _clear_probe_attrs()
+
+            def _cancel_probe() -> None:
+                if in_call:
+                    raise RuntimeError("Cannot cancel param gather order probe while in forward.")
+                if retired:
+                    return
+                _cleanup()
+
+            def _request_rearm() -> None:
+                nonlocal rearm_after_finish
+                if in_call:
+                    rearm_after_finish = True
+
+            def _run_probe(bound_orig_call, args, kwargs):
+                nonlocal in_call, rearm_after_finish
+                if in_call:
+                    return bound_orig_call(*args, **kwargs)
+                in_call = True
+                self._param_gather_order_in_call = True
+                self._observed_param_gather_order = None
+                succeeded = False
+                self._param_gather_order_recorder = _record_group
+                try:
+                    result = bound_orig_call(*args, **kwargs)
+                    succeeded = True
+                    return result
+                finally:
+                    in_call = False
+                    _cleanup()
+                    if succeeded:
+                        self._observed_param_gather_order = {
+                            "dense": list(dense_seen),
+                            "expert": list(expert_seen),
+                        }
+                    else:
+                        self._observed_param_gather_order = None
+                    should_rearm = rearm_after_finish
+                    rearm_after_finish = False
+                    if should_rearm:
+                        if succeeded:
+                            self._arm_param_gather_order_probe(clear_observed=False)
+                        else:
+                            try:
+                                self._arm_param_gather_order_probe(clear_observed=False)
+                            except Exception:  # pylint: disable=broad-exception-caught
+                                # Leave observer disarmed and keep the primary error.
+                                cancel_probe = getattr(
+                                    self, "_param_gather_order_cancel_probe", None
+                                )
+                                if cancel_probe is not None:
+                                    cancel_probe()
+
+            probe_call, retire_probe = _make_one_shot_call_wrapper(orig_call, _run_probe)
+            self._param_gather_order_recorder = None
+            self._param_gather_order_in_call = False
+            self._param_gather_order_request_rearm = _request_rearm
+            self._param_gather_order_cancel_probe = _cancel_probe
+            self._param_gather_order_probe_active = True
+            self.module.__dict__[attr_name] = probe_call
+        except BaseException:
+            if retire_probe is not None:
+                retire_probe()
+            if probe_call is not None and self.module.__dict__.get(attr_name) is probe_call:
+                if had_instance_attr:
+                    self.module.__dict__[attr_name] = orig_instance_attr
+                else:
+                    self.module.__dict__.pop(attr_name, None)
+            _restore_hooks_and_callbacks()
+            _clear_probe_attrs()
+            raise
+
+    def apply_observed_param_gather_order(self) -> dict[str, dict[str, object]]:
+        """Collectively validate and apply the latest observed forward parameter-gather order.
+
+        Must be called by all participating ranks at a synchronized point outside forward
+        execution. Any unexecuted probe (such as an asymmetric retry armed on one rank after a
+        failure) is disarmed before running collective agreement. When all ranks succeed and
+        agree on a complete permutation, ``next_param_gather_bucket_group`` pointers are
+        relinked; otherwise existing links remain unchanged.
+        """
+        if getattr(self, "_param_gather_order_in_call", False):
+            raise RuntimeError(
+                "apply_observed_param_gather_order() cannot be called while forward is executing."
+            )
+        if not self.ddp_config.overlap_param_gather:
+            self._observed_param_gather_order = None
+            result: dict[str, dict[str, object]] = {
+                "dense": {"observed_order": None, "applied": False},
+                "expert": {"observed_order": None, "applied": False},
+            }
+            self.last_param_gather_order_alignment = result
+            return result
+
+        if getattr(self, "_param_gather_order_probe_active", False):
+            cancel_probe = getattr(self, "_param_gather_order_cancel_probe", None)
+            if cancel_probe is not None:
+                cancel_probe()
+
+        observed = getattr(self, "_observed_param_gather_order", None)
+        self._observed_param_gather_order = None
+        dense_order = None if observed is None else observed["dense"]
+        expert_order = None if observed is None else observed["expert"]
+
+        dense_groups = list(getattr(self, "bucket_groups", ()))
+        expert_groups = list(getattr(self, "expert_parallel_bucket_groups", ()))
+        dense_ok = relink_param_gather_bucket_groups(
+            dense_groups, dense_order, getattr(self, "intra_dp_cp_group", None)
+        )
+        expert_ok = relink_param_gather_bucket_groups(
+            expert_groups, expert_order, getattr(self, "intra_expt_dp_group", None)
+        )
+        result = {
+            "dense": {"observed_order": dense_order, "applied": dense_ok},
+            "expert": {"observed_order": expert_order, "applied": expert_ok},
+        }
+        self.last_param_gather_order_alignment = result
+        return result
