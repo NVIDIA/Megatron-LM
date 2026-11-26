@@ -201,3 +201,10 @@ def test_gtp_remat_wgrad_flags_require_gtp_remat(flag):
         ModelParallelConfig(**{flag: True})
     ModelParallelConfig(tensor_parallel_num_weight_shards=2, **{flag: True})
     ModelParallelConfig(expert_tensor_parallel_num_weight_shards=4, **{flag: True})
+
+
+def test_device_grad_finite_check_requires_fused_wgrad_finite_check():
+    kwargs = dict(tensor_parallel_num_weight_shards=2, gtp_remat_device_grad_finite_check=True)
+    with pytest.raises(ValueError, match="requires gtp_remat_fused_wgrad_finite_check"):
+        ModelParallelConfig(**kwargs)
+    ModelParallelConfig(gtp_remat_fused_wgrad_finite_check=True, **kwargs)

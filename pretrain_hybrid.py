@@ -288,7 +288,12 @@ def loss_func(
     # Check individual rank losses are not NaN prior to DP all-reduce.
     rerun_state_machine = get_rerun_state_machine()
     cfg = get_run_config()
-    if cfg.rerun_state_machine.check_for_nan_in_loss:
+    # Training with GTP's device-side NaN/Inf checks: flag the loss on device, without a host
+    # sync; the tracker's once-per-step check in finalize_model_grads validates it.
+    loss_slot = getattr(model, "_gtp_nonfinite_loss_slot", None) if model is not None else None
+    if cfg.rerun_state_machine.check_for_nan_in_loss and loss_slot is not None and model.training:
+        model._gtp_nonfinite_wgrad_tracker.record((loss_slot,), [loss.detach().view(1)])
+    elif cfg.rerun_state_machine.check_for_nan_in_loss:
         rerun_state_machine.validate_result(
             result=loss,
             rejection_func=torch.isnan,

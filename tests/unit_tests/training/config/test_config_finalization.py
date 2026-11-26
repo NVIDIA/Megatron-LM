@@ -690,3 +690,15 @@ def test_fused_wgrad_finite_check_requires_the_grad_nan_check(run_config):
     run_config.dist.fake_process_group = True  # Turns the check off.
     with pytest.raises(ValueError, match="gtp_remat_fused_wgrad_finite_check requires the grad"):
         run_config.validate()
+
+
+def test_device_grad_finite_check_requires_overlap_grad_reduce(run_config):
+    transformer = run_config.model.transformer
+    transformer.gtp_remat_fused_wgrad_finite_check = True
+    transformer.gtp_remat_device_grad_finite_check = True
+    run_config.ddp.check_for_nan_in_grad = True
+    run_config.ddp.overlap_grad_reduce = True
+    run_config.validate()
+    run_config.ddp.overlap_grad_reduce = False
+    with pytest.raises(ValueError, match="gtp_remat_device_grad_finite_check requires overlap"):
+        run_config.validate()

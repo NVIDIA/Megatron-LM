@@ -267,6 +267,10 @@ class _ParamAndGradBucketGroup:
         # one per model), paired with only this bucket group's slots. GTP attaches them after
         # DDP is built, so they are resolved on the first check_grads call.
         self._nonfinite_wgrad_trackers = None
+        # Set by GTP's attach_nonfinite_wgrad_tracker in its device-side mode: the model's
+        # non-finite tracker and one flag slot per bucket of this group (see check_grads).
+        self.nonfinite_grad_tracker = None
+        self.nonfinite_grad_slots = ()
 
         self.next_param_gather_bucket_group = None
         # Set in DistributedDataParallel.__init__ when reduce_scatter_with_fp32_accumulation is on:
@@ -408,7 +412,25 @@ class _ParamAndGradBucketGroup:
         """
         Make sure norm of grads in bucket are not NaN prior to data-parallel
         all-reduce / reduce-scatter.
+
+        With a GTP non-finite tracker attached (``nonfinite_grad_tracker``), a group dispatched
+        from the backward hooks flags each bucket's NaN/Inf on device, without a host sync; the
+        tracker's once-per-step check in finalize_model_grads, which runs after every such
+        dispatch, validates the flags. A group synced from finish_grad_sync (no overlap, or the
+        first batch) runs after that check, so it validates on the host here.
         """
+        if (
+            check_for_nan_or_inf
+            and self.nonfinite_grad_tracker is not None
+            and self.ddp_config.overlap_grad_reduce
+            and not self.is_first_batch
+        ):
+            self.nonfinite_grad_tracker.record(
+                self.nonfinite_grad_slots, [bucket.grad_data for bucket in self.buckets]
+            )
+            check_for_nan_or_inf = False
+        if not (check_for_nan_or_inf or check_for_large):
+            return
         rerun_state_machine = get_rerun_state_machine()
         if check_for_nan_or_inf:
             # Report pre-GTP-reduce-scatter failures before DDP's norm check identifies peers.

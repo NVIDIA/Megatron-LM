@@ -516,6 +516,14 @@ class PretrainConfigContainer(ConfigContainerBase):
                 "(ddp.check_for_nan_in_grad, --check-for-nan-in-loss-and-grad), which FP16 "
                 "dynamic loss scaling and fake process groups turn off"
             )
+        # Without overlap every bucket syncs at the end of the step and keeps the host check.
+        if transformer.gtp_remat_device_grad_finite_check and not getattr(
+            self.ddp, "overlap_grad_reduce", False
+        ):
+            raise ValueError(
+                "gtp_remat_device_grad_finite_check requires overlap_grad_reduce "
+                "(--overlap-grad-reduce)"
+            )
         self._validate_checkpoint()
         if self.fault_tolerance.enable_ft_package and not self.checkpoint.save:
             raise ValueError("checkpointing save dir must be set to enable fault tolerance")

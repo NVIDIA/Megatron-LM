@@ -150,6 +150,12 @@ class ModelParallelConfig:
     instead of in every DDP bucket group's grad check. The kernel tests each element's exponent,
     so a finite wgrad whose L2 norm overflows is not flagged."""
 
+    gtp_remat_device_grad_finite_check: bool = False
+    """With gtp_remat_fused_wgrad_finite_check, also flag each DDP grad bucket dispatched from the
+    backward hooks, and each forward loss, in the same device-side tracker, which the
+    once-per-step check names; instead of a host read per bucket group and per microbatch.
+    Buckets synced at the end of the step (no overlap, or the first batch) keep the host check."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -730,6 +736,10 @@ class ModelParallelConfig:
                     f"{name} requires dense GTP_remat: tensor_parallel_num_weight_shards above "
                     "tensor_model_parallel_size"
                 )
+        if self.gtp_remat_device_grad_finite_check and not self.gtp_remat_fused_wgrad_finite_check:
+            raise ValueError(
+                "gtp_remat_device_grad_finite_check requires gtp_remat_fused_wgrad_finite_check"
+            )
         if self.gtp_remat_block_entry_weight_gather and not self.gtp_remat_block_weight_gather:
             raise ValueError(
                 "gtp_remat_block_entry_weight_gather requires gtp_remat_block_weight_gather"

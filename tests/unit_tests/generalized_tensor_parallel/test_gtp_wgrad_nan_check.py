@@ -440,3 +440,105 @@ def test_kernel_record_allocates_no_wgrad_sized_temporary(fused_model):
     torch.cuda.synchronize()
     assert torch.cuda.max_memory_allocated() - base < (1 << 20)
     check_gtp_wgrads_finite(fused_model)
+
+
+# --- --gtp-remat-device-grad-finite-check: DDP bucket and loss flags in the tracker ---
+
+
+def _ddp_model():
+    """A GTP model carrying one dense and one expert DDP bucket group, as a DDP wrapper does."""
+    model = _GTPModel()
+    dense, expert = _bucket_group(model.fc1), _bucket_group(model.expert0)
+    for group in (dense, expert):
+        group.is_first_batch = False  # Dispatched from the backward hooks.
+    model.bucket_groups = [dense]
+    model.expert_parallel_bucket_groups = [expert]
+    update_gtp_config(fused_wgrad_finite_check=True, device_grad_finite_check=True)
+    try:
+        attach_nonfinite_wgrad_tracker(model)
+    finally:
+        update_gtp_config(fused_wgrad_finite_check=False, device_grad_finite_check=False)
+    return model
+
+
+def test_bucket_and_loss_slots_follow_the_weights():
+    model = _ddp_model()
+    names = model._gtp_nonfinite_wgrad_tracker.names
+    assert names[:4] == ["fc1", "fc2", "expert0", "expert1"]
+    assert model.bucket_groups[0].nonfinite_grad_slots == (4,)
+    assert model.expert_parallel_bucket_groups[0].nonfinite_grad_slots == (5,)
+    assert names[4].startswith("dense DDP bucket group 0 bucket #0")
+    assert names[5].startswith("expert DDP bucket group 0 bucket #0")
+    assert model._gtp_nonfinite_loss_slot == 6 and names[6] == "local forward loss"
+
+
+def test_without_the_option_buckets_keep_their_host_check(fused_model):
+    assert not hasattr(fused_model, "_gtp_nonfinite_loss_slot")
+    assert fused_model._gtp_nonfinite_wgrad_tracker.names == ["fc1", "fc2", "expert0", "expert1"]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_hook_dispatched_bucket_flags_on_device_and_the_model_check_names_it(bad):
+    model = _ddp_model()
+    group = model.expert_parallel_bucket_groups[0]
+    group.buckets[0].grad_data[3] = bad
+    group.check_grads(check_for_nan_or_inf=True, check_for_large=False)  # Must not raise.
+    model.bucket_groups[0].check_grads(check_for_nan_or_inf=True, check_for_large=False)
+    with pytest.raises(RuntimeError, match=r"1 GTP weight\(s\): expert DDP bucket group 0"):
+        check_gtp_wgrads_finite(model)
+    check_gtp_wgrads_finite(model)  # Reported once: the flags were cleared.
+
+
+@pytest.mark.parametrize("first_batch, overlap", [(True, True), (False, False)])
+def test_bucket_synced_after_the_model_check_validates_on_the_host(first_batch, overlap):
+    model = _ddp_model()
+    group = model.bucket_groups[0]
+    group.is_first_batch = first_batch
+    group.ddp_config.overlap_grad_reduce = overlap
+    group.buckets[0].grad_data[0] = float("nan")
+    with pytest.raises(RuntimeError, match="found NaN in local grad norm for bucket #0"):
+        group.check_grads(check_for_nan_or_inf=True, check_for_large=False)
+    check_gtp_wgrads_finite(model)  # Nothing was flagged on device.
+
+
+def test_nonfinite_loss_is_named():
+    model = _ddp_model()
+    tracker = model._gtp_nonfinite_wgrad_tracker
+    loss = torch.tensor(float("nan"), device="cuda")
+    tracker.record((model._gtp_nonfinite_loss_slot,), [loss.view(1)])
+    with pytest.raises(RuntimeError, match=r"1 GTP weight\(s\): local forward loss"):
+        check_gtp_wgrads_finite(model)
+
+
+def test_injected_bucket_nan_reruns_in_place_then_exits(monkeypatch):
+    """A NaN in one bf16 grad bucket goes through the rerun state machine: the step is rerun
+    in place, the NaN reproduces, and the job exits (fatal), as the per-bucket check did."""
+    machine = _rerun_machine(monkeypatch, RerunMode.VALIDATE_RESULTS)
+    statuses = []
+    monkeypatch.setattr(
+        machine,
+        "_log_validation_error_to_file",
+        lambda **kwargs: statuses.append(kwargs["status"].value),
+    )
+    model = _GTPModel()
+    param = torch.nn.Parameter(torch.zeros(64, 128, dtype=torch.bfloat16, device="cuda"))
+    group = _bucket_group(param)
+    group.is_first_batch = False
+    model.bucket_groups = [group]
+    update_gtp_config(fused_wgrad_finite_check=True, device_grad_finite_check=True)
+    try:
+        attach_nonfinite_wgrad_tracker(model)
+    finally:
+        update_gtp_config(fused_wgrad_finite_check=False, device_grad_finite_check=False)
+
+    assert machine.should_run_forward_backward(None)
+    for _ in range(2):  # The initial run, then the in-place rerun.
+        group.buckets[0].grad_data.zero_()
+        group.buckets[0].grad_data[4097] = float("nan")
+        group.check_grads(check_for_nan_or_inf=True, check_for_large=False)
+        check_gtp_wgrads_finite(model)
+        if not machine.should_run_forward_backward(None):
+            break
+    assert statuses == ["initial_run", "first_rerun_reproducible"]
+    _, should_exit, _ = machine.should_checkpoint_and_exit()
+    assert should_exit

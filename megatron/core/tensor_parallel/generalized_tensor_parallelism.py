@@ -891,7 +891,10 @@ def attach_nonfinite_wgrad_tracker(model) -> None:
     With ``GTP_CONFIG.fused_wgrad_finite_check`` the tracker records with the CuTe DSL flag
     kernel where it can run, and the params get no ``_nonfinite_wgrad_slot``: DDP's bucket
     checks then leave the flags alone, and the model-wide check after the GTP fence reads them
-    once per step. Each
+    once per step. With ``GTP_CONFIG.device_grad_finite_check`` as well, the tracker also gets a
+    slot per DDP grad bucket (each DDP bucket group of a module gets ``nonfinite_grad_tracker``
+    and ``nonfinite_grad_slots``) and one per module for its forward loss
+    (``_gtp_nonfinite_loss_slot``), so those NaN/Inf checks need no host sync either. Each
     module of ``model`` gets ``_gtp_nonfinite_wgrad_tracker`` (the tracker, or None), so that
     check_gtp_wgrads_finite need not walk the parameters.
     """
@@ -899,23 +902,48 @@ def attach_nonfinite_wgrad_tracker(model) -> None:
     for module in modules:
         module._gtp_nonfinite_wgrad_tracker = None
     # Every chunk's parameter names start from the same prefix; tell the chunks apart in reports.
+    prefixes = [f"chunk{index}." if len(modules) > 1 else "" for index in range(len(modules))]
     named = [
-        (f"chunk{index}.{name}" if len(modules) > 1 else name, param)
-        for index, module in enumerate(modules)
+        (prefix + name, param)
+        for prefix, module in zip(prefixes, modules)
         for name, param in module.named_parameters()
         if is_gtp_param(param)
     ]
     if not named:
         return
-    param_id_to_slot_mapping = {id(param): slot for slot, (_, param) in enumerate(named)}
+    names = [name for name, _ in named]
     once_per_step = GTP_CONFIG.fused_wgrad_finite_check
+    bucket_groups, loss_slots = [], []
+    if once_per_step and GTP_CONFIG.device_grad_finite_check:
+        for prefix, module in zip(prefixes, modules):
+            for kind, groups in (
+                ("dense", getattr(module, "bucket_groups", None) or []),
+                ("expert", getattr(module, "expert_parallel_bucket_groups", None) or []),
+            ):
+                for index, group in enumerate(groups):
+                    first = len(names)
+                    bucket_groups.append((group, tuple(range(first, first + len(group.buckets)))))
+                    names.extend(
+                        f"{prefix}{kind} DDP bucket group {index} bucket #{i} local grad before "
+                        "the data-parallel collective"
+                        for i in range(len(group.buckets))
+                    )
+        for prefix in prefixes:
+            loss_slots.append(len(names))
+            names.append(f"{prefix}local forward loss")
+    param_id_to_slot_mapping = {id(param): slot for slot, (_, param) in enumerate(named)}
     tracker = GTPNonFiniteWgradTracker(
-        [name for name, _ in named],
-        named[0][1].device,
-        kernels=_load_wgrad_finite_kernel() if once_per_step else None,
+        names, named[0][1].device, kernels=_load_wgrad_finite_kernel() if once_per_step else None
     )
     for module in modules:
         module._gtp_nonfinite_wgrad_tracker = tracker
+    for module, loss_slot in zip(modules, loss_slots):
+        module._gtp_nonfinite_loss_slot = loss_slot
+        tracker.slot_index((loss_slot,))  # Built before any capture.
+    for group, slots in bucket_groups:
+        group.nonfinite_grad_tracker = tracker
+        group.nonfinite_grad_slots = slots
+        tracker.slot_index(slots)
     for _, param in named:
         # Every routed expert is flagged is_routed_expert, but only the group's first expert
         # holds weight_list; the others never reduce-scatter themselves, so cover just their own.
@@ -1097,6 +1125,9 @@ class GTPRematConfig:
     # With check_for_nan_in_wgrad: record the flags with one CuTe DSL launch per reduce-scatter
     # and read them once per step, not per DDP bucket group. See attach_nonfinite_wgrad_tracker.
     fused_wgrad_finite_check: bool = False
+    # With fused_wgrad_finite_check: flag the DDP grad buckets' and the forward loss's NaN/Inf
+    # in the same tracker, instead of a host read per bucket group and per microbatch.
+    device_grad_finite_check: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -1197,6 +1228,7 @@ def configure_gtp_remat_from_recipe(
     check_for_nan_in_wgrad=False,
     copy_first_wgrad_fold=False,
     fused_wgrad_finite_check=False,
+    device_grad_finite_check=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -1217,6 +1249,7 @@ def configure_gtp_remat_from_recipe(
         check_for_nan_in_wgrad=check_for_nan_in_wgrad,
         copy_first_wgrad_fold=copy_first_wgrad_fold,
         fused_wgrad_finite_check=fused_wgrad_finite_check,
+        device_grad_finite_check=device_grad_finite_check,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
 

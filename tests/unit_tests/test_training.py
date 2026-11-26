@@ -148,6 +148,36 @@ def test_entrypoint_loss_checks_read_rerun_config(
             assert call.kwargs["rejection_func"].keywords["threshold"] == threshold
 
 
+@pytest.mark.parametrize("module_name", ["pretrain_gpt", "pretrain_hybrid"])
+def test_entrypoint_flags_a_training_loss_in_the_gtp_tracker(monkeypatch, run_config, module_name):
+    """With GTP's device-side loss slot, a training loss is flagged on device; evaluation keeps
+    the host check."""
+    with patch("logging.basicConfig"):
+        entrypoint = importlib.import_module(module_name)
+    monkeypatch.setattr(
+        entrypoint, "get_args", lambda: SimpleNamespace(logits_load_dir=None, loss_alpha=1)
+    )
+    if hasattr(entrypoint, "has_nvidia_modelopt"):
+        monkeypatch.setattr(entrypoint, "has_nvidia_modelopt", False)
+    machine = Mock()
+    monkeypatch.setattr(entrypoint, "get_rerun_state_machine", lambda: machine)
+    run_config.rerun_state_machine.check_for_nan_in_loss = True
+    run_config.rerun_state_machine.check_for_spiky_loss = False
+    tracker = Mock()
+    model = SimpleNamespace(
+        training=True, _gtp_nonfinite_loss_slot=3, _gtp_nonfinite_wgrad_tracker=tracker
+    )
+    values = torch.ones(2, device="cuda")
+    entrypoint.loss_func(values, values, model=model)
+    tracker.record.assert_called_once()
+    assert tracker.record.call_args.args[0] == (3,)
+    machine.validate_result.assert_not_called()
+    model.training = False
+    entrypoint.loss_func(values, values, model=model)
+    tracker.record.assert_called_once()
+    assert machine.validate_result.call_count == 2
+
+
 class _LenDataloader:
     """Fake dataloader with __len__ (required by the full_validation path)
     and __iter__ (consumed via cyclic_iter)."""
