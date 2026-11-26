@@ -176,6 +176,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "gtp_remat_forward_lookahead_gather": False,
     "gtp_remat_hold_mtp_layer_gather": False,
     "gtp_remat_block_entry_weight_gather": False,
+    "gtp_remat_copy_first_wgrad_fold": False,
     "glu_linear_offset": 0.0,
     "grad_scale_func": None,
     "mtp_grad_scale_func": None,

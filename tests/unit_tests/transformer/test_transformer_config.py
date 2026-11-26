@@ -894,3 +894,31 @@ def test_hold_mtp_layer_gather_requires_repeated_mtp_layer():
     TransformerConfig(mtp_use_repeated_layer=True, **kwargs)
     with pytest.raises(ValueError, match="requires mtp_use_repeated_layer"):
         TransformerConfig(**kwargs)
+
+
+@pytest.mark.parametrize("flag, extra", [("gtp_remat_copy_first_wgrad_fold", {})])
+def test_gtp_remat_wgrad_flags_reject_full_iteration_cuda_graph(flag, extra):
+    kwargs = dict(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=4,
+        tensor_parallel_num_weight_shards=4,
+        **extra,
+        **{flag: True},
+    )
+    TransformerConfig(cuda_graph_impl="local", **kwargs)
+    with pytest.raises(ValueError, match=f"{flag} requires cuda_graph_impl"):
+        TransformerConfig(cuda_graph_impl="full_iteration", **kwargs)
+
+
+def test_copy_first_wgrad_fold_rejects_transformer_engine_cuda_graph():
+    kwargs = dict(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=4,
+        tensor_parallel_num_weight_shards=2,
+        gtp_remat_copy_first_wgrad_fold=True,
+    )
+    TransformerConfig(**kwargs)
+    with pytest.raises(ValueError, match="other than 'transformer_engine'"):
+        TransformerConfig(cuda_graph_impl="transformer_engine", **kwargs)

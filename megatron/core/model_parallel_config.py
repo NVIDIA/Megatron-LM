@@ -137,6 +137,12 @@ class ModelParallelConfig:
     work. The dense gather buffers are keyed by layer index mod 2, so layer i+1's gather reuses
     only layer i-1's buffers; this costs a second set of dense gather buffers. Bit-identical."""
 
+    gtp_remat_copy_first_wgrad_fold: bool = False
+    """Fold a GTP_remat weight's first reduce-scattered wgrad of the step into its main_grad with a
+    cast-writing copy instead of an add, when main_grad still holds zero_grad_buffer's zero. The
+    copy skips the read of main_grad. Values are identical, except that a -0.0 stays -0.0
+    instead of becoming +0.0."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -701,6 +707,7 @@ class ModelParallelConfig:
             "gtp_remat_block_weight_gather",
             "gtp_remat_forward_lookahead_gather",
             "gtp_remat_hold_mtp_layer_gather",
+            "gtp_remat_copy_first_wgrad_fold",
         ):
             if getattr(self, name) and not gtp_remat:
                 raise ValueError(

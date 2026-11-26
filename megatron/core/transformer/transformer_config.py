@@ -4276,6 +4276,18 @@ class TransformerConfig(ModelParallelConfig):
                         f"{name} requires cuda_graph_impl other than 'full_iteration', whose "
                         "graph captures every GTP_remat weight gather"
                     )
+            # These change eager GTP_remat backward work only.
+            for name in ("gtp_remat_copy_first_wgrad_fold",):
+                if getattr(self, name):
+                    raise ValueError(
+                        f"{name} requires cuda_graph_impl other than 'full_iteration', whose "
+                        "graph captures the whole GTP_remat backward"
+                    )
+        if self.gtp_remat_copy_first_wgrad_fold and self.cuda_graph_impl == "transformer_engine":
+            raise ValueError(
+                "gtp_remat_copy_first_wgrad_fold requires cuda_graph_impl other than "
+                "'transformer_engine', under which DDP never clears grad_added_to_main_grad"
+            )
         if self.gtp_remat_hold_mtp_layer_gather and not self.mtp_use_repeated_layer:
             raise ValueError("gtp_remat_hold_mtp_layer_gather requires mtp_use_repeated_layer")
 

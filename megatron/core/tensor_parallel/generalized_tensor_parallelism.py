@@ -587,6 +587,41 @@ def _wgrad_pool_get(shape: tuple, dtype: torch.dtype, device) -> torch.Tensor:
 _GTP_PENDING_WGRAD_ACCUM: set = set()
 
 
+def _fold_wgrad_rs_into_main_grad(weights, wgrads) -> None:
+    """Add each weight's reduce-scattered wgrad into its main_grad.
+
+    With ``GTP_CONFIG.copy_first_wgrad_fold``, a weight whose main_grad still holds
+    zero_grad_buffer's zero (``_gtp_main_grad_zero``, set by its forward consume while DDP's
+    ``grad_added_to_main_grad`` is clear) is cast-written instead: ``0 + x == x`` in the add's
+    opmath, so one copy gives the same rounded result without reading main_grad (only a ``-0.0``
+    stays ``-0.0`` instead of becoming ``+0.0``). The fold clears the mark, so a later backward
+    of the same weight, a later microbatch or an unmarked weight keeps the add.
+
+    Args:
+        weights: The weights whose reduce-scatter finished.
+        wgrads: Their reduce-scattered wgrad shards, index-aligned with ``weights``.
+    """
+    copy_dst, copy_src, add_dst, add_src = [], [], [], []
+    for w, g in zip(weights, wgrads):
+        if getattr(w, "_gtp_main_grad_zero", False):
+            w._gtp_main_grad_zero = False
+            copy_dst.append(w.main_grad)
+            copy_src.append(g)
+        else:
+            add_dst.append(w.main_grad)
+            add_src.append(g)
+    if copy_dst:
+        _ENGAGED.add("copy_first_wgrad_fold")
+    if len(copy_dst) == 1:
+        copy_dst[0].copy_(copy_src[0])
+    elif copy_dst:
+        torch._foreach_copy_(copy_dst, copy_src)
+    if len(add_dst) == 1:
+        add_dst[0].add_(add_src[0])
+    elif add_dst:
+        torch._foreach_add_(add_dst, add_src)
+
+
 def _collect_inflight_wgrad_reduce_scatters() -> None:
     """Add a still-running reduce-scatter's result into main_grad.
 
@@ -852,6 +887,45 @@ def check_gtp_wgrads_finite(params) -> None:
         tracker.check()
 
 
+# GTP_remat options whose work is all eager backward work, as option -> (whether it is on, the
+# warning logged when it is on but a step's backward used it nowhere). The option's code adds
+# its name to _ENGAGED where it takes effect; the fence checks and clears the set every step.
+_ENGAGEMENT_CHECKS: Dict[str, Tuple[Callable[[], bool], str]] = {
+    "copy_first_wgrad_fold": (
+        lambda: GTP_CONFIG.copy_first_wgrad_fold,
+        "gtp_remat_copy_first_wgrad_fold: no wgrad fold of a step's backward found its "
+        "main_grad still zero outside a CUDA graph, so every fold adds into main_grad",
+    )
+}
+_ENGAGED: set = set()
+# Warnings already logged (by key), so each is logged once per process.
+_WARNED: set = set()
+
+
+def _warn_once(key: str, message: str) -> None:
+    """Log ``message`` as a warning once per process, from the first rank of each pipeline
+    stage (every rank before model parallelism is initialized)."""
+    if key in _WARNED:
+        return
+    _WARNED.add(key)
+    # Local import: parallel_state imports the tensor_parallel package.
+    from megatron.core import parallel_state
+
+    if torch.distributed.is_initialized() and parallel_state.model_parallel_is_initialized():
+        log_on_each_pipeline_stage(logger, logging.WARNING, message)
+    else:
+        logger.warning(message)
+
+
+def _check_engagement() -> None:
+    """Warn once about each option in _ENGAGEMENT_CHECKS that is on but that this step's
+    backward used nowhere, then start the next step's record."""
+    for name, (enabled, message) in _ENGAGEMENT_CHECKS.items():
+        if enabled() and name not in _ENGAGED:
+            _warn_once(name, message)
+    _ENGAGED.clear()
+
+
 def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     """Fence the current stream against all GTP backward grad work before the DP gradient sync.
 
@@ -876,6 +950,7 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
         _release_held_gathers()
         _drop_lookaheads()
         _FWD_CONSUMES.update(phase=False, last=None)
+        _check_engagement()
         if GTP_CONFIG.forward_lookahead_gather and not _LOOKAHEAD_AT:
             _FWD_CONSUMES["idle_fences"] += 1
             if _FWD_CONSUMES["idle_fences"] == 2:
@@ -943,6 +1018,9 @@ class GTPRematConfig:
     # Record whether any wgrad is NaN or Inf before its gtp_remat reduce-scatter, so the rank
     # that produced it is reported before the collective spreads it to every gtp_remat peer.
     check_for_nan_in_wgrad: bool = False
+    # Cast-write a weight's first reduce-scattered wgrad of the step into its zeroed main_grad
+    # instead of adding it. See _fold_wgrad_rs_into_main_grad.
+    copy_first_wgrad_fold: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -1041,6 +1119,7 @@ def configure_gtp_remat_from_recipe(
     hold_mtp_layer_gather=False,
     block_entry_gather=False,
     check_for_nan_in_wgrad=False,
+    copy_first_wgrad_fold=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -1059,6 +1138,7 @@ def configure_gtp_remat_from_recipe(
         hold_mtp_layer_gather=hold_mtp_layer_gather,
         block_entry_gather=block_entry_gather,
         check_for_nan_in_wgrad=check_for_nan_in_wgrad,
+        copy_first_wgrad_fold=copy_first_wgrad_fold,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
 
@@ -1675,6 +1755,8 @@ def _init_gtp_runtime_attrs(obj):
     # consume gathers and again from the grad reduction fence on.
     obj._hold_step_gather = False
     obj._held_gather = None
+    # main_grad still holds zero_grad_buffer's zero: the first RS fold may copy, not add.
+    obj._gtp_main_grad_zero = False
     # The tensor a consume returns, per GTP-cache ticket: (slot buffer, its stripped detached
     # leaf), kept while the slot holds that buffer (see _consume_weights).
     obj._consume_memo = {}
@@ -2858,6 +2940,15 @@ class GTPShardedParam(torch.nn.Parameter):
         if not in_recompute and not type(self)._recompute_link_tables_flushed:
             type(self).flush_recompute_link_tables()
 
+        # Not under capture: a captured fold would replay its copy for every later write.
+        if (
+            GTP_CONFIG.copy_first_wgrad_fold
+            and not in_recompute
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            for w in self._weights:
+                w._gtp_main_grad_zero = not getattr(w, "grad_added_to_main_grad", True)
+
         # Number the forward-phase consumes; the first output-layer consume ends the phase.
         seq = None
         if not in_recompute and _FWD_CONSUMES["phase"]:
@@ -3147,9 +3238,10 @@ class GTPShardedParam(torch.nn.Parameter):
                 self.rs_event.record()
                 if finalize_grad:
                     cache = get_global_GTP_cache()
+                    _fold_wgrad_rs_into_main_grad(
+                        self._weights, [cache.get(w._rs_ticket) for w in self._weights]
+                    )
                     for w in self._weights:
-                        wgrad_rs = cache.get(w._rs_ticket)
-                        w.main_grad.add_(wgrad_rs)
                         cache.release(w._rs_ticket)
                     # Fire grad-ready AFTER all adds (separate loop so a bucket-completing
                     # grad-ready can't dispatch the RS before a sibling's add). With autograd
@@ -3490,10 +3582,7 @@ class GTPShardedParam(torch.nn.Parameter):
             )
             self._record_wgrad_ring_slots_ready()
             nvtx_range_push(f"{nvtx_label}.gtp_wgrad_accum")
-            if len(weights) == 1:
-                weights[0].main_grad.add_(wgrads[0])
-            else:
-                torch._foreach_add_([p.main_grad for p in weights], wgrads)
+            _fold_wgrad_rs_into_main_grad(weights, wgrads)
             nvtx_range_pop(f"{nvtx_label}.gtp_wgrad_accum")
             result = [self._handle_megatron_grad_accum(p) for p in weights]
             # The sync RS is complete: hand the inputs to the shared release path.
@@ -3531,11 +3620,7 @@ class GTPShardedParam(torch.nn.Parameter):
                 next_weights = self.next_w._weights
                 wgrads = [cache.get(w._rs_ticket) for w in next_weights]
                 nvtx_range_push(f"{self.next_w._debug_name}.gtp_wgrad_accum_deferred")
-                # Only batch with _foreach_add_ when finalizing multiple (routed) weights.
-                if len(next_weights) == 1:
-                    next_weights[0].main_grad.add_(wgrads[0])
-                else:
-                    torch._foreach_add_([w.main_grad for w in next_weights], wgrads)
+                _fold_wgrad_rs_into_main_grad(next_weights, wgrads)
                 nvtx_range_pop(f"{self.next_w._debug_name}.gtp_wgrad_accum_deferred")
                 for w in next_weights:
                     self._handle_megatron_grad_accum(w)
@@ -3931,10 +4016,11 @@ def wait_async_comms(
             if need_fallback_accumulation:
                 cache = get_global_GTP_cache()
                 param.rs_event.wait()
+                _fold_wgrad_rs_into_main_grad(
+                    param._weights, [cache.get(w._rs_ticket) for w in param._weights]
+                )
                 for w in param._weights:
                     w._set_rs_state(GTPWeightState.NONE)
-                    wgrad_rs = cache.get(w._rs_ticket)
-                    w.main_grad.add_(wgrad_rs)
                     cache.release(w._rs_ticket)
                     if hasattr(w, "grad_added_to_main_grad"):
                         w.grad_added_to_main_grad = True

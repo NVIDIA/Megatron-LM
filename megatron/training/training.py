@@ -2593,6 +2593,7 @@ def setup_model_and_optimizer(
             forward_lookahead_gather=cfg.model.transformer.gtp_remat_forward_lookahead_gather,
             hold_mtp_layer_gather=cfg.model.transformer.gtp_remat_hold_mtp_layer_gather,
             block_entry_gather=cfg.model.transformer.gtp_remat_block_entry_weight_gather,
+            copy_first_wgrad_fold=cfg.model.transformer.gtp_remat_copy_first_wgrad_fold,
             check_for_nan_in_wgrad=cfg.ddp.check_for_nan_in_grad,
         )
 
