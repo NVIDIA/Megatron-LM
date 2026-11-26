@@ -573,6 +573,17 @@ class PretrainConfigContainer(ConfigContainerBase):
                         or not transformer.calculate_per_token_loss,
                     ),
                 ),
+            ),
+            "--step-tail-cuda-graph": (
+                self.train.step_tail_cuda_graph,
+                (
+                    (
+                        "--overlap-param-update-with-forward",
+                        optimizer.overlap_param_update_with_forward,
+                    ),
+                    ("--log-num-zeros-in-grad", optimizer.log_num_zeros_in_grad),
+                    ("--timing-log-level 0", self.logger.timing_log_level == 0),
+                ),
             )
         }
         for flag, (enabled, conditions) in requirements.items():

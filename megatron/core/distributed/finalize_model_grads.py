@@ -2,6 +2,7 @@
 
 import logging
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 from typing import Callable, Dict, Iterator, List, Optional, Union
 
@@ -43,35 +44,49 @@ from ..utils import (
 
 logger = logging.getLogger(__name__)
 
-_DEFERRED_NUM_TOKENS: Optional[List] = None
-"""Set by ``defer_num_tokens_reduction``: where finalize_model_grads leaves its num-tokens."""
+
+@dataclass
+class DeferredStepTail:
+    """The part of finalize_model_grads after the DP grad sync, left to the caller.
+
+    ``run(num_tokens)`` launches it (``_finalize_model_grads_tail``) on the current stream:
+    static shapes and no host readback, so the caller may capture it in a CUDA graph, reading
+    ``num_tokens`` (this rank's count, or None) from a buffer of its own. The caller then
+    all-reduces the count in place, as finalize_model_grads would, and calls
+    ``scale_grads_by_num_tokens(model, num_tokens)``.
+    """
+
+    model: List[torch.nn.Module]
+    num_tokens: Optional[torch.Tensor]
+    run: Callable[[Optional[torch.Tensor]], None]
+
+
+_DEFERRED_STEP_TAIL: Optional[List[DeferredStepTail]] = None
+"""Set by ``defer_step_tail``: where finalize_model_grads leaves its tail."""
 
 _STEP_TAIL_INLINE_WARNED = False
-"""Whether finalize_model_grads warned that it reduced its token count under
-``defer_num_tokens_reduction``."""
+"""Whether finalize_model_grads warned that it kept its tail inline under ``defer_step_tail``."""
 
 
 @contextmanager
-def defer_num_tokens_reduction() -> Iterator[List]:
-    """Let the caller reduce finalize_model_grads' token count with its other scalars.
+def defer_step_tail() -> Iterator[List[DeferredStepTail]]:
+    """Let the caller run finalize_model_grads after its DP grad sync.
 
-    Within it, finalize_model_grads leaves the all-reduce of ``num_tokens`` over its DP group,
-    and the grad scaling by it, to the caller when that DP group is the world group and every
-    model chunk folds the factor into its optimizer (``fold_grad_scaling``): it appends
-    ``(model, num_tokens)`` (this rank's count) to the yielded list instead. The caller
-    all-reduces each count in place, as that all-reduce would, then calls
-    ``scale_grads_by_num_tokens(model, num_tokens)``.
+    Within it, finalize_model_grads stops after the DP grad sync and appends the rest as a
+    ``DeferredStepTail`` to the yielded list, when its token count (if any) is reduced over the
+    world group and every model chunk folds the token factor into its optimizer
+    (``fold_grad_scaling``).
 
     Yields:
-        The list of ``(model, num_tokens)`` left to the caller.
+        The list of ``DeferredStepTail`` left to the caller.
     """
-    global _DEFERRED_NUM_TOKENS
-    assert _DEFERRED_NUM_TOKENS is None, "num-tokens reductions are already deferred"
-    _DEFERRED_NUM_TOKENS = []
+    global _DEFERRED_STEP_TAIL
+    assert _DEFERRED_STEP_TAIL is None, "the step tail is already deferred"
+    _DEFERRED_STEP_TAIL = []
     try:
-        yield _DEFERRED_NUM_TOKENS
+        yield _DEFERRED_STEP_TAIL
     finally:
-        _DEFERRED_NUM_TOKENS = None
+        _DEFERRED_STEP_TAIL = None
 
 
 def _step_tail_inline_reason(
@@ -79,11 +94,11 @@ def _step_tail_inline_reason(
     num_tokens: Optional[torch.Tensor],
     dp_cp_group: Optional[torch.distributed.ProcessGroup],
 ) -> Optional[str]:
-    """Why finalize_model_grads reduces its token count under ``defer_num_tokens_reduction``:
-    the caller reduces it over the world and leaves its factor to the optimizer.
+    """Why finalize_model_grads keeps its tail inline under ``defer_step_tail``: the caller
+    reduces the token count over the world and leaves its factor to the optimizer.
 
     Returns:
-        None where the count is left to the caller, else the unmet condition.
+        None where the tail is left to the caller, else the unmet condition.
     """
     if num_tokens is None:
         return None
@@ -541,6 +556,16 @@ a view of it) and their one-launch update (``'update'``), with the routers and t
 (``'key'``); only the key where the launch does not cover those routers."""
 
 
+def mark_quantile_bounds_validated() -> None:
+    """Mark the in-place updated bin bounds of the routers the one-launch update covers as
+    validated outside capture: a mark made while capturing makes the next eager router forward
+    validate them on the host again."""
+    if mark_qb_bin_bounds_validated is None:
+        return
+    for bounds in _QB_UPDATE.get('bounds', ()):
+        mark_qb_bin_bounds_validated(bounds)
+
+
 def _quantile_router_key(modules) -> tuple:
     """The routers and the addresses of their bias, bin bounds and histogram."""
     return tuple(
@@ -579,7 +604,12 @@ def _quantile_update_in_place(modules, reduction_groups, config) -> bool:
             stack = torch.stack([m.qb_histogram for m in modules], dim=0)
             for module, histogram in zip(modules, stack):
                 module.qb_histogram = histogram
-            _QB_UPDATE.update(key=_quantile_router_key(modules), stack=stack, update=update)
+            _QB_UPDATE.update(
+                key=_quantile_router_key(modules),
+                stack=stack,
+                update=update,
+                bounds=[m.qb_bin_bounds for m in modules if m.qb_bin_bounds.is_cuda],
+            )
     if _QB_UPDATE.get('update') is None:
         return False
     stack = _QB_UPDATE['stack']
@@ -812,7 +842,6 @@ def finalize_model_grads(
     embedding grads across first and last pipeline stages (if not tied),
     scale gradients by `num_tokens`.
     """
-
     global _STEP_TAIL_INLINE_WARNED
 
     config = get_model_config(model[0])
@@ -903,6 +932,63 @@ def finalize_model_grads(
     if getattr(config, 'flextron', False):
         _allreduce_router_grads(model, config)
 
+    tail = partial(
+        _finalize_model_grads_tail,
+        model,
+        config,
+        pg_collection,
+        tp_group,
+        pp_group,
+        embd_group,
+        pos_emb_group,
+        dp_cp_group,
+        tp_dp_cp_group,
+        gtp_remat_group,
+        egtp_remat_group,
+    )
+    if _DEFERRED_STEP_TAIL is not None:
+        inline_reason = _step_tail_inline_reason(model, num_tokens, dp_cp_group)
+        if inline_reason is None:
+            # The caller runs the tail and reduces num_tokens with the step's other scalars.
+            _DEFERRED_STEP_TAIL.append(DeferredStepTail(model, num_tokens, tail))
+            return
+        if not _STEP_TAIL_INLINE_WARNED:
+            _STEP_TAIL_INLINE_WARNED = True
+            logger.warning(
+                "--coalesce-step-tail-reductions: the per-token-loss token count is reduced on "
+                "its own and the rest of finalize_model_grads runs inline (not in the step tail "
+                "or its CUDA graph): %s.",
+                inline_reason,
+            )
+    tail(num_tokens)
+
+    # normalize gradients for per-token loss normalization.
+    # if we are using by the number of tokens, then we use that as a divisor. this number
+    # will be the total number of non-padded tokens in the global batch.
+    if num_tokens is not None:
+        # all-reduce across DP ranks.
+        torch.distributed.all_reduce(num_tokens, group=dp_cp_group)
+        scale_grads_by_num_tokens(model, num_tokens)
+
+
+def _finalize_model_grads_tail(
+    model: List[torch.nn.Module],
+    config: TransformerConfig,
+    pg_collection: Optional[ProcessGroupCollection],
+    tp_group: Optional[torch.distributed.ProcessGroup],
+    pp_group: Optional[torch.distributed.ProcessGroup],
+    embd_group: Optional[torch.distributed.ProcessGroup],
+    pos_emb_group: Optional[torch.distributed.ProcessGroup],
+    dp_cp_group: Optional[torch.distributed.ProcessGroup],
+    tp_dp_cp_group: Optional[torch.distributed.ProcessGroup],
+    gtp_remat_group: Optional[torch.distributed.ProcessGroup],
+    egtp_remat_group: Optional[torch.distributed.ProcessGroup],
+    num_tokens: Optional[torch.Tensor],
+):
+    """finalize_model_grads after the DP grad sync: the non-tensor-parallel, gtp_remat and
+    embedding grad all-reduces, the router bias updates, the reset of the routers' temporaries
+    and the broadcast of ``num_tokens`` over the pipeline group (not its DP all-reduce).
+    """
     # All-reduce layer-norm grads (for sequence parallelism) and non-tensor parallel modules.
     if config.timers is not None:
         config.timers('non-tensor-parallel-grads-all-reduce', log_level=1).start(
@@ -955,31 +1041,9 @@ def finalize_model_grads(
 
     reset_model_temporary_tensors(config, model)
 
-    # normalize gradients for per-token loss normalization.
-    # if we are using by the number of tokens, then we use that as a divisor. this number
-    # will be the total number of non-padded tokens in the global batch.
     if num_tokens is not None:
-
         # the number of tokens is only present on the last stage, so broadcast it
         # to the other ranks in the pipeline parallel group.
         assert not isinstance(pp_group, list)
         last_rank = get_pp_last_rank(pp_group)
         torch.distributed.broadcast(num_tokens, src=last_rank, group=pp_group)
-
-        inline_reason = None
-        if _DEFERRED_NUM_TOKENS is not None:
-            inline_reason = _step_tail_inline_reason(model, num_tokens, dp_cp_group)
-            if inline_reason is not None and not _STEP_TAIL_INLINE_WARNED:
-                _STEP_TAIL_INLINE_WARNED = True
-                logger.warning(
-                    "--coalesce-step-tail-reductions: the per-token-loss token count is reduced "
-                    "on its own: %s.",
-                    inline_reason,
-                )
-        if _DEFERRED_NUM_TOKENS is not None and inline_reason is None:
-            # The caller reduces it over the world with the step's other scalars.
-            _DEFERRED_NUM_TOKENS.append((model, num_tokens))
-        else:
-            # all-reduce across DP ranks.
-            torch.distributed.all_reduce(num_tokens, group=dp_cp_group)
-            scale_grads_by_num_tokens(model, num_tokens)

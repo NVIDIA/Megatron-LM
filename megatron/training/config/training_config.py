@@ -32,6 +32,16 @@ class TrainingConfig:
     over the world it warns and the step runs as usual; where the token count's data-parallel
     group is not the world it warns and the count is reduced on its own."""
 
+    step_tail_cuda_graph: bool = False
+    """With ``coalesce_step_tail_reductions``, capture the step tail after the DP grad sync (the
+    rest of finalize_model_grads, the grad-norm and zero-count read, the one scalar all-reduce and
+    the Adam grad scales) in a CUDA graph on the third step and replay it on every later step.
+    Requires ``overlap_param_update_with_forward`` (the grads stay uncast for its deferred
+    updates), --log-num-zeros-in-grad (the norm and the zero count are one fused read) and
+    --timing-log-level 0 (checked at startup). Where it still cannot capture (the deferred updates
+    or the CuTe DSL kernels did not apply, TE has no device-scalar scale kernel), it warns and the
+    tail runs eagerly."""
+
     vision_pretraining_type: Literal["classify", "inpaint", "dino"] | None = None
     """Vision pretraining objective, or None when vision pretraining is disabled."""
 
@@ -146,6 +156,12 @@ class TrainingConfig:
                 self.coalesce_step_tail_reductions,
                 "no vision pretraining",
                 self.vision_pretraining_type is None,
+            ),
+            (
+                "--step-tail-cuda-graph",
+                self.step_tail_cuda_graph,
+                "--coalesce-step-tail-reductions",
+                self.coalesce_step_tail_reductions,
             ),
         )
         for flag, enabled, requirement, met in requirements:

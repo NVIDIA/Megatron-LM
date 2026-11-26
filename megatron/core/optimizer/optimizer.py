@@ -48,7 +48,8 @@ from ..dist_checkpointing.optimizer import (
 from ..dist_checkpointing.utils import add_prefix_for_sharding
 from ..optimizer_param_scheduler import ParamGroupOverride as _ParamGroupOverride
 from ..transformer.module import param_is_not_shared
-from ..utils import get_model_config, log_single_rank
+from ..utils import get_data_parallel_group_if_dtensor, get_model_config, log_single_rank
+from . import cute_dsl_multi_tensor
 from .clip_grads import (
     clip_coefficient_fp32,
     clip_grad_by_total_norm_fp32,
@@ -64,6 +65,19 @@ from .grad_scaler import MegatronGradScaler
 from .optimizer_config import OptimizerConfig
 
 logger = getLogger(__name__)
+
+
+def _adam_grad_scale(
+    clip_grad: float, grad_norm: torch.Tensor, grad_scaling: Optional[torch.Tensor]
+) -> Optional[torch.Tensor]:
+    """The fp32 [1] grad scale a DistributedOptimizer whose grads are cast in its shares hands to
+    Adam: the clip coefficient (times the deferred grad factor) with ``clip_grad`` > 0, else the
+    deferred grad factor, else None."""
+    if clip_grad > 0.0:
+        return clip_coefficient_fp32(clip_grad, grad_norm, grad_scaling)
+    if grad_scaling is not None:
+        return grad_scaling.to(torch.float32).reshape(1)
+    return None
 
 
 def _element_key(tensors: List[torch.Tensor]) -> Tuple:
@@ -1864,7 +1878,7 @@ class ChainedOptimizer(MegatronOptimizer):
     """
 
     # This step's zero count when it comes from the grad-norm pass: its local term
-    # (_fused_grad_norm_and_zeros_terms) or its reduced value (set_reduced_grad_stats).
+    # (_fused_grad_norm_and_zeros_terms) or its reduced value (set_reduced_num_zeros).
     _num_zeros_term: Optional[torch.Tensor] = None
     _reduced_num_zeros: Optional[int] = None
     # Whether the zero count's inputs hold exactly the grad-norm grads, keyed by their addresses
@@ -2382,7 +2396,7 @@ class ChainedOptimizer(MegatronOptimizer):
     @torch.no_grad()
     def count_zeros(self):
         if self._reduced_num_zeros is not None:
-            # Reduced with the step's other scalars (reduce_step_tail_scalars).
+            # Reduced with the step's other scalars (train_step's _StepTail).
             num_zeros, self._reduced_num_zeros = self._reduced_num_zeros, None
             return num_zeros
         if self.grads_states_parallel_group_is_shared():
@@ -2453,13 +2467,11 @@ class ChainedOptimizer(MegatronOptimizer):
         num_counted, max_numel, tensors = inputs
         return count_zeros_in_tensors(num_counted, tensors, max_numel)
 
-    def _fused_grad_norm_and_zeros_terms(
-        self, grads_for_norm: List[torch.Tensor]
-    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-        """With --log-num-zeros-in-grad, this rank's grad-norm term and zero count from the one
-        read of the grads by the norm kernel (``grad_norm_term_and_zeros_fp32``), when the
-        count's inputs hold the elements of ``grads_for_norm`` and, between them, only grad-buffer
-        padding (zeros, which the count already counts as such); else None."""
+    def _fused_zero_count_base(self, grads_for_norm: List[torch.Tensor]) -> Optional[int]:
+        """With --log-num-zeros-in-grad, the ``num_counted`` the zero count is taken from in the
+        one read of ``grads_for_norm`` by the norm kernel (``grad_norm_term_and_zeros_fp32``),
+        when the count's inputs hold the elements of ``grads_for_norm`` and, between them, only
+        grad-buffer padding (zeros, which the count already counts as such); else None."""
         if not self.config.log_num_zeros_in_grad:
             return None
         inputs = self._num_zeros_count_inputs()
@@ -2471,14 +2483,23 @@ class ChainedOptimizer(MegatronOptimizer):
         if same is None:
             same = _spans_fill(_element_spans(grads_for_norm), _element_spans(tensors))
             self._zero_count_reads_norm_grads = {key: same}
-        if not same:
+        return num_counted if same else None
+
+    def _fused_grad_norm_and_zeros_terms(
+        self, grads_for_norm: List[torch.Tensor]
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """With --log-num-zeros-in-grad, this rank's grad-norm term and zero count from the one
+        read of the grads by the norm kernel (``_fused_zero_count_base``); else None."""
+        num_counted = self._fused_zero_count_base(grads_for_norm)
+        if num_counted is None:
             return None
         return grad_norm_term_and_zeros_fp32(grads_for_norm, num_counted)
 
     def step_tail_unsupported_reason(self) -> Optional[str]:
         """Why a caller may not reduce this rank's grad statistics with its own scalars.
 
-        That is ``local_grad_stats`` then ``set_reduced_grad_stats``, with the post-step
+        That is ``local_grad_stats`` (or its ``local_grad_stats_launcher``), then
+        ``reduced_grad_norm`` and ``set_reduced_num_zeros``, with the post-step
         reductions redundant: every chained optimizer is a DistributedOptimizer (its step always
         succeeds) without a grad scaler, a grad-norm skip threshold, DSA indexer clipping or a
         separate grad-norm group, and the grad statistics are one SUM over the world (a shared
@@ -2537,15 +2558,56 @@ class ChainedOptimizer(MegatronOptimizer):
         num_zeros = self._local_num_zeros_in_grads() if self.config.log_num_zeros_in_grad else None
         return grad_norm_term_fp32(grads_for_norm), num_zeros
 
-    def set_reduced_grad_stats(
-        self, norm_term: torch.Tensor, num_zeros: Optional[int]
-    ) -> torch.Tensor:
-        """Take the SUMs of ``local_grad_stats`` over the grad-stats group: returns the grad norm
-        ``get_grad_norm`` would (``norm_term`` the reduced fp32 [1] term), and the reduced zero
-        count is what the step's ``count_zeros`` returns."""
+    def local_grad_stats_launcher(
+        self,
+    ) -> Optional[Callable[[], Tuple[torch.Tensor, torch.Tensor]]]:
+        """``local_grad_stats`` of this step's grads as a callable that issues the same norm
+        kernel launch with its tensor table uploaded once, here: for a CUDA graph capture over
+        grads that stay in place. None where ``local_grad_stats`` does not take the norm and
+        the zero count from that one fused read. Call after ``prepare_grads``."""
+        grads_for_norm = []
+        for optimizer in self.chained_optimizers:
+            grads_for_norm += optimizer.get_grads_for_grad_norm()
+        num_counted = self._fused_zero_count_base(grads_for_norm)
+        if num_counted is None or any(
+            get_data_parallel_group_if_dtensor(grad, None) is not None for grad in grads_for_norm
+        ):
+            return None
+        launch = cute_dsl_multi_tensor.prepare_l2norm_nonzeros(grads_for_norm)
+        if launch is None:
+            return None
+
+        def local_grad_stats():
+            # grad_norm_term_and_zeros_fp32's terms.
+            grad_norm, nonzeros = launch()
+            return grad_norm**2.0, num_counted - nonzeros
+
+        return local_grad_stats
+
+    def reduced_grad_norm(self, norm_term: torch.Tensor) -> torch.Tensor:
+        """The grad norm ``get_grad_norm`` would return, from ``norm_term``, the SUM of the
+        ``local_grad_stats`` norm terms over the grad-stats group (fp32 [1]). Device ops only."""
+        return self._scaled_grad_norm(finish_grad_norm_fp32(norm_term))
+
+    def set_reduced_num_zeros(self, num_zeros: Optional[int]) -> None:
+        """Take the SUM of the ``local_grad_stats`` zero counts over the grad-stats group: it is
+        what the step's ``count_zeros`` returns."""
         self.grad_norms_by_group = {}
         self._reduced_num_zeros = num_zeros
-        return self._scaled_grad_norm(finish_grad_norm_fp32(norm_term))
+
+    def prepare_adam_grad_scales(self, grad_norm: torch.Tensor) -> None:
+        """Set the grad scale each chained optimizer whose grads are cast in its shares hands
+        to Adam (``adam_grad_scale``): the clip coefficient ``step_with_prepared_grads`` would
+        compute from ``grad_norm`` and the deferred grad factor, here. Device ops only; call
+        after ``prepare_grads``."""
+        grad_scaling = self._pending_grad_scaling()
+        for optimizer in self.chained_optimizers:
+            if getattr(optimizer, 'is_stub_optimizer', False) or not optimizer.get_parameters():
+                continue
+            if getattr(optimizer, 'grads_cast_in_shares', False):
+                optimizer.adam_grad_scale = _adam_grad_scale(
+                    optimizer.config.clip_grad, grad_norm, grad_scaling
+                )
 
     def has_grad_norm_group(self, grad_norm_group: str) -> bool:
         """Whether any chained optimizer owns params for a gradient-norm group.
@@ -2695,12 +2757,10 @@ class ChainedOptimizer(MegatronOptimizer):
                 # multiplies them by this scalar in fp32 registers instead of a scaling pass.
                 # Its plan holds no param of a separate grad-norm group.
                 assert not params_by_grad_norm_group
-                if optimizer.config.clip_grad > 0.0:
-                    optimizer.adam_grad_scale = clip_coefficient_fp32(
+                if optimizer.adam_grad_scale is None:  # else set by prepare_adam_grad_scales
+                    optimizer.adam_grad_scale = _adam_grad_scale(
                         optimizer.config.clip_grad, grad_norm, grad_scaling
                     )
-                elif grad_scaling is not None:
-                    optimizer.adam_grad_scale = grad_scaling.to(torch.float32).reshape(1)
             elif optimizer.config.clip_grad > 0.0:
                 if main_params:
                     clip_grad_by_total_norm_fp32(

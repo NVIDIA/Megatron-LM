@@ -48,7 +48,8 @@ from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
 from megatron.core.datasets.data_schedule import wrap_data_iterator
 from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.distributed.finalize_model_grads import (
-    defer_num_tokens_reduction,
+    defer_step_tail,
+    mark_quantile_bounds_validated,
     scale_grads_by_num_tokens,
 )
 from megatron.core.distributed import (
@@ -90,6 +91,7 @@ from megatron.core.optimizer import (
     get_mup_config_overrides,
     get_standard_config_overrides,
 )
+from megatron.core.optimizer.clip_grads import multi_tensor_scale_tensor_impl
 from megatron.core.optimizer.distrib_optimizer import (
     DistributedOptimizer,
     issue_deferred_param_updates,
@@ -3101,7 +3103,7 @@ def _reduce_microbatch_losses(losses_reduced, *, is_sft, sft_loss_log_mode, grou
 
 _STEP_TAIL = {}
 """Per process: 'supported', the world's agreement (settled by the first train_step) that every
-step reduces its tail scalars in one all-reduce (_reduce_step_tail_scalars); 'exit', the
+step runs its tail through _StepTail (one all-reduce of its scalars); 'exit', the
 exit-duration decision the last of them reduced, for checkpoint_and_decide_exit."""
 
 
@@ -3146,58 +3148,229 @@ def _grad_norm_on_host(norm_total: float, num_tokens: Optional[int]) -> float:
     return float(grad_norm)
 
 
-def _reduce_step_tail_scalars(cfg, optimizer, rerun_state_machine, deferred_num_tokens):
-    """Prepare the grads and reduce the step's scalars in one world all-reduce and one host read.
-
-    The SUM covers, as the separate reductions it replaces would: the grad-norm term and the zero
-    count (each a SUM over the world grad-stats group), the token counts finalize_model_grads
-    left (SUMs over its world DP group), the initial run's rerun request (any) and the
-    exit-duration flag (any).
+def _step_tail_host_terms(cfg, rerun_state_machine):
+    """The step tail's host terms, as the separate reductions it replaces would reduce them.
 
     Returns:
-        ``(grad_norm, grad_norm_float)``: the grad norm as the device tensor ``get_grad_norm``
-        returns and as the float its ``.item()`` gives (the same fp32 operations on the host).
+        ``(terms, rerun, train_time)``: the initial run's rerun request and the exit-duration
+        flag (those present), whether the first is present, and the training time the second
+        compares.
     """
-    assert not optimizer.prepare_grads(), "no grad scaler: the grads cannot be found non-finite"
-    norm_term, num_zeros = optimizer.local_grad_stats()
-    device_terms = [norm_term] + ([num_zeros] if num_zeros is not None else [])
-    device_terms += [num_tokens for _, num_tokens in deferred_num_tokens]
-    host_terms = []
+    terms = []
     rerun = rerun_state_machine.is_initial_run()
     if rerun:
-        host_terms.append(float(rerun_state_machine.rerun_requested))
-    exit_duration = cfg.train.exit_duration_in_mins
-    if exit_duration:
+        terms.append(float(rerun_state_machine.rerun_requested))
+    train_time = None
+    if cfg.train.exit_duration_in_mins:
         train_time = (time.time() - _TRAIN_START_TIME) / 60.0
-        host_terms.append(float(train_time > exit_duration))
-    scalars = torch.empty(len(device_terms) + len(host_terms), dtype=torch.float64, device='cuda')
-    for i, term in enumerate(device_terms):
-        scalars[i].copy_(term.reshape(()))
-    if host_terms:
-        host = torch.tensor(host_terms, dtype=torch.float64, pin_memory=True)
-        scalars[len(device_terms) :].copy_(host, non_blocking=True)
-    torch.distributed.all_reduce(scalars, op=torch.distributed.ReduceOp.SUM)
-    reduced = scalars.tolist()
+        terms.append(float(train_time > cfg.train.exit_duration_in_mins))
+    return terms, rerun, train_time
 
-    norm_total = scalars[0:1].to(torch.float32)
-    position = 1
-    if num_zeros is not None:
-        num_zeros = int(reduced[position])
-        position += 1
-    assert len(deferred_num_tokens) <= 1, "one grad scaling per step"
-    total_tokens = None
-    for model, num_tokens in deferred_num_tokens:
-        num_tokens.copy_(scalars[position])
-        scale_grads_by_num_tokens(model, num_tokens)
-        total_tokens = int(reduced[position])
-        position += 1
-    if rerun:
-        rerun_state_machine.set_reduced_rerun_request(reduced[position] > 0)
-        position += 1
-    if exit_duration:
-        _STEP_TAIL['exit'] = (reduced[position] > 0, train_time)
-    grad_norm = optimizer.set_reduced_grad_stats(norm_total, num_zeros)
-    return grad_norm, _grad_norm_on_host(reduced[0], total_tokens)
+
+class _StepTail:
+    """The step's tail after the DP grad sync, and its scalars in one all-reduce and one read.
+
+    On the current stream: the deferred rest of finalize_model_grads (``DeferredStepTail``), the
+    optimizer's grad-norm and zero-count terms, one world SUM all-reduce that also carries, as
+    the separate reductions it replaces would, the token count finalize_model_grads left, the
+    initial run's rerun request (any) and the exit-duration flag (any), then the grad norm and
+    the Adam grad scales from it. With --step-tail-cuda-graph, the first ``WARMUP_CALLS`` calls
+    run it eagerly, the next captures it once in a CUDA graph, where its shapes, addresses and
+    launches are fixed, and every later call replays that graph: no host work runs between its
+    launches. The host terms enter through a pinned buffer written before the replay, and the
+    reduced scalars leave through one written by it; the host reads them once, after the
+    optimizer's grad bookkeeping (``prepare_grads``), which runs while the replay does.
+    """
+
+    WARMUP_CALLS = 2
+    """Eager calls before the capture (lazy initialization, the quantile routers' stacked
+    histogram)."""
+
+    MAX_SCALARS = 8
+
+    def __init__(self):
+        self.calls = 0
+        self.graph = None
+        self.key = None
+        self.host_in = None
+        self.out = None
+        self.done = None
+        self.tokens = None
+        self.result = None
+        self.host_state = ()
+        self.cast_in_shares = False
+        self.local_grad_stats = None
+
+    def _device(self, optimizer, tail, num_tokens, local_grad_stats, num_host, prepare):
+        """The tail's device work; returns ``(grad_norm, number of scalars, has zero count)``."""
+        if tail is not None:
+            tail.run(num_tokens)
+        if prepare:
+            assert not optimizer.prepare_grads(), "no grad scaler: the grads are never non-finite"
+            # The step consumes the update plan, so the capture reads this record of it.
+            self.cast_in_shares = self._grads_cast_in_shares(optimizer)
+        norm_term, num_zeros = local_grad_stats()
+        device_terms = [norm_term] + ([num_zeros] if num_zeros is not None else [])
+        if num_tokens is not None:
+            device_terms.append(num_tokens)
+        count = len(device_terms) + num_host
+        scalars = torch.empty(count, dtype=torch.float64, device='cuda')
+        for i, term in enumerate(device_terms):
+            scalars[i].copy_(term.reshape(()))
+        if num_host:
+            scalars[len(device_terms) :].copy_(self.host_in[:num_host], non_blocking=True)
+        torch.distributed.all_reduce(scalars, op=torch.distributed.ReduceOp.SUM)
+        self.out[:count].copy_(scalars, non_blocking=True)
+        if num_tokens is not None:
+            num_tokens.copy_(scalars[len(device_terms) - 1])
+            scale_grads_by_num_tokens(tail.model, num_tokens)
+        grad_norm = optimizer.reduced_grad_norm(scalars[0:1].to(torch.float32))
+        optimizer.prepare_adam_grad_scales(grad_norm)
+        return grad_norm, count, num_zeros is not None
+
+    @staticmethod
+    def _grads_cast_in_shares(optimizer) -> bool:
+        """Whether every chained optimizer with params casts its grads in its shares: then
+        ``prepare_grads`` launches nothing and the grads the norm reads stay in place."""
+        return all(
+            getattr(opt, 'grads_cast_in_shares', False)
+            for opt in optimizer.chained_optimizers
+            if not getattr(opt, 'is_stub_optimizer', False) and opt.get_parameters()
+        )
+
+    def _try_capture(self, cfg, optimizer, tail, num_host, key):
+        """On the capture step: capture the tail and replay it, and return its device result;
+        run it eagerly where the norm's fused read cannot be captured; None (nothing ran) where
+        it does not qualify. Never tried again after this step; where it is not captured, it
+        warns why."""
+
+        def not_captured(reason):
+            logger.warning(
+                "--step-tail-cuda-graph is set but not applied: %s. The step tail runs eagerly.",
+                reason,
+            )
+
+        # Timers below log level 1 are no-ops; finish_grad_norm_fp32 stays on the device.
+        reason = None
+        if cfg.logger.timing_log_level > 0:
+            reason = "--timing-log-level is above 0"
+        elif multi_tensor_scale_tensor_impl is None:
+            reason = "Transformer Engine has no multi_tensor_scale_tensor"
+        elif not self.cast_in_shares:  # as the last prepare_grads left it
+            reason = (
+                "the grads are not left uncast for the deferred param updates "
+                "(--overlap-param-update-with-forward did not apply)"
+            )
+        if reason is not None:
+            not_captured(reason)
+            return None
+        # Host bookkeeping only (the grads are cast in the shares): it may precede the tail.
+        assert not optimizer.prepare_grads(), "no grad scaler: the grads are never non-finite"
+        num_tokens = None if tail is None else tail.num_tokens
+        local_grad_stats = optimizer.local_grad_stats_launcher()
+        if local_grad_stats is None:
+            not_captured(
+                "one fused launch cannot read the grad norm and the zero count (the CuTe DSL "
+                "kernels did not load, or the zero count's regions are not the norm's grads)"
+            )
+            return self._device(
+                optimizer, tail, num_tokens, optimizer.local_grad_stats, num_host, False
+            )
+        if num_tokens is not None:
+            self.tokens = num_tokens.clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(
+            graph, stream=get_shared_capture_stream(), capture_error_mode='thread_local'
+        ):
+            self.result = self._device(
+                optimizer, tail, self.tokens, local_grad_stats, num_host, False
+            )
+        # The host state the capture left for the step, set again after every replay.
+        self.host_state = [
+            (opt, 'adam_grad_scale', opt.adam_grad_scale) for opt in optimizer.chained_optimizers
+        ]
+        if tail is not None:
+            self.host_state += [
+                (chunk, 'pending_grad_scaling', getattr(chunk, 'pending_grad_scaling', None))
+                for chunk in tail.model
+            ]
+        # The graph reads the launcher's table and buffers: they live as long as it does.
+        self.graph, self.key, self.local_grad_stats = graph, key, local_grad_stats
+        graph.replay()
+        mark_quantile_bounds_validated()
+        return self.result
+
+    def __call__(self, cfg, optimizer, rerun_state_machine, deferred_tails):
+        """Run the step tail.
+
+        Returns:
+            ``(grad_norm, grad_norm_float)``: the grad norm as the device tensor
+            ``get_grad_norm`` returns and as the float its ``.item()`` gives (the same fp32
+            operations on the host).
+        """
+        assert len(deferred_tails) <= 1, "one grad scaling per step"
+        tail = deferred_tails[0] if deferred_tails else None
+        num_tokens = None if tail is None else tail.num_tokens
+        host_terms, rerun, train_time = _step_tail_host_terms(cfg, rerun_state_machine)
+        if self.out is None:
+            self.host_in = torch.zeros(self.MAX_SCALARS, dtype=torch.float64, pin_memory=True)
+            self.out = torch.zeros(self.MAX_SCALARS, dtype=torch.float64, pin_memory=True)
+            self.done = torch.cuda.Event()
+        assert len(host_terms) + 3 <= self.MAX_SCALARS
+        # The previous step's copies of these buffers finished before its host read.
+        self.host_in.numpy()[: len(host_terms)] = host_terms
+        key = (
+            id(optimizer),
+            None if tail is None else tuple(map(id, tail.model)),
+            num_tokens is not None,
+            len(host_terms),
+        )
+        result = None
+        if self.graph is not None and key == self.key:
+            if self.tokens is not None:
+                self.tokens.copy_(num_tokens)
+            self.graph.replay()
+            assert not optimizer.prepare_grads(), "no grad scaler: the grads are never non-finite"
+            assert self._grads_cast_in_shares(optimizer), "the update plan changed under the graph"
+            for obj, name, value in self.host_state:
+                setattr(obj, name, value)
+            result = self.result
+        elif (
+            cfg.train.step_tail_cuda_graph
+            and self.graph is None
+            and self.calls == self.WARMUP_CALLS
+        ):
+            result = self._try_capture(cfg, optimizer, tail, len(host_terms), key)
+        if result is None:
+            result = self._device(
+                optimizer, tail, num_tokens, optimizer.local_grad_stats, len(host_terms), True
+            )
+        grad_norm, count, has_zeros = result
+        self.calls += 1
+        self.done.record()
+        self.done.synchronize()
+        reduced = self.out[:count].tolist()
+
+        position = 1
+        num_zeros = None
+        if has_zeros:
+            num_zeros = int(reduced[position])
+            position += 1
+        total_tokens = None
+        if num_tokens is not None:
+            total_tokens = int(reduced[position])
+            position += 1
+        if rerun:
+            rerun_state_machine.set_reduced_rerun_request(reduced[position] > 0)
+            position += 1
+        if cfg.train.exit_duration_in_mins:
+            _STEP_TAIL['exit'] = (reduced[position] > 0, train_time)
+        optimizer.set_reduced_num_zeros(num_zeros)
+        return grad_norm, _grad_norm_on_host(reduced[0], total_tokens)
+
+
+_STEP_TAIL_RUNNER = _StepTail()
+"""Per process: the step tail train_step runs where ``_step_tail_supported``."""
 
 
 def train_step(
@@ -3254,7 +3427,7 @@ def train_step(
                                      (iteration + 1) % checkpoint.save_wgrads_interval == 0)
     save_dgrads_in_this_iteration = (checkpoint.save_dgrads_interval is not None and
                                      (iteration + 1) % checkpoint.save_dgrads_interval == 0)
-    # The step's scalars in one all-reduce (_reduce_step_tail_scalars); the host grad norm then.
+    # The step's tail and its scalars in one all-reduce (_StepTail); the host grad norm then.
     step_tail = _step_tail_supported(cfg, optimizer)
     grads_prepared = False
     grad_norm = grad_norm_float = None
@@ -3382,13 +3555,13 @@ def train_step(
             if isinstance(model[0], FullyShardedDataParallelV2)
             else nullcontext()
         )
-        num_tokens_cm = defer_num_tokens_reduction() if step_tail else nullcontext([])
+        step_tail_cm = defer_step_tail() if step_tail else nullcontext([])
         with (
             grad_context,
             tensor_metric_context,
             _fb_cm,
             gradient_finalization_context,
-            num_tokens_cm as deferred_num_tokens,
+            step_tail_cm as deferred_tails,
         ):
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
@@ -3423,8 +3596,8 @@ def train_step(
             model_chunk.force_all_reduce = False
 
         if step_tail:
-            grad_norm, grad_norm_float = _reduce_step_tail_scalars(
-                cfg, optimizer, rerun_state_machine, deferred_num_tokens
+            grad_norm, grad_norm_float = _STEP_TAIL_RUNNER(
+                cfg, optimizer, rerun_state_machine, deferred_tails
             )
             grads_prepared = True
 

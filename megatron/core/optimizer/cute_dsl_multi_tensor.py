@@ -176,6 +176,44 @@ def l2norm_nonzeros(
     return _kernels.multi_tensor_l2norm_nonzeros(tensors, noop_flag)
 
 
+def prepare_l2norm_nonzeros(
+    tensors: List[torch.Tensor],
+) -> Optional[Callable[[], Tuple[torch.Tensor, torch.Tensor]]]:
+    """Build ``l2norm_nonzeros`` of these tensors as a launch a CUDA graph can capture.
+
+    The callable issues the same kernel launch with a tensor table uploaded once, here, and
+    owned by the callable (the per-call path uploads the addresses from a fresh pinned block,
+    which a capture cannot record).
+
+    Args:
+        tensors: bf16 or fp32 CUDA tensors, which must stay in place while it is used.
+
+    Returns:
+        A callable returning ``(norm, nonzeros)`` as ``l2norm_nonzeros`` does, or None where
+        ``l2norm_nonzeros`` returns None.
+    """
+    if _kernels is None or not tensors:
+        return None
+    dev = tensors[0].device
+    if dev.type != "cuda" or any(
+        t.dtype not in _kernels._L2_KINDS or t.device != dev for t in tensors
+    ):
+        return None
+    stream = torch.cuda.current_stream(dev).cuda_stream
+    meta, num_tensors, num_chunks, vec = _kernels._mixed_l2norm_table(tensors, dev, stream)
+    # Copies on this stream after the upload; the module's table cache may evict its own.
+    meta = meta.clone()
+    workspace = torch.zeros(2, dtype=torch.int32, device=dev)  # counters the kernel re-zeroes
+    noop_flag = torch.zeros(1, dtype=torch.int, device=dev)
+
+    def launch() -> Tuple[torch.Tensor, torch.Tensor]:
+        return torch.ops.megatron_multi_tensor.l2norm_nonzeros_table(
+            meta, workspace, noop_flag, num_tensors, num_chunks, vec
+        )
+
+    return launch
+
+
 def l2norm_impl(te_l2norm: Callable) -> Callable:
     """Return a drop-in for ``multi_tensor_l2norm`` (TE, Apex or the local fallback).
 
