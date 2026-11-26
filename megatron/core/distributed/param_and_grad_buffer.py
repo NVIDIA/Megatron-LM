@@ -38,7 +38,7 @@ from ..fp8_utils import (
     modify_underlying_storage,
     post_all_gather_processing,
 )
-from ..optimizer.param_layout import pad_bucket_end, pad_param_start
+from ..optimizer.param_layout import ParamShard, pad_bucket_end, pad_param_start
 from ..utils import is_torch_min_version
 from .distributed_data_parallel_config import DistributedDataParallelConfig
 from .param_gather import (
@@ -146,7 +146,7 @@ class _ParamAndGradBucket:
         self.params_with_extra_main_grads = params_with_extra_main_grads
 
         # Layer-wise optimizer attributes for async param gather.
-        self.layerwise_params_list = None
+        self.layerwise_param_shards = None
         self.layerwise_param_flat_sizes = None
         self.layerwise_gather_list = None
         # Buffers are split by storage dtype, so a bucket holds either quantized params (plain
@@ -156,58 +156,36 @@ class _ParamAndGradBucket:
 
     @torch.no_grad()
     def _stage_layerwise_mxfp8_params(self, local_data_view: torch.Tensor, local_rank: int) -> None:
-        """Stage owner-rank LayerWise MXFP8 masters into the BF16 all-gather input.
-
-        LayerWise layouts keep each parameter wholly inside one data-parallel shard.
-        Unlike regular BF16 parameters, MXFP8 parameters retain TE-owned storage, so
-        updating ``param.data`` does not update this bucket's parameter buffer.
-        """
+        """Copy locally owned MXFP8 master intervals into the BF16 gather input."""
         if not self.params_list or not getattr(
-            self.params_list[0], 'is_managed_by_layer_wise_optimizer', False
+            self.params_list[0], "is_managed_by_layer_wise_optimizer", False
         ):
             return
-
-        local_shard_start = local_rank * local_data_view.numel()
-        local_shard_end = local_shard_start + local_data_view.numel()
+        local_start = local_rank * local_data_view.numel()
+        local_end = local_start + local_data_view.numel()
         for param in self.params_list:
             if not (is_mxfp8tensor(param) or is_grouped_mxfp8tensor(param)):
                 continue
-
-            param_start, param_end = self.param_to_index[param]
-            if param_end <= local_shard_start or local_shard_end <= param_start:
+            start, end = self.param_to_index[param]
+            begin, finish = max(start, local_start), min(end, local_end)
+            if begin >= finish:
                 continue
-            if not (local_shard_start <= param_start and param_end <= local_shard_end):
-                raise RuntimeError(
-                    "LayerWise MXFP8 parameter must be entirely inside its owner's DDP shard."
-                )
+            master = getattr(param, "main_param", None)
+            if master is None:
+                raise RuntimeError("An MXFP8 owner must have its local FP32 master.")
+            shard = getattr(param, "optimizer_shard", None)
+            if shard is not None and (shard.start, shard.end) != (begin - start, finish - start):
+                raise RuntimeError("Optimizer ownership does not match the DDP gather interval.")
+            slot = local_data_view[begin - local_start : finish - local_start]
+            if slot.numel() != master.numel():
+                raise RuntimeError("Local MXFP8 master and gather interval must have equal size.")
+            slot.copy_(master.detach().reshape(-1))
 
-            main_param = getattr(param, 'main_param', None)
-            if main_param is None:
-                raise RuntimeError(
-                    "The owner of a LayerWise MXFP8 parameter must have its FP32 main parameter."
-                )
-
-            param_slot = local_data_view[
-                param_start - local_shard_start : param_end - local_shard_start
-            ]
-            if param_slot.numel() != main_param.numel():
-                raise RuntimeError(
-                    "LayerWise MXFP8 master and DDP parameter slot must have equal size: "
-                    f"master={main_param.numel()}, slot={param_slot.numel()}."
-                )
-            param_slot.copy_(main_param.detach().reshape(-1))
-
-    def set_layerwise_params_list(self, layerwise_params_list: List[List[torch.nn.Parameter]]):
-        """Set per-rank parameter lists for layer-wise async all-gather.
-
-        Args:
-            layerwise_params_list: List of param lists, one per rank in the DP group.
-                Each inner list contains the parameters owned by that rank's
-                layer-wise optimizer that also belong to this bucket.
-        """
-        self.layerwise_params_list = layerwise_params_list
+    def set_layerwise_param_shards(self, shards_by_rank: List[List[ParamShard]]) -> None:
+        """Set matrix-aligned parameter intervals, one list per DP owner."""
+        self.layerwise_param_shards = shards_by_rank
         self.layerwise_param_flat_sizes = [
-            sum([p.numel() for p in param_list]) for param_list in layerwise_params_list
+            sum(shard.numel for shard in shards) for shards in shards_by_rank
         ]
 
 
@@ -378,7 +356,7 @@ class _ParamAndGradBucketGroup:
                 if bucket.layerwise_gather_list is None:
                     continue
                 _copy_back_layerwise_gather(
-                    bucket.layerwise_params_list,
+                    bucket.layerwise_param_shards,
                     bucket.layerwise_gather_list,
                     self.intra_distributed_optimizer_instance_rank,
                     bucket.layerwise_gather_quantized,
@@ -501,7 +479,7 @@ class _ParamAndGradBucketGroup:
         async_op = self.ddp_config.overlap_param_gather and not force_sync
 
         if self.num_optimizer_shards is None:
-            # Compact LayerWise buffers: every owner all-gathers its whole params.
+            # Compact LayerWise buffers: every owner all-gathers its parameter intervals.
             #
             # Each rank may own a different number of params per bucket, so
             # layerwise_param_flat_sizes can vary across ranks.  PyTorch's NCCL
@@ -517,7 +495,7 @@ class _ParamAndGradBucketGroup:
             layerwise_work_handles = []
             for bucket in self.buckets:
                 bucket.layerwise_gather_list, work = start_layerwise_param_gather(
-                    bucket.layerwise_params_list,
+                    bucket.layerwise_param_shards,
                     bucket.layerwise_param_flat_sizes,
                     group,
                     bucket.layerwise_gather_quantized,

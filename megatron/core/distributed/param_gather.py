@@ -3,9 +3,10 @@
 from typing import List, Optional, Tuple
 
 import torch
-from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+from torch._utils import _flatten_dense_tensors
 
-from ..fp8_utils import requantize_whole_params_from_high_precision
+from ..fp8_utils import get_high_precision_storage_view, requantize_whole_params_from_high_precision
+from ..optimizer.param_layout import ParamShard
 
 
 def all_gather_v(
@@ -48,57 +49,54 @@ def _compact_param_gather_uses_grad_buffer(config) -> bool:
     return config.overlap_param_gather or config.reuse_grad_buf_for_mxfp8_param_ag
 
 
-def _layerwise_gather_sources(
-    params: List[torch.nn.Parameter], quantized: bool
-) -> List[torch.Tensor]:
-    """The tensors an owner contributes to a variable-size LayerWise all-gather.
-
-    Quantized params can't be flattened (MXFP8 has no view(-1)), so they travel as BF16 cast
-    from the owner's FP32 master; the copy-back requantizes them on every rank.
-    """
+def _layerwise_gather_sources(shards: List[ParamShard], quantized: bool) -> List[torch.Tensor]:
+    """Stage exactly the intervals owned by this rank, using BF16 for quantized parents."""
     if not quantized:
-        return params
-    for param in params:
-        assert getattr(param, 'main_param', None) is not None, (
-            "LayerWise quantized param gather needs the owner's FP32 main_param to stage the "
-            "all-gather source."
-        )
-    return [param.main_param.to(torch.bfloat16) for param in params]
+        return [shard.select(get_high_precision_storage_view(shard.param)) for shard in shards]
+    sources = []
+    for shard in shards:
+        master = getattr(shard.param, "main_param", None)
+        if master is None or master.numel() != shard.numel:
+            raise RuntimeError("Quantized gather requires the owner's local FP32 master interval.")
+        sources.append(master.to(torch.bfloat16))
+    return sources
 
 
 @torch.no_grad()
 def _copy_back_layerwise_gather(
-    params_list: List[List[torch.nn.Parameter]],
+    shards_by_rank: List[List[ParamShard]],
     gather_list: List[torch.Tensor],
     local_rank: int,
     quantized: bool,
 ) -> None:
-    """Publish a variable-size LayerWise all-gather into the model params.
-
-    Plain params of the other ranks are copied from their gather slots; the local rank's
-    params already hold their update. Quantized params were gathered as BF16 staged from the
-    owners' FP32 masters and are requantized on every rank, owner included, so that all
-    replicas hold identical quantized values.
-    """
-    quantized_params, quantized_values = [], []
-    for rank, params in enumerate(params_list):
-        if not params:
-            continue
-        if quantized:
-            templates = [torch.empty(p.shape, device="meta", dtype=torch.bfloat16) for p in params]
-            quantized_params.extend(params)
-            quantized_values.extend(_unflatten_dense_tensors(gather_list[rank], templates))
-        elif rank != local_rank:
-            values = _unflatten_dense_tensors(gather_list[rank], params)
-            for model_param, value in zip(params, values):
-                model_param.data.copy_(value)
-    if quantized_params:
-        requantize_whole_params_from_high_precision(quantized_params, quantized_values)
+    """Assemble gathered intervals, then publish each complete quantized parent once."""
+    parent_values = {}
+    for rank, shards in enumerate(shards_by_rank):
+        offset = 0
+        for shard in shards:
+            value = gather_list[rank][offset : offset + shard.numel]
+            offset += shard.numel
+            if quantized:
+                parent_values.setdefault(shard.param, []).append((shard.start, value))
+            elif rank != local_rank:
+                shard.select(get_high_precision_storage_view(shard.param)).copy_(
+                    value.view(shard.shape)
+                )
+    if parent_values:
+        params, values = [], []
+        for param, parts in parent_values.items():
+            parts.sort(key=lambda part: part[0])
+            # Parts can be separated by other parents in the rank-major receive buffer.
+            # Assemble the high-precision source, never quantized member tensors.
+            source = parts[0][1] if len(parts) == 1 else torch.cat([value for _, value in parts])
+            params.append(param)
+            values.append(source.view(param.shape))
+        requantize_whole_params_from_high_precision(params, values)
 
 
 @torch.no_grad()
 def start_layerwise_param_gather(
-    params_by_rank: List[List[torch.nn.Parameter]],
+    shards_by_rank: List[List[ParamShard]],
     sizes: List[int],
     group: torch.distributed.ProcessGroup,
     quantized: bool,
@@ -106,15 +104,15 @@ def start_layerwise_param_gather(
     grad_buffer: Optional[torch.Tensor] = None,
     async_op: bool = False,
 ) -> Tuple[Optional[List[torch.Tensor]], Optional[torch.distributed.Work]]:
-    """Pack the local owner's parameters and start one gather per bucket or transport dtype."""
+    """Pack owned intervals and start one gather per bucket or transport dtype."""
     if not any(sizes):
         return None, None
     rank = group.rank()
     if sizes[rank]:
-        sources = _layerwise_gather_sources(params_by_rank[rank], quantized)
+        sources = _layerwise_gather_sources(shards_by_rank[rank], quantized)
         local = _flatten_dense_tensors(sources)
     else:
-        first = next(params[0] for params in params_by_rank if params)
+        first = next(shards[0].param for shards in shards_by_rank if shards)
         dtype = torch.bfloat16 if quantized else first.dtype
         local = torch.empty(0, device=first.device, dtype=dtype)
     out = grad_buffer.view(local.dtype) if grad_buffer is not None else None
