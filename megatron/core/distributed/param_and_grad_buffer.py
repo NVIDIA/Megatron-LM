@@ -46,6 +46,19 @@ from .reduce_scatter_with_fp32_accumulation import reduce_scatter_with_fp32_accu
 
 logger = logging.getLogger(__name__)
 
+# Issues the grad syncs of bucket groups whose main_grads were last written off the compute
+# stream (GTP's fold on its reduce-scatter stream, see _gtp_main_grad_ready_event).
+_GRAD_SYNC_STREAM = None
+
+
+def _grad_sync_stream() -> torch.cuda.Stream:
+    """The stream that issues grad syncs waiting on main_grad writes made on another stream."""
+    global _GRAD_SYNC_STREAM
+    if _GRAD_SYNC_STREAM is None:
+        _GRAD_SYNC_STREAM = torch.cuda.Stream()
+    return _GRAD_SYNC_STREAM
+
+
 try:
     if is_torch_min_version("1.13.0"):
         dist_all_gather_func = torch.distributed.all_gather_into_tensor
@@ -299,7 +312,13 @@ class _ParamAndGradBucketGroup:
 
         global dist_reduce_scatter_func
         if self.ddp_config.reduce_scatter_with_fp32_accumulation:
-            dist_reduce_scatter_func = reduce_scatter_with_fp32_accumulation
+            # On the comm stream, the reduction runs on the group's reduction stream right after
+            # the all-to-all, and the handle's wait() is an event wait.
+            dist_reduce_scatter_func = (
+                partial(reduce_scatter_with_fp32_accumulation, reduce_on_comm_stream=True)
+                if self.ddp_config.reduce_scatter_with_fp32_accumulation_on_comm_stream
+                else reduce_scatter_with_fp32_accumulation
+            )
             log_single_rank(
                 logger,
                 logging.INFO,
@@ -325,6 +344,9 @@ class _ParamAndGradBucketGroup:
         self.param_gather_handle = None
         self.param_gather_dispatched = False
         self.grad_reduce_handle = None
+        # Recorded on the grad sync stream when this group's grad sync ran there (GTP fold
+        # events); finish_grad_sync orders the current stream after it.
+        self.grad_sync_stream_event = None
         # Per-iteration flag: True once finish_grad_sync has run this step. Lets a successor
         # bucket group early-drain its predecessor without the end-of-step finalize loop
         # double-waiting. Reset by `reset()`.
@@ -744,34 +766,49 @@ class _ParamAndGradBucketGroup:
         # accumulated by a replay into this bucket.
         current_stream = torch.cuda.current_stream()
         waited_event_ids = set()
+        # A GTP weight whose main_grad was last written by a fold on its reduce-scatter stream
+        # hands over that fold's event: the grad sync below runs on a stream that waits on it,
+        # so the compute stream never does.
+        fold_events = []
         for bucket in self.buckets:
             for param in bucket.params_list:
                 event = getattr(param, "_cudagraph_wgrad_ready_event", None)
                 if event is not None and id(event) not in waited_event_ids:
                     current_stream.wait_event(event)
                     waited_event_ids.add(id(event))
+                event = getattr(param, "_gtp_main_grad_ready_event", None)
+                if event is not None:
+                    fold_events.append(event)
+                    param._gtp_main_grad_ready_event = None
+        grad_sync_stream = None
+        if fold_events:
+            grad_sync_stream = _grad_sync_stream()
+            grad_sync_stream.wait_stream(current_stream)
+            for event in fold_events:
+                grad_sync_stream.wait_event(event)
 
-        # Copy accumulated .main_grad into communication buffer before collective if
-        # .main_grad is not in .grad_data already (e.g., because we want to do local
-        # gradient accumulation in a higher precision).
-        for bucket in self.buckets:
-            for param in bucket.params_with_extra_main_grads:
-                if getattr(param, 'main_grad_copy_in_grad_buffer', None) is not None:
-                    param.main_grad_copy_in_grad_buffer.copy_(param.main_grad)
-
-        if self.ddp_config.check_for_nan_in_grad or self.ddp_config.check_for_large_grads:
-            self.check_grads(
-                check_for_nan_or_inf=self.ddp_config.check_for_nan_in_grad,
-                check_for_large=self.ddp_config.check_for_large_grads,
-            )
-
-        # gradient_scaling_factor already takes into account whether we are computing
-        # an average or sum in the data-parallel collective.
-        # This mutates gradient communication state and must not be tracked by autograd.
-        with torch.no_grad():
+        with torch.cuda.stream(grad_sync_stream):
+            # Copy accumulated .main_grad into communication buffer before collective if
+            # .main_grad is not in .grad_data already (e.g., because we want to do local
+            # gradient accumulation in a higher precision).
             for bucket in self.buckets:
-                if bucket.gradient_scaling_factor != 1.0:
-                    bucket.grad_data *= bucket.gradient_scaling_factor
+                for param in bucket.params_with_extra_main_grads:
+                    if getattr(param, 'main_grad_copy_in_grad_buffer', None) is not None:
+                        param.main_grad_copy_in_grad_buffer.copy_(param.main_grad)
+
+            if self.ddp_config.check_for_nan_in_grad or self.ddp_config.check_for_large_grads:
+                self.check_grads(
+                    check_for_nan_or_inf=self.ddp_config.check_for_nan_in_grad,
+                    check_for_large=self.ddp_config.check_for_large_grads,
+                )
+
+            # gradient_scaling_factor already takes into account whether we are computing
+            # an average or sum in the data-parallel collective.
+            # This mutates gradient communication state and must not be tracked by autograd.
+            with torch.no_grad():
+                for bucket in self.buckets:
+                    if bucket.gradient_scaling_factor != 1.0:
+                        bucket.grad_data *= bucket.gradient_scaling_factor
 
         # Decide reduce_op.
         reduce_op = torch.distributed.ReduceOp.SUM
@@ -802,17 +839,33 @@ class _ParamAndGradBucketGroup:
             # to complete its gradient computation before launching the next
             # gradient reduction collective.
             self.communication_stream.wait_stream(torch.cuda.current_stream())
+            if grad_sync_stream is not None:
+                self.communication_stream.wait_stream(grad_sync_stream)
         else:
-            stream_context = nullcontext()
+            stream_context = torch.cuda.stream(grad_sync_stream)
 
         if self.ddp_config.use_distributed_optimizer:
             communication_group = self.intra_distributed_optimizer_instance_group
         else:
             communication_group = self.data_parallel_group
 
-        # Coalesce communication kernels across buckets in the bucket group.
+        # Coalesce communication kernels across buckets in the bucket group. The fp32-accum
+        # reduce-scatter (one bucket) reduces right after its all-to-all, so it must launch at
+        # the call: no coalescing manager there.
+        fp32_accum_rs = (
+            self.ddp_config.reduce_scatter_with_fp32_accumulation
+            and self.ddp_config.use_distributed_optimizer
+            and not force_all_reduce
+        )
+        coalescing = (
+            nullcontext()
+            if fp32_accum_rs
+            and async_op
+            and self.ddp_config.reduce_scatter_with_fp32_accumulation_on_comm_stream
+            else _coalescing_manager(communication_group, async_ops=async_op)
+        )
         grad_reduce_handle = None
-        with stream_context, _coalescing_manager(communication_group, async_ops=async_op) as cm:
+        with stream_context, coalescing as cm:
             for idx, bucket in enumerate(self.buckets):
                 if self.ddp_config.use_distributed_optimizer and not force_all_reduce:
                     if self.cached_grad_buffer_shard_list[idx] is None:
@@ -869,11 +922,7 @@ class _ParamAndGradBucketGroup:
 
         if async_op:
             # fp32-accum RS needs the distributed optimizer; else fall through (all-reduce -> cm).
-            if (
-                self.ddp_config.reduce_scatter_with_fp32_accumulation
-                and self.ddp_config.use_distributed_optimizer
-                and not force_all_reduce
-            ):
+            if fp32_accum_rs:
                 assert (
                     len(self.buckets) == 1
                 ), "Only 1 bucket supported with reduce_scatter_with_fp32_accumulation=True"
@@ -890,6 +939,12 @@ class _ParamAndGradBucketGroup:
             # maintain consistency with prior code, we need to manually set communication handle to
             # None.
             self.grad_reduce_handle = None
+        if grad_sync_stream is not None:
+            if async_op:
+                self.grad_sync_stream_event = torch.cuda.Event()
+                self.grad_sync_stream_event.record(grad_sync_stream)
+            else:
+                current_stream.wait_stream(grad_sync_stream)
 
     def finish_grad_sync(self, force_all_reduce: Optional[bool] = False):
         """
@@ -935,6 +990,10 @@ class _ParamAndGradBucketGroup:
         )
         self.grad_reduce_handle.wait()
         self.grad_reduce_handle = None
+        if self.grad_sync_stream_event is not None:
+            # A one-rank collective's handle orders nothing.
+            torch.cuda.current_stream().wait_event(self.grad_sync_stream_event)
+            self.grad_sync_stream_event = None
         self._copy_back_extra_main_grads()
         self.grad_reduce_finished = True
 

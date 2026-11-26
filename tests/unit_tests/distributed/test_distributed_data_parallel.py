@@ -50,6 +50,24 @@ def test_invalid_buffer_reuse_is_rejected_before_ddp_setup(fp8_param_gather):
         DistributedDataParallel(model_config, ddp_config, TestModel(8, 8))
 
 
+@pytest.mark.parametrize(
+    "missing",
+    ["reduce_scatter_with_fp32_accumulation", "overlap_grad_reduce", "use_distributed_optimizer"],
+)
+def test_fp32_accumulation_reduction_on_comm_stream_needs_its_reduce_scatter(missing):
+    kwargs = dict(
+        reduce_scatter_with_fp32_accumulation=True,
+        overlap_grad_reduce=True,
+        use_distributed_optimizer=True,
+        reduce_scatter_with_fp32_accumulation_on_comm_stream=True,
+    )
+    kwargs[missing] = False
+    ddp_config = DistributedDataParallelConfig(**kwargs)
+    model_config = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=1)
+    with pytest.raises(ValueError, match=f"on_comm_stream requires {missing}"):
+        DistributedDataParallel(model_config, ddp_config, TestModel(8, 8))
+
+
 class TestDistributedDataParallel:
     @classmethod
     def setup_class(cls):

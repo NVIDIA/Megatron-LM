@@ -902,6 +902,7 @@ def test_hold_mtp_layer_gather_requires_repeated_mtp_layer():
         ("gtp_remat_copy_first_wgrad_fold", {}),
         ("gtp_remat_fused_wgrad_finite_check", {}),
         ("gtp_remat_late_chain_head_fold", {}),
+        ("gtp_remat_separate_rs_communicator", {"gtp_remat_nccl_ub": ["rs"]}),
     ],
 )
 def test_gtp_remat_wgrad_flags_reject_full_iteration_cuda_graph(flag, extra):

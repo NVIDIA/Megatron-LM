@@ -170,6 +170,13 @@ class ModelParallelConfig:
     at the GTP grad-reduction fence, instead of waiting for it on the compute stream right after
     issue. Bitwise identical."""
 
+    gtp_remat_separate_rs_communicator: bool = False
+    """Run the dense GTP_remat group's eager wgrad reduce-scatters on a second communicator over the
+    same ranks, with its own symmetric window (requires gtp_remat_nccl_ub with rs). A
+    reduce-scatter then has its own NCCL stream, so no weight all-gather queues behind it, and its
+    fold into main_grad runs on the reduce-scatter stream at completion; the DDP grad sync of
+    its bucket waits on that fold's event instead of the compute stream. Bitwise identical."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -745,7 +752,11 @@ class ModelParallelConfig:
                     "above expert_tensor_parallel_size"
                 )
         # The output layer and the dense main-stack weights are sharded on the dense axis only.
-        for name in ("gtp_remat_hold_output_layer_gather", "gtp_remat_block_entry_weight_gather"):
+        for name in (
+            "gtp_remat_hold_output_layer_gather",
+            "gtp_remat_block_entry_weight_gather",
+            "gtp_remat_separate_rs_communicator",
+        ):
             if getattr(self, name) and self.gtp_weight_remat_size == 1:
                 raise ValueError(
                     f"{name} requires dense GTP_remat: tensor_parallel_num_weight_shards above "
@@ -763,6 +774,10 @@ class ModelParallelConfig:
                 "gtp_remat_late_chain_head_fold requires a GTP_remat group of more than two ranks "
                 "whose reduce-scatter is not in symmetric memory (no rs in gtp_remat_nccl_ub or "
                 "gtp_expert_remat_nccl_ub)"
+            )
+        if self.gtp_remat_separate_rs_communicator and "rs" not in (self.gtp_remat_nccl_ub or ()):
+            raise ValueError(
+                "gtp_remat_separate_rs_communicator requires gtp_remat_nccl_ub with rs"
             )
         if self.gtp_remat_device_grad_finite_check and not self.gtp_remat_fused_wgrad_finite_check:
             raise ValueError(

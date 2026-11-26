@@ -233,3 +233,14 @@ def test_late_chain_head_fold_requires_an_fp32_accumulation_group():
         expert_tensor_parallel_num_weight_shards=4,
         **flag,
     )
+
+
+def test_separate_rs_communicator_requires_dense_symmetric_memory_reduce_scatter():
+    flag = dict(gtp_remat_separate_rs_communicator=True)
+    with pytest.raises(ValueError, match="requires gtp_remat_nccl_ub with rs"):
+        ModelParallelConfig(tensor_parallel_num_weight_shards=2, gtp_remat_nccl_ub=["ag"], **flag)
+    with pytest.raises(ValueError, match="requires dense GTP_remat"):
+        ModelParallelConfig(
+            expert_tensor_parallel_num_weight_shards=2, gtp_remat_nccl_ub=["rs"], **flag
+        )
+    ModelParallelConfig(tensor_parallel_num_weight_shards=2, gtp_remat_nccl_ub=["rs"], **flag)

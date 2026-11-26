@@ -2579,6 +2579,8 @@ def setup_model_and_optimizer(
         from megatron.core.process_groups_config import resolve_gtp_remat_group
         from megatron.core.tensor_parallel.gtp_api import (
             configure_gtp_remat_from_recipe,
+            create_gtp_rs_group,
+            register_gtp_rs_group,
             register_gtp_symm_pool,
         )
 
@@ -2606,6 +2608,14 @@ def setup_model_and_optimizer(
                 resolve_gtp_remat_group(pg_collection, is_expert=False),
                 collectives=cfg.model.transformer.gtp_remat_nccl_ub,
             )
+        if cfg.model.transformer.gtp_remat_separate_rs_communicator:
+            # The dense wgrad reduce-scatters get their own communicator and window over the
+            # same ranks, so no all-gather queues behind one on the group's NCCL stream.
+            gtp_group = resolve_gtp_remat_group(pg_collection, is_expert=False)
+            rs_group = create_gtp_rs_group(gtp_group)
+            if rs_group is not None:
+                register_gtp_symm_pool(rs_group, collectives=("rs",))
+                register_gtp_rs_group(gtp_group, rs_group)
         if cfg.model.transformer.gtp_expert_remat_nccl_ub:
             register_gtp_symm_pool(
                 resolve_gtp_remat_group(pg_collection, is_expert=True),

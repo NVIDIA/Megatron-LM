@@ -122,6 +122,17 @@ class DistributedDataParallel(_BaseDataParallel):
                     "reuse_grad_buf_for_mxfp8_param_ag because parameters share gradient storage."
                 )
 
+        if ddp_config.reduce_scatter_with_fp32_accumulation_on_comm_stream:
+            for name in (
+                "reduce_scatter_with_fp32_accumulation",
+                "overlap_grad_reduce",
+                "use_distributed_optimizer",
+            ):
+                if not getattr(ddp_config, name):
+                    raise ValueError(
+                        f"reduce_scatter_with_fp32_accumulation_on_comm_stream requires {name}"
+                    )
+
         if config.moe_virtual_expert_load_balance and config.fp8:
             if not ddp_config.fp8_param_gather:
                 raise ValueError(
@@ -450,9 +461,12 @@ class DistributedDataParallel(_BaseDataParallel):
         # Grad-reduce dispatches happen in forward order of bucket_groups during backward (buckets
         # closer to the output finish their gradients first), so bucket_groups[i]'s immediate
         # predecessor in dispatch order is bucket_groups[i-1].
+        # Not needed when the reduction runs on the communication stream right after the
+        # all-to-all: its scratch is released in stream order there, and nothing stays pinned.
         if (
             self.ddp_config.overlap_grad_reduce
             and self.ddp_config.reduce_scatter_with_fp32_accumulation
+            and not self.ddp_config.reduce_scatter_with_fp32_accumulation_on_comm_stream
             and self.ddp_config.num_distributed_optimizer_instances == 1
         ):
             for bucket_groups in [self.bucket_groups, self.expert_parallel_bucket_groups]:

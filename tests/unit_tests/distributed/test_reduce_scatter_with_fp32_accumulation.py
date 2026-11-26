@@ -127,3 +127,57 @@ class TestReduceScatterWithFP32Accumulation:
                 all_to_all_output_tensor=torch.empty_like(tensor)[:-world_size],
                 **kwargs,
             )
+
+
+class TestReduceOnCommStream:
+    @classmethod
+    def setup_class(cls):
+        Utils.initialize_model_parallel()
+
+    @classmethod
+    def teardown_class(cls):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+    def test_matches_the_wait_side_reduction_bitwise(self, out_dtype: torch.dtype):
+        """The reduction run on the reduction stream right after the all-to-all is the same
+        arithmetic as the one wait() runs on the caller's stream."""
+        world_size = Utils.world_size
+        kwargs = {"op": torch.distributed.ReduceOp.SUM, "group": None, "async_op": True}
+        for _ in range(5):
+            tensor = torch.rand(100000, device='cuda', dtype=torch.bfloat16)
+            reference = torch.empty(100000 // world_size, device='cuda', dtype=out_dtype)
+            reduce_scatter_with_fp32_accumulation(reference, tensor.clone(), **kwargs).wait()
+            out = torch.empty_like(reference)
+            handle = reduce_scatter_with_fp32_accumulation(
+                out, tensor.clone(), reduce_on_comm_stream=True, **kwargs
+            )
+            handle.wait()
+            torch.testing.assert_close(out, reference, rtol=0, atol=0)
+
+    def test_wait_orders_the_caller_stream(self):
+        """A reader on the caller's stream after wait() sees the reduced shard."""
+        rank, world_size = Utils.rank, Utils.world_size
+        kwargs = {"op": torch.distributed.ReduceOp.SUM, "group": None, "async_op": True}
+        tensor = torch.full((world_size * 1024,), float(rank + 1), device='cuda').bfloat16()
+        out = torch.zeros(1024, device='cuda', dtype=torch.bfloat16)
+        handle = reduce_scatter_with_fp32_accumulation(
+            out, tensor, reduce_on_comm_stream=True, **kwargs
+        )
+        handle.wait()
+        expected = float(world_size * (world_size + 1) // 2)
+        assert torch.all(out.float() == expected)
+
+    def test_rejects_caller_scratch(self):
+        kwargs = {"op": torch.distributed.ReduceOp.SUM, "group": None, "async_op": True}
+        tensor = torch.rand(Utils.world_size * 8, device='cuda', dtype=torch.bfloat16)
+        if Utils.world_size == 1:
+            pytest.skip("the one-rank identity takes no scratch")
+        with pytest.raises(AssertionError):
+            reduce_scatter_with_fp32_accumulation(
+                tensor[:8],
+                tensor,
+                all_to_all_output_tensor=torch.empty_like(tensor),
+                reduce_on_comm_stream=True,
+                **kwargs,
+            )

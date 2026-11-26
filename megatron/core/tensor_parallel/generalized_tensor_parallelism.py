@@ -525,6 +525,48 @@ _inflight_comm_params: set = set()
 _AG_STREAMS: Dict[str, torch.cuda.Stream] = {}
 _RS_STREAMS: Dict[str, torch.cuda.Stream] = {}
 
+# group_name -> the communicator over the same ranks that runs that group's eager wgrad
+# reduce-scatters (see register_gtp_rs_group).
+_GTP_RS_GROUPS: Dict[str, torch.distributed.ProcessGroup] = {}
+
+
+def register_gtp_rs_group(group, rs_group) -> None:
+    """Run ``group``'s eager wgrad reduce-scatters on ``rs_group``, a second communicator over
+    the same ranks with its own registered symmetric window.
+
+    One communicator runs its collectives in issue order on one NCCL stream, so a backward
+    re-gather issued behind a reduce-scatter used to wait for it. On ``rs_group`` the
+    reduce-scatter has its own NCCL stream, and its fold into main_grad runs on the
+    reduce-scatter stream at completion (see _fold_on_rs_stream). Call before the first backward,
+    after both groups' pools are registered.
+    """
+    _GTP_RS_GROUPS[group.group_name] = rs_group
+
+
+def create_gtp_rs_group(group) -> Optional[torch.distributed.ProcessGroup]:
+    """Create a second communicator over the ranks of ``group``, for register_gtp_rs_group.
+
+    Collective over the world: every rank passes its own GTP group (or None), the rank lists
+    are exchanged, and one communicator is created per distinct list, in the same order on
+    every rank.
+
+    Args:
+        group: This rank's GTP group, or None.
+
+    Returns:
+        The new communicator over ``group``'s ranks, or None when ``group`` is None.
+    """
+    rank = torch.distributed.get_rank()
+    ranks = torch.distributed.get_process_group_ranks(group) if group is not None else [rank]
+    every = [None] * torch.distributed.get_world_size()
+    torch.distributed.all_gather_object(every, ranks)
+    mine = None
+    for rank_list in sorted({tuple(r) for r in every}):
+        twin = torch.distributed.new_group(list(rank_list), group_desc="GTP_WEIGHT_REMAT_RS_GROUP")
+        if group is not None and rank in rank_list:
+            mine = twin
+    return mine
+
 
 # Wgrad input buffer pool, keyed by (shape, dtype). UNGRAPHED-only: GRAPHED
 # wgrad bufs need address stability for CG replay and are not pool-recycled.
@@ -546,7 +588,9 @@ _GTP_GROUPED_BUF_PARITY_COUNTER: Dict[tuple, int] = {}
 def _alloc_symmetric_wgrad_buffer(weight, dtype, device) -> torch.Tensor:
     """Padded send buffer from the registered recycling pool, pad tail zeroed (the RS
     sends the whole buffer, and a recycled buffer may hold stale rows)."""
-    buf = symmetric_wgrad_pool.alloc(weight._unsharded_shape_padded, dtype, device, weight.group)
+    buf = symmetric_wgrad_pool.alloc(
+        weight._unsharded_shape_padded, dtype, device, weight._rs_comm_group()
+    )
     if weight.pad_length:
         buf[weight._unsharded_shape[0] :].zero_()
     return buf
@@ -758,7 +802,7 @@ def _collect_inflight_wgrad_reduce_scatters() -> None:
     wait_async_comms() only waits for it, never adds it, so without this the gradient is lost.
     """
     for param in list(_GTP_PENDING_WGRAD_ACCUM):
-        if param._wgrad_rs_handle is not None:
+        if param._wgrad_rs_handle is not None or param._rs_fold_done is not None:
             param._wait_reduce_scatter(finalize_grad=True)
             param._already_finalized = False  # the cascade must not skip the next one
 
@@ -1132,6 +1176,11 @@ _ENGAGEMENT_CHECKS: Dict[str, Tuple[Callable[[], bool], str]] = {
         lambda: GTP_CONFIG.late_chain_head_fold,
         "gtp_remat_late_chain_head_fold: no chain head of a step's backward ran the "
         "fp32-accumulation reduce-scatter outside a CUDA graph, so no fold was made late",
+    ),
+    "separate_rs_communicator": (
+        lambda: bool(_GTP_RS_GROUPS),
+        "gtp_remat_separate_rs_communicator: no dense GTP_remat wgrad reduce-scatter of a step's "
+        "backward ran outside a CUDA graph, so none used the second communicator",
     ),
 }
 _ENGAGED: set = set()
@@ -1922,7 +1971,7 @@ class GTPShardHandle:
         _inflight_comm_params.add(gtp_shards[0])
         param = gtp_shards[0]
         stream = (
-            get_rs_stream(param.chain_id, param.group)
+            get_rs_stream(param.chain_id, param._rs_comm_group())
             if reduce_scatter
             else get_ag_stream(param.chain_id, param.group)
         )
@@ -2036,6 +2085,9 @@ def _init_gtp_runtime_attrs(obj):
     obj.rs_state = GTPWeightState.NONE
     obj._wgrad_rs_handle = None
     obj.rs_event = torch.cuda.Event(external=True)
+    # Set while a fold already run on the RS stream still owes its host side (grad-ready and the
+    # buffer releases): the event that fold recorded.
+    obj._rs_fold_done = None
     obj._rs_ticket = None
     obj._rs_a2a_bufs = None  # all-to-all scratch held by an in-flight fp32-accum RS
     # Per weight, the all-to-all shards an fp32-accum RS left for the fold kernel to sum.
@@ -3354,7 +3406,7 @@ class GTPShardedParam(torch.nn.Parameter):
         --gtp*-remat-nccl-ub flags is unchanged; ring slots keep the copy fallback in
         _prepare_wgrad_reduce_scatter_inputs."""
         return self.main_grad.dtype == wgrad_dtype and uses_gtp_symm_pool(
-            self.group, collective="rs"
+            self._rs_comm_group(), collective="rs"
         )
 
     def get_wgrad_tensor(self, *, persistent: bool = False):
@@ -3384,7 +3436,8 @@ class GTPShardedParam(torch.nn.Parameter):
             return ring_slot.tensor[: self._unsharded_shape[0]]
 
         # TODO: Merge the ring wgrad slot and symmetric wgrad slot into a single slot.
-        if uses_gtp_symm_pool(self.group, collective="rs"):
+        rs_group = self._rs_comm_group()
+        if uses_gtp_symm_pool(rs_group, collective="rs"):
             # Lifecycle invariant: get_wgrad_tensor -> GEMM -> _prepare consumes the slot -> RS.
             if self._wgrad_symm_slot is not None:
                 raise RuntimeError(
@@ -3402,10 +3455,10 @@ class GTPShardedParam(torch.nn.Parameter):
             # that one buffer. Partial graphs leave this scheduling to their runner.
             if (
                 GTP_CONFIG.async_reduction
-                and self._wgrad_rs_handle is not None
+                and (self._wgrad_rs_handle is not None or self._rs_fold_done is not None)
                 and (_FULL_ITERATION or not torch.cuda.is_current_stream_capturing())
                 and not symmetric_wgrad_pool.has_free(
-                    self._unsharded_shape_padded, self.main_grad.dtype, self.group
+                    self._unsharded_shape_padded, self.main_grad.dtype, rs_group
                 )
             ):
                 self._wait_reduce_scatter(finalize_grad=True)
@@ -3484,11 +3537,14 @@ class GTPShardedParam(torch.nn.Parameter):
             there was nothing to wait for. wgrad_reduce_scatter needs to tell those apart
             before it reads the result buffer.
         """
+        if self._rs_fold_done is not None:
+            # Already waited and folded on the RS stream at issue; only its host side is owed.
+            if finalize_grad:
+                self._complete_rs_fold()
+                self._already_finalized = True
+            return True
         waited = False
-        rs_stream = self._cached_rs_stream
-        if rs_stream is None:
-            rs_stream = get_rs_stream(self.chain_id, self.group)
-            self._cached_rs_stream = rs_stream
+        rs_stream = self._get_rs_stream()
         with torch.cuda.stream(rs_stream):
             if self._wgrad_rs_handle is not None:
                 waited = True
@@ -3518,6 +3574,56 @@ class GTPShardedParam(torch.nn.Parameter):
                 ("_wgrad_input_bufs",), stream=rs_stream, ready_event=self.rs_event
             )
         return waited
+
+    def _rs_comm_group(self):
+        """The communicator this weight's wgrad reduce-scatter runs on: the group's twin from
+        register_gtp_rs_group for an eager chain, else the group itself."""
+        if _chain_is_graphed(self.chain_id):
+            return self.group
+        return _GTP_RS_GROUPS.get(self.group.group_name, self.group)
+
+    def _get_rs_stream(self) -> torch.cuda.Stream:
+        """This weight's reduce-scatter stream (cached)."""
+        rs_stream = self._cached_rs_stream
+        if rs_stream is None:
+            rs_stream = get_rs_stream(self.chain_id, self._rs_comm_group())
+            self._cached_rs_stream = rs_stream
+        return rs_stream
+
+    def _fold_on_rs_stream(self) -> None:
+        """Fold the reduce-scatter just issued into main_grad on its RS stream, at completion.
+
+        The RS stream waits for the collective, then runs the fold, so no other stream waits
+        here. The fold-done event it records orders what reads main_grad or reuses the buffers
+        afterwards; _complete_rs_fold hands it on at the cascade's host point.
+        """
+        cache = get_global_GTP_cache()
+        with torch.cuda.stream(self._get_rs_stream()):
+            self._wgrad_rs_handle.wait()
+            self._record_wgrad_ring_slots_ready()
+            self._wgrad_rs_handle = None
+            self.rs_event.record()
+            nvtx_range_push(f"{self._debug_name}.gtp_wgrad_accum_on_rs")
+            _fold_wgrad_rs_into_main_grad(self, [cache.get(w._rs_ticket) for w in self._weights])
+            nvtx_range_pop(f"{self._debug_name}.gtp_wgrad_accum_on_rs")
+            self._rs_fold_done = torch.cuda.Event()
+            self._rs_fold_done.record()
+
+    def _complete_rs_fold(self) -> None:
+        """Host side of a fold already run on the RS stream, where the cascade folds.
+
+        Fires grad-ready with the fold-done event on each weight, which the DDP grad sync waits
+        on (``_gtp_main_grad_ready_event``) instead of the compute stream, then returns the RS
+        outputs and the send buffers, tagged with that event.
+        """
+        done = self._rs_fold_done
+        self._rs_fold_done = None
+        cache = get_global_GTP_cache()
+        for w in self._weights:
+            w._gtp_main_grad_ready_event = done
+            self._handle_megatron_grad_accum(w)
+            cache.release(w._rs_ticket)
+        self._release_wgrad_scratch(ready_event=done)
 
     def _release_wgrad_scratch(
         self, attrs=("_wgrad_input_bufs", "_rs_a2a_bufs"), stream=None, ready_event=None
@@ -3689,9 +3795,12 @@ class GTPShardedParam(torch.nn.Parameter):
         # sync event preserves the wgrad-GEMM writer edge the bare stream context drops; held on
         # self so the event pool can't recycle it between capture and replay. Mirrors the AG path.
         # SYNC RS: stay on caller — output ready on return.
+        rs_group = self._rs_comm_group()
+        if rs_group is not self.group:
+            _ENGAGED.add("separate_rs_communicator")
         if async_op:
             outer_stream = torch.cuda.current_stream()
-            rs_stream = get_rs_stream(self.chain_id, self.group)
+            rs_stream = self._get_rs_stream()
             if getattr(self, "_rs_outer_sync_event", None) is None:
                 self._rs_outer_sync_event = torch.cuda.Event()
             outer_sync_event = self._rs_outer_sync_event
@@ -3741,7 +3850,7 @@ class GTPShardedParam(torch.nn.Parameter):
             if len(wgrads) == 1:
                 nvtx_range_push(f"{nvtx_label}.gtp_rs")
                 out, handle = reduce_scatter_along_first_dim(
-                    wgrads[0], self.group, async_op=async_op, output=out_buffers[0]
+                    wgrads[0], rs_group, async_op=async_op, output=out_buffers[0]
                 )
                 nvtx_range_pop(f"{nvtx_label}.gtp_rs")
                 return [out], handle, release_bufs
@@ -3751,9 +3860,9 @@ class GTPShardedParam(torch.nn.Parameter):
             # reduce_scatter_tensor uses fast-path coalescing. Adding device coalescing
             # can replace its Work handle with an outer Work, retaining input tensors
             # after the returned handle is waited on.
-            with torch.distributed._coalescing_manager(group=self.group, async_ops=async_op) as cm:
+            with torch.distributed._coalescing_manager(group=rs_group, async_ops=async_op) as cm:
                 for out_buffer, tensor in zip(out_buffers, wgrads):
-                    out, _ = reduce_scatter_along_first_dim(tensor, self.group, output=out_buffer)
+                    out, _ = reduce_scatter_along_first_dim(tensor, rs_group, output=out_buffer)
                     outputs.append(out)
             nvtx_range_pop(f"{nvtx_label}.batched_gtp_rs")
 
@@ -3779,7 +3888,7 @@ class GTPShardedParam(torch.nn.Parameter):
 
                 # With symmetric memory registration, send the padded parent tensor of the
                 # logical view that get_wgrad_tensor handed the GEMM.
-                if uses_gtp_symm_pool(weight.group, collective="rs"):
+                if uses_gtp_symm_pool(weight._rs_comm_group(), collective="rs"):
                     symm_slot = weight._wgrad_symm_slot
                     weight._wgrad_symm_slot = None
                     if symm_slot is None:
@@ -3851,7 +3960,9 @@ class GTPShardedParam(torch.nn.Parameter):
         # more than one backward. The previous reduce-scatter may still be running: starting
         # another would reuse this weight's ticket, i.e. the same output buffer, and overwrite
         # the one handle we track -- discarding that gradient with no error. Finish it first.
-        if GTP_CONFIG.async_reduction and self._wgrad_rs_handle is not None:
+        if GTP_CONFIG.async_reduction and (
+            self._wgrad_rs_handle is not None or self._rs_fold_done is not None
+        ):
             self._wait_reduce_scatter(finalize_grad=True)
             # Accounted for here, so the cascade below must not skip the next one.
             self._already_finalized = False
@@ -3878,6 +3989,10 @@ class GTPShardedParam(torch.nn.Parameter):
             self._wgrad_rs_handle = GTPShardHandle(rs_handle, weights, reduce_scatter=True)
             # Cannot recycle yet: the async RS is still reading these on rs_stream.
             self._wgrad_input_bufs = release_bufs
+            if self._rs_comm_group() is not self.group:
+                # Own communicator: fold at completion on the RS stream; the host side stays
+                # one RS later (_complete_rs_fold), where the cascade folds on the compute stream.
+                self._fold_on_rs_stream()
             ret = tuple([None] * len(wgrads)) if batched else None
         else:
             # Sync reduce-scatter — reached as the natural chain-head case; the RS is
@@ -3921,7 +4036,13 @@ class GTPShardedParam(torch.nn.Parameter):
 
     def _fold_finished_reduce_scatter(self) -> None:
         """Fold this weight's async reduce-scatter into main_grad on the current stream, after
-        waiting for it there, and fire grad-ready. Shared by the cascade and the late folds."""
+        waiting for it there, and fire grad-ready. Shared by the cascade and the late folds.
+
+        A reduce-scatter already folded on its RS stream (_fold_on_rs_stream) only completes its
+        host side here: no stream waits."""
+        if self._rs_fold_done is not None:
+            self._complete_rs_fold()
+            return
         if not self._wait_reduce_scatter():
             return  # not reduce-scattered yet, or something already finalized it
         if getattr(self, "_already_finalized", False):

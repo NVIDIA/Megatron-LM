@@ -81,7 +81,10 @@ def _flag_warnings(caplog, name):
 
 def _enable(monkeypatch, name):
     """Turn on the GTP option ``name`` as training would."""
-    monkeypatch.setattr(gtp.GTP_CONFIG, name, True)
+    if name == "separate_rs_communicator":
+        monkeypatch.setattr(gtp, "_GTP_RS_GROUPS", {"dense": object()})
+    else:
+        monkeypatch.setattr(gtp.GTP_CONFIG, name, True)
 
 
 def test_fold_kernel_without_sm100_warns_and_folds_with_aten(monkeypatch, caplog):
@@ -122,7 +125,9 @@ def test_fold_kernel_folds_what_it_takes_and_warns_once_for_the_rest(monkeypatch
     assert len(_flag_warnings(caplog, "fused_wgrad_fold")) == 1
 
 
-@pytest.mark.parametrize("name", ["copy_first_wgrad_fold", "late_chain_head_fold"])
+@pytest.mark.parametrize(
+    "name", ["copy_first_wgrad_fold", "late_chain_head_fold", "separate_rs_communicator"]
+)
 def test_an_option_a_step_did_not_use_warns_once(monkeypatch, caplog, name):
     """The GTP fence warns, once per process, about an option that is on but that a step's
     backward used nowhere; a step that used it stays quiet."""

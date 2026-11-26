@@ -693,6 +693,81 @@ class TestSymmBackwardNumerics:
 
 
 # ---------------------------------------------------------------------------
+# Reduce-scatter twin: the cascade on its own communicator folds on the RS stream (world 4)
+# ---------------------------------------------------------------------------
+
+
+def _worker_rs_twin_cascade(rank, world_size, port):
+    dtype = torch.bfloat16
+    group = dist.new_group(list(range(world_size)))
+    twin = dist.new_group(list(range(world_size)))
+    inp = torch.randn(16, 64, dtype=dtype, device="cuda")
+    gout = torch.randn(16, 64, dtype=dtype, device="cuda")
+    dist.broadcast(inp, src=0)
+    dist.broadcast(gout, src=0)
+
+    saved_pred = gtp_module.uses_gtp_symm_pool
+    saved_symm_pred = gtp_symm.uses_gtp_symm_pool
+    pred = lambda g, collective: g is group or g is twin  # noqa: E731
+    grads = {}
+    try:
+        gtp_module.uses_gtp_symm_pool = pred
+        gtp_symm.uses_gtp_symm_pool = pred
+        for use_twin in (False, True):
+            gtp_module.reset_gtp_state()
+            gtp_module._GTP_RS_GROUPS.clear()
+            if use_twin:
+                gtp_module.register_gtp_rs_group(group, twin)
+            torch.manual_seed(0)
+            # Two chained layers: backward reduce-scatters l1 async (a cascade member) and
+            # l0 sync (the chain head), whose drain completes l1's fold.
+            l0 = _make_gtp_linear(64, 64, group, dtype)
+            l1 = _make_gtp_linear(64, 64, group, dtype)
+            for w in (l0.weight, l1.weight):
+                w.main_grad = torch.zeros(w.shape, dtype=dtype, device="cuda")
+            x = inp.clone().requires_grad_(True)
+            l1(l0(x, is_first_microbatch=True), is_first_microbatch=True).backward(gout)
+            w1 = l1.weight
+            assert w1.prev_w is l0.weight
+            assert w1._rs_fold_done is None and w1._wgrad_rs_handle is None
+            assert (getattr(w1, "_gtp_main_grad_ready_event", None) is not None) == use_twin
+            assert (w1._rs_comm_group() is twin) == use_twin
+            torch.cuda.synchronize()
+            grads[use_twin] = [l0.weight.main_grad.clone(), w1.main_grad.clone()]
+    finally:
+        gtp_module.uses_gtp_symm_pool = saved_pred
+        gtp_symm.uses_gtp_symm_pool = saved_symm_pred
+        gtp_module._GTP_RS_GROUPS.clear()
+        deregister_and_clear_gtp_symm_pools()
+
+    # Same arithmetic on another communicator and stream: bitwise the same main_grads.
+    for twin_grad, plain_grad in zip(grads[True], grads[False]):
+        torch.testing.assert_close(twin_grad, plain_grad, atol=0.0, rtol=0.0)
+
+
+def _worker_create_rs_group(rank, world_size, port):
+    pairs = [dist.new_group([0, 1]), dist.new_group([2, 3])]
+    group = pairs[rank // 2]
+    twin = gtp_module.create_gtp_rs_group(group)
+    assert twin is not group
+    assert dist.get_process_group_ranks(twin) == dist.get_process_group_ranks(group)
+    probe = torch.ones(1, device="cuda")
+    dist.all_reduce(probe, group=twin)
+    assert probe.item() == 2.0
+    assert gtp_module.create_gtp_rs_group(None) is None
+
+
+class TestRsTwinCascade:
+    def test_twin_cascade_main_grad_matches_plain(self):
+        _requires_multi_gpu(4)
+        _run_distributed(_worker_rs_twin_cascade, 4)
+
+    def test_create_rs_group_mirrors_each_group(self):
+        _requires_multi_gpu(4)
+        _run_distributed(_worker_create_rs_group, 4)
+
+
+# ---------------------------------------------------------------------------
 # Real pool registration + collective on pool memory (world 4)
 # ---------------------------------------------------------------------------
 

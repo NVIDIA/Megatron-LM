@@ -2994,6 +2994,11 @@ def _add_distributed_args(parser):
                        default=False, help='If set, use a reduce-scatter implementation which sends lower-precision '
                        'values over the wire (using an all-to-all to keep total communication overhead in line '
                        'with the standard ring implementation) but performs accumulation locally in FP32.')
+    group.add_argument('--ddp-reduce-scatter-with-fp32-accumulation-on-comm-stream',
+                       action='store_true', default=False,
+                       help='With --ddp-reduce-scatter-with-fp32-accumulation and --overlap-grad-reduce, '
+                       'run each bucket\'s FP32 sum on a reduction stream right after its all-to-all, '
+                       'so waiting on the reduce-scatter is an event wait on the caller\'s stream.')
     group.add_argument('--gtp-remat-reduce-scatter-with-fp32-accumulation', action='store_true',
                        default=False, help='Same trade as --ddp-reduce-scatter-with-fp32-accumulation, but for '
                        'the wgrad reduce-scatter GTP weight-remat performs over the gtp_remat axis: send '
