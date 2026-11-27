@@ -1872,6 +1872,17 @@ class TransformerConfig(ModelParallelConfig):
     """When moe_paged_stash is True and > 0: offload this fraction of avg_num_tokens to pinned
     memory; rest goes to GPU stash. 0.0 = all to stash. Must be <= moe_expert_rank_capacity_factor."""
 
+    paged_stash_stash_first: bool = True
+    """Submit the current stash before prefetching the next restore when both are ready."""
+
+    paged_stash_max_inflight_stashes: int = 0
+    """Maximum number of stash batches left unjoined at a forward or backward group entry.
+    Zero joins every outstanding stash at the next group boundary."""
+
+    paged_stash_restore_lookahead: int = 1
+    """Number of upcoming scheduled pipeline groups to scan for eligible backward restores.
+    Both forward and backward groups count. Zero restores at the matching backward entry."""
+
     fine_grained_offloading_max_inflight_offloads: Optional[int] = None
     """Per fine-grained offloading group name, max number of inflight offloads for that name not
     yet joined on the main stream (wait_event on D2H). The same cap applies to every name (e.g.,
@@ -3658,6 +3669,18 @@ class TransformerConfig(ModelParallelConfig):
                 f"Invalid choices for gtp_remat_opt_in_modules: {invalid}. "
                 f"Allowed modules are: {_allowed_gtp_remat_opt_in_modules}"
             )
+
+        if (
+            type(self.paged_stash_max_inflight_stashes) is not int
+            or self.paged_stash_max_inflight_stashes < 0
+        ):
+            raise ValueError("paged_stash_max_inflight_stashes must be a non-negative integer.")
+
+        if (
+            type(self.paged_stash_restore_lookahead) is not int
+            or self.paged_stash_restore_lookahead < 0
+        ):
+            raise ValueError("paged_stash_restore_lookahead must be a non-negative integer.")
 
         if self.moe_paged_stash:
             if self.cpu_offloading:
