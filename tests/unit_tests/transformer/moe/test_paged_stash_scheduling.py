@@ -1,0 +1,210 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+import os
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.moe import paged_stash
+
+
+def _config(**kwargs):
+    return TransformerConfig(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        **kwargs,
+    )
+
+
+def test_paged_stash_scheduling_defaults():
+    cfg = _config()
+    assert cfg.paged_stash_offload_factor == 0
+    assert cfg.paged_stash_stash_first is True
+    assert cfg.paged_stash_max_inflight_stashes == 0
+    assert cfg.paged_stash_restore_lookahead == 1
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("paged_stash_restore_lookahead", -1),
+        ("paged_stash_restore_lookahead", False),
+        ("paged_stash_max_inflight_stashes", -1),
+        ("paged_stash_max_inflight_stashes", 1.5),
+    ],
+)
+def test_paged_stash_schedule_requires_nonnegative_integer(field, value):
+    with pytest.raises(ValueError, match=field):
+        _config(**{field: value})
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("offload_factor", [0.0, 0.5])
+@pytest.mark.parametrize(
+    "stash_first,limit,lookahead",
+    [(True, 0, 1), (False, 1, 1), (True, 0, 0), (False, 1, 2)],
+)
+def test_paged_stash_round_trip_across_graph_replays(
+    monkeypatch, offload_factor, stash_first, limit, lookahead
+):
+    """Drive the real per-group hooks and compare saved FP8 data before and after replay."""
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    scale = paged_stash.SCALE_INV_BLOCK_SIZE
+    page_size, max_tokens, average_tokens = 1024, 4096, 1024
+    geometry = ((torch.float8_e4m3fn, 1, 128), (torch.float8_e8m0fnu, scale, 16))
+    # Covers forward-to-backward transitions, adjacent backward groups, and a kept
+    # activation (group 2 immediately goes backward without a stash or restore).
+    schedule = (
+        (True, 0),
+        (True, 1),
+        (False, 0),
+        (True, 2),
+        (False, 2),
+        (False, 1),
+        (True, 3),
+        (True, 4),
+        (False, 3),
+        (False, 4),
+    )
+    inputs = [
+        [
+            torch.empty((max_tokens // divisor, width), dtype=torch.uint8, device="cuda")
+            for _, divisor, width in geometry
+        ]
+        for _ in range(5)
+    ]
+    outputs = [[torch.empty_like(t) for t in group] for group in inputs]
+    tokens = [torch.empty(1, dtype=torch.int64, device="cuda") for _ in inputs]
+    # Reserve full pages for each live group even for the short scale metadata.
+    cfg = _config(
+        num_moe_experts=2,
+        moe_grouped_gemm=True,
+        moe_paged_stash=True,
+        moe_token_dispatcher_type="flex",
+        moe_flex_dispatcher_backend="hybridep",
+        moe_expert_rank_capacity_factor=4.0,
+        use_transformer_engine_op_fuser=True,
+        moe_paged_stash_page_size=page_size,
+        moe_paged_stash_buffer_size_factor_cuda=64.0,
+        moe_paged_stash_buffer_size_factor_cpu=0.0,
+        paged_stash_offload_factor=offload_factor,
+        paged_stash_stash_first=stash_first,
+        paged_stash_max_inflight_stashes=limit,
+        paged_stash_restore_lookahead=lookahead,
+    )
+    manager = paged_stash.PagedStashManager()
+    monkeypatch.setattr(paged_stash.PagedStashManager, "STASH_MGR", manager)
+    manager.device = torch.device("cuda", torch.cuda.current_device())
+    cue = torch.zeros(1, device="cuda")
+    generator = torch.Generator(device="cuda").manual_seed(1979)
+    submissions, pending_restores, stash_at_boundary = [], [], []
+    stash_batch = manager.stash_paged_tensors
+    restore_batch = manager.reload_paged_tensors
+
+    def observe_stash(batch):
+        submissions.append((index, "stash", batch))
+        stash_batch(batch)
+
+    def observe_restore(batch):
+        restore_batch(batch)
+        submissions.append((index, "restore", batch))
+        pending_restores.append(len(manager._pending_reloads))
+
+    monkeypatch.setattr(manager, "stash_paged_tensors", observe_stash)
+    monkeypatch.setattr(manager, "reload_paged_tensors", observe_restore)
+
+    def run():
+        nonlocal index
+        submissions.clear()
+        pending_restores.clear()
+        stash_at_boundary.clear()
+        paged_stash.paged_stash_reset(config=cfg)
+        paged_stash.paged_stash_init_chunk_handler(1, 0)
+        saved = {}
+        for index, (forward, group) in enumerate(schedule):
+            if forward:
+                manager.current_layer[0] = group + 1
+                before, after = SimpleNamespace(), SimpleNamespace()
+                paged_stash.PipelinePreScheduleFunction.forward(before, cue, manager)
+                stash_at_boundary.append(len(manager.paged_tensors_stash_in_progress))
+                paged_stash.get_paged_stash_context(
+                    max_num_tokens=max_tokens,
+                    num_tokens_tensor=tokens[group],
+                    avg_num_tokens=average_tokens,
+                    paged_stash_offload_factor=cfg.paged_stash_offload_factor,
+                )
+                states = []
+                for data, (dtype, divisor, _) in zip(inputs[group], geometry):
+                    source = data.clone().view(dtype)
+                    source.grouped_tensor_scale_inv = divisor != 1
+                    state = manager.on_save_for_backward(source)
+                    assert state.offload_tokens == int(offload_factor * (average_tokens // divisor))
+                    if offload_factor:
+                        assert state._pinned_offload_buffer.is_pinned()
+                    else:
+                        assert state._pinned_offload_buffer is None
+                    states.append(state)
+                    del source
+                saved[group] = before, after, states
+                paged_stash.PipelinePostScheduleFunction.forward(after, cue, manager)
+            else:
+                before, after, states = saved.pop(group)
+                paged_stash.PipelinePostScheduleFunction.backward(after, cue)
+                stash_at_boundary.append(len(manager.paged_tensors_stash_in_progress))
+                for dst, state in zip(outputs[group], states):
+                    dst.copy_(manager.on_get_saved_tensor(state).view(torch.uint8))
+                paged_stash.PipelinePreScheduleFunction.backward(before, cue)
+        assert not saved
+
+    def prepare(counts):
+        for count, token_count, tensors in zip(counts, tokens, inputs):
+            token_count.fill_(count)
+            for tensor in tensors:
+                tensor.random_(0, 256, generator=generator)
+
+    def check_bytes(counts):
+        torch.cuda.synchronize()
+        for count, expected, actual in zip(counts, inputs, outputs):
+            for src, dst, (_, divisor, _) in zip(expected, actual, geometry):
+                rows = count // divisor
+                assert torch.equal(src[:rows], dst[:rows])
+
+    index = 0
+    # Recording uses full tensors; eager and replay exercise both sides of the split.
+    counts = [max_tokens] * len(inputs)
+    prepare(counts)
+    run()
+    check_bytes(counts)
+    counts = [0, 511, 512, 513, 1537]
+    prepare(counts)
+    run()
+    check_bytes(counts)
+    assert (manager.offload_stream is not None) == bool(offload_factor)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    assert max(stash_at_boundary) == limit
+    assert max(pending_restores) == max(1, lookahead)
+    assert len(submissions) == 8
+    boundary = [action for at, action, _ in submissions if at == 1]
+    if lookahead == 0:
+        assert [at for at, action, _ in submissions if action == "restore"] == [2, 5, 8, 9]
+    elif lookahead == 1:
+        assert boundary == (["stash", "restore"] if stash_first else ["restore", "stash"])
+    else:
+        # Prefetch from group 0's forward across the intervening group 1.
+        first_batch = manager.get_schedule_layer(1, 1, 1)
+        assert (0, "restore", first_batch) in submissions
+
+    for counts in ([4096, 512, 511, 0, 768], [1, 4096, 1536, 2049, 511]):
+        prepare(counts)
+        graph.replay()
+        check_bytes(counts)
+        assert not paged_stash.check_paged_stash_overflow().item()
+        assert not paged_stash.check_paged_stash_host_spill().item()

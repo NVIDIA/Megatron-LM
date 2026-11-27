@@ -20,6 +20,8 @@ def _manager(allocate):
         vp_size=1,
         paged_tensors_to_stash=[],
         paged_tensors_stash_in_progress=[],
+        paged_tensors_to_reload={},
+        _pending_reloads={},
     )
 
     def allocate_buffers(**kwargs):
@@ -27,6 +29,9 @@ def _manager(allocate):
         manager.stash_buffers = {}
 
     manager.allocate_stash_buffers = allocate_buffers
+    manager.assert_copy_schedule_drained = lambda: PagedStashManager.assert_copy_schedule_drained(
+        manager
+    )
     return manager
 
 

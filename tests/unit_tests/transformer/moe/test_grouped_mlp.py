@@ -474,7 +474,11 @@ def test_non_fused_forward_wraps_compute_in_paged_stash_scope(monkeypatch):
 
     module = TEGroupedMLP.__new__(TEGroupedMLP)
     module.config = SimpleNamespace(
-        fp8=False, fp4=False, moe_paged_stash=True, moe_expert_rank_capacity_factor=1.5
+        fp8=False,
+        fp4=False,
+        moe_paged_stash=True,
+        moe_expert_rank_capacity_factor=1.5,
+        paged_stash_offload_factor=0.5,
     )
     module._with_fused_impl = False
     module._use_grouped_tensor = True
@@ -491,6 +495,7 @@ def test_non_fused_forward_wraps_compute_in_paged_stash_scope(monkeypatch):
         assert kwargs["max_num_tokens"] == 2
         torch.testing.assert_close(kwargs["num_tokens_tensor"], torch.tensor(2))
         assert kwargs["avg_num_tokens"] == 1
+        assert kwargs["paged_stash_offload_factor"] == 0.5
         return FakeStashContext()
 
     def group_commit(output, *, name):
