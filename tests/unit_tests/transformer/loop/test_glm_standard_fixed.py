@@ -65,7 +65,8 @@ def test_two_document_standard_dcp_full_graph(monkeypatch):
 
 
 @pytest.mark.parametrize("recompute_gate", [False, True])
-def test_shared_source_and_gate_vjp_with_distinct_visit_groups(recompute_gate):
+@pytest.mark.parametrize("offload_inputs", [False, True])
+def test_shared_source_and_gate_vjp_with_distinct_visit_groups(recompute_gate, offload_inputs):
     torch.manual_seed(137)
     model = _Stack(2, "eager", "gated_residual").double()
     reference = deepcopy(model)
@@ -75,6 +76,7 @@ def test_shared_source_and_gate_vjp_with_distinct_visit_groups(recompute_gate):
     config.recompute_granularity = "full"
     config.recompute_num_layers = 8
     config.loop_ring_recompute_group_sizes = [8, 1, 2, 4]
+    config.loop_offload_checkpoint_inputs = offload_inputs
     config.loop_recompute_ring_gates = recompute_gate
     trace = defaultdict(list)
     run_range = model._run_range

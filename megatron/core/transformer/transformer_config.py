@@ -237,6 +237,9 @@ class TransformerConfig(ModelParallelConfig):
     coda, in blocks of the same stride. The MTP depths and the output layer keep their
     activations."""
 
+    loop_offload_checkpoint_inputs: bool = False
+    """Keep the inputs of eager hybrid loop block checkpoints in host memory until replay."""
+
     loop_token_execution: Literal["masked", "compact"] = "compact"
     loop_router_balance_coeff: float = 0.01
     loop_router_z_loss_coeff: float = 0.001
@@ -3493,6 +3496,17 @@ class TransformerConfig(ModelParallelConfig):
             )
         elif self.loop_carrier != "injection" or self.loop_attn_res_blocks_per_round != 1:
             raise ValueError("loop_carrier / loop_attn_res_blocks_per_round require a hybrid loop")
+        if self.loop_offload_checkpoint_inputs:
+            from megatron.core.transformer.loop.guards import fixed_glm_loop
+
+            block_recompute = self.loop_recompute and self.loop_recompute_block_stride is not None
+            full_recompute = self.recompute_granularity == "full" and fixed_glm_loop(self)
+            if not hybrid_loop_roles or not (block_recompute or full_recompute):
+                raise ValueError(
+                    "loop_offload_checkpoint_inputs requires hybrid loop block checkpoints"
+                )
+            if self.cuda_graph_impl != "none" or self.enable_cuda_graph or self.external_cuda_graph:
+                raise ValueError("loop_offload_checkpoint_inputs requires eager execution")
         if (self.loop_recompute_block_stride is not None or self.loop_recompute_edges) and not (
             self.loop_architecture != "none" and hybrid_loop_roles
         ):

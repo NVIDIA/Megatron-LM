@@ -1271,7 +1271,17 @@ class LoopHybridStack(HybridStack):
             # A peer may replay an owner-only block while we replay a real one. Both
             # sides must reach the last MoK collective before either starts backward.
             online = getattr(self.config, "loop_exit_criterion", None) == "online"
-            with set_checkpoint_early_stop(False) if ends_in_layer or online else nullcontext():
+            # The outer hook sees the non-reentrant checkpoint's saved inputs. PyTorch
+            # installs its own inner hook for tensors recreated by the block's replay.
+            input_storage = (
+                torch.autograd.graph.save_on_cpu(pin_memory=x.is_cuda)
+                if getattr(self.config, "loop_offload_checkpoint_inputs", False)
+                else nullcontext()
+            )
+            with (
+                input_storage,
+                set_checkpoint_early_stop(False) if ends_in_layer or online else nullcontext(),
+            ):
                 x = checkpoint(
                     block,
                     *inputs,

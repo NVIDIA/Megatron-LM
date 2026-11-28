@@ -597,6 +597,14 @@ def test_blocks_keep_only_their_inputs(request, mhc, stride):
     assert sum(none["in_loop"].values()) > sum(round_mode["in_loop"].values())
 
 
+def test_offloaded_block_inputs_preserve_gradients():
+    local = _stack((2, True))
+    offloaded = _stack((2, True), loop_offload_checkpoint_inputs=True)
+    offloaded.load_state_dict(local.state_dict())
+    x, upstream = _inputs()
+    _assert_bitwise(_run(offloaded, x, upstream), _run(local, x, upstream), "host block inputs")
+
+
 def test_block_replays_run_their_last_sublayer_to_the_end():
     """A block that ends inside a layer is checkpointed with early stop off: its replay runs
     the block's last sublayer to its end (the sublayer's forward hook fires in every replay),
