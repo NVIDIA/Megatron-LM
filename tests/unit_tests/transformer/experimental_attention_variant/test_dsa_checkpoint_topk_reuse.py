@@ -194,7 +194,9 @@ def _make_inputs(config: MLATransformerConfig, *, tp_rank: int, cp_rank: int, cp
     }
 
 
-def _checkpointed_step(attention: DSAttention, inputs: dict, grad_output_seed: int):
+def _checkpointed_step(
+    attention: DSAttention, inputs: dict, grad_output_seed: int, *, inspect_forward=None
+):
     """One full-recompute forward/backward of the layer; returns output, loss and grads."""
     DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
     attention.zero_grad(set_to_none=True)
@@ -217,17 +219,24 @@ def _checkpointed_step(attention: DSAttention, inputs: dict, grad_output_seed: i
             up_v_weight=up_v_weight,
         )
 
-    wrapped = _checkpoint_function(layer, packed_seq_params, None, attention.config)
-    output = tensor_parallel.checkpoint(
-        wrapped,
-        False,
-        leaves["query"],
-        leaves["key"],
-        inputs["x"],
-        inputs["qr"],
-        leaves["up_v_weight"],
-        None,
+    layer_args = (
+        leaves["query"], leaves["key"], inputs["x"], inputs["qr"], leaves["up_v_weight"], None
     )
+    if inspect_forward is None:
+        wrapped = _checkpoint_function(layer, packed_seq_params, None, attention.config)
+        output = tensor_parallel.checkpoint(wrapped, False, *layer_args)
+    else:
+        from torch.utils.checkpoint import checkpoint
+
+        owner = object()
+
+        def contexts():
+            scope = dsa_module.dsa_nonreentrant_checkpoint_scope
+            return scope(owner, replay=False), scope(owner, replay=True)
+
+        output = checkpoint(layer, *layer_args, use_reentrant=False, context_fn=contexts)
+        carrier = dsa_module.get_dsa_index_sharing_payload(packed_seq_params, None, attention.config)
+        inspect_forward(carrier)
     generator = torch.Generator(device="cuda")
     generator.manual_seed(grad_output_seed)
     grad_output = torch.randn(output.shape, device="cuda", dtype=output.dtype, generator=generator)
@@ -238,6 +247,74 @@ def _checkpointed_step(attention: DSAttention, inputs: dict, grad_output_seed: i
         assert parameter.grad is not None, f"indexer {name} has no gradient"
         grads[f"indexer.{name}"] = parameter.grad.detach().clone()
     return output.detach(), loss, grads
+
+
+def test_pageable_checkpoint_scores_preserve_sparse_loss_and_gradients(monkeypatch):
+    """The carrier releases the selected CUDA storage before replay and preserves its bits."""
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    _skip_if_cudnn_dsa_unavailable(1)
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
+    try:
+        model_parallel_cuda_manual_seed(1234)
+        torch.manual_seed(1234)
+        DSAIndexerLossAutoScaler.set_loss_scale(torch.ones((), device="cuda"))
+        groups = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
+        config = _make_config(tp=1, cp=1, deterministic=True)
+        config.dsa_indexer_reuse_checkpoint_topk = True
+        attention = _make_attention(config, groups)
+        inputs = _make_inputs(config, tp_rank=0, cp_rank=0, cp=1)
+        score_refs = []
+        selected = []
+        loss_inputs = []
+        select = dsa_kernels.run_fused_qk_topk_with_scores
+        compute_loss = dsa_kernels.run_sparse_indexer_loss_from_topk
+
+        def observe_selection(*args, **kwargs):
+            result = select(*args, **kwargs)
+            score = result[2]
+            score_refs.append(StorageWeakRef(score.untyped_storage()))
+            selected.append(score.detach().cpu())
+            return result
+
+        def observe_loss(*args, **kwargs):
+            scores = kwargs["topk_scores"]
+            assert scores.is_cuda
+            loss_inputs.append(scores.detach().cpu())
+            return compute_loss(*args, **kwargs)
+
+        monkeypatch.setattr(dsa_kernels, "run_fused_qk_topk_with_scores", observe_selection)
+        monkeypatch.setattr(dsa_kernels, "run_sparse_indexer_loss_from_topk", observe_loss)
+        steps = []
+        for offload in (False, True):
+            config.dsa_indexer_offload_checkpoint_topk_scores = offload
+            score_refs.clear()
+            selected.clear()
+            loss_inputs.clear()
+
+            def inspect(carrier):
+                saved = carrier.topk_scores_by_layer[attention.layer_number]
+                assert saved.device.type == ("cpu" if offload else "cuda")
+                assert saved.dtype == torch.float32
+                assert not saved.is_pinned()
+                assert len(selected) == 1 and len(loss_inputs) == 1
+                assert torch.equal(saved.cpu(), selected[0])
+                assert score_refs[0].expired() == offload
+                assert carrier.topk_by_layer[attention.layer_number].is_cuda
+                assert carrier.topk_length_by_layer[attention.layer_number].is_cuda
+
+            steps.append(_checkpointed_step(attention, inputs, 7, inspect_forward=inspect))
+            assert len(selected) == 1 and len(loss_inputs) == 2
+            assert all(torch.equal(scores, selected[0]) for scores in loss_inputs)
+        (out_a, loss_a, grad_a), (out_b, loss_b, grad_b) = steps
+        torch.testing.assert_close(out_a, out_b, rtol=0, atol=0)
+        torch.testing.assert_close(loss_a, loss_b, rtol=0, atol=0)
+        assert grad_a.keys() == grad_b.keys()
+        for key, grad in grad_a.items():
+            torch.testing.assert_close(grad, grad_b[key], rtol=0, atol=0, msg=key)
+    finally:
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+        Utils.destroy_model_parallel()
 
 
 @pytest.fixture

@@ -842,6 +842,12 @@ class TransformerConfig(ModelParallelConfig):
     'custom' or ``fp4_recipe`` 'custom'. Has no effect without full or ``core_attn``
     recompute."""
 
+    dsa_indexer_offload_checkpoint_topk_scores: bool = False
+    """Store selected FP32 indexer scores on pageable CPU memory between an eager
+    checkpoint's first call and its replay. Replay copies the scores back for the sparse
+    indexer loss. The sparse KV, selected indices and their lengths stay on their
+    original devices. Requires trained indexers and dsa_indexer_reuse_checkpoint_topk."""
+
     dsa_indexer_skip_masked_score_fill: bool = True
     """Whether the cuDNN packed-THD DSA indexer scorer may skip its ``-inf`` score prefill.
 
@@ -3503,6 +3509,17 @@ class TransformerConfig(ModelParallelConfig):
             )
         elif self.loop_carrier != "injection" or self.loop_attn_res_blocks_per_round != 1:
             raise ValueError("loop_carrier / loop_attn_res_blocks_per_round require a hybrid loop")
+        if self.dsa_indexer_offload_checkpoint_topk_scores:
+            if (
+                not self.dsa_indexer_reuse_checkpoint_topk
+                or (self.dsa_indexer_loss_coeff or 0) <= 0
+            ):
+                raise ValueError(
+                    "dsa_indexer_offload_checkpoint_topk_scores requires checkpoint top-k reuse "
+                    "and a positive indexer loss coefficient"
+                )
+            if self.cuda_graph_impl != "none":
+                raise ValueError("DSA checkpoint score CPU transfers require cuda_graph_impl='none'")
         if self.loop_checkpoint_input_memory == "pageable" and not self.loop_offload_checkpoint_inputs:
             raise ValueError("pageable loop checkpoint inputs require loop_offload_checkpoint_inputs")
         if self.loop_offload_checkpoint_inputs:

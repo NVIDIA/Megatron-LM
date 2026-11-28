@@ -3997,12 +3997,14 @@ class _DSAIndexSharingPayload:
 
     ``topk_scores_by_layer`` holds the indexer scores aligned slot-for-slot with
     ``topk_by_layer`` and ``topk_key_len_by_layer`` the key length they were selected
-    from. Both are written only by the no-grad first call of a checkpointed computing
+    from. The first call writes both for each checkpointed computing
     layer under ``dsa_indexer_reuse_checkpoint_topk``, together with the indices, so the
     replay can compute the sparse indexer loss without rerunning the dense indexer. With
     ``dsa_indexer_precision='mxfp8'`` the scores are the selected keys' log-probabilities
     over the selection, recomputed in FP32 from the BF16 indexer inputs, which the loss's
-    per-row softmax consumes exactly like logits. Any other publication of a layer's
+    per-row softmax consumes exactly like logits. With score offload the payload keeps a
+    pageable CPU copy. Only a source-layer checkpoint replay restores it for the loss.
+    Any other publication of a layer's
     indices drops its score entries. Without the indexer loss (a frozen indexer) that replay
     stores and needs no scores: it reuses the layer's own ``topk_by_layer``,
     ``topk_length_by_layer`` and ``topk_rows_nonempty_by_layer`` entries.
@@ -6294,10 +6296,13 @@ class DSAttention(MegatronModule):
                             f"{stashed_key_len} and rows {tuple(stashed_indices.shape[:2])}, "
                             f"replay key length {skv} and rows {(b, sq)}."
                         )
+                    # The payload retains its CPU copy even when replay publishes the indices
+                    # again. Only this loss invocation needs device-resident scores.
+                    loss_scores = stashed_scores.to(device=q.device)
                     stashed_loss = None
                     if defer_sparse_loss:
                         # The stored selection's loss runs after the sparse attention.
-                        deferred_loss_topk_scores = stashed_scores
+                        deferred_loss_topk_scores = loss_scores
                     else:
                         stashed_loss = dsa_kernels.run_sparse_indexer_loss_from_topk(
                             self.config,
@@ -6306,7 +6311,7 @@ class DSAttention(MegatronModule):
                             weights,
                             topk_indices=stashed_indices,
                             topk_length=stashed_length,
-                            topk_scores=stashed_scores,
+                            topk_scores=loss_scores,
                             query=query.detach(),
                             key=key.detach(),
                             softmax_scale=self.softmax_scale,
@@ -6552,6 +6557,13 @@ class DSAttention(MegatronModule):
                 index_payload.topk_scores_by_layer.pop(own_key, None)
                 index_payload.topk_key_len_by_layer.pop(own_key, None)
             else:
+                if (
+                    self.config.dsa_indexer_offload_checkpoint_topk_scores
+                    and checkpoint_phase is CheckpointPhase.FIRST_FORWARD
+                ):
+                    # The sparse loss computes gradients for q/k/weights directly. Its
+                    # selected logits are values, so the checkpoint needs no grad edge here.
+                    topk_scores = topk_scores.detach().cpu()
                 index_payload.topk_scores_by_layer[own_key] = topk_scores
                 index_payload.topk_key_len_by_layer[own_key] = skv
             if not indexer_loss_on:
