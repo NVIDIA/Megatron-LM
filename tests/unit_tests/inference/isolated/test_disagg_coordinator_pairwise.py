@@ -248,7 +248,7 @@ async def _run_coordinator_handoff(
                     decode_client = InferenceClient(addresses["decode"])
                     clients = (prefill_client, decode_client)
                     for client in clients:
-                        client.start(connect_timeout_seconds=30)
+                        client.start()
 
                     prefill_result = await asyncio.wait_for(
                         prefill_client.add_request(

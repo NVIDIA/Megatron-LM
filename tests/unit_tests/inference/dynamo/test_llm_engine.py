@@ -158,7 +158,7 @@ async def test_start_uses_parent_event_socket_and_base_client(tmp_path):
         return 0
 
     process = SimpleNamespace(stdout=stdout, stderr=stderr, returncode=None, wait=wait_for_process)
-    client = SimpleNamespace(start=MagicMock())
+    client = SimpleNamespace(start=MagicMock(), wait_until_connected=AsyncMock())
     event_receiver = SimpleNamespace(start=MagicMock(return_value="tcp://127.0.0.1:5556"))
     engine._wait_for_readiness = AsyncMock(return_value=_endpoint().to_dict())
 
@@ -183,6 +183,7 @@ async def test_start_uses_parent_event_socket_and_base_client(tmp_path):
             prefix_caching_coordinator_policy=PrefixCachingCoordinatorPolicy.FIRST_PREFIX_BLOCK,
         )
         client.start.assert_called_once()
+        client.wait_until_connected.assert_awaited_once()
         receiver_class.assert_called_once_with(engine._on_engine_event, "127.0.0.1", bind_port=None)
         event_receiver.start.assert_called_once()
         assert engine_config.model == "/cache/model-metadata"
@@ -206,7 +207,7 @@ async def test_external_start_waits_without_launching_subprocess(tmp_path):
     config.nproc_per_node = None
     config.megatron_root = str(tmp_path / "not-mounted-in-parent")
     engine = MegatronLLMEngine(config)
-    client = SimpleNamespace(start=MagicMock())
+    client = SimpleNamespace(start=MagicMock(), wait_until_connected=AsyncMock())
     event_receiver = SimpleNamespace(start=MagicMock(return_value="tcp://node-0:5556"))
     engine._wait_for_readiness = AsyncMock(return_value=_endpoint().to_dict())
     create_subprocess = AsyncMock()

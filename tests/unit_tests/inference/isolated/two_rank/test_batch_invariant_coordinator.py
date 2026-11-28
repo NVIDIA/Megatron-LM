@@ -80,7 +80,7 @@ async def _shutdown(engine, client, address, comm, context, rank):
     await cleanup_engine(engine, client, timeout=30)
     if rank == 0:
         shutdown_client = InferenceClient(address)
-        shutdown_client.start(connect_timeout_seconds=10)
+        shutdown_client.start()
         shutdown_client.shutdown_coordinator()
         engine.inference_coordinator_process.join(timeout=10)
         shutdown_client.stop()
@@ -141,7 +141,7 @@ async def test_live_coordinator_batch_invariance_and_output_contracts():
                 )
                 frame_observer = _FrameObserver(client.socket)
                 client.socket = frame_observer
-                client.start(connect_timeout_seconds=10)
+                client.start()
             for index, (label, (synchronous, interval)) in enumerate(scenarios.items()):
                 if index:
                     # The previous EP scenario ends paused. A reset clears the prefix cache, so
@@ -407,7 +407,7 @@ async def test_live_routing_cold_history_and_media_epoch(scenarios):
                         block_size_tokens=engine.context.block_size_tokens,
                         prefix_caching_coordinator_policy=policy,
                     )
-                    client.start(connect_timeout_seconds=10)
+                    client.start()
                 for index, mode in enumerate(scenarios):
                     if index:
                         # A reset clears the vision cache and the generation epoch; the media

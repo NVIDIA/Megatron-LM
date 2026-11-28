@@ -704,6 +704,15 @@ def assert_state(eng, expected):
     ), f"STOPPED.is_set()={eng._state_events[EngineState.STOPPED].is_set()} for state={expected}"
 
 
+async def start_client(dp_addr, **kwargs):
+    """Start a client and wait out its handshake: the class's coordinator registers engines
+    as they connect and fails a request that reaches it before any has."""
+    client = InferenceClient(dp_addr, **kwargs)
+    client.start()
+    await client.wait_until_connected(10.0)
+    return client
+
+
 class TestCoordinator:
     """Test class for Data Parallel Inference Coordinator."""
 
@@ -747,8 +756,7 @@ class TestCoordinator:
         try:
             if rank == 0:
                 await asyncio.sleep(0)
-                client = InferenceClient(dp_addr)
-                client.start()
+                client = await start_client(dp_addr)
 
                 futures = [
                     client.add_request(prompt=prompt, sampling_params=params)
@@ -787,8 +795,7 @@ class TestCoordinator:
         try:
             if torch.distributed.get_rank() == 0:
                 await asyncio.sleep(0)
-                client = InferenceClient(dp_addr, deserialize=deserialize)
-                client.start()
+                client = await start_client(dp_addr, deserialize=deserialize)
                 futures = [
                     client.add_request(prompt=prompt, sampling_params=params)
                     for prompt, params in requests
@@ -837,8 +844,7 @@ class TestCoordinator:
             await asyncio.wait_for(test_case_communicator.all_reduce_max(1), timeout=30.0)
 
             if rank == 0:
-                client = InferenceClient(dp_addr)
-                client.start()
+                client = await start_client(dp_addr)
 
                 await asyncio.wait_for(engine.wait_until(EngineState.RUNNING), timeout=5.0)
                 assert_state(engine, EngineState.RUNNING)
@@ -1000,8 +1006,7 @@ class TestCoordinator:
             await asyncio.wait_for(test_case_communicator.all_reduce_max(1), timeout=30.0)
 
             if rank == 0:
-                client = InferenceClient(dp_addr)
-                client.start()
+                client = await start_client(dp_addr)
                 assert_state(engine, EngineState.SUSPENDED)
 
                 # The coordinator drops PAUSE while suspended, so this returns only because the
@@ -1036,7 +1041,7 @@ class TestCoordinator:
             if process is not None:
                 if dp_addr is not None:
                     shutdown_client = InferenceClient(dp_addr)
-                    shutdown_client.start(connect_timeout_seconds=10)
+                    shutdown_client.start()
                     shutdown_client.shutdown_coordinator()
                     process.join(timeout=10)
                     shutdown_client.stop()
@@ -1070,8 +1075,7 @@ class TestCoordinator:
         client = None
         try:
             if torch.distributed.get_rank() == 0:
-                client = InferenceClient(dp_addr)
-                client.start()
+                client = await start_client(dp_addr)
 
                 start_time = time.time()
                 for _ in range(num_iterations):

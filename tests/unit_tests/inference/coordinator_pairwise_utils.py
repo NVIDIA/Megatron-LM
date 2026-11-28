@@ -192,7 +192,7 @@ class RoutedModel:
             assert len(self.service.coordinator.identities_of_data_parallel_ranks) == self.dp_size
             for _ in range(self.dp_size):
                 client = InferenceClient(self.address)
-                client.start(connect_timeout_seconds=30)
+                client.start()
                 self.clients.append(client)
         await self.barrier()
 

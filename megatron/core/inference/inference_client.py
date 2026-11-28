@@ -9,6 +9,7 @@ from typing import List, Optional, Union
 import torch
 
 from megatron.core.inference.async_stream import AsyncStream
+from megatron.core.inference.async_zmq_endpoint import AsyncZmqEndpoint
 from megatron.core.inference.config import routes_on_prefix
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
@@ -17,16 +18,9 @@ from megatron.core.inference.inference_request import (
     split_multimodal_data,
 )
 from megatron.core.inference.sampling_params import SamplingParams
-from megatron.core.utils import get_asyncio_loop, trace_async_exceptions
+from megatron.core.utils import get_asyncio_loop
 
 from .headers import Headers
-
-try:
-    import zmq
-
-    HAVE_ZMQ = True
-except:
-    HAVE_ZMQ = False
 
 try:
     import msgpack
@@ -48,7 +42,7 @@ class InferenceRequestAborted(InferenceRequestError):
     """The local consumer cancelled; remote source-safety still requires an ACK."""
 
 
-class InferenceClient:
+class InferenceClient(AsyncZmqEndpoint):
     """
     An asynchronous client for communicating with an inference coordinator service.
 
@@ -57,20 +51,19 @@ class InferenceClient:
     submit inference requests, listen for completed results, and send control
     signals (e.g., pause, stop) to the inference engines.
 
-    The client operates by connecting a ZMQ DEALER socket to the inference
-    coordinator's ROUTER socket. Requests are sent with a unique ID, and an
-    `asyncio.Future` is created for each request. A background task listens for
-    replies from the coordinator, and when a reply is received, it resolves the
-    corresponding future with the result.
+    The client connects a ZMQ DEALER socket to the coordinator's ROUTER socket.
+    Requests are sent with a unique ID, and an `asyncio.Future` is created for
+    each request. A background task awaits replies and resolves the matching
+    future; neither a send nor that wait blocks the event loop.
 
     Attributes:
-        context (zmq.Context): The ZeroMQ context.
         socket (zmq.Socket): The ZMQ DEALER socket used for communication.
         completion_futures (dict[int, asyncio.Future]): A dictionary mapping
             request IDs to the asyncio Future objects that will hold the results.
         next_request_id (int): A counter for generating unique request IDs.
         listener_task (asyncio.Task): The background task that listens for
             completed requests.
+        connected (asyncio.Event): Set once the coordinator's CONNECT_ACK arrives.
     """
 
     def __init__(
@@ -96,22 +89,16 @@ class InferenceClient:
                 which decides whether anyone reads the hashes at all.
         """
         assert (
-            HAVE_ZMQ
-        ), "please install the pyzmq library to use InferenceClient - pip install pyzmq"
-        assert (
             HAVE_MSGPACK
         ), "please install the messagepack library to use InferenceClient - pip install msgpack"
-        self.context = zmq.Context()
-        socket = self.context.socket(zmq.DEALER)
-
-        # Prevent socket.send() from thread-blocking at >1000 concurrent requests
-        socket.setsockopt(zmq.SNDHWM, 0)
-        socket.setsockopt(zmq.RCVHWM, 0)
-
-        socket.connect(inference_coordinator_address)
+        # DEALER on a private context; the base sets SNDHWM/RCVHWM=0 so a send never
+        # waits at >1000 concurrent requests. Its listener hands every reply to `_handle_reply`.
+        super().__init__(
+            "DEALER", connect=inference_coordinator_address, on_message=self._handle_reply
+        )
 
         self._loop = None
-        self.socket = socket
+        self.connected = asyncio.Event()
         self.deserialize = deserialize
         self.completion_futures = {}
         self.request_submission_times = {}
@@ -124,8 +111,6 @@ class InferenceClient:
         self._pending_source_requests: set[int] = set()
         # Resolves when abort cleanup makes transferred state safe to reuse.
         self.abort_futures: dict[int, asyncio.Future] = {}
-        # Background socket receiver for request, stream, and abort replies.
-        self.listener_task: asyncio.Task | None = None
         self.block_size_tokens = block_size_tokens
         self.prefix_caching_coordinator_policy = prefix_caching_coordinator_policy
 
@@ -419,7 +404,7 @@ class InferenceClient:
         without that request_id ignore the message.
         """
         payload = [Headers.RELEASE_KV.value, int(request_id)]
-        self.socket.send(msgpack.packb(payload, use_bin_type=True))
+        self.send([msgpack.packb(payload, use_bin_type=True)])
 
     def abort_request(self, request_id: int) -> None:
         """Cancel an in-flight request, ending its stream with InferenceRequestAborted."""
@@ -456,7 +441,7 @@ class InferenceClient:
         abort_future = self.abort_futures.get(request_id)
         if stream is None and future is None and abort_future is None:
             # Already completed (or never submitted): _submit_request and
-            # _submit_stream register synchronously and _recv_task pops only
+            # _submit_stream register synchronously and _handle_reply pops only
             # immediately before delivering, so absence from both means the
             # reply has been consumed. No further ENGINE_REPLY will arrive to
             # prune aborted_request_ids, and the coordinator has already
@@ -470,7 +455,7 @@ class InferenceClient:
         self.request_submission_times.pop(request_id, None)
         self.aborted_request_ids.add(request_id)
         payload = [Headers.ABORT_REQUEST.value, request_id]
-        self.socket.send(msgpack.packb(payload, use_bin_type=True))
+        self.send([msgpack.packb(payload, use_bin_type=True)])
 
     def _new_abort_future(self, request_id: int) -> asyncio.Future:
         """Create a future for the request's source-safety acknowledgement."""
@@ -540,7 +525,7 @@ class InferenceClient:
     def _submit_request(self, frames: list, request_id: int) -> asyncio.Future:
         """Send a prepared request and register its completion future."""
         self._pending_source_requests.add(request_id)
-        self.socket.send_multipart(frames)
+        self.send(frames)
         assert request_id not in self.completion_futures
         future = asyncio.get_running_loop().create_future()
         self.completion_futures[request_id] = future
@@ -550,7 +535,7 @@ class InferenceClient:
     def _submit_stream(self, frames: list, request_id: int) -> AsyncStream[dict]:
         """Send a prepared streaming request and register its response stream."""
         self._pending_source_requests.add(request_id)
-        self.socket.send_multipart(frames)
+        self.send(frames)
         stream = AsyncStream(
             request_id, functools.partial(self.abort_request, request_id), loop=self._loop
         )
@@ -558,122 +543,94 @@ class InferenceClient:
         self.request_submission_times[request_id] = time.perf_counter()
         return stream
 
-    @trace_async_exceptions
-    async def _recv_task(self):
+    def _handle_reply(self, frames):
         """
-        Listens for completed inference requests from the coordinator.
+        Handles one message from the coordinator.
 
-        This coroutine runs in an infinite loop, continuously polling the socket
-        for data.
         When a request reply is received, it unpacks the message, finds the
         corresponding Future using the request ID, and sets the result.
-        Other control packets are handled appropriately.
-
-        This method is started as a background task by the `start()` method.
+        Streaming partials are forwarded to their stream.
         """
-        while True:
-            try:
-                # frames[0] is metadata; a reply body, when present, follows it.
-                frames = self.socket.recv_multipart(flags=zmq.NOBLOCK)
-                data = msgpack.unpackb(frames[0], raw=False)
-                header = Headers(data[0])
-                if header == Headers.ENGINE_REPLY:
-                    request_id = data[1]
-                    self._mark_source_safe(request_id)
-                    if request_id in self.aborted_request_ids:
-                        self.aborted_request_ids.discard(request_id)
-                        continue
-                    reply = msgpack.unpackb(frames[1], raw=False)
-                    submitted = self.request_submission_times.pop(request_id, None)
-                    if submitted is not None:
-                        reply['latency'] = time.perf_counter() - submitted
-                    # Streaming path: deliver final reply + sentinel and stop.
-                    if request_id in self.streams:
-                        stream = self.streams.pop(request_id)
-                        completed_request = (
-                            DynamicInferenceRequest.deserialize(reply)
-                            if self.deserialize
-                            else reply
-                        )
-                        stream.put({"final": completed_request})
-                        stream.finish()
-                        continue
-                    completion_future = self.completion_futures.pop(request_id, None)
-                    if completion_future is None:
-                        logging.warning(
-                            "Client: ignoring late ENGINE_REPLY for request %d", request_id
-                        )
-                        continue
-                    if completion_future.done():
-                        logging.warning(f"Client: The future for {request_id} has been cancelled!")
-                        continue
-                    completed_request = (
-                        DynamicInferenceRequest.deserialize(reply) if self.deserialize else reply
-                    )
-                    completion_future.set_result(completed_request)
-                elif header == Headers.ENGINE_REPLY_PARTIAL:
-                    request_id = data[1]
-                    stream = self.streams.get(request_id)
-                    if stream is not None:
-                        stream.put({"partial": msgpack.unpackb(frames[1], raw=False)})
-                elif header == Headers.REQUEST_ERROR:
-                    request_id, reason, source_safe = data[1:]
-                    self.request_submission_times.pop(request_id, None)
-                    error = InferenceRequestError(str(reason), source_safe=bool(source_safe))
-                    if source_safe:
-                        self._mark_source_safe(request_id)
-                        self.aborted_request_ids.discard(request_id)
-                    stream = self.streams.pop(request_id, None)
-                    if stream is not None:
-                        stream.finish(exception=error)
-                        continue
-                    future = self.completion_futures.pop(request_id, None)
-                    if future is not None and not future.done():
-                        future.set_exception(error)
-                elif header == Headers.REQUEST_ABORTED:
-                    request_id, source_safe = int(data[1]), bool(data[2])
-                    if source_safe:
-                        self._mark_source_safe(request_id)
-                        self.aborted_request_ids.discard(request_id)
-            except zmq.Again:
-                await asyncio.sleep(0.005)
-                continue
-            except KeyboardInterrupt:
-                break
+        # frames[0] is metadata; a reply body, when present, follows it.
+        data = msgpack.unpackb(frames[0], raw=False)
+        header = Headers(data[0])
+        if header == Headers.ENGINE_REPLY:
+            request_id = data[1]
+            self._mark_source_safe(request_id)
+            if request_id in self.aborted_request_ids:
+                self.aborted_request_ids.discard(request_id)
+                return
+            reply = msgpack.unpackb(frames[1], raw=False)
+            submitted = self.request_submission_times.pop(request_id, None)
+            if submitted is not None:
+                reply['latency'] = time.perf_counter() - submitted
+            # Streaming path: deliver final reply + sentinel and stop.
+            if request_id in self.streams:
+                stream = self.streams.pop(request_id)
+                completed_request = (
+                    DynamicInferenceRequest.deserialize(reply) if self.deserialize else reply
+                )
+                stream.put({"final": completed_request})
+                stream.finish()
+                return
+            completion_future = self.completion_futures.pop(request_id, None)
+            if completion_future is None:
+                logging.warning("Client: ignoring late ENGINE_REPLY for request %d", request_id)
+                return
+            if completion_future.done():
+                logging.warning(f"Client: The future for {request_id} has been cancelled!")
+                return
+            completed_request = (
+                DynamicInferenceRequest.deserialize(reply) if self.deserialize else reply
+            )
+            completion_future.set_result(completed_request)
+        elif header == Headers.ENGINE_REPLY_PARTIAL:
+            request_id = data[1]
+            stream = self.streams.get(request_id)
+            if stream is not None:
+                stream.put({"partial": msgpack.unpackb(frames[1], raw=False)})
+        elif header == Headers.REQUEST_ERROR:
+            request_id, reason, source_safe = data[1:]
+            self.request_submission_times.pop(request_id, None)
+            error = InferenceRequestError(str(reason), source_safe=bool(source_safe))
+            if source_safe:
+                self._mark_source_safe(request_id)
+                self.aborted_request_ids.discard(request_id)
+            stream = self.streams.pop(request_id, None)
+            if stream is not None:
+                stream.finish(exception=error)
+                return
+            future = self.completion_futures.pop(request_id, None)
+            if future is not None and not future.done():
+                future.set_exception(error)
+        elif header == Headers.REQUEST_ABORTED:
+            request_id, source_safe = int(data[1]), bool(data[2])
+            if source_safe:
+                self._mark_source_safe(request_id)
+                self.aborted_request_ids.discard(request_id)
+        elif header == Headers.CONNECT_ACK:
+            self.coordinator_instance_id = str(data[1]) if len(data) > 1 else None
+            self.connected.set()
+            logging.info("Client: Connected to InferenceCoordinator.")
 
-    def _connect_with_inference_coordinator(self, timeout_seconds: Optional[float] = None):
-        """
-        Performs the initial handshake with the inference coordinator.
-
-        Sends a CONNECT signal and waits for a CONNECT_ACK reply to ensure the
-        connection is established and acknowledged by the coordinator.
-        """
-        payload = [Headers.CONNECT.value]
-        self.socket.send(msgpack.packb(payload, use_bin_type=True))
-        if timeout_seconds is not None and not self.socket.poll(
-            timeout=max(0, int(timeout_seconds * 1000))
-        ):
+    async def wait_until_connected(self, timeout_seconds: Optional[float] = None):
+        """Wait for the coordinator's CONNECT_ACK; raises `TimeoutError` on expiry."""
+        try:
+            await asyncio.wait_for(self.connected.wait(), timeout=timeout_seconds)
+        except asyncio.TimeoutError:
             raise TimeoutError("Timed out connecting to the Megatron inference coordinator")
-        reply = msgpack.unpackb(self.socket.recv_multipart()[0], raw=False)
-        assert Headers(reply[0]) == Headers.CONNECT_ACK
-        self.coordinator_instance_id = str(reply[1]) if len(reply) > 1 else None
 
-    def start(
-        self,
-        loop: Optional[asyncio.AbstractEventLoop] = None,
-        connect_timeout_seconds: Optional[float] = None,
-    ):
+    def start(self, loop: Optional[asyncio.AbstractEventLoop] = None):
         """
         Connects to the coordinator and starts the background listener task.
 
-        This must be called before submitting any requests. It handles
-        the initial handshake and spawns the `listen_for_completed_requests`
-        coroutine.
+        This must be called before submitting any requests.
+        CONNECT is sent first and the listener then observes the coordinator's CONNECT_ACK.
         """
         logging.info("Client: Connecting to InferenceCoordinator...")
         self._loop = get_asyncio_loop(loop)
-        self._connect_with_inference_coordinator(connect_timeout_seconds)
-        self.listener_task = self._loop.create_task(self._recv_task())
+        self.send([msgpack.packb([Headers.CONNECT.value], use_bin_type=True)])
+        super().start(self._loop)
 
     def _send_signal_to_engines(self, signal, *args):
         """
@@ -683,9 +640,7 @@ class InferenceClient:
             signal: The signal to send, typically a value from the `Headers` enum.
             *args: Optional extra values to include in the payload.
         """
-        payload = [signal.value, *args]
-        payload_serialized = msgpack.packb(payload, use_bin_type=True)
-        self.socket.send(payload_serialized)
+        self.send([msgpack.packb([signal.value, *args], use_bin_type=True)])
 
     def pause_engines(self):
         """Sends PAUSE to all engines via coordinator.
@@ -751,15 +706,7 @@ class InferenceClient:
         self._send_signal_to_engines(Headers.SHUTDOWN)
 
     def stop(self):
-        """
-        Stops the client and cleans up all resources.
-
-        This method cancels the background listener task, closes the ZMQ socket,
-        and terminates the ZMQ context. It should be called when the client is
-        no longer needed to ensure a graceful shutdown.
-        """
-        if self.listener_task is not None and not self.listener_task.done():
-            self.listener_task.cancel()
+        """Stops the client and cleans up all resources."""
         # Wake up any listeners.
         for future in self.completion_futures.values():
             if not future.done():
@@ -774,5 +721,4 @@ class InferenceClient:
                 future.cancel()
         self.abort_futures.clear()
         self.aborted_request_ids.clear()
-        self.socket.close(linger=0)
-        self.context.term()
+        self.shutdown()

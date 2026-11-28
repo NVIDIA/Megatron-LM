@@ -136,7 +136,7 @@ def coordinator_runtime():
 def _start_client(runtime, *, deserialize=False):
     client = InferenceClient(runtime.address, deserialize=deserialize)
     client.socket = _ObservedSocket(client.socket)
-    client.start(connect_timeout_seconds=5.0)
+    client.start()
     return client
 
 

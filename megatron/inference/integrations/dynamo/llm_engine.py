@@ -234,10 +234,8 @@ class MegatronLLMEngine(LLMEngine):
             ),
             prefix_caching_coordinator_policy=capabilities.prefix_caching_coordinator_policy,
         )
-        self.client.start(
-            loop=asyncio.get_running_loop(),
-            connect_timeout_seconds=min(30.0, self.config.engine_start_timeout),
-        )
+        self.client.start(loop=asyncio.get_running_loop())
+        await self.client.wait_until_connected(min(30.0, self.config.engine_start_timeout))
         self._engine_endpoint = endpoint
         if self.config.role == "decode":
             self._handoff_recovery_task = asyncio.create_task(self._recover_handoffs())
