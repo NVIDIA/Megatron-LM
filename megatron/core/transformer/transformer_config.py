@@ -480,6 +480,9 @@ class TransformerConfig(ModelParallelConfig):
     mtp_recompute_tv_heads: bool = False
     """Recompute each detached draft projection and TV comparison with its true loss gradient."""
 
+    mtp_offload_tv_teacher: bool = False
+    """Keep the shared frozen teacher logits on the host between eager forward and TV replay."""
+
     mtp_tv_head_chunk_size: int = 0
     """Local sequence positions per draft projection and full-vocabulary TV comparison.
     Zero projects the whole sequence. A checkpointed chunk replays independently."""
@@ -3605,6 +3608,11 @@ class TransformerConfig(ModelParallelConfig):
             )
         if self.mtp_recompute_tv_heads and self.mtp_loss_type != "e2e_tv":
             raise ValueError("mtp_recompute_tv_heads requires mtp_loss_type='e2e_tv'.")
+        if self.mtp_offload_tv_teacher:
+            if not self.mtp_recompute_tv_heads:
+                raise ValueError("mtp_offload_tv_teacher requires mtp_recompute_tv_heads")
+            if self.cuda_graph_impl != "none" or self.enable_cuda_graph or self.external_cuda_graph:
+                raise ValueError("mtp_offload_tv_teacher requires eager execution")
         if self.mtp_tv_head_chunk_size < 0:
             raise ValueError("mtp_tv_head_chunk_size must be non-negative.")
         if self.mtp_tv_head_chunk_size and self.mtp_loss_type != "e2e_tv":

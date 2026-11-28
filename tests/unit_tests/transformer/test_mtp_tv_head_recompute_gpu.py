@@ -112,9 +112,10 @@ def test_seven_e2e_tv_heads_remat_packed_cp2_shared_model_gradients_and_storage(
         # cotangents arise natively through the true seven-depth prefix product.
         main_grad = torch.randn_like(base)
 
-        def run(enabled, chunk_size=0):
+        def run(enabled, chunk_size=0, offload_teacher=False):
             config.mtp_recompute_tv_heads = enabled
             config.mtp_tv_head_chunk_size = chunk_size
+            config.mtp_offload_tv_teacher = offload_teacher
             model.zero_grad(set_to_none=True)
             trunk = base.detach().requires_grad_()
             result = model(
@@ -132,7 +133,7 @@ def test_seven_e2e_tv_heads_remat_packed_cp2_shared_model_gradients_and_storage(
             )
             result.retain_grad()
             calls = Counter()
-            targets = set()
+            targets = {False: set(), True: set()}
             halos = set()
             saved_logits, saved_bits = {}, {}
             draft_storage = set()
@@ -160,7 +161,7 @@ def test_seven_e2e_tv_heads_remat_packed_cp2_shared_model_gradients_and_storage(
                     kwargs["target_row_indices"] is not None
                     and kwargs["target_halo_logits"] is not None
                 )
-                targets.add(target.untyped_storage().data_ptr())
+                targets[in_backward].add(target.untyped_storage().data_ptr())
                 halos.add(kwargs["target_halo_logits"].untyped_storage().data_ptr())
                 distance = original_tv(draft, target, **kwargs)
                 if not in_backward:
@@ -241,7 +242,10 @@ def test_seven_e2e_tv_heads_remat_packed_cp2_shared_model_gradients_and_storage(
             assert (
                 calls["draft", True] == calls["fused", True] == (DEPTHS * parts if enabled else 0)
             )
-            assert len(halos) == len(targets) == 1 and targets == {teacher_ptr}
+            assert len(halos) == 1 and targets[False] == {teacher_ptr}
+            assert len(targets[True]) == int(enabled)
+            if enabled and not offload_teacher:
+                assert targets[True] == targets[False]
             assert len(prefix_losses) == DEPTHS and len(prefix_grad) == DEPTHS * parts
             # TV distances use [rows, batch]; reconstruct their true incoming gradients
             # in depth and sequence order, independent of the checkpoint replay order.
@@ -278,14 +282,15 @@ def test_seven_e2e_tv_heads_remat_packed_cp2_shared_model_gradients_and_storage(
             if grad is not None:
                 torch.testing.assert_close(bg[name], grad, rtol=0, atol=0, msg=name)
         # 72 CP-local rows, with a shorter final block across the all-dummy tail.
-        c, cg, chunk_saved = run(True, chunk_size=16)
-        assert chunk_saved == (0, 0)
-        for key in a:
-            torch.testing.assert_close(c[key], a[key], rtol=0, atol=0, msg=key)
-        for name, expected in ag.items():
-            assert (expected is None) == (cg[name] is None), name
-            if expected is not None:
-                torch.testing.assert_close(cg[name], expected, rtol=0, atol=0, msg=name)
+        for offload_teacher in (False, True):
+            c, cg, chunk_saved = run(True, chunk_size=16, offload_teacher=offload_teacher)
+            assert chunk_saved == (0, 0)
+            for key in a:
+                torch.testing.assert_close(c[key], a[key], rtol=0, atol=0, msg=key)
+            for name, expected in ag.items():
+                assert (expected is None) == (cg[name] is None), name
+                if expected is not None:
+                    torch.testing.assert_close(cg[name], expected, rtol=0, atol=0, msg=name)
         assert any(
             "linear_kv_down_proj" in k and v is not None and v.norm() > 0 for k, v in ag.items()
         )

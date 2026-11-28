@@ -1179,6 +1179,22 @@ class MTPLossAutoScaler(torch.autograd.Function):
         MTPLossAutoScaler.main_loss_backward_scale = scale
 
 
+class _OffloadedTVTeacher:
+    """Share one frozen teacher projection across all draft checkpoints of a microbatch."""
+
+    def __init__(self, logits: Tensor):
+        self.logits = logits
+        self.device = logits.device
+
+    def offload(self):
+        self.logits = self.logits.cpu()
+
+    def get(self) -> Tensor:
+        if self.logits.device != self.device:
+            self.logits = self.logits.to(self.device)
+        return self.logits
+
+
 def _process_mtp_e2e_tv_loss(
     hidden_states_list: tuple[Tensor, ...],
     loss_mask: Tensor,
@@ -1268,8 +1284,15 @@ def _process_mtp_e2e_tv_loss(
     recompute_draft = is_training and torch.is_grad_enabled() and getattr(
         config, "mtp_recompute_tv_heads", False
     )
+    teacher = None
+    if recompute_draft and getattr(config, "mtp_offload_tv_teacher", False):
+        if not use_prepared_roll_rows:
+            raise ValueError("mtp_offload_tv_teacher requires addressed MTP target rows")
+        teacher = _OffloadedTVTeacher(tv_roll_context.address("target_logits", 1).source)
 
     def draft_distance(draft_hidden, target, row_indices, valid_rows, halo, span=None):
+        if isinstance(target, _OffloadedTVTeacher):
+            target = target.get()
         draft_logits, _ = output_layer(
             draft_hidden, weight=output_weight, runtime_gather_output=runtime_gather_output
         )
@@ -1307,12 +1330,17 @@ def _process_mtp_e2e_tv_loss(
             target_halo_logits=halo,
         )
 
-    def compare(*args):
+    def compare(draft_hidden, target, *args):
         if recompute_draft:
             return torch_checkpoint(
-                draft_distance, *args, use_reentrant=False, preserve_rng_state=False
+                draft_distance,
+                draft_hidden,
+                teacher if teacher is not None else target,
+                *args,
+                use_reentrant=False,
+                preserve_rng_state=False,
             )
-        return draft_distance(*args)
+        return draft_distance(draft_hidden, target, *args)
 
     def compare_depth(draft_hidden, target, row_indices, valid_rows, halo):
         chunk_size = getattr(config, "mtp_tv_head_chunk_size", 0)
@@ -1399,6 +1427,10 @@ def _process_mtp_e2e_tv_loss(
             )
         tv_distances.append(compare_depth(*args))
 
+    if teacher is not None:
+        # All original draft forwards have consumed the same GPU tensor. The
+        # checkpoints retain this holder and restore its logits once on replay.
+        teacher.offload()
     tv_distances_tensor = torch.stack(tv_distances, dim=0)
     per_step_acceptance = 1.0 - tv_distances_tensor
     e2e_tv_loss, prefix_losses = mtp_e2e_prefix_objective(per_step_acceptance)
