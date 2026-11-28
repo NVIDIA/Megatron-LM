@@ -47,16 +47,18 @@ class ExpertGradBufferWindow:
         saved = {}
         for param in self.owners:
             original = param.main_grad
-            host = torch.empty_like(original, device="cpu", pin_memory=True)
-            host.copy_(original, non_blocking=True)
-            saved[param] = host
+            # These snapshots are short-lived. Using the pinned host allocator leaves
+            # an extra owner-sized cache resident alongside persistent FP32 masters, Muon
+            # momentum and activation checkpoints after the optimizer's first real update.
+            saved[param] = original.to(device="cpu", copy=True)
             self.old_views[param] = original
-        torch.cuda.current_stream().synchronize()
         for buffer in self.buffers:
             buffer.offload_to_cpu(move_params=False, move_grads=True)
             self.released.append(buffer)
-        for param, host in saved.items():
-            param.main_grad = host.to(device=self.old_views[param].device, non_blocking=True)
+        while saved:
+            param, host = saved.popitem()
+            param.main_grad = host.to(device=self.old_views[param].device)
+            del host
         # Native optimizer conversion, clipping, norm and update operate on these BF16 values.
 
     def restore_before_gather(self):
