@@ -4183,6 +4183,26 @@ class TestInlineCaptureManager:
         module.my_op(x, cache_key="key_a")
         assert len(mgr.cudagraph_runners) == 2
 
+        # Teardown releases the captured runners, and a reused key captures new arguments.
+        previous = [weakref.ref(r) for r in mgr.cudagraph_runners]
+        try:
+            assert all(ref().fwd_graph is not None for ref in previous)
+            delete_cuda_graphs()
+            assert not mgr.cudagraph_runners
+            assert not mgr.custom_cudagraphs_lookup_table
+            assert all(ref() is None for ref in previous)
+
+            x = torch.randn(8, config.hidden_size, device="cuda")
+            expected = module.my_op(x, eager=True).clone()
+            actual = module.my_op(x, cache_key="key_a")
+            torch.testing.assert_close(actual, expected)
+            replacement = mgr.cudagraph_runners[0]
+            module.my_op(x, cache_key="key_a")
+            assert len(mgr.cudagraph_runners) == 1
+            assert mgr.cudagraph_runners[0] is replacement
+        finally:
+            delete_cuda_graphs()
+
     @torch.inference_mode()
     def test_num_warmup_steps_override(self):
         """num_warmup_steps on the manager must override the config value on runners."""
