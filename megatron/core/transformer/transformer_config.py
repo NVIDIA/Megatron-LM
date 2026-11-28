@@ -240,6 +240,10 @@ class TransformerConfig(ModelParallelConfig):
     loop_offload_checkpoint_inputs: bool = False
     """Keep the inputs of eager hybrid loop block checkpoints in host memory until replay."""
 
+    loop_checkpoint_input_memory: Literal["pinned", "pageable"] = "pinned"
+    """Host allocation for offloaded loop checkpoint boundaries. Pageable storage uses
+    synchronous copies and avoids reserving a pinned allocator block per boundary."""
+
     loop_token_execution: Literal["masked", "compact"] = "compact"
     loop_router_balance_coeff: float = 0.01
     loop_router_z_loss_coeff: float = 0.001
@@ -3496,6 +3500,8 @@ class TransformerConfig(ModelParallelConfig):
             )
         elif self.loop_carrier != "injection" or self.loop_attn_res_blocks_per_round != 1:
             raise ValueError("loop_carrier / loop_attn_res_blocks_per_round require a hybrid loop")
+        if self.loop_checkpoint_input_memory == "pageable" and not self.loop_offload_checkpoint_inputs:
+            raise ValueError("pageable loop checkpoint inputs require loop_offload_checkpoint_inputs")
         if self.loop_offload_checkpoint_inputs:
             from megatron.core.transformer.loop.guards import fixed_glm_loop
 

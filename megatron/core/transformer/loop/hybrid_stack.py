@@ -1274,7 +1274,10 @@ class LoopHybridStack(HybridStack):
             # The outer hook sees the non-reentrant checkpoint's saved inputs. PyTorch
             # installs its own inner hook for tensors recreated by the block's replay.
             input_storage = (
-                torch.autograd.graph.save_on_cpu(pin_memory=x.is_cuda)
+                torch.autograd.graph.save_on_cpu(
+                    pin_memory=x.is_cuda
+                    and getattr(self.config, "loop_checkpoint_input_memory", "pinned") == "pinned"
+                )
                 if getattr(self.config, "loop_offload_checkpoint_inputs", False)
                 else nullcontext()
             )
