@@ -96,8 +96,8 @@ async def test_live_coordinator_batch_invariance_and_output_contracts():
     # routing; test_routed_prefix_reuse_executes_on_warm_owner covers the first-block truncation.
     # The expert-parallel model makes every assertion a dense model would, plus the EP ones.
     policy = Policy.LONGEST_PREFIX
-    # The engine reads both EP settings live, so the two EP scenarios share one engine.
-    scenarios = {"ep-async": (False, 1), "ep-sync": (True, 3)}
+    # The engine reads the consensus interval live, so the two EP scenarios share one engine.
+    scenarios = {"ep-interval-1": 1, "ep-interval-3": 3}
     model = dict(
         expert_model_parallel_size=2,
         num_moe_experts=4,
@@ -120,8 +120,8 @@ async def test_live_coordinator_batch_invariance_and_output_contracts():
             prefix_cache_ttl_seconds=300.0,
         ),
     )
-    synchronous, interval = scenarios["ep-async"]
-    case.context.update(use_synchronous_zmq_collectives=synchronous, ep_consensus_interval=interval)
+    interval = scenarios["ep-interval-1"]
+    case.context.update(ep_consensus_interval=interval)
     client = None
     with bi.invariant_runtime(case) as (backend, fa_version):
         rank = torch.distributed.get_rank()
@@ -142,13 +142,12 @@ async def test_live_coordinator_batch_invariance_and_output_contracts():
                 frame_observer = _FrameObserver(client.socket)
                 client.socket = frame_observer
                 client.start()
-            for index, (label, (synchronous, interval)) in enumerate(scenarios.items()):
+            for index, (label, interval) in enumerate(scenarios.items()):
                 if index:
                     # The previous EP scenario ends paused. A reset clears the prefix cache, so
                     # the warm-up owner check below sees only this scenario's blocks.
                     await asyncio.wait_for(engine.wait_until(EngineState.PAUSED), 30)
                     engine.reset()
-                    engine.use_synchronous_zmq_collectives = synchronous
                     engine.ep_consensus_interval = interval
                     await _sync(test_communicator)
                     if rank == 0:
@@ -224,9 +223,9 @@ async def test_live_coordinator_batch_invariance_and_output_contracts():
                         )
                         consensus = getattr(communicator, name)
 
-                        async def reduce(*args, **kwargs):
-                            result = await consensus(*args, **kwargs)
-                            ep_sync.append((engine._ep_consensus_loop_counter, kwargs))
+                        async def reduce(*args):
+                            result = await consensus(*args)
+                            ep_sync.append(engine._ep_consensus_loop_counter)
                             return result
 
                         patch.setattr(communicator, name, reduce)
@@ -301,9 +300,8 @@ async def test_live_coordinator_batch_invariance_and_output_contracts():
                         assert peer[0] == call[0] and not peer[2] and peer[3] == 64 and peer[4] == 0
                         if peer[5] is not None:
                             assert (peer[5] == -1).all(), "idle peer routed a real token"
-                    for _, sync in all_ep:
-                        assert sync and all(kwargs["async_op"] != synchronous for _, kwargs in sync)
-                    seen = {counter for counter, _ in all_ep[owner][1]}
+                    assert all(sync for _, sync in all_ep)
+                    seen = set(all_ep[owner][1])
                     assert {c[1] - 1 in seen for _, c in wide} == {True, interval == 1}
 
                     assert engine.context.step_count > steps_before

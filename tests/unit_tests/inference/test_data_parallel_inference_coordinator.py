@@ -452,7 +452,6 @@ class DummyEngine(DynamicInferenceEngine):
         self.zmq_context = zmq.Context()
         total_world_size = torch.distributed.get_world_size()
         self.world_zmq_communicator = AsyncZMQCommunicator(self.zmq_context, process_group=None)
-        self.use_synchronous_zmq_collectives = False
 
     async def run_engine_with_coordinator(self, *, loop=None):
         """Override to bypass @trace_async_exceptions for testability.

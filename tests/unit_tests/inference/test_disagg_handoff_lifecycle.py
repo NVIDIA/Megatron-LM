@@ -2107,7 +2107,6 @@ class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
         self.ep_consensus_interval = 20
         self._ep_consensus_loop_counter = 0
         self._last_ep_consensus = (0, False)
-        self.use_synchronous_zmq_collectives = False
         # No message ever arrives: an idle iteration waits out the handoff poll period.
         self.coordinator_client = SimpleNamespace(readable=asyncio.Event().wait)
         self.waiting_request_ids = deque([7])
@@ -2126,7 +2125,7 @@ class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
                 all_reduce_max=self._all_reduce_max
             )
 
-    async def _all_reduce_max(self, local_work, consensus, async_op):
+    async def _all_reduce_max(self, local_work, consensus):
         self.all_reduce_inputs.append(local_work)
         return max(local_work, self._peer_work), consensus
 

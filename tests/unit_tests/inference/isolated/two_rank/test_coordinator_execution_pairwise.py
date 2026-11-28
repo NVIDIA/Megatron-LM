@@ -77,9 +77,8 @@ async def test_routed_prefill_graph_selection(monkeypatch, all_prefills, distrib
     await schedule.test_routed_chunk_partition_beside_decode(monkeypatch)
 
 
-# The engine reads the consensus interval and the synchronous flag live, so all four
-# (interval, synchronous) scenarios share one EP2 setup.
-IDLE_PROGRESS_SCENARIOS = [(20, False), (20, True), (3, False), (3, True)]
+# The engine reads the consensus interval live, so both scenarios share one EP2 setup.
+IDLE_PROGRESS_SCENARIOS = [20, 3]
 
 
 async def test_routed_idle_expert_progress(monkeypatch):
@@ -117,11 +116,10 @@ async def test_routed_idle_expert_progress(monkeypatch):
         # The direct run steps the engine itself, without the loop's consensus.
         direct = await h.direct([4, 5, 6], params)
         await h.start()
-        for index, (interval, synchronous) in enumerate(IDLE_PROGRESS_SCENARIOS):
-            with scenario(f"interval={interval}, synchronous={synchronous}"):
+        for index, interval in enumerate(IDLE_PROGRESS_SCENARIOS):
+            with scenario(f"interval={interval}"):
                 await h.pause()
                 h.engine.ep_consensus_interval = interval
-                h.engine.use_synchronous_zmq_collectives = synchronous
                 runtime.clear()
                 spans, cadence = {False: set(), True: set()}, []
                 [result], owners, local_ids = await h.run_paused_batch([(0, [4, 5, 6], params)])

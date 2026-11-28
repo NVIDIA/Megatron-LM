@@ -1,11 +1,11 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-import asyncio
-import socket
 import struct
 from collections.abc import Iterable
 
 import torch.distributed as dist
+
+from megatron.core.inference.async_zmq_endpoint import AsyncZmqEndpoint
 
 try:
     import zmq
@@ -19,7 +19,7 @@ except ImportError:
 
 
 class RankedPubSub:
-    """Create PUB/SUB sockets with rank-identified subscription readiness."""
+    """Rank-specific readiness topics, by which a publisher sees each subscriber join."""
 
     def __init__(self, readiness_topic_prefix: bytes):
         self.readiness_topic_prefix = readiness_topic_prefix
@@ -27,23 +27,6 @@ class RankedPubSub:
     def readiness_topic(self, rank: int) -> bytes:
         """The topic `rank` subscribes to so the publisher can see it join."""
         return self.readiness_topic_prefix + struct.pack("!I", rank)
-
-    @staticmethod
-    def create_publisher(zmq_context: zmq.Context) -> zmq.Socket:
-        """Create an XPUB socket that exposes every subscription notification."""
-        publisher_socket = zmq_context.socket(zmq.XPUB)
-        publisher_socket.setsockopt(zmq.XPUB_VERBOSE, 1)
-        return publisher_socket
-
-    def create_subscriber(self, zmq_context: zmq.Context, address: str, rank: int) -> zmq.Socket:
-        """Create a connected SUB socket with a rank-specific readiness topic."""
-        subscriber_socket = zmq_context.socket(zmq.SUB)
-        subscriber_socket.connect(address)
-        # Subscribe to readiness before the empty collective topic so XPUB
-        # receives an explicit identity command for this rank.
-        subscriber_socket.setsockopt(zmq.SUBSCRIBE, self.readiness_topic(rank))
-        subscriber_socket.setsockopt_string(zmq.SUBSCRIBE, "")
-        return subscriber_socket
 
     def wait_for_subscribers(
         self, publisher_socket: zmq.Socket, ranks: Iterable[int], *, timeout_ms: int = 60_000
@@ -99,54 +82,43 @@ class AsyncZMQCommunicator:
             hostname (str | None): Hostname or IP address to use for ZMQ socket binding.
                 If None, defaults to socket.gethostname().
         """
-        # Normalize None to the default (world) group. get_rank/get_world_size
-        # already treat None this way, but get_process_group_ranks below does
-        # not accept None, so resolve it once here for all three calls.
-        if process_group is None:
-            process_group = dist.group.WORLD
-
         self.rank = dist.get_rank(process_group)
         self.world_size = dist.get_world_size(process_group)
         self.is_leader = self.rank == 0
-        broadcast_pub_sub = RankedPubSub(b"AsyncZMQCommunicator.broadcast:")
-        # Get the global rank of the leader (first rank in the process group).
-        src_rank = dist.get_process_group_ranks(process_group)[0]
+        self._broadcast_pub_sub = RankedPubSub(b"AsyncZMQCommunicator.broadcast:")
 
-        if self.is_leader:
-            local_ip = hostname or socket.gethostname()
-            self.gather_sock = zmq_context.socket(zmq.PULL)
-            self.gather_sock.bind_to_random_port(f"tcp://{local_ip}")
-            gather_socket_addr = self.gather_sock.getsockopt_string(zmq.LAST_ENDPOINT)
+        # The leader gathers one row from every follower, then publishes the result.
+        # It binds both sockets and shares their addresses with its peers.
+        self._gather = AsyncZmqEndpoint(
+            "PULL" if self.is_leader else "PUSH",
+            context=zmq_context,
+            bind=True,
+            bind_host=hostname,
+            process_group=process_group,
+            is_leader=self.is_leader,
+        )
+        # A follower subscribes to its readiness topic before the empty collective topic,
+        # so that the XPUB receives an explicit identity command for this rank.
+        self._bcast = AsyncZmqEndpoint(
+            "XPUB" if self.is_leader else "SUB",
+            context=zmq_context,
+            bind=True,
+            bind_host=hostname,
+            subscribe=[self._broadcast_pub_sub.readiness_topic(self.rank), b""],
+            process_group=process_group,
+            is_leader=self.is_leader,
+        )
 
-            self.bcast_sock = broadcast_pub_sub.create_publisher(zmq_context)
-            self.bcast_sock.bind_to_random_port(f"tcp://{local_ip}")
-            bcast_socket_addr = self.bcast_sock.getsockopt_string(zmq.LAST_ENDPOINT)
+        # Every ProcessGroup peer must have subscribed before the leader's first broadcast
+        # (rank-specific topics make duplicate reconnect notifications idempotent).
+        # The first collective waits for that, so construction does not block on the peers.
+        self._subscribers_ready = not self.is_leader
 
-            # Share the socket addresses with all peers
-            dist.broadcast_object_list(
-                [gather_socket_addr, bcast_socket_addr], src=src_rank, group=process_group
-            )
-
-        else:
-            bcast_output = [None, None]
-            dist.broadcast_object_list(bcast_output, src=src_rank, group=process_group)
-            gather_socket_addr, bcast_socket_addr = bcast_output
-            self.gather_sock = zmq_context.socket(zmq.PUSH)
-            self.gather_sock.connect(gather_socket_addr)
-            self.bcast_sock = broadcast_pub_sub.create_subscriber(
-                zmq_context, bcast_socket_addr, self.rank
-            )
-
-        # Wait until every ProcessGroup peer has subscribed to the leader.
-        # Rank-specific topics make duplicate reconnect notifications idempotent.
-        if self.is_leader:
-            broadcast_pub_sub.wait_for_subscribers(self.bcast_sock, range(1, self.world_size))
-
-    async def all_reduce_max(self, *local_vals: int, async_op=True) -> int | tuple[int, ...]:
+    async def all_reduce_max(self, *local_vals: int) -> int | tuple[int, ...]:
         """Element-wise all-reduce max of one or more integers.
 
         Packs all values into a single message so the communication cost
-        is independent of the number of values.
+        is independent of the number of values. Waiting for the peers yields the event loop.
 
         Returns a single int when called with one argument, otherwise a tuple.
         """
@@ -162,45 +134,26 @@ class AsyncZMQCommunicator:
 
         if self.is_leader:
             rows = [local_vals]
-
             while len(rows) < self.world_size:
-                try:
-                    if async_op:
-                        msg = self.gather_sock.recv(flags=zmq.NOBLOCK)
-                    else:
-                        msg = self.gather_sock.recv()
-                    rows.append(struct.unpack(fmt, msg))
-                except zmq.Again:
-                    await asyncio.sleep(0.001)
-
+                [row] = await self._gather.recv()
+                rows.append(struct.unpack(fmt, row))
             maxes = tuple(max(row[i] for row in rows) for i in range(n))
-            self.bcast_sock.send(struct.pack(fmt, *maxes))
-            if not async_op:
-                await asyncio.sleep(
-                    0
-                )  # Yield control once to ensure that other coroutines can run.
-                # This might be needed for colocated RL.
+            if not self._subscribers_ready:
+                await self._bcast.wait_for_subscribers(
+                    self._broadcast_pub_sub.readiness_topic(rank)
+                    for rank in range(1, self.world_size)
+                )
+                self._subscribers_ready = True
+            self._bcast.send([struct.pack(fmt, *maxes)])
             return maxes[0] if n == 1 else maxes
 
         else:
-            self.gather_sock.send(payload)
+            self._gather.send([payload])
+            [reply] = await self._bcast.recv()
+            result = struct.unpack(fmt, reply)
+            return result[0] if n == 1 else result
 
-            while True:
-                try:
-                    if async_op:
-                        msg = self.bcast_sock.recv(flags=zmq.NOBLOCK)
-                    else:
-                        msg = self.bcast_sock.recv()
-                    result = struct.unpack(fmt, msg)
-                    if not async_op:
-                        await asyncio.sleep(
-                            0
-                        )  # Yield control once to ensure that other coroutines can run.
-                        # This might be needed for colocated RL.
-                    return result[0] if n == 1 else result
-                except zmq.Again:
-                    await asyncio.sleep(0.001)
-
+    # NOTE: This will be significantly simplified by the intersection of #4341 and #2276.
     def sync_all_reduce_max(self, *local_vals: int) -> int | tuple[int, ...]:
         """Synchronous (non-asyncio) variant of all_reduce_max.
 
@@ -229,14 +182,19 @@ class AsyncZMQCommunicator:
         if self.is_leader:
             rows = [local_vals]
             while len(rows) < self.world_size:
-                msg = self.gather_sock.recv()
+                msg = self._gather.socket.recv()
                 rows.append(struct.unpack(fmt, msg))
             maxes = tuple(max(row[i] for row in rows) for i in range(n))
-            self.bcast_sock.send(struct.pack(fmt, *maxes))
+            if not self._subscribers_ready:
+                self._broadcast_pub_sub.wait_for_subscribers(
+                    self._bcast.socket, range(1, self.world_size)
+                )
+                self._subscribers_ready = True
+            self._bcast.socket.send(struct.pack(fmt, *maxes))
             return maxes[0] if n == 1 else maxes
         else:
-            self.gather_sock.send(payload)
-            msg = self.bcast_sock.recv()
+            self._gather.socket.send(payload)
+            msg = self._bcast.socket.recv()
             result = struct.unpack(fmt, msg)
             return result[0] if n == 1 else result
 
@@ -244,7 +202,6 @@ class AsyncZMQCommunicator:
         """
         Close the ZMQ sockets.
         """
-        # linger=0: discard unsent messages immediately on close rather than blocking until sent.
-        # The ZMQ default is to not allow `close` until all messages have been successfully sent.
-        self.gather_sock.close(linger=0)
-        self.bcast_sock.close(linger=0)
+        # Unsent messages are discarded rather than blocking the close until they are sent.
+        self._gather.shutdown()
+        self._bcast.shutdown()

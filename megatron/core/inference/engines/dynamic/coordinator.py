@@ -1024,7 +1024,7 @@ class CoordinatorMixin:
             # We have tried that and it blocks the event loop in megatron-rl.
             global_work, global_consensus = (
                 await self.expert_parallel_zmq_communicator.all_reduce_max(
-                    local_work, consensus_val, async_op=(not self.use_synchronous_zmq_collectives)
+                    local_work, consensus_val
                 )
             )
         else:
@@ -1044,7 +1044,5 @@ class CoordinatorMixin:
         """
         nvtx_range_push("world_barrier")
         if hasattr(self, 'world_zmq_communicator'):
-            await self.world_zmq_communicator.all_reduce_max(
-                1, async_op=(not self.use_synchronous_zmq_collectives)
-            )
+            await self.world_zmq_communicator.all_reduce_max(1)
         nvtx_range_pop("world_barrier")

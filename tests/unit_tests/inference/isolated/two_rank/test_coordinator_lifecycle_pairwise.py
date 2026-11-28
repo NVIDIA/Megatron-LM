@@ -178,19 +178,18 @@ async def _check_abort(h, monkeypatch, prompt, params, direct, active, local_id)
     h.assert_retired()
 
 
-async def _check_epoch_change(h, monkeypatch, prompt, params, direct, synchronous):
+async def _check_epoch_change(h, monkeypatch, prompt, params, direct):
     """A paused generation update reaches idle peers and the active request."""
     # The generation epoch outlives requests. A reset while paused clears any epoch an
     # earlier scenario set, so only the update below stamps this scenario's request.
     await h.pause()
     h.engine.reset()
     await h.unpause()
-    h.engine.use_synchronous_zmq_collectives = synchronous
     calls, operation = [], h.engine.world_zmq_communicator.all_reduce_max
 
-    async def observed_reduce(*args, **kwargs):
-        result = await operation(*args, **kwargs)
-        calls.append(kwargs["async_op"])
+    async def observed_reduce(*args):
+        result = await operation(*args)
+        calls.append(args)
         return result
 
     with pytest.MonkeyPatch.context() as patch:
@@ -205,7 +204,7 @@ async def _check_epoch_change(h, monkeypatch, prompt, params, direct, synchronou
             assert (request.policy_epoch, request.kv_cache_epoch) == ([(0, 7)], [(0, 7)])
         await h.barrier()
         await h.unpause()
-    assert len(calls) >= 2 and set(calls) == {not synchronous}
+    assert len(calls) >= 2
     if h.rank == 0:
         final = await asyncio.wait_for(future, timeout=60)
         assert final["generated_tokens"] == direct["generated_tokens"]
@@ -225,10 +224,9 @@ async def test_routed_abort_and_epoch_change(monkeypatch):
             with scenario("abort-active" if active else "abort-queued"):
                 h.witnesses.clear()
                 await _check_abort(h, monkeypatch, prompt, params, direct, active, index)
-        for synchronous in [False, True]:
-            with scenario(f"epoch-synchronous={synchronous}"):
-                h.witnesses.clear()
-                await _check_epoch_change(h, monkeypatch, prompt, params, direct, synchronous)
+        with scenario("epoch-change"):
+            h.witnesses.clear()
+            await _check_epoch_change(h, monkeypatch, prompt, params, direct)
 
 
 async def test_routed_allocator_pressure_preserves_victim_identity(monkeypatch):
