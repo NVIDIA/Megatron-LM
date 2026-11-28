@@ -3412,7 +3412,7 @@ async def test_payload_offload_stages_only_eligible_completed_replies(
     if expected_offloaded:
         ((uid, payload),) = engine.payload_stager.staged
         assert uid == "chatcmpl-ok"
-        assert payload.prompt_token_ids == [1, 2, 3]
+        assert payload.prompt_tokens.tolist() == [1, 2, 3]
         assert payload.generated_token_ids == [10, 11]
         assert payload.generated_log_probs == [-0.5, -0.25]
         assert ok_wire["payload_offloaded"] is True and ok_wire["generated_log_probs"] is None
@@ -3858,7 +3858,7 @@ def test_admit_resumed_generation(multimodal, resumed, outcome):
         assert completed.sampling_params.num_tokens_to_generate == resumed.num_tokens_to_generate
         reason = resumed.finish_reason  # served as saved, never re-derived
         assert completed.finish_reason == reason
-        assert (payload.prompt_token_ids, payload.generated_token_ids) == (
+        assert (payload.prompt_tokens.tolist(), payload.generated_token_ids) == (
             prompt,
             resumed.token_ids,
         )
@@ -3918,7 +3918,7 @@ def test_admit_resumed_generation(multimodal, resumed, outcome):
     # The admitted request snapshots whole and, resumed again on a fresh engine of the same epoch,
     # keeps its prompt and stamps: the round trip a framework performs at a restart.
     (snapshot,) = engine._loop.run_until_complete(engine.snapshot_live_requests())
-    assert (snapshot.payload.prompt_token_ids, snapshot.record.policy_epoch) == (
+    assert (snapshot.payload.prompt_tokens.tolist(), snapshot.record.policy_epoch) == (
         prompt,
         continuation.policy_epoch,
     )
@@ -7286,7 +7286,7 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         # The staged payload is the exact per-token data of the request, keyed by its uid.
         ((uid, payload),) = engine.payload_stager.staged
         assert uid == finished.uid
-        assert payload.prompt_token_ids == finished.prompt_tokens.tolist()
+        assert payload.prompt_tokens.tolist() == finished.prompt_tokens.tolist()
         assert payload.generated_token_ids == list(finished.generated_tokens)
         assert len(payload.generated_log_probs) == len(payload.generated_token_ids)
 
@@ -9918,7 +9918,7 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
             # The banked tokens lead a payload that runs to the budget. A served generation keeps
             # the banked provenance; a cut one enters epoch 4 at the cut, is prefilled under it,
             # and counts the kill as one eviction.
-            assert payload.prompt_token_ids == prompt
+            assert payload.prompt_tokens.tolist() == prompt
             assert payload.prompt_log_probs == bank.prompt_log_probs
             assert payload.prompt_top_n_logprobs == bank.prompt_top_n_logprobs
             assert payload.generated_token_ids[: cut + 1 - len(prompt)] == bank.generated_token_ids
