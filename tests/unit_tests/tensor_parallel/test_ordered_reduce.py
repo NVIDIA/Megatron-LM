@@ -31,23 +31,13 @@ from megatron.core.transformer.moe.token_dispatcher import (
 from megatron.core.transformer.moe.token_dispatcher_inference import NCCLAllGatherDispatcher
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_tensor_model_parallel_group_if_none, init_method_normal
+from tests.unit_tests.tensor_parallel.fixtures import release_test_process_groups  # noqa: F401
 from tests.unit_tests.test_utilities import Utils
 
 TP = 4
 requires_tp4 = pytest.mark.skipif(
     Utils.world_size < TP or Utils.world_size % TP != 0, reason="needs a multiple of 4 GPUs"
 )
-
-
-@pytest.fixture(autouse=True)
-def release_test_process_groups():
-    # c10d retains each NCCL subgroup and its watchdog after Megatron drops its handle.
-    registered = dist.distributed_c10d._world.pg_map
-    existing = set(registered)
-    yield
-    for group in reversed(list(registered)):
-        if group is not dist.group.WORLD and group not in existing:
-            dist.destroy_process_group(group)
 
 
 def _bits(t):

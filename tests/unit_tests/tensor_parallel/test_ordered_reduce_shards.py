@@ -16,6 +16,7 @@ from megatron.core.transformer.custom_layers.batch_invariant_kernels import set_
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_tensor_model_parallel_group_if_none
+from tests.unit_tests.tensor_parallel.fixtures import release_test_process_groups  # noqa: F401
 from tests.unit_tests.test_utilities import Utils
 
 requires_4 = pytest.mark.skipif(Utils.world_size < 4, reason="needs 4 GPUs")
