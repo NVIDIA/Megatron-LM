@@ -2725,7 +2725,7 @@ def validate_args(args, defaults={}):
         if not (
             args.optimizer == "muon" and args.chunked_optimizer_state_offload
             and args.optimizer_state_offload_fraction == 1.0
-            and args.cuda_graph_impl == "none" and args.use_distributed_optimizer
+            and args.cuda_graph_impl == "none" and args.use_layer_wise_distributed_optimizer
             and not args.use_layer_wise_param_layout and not args.overlap_param_gather
             and not args.overlap_param_gather_with_optimizer_step and not args.nccl_ub
             and args.reuse_grad_buf_for_mxfp8_param_ag and args.grad_reduce_in_bf16
