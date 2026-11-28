@@ -451,6 +451,9 @@ class OptimizerConfig:
     optimizer_offload_expert_grad_buffers: bool = False
     """Release compact, reduced expert gradient replica storage during Muon updates."""
 
+    optimizer_state_offload_pack_cpu_buffers: bool = False
+    """Pack recurring CPU master and moment tensors into bounded pinned slabs."""
+
     optimizer_state_offload_fraction: float = 1.0
     """Fraction of optimizer parameter bundles whose state and master weights are offloaded."""
 

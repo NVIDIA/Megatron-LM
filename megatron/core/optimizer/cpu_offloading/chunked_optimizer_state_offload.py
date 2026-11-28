@@ -17,6 +17,7 @@ import contextlib
 import dataclasses
 import logging
 import math
+import weakref
 from typing import Callable, Dict, Iterable, List, Mapping, Sequence
 
 import torch
@@ -111,6 +112,62 @@ class _StagingSlotPool:
         self.next_slot = 0
 
 
+class _PinnedStateSlabs:
+    """Pack recurring same-size tensors into bounded, dtype-preserving pinned allocations.
+
+    Each slot is handed out once. Canonical views own their backing storage. The allocator
+    only weakly tracks an open slab, so replacing a state schema does not leave abandoned
+    slabs alive. PyTorch handles outstanding asynchronous copies when the last view dies.
+    """
+
+    _MAX_BYTES = 1 << 30
+
+    def __init__(self, selected_params):
+        self._counts = collections.Counter(p.numel() for p in selected_params)
+        self._open = {}
+        self._issued = collections.Counter()
+
+    @classmethod
+    def _slot_count(cls, size, remaining):
+        """Minimize power-of-two allocated bytes per slot, preferring smaller slabs on ties."""
+        if size == 0 or size & (size - 1) == 0 or remaining < 2:
+            return 1
+        capacity = 1 << (size - 1).bit_length()
+        best_slots, best_bytes = 1, capacity
+        while capacity <= cls._MAX_BYTES:
+            slots = min(capacity // size, remaining)
+            allocated = 1 << (slots * size - 1).bit_length()
+            if allocated * best_slots < best_bytes * slots:
+                best_slots, best_bytes = slots, allocated
+            if slots == remaining:
+                break
+            capacity *= 2
+        return best_slots
+
+    def allocate(self, tensor, state_key):
+        numel = tensor.numel()
+        key = (state_key, tensor.dtype, numel)
+        opened = self._open.get(key)
+        backing = opened[0]() if opened is not None else None
+        if backing is None:
+            count = self._counts.get(numel, 1)
+            issued = self._issued[key] % count
+            slots = self._slot_count(numel * tensor.element_size(), count - issued)
+            self._issued[key] = issued + slots
+            if slots == 1:
+                self._open.pop(key, None)
+                return torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True)
+            backing = torch.empty((slots, numel), dtype=tensor.dtype, device="cpu", pin_memory=True)
+            slot = 0
+        else:
+            slot = opened[1]
+        if slot + 1 < backing.shape[0]:
+            self._open[key] = (weakref.ref(backing), slot + 1)
+        else:
+            del self._open[key]
+        return backing[slot].view(tensor.shape)
+
+
 class ChunkedOptimizerStateOffloader:
     """Manage CPU canonical optimizer state and chunked GPU optimizer updates.
 
@@ -156,6 +213,7 @@ class ChunkedOptimizerStateOffloader:
         optimizer_owned_master_dtypes: Mapping[torch.Tensor, torch.dtype] | None = None,
         d2h_stream: torch.cuda.Stream | None = None,
         h2d_stream: torch.cuda.Stream | None = None,
+        pack_cpu_buffers: bool = False,
     ) -> None:
         if chunk_size_bytes < 0:
             raise ValueError(f"chunk_size_bytes must be non-negative, got {chunk_size_bytes}")
@@ -217,6 +275,7 @@ class ChunkedOptimizerStateOffloader:
             param for param in self._params if id(param) not in self._selected_param_ids
         )
         self._chunks = self._build_chunks(self._selected_params)
+        self._cpu_slabs = _PinnedStateSlabs(self._selected_params) if pack_cpu_buffers else None
 
         # CPU canonical tensor state, an optimizer-owned ``state['master_param']`` included.
         self._cpu_state: Dict[torch.Tensor, Dict[str, torch.Tensor]] = collections.defaultdict(dict)
@@ -384,8 +443,9 @@ class ChunkedOptimizerStateOffloader:
         self._d2h_stream = d2h_stream
         self._h2d_stream = h2d_stream
 
-    @staticmethod
-    def _new_cpu_buffer(tensor: torch.Tensor) -> torch.Tensor:
+    def _new_cpu_buffer(self, tensor: torch.Tensor, state_key: str | None) -> torch.Tensor:
+        if self._cpu_slabs is not None:
+            return self._cpu_slabs.allocate(tensor, state_key)
         return torch.empty(
             tensor.size(), dtype=tensor.dtype, layout=tensor.layout, device="cpu", pin_memory=True
         )
@@ -395,14 +455,14 @@ class ChunkedOptimizerStateOffloader:
     ) -> torch.Tensor:
         current = self._cpu_state[param].get(key)
         if current is None or current.shape != tensor.shape or current.dtype != tensor.dtype:
-            current = self._new_cpu_buffer(tensor)
+            current = self._new_cpu_buffer(tensor, key)
             self._cpu_state[param][key] = current
         return current
 
     def _cpu_buffer_for_master(self, param: torch.Tensor, tensor: torch.Tensor) -> torch.Tensor:
         current = self._cpu_master.get(param)
         if current is None or current.shape != tensor.shape or current.dtype != tensor.dtype:
-            current = self._new_cpu_buffer(tensor)
+            current = self._new_cpu_buffer(tensor, None)
             self._cpu_master[param] = current
         return current
 
@@ -468,8 +528,10 @@ class ChunkedOptimizerStateOffloader:
             adopted_keys = set()
             for key, value in tuple(self.optimizer.state.get(param, {}).items()):
                 if self._is_offloadable_state(param, key, value) and value.device.type == "cpu":
-                    if not value.is_pinned():
-                        pinned_value = self._new_cpu_buffer(value)
+                    if not value.is_pinned() or (
+                        self._cpu_slabs is not None and self._cpu_state[param].get(key) is not value
+                    ):
+                        pinned_value = self._new_cpu_buffer(value, key)
                         pinned_value.copy_(value)
                         self.optimizer.state[param][key] = pinned_value
                         value = pinned_value

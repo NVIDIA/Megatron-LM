@@ -141,3 +141,10 @@ The deprecated `--offload-optimizer-states` argument remains as a parser compati
 Configuration validation emits a visible `FutureWarning`, enables the new mode, and consumes the
 legacy field so copying the normalized configuration does not warn again. Its default-equivalent
 settings are chunk size `0` and fraction `1.0`, with the restrictions above.
+
+For hosts whose pinned allocator rounds every request to a power of two,
+`--optimizer-state-offload-pack-cpu-buffers` packs recurring same-size canonical
+masters and optimizer states into pinned slabs when this reduces allocator bytes.
+Views retain their native dtype and shape. Slabs are allocated on demand, up to
+1 GiB per shared allocation. Larger individual states use their usual allocation.
+The flag preserves GPU staging, transfer order and the optimizer's update.

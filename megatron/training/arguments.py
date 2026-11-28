@@ -4675,6 +4675,11 @@ def _add_training_args(parser):
         help='Release compact LayerWise expert BF16 gradient buffers during eager Muon updates.',
     )
     group.add_argument(
+        '--optimizer-state-offload-pack-cpu-buffers', action='store_true',
+        help='Pack same-size chunked-offload masters and optimizer states into shared '
+        'pinned CPU storage to reduce host allocator rounding.',
+    )
+    group.add_argument(
         '--optimizer-state-offload-chunk-size-mb',
         type=int,
         default=0,

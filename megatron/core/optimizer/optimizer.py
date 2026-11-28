@@ -341,6 +341,7 @@ class MegatronOptimizer(ABC):
             optimizer=self.optimizer,
             master_params=master_params,
             chunk_size_bytes=self.config.optimizer_state_offload_chunk_size_mb * 1024 * 1024,
+            pack_cpu_buffers=self.config.optimizer_state_offload_pack_cpu_buffers,
             offload_fraction=self.config.optimizer_state_offload_fraction,
             state_dtypes=state_dtypes,
             optimizer_owned_master_dtypes=optimizer_owned_master_dtypes,
