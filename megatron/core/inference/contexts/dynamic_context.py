@@ -415,8 +415,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 "context_parallel_size and the CP process group must both have size 1."
             )
 
-        # Since we do not allow two simulatanesous inference contexts, any inference buffers
-        # allocated by a previous context instantation are now invalid and must be dropped.
+        # Since we do not allow two simultaneous inference contexts, any inference buffers
+        # allocated by a previous context instantiation are now invalid and must be dropped.
         self.release_class_level_state()
 
         # Prefix caching configuration
