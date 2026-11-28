@@ -5341,7 +5341,8 @@ def train_step(
                 base_finalize_model_grads_func = finalize_model_grads_func or finalize_model_grads
 
             def finalize_model_grads_with_state_reload(*fmg_args, **fmg_kwargs):
-                optimizer.prefetch_optimizer_state_for_gradient_finalization()
+                if not getattr(optimizer_config, "optimizer_offload_expert_grad_buffers", False):
+                    optimizer.prefetch_optimizer_state_for_gradient_finalization()
                 return base_finalize_model_grads_func(*fmg_args, **fmg_kwargs)
 
             setattr(
@@ -5655,7 +5656,15 @@ def train_step(
         else nullcontext()
     )
     with _opt_cm as _opt_span:
-        update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        update_window = nullcontext()
+        if getattr(optimizer_config, "optimizer_offload_expert_grad_buffers", False):
+            from megatron.core.optimizer.cpu_offloading.expert_grad_buffers import (
+                expert_grad_buffer_window,
+            )
+
+            update_window = expert_grad_buffer_window(optimizer)
+        with update_window:
+            update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         if _opt_span is not None:
             _otel_set_attrs(_opt_span, {"megatron.update_successful": bool(update_successful)})
 

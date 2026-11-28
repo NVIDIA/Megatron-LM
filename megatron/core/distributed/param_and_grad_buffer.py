@@ -519,7 +519,7 @@ class _ParamAndGradBucketGroup:
                     fatal=False,
                 )
 
-    def start_param_sync(self, force_sync: bool = False):
+    def start_param_sync(self, force_sync: bool = False, *, host_masters_ready: bool = False):
         """
         Initiates all necessary param all-gathers for this bucket.
 
@@ -632,7 +632,15 @@ class _ParamAndGradBucketGroup:
                             param_end = local_offset + param.numel()
                             destination = local_slot_view[local_offset:param_end]
                             main_param = getattr(param, "main_param", None)
-                            if main_param is not None and main_param.device == destination.device:
+                            if host_masters_ready and main_param is not None and main_param.is_cpu:
+                                if not main_param.is_pinned() or async_op:
+                                    raise RuntimeError("Host master gathering requires synchronous pinned CPU input.")
+                                # The update window waited for D2H. Keep the identical GPU
+                                # FP32-to-BF16 cast, staging at most one owner tensor.
+                                device_master = main_param.detach().to(destination.device, non_blocking=True)
+                                destination.copy_(device_master.view(-1))
+                                del device_master
+                            elif main_param is not None and main_param.device == destination.device:
                                 # Let copy_ cast fp32 directly into the bf16 arena instead
                                 # of allocating an equally large intermediate tensor.
                                 destination.copy_(main_param.detach().view(-1))

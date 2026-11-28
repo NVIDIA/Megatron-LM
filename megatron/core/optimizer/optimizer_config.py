@@ -448,6 +448,9 @@ class OptimizerConfig:
     window and are not bounded by this value.
     """
 
+    optimizer_offload_expert_grad_buffers: bool = False
+    """Release compact, reduced expert gradient replica storage during Muon updates."""
+
     optimizer_state_offload_fraction: float = 1.0
     """Fraction of optimizer parameter bundles whose state and master weights are offloaded."""
 

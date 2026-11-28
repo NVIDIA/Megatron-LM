@@ -2721,6 +2721,19 @@ def validate_args(args, defaults={}):
 
     # Optimizer configuration normalizes the deprecated spelling. Include it here so
     # cross-config validation still runs before that configuration is constructed.
+    if args.optimizer_offload_expert_grad_buffers:
+        if not (
+            args.optimizer == "muon" and args.chunked_optimizer_state_offload
+            and args.optimizer_state_offload_fraction == 1.0
+            and args.cuda_graph_impl == "none" and args.use_distributed_optimizer
+            and not args.use_layer_wise_param_layout and not args.overlap_param_gather
+            and not args.overlap_param_gather_with_optimizer_step and not args.nccl_ub
+            and args.reuse_grad_buf_for_mxfp8_param_ag and args.grad_reduce_in_bf16
+        ):
+            raise ValueError(
+                "Expert gradient buffer offload requires eager compact distributed Muon, full "
+                "chunked state offload, BF16 gradients, synchronous MXFP8 gather and no NCCL UB."
+            )
     if (
         args.chunked_optimizer_state_offload or args.offload_optimizer_states
     ) and args.optimizer_state_offload_fraction > 0.0:
@@ -4656,6 +4669,10 @@ def _add_training_args(parser):
         help='Keep selected optimizer tensor states and master weights in CPU memory between '
         'updates. GPU tensor-state updates run in bounded chunks, while selected master '
         'weights use one full restore window.',
+    )
+    group.add_argument(
+        '--optimizer-offload-expert-grad-buffers', action='store_true',
+        help='Release compact LayerWise expert BF16 gradient buffers during eager Muon updates.',
     )
     group.add_argument(
         '--optimizer-state-offload-chunk-size-mb',

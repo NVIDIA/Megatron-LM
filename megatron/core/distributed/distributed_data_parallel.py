@@ -680,7 +680,7 @@ class DistributedDataParallel(_BaseDataParallel):
                 bucket_group.is_last_microbatch = True
 
     def _start_bucket_group_param_sync(
-        self, bucket_group: '_ParamAndGradBucketGroup', force_sync: bool
+        self, bucket_group: '_ParamAndGradBucketGroup', force_sync: bool, *, host_masters_ready: bool = False
     ) -> None:
         """Dispatch one bucket group's param all-gather + run the FP8 / MXFP8 / FP4
         post-all-gather work the synchronous path needs.
@@ -690,7 +690,10 @@ class DistributedDataParallel(_BaseDataParallel):
         ``DistributedOptimizer`` pair) can sync only their own buckets without
         losing the post-processing that follows the collective.
         """
-        bucket_group.start_param_sync(force_sync=force_sync)
+        if host_masters_ready:
+            bucket_group.start_param_sync(force_sync=force_sync, host_masters_ready=True)
+        else:
+            bucket_group.start_param_sync(force_sync=force_sync)
 
         if self.ddp_config.overlap_param_gather:
             return

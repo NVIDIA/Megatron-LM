@@ -1507,7 +1507,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         if not self.is_stub_optimizer and not self.layerwise_param_sync_via_bucket_group:
             self.allgather_params()
 
-    def start_param_sync_for_bucket_group_subset(self, force_sync: bool = False) -> None:
+    def start_param_sync_for_bucket_group_subset(
+        self, force_sync: bool = False, *, host_masters_ready: bool = False
+    ) -> None:
         """Trigger ``start_param_sync`` on LayerWise-managed bucket groups only.
 
         Walks each model chunk's dense + expert-parallel bucket groups and
@@ -1533,7 +1535,12 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 if bucket_group.buckets and _bucket_is_managed_by_layer_wise_optimizer(
                     bucket_group.buckets[0]
                 ):
-                    model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=force_sync)
+                    if host_masters_ready:
+                        model_chunk._start_bucket_group_param_sync(
+                            bucket_group, force_sync=force_sync, host_masters_ready=True
+                        )
+                    else:
+                        model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=force_sync)
                     if pin:
                         bucket_group.param_gather_pinned_before_master_offload = True
 
@@ -1547,6 +1554,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         ``step``.
         """
         success = super().step_with_ready_grads()
+        window = getattr(self, "_expert_grad_buffer_window", None)
+        if window is not None:
+            window.restore_before_gather()
 
         # All-gather updated params. If overlap_param_gather is True, the all-gather
         # is deferred to the forward pre-hooks via DDP bucket infrastructure.
@@ -1555,7 +1565,10 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 # Full layouts use the standard DDP buffer all-gather. With
                 # use_layer_wise_param_layout=False, the variable-size path uses grad_data.
                 # Both cases sync only the LayerWise-owned bucket groups.
-                self.start_param_sync_for_bucket_group_subset()
+                if window is None:
+                    self.start_param_sync_for_bucket_group_subset()
+                else:
+                    self.start_param_sync_for_bucket_group_subset(host_masters_ready=True)
             else:
                 self.allgather_params()
 
