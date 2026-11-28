@@ -296,8 +296,8 @@ class DynamicInferenceEngine(
                             max_step = int(val)
                     self.inference_step_offset = int(max_step)
 
-        # Since we do not allow two simulatanesous inference engines, any inference buffers
-        # allocated by a previous engine instantation are now invalid and must be dropped.
+        # Since we do not allow two simultaneous inference engines, any inference buffers
+        # allocated by a previous engine instantiation are now invalid and must be dropped.
         release_model_inference_buffers(controller.inference_wrapped_model.model)
 
         if start_suspended:

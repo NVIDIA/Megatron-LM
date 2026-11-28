@@ -406,8 +406,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
     def __init__(self, model_config: TransformerConfig, inference_config: InferenceConfig):
         super().__init__(inference_config=inference_config)
 
-        # Since we do not allow two simulatanesous inference contexts, any inference buffers
-        # allocated by a previous context instantation are now invalid and must be dropped.
+        # Since we do not allow two simultaneous inference contexts, any inference buffers
+        # allocated by a previous context instantiation are now invalid and must be dropped.
         self.release_class_level_state()
 
         # Prefix caching configuration
