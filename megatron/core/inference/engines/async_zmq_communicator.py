@@ -24,7 +24,8 @@ class RankedPubSub:
     def __init__(self, readiness_topic_prefix: bytes):
         self.readiness_topic_prefix = readiness_topic_prefix
 
-    def _readiness_topic(self, rank: int) -> bytes:
+    def readiness_topic(self, rank: int) -> bytes:
+        """The topic `rank` subscribes to so the publisher can see it join."""
         return self.readiness_topic_prefix + struct.pack("!I", rank)
 
     @staticmethod
@@ -40,7 +41,7 @@ class RankedPubSub:
         subscriber_socket.connect(address)
         # Subscribe to readiness before the empty collective topic so XPUB
         # receives an explicit identity command for this rank.
-        subscriber_socket.setsockopt(zmq.SUBSCRIBE, self._readiness_topic(rank))
+        subscriber_socket.setsockopt(zmq.SUBSCRIBE, self.readiness_topic(rank))
         subscriber_socket.setsockopt_string(zmq.SUBSCRIBE, "")
         return subscriber_socket
 
@@ -48,7 +49,7 @@ class RankedPubSub:
         self, publisher_socket: zmq.Socket, ranks: Iterable[int], *, timeout_ms: int = 60_000
     ) -> None:
         """Wait until the XPUB socket reports every distinct rank as subscribed."""
-        topics_by_rank = {rank: self._readiness_topic(rank) for rank in ranks}
+        topics_by_rank = {rank: self.readiness_topic(rank) for rank in ranks}
         expected_topics = set(topics_by_rank.values())
         subscribed_topics = set()
         publisher_socket.setsockopt(zmq.RCVTIMEO, timeout_ms)

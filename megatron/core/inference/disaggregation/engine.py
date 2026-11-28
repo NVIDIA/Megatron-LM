@@ -41,15 +41,10 @@ class StateHandoffDynamicInferenceEngine(InferenceStateHandoffMixin, DynamicInfe
             # guarantees REGISTER_KV is processed before ENGINE_REPLY.
             for request in requests:
                 if request.disaggregated_params:
-                    self.socket_for_receiving_requests.send(
-                        msgpack.packb(
-                            [
-                                Headers.REGISTER_KV.value,
-                                request.request_id,
-                                self._require_handoff_claim,
-                            ]
-                        )
+                    frame = msgpack.packb(
+                        [Headers.REGISTER_KV.value, request.request_id, self._require_handoff_claim]
                     )
+                    self.coordinator_client.send_to_coordinator([frame])
         super()._send_requests_to_coordinator(requests)
 
 
@@ -126,17 +121,15 @@ class DisaggDynamicInferenceEngine(StateHandoffDynamicInferenceEngine):
         """Tell the native coordinator that decode no longer needs source storage."""
 
         if self._disagg_config is not None and self.is_mp_coordinator:
-            self.socket_for_receiving_requests.send(
-                msgpack.packb([Headers.KV_READ_DONE.value, int(request_id)], use_bin_type=True)
-            )
+            frame = msgpack.packb([Headers.KV_READ_DONE.value, int(request_id)], use_bin_type=True)
+            self.coordinator_client.send_to_coordinator([frame])
 
     def _notify_kv_transfer_ready(self, request_id: int, cached_prefix_blocks: int) -> None:
         """Tell the native coordinator that NCCL destination storage is committed."""
 
         if self._disagg_config is not None and self.is_mp_coordinator:
-            self.socket_for_receiving_requests.send(
-                msgpack.packb(
-                    [Headers.KV_TRANSFER_READY.value, int(request_id), int(cached_prefix_blocks)],
-                    use_bin_type=True,
-                )
+            frame = msgpack.packb(
+                [Headers.KV_TRANSFER_READY.value, int(request_id), int(cached_prefix_blocks)],
+                use_bin_type=True,
             )
+            self.coordinator_client.send_to_coordinator([frame])

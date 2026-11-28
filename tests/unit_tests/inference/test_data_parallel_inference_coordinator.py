@@ -518,7 +518,7 @@ class DummyEngine(DynamicInferenceEngine):
                 to_remove.append(request_id)
                 # Send signal to coordinator, framed the way a real engine does.
                 if self.is_mp_coordinator:
-                    self.socket_for_receiving_requests.send_multipart(
+                    self.coordinator_client.send_to_coordinator(
                         _engine_reply_frames([finished_request.serialize()])
                     )
 
@@ -559,6 +559,9 @@ async def cleanup_engine(engine, client=None, timeout=30.0):
             await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
         except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
             # Graceful stop failed — fall back to forcible cleanup.
+            coordinator_client = getattr(engine, 'coordinator_client', None)
+            if coordinator_client is not None:
+                coordinator_client.shutdown()
             for attr in ('expert_parallel_zmq_communicator', 'world_zmq_communicator'):
                 comm = getattr(engine, attr, None)
                 if comm is not None:

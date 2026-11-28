@@ -49,7 +49,7 @@ def test_prefill_reply_registers_external_ownership_or_sends_compact_native_meta
     engine._kv_transfer_role = "prefill"
     engine.local_metadata_ledger_enabled = False
     engine.payload_stager = None
-    engine.socket_for_receiving_requests = MagicMock()
+    engine.coordinator_client = MagicMock()
     handoff = {"request_id": 7, "block_ids": [1], "kv_meta": {"agent": "prefill"}}
     serialized = {"request_id": 7, "prompt_tokens": [1] * 16384, "disaggregated_params": handoff}
     request = SimpleNamespace(
@@ -61,7 +61,7 @@ def test_prefill_reply_registers_external_ownership_or_sends_compact_native_meta
         serialize=MagicMock(return_value=serialized),
     )
     engine._send_requests_to_coordinator([request])
-    calls = engine.socket_for_receiving_requests.mock_calls
+    calls = engine.coordinator_client.send_to_coordinator.call_args_list
     if native:
         assert len(calls) == 1
         request.serialize.assert_not_called()
@@ -72,7 +72,7 @@ def test_prefill_reply_registers_external_ownership_or_sends_compact_native_meta
             "offload_frame": msgpack.packb(request.offload_params, use_bin_type=True),
         }
     else:
-        assert msgpack.unpackb(calls[0].args[0]) == [Headers.REGISTER_KV.value, 7, require_claim]
+        assert msgpack.unpackb(calls[0].args[0][0]) == [Headers.REGISTER_KV.value, 7, require_claim]
         expected = serialized
     reply = calls[-1].args[0]
     assert msgpack.unpackb(reply[0]) == [Headers.ENGINE_REPLY.value, [[7, False]]]

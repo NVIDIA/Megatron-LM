@@ -21,8 +21,8 @@ class DynamoDynamicInferenceEngine(StateHandoffDynamicInferenceEngine):
         """Observe scheduling progress from the engine thread, not a timer thread."""
         self._progress_callback = callback
 
-    def schedule_requests(self) -> int:
-        count = super().schedule_requests()
+    async def schedule_requests(self) -> int:
+        count = await super().schedule_requests()
         if (
             self.rank == 0
             and self.state == EngineState.RUNNING

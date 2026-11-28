@@ -626,7 +626,7 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
     prefill.local_metadata_ledger_enabled = True
     prefill.local_metadata_ledger = {}
     prefill.payload_stager = mock.Mock()
-    prefill.socket_for_receiving_requests = mock.Mock()
+    prefill.coordinator_client = mock.Mock()
     prefill.finished_request_count = 0
     prefill.context = mock.Mock()
     source = DynamicInferenceRequest(
@@ -663,9 +663,7 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
     prefill._send_requests_to_coordinator([completed])
     assert prefill.local_metadata_ledger == {}
     prefill.payload_stager.stage.assert_not_called()
-    wire = msgpack.unpackb(
-        prefill.socket_for_receiving_requests.send_multipart.call_args.args[0][1]
-    )
+    wire = msgpack.unpackb(prefill.coordinator_client.send_to_coordinator.call_args.args[0][1])
     kv_meta = wire["disaggregated_params"]["kv_meta"]
 
     decode = _HandoffHarness(handoff_loop)
@@ -710,7 +708,7 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
     sink.local_metadata_ledger = {}
     sink.payload_stager = mock.Mock()
     sink.payload_stager.stage.return_value = RequestPayloadStageResult()
-    sink.socket_for_receiving_requests = mock.Mock()
+    sink.coordinator_client = mock.Mock()
     sink._staging_tasks = set()
     request.status = Status.COMPLETED
 
@@ -1397,7 +1395,7 @@ def test_immediate_handoff_completion_resolves_request_future(handoff_loop, use_
     engine.is_mp_coordinator = use_coordinator
     engine.local_metadata_ledger_enabled = False
     engine.payload_stager = None
-    engine.socket_for_receiving_requests = mock.Mock()
+    engine.coordinator_client = mock.Mock()
     engine._partial_emit_lengths = {7: 1}
     engine.context = mock.Mock()
     tokenizer = SimpleNamespace(eod=None, detokenize=mock.Mock(return_value="answer"))
@@ -1414,7 +1412,7 @@ def test_immediate_handoff_completion_resolves_request_future(handoff_loop, use_
     assert engine.finished_request_count == 1
     assert 7 not in engine.requests
     # No step follows this completion, so the coordinator reply leaves now.
-    assert engine.socket_for_receiving_requests.send_multipart.call_count == int(use_coordinator)
+    assert engine.coordinator_client.send_to_coordinator.call_count == int(use_coordinator)
     assert (7 not in engine._partial_emit_lengths) == use_coordinator
 
 
@@ -2110,6 +2108,8 @@ class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
         self._ep_consensus_loop_counter = 0
         self._last_ep_consensus = (0, False)
         self.use_synchronous_zmq_collectives = False
+        # No message ever arrives: an idle iteration waits out the handoff poll period.
+        self.coordinator_client = SimpleNamespace(readable=asyncio.Event().wait)
         self.waiting_request_ids = deque([7])
         self.context = SimpleNamespace(
             step_count=0, prefix_cache_lru_clock=0, get_active_request_count=lambda: 0
@@ -2130,7 +2130,7 @@ class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
         self.all_reduce_inputs.append(local_work)
         return max(local_work, self._peer_work), consensus
 
-    def schedule_requests(self):
+    async def schedule_requests(self):
         self._iterations_left -= 1
         if self._iterations_left < 0:
             self.state = EngineState.STOPPING

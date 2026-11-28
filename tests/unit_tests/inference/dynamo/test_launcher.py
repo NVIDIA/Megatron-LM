@@ -245,23 +245,28 @@ async def test_external_readiness_does_not_require_child_process():
     await task
 
 
-def test_progress_requires_successful_running_engine_scheduling():
+@pytest.mark.asyncio
+async def test_progress_requires_successful_running_engine_scheduling():
     engine = object.__new__(DynamoDynamicInferenceEngine)
     engine.rank = 0
     engine.state = EngineState.RUNNING
     engine._last_progress_time = 0.0
     report = MagicMock()
     engine.set_progress_callback(report)
-    with patch.object(StateHandoffDynamicInferenceEngine, "schedule_requests", return_value=3):
-        assert engine.schedule_requests() == 3
+    with patch.object(
+        StateHandoffDynamicInferenceEngine, "schedule_requests", AsyncMock(return_value=3)
+    ):
+        assert await engine.schedule_requests() == 3
         report.assert_called_once()
         engine.state = EngineState.PAUSED
-        engine.schedule_requests()
+        await engine.schedule_requests()
         report.assert_called_once()
     engine.state = EngineState.RUNNING
     with patch.object(
-        StateHandoffDynamicInferenceEngine, "schedule_requests", side_effect=RuntimeError("stalled")
+        StateHandoffDynamicInferenceEngine,
+        "schedule_requests",
+        AsyncMock(side_effect=RuntimeError("stalled")),
     ):
         with pytest.raises(RuntimeError, match="stalled"):
-            engine.schedule_requests()
+            await engine.schedule_requests()
     report.assert_called_once()

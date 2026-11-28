@@ -13,7 +13,6 @@ from typing import Dict, List, Optional, Tuple, TypedDict
 import torch
 
 from megatron.core.inference.config import AsyncScheduleMode
-from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import DynamicInferenceRequest, Status
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
@@ -27,13 +26,6 @@ from megatron.core.utils import (
     nvtx_range_push,
     trace_async_exceptions,
 )
-
-try:
-    import msgpack
-
-    HAVE_MSGPACK = True
-except:
-    HAVE_MSGPACK = False
 
 try:
     import wandb  # pylint: disable=unused-import
@@ -663,12 +655,10 @@ class EngineLoopMixin:
                 entry.future.cancel()
 
         # ZMQ cleanup; designed to be idempotent.
-        sock = getattr(self, 'socket_for_receiving_requests', None)
-        if sock is not None and not sock.closed:
-            try:
-                sock.send(msgpack.packb([Headers.DISCONNECT.value], use_bin_type=True))
-            except Exception:
-                pass
+        # The client sends DISCONNECT, closes its sockets and terminates its private context.
+        coordinator_client = getattr(self, 'coordinator_client', None)
+        if coordinator_client is not None:
+            coordinator_client.shutdown()
         for socket in getattr(self, 'zmq_sockets', []):
             socket.close(linger=0)
         if hasattr(self, 'zmq_sockets'):
@@ -683,6 +673,7 @@ class EngineLoopMixin:
         # Set the stopped state at the very end.
         self._state_events[EngineState.STOPPED].set()
 
+    # NOTE: This will be eliminated by the intersection of #4341 and #2276.
     @trace_async_exceptions
     async def run_engine(self, *, loop: Optional[asyncio.AbstractEventLoop] = None):
         """Continually steps the engine asynchronously."""
@@ -720,6 +711,14 @@ class EngineLoopMixin:
         except asyncio.CancelledError:
             pass
 
+    def _something_to_run(self) -> bool:
+        """Whether the engine has something to do without a new message from the coordinator."""
+        if self.state in (EngineState.RUNNING, EngineState.PAUSING):
+            # Local work, or an EP peer's as of the last consensus.
+            return self._local_schedulable_count() > 0 or self._last_ep_consensus[0] > 0
+        # A state transition runs on its own; a paused or suspended engine waits for a signal.
+        return self.state not in (EngineState.PAUSED, EngineState.SUSPENDED)
+
     @trace_async_exceptions
     async def run_engine_with_coordinator(
         self, *, loop: Optional[asyncio.AbstractEventLoop] = None
@@ -729,7 +728,7 @@ class EngineLoopMixin:
         State-dependent behavior:
         - RUNNING: EP all-reduce to check for work, then step or idle.
         - PAUSING: EP all-reduce to reach consensus, then world barrier.
-        - PAUSED / SUSPENDED: Idle-sleep, wait for signals via schedule_requests().
+        - PAUSED / SUSPENDED: Nothing to run; the loop waits for a signal.
         - UNPAUSING / SUSPENDING / RESUMING / STOPPING: World barrier, then transition.
         - STOPPED: Teardown and exit.
         """
@@ -738,17 +737,23 @@ class EngineLoopMixin:
 
         try:
             while True:
-                self.schedule_requests()
+                if not self._something_to_run():
+                    # Wait for the next message. An engine that polls comes back after 10 ms:
+                    # an idle EP rank to the consensus, where a peer with new work is waiting
+                    # for its row, and a handoff engine to its transfers.
+                    # NOTE: This will be eliminated by the intersection of #4341 and #2276.
+                    polls = self.tp_ep_world_size > 1 or self._polls_handoff_state
+                    try:
+                        await asyncio.wait_for(
+                            self.coordinator_client.readable(), timeout=0.01 if polls else None
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                await self.schedule_requests()
 
                 if self.state in (EngineState.RUNNING, EngineState.PAUSING):
-                    local_schedulable = (
-                        self.context.get_active_request_count()
-                        + len(self.waiting_request_ids)
-                        + int(self.has_admittable_kv_import)
-                    )
-                    local_pending_transfers = (
-                        self.pending_kv_import_count + self.pending_kv_push_count
-                    )
+                    local_schedulable = self._local_schedulable_count()
+                    # NOTE: This will be simplified by the intersection of #4341 and #2276.
                     global_work_from_last_consensus, _ = self._last_ep_consensus
                     if (
                         self.tp_ep_world_size == 1
@@ -795,10 +800,6 @@ class EngineLoopMixin:
                     else:
                         # No work, but not all pausing means the engine has drained.
                         self._collect_gc_while_idle()
-                        await asyncio.sleep(0.001 if local_pending_transfers > 0 else 0.02)
-
-                elif self.state == EngineState.PAUSED:
-                    await asyncio.sleep(0.02)
 
                 elif self.state == EngineState.UNPAUSING:
                     await self._world_barrier()
@@ -814,9 +815,6 @@ class EngineLoopMixin:
                     await self._world_barrier()
                     self.state = EngineState.SUSPENDED
                     self._state_events[EngineState.SUSPENDED].set()
-
-                elif self.state == EngineState.SUSPENDED:
-                    await asyncio.sleep(0.02)
 
                 elif self.state == EngineState.RESUMING:
                     await self._world_barrier()

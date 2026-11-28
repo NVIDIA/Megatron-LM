@@ -171,7 +171,7 @@ class DummyEngine(DynamicInferenceEngine):
                 finished_requests.append(finished_request)
                 to_remove.append(request_id)
                 if self.is_mp_coordinator:
-                    self.socket_for_receiving_requests.send_multipart(
+                    self.coordinator_client.send_to_coordinator(
                         _engine_reply_frames([finished_request.serialize()])
                     )
 

@@ -73,6 +73,7 @@ class InferenceStateHandoffMixin:
     """Optional KV/SSM handoff behavior composed into the dynamic engine."""
 
     requires_recurrent_state_dummy_slot = True
+    _polls_handoff_state = True
 
     def _finalize_request(self, request_entry: RequestEntry) -> DynamicInferenceRequest:
         """Attach merged RL history before the completion is consumed or sent."""

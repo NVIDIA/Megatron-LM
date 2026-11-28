@@ -2,7 +2,6 @@
 
 """Real allocator/backpressure and message-level disaggregation regressions."""
 
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from threading import Event
@@ -12,10 +11,10 @@ import msgpack
 import pytest
 import torch
 import torch.distributed as dist
-import zmq
 
 from megatron.core.inference.config import KVCacheManagementMode, PrefixCachingEvictionPolicy
 from megatron.core.inference.engines.dynamic_engine import EngineState
+from megatron.core.inference.engines.engine_coordinator_client import EngineCoordinatorClient
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.sampling_params import SamplingParams
 from tests.unit_tests.inference.engines.disagg_test_utils import (
@@ -44,39 +43,41 @@ from tests.unit_tests.test_utilities import Utils
 
 @contextmanager
 def abort_channel(engine):
-    """Keep the real coordinator socket alive through delayed cancellation."""
-    context = zmq.Context()
-    receiver, sender, publisher = (
-        context.socket(zmq.PAIR),
-        context.socket(zmq.PAIR),
-        context.socket(zmq.PUB),
-    )
-    address = f"inproc://abort-handoff-{uuid.uuid4().hex}"
-    receiver.bind(address)
-    sender.connect(address)
+    """Keep a coordinator client in place through delayed cancellation.
+
+    Its DEALER and MP broadcast are mocked: what the DEALER's drain returns is what
+    the next schedule_requests() consumes, and its sends are the engine's replies.
+    """
+    client = EngineCoordinatorClient.__new__(EngineCoordinatorClient)
+    client.is_mp_coordinator = True
+    client._mp_channel = mock.Mock()
+    client._coord = mock.Mock()
     engine.is_mp_coordinator = True
     engine.use_coordinator = engine.local_metadata_ledger_enabled = True
-    engine.socket_for_receiving_requests = receiver
-    engine.model_parallel_publisher_socket = publisher
+    engine.coordinator_client = client
     try:
-        yield sender
+        yield client
     finally:
-        for socket in (receiver, sender, publisher):
-            socket.close(linger=0)
-        context.term()
+        del engine.coordinator_client
 
 
-def send_abort(engine, sender, request_id):
-    sender.send_multipart([msgpack.packb([Headers.ABORT_REQUEST.value, request_id])])
-    assert engine.socket_for_receiving_requests.poll(1000)
-    assert engine.schedule_requests() == 1
-    return sender.recv_multipart() if sender.poll(1000) else None
+def take_reply(channel):
+    """The oldest reply the engine sent to the coordinator and not yet taken, or None."""
+    sends = channel._coord.send.call_args_list
+    return list(sends.pop(0).args[0]) if sends else None
+
+
+def send_abort(engine, channel, request_id):
+    abort = [msgpack.packb([Headers.ABORT_REQUEST.value, request_id])]
+    channel._coord.drain.side_effect = [[abort]]
+    assert engine._run_coroutine_sync(engine.schedule_requests()) == 1
+    return take_reply(channel)
 
 
 def deliver_abort(engine, request_id):
-    """Deliver one ABORT through the production ZMQ receive handler."""
-    with abort_channel(engine) as sender:
-        return send_abort(engine, sender, request_id)
+    """Deliver one ABORT through the production coordinator-message handler."""
+    with abort_channel(engine) as channel:
+        return send_abort(engine, channel, request_id)
 
 
 @pytest.mark.parametrize("policy", list(PrefixCachingEvictionPolicy))
@@ -281,9 +282,9 @@ def test_abort_inflight_handoff_retains_storage_until_real_nccl_settles(transpor
         witness = None
         if not source:
             assert not future.done()
-            sender = stack.enter_context(abort_channel(engine))
+            channel = stack.enter_context(abort_channel(engine))
             with ForwardWitness(engine) as witness:
-                reply = send_abort(engine, sender, 101)
+                reply = send_abort(engine, channel, 101)
             assert not future.done() and pending.cancel_requested
             assert list(engine._pending_kv_imports) == [pending]
             assert not engine._quarantined_kv_imports
@@ -317,13 +318,14 @@ def test_abort_inflight_handoff_retains_storage_until_real_nccl_settles(transpor
             assert engine._admit_pending_kv_imports() == 0
             assert future.cancelled() and not engine._pending_kv_imports
             assert not engine._quarantined_kv_imports
-            assert sender.poll(1000)
-            assert msgpack.unpackb(sender.recv(), raw=False) == [
+            reply = take_reply(channel)
+            assert reply is not None
+            assert msgpack.unpackb(reply[0], raw=False) == [
                 Headers.REQUEST_ABORTED.value,
                 101,
                 True,
             ]
-            assert send_abort(engine, sender, 101) is None
+            assert send_abort(engine, channel, 101) is None
             assert (
                 engine.context.kv_block_allocator.pc_state.block_ref_counts[owned_blocks] == 0
             ).all()
