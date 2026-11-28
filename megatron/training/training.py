@@ -4642,6 +4642,23 @@ def loop_optimizer_param_group_lines(model, config, config_overrides):
     return lines
 
 
+def _offload_optimizer_after_setup(optimizer, config):
+    """Release selected optimizer storage after load when model parameters are ready."""
+    if (
+        optimizer is None
+        or not config.chunked_optimizer_state_offload
+        or config.optimizer_state_offload_fraction == 0
+        or config.overlap_param_gather
+        or optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
+    ):
+        return
+    optimizer.offload_optimizer_state_for_forward()
+    # The copies run on a D2H stream. Release the completed allocator blocks
+    # before startup collectives ask CUDA for their communicator buffers.
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+
+
 def setup_model_and_optimizer(
     model_type,
     model_provider_func=None,
@@ -5091,6 +5108,8 @@ def setup_model_and_optimizer(
         )
         torch.distributed.barrier()
         exit()
+
+    _offload_optimizer_after_setup(optimizer, cfg.optimizer)
 
     # Match training_log's activation gate so every enabled writer is reduced and cleared once
     # per step. Establish its PP-agreed capacity before the first forward/capture.
