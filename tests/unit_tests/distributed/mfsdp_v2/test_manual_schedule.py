@@ -30,29 +30,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_gro
 )
 
 
-def unshard_parameter(parameter, allgather_stream):
-    """Start gathering the parameter's group without waiting on compute."""
-    group = get_containing_parameter_group(parameter)
-    with torch.cuda.stream(allgather_stream):
-        group.unshard_parameters()
-
-
-def reshard_parameter(parameter, allgather_stream):
-    """Reshard the parameter's group after its last consumer."""
-    group = get_containing_parameter_group(parameter)
-    allgather_stream.wait_stream(torch.cuda.current_stream(allgather_stream.device))
-    with torch.cuda.stream(allgather_stream):
-        group.reshard_parameters()
-
-
-def reduce_parameter_gradients(parameter, reduction_stream):
-    """Reduce completed gradients for the parameter's group."""
-    group = get_containing_parameter_group(parameter)
-    reduction_stream.wait_stream(torch.cuda.current_stream(reduction_stream.device))
-    with torch.cuda.stream(reduction_stream):
-        group.reduce_gradients()
-
-
 class ScheduledLinearFunction(torch.autograd.Function):
     """Compute a linear and explicitly schedule its weight's backward lifecycle."""
 
@@ -68,20 +45,26 @@ class ScheduledLinearFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         """Overlap gathering W with dW, then reducing dW with dX."""
         weight = ctx.weight
+        group = get_containing_parameter_group(weight)
         (inputs,) = ctx.saved_tensors
         allgather_stream = ctx.fsdp_context.allgather_stream
         reduction_stream = ctx.fsdp_context.inner_reduction_stream
         compute_stream = ctx.fsdp_context.current_stream()
         allgather_stream.wait_stream(compute_stream)
-        unshard_parameter(weight, allgather_stream)
+        with torch.cuda.stream(allgather_stream):
+            group.unshard_parameters()
 
         # dW depends on the input and output gradient, so it need not wait for W.
         weight.grad = grad_output.t().matmul(inputs)
-        reduce_parameter_gradients(weight, reduction_stream)
+        reduction_stream.wait_stream(compute_stream)
+        with torch.cuda.stream(reduction_stream):
+            group.reduce_gradients()
 
         compute_stream.wait_stream(allgather_stream)
         grad_input = grad_output.matmul(weight) if ctx.needs_input_grad[0] else None
-        reshard_parameter(weight, allgather_stream)
+        allgather_stream.wait_stream(compute_stream)
+        with torch.cuda.stream(allgather_stream):
+            group.reshard_parameters()
         # The group reduction installs optimizer gradients directly.
         return grad_input, None, None
 
@@ -91,13 +74,17 @@ class ScheduledLinear(nn.Linear):
 
     def forward(self, inputs, fsdp_context):
         """Gather W for forward compute and release it afterward."""
+        group = get_containing_parameter_group(self.weight)
         allgather_stream = fsdp_context.allgather_stream
         compute_stream = fsdp_context.current_stream()
         allgather_stream.wait_stream(compute_stream)
-        unshard_parameter(self.weight, allgather_stream)
+        with torch.cuda.stream(allgather_stream):
+            group.unshard_parameters()
         compute_stream.wait_stream(allgather_stream)
         output = ScheduledLinearFunction.apply(inputs, self.weight, fsdp_context)
-        reshard_parameter(self.weight, allgather_stream)
+        allgather_stream.wait_stream(compute_stream)
+        with torch.cuda.stream(allgather_stream):
+            group.reshard_parameters()
         return output
 
 
@@ -154,6 +141,7 @@ def test_manual_schedule_matches_dense_training(distributed_setup, shard_layout,
         loss = model(model_inputs, context).square().mean()
         torch.testing.assert_close(loss, reference_loss)
         loss.backward()
+        # Join gradient reductions before inspecting gradients or updating weights.
         context.finish_grad_sync()
         if inputs.requires_grad:
             torch.testing.assert_close(model_inputs.grad, inputs.grad)
