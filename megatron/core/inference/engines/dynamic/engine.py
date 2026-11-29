@@ -707,7 +707,7 @@ class DynamicInferenceEngine(
                             if controller._mtp_commit_graph_supported():
                                 commit_rows = n * controller.num_speculative_tokens
                                 context._mtp_setup_commit_graphed(n, n)
-                                unwrapped.compute_mtp_kv_write(
+                                unwrapped.compute_mtp_single_step(
                                     hidden_states=torch.zeros(
                                         (
                                             commit_rows // tp_size if sp_enabled else commit_rows,
@@ -725,6 +725,7 @@ class DynamicInferenceEngine(
                                     ),
                                     mtp_inference_context=context,
                                     cache_key=("mtp_commit", n),
+                                    compute_logits=False,
                                 )
                                 context.mtp_metadata.end_forward()
 
