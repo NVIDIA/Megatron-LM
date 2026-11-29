@@ -129,37 +129,42 @@ def test_manual_schedule_matches_dense_training(distributed_setup, shard_layout,
     optimizer = torch.optim.SGD(model.parameters(), lr=0.05, momentum=0.9)
     fully_shard_optimizer(optimizer)
     reference_optimizer = torch.optim.SGD(baseline.parameters(), lr=0.05, momentum=0.9)
-    torch.manual_seed(123 + dist.get_rank())
-    for step in range(3):
-        optimizer.zero_grad(set_to_none=True)
-        reference_optimizer.zero_grad(set_to_none=True)
-        inputs = torch.randn(512, 1024, device=device, requires_grad=step > 0)
-        reference_loss = baseline(inputs).square().mean()
-        reference_loss.backward()
+    torch.manual_seed(123 + setup.rank)
+    batches = torch.randn(3, 512, 1024, device=device)
+    replicated = [Replicate()] * mesh_ndim
 
-        model_inputs = inputs.detach().requires_grad_(inputs.requires_grad)
-        loss = model(model_inputs, context).square().mean()
-        torch.testing.assert_close(loss, reference_loss)
-        loss.backward()
-        # Join gradient reductions before inspecting gradients or updating weights.
-        context.finish_grad_sync()
-        if inputs.requires_grad:
-            torch.testing.assert_close(model_inputs.grad, inputs.grad)
+    def train(model, optimizer, *, fsdp_context=None):
+        history = {"losses": [], "input_gradients": [], "weight_gradients": [], "weights": []}
+        for step, batch in enumerate(batches):
+            optimizer.zero_grad(set_to_none=True)
+            inputs = batch.detach().requires_grad_(step > 0)
+            output = model(inputs) if fsdp_context is None else model(inputs, fsdp_context)
+            loss = output.square().mean()
+            history["losses"].append(loss.detach())
+            loss.backward()
 
-        for reference in baseline.parameters():
-            dist.all_reduce(reference.grad, op=dist.ReduceOp.AVG)
-        # MFSDP shard geometry need not match DTensor's ordinary chunk geometry.
-        references = dict(baseline.named_parameters())
-        for group in model.parameter_groups:
-            full_grad = group.pre_optimizer_main_grad.redistribute([Replicate()] * mesh_ndim)
-            for index, parameter in enumerate(group.fsdp_parameters):
-                reference = references[parameter.fqns[0]]
-                torch.testing.assert_close(full_grad.get_tensor_view(index), reference.grad)
-        optimizer.step()
-        reference_optimizer.step()
+            if fsdp_context is None:
+                dist.all_reduce(model.weight.grad, op=dist.ReduceOp.AVG)
+                full_grad = model.weight.grad
+            else:
+                # Join reductions before inspecting gradients or updating weights.
+                fsdp_context.finish_grad_sync()
+                (group,) = model.parameter_groups
+                full_grad = group.pre_optimizer_main_grad.redistribute(replicated).get_tensor_view(
+                    0
+                )
+            history["weight_gradients"].append(full_grad.detach().clone())
+            if inputs.grad is not None:
+                history["input_gradients"].append(inputs.grad.detach().clone())
 
-        for group in model.parameter_groups:
-            full_weight = group.main_weight.redistribute([Replicate()] * mesh_ndim)
-            for index, parameter in enumerate(group.fsdp_parameters):
-                reference = references[parameter.fqns[0]]
-                torch.testing.assert_close(full_weight.get_tensor_view(index), reference)
+            optimizer.step()
+            if fsdp_context is None:
+                full_weight = model.weight
+            else:
+                full_weight = group.main_weight.redistribute(replicated).get_tensor_view(0)
+            history["weights"].append(full_weight.detach().clone())
+        return history
+
+    baseline_history = train(baseline, reference_optimizer)
+    sharded_history = train(model, optimizer, fsdp_context=context)
+    torch.testing.assert_close(sharded_history, baseline_history)
