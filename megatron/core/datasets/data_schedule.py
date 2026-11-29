@@ -403,6 +403,7 @@ class DpBalancedScheduler(BasePackingScheduler):
                 ],
                 tp_group,
                 dev,
+                dtype=torch.float64,
             )
         )
         num_micro_batches = int(num_micro_batches)

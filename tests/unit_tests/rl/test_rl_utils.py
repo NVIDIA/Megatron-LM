@@ -73,6 +73,54 @@ SEQ = 4
 VOCAB = 768
 
 
+@pytest.mark.parametrize("num_sequences,expected", [(2, (5, 13)), (0, (0, 0))])
+def test_rl_forward_counts_only_real_packed_tokens(monkeypatch, num_sequences, expected):
+    with patch("logging.basicConfig"):
+        import train_rl
+
+    from megatron.training import training
+
+    tokens = torch.zeros(1, 16, dtype=torch.long)
+    cu_seqlens = torch.tensor([0, 2, 5, 16, 16], dtype=torch.int32)
+    params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu_seqlens) if num_sequences else None
+    config = RLConfig(rl_use_sequence_packing=True, rl_sequence_packing_max_sequences_per_bin=3)
+    monkeypatch.setattr(train_rl, "get_run_config", lambda: SimpleNamespace(rl=config))
+    monkeypatch.setattr(
+        train_rl, "get_rl_runtime_state", lambda: SimpleNamespace(packing_context=None)
+    )
+    monkeypatch.setattr(
+        train_rl,
+        "load_packed_data_by_index",
+        lambda *_: (
+            tokens,
+            None,
+            None,
+            None,
+            tokens,
+            None,
+            None,
+            [],
+            [2, 3][:num_sequences],
+            list(range(num_sequences)),
+            params,
+        ),
+    )
+    monkeypatch.setattr(train_rl, "stimer", MagicMock())
+    monkeypatch.setattr(train_rl, "get_timers", MagicMock)
+    monkeypatch.setattr(train_rl, "is_pipeline_last_stage", lambda: False)
+    monkeypatch.setattr(train_rl, "get_logprobs", lambda *args, **kwargs: tokens)
+    monkeypatch.setattr(training, "_seqlen_stats_in_iteration", None)
+    monkeypatch.setattr(training, "_seqlen_stats_active", False)
+    monkeypatch.setattr(training, "_seqlen_stats_are_global", False)
+
+    # A reused rollout bin contributes again when the next logical batch runs.
+    for _ in range(2):
+        for vp_stage in (0, 1):
+            model = SimpleNamespace(vp_stage=vp_stage, modules=lambda: [])
+            train_rl.forward_step(iter([(torch.tensor(0),)]), model)
+        assert training.consume_seqlen_stats_in_iteration() == expected
+
+
 def test_disagg_refit_reads_migrated_rl_config(monkeypatch):
     """Refit uses RLConfig while shard layout remains a launch argument."""
     rl_config = RLConfig(refit_method="nccl", refit_execution_batch_bytes=4096)

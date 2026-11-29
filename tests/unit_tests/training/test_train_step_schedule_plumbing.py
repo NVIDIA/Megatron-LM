@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+import torch
 
 from megatron.training import training as training_mod
 from megatron.training.models import T5ModelConfig
@@ -38,7 +39,15 @@ class _RerunThroughOptimizer(_Rerun):
 
 
 def _run(
-    *, args_overrides=None, model=None, optimizer=None, config=None, distillation=None, **kwargs
+    *,
+    args_overrides=None,
+    model=None,
+    optimizer=None,
+    config=None,
+    distillation=None,
+    rerun=None,
+    forward_backward_func=None,
+    **kwargs,
 ):
     args = SimpleNamespace(
         save_params_interval=None,
@@ -61,7 +70,7 @@ def _run(
     with (
         mock.patch.object(training_mod, "get_args", return_value=args),
         mock.patch.object(training_mod, "get_timers", return_value=mock.MagicMock()),
-        mock.patch.object(training_mod, "get_rerun_state_machine", return_value=_Rerun()),
+        mock.patch.object(training_mod, "get_rerun_state_machine", return_value=rerun or _Rerun()),
         mock.patch.object(training_mod, "get_num_microbatches", return_value=1),
         mock.patch.object(training_mod, "has_nvidia_modelopt", distillation is not None),
         mock.patch.object(
@@ -81,7 +90,7 @@ def _run(
             optimizer=optimizer,
             opt_param_scheduler=None,
             config=config or SimpleNamespace(),
-            forward_backward_func=lambda **kw: captured.update(kw) or [],
+            forward_backward_func=forward_backward_func or (lambda **kw: captured.update(kw) or []),
             iteration=0,
             **kwargs,
         )
@@ -104,6 +113,42 @@ def test_train_step_returns_scheduled_microbatch_count():
         captured = _run(config=SimpleNamespace(sequence_packing_scheduler='default_dynamic_cp'))
     assert captured['num_microbatches'] == captured['returned_num_microbatches'] == 3
     assert captured['data_iterator'] is packed_iterator
+
+
+@pytest.mark.parametrize("scheduler", [None, "dp_balanced"])
+def test_packed_stats_belong_to_one_attempt(monkeypatch, scheduler):
+    rerun = mock.Mock()
+    rerun.should_run_forward_backward.side_effect = [True, True, False]
+    rerun.should_checkpoint_and_exit.return_value = (False, True, 0)
+    packed_iterator = iter([1, 2])
+    wrap = mock.Mock(return_value=(packed_iterator, 2, 10, 26))
+    monkeypatch.setattr(training_mod, "wrap_data_iterator", wrap)
+    monkeypatch.setattr(training_mod, "get_attr_wrapped_model", lambda *_: object())
+    monkeypatch.setattr(training_mod, "_seqlen_stats_in_iteration", None)
+    monkeypatch.setattr(training_mod, "_seqlen_stats_active", False)
+    monkeypatch.setattr(training_mod, "_seqlen_stats_are_global", False)
+
+    def forward_backward(**kwargs):
+        if scheduler:
+            assert kwargs["data_iterator"] is packed_iterator
+        for vp_stage in (0, 1):
+            for _ in range(2):
+                training_mod.update_seqlen_stats_from_cu_seqlens(
+                    torch.tensor([0, 2, 5]), vp_stage=vp_stage
+                )
+        return []
+
+    # Simulate validation running the same packed producer between train iterations.
+    training_mod.update_seqlen_stats_from_cu_seqlens(torch.tensor([0, 7]))
+    _run(
+        config=SimpleNamespace(sequence_packing_scheduler=scheduler),
+        rerun=rerun,
+        forward_backward_func=forward_backward,
+    )
+
+    assert training_mod.consume_seqlen_stats_in_iteration() == (10, 26)
+    assert training_mod.consume_seqlen_stats_in_iteration() == (None, None)
+    assert wrap.call_count == int(scheduler is not None)
 
 
 @pytest.mark.parametrize("encoder_decoder", [False, True])

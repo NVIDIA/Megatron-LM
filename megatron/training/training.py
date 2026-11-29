@@ -266,6 +266,7 @@ stimer = StragglerDetector()
 _seqlen_stats_in_iteration: Optional[torch.Tensor] = None
 _seqlen_stats_active: bool = False
 _seqlen_stats_are_global: bool = False
+_seqlen_stats_captured: bool = False
 
 # Only report memory for first 3 checkpoint saves.
 num_checkpoints_memory_reported = 0
@@ -339,7 +340,7 @@ def print_datetime(string, override_timestamp=None):
     print_rank_0(f'[{string}] datetime: {time_str} ')
 
 
-def update_seqlen_stats_from_cu_seqlens(cu_seqlens):
+def update_seqlen_stats_from_cu_seqlens(cu_seqlens, *, vp_stage=None):
     """Add ``sum(L_i)`` and ``sum(L_i ** 2)`` from one micro-batch's REAL ``cu_seqlens``.
 
     Args:
@@ -348,6 +349,8 @@ def update_seqlen_stats_from_cu_seqlens(cu_seqlens):
             ``cu_seqlens`` rather than ``cu_seqlens_padded`` so the FLOPs
             metric reports useful work only, not work on CP-alignment or
             end-of-sequence padding tokens.
+        vp_stage: Virtual pipeline stage. Accumulate once per physical stage,
+            using its first virtual chunk when interleaving is enabled.
 
     Every rank in the same data-parallel group sees the same ``cu_seqlens`` (it is
     broadcast across TP/CP/PP). The per-micro-batch reduction stays on device --
@@ -356,8 +359,13 @@ def update_seqlen_stats_from_cu_seqlens(cu_seqlens):
     the all-reduce; BSHD callers that never invoke this function leave the
     flag at ``False`` and pay zero collective cost.
     """
-    global _seqlen_stats_in_iteration, _seqlen_stats_active, _seqlen_stats_are_global
-    if cu_seqlens is None or cu_seqlens.numel() < 2:
+    global _seqlen_stats_in_iteration, _seqlen_stats_active
+    if (
+        _seqlen_stats_are_global
+        or vp_stage not in (None, 0)
+        or cu_seqlens is None
+        or cu_seqlens.numel() < 2
+    ):
         return
     # Pin the accumulator to the current CUDA device when available so the
     # eventual all-reduce can use NCCL even if a caller passed a CPU tensor
@@ -375,7 +383,6 @@ def update_seqlen_stats_from_cu_seqlens(cu_seqlens):
     _seqlen_stats_in_iteration[0] += seqlens.sum()
     _seqlen_stats_in_iteration[1] += (seqlens * seqlens).sum()
     _seqlen_stats_active = True
-    _seqlen_stats_are_global = False
 
 
 def set_seqlen_stats_in_iteration(total_real_tokens, seqlen_squared_sum):
@@ -390,6 +397,15 @@ def set_seqlen_stats_in_iteration(total_real_tokens, seqlen_squared_sum):
     _seqlen_stats_in_iteration[1] = float(seqlen_squared_sum)
     _seqlen_stats_active = True
     _seqlen_stats_are_global = True
+
+
+def _reset_seqlen_stats_in_iteration() -> None:
+    """Clear packed stats without materializing or reducing them."""
+    global _seqlen_stats_active, _seqlen_stats_are_global
+    if _seqlen_stats_in_iteration is not None:
+        _seqlen_stats_in_iteration.zero_()
+    _seqlen_stats_active = False
+    _seqlen_stats_are_global = False
 
 
 def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float]]:
@@ -417,7 +433,6 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
     replicated across TP/CP/PP); the world all-reduce therefore overcounts by a
     factor of ``TP * CP * PP``, which we divide out.
     """
-    global _seqlen_stats_in_iteration, _seqlen_stats_active, _seqlen_stats_are_global
     if not _seqlen_stats_active:
         # BSHD path: never allocated the tensor; tell the caller to use the
         # closed-form defaults.
@@ -437,11 +452,7 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
         dedup = 1
     # Single host sync drains both stats at once.
     total_real_tokens, seqlen_squared_sum = t.tolist()
-    # Reset for the next iteration. Keep the tensor allocated so subsequent
-    # iterations reuse it without reallocating.
-    t.zero_()
-    _seqlen_stats_active = False
-    _seqlen_stats_are_global = False
+    _reset_seqlen_stats_in_iteration()
     return total_real_tokens / dedup, seqlen_squared_sum / dedup
 
 
@@ -2676,6 +2687,7 @@ def train_step(
         Observers exposing `observe_forward_backward` also receive a context around the
         forward-backward execution for short-lived tensors.
     """
+    global _seqlen_stats_active, _seqlen_stats_captured
     args = get_args()
     cfg = get_run_config()
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
@@ -2701,6 +2713,8 @@ def train_step(
     save_dgrads_in_this_iteration = (checkpoint.save_dgrads_interval is not None and
                                      (iteration + 1) % checkpoint.save_dgrads_interval == 0)
     while rerun_state_machine.should_run_forward_backward(rerun_data_iterator):
+        # Start with this attempt's data, even after evaluation or a diagnostic rerun.
+        _reset_seqlen_stats_in_iteration()
         # Set grad to zero.
         for model_chunk in model:
             model_chunk.zero_grad_buffer()
@@ -2767,12 +2781,12 @@ def train_step(
                     get_num_microbatches(),
                     pg_collection=get_attr_wrapped_model(model[0], "pg_collection"),
                 )
-                set_seqlen_stats_in_iteration(
-                    total_real_tokens_in_batch,
-                    seqlen_squared_sum_in_batch,
-                )
                 has_wrapped_data_iterator = True
                 rerun_data_iterator = packed_data_iterator
+            set_seqlen_stats_in_iteration(
+                total_real_tokens_in_batch,
+                seqlen_squared_sum_in_batch,
+            )
             forward_backward_data_iterator = packed_data_iterator
         else:
             scheduled_num_microbatches = get_num_microbatches()
@@ -2786,6 +2800,14 @@ def train_step(
         if save_dgrads_in_this_iteration:
             enable_dgrad_logging(model, checkpoint.save)
         grad_context, forward_only = _forward_backward_grad_context(cfg.train)
+        track_graph_stats = (
+            isinstance(forward_backward_func, FullCudaGraphWrapper)
+            and not forward_only
+            and not _seqlen_stats_are_global
+        )
+        replaying_graph = (
+            track_graph_stats and FullCudaGraphWrapper.cuda_graph["training"] is not None
+        )
         _fb_cm = step_spans.forward_backward(lambda: scheduled_num_microbatches)
         tensor_metric_context = nullcontext()
         observe_forward_backward = getattr(
@@ -2819,6 +2841,12 @@ def train_step(
                 p2p_communicator=p2p_communicator,
                 pg_collection=pg_collection,
             )
+        if track_graph_stats and FullCudaGraphWrapper.cuda_graph["training"] is not None:
+            # Replay runs the recorded tensor updates without re-running their Python flag setter.
+            if replaying_graph:
+                _seqlen_stats_active = _seqlen_stats_captured
+            else:
+                _seqlen_stats_captured = _seqlen_stats_active
         if save_activations_in_this_iteration:
             save_activations(iteration + 1)
             disable_activation_logging()
@@ -3555,7 +3583,7 @@ def _get_global_batch_size_for_iteration(cfg, num_microbatches=None) -> int:
 
 
 def _record_processed_tokens_for_committed_iteration(
-    args, cfg, packed_token_count=None, *, skip_train=False
+    cfg, sequence_length, packed_token_count=None, *, skip_train=False
 ) -> None:
     """Record the token count after Megatron commits a model-work iteration."""
     if skip_train:
@@ -3563,7 +3591,7 @@ def _record_processed_tokens_for_committed_iteration(
     _otel_training_metrics.record_processed_tokens_for_iteration(
         get_telemetry(),
         global_batch_size=_get_global_batch_size_for_iteration(cfg),
-        sequence_length=args.seq_length,
+        sequence_length=sequence_length,
         packed_token_count=packed_token_count,
     )
 
@@ -4719,7 +4747,10 @@ def train(
         # reached only after a real iteration is committed: dummy skips continue
         # above, inference-only passes are excluded, and pre-commit exits break.
         _record_processed_tokens_for_committed_iteration(
-            args, cfg, total_real_tokens_in_batch, skip_train=run_train_loop_without_updates
+            cfg,
+            sequence_length,
+            total_real_tokens_in_batch,
+            skip_train=run_train_loop_without_updates or cfg.train.freeze_all_layers,
         )
         num_floating_point_operations_in_batch = num_floating_point_operations(
             cfg.model,

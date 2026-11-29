@@ -14,7 +14,7 @@ from megatron.core.models.gpt import GPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.parallel_state import is_pipeline_last_stage
 from megatron.core.rerun_state_machine import get_rerun_state_machine
-from megatron.core.utils import StragglerDetector
+from megatron.core.utils import StragglerDetector, get_attr_wrapped_model
 from megatron.rl.callbacks import RLCheckpointCallback, RLLoggingCallback
 from megatron.rl.rl_utils import (
     calculate_grpo_loss,
@@ -35,6 +35,7 @@ from megatron.training.argument_utils import (
 )
 from megatron.training.arguments import core_transformer_config_from_args, parse_and_validate_args
 from megatron.training.global_vars import get_run_config, set_run_config
+from megatron.training.training import update_seqlen_stats_from_cu_seqlens
 from megatron.training.utils import is_hybrid_model
 from model_provider import model_provider
 
@@ -280,6 +281,16 @@ def forward_step(data_iterator, model: GPTModel, loss_only: bool = False):
                 max_seqlen_kv=tokens.shape[1],
                 pad_between_seqs=False,
             )
+
+    if cfg.rl.rl_use_sequence_packing:
+        vp_stage = get_attr_wrapped_model(model_to_use, "vp_stage")
+        cu_seqlens = packed_seq_params.cu_seqlens_q
+        # Ignore the padding slot. A repeated offset in a balancing bin contributes zero
+        # while keeping that rank in the packed-stats collective.
+        real_boundaries = (
+            cu_seqlens[: num_sequences + 1] if num_sequences else cu_seqlens[-1:].expand(2)
+        )
+        update_seqlen_stats_from_cu_seqlens(real_boundaries, vp_stage=vp_stage)
 
     # Clear RoPE cache to avoid inference tensor errors
     try:

@@ -348,7 +348,7 @@ def forward_step(data_iterator, model: HybridModel):
         packed_seq_params = cp_batch.get_packed_seq_params()
         padding_mask = batch.get("padding_mask")
         if cu_seqlens is not None:
-            update_seqlen_stats_from_cu_seqlens(cu_seqlens.squeeze(0))
+            update_seqlen_stats_from_cu_seqlens(cu_seqlens.squeeze(0), vp_stage=vp_stage)
 
         # Offline logits KD: record this microbatch's global (un-CP-sharded)
         # document boundaries so the saver can persist them alongside the
