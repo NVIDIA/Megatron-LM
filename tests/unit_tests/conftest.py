@@ -17,6 +17,7 @@ from tests.unit_tests.test_utilities import (
     reset_transient_process_state,
     restore_process_state,
     snapshot_process_state,
+    te_reads_legacy_grouped_env,
 )
 
 
@@ -74,14 +75,18 @@ def grouped_mlp_fusions(monkeypatch):
         register_forward_backward_fusion,
     )
 
-    checks = (
+    checks = [
         grouped_mlp._GroupedMLP_CuTeGEMMBase.is_supported,
         grouped_mlp.GroupedMLP_CuTeGEMMUnary.is_supported,
-        grouped_mlp._grouped_gemm_dsrelu_backward_supported,
-    )
+    ]
+    # TE 2.22 removed the separate dSReLU support cache.
+    legacy_check = getattr(grouped_mlp, "_grouped_gemm_dsrelu_backward_supported", None)
+    if legacy_check is not None:
+        checks.append(legacy_check)
     try:
         with monkeypatch.context() as patch:
-            patch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
+            if te_reads_legacy_grouped_env():
+                patch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
             # Older TE caches a disabled flag and omits registration during import.
             # Re-evaluate its real support checks and keep registry changes test-local.
             patch.setattr(
@@ -127,6 +132,7 @@ def require_te_fused_srelu_mlp(grouped_mlp_fusions):
 def run_config(monkeypatch):
     """Provide a config owner for isolated training-runtime consumers."""
     from megatron.core.optimizer import OptimizerConfig
+    from megatron.core.transformer import TransformerConfig
     from megatron.training import global_vars
     from megatron.training.config import (
         CheckpointConfig,
@@ -135,11 +141,16 @@ def run_config(monkeypatch):
         SchedulerConfig,
         TrainingConfig,
     )
+    from megatron.training.models import GPTModelConfig
 
     monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
     container = PretrainConfigContainer(
         train=TrainingConfig(),
-        model=None,
+        model=GPTModelConfig(
+            transformer=TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4),
+            seq_length=16,
+            vocab_size=128,
+        ),
         optimizer=OptimizerConfig(),
         scheduler=SchedulerConfig(),
         logger=LoggerConfig(),
