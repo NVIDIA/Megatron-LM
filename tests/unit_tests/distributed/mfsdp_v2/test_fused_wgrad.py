@@ -222,16 +222,10 @@ def test_fused_wgrad_main_grad_only_exists_during_backward(distributed_setup):
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = _FusedWgradModel(device, torch.float32, fuse_first=True, fuse_second=True)
-    with fully_shard_context(device=device):
+    unsharded = dict(model.named_parameters())
+    with fully_shard_context(FsdpContext(device=device)):
         fully_shard(model.first, mesh=mesh, placements=_default_placements())
         fully_shard(model.second, mesh=mesh, placements=_default_placements())
-    unsharded = {
-        f"{layer_name}.{fqn}": fsdp_parameter.unsharded
-        for layer_name, layer in (("first", model.first), ("second", model.second))
-        for group in layer.parameter_groups
-        for fsdp_parameter in group.fsdp_parameters
-        for fqn in fsdp_parameter.fqns
-    }
 
     def with_main_grad(prefix: str) -> set[str]:
         return {
@@ -275,21 +269,10 @@ def test_fused_wgrad_recompute_sets_main_grad_at_each_backward(distributed_setup
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = _FusedWgradModel(device, torch.float32, fuse_first=True, fuse_second=True)
-    with fully_shard_context(device=device):
+    first_weight, second_bias = model.first.weight, model.second.bias
+    with fully_shard_context(FsdpContext(device=device)):
         fully_shard(model.first, mesh=mesh, placements=_default_placements())
         fully_shard(model.second, mesh=mesh, placements=_default_placements())
-    [first_weight] = [
-        fsdp_parameter.unsharded
-        for group in model.first.parameter_groups
-        for fsdp_parameter in group.fsdp_parameters
-        if fsdp_parameter.fqns == ("weight",)
-    ]
-    [second_bias] = [
-        fsdp_parameter.unsharded
-        for group in model.second.parameter_groups
-        for fsdp_parameter in group.fsdp_parameters
-        if fsdp_parameter.fqns == ("bias",)
-    ]
 
     # The second layer's bias gradient lands after the region's recompute and before the first
     # layer's backward starts, so the first layer's main_grad must not be set yet.
@@ -306,10 +289,15 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup):
     """TE writes a delayed fused wgrad in backward_dw() into the buffer prepared before backward."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    x = torch.randn(4, 16, device=device, dtype=torch.bfloat16, requires_grad=True)
+    grads = []
 
-    def make_layer(fuse: bool) -> te.Linear:
+    # backward_dw() runs after autograd's end-of-backward callback, so the caller orders the
+    # current stream after the reductions with finish_grad_sync(). With grad_scale, a reduction
+    # that ran before backward_dw() would change the gradient.
+    for fuse in (False, True):
         torch.manual_seed(1234)
-        return te.Linear(
+        layer = te.Linear(
             16,
             16,
             bias=False,
@@ -318,24 +306,16 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup):
             delay_wgrad_compute=True,
             fuse_wgrad_accumulation=fuse,
         )
-
-    fused, copied = make_layer(True), make_layer(False)
-    # backward_dw() runs after autograd's end-of-backward callback, so the caller orders the
-    # current stream after the reductions with finish_grad_sync(). With grad_scale, a reduction
-    # that ran before backward_dw() would change the gradient.
-    for layer in (fused, copied):
         with fully_shard_context(
             FsdpContext(device=device, runtime_policy=RuntimePolicy(caller_managed_grad_sync=True))
         ):
             fully_shard(layer, mesh=mesh, placements=_default_placements(), grad_scale=0.5)
-
-    x = torch.randn(4, 16, device=device, dtype=torch.bfloat16, requires_grad=True)
-    for layer in (fused, copied):
         layer(x).float().square().mean().backward()
         layer.backward_dw()
         assert layer.phase is FsdpModule.Phase.RESTING
         layer.context.finish_grad_sync()
-    torch.testing.assert_close(fused.weight.grad.full_tensor(), copied.weight.grad.full_tensor())
+        grads.append(layer.weight.grad.full_tensor())
+    torch.testing.assert_close(grads[1], grads[0])
 
 
 def test_fused_wgrad_without_inner_reduction_writes_into_main_grad(distributed_setup, monkeypatch):
@@ -345,19 +325,15 @@ def test_fused_wgrad_without_inner_reduction_writes_into_main_grad(distributed_s
         device.type, (distributed_setup.world_size, 1), mesh_dim_names=("dp_outer", "dp_inner")
     )
     layer = te.Linear(16, 16, bias=False, device=device, fuse_wgrad_accumulation=True)
+    weight = layer.weight
     with fully_shard_context(FsdpContext(device=device)):
         fully_shard(layer, mesh=mesh, placements=_hsdp_placements())
     [group] = layer.parameter_groups
-    [weight] = [fsdp_parameter.unsharded for fsdp_parameter in group.fsdp_parameters]
 
-    allocated = []
-    original = FsdpParameterGroup.allocate_partial_grad_buffer
+    def unexpected_allocation(self):
+        pytest.fail("DP-inner size 1 should not allocate a partial gradient buffer.")
 
-    def spy(self):
-        allocated.append(self)
-        return original(self)
-
-    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", spy)
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", unexpected_allocation)
     # Registered after fully_shard(), so this runs after MFSDP's backward pre-hook sets main_grad.
     storages = []
     layer.register_full_backward_pre_hook(
@@ -366,7 +342,6 @@ def test_fused_wgrad_without_inner_reduction_writes_into_main_grad(distributed_s
     layer(torch.randn(4, 16, device=device)).square().sum().backward()
 
     assert storages == [group.main_grad.local_buffer.untyped_storage().data_ptr()]
-    assert allocated == []
 
 
 def test_fused_wgrad_accumulates_across_uses_and_backward_calls(distributed_setup):
@@ -394,20 +369,6 @@ def test_fused_wgrad_accumulates_across_uses_and_backward_calls(distributed_setu
     torch.testing.assert_close(grads[1], grads[0])
 
 
-# About 0.1 s on an H200: long enough for compute that does not wait to finish first.
-_DELAY_CYCLES = 1 << 28
-
-
-def _delay_reduce_scatter_stream(context):
-    """Return a backward pre-hook that stalls the reduce-scatter stream."""
-
-    def hook(_module, _grad_output):
-        with torch.cuda.stream(context.reduce_scatter_stream):
-            torch.cuda._sleep(_DELAY_CYCLES)
-
-    return hook
-
-
 def _stalled_backward_grads(distributed_setup, model, context, *, delay_wgrad_compute=False):
     """Return the local gradients of a backward run with the inner reduction stream stalled.
 
@@ -416,6 +377,11 @@ def _stalled_backward_grads(distributed_setup, model, context, *, delay_wgrad_co
     """
     torch.manual_seed(5678)
     x = torch.randn(4, 16, device=distributed_setup.device, requires_grad=True)
+
+    def stall(_module, _grad_output):
+        with torch.cuda.stream(context.inner_reduction_stream):
+            # About 0.1 s on an H200: enough for compute that does not wait to finish first.
+            torch.cuda._sleep(1 << 28)
 
     def backward():
         model(x).square().mean().backward()
@@ -428,23 +394,9 @@ def _stalled_backward_grads(distributed_setup, model, context, *, delay_wgrad_co
     backward()
     model.zero_grad()
     # prepend=True: stall before MFSDP's pre-hook allocates the last layer's buffer.
-    model.register_full_backward_pre_hook(_delay_inner_reduction_stream(context), prepend=True)
+    model.register_full_backward_pre_hook(stall, prepend=True)
     backward()
     return [parameter.grad.to_local().clone() for parameter in model.parameters()]
-
-
-def _assert_fused_grads_match(grads):
-    """Compare fused against copied gradients, which must be large enough to expose zeros."""
-    # A buffer zeroed after TE wrote into it leaves zeros, which atol accepts for tiny grads.
-    # A rank's shard of a gradient can be empty, so take each gradient's largest entry over all
-    # ranks, in one collective issued before any rank can fail an assertion.
-    largest = torch.stack(
-        [grad.abs().amax() if grad.numel() else grad.new_zeros(()) for grad in grads[False]]
-    )
-    torch.distributed.all_reduce(largest, op=torch.distributed.ReduceOp.MAX)
-    assert (largest > 1e-3).all(), largest
-    for fused_grad, copied_grad in zip(grads[True], grads[False]):
-        torch.testing.assert_close(fused_grad, copied_grad, rtol=1e-5, atol=1e-5)
 
 
 def _fused_linear_stack(
@@ -453,8 +405,7 @@ def _fused_linear_stack(
     fuse=True,
     delay_wgrad_compute=False,
     schedule_policy=SchedulePolicy(),
-    unify_communication_stream=False,
-    caller_managed_grad_sync=False,
+    overlap_allgather_reduction=True,
 ):
     """Shard three TE Linears, then their parameterless nn.Sequential root, in one context.
 
@@ -486,15 +437,13 @@ def _fused_linear_stack(
             nn.init.normal_(layer.weight, std=16**-0.5)
     runtime_policy = RuntimePolicy(
         overlap_allgather_reduction=overlap_allgather_reduction,
-        caller_managed_grad_sync=caller_managed_grad_sync,
-    ) as context:
-        for layer in model:
+        caller_managed_grad_sync=delay_wgrad_compute,
+    )
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)) as context:
+        for layer in (*model, model):
             fully_shard(
                 layer, mesh=mesh, placements=_default_placements(), schedule_policy=schedule_policy
             )
-        fully_shard(
-            model, mesh=mesh, placements=_default_placements(), schedule_policy=schedule_policy
-        )
     return model, context
 
 
@@ -567,10 +516,12 @@ def test_partial_grad_buffer_is_freed_after_its_reduce_scatter(
 
 
 @pytest.mark.parametrize(
-    "unify_communication_stream", [False, True], ids=["separate_streams", "unified_stream"]
+    "overlap_allgather_reduction,delay_wgrad_compute",
+    [(True, False), (False, False), (True, True)],
+    ids=["separate_streams", "unified_stream", "delayed_wgrad"],
 )
 def test_fused_wgrad_waits_for_its_buffer_to_be_zeroed(
-    distributed_setup, unify_communication_stream
+    distributed_setup, overlap_allgather_reduction, delay_wgrad_compute
 ):
     """TE writes a fused wgrad only after its buffer is zeroed on the reduce-scatter stream.
 
@@ -581,20 +532,22 @@ def test_fused_wgrad_waits_for_its_buffer_to_be_zeroed(
     grads = {}
     for fuse in (False, True):
         model, context = _fused_linear_stack(
-            distributed_setup, fuse=fuse, unify_communication_stream=unify_communication_stream
-        )
-        grads[fuse] = _stalled_backward_grads(distributed_setup, model, context)
-    _assert_fused_grads_match(grads)
-
-
-def test_fused_wgrad_delayed_weight_gradients_in_any_order(distributed_setup):
-    """Delayed fused wgrads computed in the caller's order still wait for their zeroed buffer."""
-    grads = {}
-    for fuse in (False, True):
-        model, context = _fused_linear_stack(
-            distributed_setup, fuse=fuse, delay_wgrad_compute=True, caller_managed_grad_sync=True
+            distributed_setup,
+            fuse=fuse,
+            overlap_allgather_reduction=overlap_allgather_reduction,
+            delay_wgrad_compute=delay_wgrad_compute,
         )
         grads[fuse] = _stalled_backward_grads(
-            distributed_setup, model, context, delay_wgrad_compute=True
+            distributed_setup, model, context, delay_wgrad_compute=delay_wgrad_compute
         )
-    _assert_fused_grads_match(grads)
+
+    # A buffer zeroed after TE wrote into it leaves zeros, which atol accepts for tiny grads.
+    # A rank's shard of a gradient can be empty, so take each gradient's largest entry over all
+    # ranks, in one collective issued before any rank can fail an assertion.
+    largest = torch.stack(
+        [grad.abs().amax() if grad.numel() else grad.new_zeros(()) for grad in grads[False]]
+    )
+    torch.distributed.all_reduce(largest, op=torch.distributed.ReduceOp.MAX)
+    assert (largest > 1e-3).all(), largest
+    for fused_grad, copied_grad in zip(grads[True], grads[False]):
+        torch.testing.assert_close(fused_grad, copied_grad, rtol=1e-5, atol=1e-5)
