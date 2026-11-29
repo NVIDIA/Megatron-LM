@@ -29,6 +29,7 @@ from megatron.core.inference.contexts.mtp_context_mixin import MTPContextMixin
 from megatron.core.inference.contexts.mtp_metadata import MTPMetadata
 from megatron.core.inference.text_generation_controllers.mtp_controller_mixin import (
     MTPControllerMixin,
+    build_mtp_commit_row_indices,
 )
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
     TextGenerationController,
@@ -202,6 +203,27 @@ def _make_model():
     return model
 
 
+def _record_commit_kv_write(model, kwargs):
+    """Record a commit-pass call: `compute_mtp_single_step` with the output layer skipped.
+
+    The commit pass shares the draft step's entry point but only writes the MTP layer's KV, so
+    the fakes log it apart from the draft steps, as `model.kv_write_calls` / "mtp_kv_write".
+    """
+    call = dict(
+        hidden_states=kwargs["hidden_states"],
+        next_token_ids=kwargs["next_token_ids"],
+        position_ids=kwargs["position_ids"],
+        eager=kwargs.get("eager", False),
+        cache_key=kwargs.get("cache_key"),
+        mtp_inference_context=kwargs.get("mtp_inference_context"),
+    )
+    if not hasattr(model, "kv_write_calls"):
+        model.kv_write_calls = []
+    model.kv_write_calls.append(call)
+    model.all_forwards.append(("mtp_kv_write", call))
+    return kwargs["hidden_states"], None
+
+
 def _make_controller(context, model, sp_enabled: bool = False, tp_size: int = 1):
     controller = TextGenerationController.__new__(TextGenerationController)
     controller.num_speculative_tokens = context.num_speculative_tokens
@@ -225,6 +247,9 @@ def _make_controller(context, model, sp_enabled: bool = False, tp_size: int = 1)
     controller._mtp_resolved_padded_count = None
     controller._accepted_token_counts_per_request = torch.zeros(
         MAX_REQUESTS, dtype=torch.int64, device=DEVICE
+    )
+    controller._mtp_commit_row_indices_buf = build_mtp_commit_row_indices(
+        MAX_REQUESTS, controller.num_speculative_tokens, DEVICE
     )
     return controller
 
@@ -788,6 +813,8 @@ def _make_draft_loop_controller(
     steps = []
 
     def compute_mtp_single_step(**kwargs):
+        if not kwargs.get("compute_logits", True):
+            return _record_commit_kv_write(model, kwargs)
         steps.append(kwargs)
         model.all_forwards.append(("mtp_step", kwargs))
         hidden = kwargs["hidden_states"]
@@ -852,29 +879,7 @@ class TestGraphedCommitPass:
         controller._accepted_token_counts_per_request[: self.NUM_DECODE] = torch.tensor(
             [2, 0, 1], device=DEVICE
         )
-        kv_writes = []
-
-        def compute_mtp_kv_write(
-            hidden_states,
-            next_token_ids,
-            position_ids,
-            eager=False,
-            cache_key=None,
-            mtp_inference_context=None,
-        ):
-            call = dict(
-                hidden_states=hidden_states,
-                next_token_ids=next_token_ids,
-                position_ids=position_ids,
-                eager=eager,
-                cache_key=cache_key,
-                mtp_inference_context=mtp_inference_context,
-            )
-            kv_writes.append(call)
-            model.all_forwards.append(("mtp_kv_write", call))
-
-        model.compute_mtp_kv_write = compute_mtp_kv_write
-        model.kv_write_calls = kv_writes
+        model.kv_write_calls = []
         return controller, model, context
 
     def _run(self, controller):
@@ -1379,6 +1384,8 @@ def _build_step(
     steps = []
 
     def compute_mtp_single_step(**kwargs):
+        if not kwargs.get("compute_logits", True):
+            return _record_commit_kv_write(model, kwargs)
         steps.append(kwargs)
         model.all_forwards.append(("mtp_step", kwargs))
         hidden = kwargs["hidden_states"]
@@ -1563,6 +1570,8 @@ class TestExpertParallelForwardParity:
         steps = []
 
         def compute_mtp_single_step(**kwargs):
+            if not kwargs.get("compute_logits", True):
+                return _record_commit_kv_write(model, kwargs)
             steps.append(kwargs)
             model.all_forwards.append(("mtp_step", kwargs))
             hidden = kwargs["hidden_states"]
@@ -1895,6 +1904,8 @@ class TestMoeDispatchSpansRanks:
         model = _make_model()
 
         def compute_mtp_single_step(**kwargs):
+            if not kwargs.get("compute_logits", True):
+                return _record_commit_kv_write(model, kwargs)
             model.all_forwards.append(("mtp_step", kwargs))
             hidden = kwargs["hidden_states"]
             n = hidden.shape[0] if hidden is not None else 1
@@ -1929,6 +1940,8 @@ class TestMoeDispatchSpansRanks:
             model = _make_model()
 
             def compute_mtp_single_step(**kwargs):
+                if not kwargs.get("compute_logits", True):
+                    return _record_commit_kv_write(model, kwargs)
                 hidden = kwargs["hidden_states"]
                 return hidden, torch.zeros((hidden.shape[0], 1, VOCAB_SIZE), device=DEVICE)
 
@@ -1964,3 +1977,23 @@ class TestMoeDispatchSpansRanks:
 
         expected = [[tp_size if sp_enabled else 1, VOCAB_SIZE]] * num_mtp_depths
         assert shapes[True] == shapes[False] == expected
+
+
+@pytest.mark.parametrize("num_spec", [1, 3])
+def test_commit_row_indices_are_a_prefix_view_of_the_preallocated_rows(num_spec):
+    """`_mtp_commit_row_indices` slices one buffer built for every request slot.
+
+    Request r's slot j reads main-forward row r * (num_spec + 1) + j, so the rows of the first
+    `padded_count` requests are a prefix, returned as a view rather than a fresh allocation.
+    """
+    built = build_mtp_commit_row_indices(4, num_spec, DEVICE)
+    assert built.tolist() == [r * (num_spec + 1) + j for r in range(4) for j in range(num_spec)]
+    context = _make_context(num_decode_requests=1, num_speculative_tokens=num_spec)
+    controller = _make_controller(context, _make_model())
+    for padded_count in (1, 2, MAX_REQUESTS):
+        rows = controller._mtp_commit_row_indices(padded_count)
+        expected = [r * (num_spec + 1) + j for r in range(padded_count) for j in range(num_spec)]
+        assert rows.tolist() == expected
+        assert rows.data_ptr() == controller._mtp_commit_row_indices_buf.data_ptr()
+    with pytest.raises(AssertionError):
+        controller._mtp_commit_row_indices(MAX_REQUESTS + 1)

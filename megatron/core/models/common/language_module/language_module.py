@@ -352,6 +352,7 @@ class LanguageModule(MegatronModule):
         eager: bool = False,
         cache_key=None,
         mtp_inference_context=None,
+        compute_logits: bool = True,
     ) -> tuple:
         """Compute a single MTP depth for speculative decoding.
 
@@ -369,9 +370,15 @@ class LanguageModule(MegatronModule):
                 function signature. Explictly including them removes the need for a monkey-patch,
                 and makes it straightforward to call the same method with and without eager mode.
                 These arguments are consumed by `CudaGraphManager`, if it exists.
+            mtp_inference_context: Inference context whose metadata routes the MTP layer's
+                draft-attention KV writes and reads, when the MTP KV cache is enabled.
+            compute_logits (bool): Run the output layer. The speculative-decoding commit pass
+                passes False: it needs only the MTP layer's KV writes, so the output layer and its
+                logits are skipped.
 
         Returns:
-            tuple: (new_hidden_states, logits [N, 1, vocab_size]).
+            tuple: (new_hidden_states, logits [N, 1, vocab_size]), with logits None when
+            `compute_logits` is False.
         """
         # CudaGraphManager consumes these args, if it exists
         del eager, cache_key
@@ -383,6 +390,8 @@ class LanguageModule(MegatronModule):
             embedding=self.embedding,
             inference_context=mtp_inference_context,
         )
+        if not compute_logits:
+            return mtp_hidden, None
 
         output_weight = None
         if self.share_embeddings_and_output_weights:
@@ -400,41 +409,6 @@ class LanguageModule(MegatronModule):
         logits = self._scale_logits(logits).float()
 
         return mtp_hidden, logits
-
-    @torch.inference_mode()
-    def compute_mtp_kv_write(
-        self,
-        hidden_states: Tensor,
-        next_token_ids: Tensor,
-        position_ids: Tensor,
-        eager: bool = False,
-        cache_key=None,
-        mtp_inference_context=None,
-    ) -> Tensor:
-        """Run the MTP layer only to write its draft K/V (the speculative-decoding commit pass).
-
-        Unlike `compute_mtp_single_step`, skips the output layer: the commit pass needs only the
-        attention's KV append, so its output hidden is discarded by the caller.
-
-        Args:
-            hidden_states (Tensor): Main-model hidden states, one row per committed position.
-            next_token_ids (Tensor): The token following each position [1, N].
-            position_ids (Tensor): Position IDs [1, N]; unused by attention without RoPE.
-            eager, cache_key: Consumed by `CudaGraphManager`, if it exists.
-            mtp_inference_context: Inference context whose metadata routes the KV writes.
-
-        Returns:
-            Tensor: The MTP layer's output hidden states.
-        """
-        # CudaGraphManager consumes these args, if it exists
-        del eager, cache_key
-        return self.mtp.layers[0].forward_single_position(
-            hidden_states=hidden_states,
-            next_token_ids=next_token_ids,
-            position_ids=position_ids,
-            embedding=self.embedding,
-            inference_context=mtp_inference_context,
-        )
 
     def sharded_state_dict(
         self,
