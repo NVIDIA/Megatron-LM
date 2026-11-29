@@ -15,23 +15,29 @@ plan can be built once per step on the CPU and replayed inside a CUDA graph. Thi
 that plan; it imports no FlashInfer code and runs on any machine.
 
 How a step is planned (``build_step_plan``), on a worked example used throughout this module:
-four requests with query lengths ``[1, 1, 300, 1]`` and KV lengths ``[50, 9000, 1300, 77]``,
-padded to 400 rows and 8 requests, with 16 query heads (union groups of 8 rows):
+four requests with query lengths ``[1, 1, 300, 5]`` and KV lengths ``[50, 9000, 1300, 77]`` (two
+decode requests, then two prefill requests, the order the dynamic context keeps), padded to 400
+rows and 8 requests, with 16 query heads (union groups of 8 rows):
 
 1. ``_StepRequests``: request ``i`` owns step rows ``first_row[i] ..`` (``[0, 1, 2, 302]``) and
-   its rows end at keys ``kv_len - q_len + 1 ..`` (request 2: keys 1001 .. 1300).
-2. ``_plan_decode_rows``: requests 0 and 1 are leading single-token requests, so they take
-   decode rows 0 and 1. Request 3 is single-token too but follows a prefill, so it is tiled.
-3. ``_tile_prefill_requests``: request 2 needs 3 tiles (300 rows), request 3 one tile, so
+   its rows end at keys ``kv_len - q_len + 1 ..`` (request 2: keys 1001 .. 1300; request 3:
+   keys 73 .. 77).
+2. ``_plan_decode_rows``: requests 0 and 1 are the leading single-token requests, so they take
+   decode rows 0 and 1, with key counts 50 and 9000.
+3. ``_tile_prefill_requests``: request 2 needs 3 tiles (300 rows) and request 3 one (5 rows), so
    tiles ``[2, 2, 2, 3]`` with starting rows ``[0, 128, 256, 0]`` within their request.
 4. ``_tiled_row_layout``: each tile's 128 lanes get a step row and a causal key count; lanes past
    the request's rows are padding (row -1, keys 0).
 5. ``_union_core_batch_starts``: every 8 lanes form one union-core batch; the batches' first
    step rows are FA4's ``cu_seqlens_q`` (an empty batch starts where the previous one ended).
 6. ``_compact_live_rows``: the per-row threshold-sample kernels run on the live tiled rows only
-   (301 here), so their row count is bounded by the step's tokens, not by its tiles.
+   (305 here), so their row count is bounded by the step's tokens, not by its tiles.
 7. ``_threshold_sample_ends``: each prefill request samples ``SAMPLES`` keys per run of
-   ``PAGES`` pages of its keys.
+   ``PAGES`` pages of its keys (request 2: 30 samples; request 3, with 77 keys: none).
+
+A single-token request in the prefill section (a one-token prompt, or a one-token final prefill
+chunk) is tiled like any other prefill request. If every request in a step is single-token, they
+all take the decode path, which computes the same thing for a one-row request.
 """
 
 from __future__ import annotations
@@ -204,7 +210,7 @@ def _plan_decode_rows(requests: _StepRequests, decode_rows: int, decode_only: bo
     The decode path takes the *leading* single-token requests (the dynamic context orders
     decode requests first) whose row is among the first ``decode_rows`` rows. A single-token
     request after the first multi-token one is tiled instead, so the prefill rows stay
-    consecutive for the union core. Example: query lengths ``[1, 1, 300, 1]`` put requests 0
+    consecutive for the union core. Example: query lengths ``[1, 1, 300, 5]`` put requests 0
     and 1 on decode rows 0 and 1, with their KV lengths as the rows' key counts.
 
     Returns:
@@ -240,7 +246,7 @@ def _tile_prefill_requests(
 ) -> _PrefillTiles:
     """Cut every request not on the decode path into ``TILE_ROWS``-row tiles, in order.
 
-    Example: prefill requests 2 (300 rows) and 3 (1 row) give tiles of requests
+    Example: prefill requests 2 (300 rows) and 3 (5 rows) give tiles of requests
     ``[2, 2, 2, 3]``, prefill ordinals ``[0, 0, 0, 1]`` and starts ``[0, 128, 256, 0]``.
     """
     prefill = np.flatnonzero(~on_decode)
