@@ -209,19 +209,41 @@ def test_inference_telemetry_uses_runtime_identity_without_training_config(monke
     assert kwargs == {"enabled": False, "service_name": None}
 
 
-def test_inference_telemetry_keeps_the_cli_sequence_length(monkeypatch, run_config):
-    """Inference has no data section: its sequence-length tag is args.seq_length, whether or not
-    the model config carries Megatron Core's per-sample maximum."""
-    monkeypatch.setattr(global_vars, "_detect_gpu_identity", Mock(return_value={}))
-    run_config.model = GPTModelConfig(
+@pytest.mark.parametrize("external_mapping", [False, True])
+def test_inference_telemetry_preserves_input_width_and_device_mapping(
+    monkeypatch, external_mapping
+):
+    pytest.importorskip("nemo.lens")
+    from megatron.core.telemetry import resource_attrs, telemetry
+
+    parser = ArgumentParser()
+    arguments.add_megatron_arguments(parser)
+    args = parser.parse_args(["--seq-length", "32"])
+    cfg = inference_cfg_container_from_args(args, build_model_config=False)
+    cfg.model = GPTModelConfig(
         transformer=TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4),
         seq_length=1024,
     )
-    assert run_config.model.transformer.max_seq_length_per_sample is None
-    attrs = global_vars.build_telemetry_resource_attrs(
-        Namespace(local_rank=0, seq_length=32), include_training=False
-    )
+    assert cfg.model.transformer.max_seq_length_per_sample is None
+    cfg.dist.local_rank = 3
+    cfg.dist.external_gpu_device_mapping = external_mapping
+    args.seq_length = 999
+    monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", cfg)
+    monkeypatch.setattr(global_vars, "_GLOBAL_TELEMETRY_HANDLE", None)
+    setup = Mock()
+    monkeypatch.setattr(telemetry, "setup", setup)
+    detect = Mock(return_value={})
+    monkeypatch.setattr(resource_attrs, "detect_gpu", detect)
+    for name in ("detect_slurm", "detect_kubernetes", "get_otel_resource_attributes"):
+        monkeypatch.setattr(resource_attrs, name, dict)
+
+    global_vars._set_telemetry(include_training=False)
+    attrs = resource_attrs.compose_telemetry_resource_attrs(setup.call_args.args[0])
+
+    detect.assert_called_once_with(local_rank=0 if external_mapping else 3)
+    assert attrs["nv.dl.local_rank"] == 3
     assert attrs["dl.sequence_length"] == 32
+    assert not any(key.startswith("nv.dl.training.") for key in attrs)
 
 
 @pytest.mark.parametrize("training_kwargs", [{}, {"training": False}])

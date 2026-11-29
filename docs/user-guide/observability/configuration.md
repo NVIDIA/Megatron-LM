@@ -100,7 +100,8 @@ empty one.
 | `nv.dl.topology.size.dp` | Finalized model data parallel size |
 | `nv.dl.training.config.global_batch_size` | Training global batch size |
 | `nv.dl.training.config.micro_batch_size` | Training microbatch size |
-| `nv.dl.training.config.sequence_length` | Model sequence length |
+| `nv.dl.training.config.sequence_length` | Dataset row or pack width, or the resolved training width for callback datasets |
+| `dl.sequence_length` | Requested inference input width |
 | `nv.dl.training.config.optimizer` | Optimizer config |
 | `nv.dl.training.config.recompute_granularity` | Model recompute granularity |
 | `nv.dl.training.target.train_iters` | Finalized training iteration target |

@@ -944,6 +944,17 @@ def test_packed_buffer_budget_is_checked_at_finalize(container_factory, monkeypa
     cfg.finalize()
 
 
+def _telemetry_training_sequence_length():
+    from megatron.core.telemetry import telemetry
+
+    with (
+        patch.object(global_vars, "_GLOBAL_TELEMETRY_HANDLE", None),
+        patch.object(telemetry, "setup", return_value=None) as setup,
+    ):
+        global_vars._set_telemetry(include_training=True)
+    return setup.call_args.args[0].training.seq_length
+
+
 def test_runtime_services_read_config_lengths_not_legacy_args(container_factory, monkeypatch):
     """Runtime reads the resolved run length, not position capacity or stale CLI values.
 
@@ -959,7 +970,7 @@ def test_runtime_services_read_config_lengths_not_legacy_args(container_factory,
     assert cfg.model.transformer.max_seq_length_per_sample == 16
     args.seq_length = 64  # stale, must not be read
     monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", cfg)
-    assert global_vars.build_telemetry_resource_attrs(args)["dl.sequence_length"] == 16
+    assert _telemetry_training_sequence_length() == 16
     calls = []
     monkeypatch.setattr(
         global_vars, "init_num_microbatches_calculator", lambda **kw: calls.append(kw)
@@ -988,11 +999,11 @@ def test_runtime_services_read_config_lengths_not_legacy_args(container_factory,
     assert loader_only.model.transformer.max_seq_length_per_sample == 64
     args.seq_length = 999  # stale
     monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", loader_only)
-    assert global_vars.build_telemetry_resource_attrs(args)["dl.sequence_length"] == 64
+    assert _telemetry_training_sequence_length() == 64
     global_vars.initialize_training_runtime_services(args)
     assert calls.pop()["seq_length"] == 64
     loader_only.model.transformer.max_seq_length_per_sample = None
-    assert "dl.sequence_length" not in global_vars.build_telemetry_resource_attrs(args)
+    assert _telemetry_training_sequence_length() is None
 
     # T5 dataset token accounting uses encoder rows, not the run's maximum across both sides.
     loader_only.model = T5ModelConfig(
@@ -1004,7 +1015,7 @@ def test_runtime_services_read_config_lengths_not_legacy_args(container_factory,
     )
     global_vars.initialize_training_runtime_services(args)
     assert calls.pop()["seq_length"] == 16
-    assert global_vars.build_telemetry_resource_attrs(args)["dl.sequence_length"] == 16
+    assert _telemetry_training_sequence_length() == 16
 
 
 @pytest.mark.parametrize("decoder_length", [None, 96])
@@ -1051,7 +1062,7 @@ def test_vlm_resolves_expanded_width_before_startup(monkeypatch, decoder_length)
         **groups,
     )
     monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", cfg)
-    assert global_vars.build_telemetry_resource_attrs(args)["dl.sequence_length"] == 64
+    assert _telemetry_training_sequence_length() == 64
     saved = cfg.to_dict()
     assert "decoder_seq_length" not in saved["model"]
     restored = type(cfg).from_dict(saved)

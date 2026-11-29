@@ -22,7 +22,8 @@ ASYNC_PATH = Path(__file__).resolve().parents[3] / "megatron/training/async_util
 
 
 @pytest.mark.parametrize("cpu_shm", [False, True])
-def test_worker_start_preserves_backend_arguments_and_inherits_carrier(cpu_shm):
+@pytest.mark.parametrize("results_mode", ["fork", "spawn"])
+def test_worker_start_preserves_backend_arguments_and_inherits_carrier(cpu_shm, results_mode):
     events = []
     missing = object()
 
@@ -39,7 +40,10 @@ def test_worker_start_preserves_backend_arguments_and_inherits_carrier(cpu_shm):
         events.append(("results", mp_mode))
 
     checkpoint = SimpleNamespace(
-        async_ckpt_use_cpu_shm=cpu_shm, async_ckpt_cpu_priority=7, async_ckpt_io_priority=4
+        async_ckpt_use_cpu_shm=cpu_shm,
+        async_ckpt_cpu_priority=7,
+        async_ckpt_io_priority=4,
+        async_write_results_mp_mode=results_mode,
     )
     namespace = {
         "get_run_config": lambda: SimpleNamespace(checkpoint=checkpoint),
@@ -65,7 +69,7 @@ def test_worker_start_preserves_backend_arguments_and_inherits_carrier(cpu_shm):
         ("create", True, cpu_shm),
         ("warmup", 3, 7, 4, cpu_shm),
         ("carrier", carrier),
-        ("results", "fork"),
+        ("results", results_mode),
     ]
 
 
@@ -87,7 +91,10 @@ def test_legacy_nvrx_cpu_shm_guard_is_preserved(cpu_shm):
     namespace = {
         "get_run_config": lambda: SimpleNamespace(
             checkpoint=SimpleNamespace(
-                async_ckpt_use_cpu_shm=cpu_shm, async_ckpt_cpu_priority=7, async_ckpt_io_priority=4
+                async_ckpt_use_cpu_shm=cpu_shm,
+                async_ckpt_cpu_priority=7,
+                async_ckpt_io_priority=4,
+                async_write_results_mp_mode="fork",
             )
         ),
         "AsyncCallsQueue": LegacyQueue,
@@ -133,7 +140,10 @@ def _run_worker_probe(mode, path):
     if mode == "env":
         os.environ["MEGATRON_OTEL_ENABLED"] = "true"
     checkpoint = SimpleNamespace(
-        async_ckpt_use_cpu_shm=True, async_ckpt_cpu_priority=0, async_ckpt_io_priority=None
+        async_ckpt_use_cpu_shm=True,
+        async_ckpt_cpu_priority=0,
+        async_ckpt_io_priority=None,
+        async_write_results_mp_mode="fork",
     )
     async_utils.get_run_config = lambda: SimpleNamespace(checkpoint=checkpoint)
     handle = telemetry.setup(

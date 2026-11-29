@@ -73,6 +73,8 @@ class TelemetryResource:
     pipeline_model_parallel_size: int | None = None
     data_parallel_size: int | None = None
     training: TrainingResource | None = None
+    external_gpu_device_mapping: bool = False
+    inference_sequence_length: int | None = None
 
 
 def _require_lens():
@@ -170,6 +172,9 @@ def build_telemetry_resource_attrs(resource: TelemetryResource) -> dict:
             (NV_DL_TRAINING_TARGET_TRAIN_TOKENS, train_tokens),
         ):
             _set(attrs, attribute, value)
+    else:
+        # Preserve the inference input-width attribute for existing consumers.
+        _set(attrs, "dl.sequence_length", resource.inference_sequence_length)
     attrs.update(_software_attributes())
     return attrs
 
@@ -191,7 +196,8 @@ def compose_telemetry_resource_attrs(
     # after worker spawn supplies TORCHELASTIC_RESTART_COUNT. A launcher-owned
     # UUID (including NVRx's cycle identity) retains precedence via current.
     _set(defaults, NV_DL_RUN_UUID, derive_nv_dl_run_uuid())
-    defaults.update(detect_gpu(local_rank=resource.local_rank))
+    device_index = 0 if resource.external_gpu_device_mapping else resource.local_rank
+    defaults.update(detect_gpu(local_rank=device_index))
     service_name = (
         _nonempty_text(service_name)
         or _nonempty_text(os.environ.get("OTEL_SERVICE_NAME"))
