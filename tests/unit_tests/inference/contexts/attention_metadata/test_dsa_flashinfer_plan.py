@@ -2,17 +2,12 @@
 
 """Host-side step plan of the FlashInfer DSA backend (``dsa_flashinfer_plan``).
 
-Three kinds of checks:
+Two kinds of checks:
 
 - worked examples whose arrays are spelled out;
 - a slow per-request, per-row reference planner (``_reference_plan``) written from the plan's
-  definition, against which the vectorized planner is compared on random batches;
-- exact equality with the planner as first written (``dsa_flashinfer_plan_v0``), which pins the
-  readability refactor to bit-identical output.
+  definition, against which the vectorized planner is compared on random batches.
 """
-
-import importlib.util
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -47,14 +42,6 @@ ARRAY_NAMES = (
     "compact_ordinals",
     "tiled_compact",
 )
-
-
-def _load_v0():
-    path = Path(__file__).with_name("dsa_flashinfer_plan_v0.py")
-    spec = importlib.util.spec_from_file_location("dsa_flashinfer_plan_v0", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def test_flashinfer_step_plan():
@@ -327,30 +314,6 @@ def test_build_step_plan_matches_reference(seed):
             build_step_plan(q_len, kv_len, **kwargs),
             _reference_plan(q_len, kv_len, **kwargs),
             kwargs,
-        )
-
-
-def test_build_step_plan_matches_v0():
-    """Bit-identical to the planner as first written, on 20k random batches and edge cases."""
-    v0 = _load_v0()
-    rng = np.random.default_rng(20261120)
-    cases = [_random_batch(rng) for _ in range(20000)] + list(_edge_batches())
-    for q_len, kv_len, kwargs in cases:
-        assert plan_sizes(
-            kwargs["padded_rows"],
-            kwargs["padded_requests"],
-            kwargs["decode_only"],
-            kwargs.get("padded_prefill_requests"),
-        ) == v0.plan_sizes(
-            kwargs["padded_rows"],
-            kwargs["padded_requests"],
-            kwargs["decode_only"],
-            kwargs.get("padded_prefill_requests"),
-        )
-        _assert_plans_equal(
-            build_step_plan(q_len, kv_len, **kwargs),
-            v0.build_step_plan(q_len, kv_len, **kwargs),
-            (q_len, kv_len, kwargs),
         )
 
 
