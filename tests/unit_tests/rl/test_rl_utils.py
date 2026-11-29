@@ -1270,6 +1270,63 @@ class TestRLUtils:
             if sliced:
                 assert torch.all(grad[:, -1, :] == 0)
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_vocab_parallel_selective_log_softmax_writes_gradient_into_logits(
+        self, dtype, monkeypatch
+    ):
+        """Given the logits of a model (an intermediate result of the graph), the backward pass
+        writes their gradient into their own storage and allocates no second tensor of their
+        size. Log-probs and gradients equal, bit for bit, those of the allocating path, which a
+        leaf still takes, called with the slice logits[:, :-1, :] as get_logprobs called it."""
+        monkeypatch.setattr(rl_utils, "is_batch_invariant_mode_enabled", lambda: False)
+        torch.manual_seed(0)
+        # Chunks of 3 rows over 9 positions a sequence: a chunk spans both sequences.
+        batch, seq, vocab, chunk = 2, 9, 32, 3
+        values = torch.randn(batch, seq, vocab, dtype=dtype)
+        tokens = torch.randint(0, vocab, (batch, seq))
+        grad_out = torch.randn(batch, seq - 1, dtype=dtype)
+
+        def sliced(logits):
+            return rl_utils.vocab_parallel_selective_log_softmax(
+                logits[:, :-1, :], tokens[:, 1:], chunk_tokens=chunk
+            )
+
+        def whole(logits):
+            """As get_logprobs calls it: a dummy label for the last position, dropped after."""
+            labels = torch.cat([tokens[:, 1:], tokens[:, -1:]], dim=1)
+            return rl_utils.vocab_parallel_selective_log_softmax(
+                logits, labels, chunk_tokens=chunk
+            )[:, :-1]
+
+        # A leaf, or a view of one, is the caller's tensor: it keeps its values.
+        leaf = values.clone().requires_grad_(True)
+        want = sliced(leaf)
+        want.backward(grad_out)
+        assert torch.equal(leaf.detach(), values)
+
+        source = values.clone().requires_grad_(True)
+        logits = source.clone()
+        got = whole(logits)
+        assert got.dtype == want.dtype and torch.equal(got, want)
+        got.backward(grad_out, retain_graph=True)
+        assert torch.equal(source.grad, leaf.grad)
+        assert torch.all(source.grad[:, -1] == 0)
+        # The logits' storage now holds their gradient.
+        assert torch.equal(logits.detach(), source.grad)
+        # Autograd knows: it refuses a backward pass that would read the logits again.
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            got.backward(grad_out)
+
+        # A second consumer of the logits whose backward pass does not read them.
+        grads = []
+        for function, logits_of in ((sliced, lambda leaf: leaf), (whole, torch.clone)):
+            source = values.clone().requires_grad_(True)
+            logits = logits_of(source)
+            other = (logits.float() * 0.5).sum()
+            torch.autograd.backward([function(logits), other], [grad_out, torch.ones(())])
+            grads.append(source.grad)
+        assert torch.equal(grads[1], grads[0])
+
     @pytest.mark.parametrize(
         "ratio, advantage, clamp_eps, kl_beta, entropy_weight, expected",
         [

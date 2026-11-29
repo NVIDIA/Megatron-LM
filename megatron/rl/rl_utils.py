@@ -1160,7 +1160,15 @@ class _VocabParallelSelectiveLogProbs(torch.autograd.Function):
         n = logits_2d.size(0)
 
         grad_out_1d = grad_output.reshape(-1).float()
-        grad_input = torch.empty_like(vocab_parallel_logits)
+        base = vocab_parallel_logits._base
+        if (
+            vocab_parallel_logits.is_contiguous()
+            and vocab_parallel_logits.grad_fn is not None
+            and (base is None or base.grad_fn is not None)
+        ):
+            grad_input = vocab_parallel_logits.detach()
+        else:
+            grad_input = torch.empty_like(vocab_parallel_logits)
         grad_2d = grad_input.reshape(-1, partition_vocab_size)
 
         chunk = ctx.vp_chunk
@@ -1427,10 +1435,10 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
                 # Drop the dummy boundary position appended by the label shift.
                 logprobs = full[:, :-1]
             else:
-                # We do not need logprobs for the n+1 token.
-                logprobs = vocab_parallel_selective_log_softmax(
-                    logits[:, :-1, :], tokens[:, 1:], tp_group
-                )
+                # We do not need logprobs for the n+1 token: the last position gets a dummy
+                # label and its logprob is dropped, as with context parallelism above.
+                labels = torch.cat([tokens[:, 1:], tokens[:, -1:]], dim=1)
+                logprobs = vocab_parallel_selective_log_softmax(logits, labels, tp_group)[:, :-1]
         return logprobs
 
 
