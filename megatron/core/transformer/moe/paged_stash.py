@@ -1422,24 +1422,32 @@ class PagedStashRunner:
         )
 
         # Second all_reduce only on the failure path, which has already synced: the happy path
-        # keeps its single collective. Backends that do not report a required capacity (HybridEP)
-        # leave this None.
+        # keeps its single collective. A backend that does not report what it needed leaves 0.
         self._required_recv_capacity = None
         self._required_capacity_factor = None
         if overbudget_ranks > 0:
-            per_layer = [mlp.token_dispatcher.check_required_capacity() for mlp in self.moe_layers]
-            per_layer = [r for r in per_layer if r is not None]
-            if per_layer:
-                required = torch.cat(per_layer).max().reshape(1)
-                torch.distributed.all_reduce(required, op=torch.distributed.ReduceOp.MAX)
-                self._required_recv_capacity = int(required.item())
-                comm_manager = self.moe_layers[0].token_dispatcher._comm_manager
-                denominator = getattr(comm_manager, '_max_tokens_per_rank', 0) * getattr(
-                    comm_manager, 'router_topk', 0
+            # overbudget_ranks is the reduced count, so every rank is here and every rank must
+            # join the reduction below, also one without a reporting MoE layer (a dense pipeline
+            # stage sends zeros). [0] = rows needed, [1] = rows per rank at factor 1.
+            needed = torch.zeros(2, dtype=torch.int64, device=flags.device)
+            for mlp in self.moe_layers:
+                required = mlp.token_dispatcher.check_required_capacity()
+                if required is None:
+                    continue
+                comm_manager = mlp.token_dispatcher._comm_manager
+                needed[0] = torch.maximum(needed[0], required.view(-1)[0])
+                needed[1] = max(
+                    int(needed[1]),
+                    getattr(comm_manager, '_max_tokens_per_rank', 0)
+                    * getattr(comm_manager, 'router_topk', 0),
                 )
+            torch.distributed.all_reduce(needed, op=torch.distributed.ReduceOp.MAX)
+            required_rows, rows_at_factor_one = (int(v) for v in needed.tolist())
+            if required_rows > 0:
+                self._required_recv_capacity = required_rows
                 # Track the updated cap factor to log for user
-                if denominator:
-                    self._required_capacity_factor = self._required_recv_capacity / denominator
+                if rows_at_factor_one > 0:
+                    self._required_capacity_factor = required_rows / rows_at_factor_one
 
         return stash_overflow_ranks, overbudget_ranks, host_spill_ranks
 

@@ -253,3 +253,101 @@ def test_retry_stages_only_overlapped_reused_mxfp8_buffers(monkeypatch):
     overlapped._copy_main_params_to_param_buffer.assert_called_once_with()
     nonoverlapped._copy_main_params_to_param_buffer.assert_not_called()
     dedicated_buffer._copy_main_params_to_param_buffer.assert_not_called()
+
+
+def _overflow_check_runner(monkeypatch, moe_layers, reduced_over_budget_ranks):
+    """A runner whose flag reduction reports ``reduced_over_budget_ranks`` over-budget ranks."""
+    runner = PagedStashRunner.__new__(PagedStashRunner)
+    runner.moe_layers = moe_layers
+    reductions = []
+
+    def all_reduce(tensor, op=None):
+        reductions.append(tensor.clone())
+        if len(reductions) == 1:
+            tensor[1] = reduced_over_budget_ranks
+
+    zero = lambda: torch.zeros(1, dtype=torch.bool)
+    monkeypatch.setattr(
+        "megatron.core.transformer.moe.paged_stash.check_paged_stash_overflow", zero
+    )
+    monkeypatch.setattr(
+        "megatron.core.transformer.moe.paged_stash.check_paged_stash_host_spill", zero
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    return runner, reductions
+
+
+def _reporting_layer(required_rows, tokens_per_rank, topk):
+    dispatcher = SimpleNamespace(
+        check_over_budget=lambda: torch.tensor([required_rows is not None]),
+        check_required_capacity=lambda: (
+            None if required_rows is None else torch.tensor([required_rows], dtype=torch.int64)
+        ),
+        _comm_manager=SimpleNamespace(_max_tokens_per_rank=tokens_per_rank, router_topk=topk),
+    )
+    return SimpleNamespace(token_dispatcher=dispatcher)
+
+
+def test_overflow_check_reports_required_capacity_factor(monkeypatch):
+    layers = [_reporting_layer(6400, 1024, 4), _reporting_layer(9216, 1024, 4)]
+    runner, reductions = _overflow_check_runner(monkeypatch, layers, reduced_over_budget_ranks=1)
+
+    assert runner.check_moe_overflow() == (0, 1, 0)
+
+    assert len(reductions) == 2
+    assert reductions[1].tolist() == [9216, 4096]
+    assert runner._required_recv_capacity == 9216
+    assert runner._required_capacity_factor == 9216 / 4096
+
+
+def test_overflow_check_joins_reduction_on_rank_without_moe_layers(monkeypatch):
+    """Another rank is over budget: a dense pipeline stage still enters the second reduction."""
+    runner, reductions = _overflow_check_runner(monkeypatch, [], reduced_over_budget_ranks=3)
+
+    assert runner.check_moe_overflow() == (0, 3, 0)
+
+    assert len(reductions) == 2
+    assert reductions[1].tolist() == [0, 0]
+    assert runner._required_recv_capacity is None
+    assert runner._required_capacity_factor is None
+
+
+def test_overflow_check_leaves_capacity_unknown_when_backend_reports_only_a_flag(monkeypatch):
+    layers = [_reporting_layer(0, 1024, 4)]
+    runner, reductions = _overflow_check_runner(monkeypatch, layers, reduced_over_budget_ranks=1)
+
+    runner.check_moe_overflow()
+
+    assert len(reductions) == 2
+    assert runner._required_recv_capacity is None
+    assert runner._required_capacity_factor is None
+
+
+def test_overflow_check_keeps_single_reduction_without_overflow(monkeypatch):
+    layers = [_reporting_layer(None, 1024, 4)]
+    runner, reductions = _overflow_check_runner(monkeypatch, layers, reduced_over_budget_ranks=0)
+
+    assert runner.check_moe_overflow() == (0, 0, 0)
+    assert len(reductions) == 1
+
+
+def test_hybrid_ep_overflow_flag_accumulates_reported_rows_only():
+    from megatron.core.transformer.moe.token_dispatcher import _HybridEPManager
+
+    manager = _HybridEPManager.__new__(_HybridEPManager)
+    manager.over_budget = torch.zeros(1, dtype=torch.bool)
+    manager.required_recv = torch.zeros(1, dtype=torch.int64)
+
+    manager._record_overflow(torch.tensor(0, dtype=torch.int32), 512)
+    assert not manager.over_budget.item() and manager.required_recv.item() == 0
+
+    # A build that only signals the overflow: over budget, demand unknown.
+    manager._record_overflow(torch.tensor(1, dtype=torch.int32), 512)
+    assert manager.over_budget.item() and manager.required_recv.item() == 0
+
+    # A build that reports the padded row count: the peak over dispatches is kept.
+    manager._record_overflow(torch.tensor(4800, dtype=torch.int32), 512)
+    manager._record_overflow(torch.tensor(4096, dtype=torch.int32), 512)
+    manager._record_overflow(torch.tensor(0, dtype=torch.int32), 512)
+    assert manager.over_budget.item() and manager.required_recv.item() == 4800
+    assert manager._max_tokens_per_rank == 512

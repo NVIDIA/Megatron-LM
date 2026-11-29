@@ -1007,6 +1007,17 @@ class TestPagedStashingOverBudget:
                     f"but over_budget flag was set"
                 )
 
+            # A HybridEP build that reports demand gives the padded row count the rank needed,
+            # which is the map-derived load; a build that only signals the overflow leaves 0.
+            required = int(layer.token_dispatcher.check_required_capacity().item())
+            if tokens_per_ep_rank_from_map > budget:
+                assert required in (0, tokens_per_ep_rank_from_map), (
+                    f"layer {layer_idx}: reported required capacity {required}, map-derived "
+                    f"load {tokens_per_ep_rank_from_map}"
+                )
+            else:
+                assert required == 0, f"layer {layer_idx}: required capacity {required} set"
+
         overflow_set = overflow.any().item()
         stash_exceeded = total_tokens > stash_buffer_size
         assert overflow_set == stash_exceeded, (
