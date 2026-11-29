@@ -230,6 +230,57 @@ def test_release_and_reallocate_storage_preserves_buffer_views(distributed_setup
     torch.testing.assert_close(tensor_view, torch.full_like(tensor_view, 7.0))
 
 
+def test_is_alias_of(distributed_setup):
+    """Views share storage identity even after release; independent buffers never alias."""
+    mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
+    buffer = DBuffer.empty(
+        mesh=mesh,
+        placements=[Replicate()],
+        tensor_shapes=[torch.Size((4, 4))],
+        dtype=torch.float32,
+        device=distributed_setup.device,
+    )
+    view = buffer.view([RowAtomic()])
+    separate = DBuffer(mesh, buffer.placements, buffer.layout, buffer.dtype, buffer.device)
+
+    assert buffer.is_alias_of(view)
+    assert view.is_alias_of(buffer)
+    assert not buffer.is_alias_of(separate)
+
+    buffer.release_storage()
+    separate.release_storage()
+    # Both data pointers are now null, but the underlying storage identities differ.
+    assert buffer.is_alias_of(view)
+    assert not buffer.is_alias_of(separate)
+
+    buffer.reallocate_storage()
+    assert buffer.is_alias_of(view)
+    assert not buffer.is_alias_of(separate)
+
+
+@pytest.mark.parametrize("mesh_axis", ["dp", "local"])
+def test_can_redistribute_locally(distributed_setup, mesh_axis):
+    """Replication can be sliced locally; gathering shards requires a singleton mesh."""
+    mesh = init_device_mesh(
+        distributed_setup.device.type,
+        (distributed_setup.world_size, 1),
+        mesh_dim_names=("dp", "local"),
+    )[mesh_axis]
+    buffer = DBuffer.empty(
+        mesh=mesh,
+        placements=[Replicate()],
+        tensor_shapes=[torch.Size((4, 4))],
+        dtype=torch.float32,
+        device=distributed_setup.device,
+    )
+    view = buffer.view([RowAtomic()])
+
+    assert buffer.can_redistribute_locally([Replicate()])
+    assert buffer.can_redistribute_locally([RowAtomic()])
+    assert view.can_redistribute_locally([RowAtomic()])
+    assert view.can_redistribute_locally([Replicate()]) == (mesh.size() == 1)
+
+
 def test_is_allocated_follows_storage_release(distributed_setup):
     """is_allocated tracks release and reallocation; empty local buffers count as allocated."""
     if distributed_setup.world_size < 2:
@@ -788,7 +839,6 @@ def test_multi_axis_allgather_on_3d_mesh(distributed_setup, axes, symmetric_memo
     tensors = _same_tensors_on_all_ranks(distributed_setup.device)
     source_placements = [Replicate() if axis < min(axes) else RowAtomic() for axis in range(3)]
     target_placements = [Replicate() if axis <= max(axes) else RowAtomic() for axis in range(3)]
-    source = DBuffer.distribute_tensors(tensors, mesh, source_placements)
     expected = DBuffer.distribute_tensors(tensors, mesh, target_placements)
     out = None
     if symmetric_memory:
@@ -798,8 +848,12 @@ def test_multi_axis_allgather_on_3d_mesh(distributed_setup, axes, symmetric_memo
         for axis in axes:
             dist.barrier(group=mesh.get_group(axis), device_ids=[distributed_setup.device.index])
         with torch.cuda.use_mem_pool(symm_mem.get_mem_pool(distributed_setup.device)):
+            source = DBuffer.distribute_tensors(tensors, mesh, source_placements)
             out = DBuffer(mesh, target_placements, source.layout, source.dtype, source.device)
+        assert source.is_symmetric_memory
         assert out.is_symmetric_memory
+    else:
+        source = DBuffer.distribute_tensors(tensors, mesh, source_placements)
     result = source.allgather(axes, out=out)
     if out is not None:
         assert result is out

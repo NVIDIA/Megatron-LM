@@ -158,14 +158,18 @@ class LanguageModule(MegatronModule):
             ).view_as(labels)
             if return_argmax:
                 argmax = logits.argmax(dim=-1)
-        elif return_argmax and (
-            "return_argmax" in inspect.signature(self.vocab_parallel_cross_entropy).parameters
-        ):
-            loss, argmax = self.vocab_parallel_cross_entropy(
-                logits, labels, self.tp_group, return_argmax=True
-            )
         else:
-            loss = self.vocab_parallel_cross_entropy(logits, labels, self.tp_group)
+            parameters = inspect.signature(self.vocab_parallel_cross_entropy).parameters
+            kwargs = {}
+            if "batch_invariant_tp_shards" in parameters:
+                # The batch-invariant softmax denominator uses the row-parallel shard definition.
+                kwargs["batch_invariant_tp_shards"] = self.config.batch_invariant_tp_shards
+            if return_argmax and "return_argmax" in parameters:
+                loss, argmax = self.vocab_parallel_cross_entropy(
+                    logits, labels, self.tp_group, return_argmax=True, **kwargs
+                )
+            else:
+                loss = self.vocab_parallel_cross_entropy(logits, labels, self.tp_group, **kwargs)
         # [s b] => [b, s]
         loss = loss.transpose(0, 1).contiguous()
         if return_argmax:

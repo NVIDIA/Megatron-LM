@@ -287,6 +287,17 @@ class DBuffer:
         buffer.local_buffer = local_buffer
         return buffer
 
+    def can_redistribute_locally(self, placements: Iterable[Placement]) -> bool:
+        """Whether a local view preserves the values required by the target placements.
+
+        Singleton axes need no communication. On larger axes, only unchanged
+        placements and Replicate-to-Shard transitions preserve values through a view.
+        """
+        return all(
+            old == new or self.mesh.size(axis) == 1 or (old.is_replicate() and new.is_shard())
+            for axis, (old, new) in enumerate(zip(self.placements, placements, strict=True))
+        )
+
     def view(self, placements: Iterable[Placement]) -> "DBuffer":
         """View a contained local range with the requested ``placements``.
 
@@ -313,6 +324,10 @@ class DBuffer:
             placements,
             self.layout,
         )
+
+    def is_alias_of(self, other: "DBuffer") -> bool:
+        """Whether the local buffers share backing storage, including distinct views."""
+        return self.local_buffer.untyped_storage() is other.local_buffer.untyped_storage()
 
     @classmethod
     def distribute_tensors(
@@ -496,7 +511,7 @@ class DBuffer:
                 raise ValueError(f"allgather() requires a Shard placement on axis {axis}.")
             placements[axis] = Replicate()
         out = self._create_or_validate_out(out, placements=placements)
-        local_buffer = self.local_buffer
+        inp: DBuffer = self
         placements = list(self.placements)
         # DBuffer requires sharded axes to form a suffix (see _validate_placements).
         # GlobalLayout.get_local_range() partitions the global buffer from the last
@@ -521,11 +536,13 @@ class DBuffer:
             group = self.mesh.get_group(axis)
             if self.layout.has_equal_shard_sizes:
                 # Symmetric-memory registration is scoped to the collective's process
-                # group, so rendezvous the output on the same mesh axis as the all-gather.
+                # group, so rendezvous both buffers on the all-gather's mesh axis.
                 if out.is_symmetric_memory:
                     out.rendezvous(axis)
+                if inp.is_symmetric_memory:
+                    inp.rendezvous(axis)
                 dist.all_gather_into_tensor(
-                    output_tensor=view.local_buffer, input_tensor=local_buffer, group=group
+                    output_tensor=view.local_buffer, input_tensor=inp.local_buffer, group=group
                 )
             else:
                 # Uneven all_gather uses grouped NCCL broadcasts, which cannot use
@@ -535,8 +552,8 @@ class DBuffer:
                         "Symmetric-memory allgather() requires equal shard sizes."
                     )
                 chunks = self._peer_chunks(view, input_placements, axis)
-                dist.all_gather(chunks, local_buffer, group=group)
-            local_buffer = view.local_buffer
+                dist.all_gather(chunks, inp.local_buffer, group=group)
+            inp = view
         return out
 
     def allreduce(self, mesh_axis: int, *, out: "DBuffer | None" = None) -> "DBuffer":
