@@ -194,6 +194,7 @@ def test_families_report_before_next_benchmark(monkeypatch, with_sink, failing_f
 def test_trainer_measurement_adapter_preserves_result_fields_and_invocation_parent(
     monkeypatch, telemetry_module
 ):
+    pytest.importorskip("opentelemetry.sdk.trace")
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
