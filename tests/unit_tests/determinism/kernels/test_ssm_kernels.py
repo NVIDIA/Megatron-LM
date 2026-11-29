@@ -163,12 +163,17 @@ def test_gdp_gating_replays(clamp_value):
         Utils.destroy_model_parallel()
 
 
-def test_mamba_chunk_scan_combined_varlen_replays():
+@pytest.mark.parametrize("ragged", [False, True], ids=["uniform", "ragged"])
+def test_mamba_chunk_scan_combined_varlen_replays(ragged):
     from megatron.core.ssm.ops.mamba2.ssd_combined import mamba_chunk_scan_combined_varlen
 
     seeded()
-    seqlen, nheads, headdim, ngroups, dstate, chunk = 4096, 32, 64, 1, 128, 256
-    nchunks = seqlen // chunk
+    nheads, headdim, ngroups, dstate, chunk = 32, 64, 1, 128, 256
+    chunk_lengths = [chunk] * 16
+    if ragged:
+        chunk_lengths[7], chunk_lengths[15] = 193, 239
+        ngroups = 4
+    nchunks, seqlen = len(chunk_lengths), sum(chunk_lengths)
     x = torch.randn(seqlen, nheads, headdim, device="cuda", dtype=torch.bfloat16)
     dt = torch.rand(seqlen, nheads, device="cuda") * 0.1
     A = -torch.rand(nheads, device="cuda") - 1.0
@@ -176,7 +181,9 @@ def test_mamba_chunk_scan_combined_varlen_replays():
     C = torch.randn(seqlen, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
     D = torch.randn(nheads, device="cuda")
     dt_bias = torch.rand(nheads, device="cuda")
-    cu_chunk_seqlens = torch.arange(0, seqlen + 1, chunk, dtype=torch.int32, device="cuda")
+    cu_chunk_seqlens = torch.tensor(
+        [0, *chunk_lengths], dtype=torch.int32, device="cuda"
+    ).cumsum(0, dtype=torch.int32)
     # Two sequences of eight chunks each.
     last_chunk_indices = torch.tensor(
         [nchunks // 2 - 1, nchunks - 1], dtype=torch.int64, device="cuda"

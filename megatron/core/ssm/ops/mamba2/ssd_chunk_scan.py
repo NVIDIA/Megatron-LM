@@ -142,8 +142,13 @@ def _chunk_scan_fwd_kernel(
     IS_TRITON_22: tl.constexpr,
     HAS_INITSTATES: tl.constexpr,
 ):
-    pid_c = tl.program_id(axis=1).to(tl.int64)
-    pid_h = tl.program_id(axis=2)
+    if HAS_TARGET_ROWS:
+        pid_c = tl.program_id(axis=1).to(tl.int64)
+        pid_h = tl.program_id(axis=2)
+    else:
+        # Adjacent heads within a group reuse the same CB block for this chunk.
+        pid_h = tl.program_id(axis=1)
+        pid_c = tl.program_id(axis=2).to(tl.int64)
     num_pid_n = tl.cdiv(hdim, BLOCK_SIZE_N)
     pid_m = tl.program_id(axis=0) // num_pid_n
     pid_n = tl.program_id(axis=0) % num_pid_n
@@ -404,10 +409,11 @@ def _chunk_scan_fwd(
     assert states.shape == (nchunks, nheads, headdim, dstate)
     assert seq_idx.shape == (nchunks,)
 
+    grid_y, grid_z = (nchunks, nheads) if has_target_rows else (nheads, nchunks)
     grid = lambda META: (
         triton.cdiv(chunk_size, META["BLOCK_SIZE_M"]) * triton.cdiv(headdim, META["BLOCK_SIZE_N"]),
-        nchunks,
-        nheads,
+        grid_y,
+        grid_z,
     )
 
     z_strides = (z.stride(0), z.stride(1), z.stride(2)) if z is not None else (0, 0, 0)
