@@ -3462,7 +3462,9 @@ def training_log(
                 params_norm=params_norm,
                 skipped_iterations=_otel_skipped_iters_snapshot,
                 nan_iterations=_otel_nan_iters_snapshot,
-                loss_scale=(loss_scale if args.fp16 or args.loss_scale else None),
+                loss_scale=(
+                    loss_scale if cfg.model.transformer.fp16 or cfg.optimizer.loss_scale else None
+                ),
             )
 
         reported_memory_in_this_iteration = False

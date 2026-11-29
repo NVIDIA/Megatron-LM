@@ -6,6 +6,7 @@ import ast
 import sys
 import types
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -22,7 +23,7 @@ METRICS_DOC_PATH = REPO_ROOT / "docs/user-guide/observability/metrics.md"
 
 
 class _EventSpan:
-    def __init__(self, recording=True, fail=False, inspect_fail=False):
+    def __init__(self, recording=True, fail=False, inspect_fail=False) -> None:
         self.recording = recording
         self.fail = fail
         self.inspect_fail = inspect_fail
@@ -310,8 +311,9 @@ def test_training_log_exports_current_loss_scale(
 
     namespace = {
         "_otel": telemetry,
-        "args": types.SimpleNamespace(
-            fp16=fp16, bf16=not fp16, loss_scale=configured_scale, initial_loss_scale=65536.0
+        "cfg": types.SimpleNamespace(
+            model=types.SimpleNamespace(transformer=types.SimpleNamespace(fp16=fp16)),
+            optimizer=types.SimpleNamespace(loss_scale=configured_scale),
         ),
         # Consumed samples live on the train state, not on the legacy args namespace.
         "train_state": types.SimpleNamespace(consumed_train_samples=4096),
@@ -349,6 +351,101 @@ def test_training_log_exports_current_loss_scale(
             assert attributes[telemetry.TRAINING_LOSS_SCALE] == expected_scale
     finally:
         provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    "iteration,first,is_last,exporting,emits,resets",
+    [
+        (10, False, True, True, True, True),
+        (1, True, True, True, True, False),
+        (2, False, True, True, False, False),
+        (10, False, False, True, False, True),
+        (10, False, True, False, False, True),
+    ],
+    ids=["interval", "first", "off-cycle", "other-rank", "disabled"],
+)
+def test_training_log_emits_before_interval_state_is_lost(
+    monkeypatch, run_config, iteration, first, is_last, exporting, emits, resets
+):
+    import torch
+
+    from megatron.training import training
+
+    run_config.logger.log_interval = 10
+    run_config.train.train_iters = 100
+    run_config.logger.log_timers_to_tensorboard = False
+    args = types.SimpleNamespace(seq_length=16, decoder_seq_length=None)
+    state = types.SimpleNamespace(consumed_train_samples=4096, skipped_train_samples=0)
+    timers = Mock()
+    timers.return_value.elapsed.return_value = 2.0
+    emit = Mock()
+    print_log = Mock()
+    # Keep the trainer's accumulation and reporting logic intact on a CPU host.
+    cpu_torch = types.SimpleNamespace(
+        float=torch.float, tensor=lambda data, *, dtype, device: torch.tensor(data, dtype=dtype)
+    )
+    stubs = {
+        "get_args": lambda: args,
+        "get_train_state": lambda: state,
+        "get_timers": lambda: timers,
+        "get_tensorboard_writer": lambda: None,
+        "get_wandb_writer": lambda: None,
+        "get_one_logger": lambda: None,
+        "get_energy_monitor": lambda: None,
+        "get_telemetry": lambda: types.SimpleNamespace(is_exporting=exporting),
+        "is_last_rank": lambda: is_last,
+        "_get_global_batch_size_for_iteration": lambda cfg: 8,
+        "reduce_max_stat_across_model_parallel_group": lambda lr, **kwargs: lr,
+        "num_floating_point_operations": lambda *args, **kwargs: 1e12,
+        "print_rank_last": print_log,
+        "one_logger_utils": Mock(),
+        "torch": cpu_torch,
+    }
+    for name, stub in stubs.items():
+        monkeypatch.setattr(training, name, stub)
+    monkeypatch.setattr(run_config, "get_model_world_size", lambda: 1)
+    monkeypatch.setattr(training._otel, "add_training_report_events", emit)
+    interval = {
+        "advanced iterations": 1,
+        "skipped iterations": 1,
+        "nan iterations": 1,
+        "objective A": torch.tensor([6.0]),
+        "objective B": torch.tensor([2.0]),
+    }
+
+    training.training_log(
+        {"objective A": torch.tensor([2.0]), "objective B": torch.tensor([2.0])},
+        interval,
+        learning_rate=0.1,
+        iteration=iteration,
+        loss_scale=1.0,
+        report_memory_flag=False,
+        skipped_iter=0,
+        grad_norm=None,
+        params_norm=None,
+        num_zeros_in_grad=None,
+        max_attention_logit=None,
+        is_first_iteration=first,
+    )
+
+    assert print_log.call_count == int(iteration == 10 or first)
+    if emits:
+        emit.assert_called_once_with(
+            iteration,
+            {"objective A": 4.0, "objective B": 2.0},
+            learning_rate=0.1,
+            global_batch_size=8,
+            consumed_samples=4096,
+            grad_zeros=None,
+            params_norm=None,
+            skipped_iterations=1,
+            nan_iterations=1,
+            loss_scale=None,
+        )
+    else:
+        emit.assert_not_called()
+    expected = [0, 0, 0, 0.0, 0.0] if resets else [2, 1, 1, 8.0, 4.0]
+    assert list(interval.values()) == expected
 
 
 def test_training_telemetry_reuses_existing_host_scalars_without_syncing():
@@ -415,20 +512,20 @@ def test_training_report_call_remains_inside_the_ordinary_log_occurrence():
 
 
 EXPECTED_REPORT_NAMES = {
-    'MEASUREMENT_DOMAIN': 'nv.dl.measurement.domain',
-    'TRAINING_OBJECTIVE_NAME': 'nv.dl.training.objective.name',
-    'TRAINING_OBJECTIVE_VALUE': 'nv.dl.training.objective.value',
-    'TRAINING_OBJECTIVE_WEIGHT': 'nv.dl.training.objective.weight',
-    'TRAINING_LEARNING_RATE': 'nv.dl.training.learning_rate',
-    'TRAINING_GLOBAL_BATCH_SIZE': 'nv.dl.training.global_batch_size',
-    'TRAINING_CONSUMED_SAMPLES': 'nv.dl.training.consumed_samples',
-    'TRAINING_GRAD_ZEROS': 'nv.dl.training.grad_zeros',
-    'TRAINING_PARAMS_NORM': 'nv.dl.training.params_norm',
-    'TRAINING_SKIPPED_ITERATIONS': 'nv.dl.training.skipped_iterations',
-    'TRAINING_NAN_ITERATIONS': 'nv.dl.training.nan_iterations',
-    'TRAINING_LOSS_SCALE': 'nv.dl.training.loss_scale',
-    'EVENT_TRAINING_OBJECTIVE': 'nv.dl.training.objective',
-    'EVENT_TRAINING_NUMERICS': 'nv.dl.training.numerics',
+    "MEASUREMENT_DOMAIN": "nv.dl.measurement.domain",
+    "TRAINING_OBJECTIVE_NAME": "nv.dl.training.objective.name",
+    "TRAINING_OBJECTIVE_VALUE": "nv.dl.training.objective.value",
+    "TRAINING_OBJECTIVE_WEIGHT": "nv.dl.training.objective.weight",
+    "TRAINING_LEARNING_RATE": "nv.dl.training.learning_rate",
+    "TRAINING_GLOBAL_BATCH_SIZE": "nv.dl.training.global_batch_size",
+    "TRAINING_CONSUMED_SAMPLES": "nv.dl.training.consumed_samples",
+    "TRAINING_GRAD_ZEROS": "nv.dl.training.grad_zeros",
+    "TRAINING_PARAMS_NORM": "nv.dl.training.params_norm",
+    "TRAINING_SKIPPED_ITERATIONS": "nv.dl.training.skipped_iterations",
+    "TRAINING_NAN_ITERATIONS": "nv.dl.training.nan_iterations",
+    "TRAINING_LOSS_SCALE": "nv.dl.training.loss_scale",
+    "EVENT_TRAINING_OBJECTIVE": "nv.dl.training.objective",
+    "EVENT_TRAINING_NUMERICS": "nv.dl.training.numerics",
 }
 
 
