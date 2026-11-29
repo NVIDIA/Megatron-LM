@@ -2516,11 +2516,21 @@ def _load_base_checkpoint(
         raw_model_state_dict = state_dict['model'].copy() if 'model' in state_dict else None
         model = state_dict.pop('_model')
         cfg = get_run_config()
+        if hasattr(cfg, 'ddp'):
+            megatron_fsdp_version = cfg.ddp.megatron_fsdp_version
+        else:
+            # Inference has no DDP config. Use the checkpoint's implementation;
+            # checkpoints predating the version field were written by v1.
+            checkpoint_args = {'args': None}
+            torch.distributed.checkpoint.load(
+                state_dict=checkpoint_args, checkpoint_id=checkpoint_name
+            )
+            megatron_fsdp_version = getattr(checkpoint_args['args'], 'megatron_fsdp_version', 1)
         state_dict = preprocess_fsdp_dtensor_state_dict(
             cfg.model.transformer,
             state_dict,
             model[0],
-            megatron_fsdp_version=cfg.ddp.megatron_fsdp_version,
+            megatron_fsdp_version=megatron_fsdp_version,
         )
         fs_storage_reader = torch.distributed.checkpoint.FileSystemReader(checkpoint_name)
         state_dict_metadata = fs_storage_reader.read_metadata().state_dict_metadata
