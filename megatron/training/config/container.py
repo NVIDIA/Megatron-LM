@@ -733,8 +733,10 @@ class PretrainConfigContainer(ConfigContainerBase):
         """Check RL policy against the supplied or resolved training batch size."""
         transformer = getattr(self.model, "transformer", None)
         cuda_graph_impl = None if transformer is None else transformer.cuda_graph_impl
+        recompute_granularity = getattr(transformer, "recompute_granularity", None)
         self.rl.validate_run(
             cuda_graph_impl=cuda_graph_impl,
+            recompute_granularity=recompute_granularity,
             micro_batch_size=self.train.micro_batch_size,
             global_batch_size=global_batch_size,
             train_iters=self.train.train_iters,

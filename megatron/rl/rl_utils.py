@@ -77,6 +77,7 @@ from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
 from megatron.core.transformer.enums import CudaGraphModule
+from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.utils import (
     set_model_config_attribute,
     toggle_cuda_graphs,
@@ -2583,6 +2584,12 @@ def prepare_data_for_update(
             model[0].module.module if hasattr(model[0].module, "module") else model[0].module
         )
         toggle_cuda_graphs(lang_module, "none")
+        for module in lang_module.modules():
+            if isinstance(module, MoELayer):
+                module.moe_layer_recompute = (
+                    module.config.recompute_granularity == "selective"
+                    and "moe" in module.config.recompute_modules
+                )
 
     model = model[0]
     dtype = torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else torch.float32)
