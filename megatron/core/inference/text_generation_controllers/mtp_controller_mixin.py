@@ -62,6 +62,18 @@ class _CommitSegments:
     tokens: Tensor
 
 
+def build_mtp_commit_row_indices(max_requests: int, num_speculative_tokens: int, device) -> Tensor:
+    """Main-forward rows feeding the fixed-shape commit pass, for every request slot.
+
+    Request r's slot j reads row r * (num_speculative_tokens + 1) + j (its base token, then its
+    drafts). The layout is row-major, so the rows of the first `padded_count` requests are the
+    buffer's first `padded_count * num_speculative_tokens` entries.
+    """
+    requests = torch.arange(max_requests, dtype=torch.int64, device=device)
+    slots = torch.arange(num_speculative_tokens, dtype=torch.int64, device=device)
+    return (requests[:, None] * (num_speculative_tokens + 1) + slots[None, :]).reshape(-1)
+
+
 class MTPControllerMixin:
     """MTP speculative-decoding paths for `TextGenerationController`."""
 
@@ -99,6 +111,7 @@ class MTPControllerMixin:
             self._async_sched_accepted_counts_cpu_buffer = None
             self._async_sched_mtp_verification_gpu_ready_event = None
             self._async_sched_accepted_counts_cpu_ready_event = None
+            self._mtp_commit_row_indices_buf = None
             return
 
         context = self.inference_wrapped_model.inference_context
@@ -124,6 +137,9 @@ class MTPControllerMixin:
         self._mtp_token_ids_buf = torch.empty([1, max_requests], dtype=torch.int64, device=device)
         self._mtp_position_ids_buf = torch.empty(
             [1, max_requests], dtype=torch.int64, device=device
+        )
+        self._mtp_commit_row_indices_buf = build_mtp_commit_row_indices(
+            max_requests, self.num_speculative_tokens, device
         )
         self._async_sched_sampled_mtp_tokens_cpu_buffer = torch.empty(
             [self.num_speculative_tokens, max_requests],
@@ -176,15 +192,15 @@ class MTPControllerMixin:
         """[padded_count * num_speculative_tokens] main-forward rows feeding the graphed commit.
 
         Request r's slot j reads the main hidden at r * (num_spec + 1) + j (base, then drafts),
-        and pairs it with the input token one row later.
+        and pairs it with the input token one row later. The rows of the first `padded_count`
+        requests are a prefix of the buffer built for `max_requests`, so this returns a view.
         """
-        cache = self.__dict__.setdefault("_mtp_commit_row_index_cache", {})
-        if padded_count not in cache:
-            stride = self.num_speculative_tokens + 1
-            requests = torch.arange(padded_count, device=torch.cuda.current_device())
-            slots = torch.arange(self.num_speculative_tokens, device=requests.device)
-            cache[padded_count] = (requests[:, None] * stride + slots[None, :]).reshape(-1)
-        return cache[padded_count]
+        num_rows = padded_count * self.num_speculative_tokens
+        assert num_rows <= self._mtp_commit_row_indices_buf.numel(), (
+            f"padded_count {padded_count} exceeds the request slots the commit rows were "
+            f"built for ({self._mtp_commit_row_indices_buf.numel() // self.num_speculative_tokens})"
+        )
+        return self._mtp_commit_row_indices_buf[:num_rows]
 
     def _mtp_commit_pass_graphed(
         self,
@@ -249,7 +265,7 @@ class MTPControllerMixin:
             NVLSAllGatherVDispatcher.modify_real_token_count_for_mtp(real_rows)
 
         token_ids = tokens.view(1, -1)
-        unwrapped_model.compute_mtp_kv_write(
+        unwrapped_model.compute_mtp_single_step(
             hidden_states=hidden,
             next_token_ids=token_ids,
             # Positions are unused for attention (no RoPE); the write positions come from the
@@ -258,6 +274,7 @@ class MTPControllerMixin:
             eager=False,
             cache_key=("mtp_commit", padded_count),
             mtp_inference_context=context,
+            compute_logits=False,
         )
         context.mtp_metadata.end_forward()
 
@@ -609,13 +626,14 @@ class MTPControllerMixin:
             )
         dummy_tokens = torch.zeros((1, num_rows), device=dummy_hidden.device, dtype=torch.long)
         context._mtp_setup_commit_graphed(padded_count, padded_count)
-        unwrapped_model.compute_mtp_kv_write(
+        unwrapped_model.compute_mtp_single_step(
             hidden_states=dummy_hidden,
             next_token_ids=dummy_tokens,
             position_ids=torch.zeros_like(dummy_tokens),
             eager=False,
             cache_key=("mtp_commit", padded_count),
             mtp_inference_context=context,
+            compute_logits=False,
         )
         context.mtp_metadata.end_forward()
 
