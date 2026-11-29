@@ -15,8 +15,9 @@ Megatron call sites use the local telemetry facade:
 from megatron.core.telemetry import telemetry as _otel
 ```
 
-`megatron/core/telemetry/telemetry.py` is the only Megatron module that imports
-Lens instrumentation helpers or registers Megatron groups. It provides no-op
+New instrumentation uses `megatron/core/telemetry/telemetry.py` for Lens helpers
+and group registration. Pipeline and model-layer call sites use legacy imports
+until they migrate to this facade. The facade provides no-op
 helpers when Lens is absent. An installed but incompatible Lens fails visibly
 instead of silently disabling instrumentation.
 

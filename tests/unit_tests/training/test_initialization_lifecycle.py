@@ -520,18 +520,24 @@ def test_runtime_service_order_and_microbatch_inputs(
             def record(service=name):
                 calls.append(service)
 
+        elif name == "_set_telemetry":
+
+            def record(*, include_training, service=name):
+                assert include_training is True
+                calls.append(service)
+
         elif name == "_build_tokenizer":
 
             def record(_, received_args, service=name, **kwargs):
                 assert received_args is args
-                assert kwargs == ({"include_training": True} if service == "_set_telemetry" else {})
+                assert kwargs == {}
                 calls.append(service)
 
         else:
 
             def record(received_args, service=name, **kwargs):
                 assert received_args is args
-                assert kwargs == ({"include_training": True} if service == "_set_telemetry" else {})
+                assert kwargs == {}
                 calls.append(service)
 
         monkeypatch.setattr(global_vars, name, record)
@@ -706,11 +712,11 @@ def test_training_batch_topology_uses_model_config(
         "_set_train_state",
     ):
         monkeypatch.setattr(global_vars, name, Mock())
-    # Run the real telemetry hook and capture the finalized arguments it hands to the shim.
+    # Run the real telemetry hook and capture the finalized resource it hands to the shim.
     telemetry = []
     monkeypatch.setattr(global_vars, "_set_telemetry", _REAL_SET_TELEMETRY)
     monkeypatch.setattr(
-        telemetry_shim, "setup", lambda telemetry_args, **kwargs: telemetry.append(telemetry_args)
+        telemetry_shim, "setup", lambda resource, **kwargs: telemetry.append(resource)
     )
     run_config.finalize()
     global_vars.initialize_runtime_services(args, build_tokenizer=False, training=True)
@@ -725,11 +731,13 @@ def test_training_batch_topology_uses_model_config(
     )
     assert microbatches.call_args.kwargs['data_parallel_size'] == expected_batch
     assert len(telemetry) == 1
+    assert telemetry[0].world_size == world_size
     assert telemetry[0].data_parallel_size == expected_dp
     assert telemetry[0].tensor_model_parallel_size == 2
-    assert telemetry[0].global_batch_size == run_config.train.global_batch_size
-    assert telemetry[0].micro_batch_size == 2
-    assert telemetry[0].train_iters == 10
+    assert telemetry[0].training.global_batch_size == run_config.train.global_batch_size
+    assert telemetry[0].training.micro_batch_size == 2
+    assert telemetry[0].training.train_iters == 10
+    assert telemetry[0].training.seq_length == 32
 
     # Explicit layout inspection must not depend on the actual launch or mutate the config.
     monkeypatch.setattr(

@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 
 from megatron.core._rank_utils import safe_get_world_size
 from megatron.core.dist_checkpointing.strategies.nvrx import make_nvrx_async_request
-from megatron.training import get_args
 from megatron.training.global_vars import get_run_config
 from megatron.training.utils import print_rank_0
 
@@ -54,7 +53,6 @@ def init_persistent_async_worker(rank: int, mp_mode: str = 'spawn'):
     )
 
     global _async_calls_queue
-    args = get_args()
     checkpoint = get_run_config().checkpoint
     # Recreate the async_calls_queue for persistent worker
     # This duplicate step is for backward compatiblity

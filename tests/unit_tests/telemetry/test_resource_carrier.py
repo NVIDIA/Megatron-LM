@@ -25,44 +25,6 @@ RESOURCE_ENV = "OTEL_RESOURCE_ATTRIBUTES"
 COMPOSED = {"service.name": "trainer-service", "nv.dl.rank": 3, "nv.dl.role": "trainer"}
 
 
-def test_trainer_setup_reads_finalized_config_without_mutating_legacy_args(monkeypatch):
-    calls = []
-    package = types.ModuleType("megatron.core.telemetry")
-    package.telemetry = SimpleNamespace(setup=lambda args, **kw: calls.append((args, kw)))
-    monkeypatch.setitem(sys.modules, "megatron.core.telemetry", package)
-    args = SimpleNamespace(rank=3, local_rank=99, otel_enabled=False, micro_batch_size=99)
-    cfg = SimpleNamespace(
-        dist=SimpleNamespace(local_rank=1),
-        logger=SimpleNamespace(otel_enabled=True, otel_service_name="configured"),
-        train=SimpleNamespace(
-            global_batch_size=64, micro_batch_size=2, train_iters=100, train_samples=None
-        ),
-        model=SimpleNamespace(
-            transformer=SimpleNamespace(
-                tensor_model_parallel_size=2,
-                pipeline_model_parallel_size=1,
-                recompute_granularity="full",
-            )
-        ),
-        optimizer=SimpleNamespace(optimizer="adam"),
-        get_data_parallel_size=lambda: 4,
-    )
-    function = next(
-        node
-        for node in ast.parse(GLOBAL_VARS_PATH.read_text()).body
-        if isinstance(node, ast.FunctionDef) and node.name == "_set_telemetry"
-    )
-    namespace = {"Namespace": SimpleNamespace, "get_run_config": lambda: cfg}
-    exec(compile(ast.Module(body=[function], type_ignores=[]), GLOBAL_VARS_PATH, "exec"), namespace)
-    namespace["_set_telemetry"](args, include_training=True)
-    projected, kwargs = calls[0]
-    assert (projected.rank, projected.local_rank, projected.micro_batch_size) == (3, 1, 2)
-    assert projected.otel_enabled and projected.otel_service_name == "configured"
-    assert projected.data_parallel_size == 4
-    assert kwargs == {"include_training": True}
-    assert (args.local_rank, args.micro_batch_size, args.otel_enabled) == (99, 99, False)
-
-
 def _load_shutdown_function(handle):
     tree = ast.parse(GLOBAL_VARS_PATH.read_text())
     function = next(
@@ -124,21 +86,15 @@ def _configure_boundary(
 
     resource_attrs = types.ModuleType("megatron.core.telemetry.resource_attrs")
 
-    def compose_resource_attrs(args, *, include_training):
+    def compose_resource_attrs(resource, *, service_name):
         calls["mapped"] = calls.get("mapped", 0) + 1
-        assert args.rank == 3
-        assert include_training is True
+        assert resource.rank == 3
+        assert service_name is None
         return dict(COMPOSED)
 
     resource_attrs.compose_telemetry_resource_attrs = compose_resource_attrs
     monkeypatch.setitem(sys.modules, "megatron.core.telemetry.resource_attrs", resource_attrs)
     return calls, handle
-
-
-def _args(**overrides):
-    values = {"rank": 3, "local_rank": 1, "otel_enabled": True, "otel_service_name": None}
-    values.update(overrides)
-    return SimpleNamespace(**values)
 
 
 def _set_original(monkeypatch, present, original):
@@ -163,7 +119,7 @@ def test_enabled_setup_publishes_exact_resource_until_shutdown(
     calls, handle = _configure_boundary(monkeypatch)
     carrier = format_otel_resource_attributes(COMPOSED)
 
-    result = telemetry_module.setup(_args())
+    result = telemetry_module.setup(SimpleNamespace(rank=3), enabled=True)
 
     assert result is not handle
     assert result.tracer == "tracer"
@@ -189,7 +145,7 @@ def test_disabled_setup_does_not_map_publish_or_wrap(monkeypatch, telemetry_modu
     monkeypatch.setenv(RESOURCE_ENV, "original=carrier")
     calls, handle = _configure_boundary(monkeypatch, enabled=False)
 
-    result = telemetry_module.setup(_args(otel_enabled=False))
+    result = telemetry_module.setup(SimpleNamespace(rank=3))
 
     assert result is handle
     assert "mapped" not in calls
@@ -215,7 +171,7 @@ def test_setup_failures_restore_exact_environment(monkeypatch, telemetry_module,
         )
 
     with pytest.raises(RuntimeError, match=f"{failure_point} failed"):
-        telemetry_module.setup(_args())
+        telemetry_module.setup(SimpleNamespace(rank=3), enabled=True)
 
     assert os.environ[RESOURCE_ENV] == ""
     assert calls.get("shutdown", 0) == (0 if failure_point == "setup" else 1)
@@ -233,7 +189,7 @@ def test_logging_failure_preserves_original_error_when_shutdown_fails(
     )
 
     with pytest.raises(RuntimeError, match="logging failed"):
-        telemetry_module.setup(_args())
+        telemetry_module.setup(SimpleNamespace(rank=3), enabled=True)
 
     assert calls["shutdown"] == 1
     assert RESOURCE_ENV not in os.environ
@@ -244,11 +200,11 @@ def test_rejects_overlapping_active_setup_before_mutating_environment(
 ):
     monkeypatch.setenv(RESOURCE_ENV, "original=carrier")
     calls, _ = _configure_boundary(monkeypatch)
-    result = telemetry_module.setup(_args())
+    result = telemetry_module.setup(SimpleNamespace(rank=3), enabled=True)
     carrier = os.environ[RESOURCE_ENV]
 
     with pytest.raises(RuntimeError, match="already active"):
-        telemetry_module.setup(_args())
+        telemetry_module.setup(SimpleNamespace(rank=3), enabled=True)
 
     assert os.environ[RESOURCE_ENV] == carrier
     assert calls["mapped"] == 1
@@ -260,7 +216,7 @@ def test_rejects_overlapping_active_setup_before_mutating_environment(
 def test_global_shutdown_releases_handle_and_is_idempotent(monkeypatch, telemetry_module):
     monkeypatch.delenv(RESOURCE_ENV, raising=False)
     calls, _ = _configure_boundary(monkeypatch)
-    result = telemetry_module.setup(_args())
+    result = telemetry_module.setup(SimpleNamespace(rank=3), enabled=True)
     namespace = _load_shutdown_function(result)
 
     namespace["_shutdown_telemetry"]()

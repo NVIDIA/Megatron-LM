@@ -10,7 +10,11 @@ are best effort: an attribute failure must not interrupt Megatron execution.
 
 import logging
 from contextlib import ExitStack, contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from megatron.core.telemetry.resource_attrs import TelemetryResource
+
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +126,9 @@ class _ManagedTrainerTelemetry:
                     _ACTIVE_TRAINER_HANDLE = None
 
 
-def setup(args: Any, *, include_training: bool = True) -> Any | None:
+def setup(
+    resource: "TelemetryResource", *, enabled: bool = False, service_name: str | None = None
+) -> Any | None:
     """Configure Lens for the trainer, or return ``None`` when Lens is absent."""
     global _ACTIVE_TRAINER_HANDLE
     if not _AVAILABLE:
@@ -131,10 +137,10 @@ def setup(args: Any, *, include_training: bool = True) -> Any | None:
     from nemo.lens import NemoLensConfig, setup_telemetry
 
     config = NemoLensConfig.from_env(prefix="MEGATRON_OTEL", fallback_prefix="NEMO_LENS")
-    if getattr(args, "otel_enabled", False):
+    if enabled:
         config.enabled = True
-    if getattr(args, "otel_service_name", None):
-        config.service_name = args.otel_service_name
+    if service_name:
+        config.service_name = service_name
 
     resource_attributes = {}
     publication = ExitStack()
@@ -146,9 +152,7 @@ def setup(args: Any, *, include_training: bool = True) -> Any | None:
 
         from megatron.core.telemetry.resource_attrs import compose_telemetry_resource_attrs
 
-        resource_attributes = compose_telemetry_resource_attrs(
-            args, include_training=include_training
-        )
+        resource_attributes = compose_telemetry_resource_attrs(resource, service_name=service_name)
         config.service_name = resource_attributes["service.name"]
 
     handle = None

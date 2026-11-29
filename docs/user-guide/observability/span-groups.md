@@ -50,7 +50,7 @@ MEGATRON_OTEL_SPAN_GROUPS=default
 # Add trainer-iteration visibility
 MEGATRON_OTEL_SPAN_GROUPS=per_step
 
-# Add high-cardinality MCore internals
+# Enable detail spans at migrated MCore call sites
 MEGATRON_OTEL_SPAN_GROUPS=default,megatron.detail
 
 # Include every imported library's registered groups

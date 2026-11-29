@@ -35,8 +35,6 @@ def test_cli_aliases_and_native_config_match(run_config):
             '--otel-enabled',
             '--otel-service-name',
             'service',
-            '--otel-span-groups',
-            'checkpoint',
             '--no-barrier-with-level-1-timing',
         ]
     )
@@ -50,9 +48,16 @@ def test_cli_aliases_and_native_config_match(run_config):
         app_tag_run_version='1.0',
         otel_enabled=True,
         otel_service_name='service',
-        otel_span_groups='checkpoint',
     )
     assert asdict(config) == asdict(expected)
+
+
+def test_retired_otel_span_group_cli_flag_is_rejected(capsys):
+    parser = ArgumentParser()
+    arguments.add_megatron_arguments(parser)
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--otel-enabled", "--otel-span-groups", "profiling"])
+    assert "--otel-span-groups profiling" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize('inference', [False, True])

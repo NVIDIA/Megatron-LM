@@ -173,7 +173,7 @@ def test_runtime_services_initialize_training_only_when_requested(
     assert services["_build_tokenizer"].call_count == int(build_tokenizer)
     services["_set_wandb_writer"].assert_called_once_with(args)
     services["_set_telemetry"].assert_called_once_with(
-        args, include_training=training_kwargs.get("training", False)
+        include_training=training_kwargs.get("training", False)
     )
     if training_kwargs.get("training", False):
         training_services.assert_called_once_with(args)
@@ -188,20 +188,25 @@ def test_runtime_services_initialize_training_only_when_requested(
     assert vars(args) == {"enable_experimental": enable_runtime_flags}
 
 
-def test_inference_telemetry_does_not_read_training_fields(monkeypatch, run_config):
-    class InferenceArgs(Namespace):
-        def __getattribute__(self, name):
-            if name in {"micro_batch_size", "global_batch_size", "train_iters"}:
-                raise AssertionError(f"Inference read training field {name}")
-            return super().__getattribute__(name)
+def test_inference_telemetry_uses_runtime_identity_without_training_config(monkeypatch, run_config):
+    from megatron.core.telemetry import telemetry
 
-    pytest.importorskip("nemo.lens")
-    from megatron.core.telemetry import resource_attrs
+    parser = ArgumentParser()
+    arguments.add_megatron_arguments(parser)
+    cfg = inference_cfg_container_from_args(parser.parse_args([]), build_model_config=False)
+    monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", cfg)
+    monkeypatch.setattr(global_vars, "safe_get_rank", lambda: 3)
+    monkeypatch.setattr(global_vars, "safe_get_world_size", lambda: 8)
+    monkeypatch.setattr(global_vars, "_GLOBAL_TELEMETRY_HANDLE", None)
+    setup = Mock(return_value=None)
+    monkeypatch.setattr(telemetry, "setup", setup)
 
-    attrs = resource_attrs.build_telemetry_resource_attrs(
-        InferenceArgs(local_rank=0), include_training=False
-    )
-    assert not [key for key in attrs if key.startswith("nv.dl.training.")]
+    global_vars._set_telemetry(include_training=False)
+
+    (resource,), kwargs = setup.call_args
+    assert (resource.rank, resource.world_size) == (3, 8)
+    assert resource.training is None
+    assert kwargs == {"enabled": False, "service_name": None}
 
 
 def test_inference_telemetry_keeps_the_cli_sequence_length(monkeypatch, run_config):

@@ -83,7 +83,7 @@ def _install_fake_lens(monkeypatch, enabled_groups=None):
             calls.append((namespace, frozenset(groups), dict(presets or {})))
 
     class FakeSpan:
-        def __init__(self):
+        def __init__(self) -> None:
             self.attributes = {}
 
         def is_recording(self):
@@ -191,7 +191,7 @@ def _run_real_lens_shim_probe():
     assert {name: presets[name] for name in EXPECTED_PRESETS} == EXPECTED_PRESETS
 
     class RecordingSpan:
-        def __init__(self):
+        def __init__(self) -> None:
             self.attributes = {}
 
         def is_recording(self):
@@ -321,15 +321,13 @@ def test_setup_uses_current_lens_signature(monkeypatch):
     lens.NemoLensConfig = FakeConfig
     lens.setup_telemetry = strict_setup
     resource_module = types.ModuleType("megatron.core.telemetry.resource_attrs")
-    resource_module.compose_telemetry_resource_attrs = lambda _args, *, include_training: {
+    resource_module.compose_telemetry_resource_attrs = lambda _resource, *, service_name: {
         "service.name": "trainer-service",
         "trainer": "mapped",
     }
     monkeypatch.setitem(sys.modules, resource_module.__name__, resource_module)
     telemetry = _import_fresh(monkeypatch)
-    args = types.SimpleNamespace(otel_enabled=True, otel_service_name=None)
-
-    result = telemetry.setup(args)
+    result = telemetry.setup(object(), enabled=True)
     assert result is not handle
     assert result.is_exporting is False
     result.shutdown()
@@ -357,9 +355,7 @@ def test_setup_does_not_map_resources_when_disabled(monkeypatch):
     lens.NemoLensConfig = FakeConfig
     lens.setup_telemetry = strict_setup
     telemetry = _import_fresh(monkeypatch)
-    args = types.SimpleNamespace(otel_enabled=False, otel_service_name=None)
-
-    assert telemetry.setup(args) is handle
+    assert telemetry.setup(object()) is handle
 
 
 def test_current_span_attributes_use_lazy_lookup(monkeypatch):
@@ -545,7 +541,7 @@ def _run_real_lens_setup_probe():
 
     lens.setup_telemetry = setup
     resource_module = types.ModuleType("megatron.core.telemetry.resource_attrs")
-    resource_module.compose_telemetry_resource_attrs = lambda _args, *, include_training: {
+    resource_module.compose_telemetry_resource_attrs = lambda _resource, *, service_name: {
         "service.name": "trainer-smoke"
     }
     sys.modules[resource_module.__name__] = resource_module
@@ -553,8 +549,7 @@ def _run_real_lens_setup_probe():
     telemetry = importlib.util.module_from_spec(spec)
     sys.modules[MODULE] = telemetry
     spec.loader.exec_module(telemetry)
-    args = types.SimpleNamespace(otel_enabled=True, otel_service_name="trainer-smoke")
-    handle = telemetry.setup(args)
+    handle = telemetry.setup(object(), enabled=True, service_name="trainer-smoke")
     try:
         assert handle.is_exporting is True
         with handle.tracer.start_as_current_span("service-name-probe"):
@@ -583,6 +578,7 @@ def test_obsolete_instrumentation_is_removed_without_shim_migration():
 
 def test_real_lens_setup_smoke():
     pytest.importorskip("nemo.lens")
+    pytest.importorskip("opentelemetry.sdk.trace")
     code = (
         f"import runpy; namespace = runpy.run_path({str(Path(__file__).resolve())!r}); "
         "namespace['_run_real_lens_setup_probe']()"

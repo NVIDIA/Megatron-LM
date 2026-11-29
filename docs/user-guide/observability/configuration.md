@@ -17,8 +17,9 @@
 | `--otel-service-name NAME` | string | Override `OTEL_SERVICE_NAME` |
 
 These flags are processed in `megatron/training/global_vars.py:_set_telemetry()`
-and override the corresponding env vars. Span groups are configured through
-`MEGATRON_OTEL_SPAN_GROUPS` or the shared fallback `NEMO_LENS_SPAN_GROUPS`.
+and override the corresponding env vars. Use
+`MEGATRON_OTEL_SPAN_GROUPS` or the shared fallback `NEMO_LENS_SPAN_GROUPS`
+in place of the retired `--otel-span-groups` option.
 
 ## Megatron-specific environment variables
 
@@ -67,7 +68,7 @@ by `nv.dl.rank`, `nv.dl.world_size`, and `nv.dl.local_rank`.
 
 Megatron's `_set_telemetry()` supplies trainer Resource attributes so they
 appear as process-level tags across every span in the run. It uses Lens's shared
-dictionary composition once: trainer argument and locally detected GPU values
+dictionary composition once: finalized trainer configuration and locally detected GPU values
 are defaults, decoded inherited launcher values are current, and Lens Slurm and
 Kubernetes detector results plus trainer-owned identity are overrides. Later
 layers win, including when a current value is empty. Megatron sets
@@ -88,23 +89,23 @@ empty one.
 
 | Attribute | Source |
 |---|---|
-| `nv.dl.rank` | `args.rank` |
-| `nv.dl.world_size` | `args.world_size` |
-| `nv.dl.local_rank` | `args.local_rank` |
+| `nv.dl.rank` | Runtime global rank |
+| `nv.dl.world_size` | Runtime launch world size |
+| `nv.dl.local_rank` | Distributed initialization config |
 | `nv.dl.role` | `trainer` |
 | `nv.dl.provider.name` | `mcore` |
 | `nv.dl.run.uuid` | inherited launcher environment, otherwise Lens-derived attempt identity |
-| `nv.dl.topology.size.tp` | `args.tensor_model_parallel_size` |
-| `nv.dl.topology.size.pp` | `args.pipeline_model_parallel_size` |
-| `nv.dl.topology.size.dp` | `args.data_parallel_size` |
-| `nv.dl.training.config.global_batch_size` | `args.global_batch_size` |
-| `nv.dl.training.config.micro_batch_size` | `args.micro_batch_size` |
-| `nv.dl.training.config.sequence_length` | `args.seq_length` |
-| `nv.dl.training.config.optimizer` | `args.optimizer` |
-| `nv.dl.training.config.recompute_granularity` | `args.recompute_granularity` |
-| `nv.dl.training.target.train_iters` | `args.train_iters` |
-| `nv.dl.training.target.train_samples` | `args.train_samples`, or derived from iterations and batch size |
-| `nv.dl.training.target.train_tokens` | `args.train_tokens`, or derived from samples and sequence length |
+| `nv.dl.topology.size.tp` | Model tensor parallel size |
+| `nv.dl.topology.size.pp` | Model pipeline parallel size |
+| `nv.dl.topology.size.dp` | Finalized model data parallel size |
+| `nv.dl.training.config.global_batch_size` | Training global batch size |
+| `nv.dl.training.config.micro_batch_size` | Training microbatch size |
+| `nv.dl.training.config.sequence_length` | Model sequence length |
+| `nv.dl.training.config.optimizer` | Optimizer config |
+| `nv.dl.training.config.recompute_granularity` | Model recompute granularity |
+| `nv.dl.training.target.train_iters` | Finalized training iteration target |
+| `nv.dl.training.target.train_samples` | Training sample target, or derived from iterations and batch size |
+| `nv.dl.training.target.train_tokens` | Training token target, or derived from samples and sequence length |
 | `nv.dl.software.torch` | PyTorch version |
 | `nv.dl.software.cuda` | PyTorch CUDA version |
 | `nv.dl.software.nccl` | PyTorch NCCL version |

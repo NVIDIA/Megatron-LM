@@ -12,7 +12,7 @@ from datetime import timedelta
 import torch
 
 from megatron.core import Timers
-from megatron.core._rank_utils import safe_get_world_size
+from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
 from megatron.core.config import set_experimental_flag
 from megatron.core.energy_monitor import EnergyMonitor
 from megatron.core.jit import disable_jit_fuser
@@ -219,7 +219,7 @@ def initialize_runtime_services(
         resolve_tokenizer_vocab_size(cfg)
     _bind_dataset_tokenizer(cfg)
     _set_wandb_writer(args)
-    _set_telemetry(args, include_training=training)
+    _set_telemetry(include_training=training)
 
     if args.enable_experimental:
         set_experimental_flag(True)
@@ -518,24 +518,38 @@ def _ensure_var_is_not_initialized(var, name):
     """Make sure the input variable is not None."""
     assert var is None, '{} is already initialized.'.format(name)
 
-def _set_telemetry(args, *, include_training: bool = True):
-    """Initialise OTel telemetry handle following the wandb/tensorboard pattern."""
+def _set_telemetry(*, include_training: bool = True) -> None:
+    """Initialize telemetry from the finalized run configuration."""
     global _GLOBAL_TELEMETRY_HANDLE
     from megatron.core.telemetry import telemetry as _otel
+    from megatron.core.telemetry.resource_attrs import TelemetryResource, TrainingResource
 
     cfg = get_run_config()
-    telemetry_args = Namespace(**vars(args))
-    telemetry_args.local_rank = cfg.dist.local_rank
-    telemetry_args.otel_enabled = cfg.logger.otel_enabled
-    telemetry_args.otel_service_name = cfg.logger.otel_service_name
+    transformer = getattr(cfg.model, "transformer", None)
+    training = None
     if include_training:
-        for name in ('global_batch_size', 'micro_batch_size', 'train_iters', 'train_samples'):
-            setattr(telemetry_args, name, getattr(cfg.train, name))
-        for name in ('tensor_model_parallel_size', 'pipeline_model_parallel_size', 'recompute_granularity'):
-            setattr(telemetry_args, name, getattr(cfg.model.transformer, name))
-        telemetry_args.data_parallel_size = cfg.get_data_parallel_size()
-        telemetry_args.optimizer = cfg.optimizer.optimizer
-    _GLOBAL_TELEMETRY_HANDLE = _otel.setup(telemetry_args, include_training=include_training)
+        training = TrainingResource(
+            global_batch_size=cfg.train.global_batch_size,
+            micro_batch_size=cfg.train.micro_batch_size,
+            seq_length=getattr(cfg.model, "seq_length", None),
+            optimizer=cfg.optimizer.optimizer,
+            recompute_granularity=transformer.recompute_granularity,
+            train_iters=cfg.train.train_iters,
+            train_samples=cfg.train.train_samples,
+        )
+    resource = TelemetryResource(
+        rank=safe_get_rank(),
+        world_size=safe_get_world_size(),
+        local_rank=cfg.dist.local_rank,
+        tensor_model_parallel_size=getattr(transformer, "tensor_model_parallel_size", None),
+        pipeline_model_parallel_size=getattr(transformer, "pipeline_model_parallel_size", None),
+        data_parallel_size=cfg.get_data_parallel_size() if include_training else None,
+        training=training,
+    )
+    _GLOBAL_TELEMETRY_HANDLE = _otel.setup(
+        resource, enabled=cfg.logger.otel_enabled, service_name=cfg.logger.otel_service_name
+    )
+
 
 def destroy_global_vars():
     global _GLOBAL_ARGS

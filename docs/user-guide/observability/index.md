@@ -41,8 +41,9 @@ With `default` span groups, Megatron emits a handful of coarse spans per iterati
 
 ## What gets instrumented
 
-Training, checkpointing, evaluation, pipeline communication, and model layers
-route instrumentation through `megatron/core/telemetry/telemetry.py`.
+Training, checkpointing, and evaluation route instrumentation through
+`megatron/core/telemetry/telemetry.py`. Pipeline communication and model-layer
+spans become available as their call sites migrate to `megatron.detail`.
 Namespaced [span groups](span-groups.md) control which operation boundaries
 emit spans. The facade owns optional-dependency behavior and delegates the
 instrumentation primitives to Lens.

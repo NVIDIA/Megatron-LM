@@ -16,25 +16,25 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 RESOURCE_ATTRS_PATH = REPO_ROOT / "megatron/core/telemetry/resource_attrs.py"
 
 
-def _args(**overrides):
-    values = {
-        "rank": 3,
-        "world_size": 8,
-        "local_rank": 1,
-        "tensor_model_parallel_size": 2,
-        "pipeline_model_parallel_size": 4,
-        "data_parallel_size": 8,
+def _resource(module, *, include_training=True, rank=3, local_rank=1, **overrides):
+    training = {
         "global_batch_size": 128,
         "micro_batch_size": 4,
         "seq_length": 2048,
         "optimizer": "adam",
         "recompute_granularity": "selective",
         "train_iters": 100,
-        "train_samples": None,
-        "train_tokens": None,
+        **overrides,
     }
-    values.update(overrides)
-    return SimpleNamespace(**values)
+    return module.TelemetryResource(
+        rank=rank,
+        world_size=8,
+        local_rank=local_rank,
+        tensor_model_parallel_size=2,
+        pipeline_model_parallel_size=4,
+        data_parallel_size=8,
+        training=module.TrainingResource(**training) if include_training else None,
+    )
 
 
 def _load_resource_attrs(monkeypatch):
@@ -63,11 +63,11 @@ def test_module_imports_without_optional_lens(monkeypatch):
     monkeypatch.setattr(builtins, "__import__", blocked_import)
     resource_attrs = _load_resource_attrs(monkeypatch)
     with pytest.raises(ModuleNotFoundError, match="nemo-lens is required"):
-        resource_attrs.build_telemetry_resource_attrs(_args())
+        resource_attrs.build_telemetry_resource_attrs(_resource(resource_attrs))
 
 
 @pytest.mark.requires_lens
-def test_maps_megatron_arguments_and_application_versions(monkeypatch):
+def test_maps_megatron_resource_and_application_versions(monkeypatch):
     resource_attrs = _load_resource_attrs(monkeypatch)
     package_info = types.ModuleType("megatron.core.package_info")
     package_info.__version__ = "0.20.0+abc123"
@@ -78,7 +78,7 @@ def test_maps_megatron_arguments_and_application_versions(monkeypatch):
         lambda *names: "2.3.0" if "transformer-engine" in names else None,
     )
 
-    attrs = resource_attrs.build_telemetry_resource_attrs(_args())
+    attrs = resource_attrs.build_telemetry_resource_attrs(_resource(resource_attrs))
 
     assert attrs == {
         "nv.dl.rank": 3,
@@ -109,7 +109,9 @@ def test_non_training_resource_omits_training_attributes(monkeypatch):
     resource_attrs = _load_resource_attrs(monkeypatch)
     monkeypatch.setattr(resource_attrs, "_software_attributes", lambda: {})
 
-    attrs = resource_attrs.build_telemetry_resource_attrs(_args(), include_training=False)
+    attrs = resource_attrs.build_telemetry_resource_attrs(
+        _resource(resource_attrs, include_training=False)
+    )
 
     assert attrs["nv.dl.rank"] == 3
     assert not any(name.startswith("nv.dl.training.") for name in attrs)
@@ -131,7 +133,7 @@ def test_target_derivations_handle_missing_invalid_and_explicit_values(
     resource_attrs = _load_resource_attrs(monkeypatch)
     monkeypatch.setattr(resource_attrs, "_software_attributes", lambda: {})
 
-    attrs = resource_attrs.build_telemetry_resource_attrs(_args(**overrides))
+    attrs = resource_attrs.build_telemetry_resource_attrs(_resource(resource_attrs, **overrides))
 
     assert attrs.get("nv.dl.training.target.train_samples") == samples
     assert attrs.get("nv.dl.training.target.train_tokens") == tokens
@@ -153,15 +155,15 @@ def test_plain_trainer_derives_worker_attempt_identity(monkeypatch, array, resta
     if array:
         monkeypatch.setenv("SLURM_ARRAY_JOB_ID", "120")
         monkeypatch.setenv("SLURM_ARRAY_TASK_ID", "3")
-    first = resource_attrs.compose_telemetry_resource_attrs(_args(rank=0))
-    second = resource_attrs.compose_telemetry_resource_attrs(_args(rank=1))
+    first = resource_attrs.compose_telemetry_resource_attrs(_resource(resource_attrs, rank=0))
+    second = resource_attrs.compose_telemetry_resource_attrs(_resource(resource_attrs, rank=1))
     expected = resource_attrs.derive_nv_dl_run_uuid()
     assert first["nv.dl.run.uuid"] == second["nv.dl.run.uuid"] == expected
     monkeypatch.setenv("TORCHELASTIC_RESTART_COUNT", str(restart + 1))
-    restarted = resource_attrs.compose_telemetry_resource_attrs(_args())
+    restarted = resource_attrs.compose_telemetry_resource_attrs(_resource(resource_attrs))
     assert restarted["nv.dl.run.uuid"] != expected
     monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "nv.dl.run.uuid=nvrx-cycle-owned")
-    inherited = resource_attrs.compose_telemetry_resource_attrs(_args())
+    inherited = resource_attrs.compose_telemetry_resource_attrs(_resource(resource_attrs))
     assert inherited["nv.dl.run.uuid"] == "nvrx-cycle-owned"
 
 
@@ -177,7 +179,9 @@ def test_local_trainer_without_attempt_identity_does_not_invent_uuid(monkeypatch
         "TORCHELASTIC_RUN_ID",
     ):
         monkeypatch.delenv(key, raising=False)
-    assert "nv.dl.run.uuid" not in resource_attrs.compose_telemetry_resource_attrs(_args())
+    assert "nv.dl.run.uuid" not in resource_attrs.compose_telemetry_resource_attrs(
+        _resource(resource_attrs)
+    )
 
 
 @pytest.mark.requires_lens
@@ -206,9 +210,7 @@ def test_composes_inherited_detected_gpu_and_trainer_identity_once(monkeypatch):
 
     monkeypatch.setattr(resource_attrs, "detect_gpu", detect_gpu)
 
-    attrs = resource_attrs.compose_telemetry_resource_attrs(
-        _args(otel_service_name=None, local_rank=1)
-    )
+    attrs = resource_attrs.compose_telemetry_resource_attrs(_resource(resource_attrs))
 
     assert attrs["nv.dl.rank"] == 9
     assert type(attrs["nv.dl.rank"]) is int
@@ -253,7 +255,9 @@ def test_service_name_precedence(monkeypatch, override, environment, inherited, 
     else:
         monkeypatch.setenv("OTEL_SERVICE_NAME", environment)
 
-    attrs = resource_attrs.compose_telemetry_resource_attrs(_args(otel_service_name=override))
+    attrs = resource_attrs.compose_telemetry_resource_attrs(
+        _resource(resource_attrs), service_name=override
+    )
 
     assert attrs["service.name"] == expected
 
@@ -283,7 +287,7 @@ def _run_real_lens_resource_probe():
     )
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-    attrs = resource_attrs.compose_telemetry_resource_attrs(_args(otel_service_name=None))
+    attrs = resource_attrs.compose_telemetry_resource_attrs(_resource(resource_attrs))
     assert attrs["nv.dl.rank"] == 7
     assert type(attrs["nv.dl.rank"]) is int
     assert attrs["k8s.pod.name"] == "new-pod"
@@ -312,6 +316,7 @@ def _run_real_lens_resource_probe():
 
 @pytest.mark.requires_lens
 def test_real_lens_setup_accepts_composed_resource():
+    pytest.importorskip("opentelemetry.sdk.trace")
     result = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "--real-lens-resource-probe"],
         check=False,
