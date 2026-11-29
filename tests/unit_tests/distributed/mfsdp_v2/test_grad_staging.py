@@ -84,8 +84,8 @@ def test_staging_preserves_bf16_gradients_and_updates(
             fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
     # Exercise the original reduction path as the reference, on the same code/math/layout.
     original._early_grad_staging = False
-    expected_parameters = len(list(staged._trainable_fsdp_parameters()))
-    copies, reductions = [], []
+    expected_parameters = {parameter.unsharded for parameter in staged._trainable_fsdp_parameters()}
+    copied_parameters = set()
     copy_streams = set()
     stage_gradient = FsdpModule._stage_gradient
     reduce_gradients = FsdpParameterGroup.reduce_inner_gradients
@@ -97,19 +97,15 @@ def test_staging_preserves_bf16_gradients_and_updates(
         stage_gradient(module, parameter)
         if module is staged:
             assert parameter.grad is None
-            assert len(module._staged_partial_grads) == 1
-            buffer = next(iter(module._staged_partial_grads.values()))
-            assert buffer.dtype == grad_comm_dtype
-            copy_streams.update(
-                module._staged_copy_events[next(iter(module._staged_partial_grads))]
-            )
-            copies.append(len(module._staged_parameters))
+            copied_parameters.add(parameter)
+            copy_streams.add(torch.cuda.current_stream().cuda_stream)
 
     def observe_reduce(group, partial_grad, **kwargs):
         if any(group is candidate for candidate in staged.parameter_groups):
-            assert len(staged._staged_parameters) == expected_parameters
+            assert copied_parameters == expected_parameters
+            assert partial_grad.dtype == grad_comm_dtype
             assert all(p.unsharded.grad is None for p in group.fsdp_parameters)
-            reductions.append(len(copies))
+            copied_parameters.clear()
         return reduce_gradients(group, partial_grad, **kwargs)
 
     monkeypatch.setattr(FsdpModule, "_stage_gradient", observe_stage)
@@ -139,17 +135,13 @@ def test_staging_preserves_bf16_gradients_and_updates(
                 assert reference.grad is not None and actual.grad is not None
                 assert actual.grad.dtype == torch.bfloat16
                 torch.testing.assert_close(reference.grad, actual.grad, rtol=0, atol=0)
-            assert not staged._staged_partial_grads
-            assert not staged._staged_parameters
-            assert not staged._staged_buffer_ready
-            assert not staged._staged_copy_events
+            assert not staged._gradient_staging
+            assert not copied_parameters
         for optimizer in optimizers:
             optimizer.step()
         for reference, actual in zip(original.parameters(), staged.parameters()):
             torch.testing.assert_close(reference, actual, rtol=0, atol=0)
 
-    assert copies == list(range(1, expected_parameters + 1)) * 8
-    assert reductions == [expected_parameters * n for n in range(1, 9)]
     assert len(copy_streams) == (2 if side_stream else 1)
 
 
@@ -197,4 +189,4 @@ def test_explicit_callback_count_retains_module_end_packing(distributed_setup, m
     model(torch.randn(4, 8, device=setup.device, dtype=torch.bfloat16)).float().sum().backward()
     model.context.finish_grad_sync()
     assert all(parameter.grad is not None for parameter in model.parameters())
-    assert not model._staged_partial_grads and not model._staged_parameters
+    assert not model._gradient_staging

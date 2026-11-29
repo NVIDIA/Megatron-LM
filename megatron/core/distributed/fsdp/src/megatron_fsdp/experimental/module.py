@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import cast
 from weakref import ref
 
@@ -43,6 +44,16 @@ from .parameter_group import (
 from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
 from .schedule_policy import SchedulePolicy
+
+
+@dataclass
+class _GradientStaging:
+    """One group's packed gradients and the events ordering their producer copies."""
+
+    partial_grad: DBuffer
+    ready: torch.cuda.Event
+    copy_events: dict[int, torch.cuda.Event] = field(default_factory=dict)
+    parameters: set[nn.Parameter] = field(default_factory=set)
 
 
 class FsdpModule:
@@ -118,10 +129,7 @@ class FsdpModule:
         self._early_grad_staging = (
             schedule_policy.register_hooks and schedule_policy.grad_accumulation_count is None
         )
-        self._staged_partial_grads: dict[FsdpParameterGroup, DBuffer] = {}
-        self._staged_buffer_ready: dict[FsdpParameterGroup, torch.cuda.Event] = {}
-        self._staged_copy_events: dict[FsdpParameterGroup, dict[int, torch.cuda.Event]] = {}
-        self._staged_parameters: set[nn.Parameter] = set()
+        self._gradient_staging: dict[FsdpParameterGroup, _GradientStaging] = {}
         self._gradient_buffer_indices = {
             parameter.unsharded: index
             for group in self._parameter_groups
@@ -471,33 +479,30 @@ class FsdpModule:
         if not group.requires_inner_reduction:
             # Preserve the direct local-accumulation path without a packing buffer.
             return
-        if parameter in self._staged_parameters:
+        staging = self._gradient_staging.get(group)
+        if staging is None:
+            inner_reduction_stream = self.context.inner_reduction_stream
+            with torch.cuda.stream(inner_reduction_stream):
+                staging = _GradientStaging(
+                    group.allocate_partial_grad_buffer(), inner_reduction_stream.record_event()
+                )
+            self._gradient_staging[group] = staging
+        if parameter in staging.parameters:
             raise RuntimeError(
                 "A parameter produced multiple gradient callbacks in one reduction window. "
                 "Declare grad_accumulation_count to preserve local accumulation."
             )
-        partial_grad = self._staged_partial_grads.get(group)
-        if partial_grad is None:
-            inner_reduction_stream = self.context.inner_reduction_stream
-            with torch.cuda.stream(inner_reduction_stream):
-                partial_grad = group.allocate_partial_grad_buffer()
-                ready = torch.cuda.Event()
-                ready.record(inner_reduction_stream)
-            self._staged_partial_grads[group] = partial_grad
-            self._staged_buffer_ready[group] = ready
-            self._staged_copy_events[group] = {}
 
         current_stream = self.context.current_stream()
         # Each producer must wait for the previous reduction's use of reused storage.
-        current_stream.wait_event(self._staged_buffer_ready[group])
+        current_stream.wait_event(staging.ready)
         group.copy_gradient_to_partial_buffer(
-            self._gradient_buffer_indices[parameter], partial_grad
+            self._gradient_buffer_indices[parameter], staging.partial_grad
         )
-        events = self._staged_copy_events[group]
-        if current_stream.cuda_stream not in events:
-            events[current_stream.cuda_stream] = torch.cuda.Event()
-        events[current_stream.cuda_stream].record(current_stream)
-        self._staged_parameters.add(parameter)
+        if current_stream.cuda_stream not in staging.copy_events:
+            staging.copy_events[current_stream.cuda_stream] = torch.cuda.Event()
+        staging.copy_events[current_stream.cuda_stream].record(current_stream)
+        staging.parameters.add(parameter)
 
     def _reduce_gradient_groups(self) -> None:
         """Pack gradients and launch their reductions.
@@ -530,7 +535,6 @@ class FsdpModule:
                     context.outer_reduction_stream.wait_stream(inner_reduction_stream)
                 with torch.cuda.stream(context.outer_reduction_stream):
                     group.reduce_outer_gradients()
-            self._staged_parameters.clear()
 
     def _accumulate_local_gradients(self, group: FsdpParameterGroup) -> None:
         """Accumulate on compute without waiting for other groups' inner reductions."""
@@ -551,21 +555,20 @@ class FsdpModule:
         """
         current_stream = self.context.current_stream()
         inner_reduction_stream = self.context.inner_reduction_stream
-        partial_grad = self._staged_partial_grads.pop(group, None)
-        if partial_grad is None:
+        staging = self._gradient_staging.pop(group, None)
+        if staging is None:
             with torch.cuda.stream(inner_reduction_stream):
                 partial_grad = group.allocate_partial_grad_buffer()
             current_stream.wait_stream(inner_reduction_stream)
             group.copy_gradients_to_partial_buffer(partial_grad)
-        elif any(
-            parameter.unsharded not in self._staged_parameters
-            for parameter in group.fsdp_parameters
-        ):
-            raise RuntimeError("Cannot reduce a partially staged parameter group.")
         else:
-            for event in self._staged_copy_events.pop(group).values():
+            if any(
+                parameter.unsharded not in staging.parameters for parameter in group.fsdp_parameters
+            ):
+                raise RuntimeError("Cannot reduce a partially staged parameter group.")
+            for event in staging.copy_events.values():
                 inner_reduction_stream.wait_event(event)
-            del self._staged_buffer_ready[group]
+            partial_grad = staging.partial_grad
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients(partial_grad)
