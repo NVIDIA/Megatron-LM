@@ -13,6 +13,7 @@ from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.models import GPTModelConfig
 from megatron.training.utils import common_utils
+from tests.unit_tests.process_group_test_utils import cleanup_process_groups
 from tests.unit_tests.test_utilities import Utils
 
 

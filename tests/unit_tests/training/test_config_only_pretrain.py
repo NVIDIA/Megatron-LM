@@ -14,6 +14,7 @@ from megatron.training.api import pretrain
 from megatron.training.callbacks import CallbackManager
 from megatron.training.config import DataConfig, DataloaderConfig, TokenizerConfig
 from megatron.training.forward_steps.llm_step import forward_step
+from tests.unit_tests.process_group_test_utils import cleanup_process_groups
 from tests.unit_tests.test_utilities import Utils
 
 
