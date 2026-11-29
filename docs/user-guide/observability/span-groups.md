@@ -71,7 +71,7 @@ targeted profiling, not as a reason to change model computation.
 | Optimizer update | `nv.dl.training.iteration.optimizer_step` | `megatron.train` |
 | Reporting interval | `nv.mlm.train.iteration_report` | `megatron.train` |
 | Parameter norm and ordinary logging | `nv.mlm.train.params_norm`, `nv.mlm.train.log` | `megatron.train` |
-| First executed iteration's pre-hook enablement | `nv.mlm.train.forward_pre_hook` | `megatron.train` |
+| First non-skipped iteration's pre-hook enablement | `nv.mlm.train.forward_pre_hook` | `megatron.train` |
 | Trainer-visible checkpoint save | `nv.dl.training.checkpoint.exposed_save` | `megatron.ckpt` |
 | Save operation | `nv.dl.training.checkpoint.save` | `megatron.ckpt` |
 | State dictionary and I/O dispatch | `nv.dl.training.checkpoint.save.state_dict`, `nv.dl.training.checkpoint.save.io_write` | `megatron.ckpt` |

@@ -16,39 +16,39 @@ TRAINING_PATH = REPO_ROOT / "megatron/training/training.py"
 CHECKPOINTING_PATH = REPO_ROOT / "megatron/training/checkpointing.py"
 
 EXPECTED_SPANS = {
-    'SPAN_CHECKPOINT_SAVE_STATE_DICT': 'nv.dl.training.checkpoint.save.state_dict',
-    'SPAN_CHECKPOINT_SAVE_IO_WRITE': 'nv.dl.training.checkpoint.save.io_write',
-    'SPAN_CHECKPOINT_LOAD': 'nv.dl.training.checkpoint.load',
-    'SPAN_CHECKPOINT_LOAD_IO_READ': 'nv.dl.training.checkpoint.load.io_read',
-    'SPAN_CHECKPOINT_REPORT_MEMORY': 'nv.mlm.checkpoint.report_memory',
-    'SPAN_CHECKPOINT_TIMERS_LOG': 'nv.mlm.checkpoint.timers_log',
-    'SPAN_CHECKPOINT_FT_HEARTBEAT': 'nv.mlm.checkpoint.ft_heartbeat',
-    'SPAN_CHECKPOINT_EXPOSED_SAVE': 'nv.dl.training.checkpoint.exposed_save',
-    'SPAN_CHECKPOINT_SAVE': 'nv.dl.training.checkpoint.save',
-    'SPAN_CHECKPOINT_SAVE_FINALIZE': 'nv.dl.training.checkpoint.save.finalize',
-    'SPAN_TRAINING_ITERATION': 'nv.dl.training.iteration',
-    'SPAN_TRAINING_FORWARD_BACKWARD': 'nv.dl.training.iteration.forward_backward',
-    'SPAN_TRAINING_OPTIMIZER_STEP': 'nv.dl.training.iteration.optimizer_step',
-    'SPAN_GPU_SNIFF_PERIODIC': 'nv.dl.resiliency.gpu_sniff.periodic',
-    'SPAN_CUDA_GRAPH_CAPTURE': 'nv.mcore.cuda_graph.capture',
-    'SPAN_MEMORY_RECLAIM': 'nv.mcore.memory.reclaim',
-    'SPAN_TRAINING_ITERATION_REPORT': 'nv.mlm.train.iteration_report',
-    'SPAN_TRAINING_PARAMS_NORM': 'nv.mlm.train.params_norm',
-    'SPAN_TRAINING_LOG': 'nv.mlm.train.log',
-    'SPAN_TRAINING_FORWARD_PRE_HOOK': 'nv.mlm.train.forward_pre_hook',
-    'SPAN_TRAINING_EVALUATE': 'nv.dl.training.evaluate',
-    'SPAN_TRAINING_EVALUATE_STEP': 'nv.dl.training.evaluate.step',
+    "SPAN_CHECKPOINT_SAVE_STATE_DICT": "nv.dl.training.checkpoint.save.state_dict",
+    "SPAN_CHECKPOINT_SAVE_IO_WRITE": "nv.dl.training.checkpoint.save.io_write",
+    "SPAN_CHECKPOINT_LOAD": "nv.dl.training.checkpoint.load",
+    "SPAN_CHECKPOINT_LOAD_IO_READ": "nv.dl.training.checkpoint.load.io_read",
+    "SPAN_CHECKPOINT_REPORT_MEMORY": "nv.mlm.checkpoint.report_memory",
+    "SPAN_CHECKPOINT_TIMERS_LOG": "nv.mlm.checkpoint.timers_log",
+    "SPAN_CHECKPOINT_FT_HEARTBEAT": "nv.mlm.checkpoint.ft_heartbeat",
+    "SPAN_CHECKPOINT_EXPOSED_SAVE": "nv.dl.training.checkpoint.exposed_save",
+    "SPAN_CHECKPOINT_SAVE": "nv.dl.training.checkpoint.save",
+    "SPAN_CHECKPOINT_SAVE_FINALIZE": "nv.dl.training.checkpoint.save.finalize",
+    "SPAN_TRAINING_ITERATION": "nv.dl.training.iteration",
+    "SPAN_TRAINING_FORWARD_BACKWARD": "nv.dl.training.iteration.forward_backward",
+    "SPAN_TRAINING_OPTIMIZER_STEP": "nv.dl.training.iteration.optimizer_step",
+    "SPAN_GPU_SNIFF_PERIODIC": "nv.dl.resiliency.gpu_sniff.periodic",
+    "SPAN_CUDA_GRAPH_CAPTURE": "nv.mcore.cuda_graph.capture",
+    "SPAN_MEMORY_RECLAIM": "nv.mcore.memory.reclaim",
+    "SPAN_TRAINING_ITERATION_REPORT": "nv.mlm.train.iteration_report",
+    "SPAN_TRAINING_PARAMS_NORM": "nv.mlm.train.params_norm",
+    "SPAN_TRAINING_LOG": "nv.mlm.train.log",
+    "SPAN_TRAINING_FORWARD_PRE_HOOK": "nv.mlm.train.forward_pre_hook",
+    "SPAN_TRAINING_EVALUATE": "nv.dl.training.evaluate",
+    "SPAN_TRAINING_EVALUATE_STEP": "nv.dl.training.evaluate.step",
 }
 
 EXPECTED_ATTRIBUTES = {
-    'TRAINING_STEP': 'nv.dl.training.step',
-    'TRAINING_ITERATION_IS_FIRST': 'nv.dl.training.iteration.is_first',
-    'TRAINING_ITERATION_SKIPPED': 'nv.dl.training.iteration.skipped',
-    'TRAINING_OPTIMIZER_UPDATE_SUCCESSFUL': 'nv.dl.training.optimizer.update_successful',
-    'TRAINING_EVALUATE_ITERATION': 'nv.dl.training.evaluate.iteration',
-    'TRAINING_EVALUATE_ITERATION_COUNT': 'nv.dl.training.evaluate.iteration_count',
-    'GPU_SNIFF_TAG': 'nv.dl.resiliency.gpu_sniff.tag',
-    'MEMORY_RECLAIM_OPERATION': 'nv.mcore.memory.reclaim.operation',
+    "TRAINING_STEP": "nv.dl.training.step",
+    "TRAINING_ITERATION_IS_FIRST": "nv.dl.training.iteration.is_first",
+    "TRAINING_ITERATION_SKIPPED": "nv.dl.training.iteration.skipped",
+    "TRAINING_OPTIMIZER_UPDATE_SUCCESSFUL": "nv.dl.training.optimizer.update_successful",
+    "TRAINING_EVALUATE_ITERATION": "nv.dl.training.evaluate.iteration",
+    "TRAINING_EVALUATE_ITERATION_COUNT": "nv.dl.training.evaluate.iteration_count",
+    "GPU_SNIFF_TAG": "nv.dl.resiliency.gpu_sniff.tag",
+    "MEMORY_RECLAIM_OPERATION": "nv.mcore.memory.reclaim.operation",
 }
 
 
@@ -371,6 +371,7 @@ def test_training_loop_owns_first_iteration_state():
 
 @pytest.mark.requires_lens
 def test_production_helpers_export_span_contracts():
+    pytest.importorskip("opentelemetry.sdk.trace")
     result = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "--exporter-probe"],
         check=False,
@@ -388,7 +389,7 @@ def test_evaluation_attributes_do_not_mutate_job_parent_when_eval_disabled(
     telemetry = telemetry_module
 
     class RecordingParent:
-        def __init__(self):
+        def __init__(self) -> None:
             self.attributes = {}
 
         def is_recording(self):

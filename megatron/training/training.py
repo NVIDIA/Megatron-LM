@@ -5048,7 +5048,7 @@ def train(
                 # forward passes will use the forward pre-hook / `param_sync_func` in
                 # `forward_backward_func`. One-time (completed_iterations == start_iteration)
                 # param-gather pre-hook re-enable -- runs between the iteration
-                # and reporting spans on the first executed iteration only.
+                # and reporting spans after the first non-skipped iteration.
                 if should_disable_forward_pre_hook(args, optimizer):
                     with _otel.managed_span(
                         _otel.TRAIN, _otel.SPAN_TRAINING_FORWARD_PRE_HOOK
