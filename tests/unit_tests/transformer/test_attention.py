@@ -933,6 +933,34 @@ class TestFlashAttention4NumSplits:
         Utils.destroy_model_parallel()
         _fa4_can_split_kv.cache_clear()
 
+    def test_cpu_initialization_does_not_query_the_device(self):
+        """A layer built under CPU initialization leaves the CUDA device alone."""
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=128,
+            num_attention_heads=4,
+            flash_attention_version=4,
+            use_cpu_initialization=True,
+        )
+        submodules = SelfAttentionSubmodules(
+            linear_qkv=IdentityOp, core_attention=IdentityOp, linear_proj=IdentityOp
+        )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch(
+                "torch.cuda.current_device",
+                side_effect=AssertionError("CPU initialization queried the CUDA device"),
+            ),
+        ):
+            SelfAttention(
+                config,
+                submodules,
+                layer_number=1,
+                attn_mask_type=AttnMaskType.causal,
+                pg_collection=pg_collection,
+            )
+
     @pytest.mark.parametrize("is_decode_only", [False, True], ids=["prefill", "decode"])
     @pytest.mark.parametrize("batch_invariant_mode", [False, True])
     @pytest.mark.parametrize(
