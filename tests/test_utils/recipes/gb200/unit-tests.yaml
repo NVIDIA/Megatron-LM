@@ -125,6 +125,17 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # The catch-all bucket runs close to its 60-minute job limit, and process groups are not freed
+  # until the process exits, so this folder runs in its own process, as on H100.
+  # Only the files that carry launch_on_gb200 are launched. tag: [latest] only: legacy refs lack
+  # the directory.
+  - test_case: [tests/unit_tests/shared_prefix/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   - test_case: [tests/unit_tests/**/*.py]
     products:
       - environment: [dev]
