@@ -5211,6 +5211,26 @@ class TransformerConfig(ModelParallelConfig):
             assert (
                 self.attention_dropout == 0.0
             ), "Batch invariant mode does not support attention dropout"
+            # At TP > 2 every forward TP reduction must sum a token's partials in rank order
+            # (megatron.core.ops.collectives.ordered_reduce). TE's operation fuser reduces
+            # across the tensor-parallel group with torch.distributed directly, in an order
+            # that depends on the token's position. With two ranks each element is one add,
+            # which has no order to get wrong.
+            assert not (
+                self.tensor_model_parallel_size > 2 and self.use_transformer_engine_op_fuser
+            ), (
+                "Batch invariant mode with tensor_model_parallel_size > 2 does not support "
+                "use_transformer_engine_op_fuser: TE's fused operations reduce across the "
+                "tensor-parallel group with NCCL directly, in an order that depends on a "
+                "token's position in the batch."
+            )
+            # The triton backend replaces TE's GEMM with one that cannot run Userbuffers'
+            # communication-overlapped GEMMs; te_native keeps TE's GEMMs.
+            assert not (self.tp_comm_overlap and self.batch_invariant_backend == "triton"), (
+                "Batch invariant mode supports tp_comm_overlap only with "
+                "batch_invariant_backend='te_native': the triton backend's GEMM, which replaces "
+                "TE's, cannot run Userbuffers' communication-overlapped GEMMs."
+            )
             if (self.num_moe_experts or 0) > 0:
                 if self.transformer_impl != "inference_optimized":
                     assert self.moe_token_dispatcher_type == "alltoall", (

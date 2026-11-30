@@ -179,6 +179,65 @@ def test_batch_invariant_backend_rejects_unknown_value_at_construction():
         )
 
 
+def _make_batch_invariant_config(**overrides) -> TransformerConfig:
+    from megatron.core.transformer.enums import AttnBackend
+
+    return TransformerConfig(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        batch_invariant_mode=True,
+        params_dtype=torch.bfloat16,
+        bf16=True,
+        attention_backend=AttnBackend.flash,
+        flash_attention_version=3,
+        attention_dropout=0.0,
+        sequence_parallel=True,
+        **overrides,
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        # TP > 2: TE's operation fuser reduces with NCCL, outside the rank-order reduction.
+        (
+            dict(tensor_model_parallel_size=4, use_transformer_engine_op_fuser=True),
+            "use_transformer_engine_op_fuser",
+        ),
+        # Under triton, the GEMM that replaces TE's cannot run Userbuffers, at any TP.
+        (
+            dict(
+                tensor_model_parallel_size=2, tp_comm_overlap=True, batch_invariant_backend="triton"
+            ),
+            "only with batch_invariant_backend='te_native'",
+        ),
+        (
+            dict(
+                tensor_model_parallel_size=4, tp_comm_overlap=True, batch_invariant_backend="triton"
+            ),
+            "only with batch_invariant_backend='te_native'",
+        ),
+    ],
+)
+def test_batch_invariant_rejects_tp_communication_it_cannot_order(overrides, match):
+    with pytest.raises(AssertionError, match=match):
+        _make_batch_invariant_config(**overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # With two ranks each element is a single add.
+        dict(tensor_model_parallel_size=2, use_transformer_engine_op_fuser=True),
+        # te_native keeps TE's GEMMs, which run Userbuffers.
+        dict(tensor_model_parallel_size=4, tp_comm_overlap=True),
+    ],
+)
+def test_batch_invariant_accepts_tp_communication_it_can_order(overrides):
+    _make_batch_invariant_config(**overrides)
+
+
 def test_mhc_fused_backend_defaults_to_auto():
     config = TransformerConfig(num_layers=1, hidden_size=128, num_attention_heads=4)
 
