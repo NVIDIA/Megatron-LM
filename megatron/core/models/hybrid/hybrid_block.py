@@ -35,6 +35,7 @@ from megatron.core.models.hybrid.shortcut_block import (
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
+from megatron.core.shared_prefix import check_hidden_dropout
 from megatron.core.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_observation import observe_layer_residuals
@@ -639,6 +640,7 @@ class HybridStack(MegatronModule):
             Tensor: the output tensor.
         """
 
+        check_hidden_dropout(packed_seq_params, self)
         inference_context = deprecate_inference_params(inference_context, inference_params)
         if self._has_custom_layers and (inference_context is not None or InferenceMode.is_active()):
             raise ValueError("Custom hybrid layers do not support inference contexts yet.")

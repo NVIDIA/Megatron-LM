@@ -20,7 +20,7 @@ from megatron.core.models.common.embeddings.rope_utils import (
     apply_rotary_pos_emb_with_cos_sin,
 )
 from megatron.core.ops.norm.torch_norm import L2Norm, LayerNormBuilder
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat, resolve_cp_group
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
@@ -28,7 +28,7 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
-from megatron.core.shared_prefix import get_shared_prefix_plan
+from megatron.core.shared_prefix import capturing_cuda_graph, get_shared_prefix_plan
 from megatron.core.ssm.mamba_context_parallel import (
     _all_to_all_cp2hp,
     _all_to_all_hp2cp,
@@ -549,10 +549,14 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         attn_mask_type=None,
         attention_bias=None,
         packed_seq_params=None,
+        shared_prefix_checked=False,
         **extra_kwargs,
     ):
         """Run the configured core attention module."""
         if packed_seq_params is not None and packed_seq_params.seq_prefix is not None:
+            if not shared_prefix_checked:
+                # A forward of its own skipped the checks and the rotary start positions.
+                require_flat(packed_seq_params, type(self).__name__)
             return self._shared_prefix_core_attention(query, key, value, packed_seq_params)
         return apply_module(self.core_attention)(
             query,
@@ -1661,10 +1665,15 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     plan = get_shared_prefix_plan(packed_seq_params, device=query.device)
                     rope_start_positions = plan.start_positions
                     table = q_pos_emb if q_pos_emb is not None else k_pos_emb
-                    if table is not None and plan.max_seqlen_kv > table.shape[0]:
+                    # Fused RoPE reads the table for the pad rows of a slot too, unchecked;
+                    # unfused RoPE clamps them into the table.
+                    reach = (
+                        plan.num_positions if self.config.apply_rope_fusion else plan.max_seqlen_kv
+                    )
+                    if table is not None and reach > table.shape[0]:
                         raise ValueError(
                             f"the rotary table covers {table.shape[0]} positions but a "
-                            f"shared-prefix segment reaches position {plan.max_seqlen_kv - 1}"
+                            f"shared-prefix segment reaches position {reach - 1}"
                         )
             else:
                 cu_seqlens_q = cu_seqlens_kv = None
@@ -1766,6 +1775,9 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 core_attention_extra_kwargs,
                 runtime_cp_group,
             )
+            # No extra inputs are left. This one tells _run_core_attention that the checks
+            # passed and that the rotary start positions are applied.
+            core_attention_extra_kwargs = {"shared_prefix_checked": True}
         if self.checkpoint_core_attention and self.training:
             # Upstream _checkpointed_attention_forward now threads tensor-valued
             # core-attention kwargs (e.g. DSA's x/qr) through the checkpoint, so the
@@ -1864,8 +1876,6 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         runtime_cp_group,
     ) -> None:
         """Refuse a shared-prefix batch this layer cannot run exactly."""
-        from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
-
         if attention_mask is not None or attention_bias is not None:
             raise ValueError("shared-prefix attention takes no attention mask or bias")
         if attn_mask_type not in (AttnMaskType.causal, AttnMaskType.padding_causal):
@@ -1903,7 +1913,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     cp_size > 1 and config.softmax_type != "vanilla",
                     f"{config.softmax_type} softmax under context parallelism",
                 ),
-                (is_graph_capturing() or is_graph_warmup(), "CUDA graphs"),
+                (capturing_cuda_graph(), "CUDA graphs"),
                 (inference_context is not None, "inference"),
                 (bool(core_attention_extra_kwargs), "core-attention variants with extra inputs"),
             )
@@ -1928,6 +1938,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             return query.new_zeros((query.shape[0], query.shape[1] * query.shape[2]))
         cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
         cp_size = cp_group.size() if cp_group is not None else 1
+        if plan.num_rows > query.shape[0] * cp_size:
+            raise ValueError(
+                f"the shared-prefix layout spans {plan.num_rows} rows but attention received "
+                f"{query.shape[0] * cp_size} tokens"
+            )
         if cp_size > 1:
             if key.shape[1] % cp_size != 0:
                 # Fewer key-value heads than ranks: repeat each so every rank gets its group's.

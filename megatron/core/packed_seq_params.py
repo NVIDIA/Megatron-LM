@@ -54,6 +54,8 @@ class PackedSeqParams:
         cu_seqlens_q_padded[-1] == max_seqlen then this additional sequence index will not be
         included.
         """
+        # dataclasses.replace reruns this: a copy with other fields derives its own plan.
+        self.seq_prefix_cache = None
         if self.local_cp_size is not None:
             resolve_cp_group(None, self)
         cu_seqlens = (

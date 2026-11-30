@@ -1,5 +1,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+"""The plan of a shared-prefix packed batch, derived from the ``seq_prefix`` fields of
+``PackedSeqParams``. What a producer sets is stated in docs/developer/shared_prefix.md."""
+
 from dataclasses import dataclass
 
 import torch
@@ -18,6 +21,10 @@ class SharedPrefixPlan:
     cu_seqlens_kv: Tensor
     max_seqlen_q: int
     max_seqlen_kv: int
+    # Rows the padded layout spans; every index above is below it.
+    num_rows: int
+    # Rotary positions the segments reach, the pad rows of their slots included.
+    num_positions: int
     start_positions: Tensor
 
     @property
@@ -26,12 +33,46 @@ class SharedPrefixPlan:
         return int(self.q_index.numel())
 
 
+def capturing_cuda_graph() -> bool:
+    """Whether a CUDA graph is being captured or warmed up. A graph would replay the plan of the
+    batch it was captured with."""
+    from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
+
+    return (
+        is_graph_capturing()
+        or is_graph_warmup()
+        # A capture of the whole iteration sets neither flag.
+        or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+    )
+
+
+def check_hidden_dropout(packed_seq_params: PackedSeqParams | None, stack: torch.nn.Module) -> None:
+    """Refuse a shared-prefix batch when a layer of `stack` has hidden dropout: one draw on a
+    reused row would serve every sequence that reads it."""
+    if packed_seq_params is None or packed_seq_params.seq_prefix is None:
+        return
+    if any(getattr(module, "hidden_dropout", 0) > 0 for module in stack.modules()):
+        raise NotImplementedError("shared-prefix batches do not support hidden dropout")
+
+
 def get_shared_prefix_plan(
     packed_seq_params: PackedSeqParams, device: torch.device | str | None = None
 ) -> SharedPrefixPlan:
     """Derive and validate the plan on the host."""
     if packed_seq_params.seq_prefix is None:
         raise ValueError("packed_seq_params has no seq_prefix")
+    halo = packed_seq_params.seq_prefix_halo
+    if (
+        packed_seq_params.qkv_format != "thd"
+        or packed_seq_params.cu_seqlens_q is None
+        or packed_seq_params.seq_prefix_len is None
+        or not isinstance(halo, int)
+        or halo < 1
+    ):
+        raise ValueError(
+            "seq_prefix needs qkv_format 'thd', cu_seqlens_q, seq_prefix_len and an integer "
+            f"seq_prefix_halo >= 1 (got {halo!r})"
+        )
     device = torch.device(device if device is not None else packed_seq_params.cu_seqlens_q.device)
     cache = packed_seq_params.seq_prefix_cache
     if isinstance(cache, SharedPrefixPlan) and cache.q_index.device == device:
@@ -42,13 +83,15 @@ def get_shared_prefix_plan(
     padded = real if padded is None else padded.tolist()
     prefix = packed_seq_params.seq_prefix.tolist()
     prefix_len = packed_seq_params.seq_prefix_len.tolist()
-    halo = packed_seq_params.seq_prefix_halo
     n = len(real) - 1
     if len(padded) != n + 1 or len(prefix) != n or len(prefix_len) != n:
         raise ValueError("seq_prefix and seq_prefix_len need one entry per cu_seqlens_q segment")
     total = packed_seq_params.total_tokens
     if total is not None and padded[-1] > total:
-        raise ValueError(f"padded layout ends at {padded[-1]} but the batch has {total} tokens")
+        raise ValueError(
+            f"padded layout ends at {padded[-1]} but the batch has {total} tokens; total_tokens "
+            "counts the tokens of all context-parallel ranks"
+        )
     lengths = [real[s + 1] - real[s] for s in range(n)]
     for s in range(n):
         p, slot = prefix[s], padded[s + 1] - padded[s]
@@ -86,6 +129,8 @@ def get_shared_prefix_plan(
         cu_seqlens_kv=torch.tensor(cu_kv, dtype=torch.int32, device=device),
         max_seqlen_q=max(lengths, default=0),
         max_seqlen_kv=max((prefix_len[s] + lengths[s] for s in range(n)), default=0),
+        num_rows=padded[-1],
+        num_positions=max((prefix_len[s] + padded[s + 1] - padded[s] for s in range(n)), default=0),
         start_positions=torch.tensor(prefix_len, dtype=torch.int32, device=device),
     )
     packed_seq_params.seq_prefix_cache = plan

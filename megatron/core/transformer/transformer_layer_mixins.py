@@ -551,6 +551,11 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             kwargs = dict(**positional_inputs, **kwargs)
         kwargs.setdefault("attention_mask", None)
         kwargs = {k: v for k, v in kwargs.items() if v is not None or k == "attention_mask"}
+        # The graph rebuilds flat cu_seqlens metadata and would drop the shared-prefix fields.
+        # Checked before the eager attention below replaces kwargs.
+        require_flat(
+            kwargs.get("packed_seq_params"), "Transformer Engine CUDA graphs (TransformerLayer)"
+        )
 
         context = None
         if (
@@ -567,8 +572,6 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
                 kwargs["input_ids"] = input_ids
 
         packed = kwargs.get("packed_seq_params")
-        # The graph rebuilds flat cu_seqlens metadata and would drop the shared-prefix fields.
-        require_flat(packed, "Transformer Engine CUDA graphs (TransformerLayer)")
         if packed is not None and self.config.sequence_packing_scheduler is not None:
             kwargs = dict(kwargs)
             kwargs.pop("packed_seq_params")
