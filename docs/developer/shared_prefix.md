@@ -51,6 +51,11 @@ The producer is the code that builds the pack.
 - A dependent segment names an independent segment of the same pack. It cannot name another
   dependent segment.
 - `cu_seqlens_q` holds the stored lengths. `cu_seqlens_q_padded`, when set, holds the slots.
+- The last slot ends at the last row of the pack, counted over all context-parallel ranks.
+  Without `cu_seqlens_q_padded` the last stored segment ends there. Trailing padding stays
+  inside the last slot or goes into a last independent segment.
+- Keys and values are stored in the rows of the queries. RoPE rotates the keys with the
+  boundaries of the queries. `cu_seqlens_kv` and `cu_seqlens_kv_padded` are not read.
 - The larger of `max_seqlen_q` and `max_seqlen_kv` is at least `seq_prefix_len` plus the slot
   length, for every segment. The rotary table is sized from it.
 - `total_tokens`, when set, counts the tokens of all context-parallel ranks.
@@ -68,7 +73,18 @@ The producer is the code that builds the pack.
 
 `get_shared_prefix_plan(packed_seq_params)` derives the plan on the host and checks the
 fields. An inconsistent pack raises `ValueError`. The plan is cached on the pack in
-`seq_prefix_cache`. `dataclasses.replace` drops the cached plan. `copy.copy` keeps it.
+`seq_prefix_cache`. It is derived and checked again when `cu_seqlens_q`,
+`cu_seqlens_q_padded`, `seq_prefix` or `seq_prefix_len` was written in place or set to
+another tensor, and when `seq_prefix_halo` or `total_tokens` changed. A copy of the pack
+derives its own plan: `dataclasses.replace`, `copy.copy`, `copy.deepcopy` and a pickle do not
+carry the cached plan.
+
+An in-place write is seen through the version counter of the tensor. A write that leaves this
+counter unchanged is not seen: a write through `tensor.data`, through a NumPy or DLPack view,
+or through another tensor that shares the storage without being a view. Build a new pack
+after such a write. A tensor created in inference mode has no version counter, so the plan of
+its pack is derived on every call. A plan derived in inference mode holds inference tensors,
+which a backward cannot save. It is derived again outside inference mode.
 
 | Plan field | Content |
 | --- | --- |
@@ -91,6 +107,10 @@ fields. An inconsistent pack raises `ValueError`. The plan is cached on the pack
 | MTP | It runs on the pack as on any pack: inputs and labels roll inside each segment. `check_shared_prefix_mtp` checks the halo and the model settings in `GPTModel`, `HybridModel` and `MultiTokenPredictionLayer`. |
 | MoE router | Routing is per row and does not change. Every statistic that sums over tokens weights a row by the number of segments that read it. These are the load-balancing losses, the z-loss, the token counts of the expert bias, and their logged values. A pad row weighs 0. A flat pack counts its pad rows unless the caller passes a padding mask. |
 
+In the backward of attention, a head row gets one key gradient and one value gradient from
+every segment that reads it. Attention sums them in fp32 and casts the sum once to the dtype of
+the keys and values. A sum that runs in bf16 drops its small terms: 512 terms of 1 give 256.
+
 ## What is refused
 
 A consumer or a setting without support raises `NotImplementedError`. A pack or an input that
@@ -98,7 +118,7 @@ does not fit raises `ValueError`.
 
 | Where | Refused |
 | --- | --- |
-| Attention | An attention mask or bias. A mask type that is not causal. Cross attention. A core attention module that does not set `supports_shared_prefix`, such as `DotProductAttention`. Attention dropout. Sliding-window attention. FP8 attention. `qk_clip` and `log_max_attention_logit`. Logit softcapping. Multimodal RoPE. Core-attention variants with extra inputs. An attention class with a forward of its own that calls `_run_core_attention` or `_checkpointed_attention_forward`. |
+| Attention | An attention mask or bias. A mask type that is not causal. Cross attention. A core attention module that does not set `supports_shared_prefix`, such as `DotProductAttention`. Attention dropout. Sliding-window attention. FP8 attention. `qk_clip` and `log_max_attention_logit`. Logit softcapping. Multimodal RoPE. Core-attention variants with extra inputs. An attention class with a forward of its own that calls `_run_core_attention` or `_checkpointed_attention_forward`. A tensor whose row count differs from the rows of the layout, before RoPE runs. |
 | RoPE | A rotary table shorter than the positions that are read: `num_positions` with fused RoPE, the largest `seq_prefix_len` plus stored length without it. A frequency table with one row per packed token. |
 | Context parallelism | `attention_cp_layout="contiguous"`, at every context-parallel size. Above size 1: `linear_cp_layout="contiguous"`; a size that does not divide the attention heads per tensor-parallel rank; key-value heads per rank that neither divide the size nor are divisible by it; a `softmax_type` other than `vanilla`. |
 | Mamba | The cuDNN backend, and any other scan module that does not set `supports_shared_prefix`. An inference context. A CUDA graph capture or warm-up pass. |
@@ -107,6 +127,8 @@ does not fit raises `ValueError`.
 | MoE router | Sinkhorn and quantile-balancing routing. `moe_expert_capacity_factor`. `moe_expert_rank_capacity_factor`. `moe_input_jitter_eps`. `moe_router_force_load_balancing`. `moe_router_force_biased`. `mlp_chunks_for_training` above 1. `tokens_per_sample` on the pack. The contiguous context-parallel layout above context-parallel size 1. A CUDA graph capture or warm-up pass. |
 | megatron/rl | At launch: `--rl-training-cuda-graphs`, `--cuda-graph-impl full_iteration`, local CUDA graphs of the MoE router, hidden dropout, attention dropout, batch-invariant mode, the cuDNN Mamba backend and `global_aux_loss`. |
 | Consumers that do not handle the fields | `GatedDeltaNet`, `GatedDeltaNet2` and `KimiDeltaAttention`. Multi-latent attention and `AbsorbedMLASelfAttention`. `DSAttention` and the packed DSv4 and CSA attention. A custom hybrid layer that does not set `supports_shared_prefix`. A transformer layer under Transformer Engine CUDA graphs, at every replay. An MoE layer with partial CUDA graphs (`moe_router`, `moe_preprocess`). The LLaVA truncation of a pack. |
+| Dropout that a module holds | Attention dropout that a layer spec passes to the core attention module while the config has none. Hidden dropout set on a layer of the MTP block. Hidden dropout set on a layer of the model, at the entry of the schedule plan (`GPTModel.build_schedule_plan`). No test runs a shared-prefix pack through a schedule plan. |
+| MTP on precomputed embeddings | A `decoder_input` that `HybridModel` gets while its MTP runs, or that `MultiTokenPredictionBlock` gets. An MTP layer fills a zero row of these embeddings with the mean of the rows a rank stores, and a head row is stored once. |
 
 ## The megatron/rl packer
 

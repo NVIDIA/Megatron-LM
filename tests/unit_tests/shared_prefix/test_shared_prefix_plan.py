@@ -7,8 +7,10 @@ These tests run on the CPU.
 
 import copy
 import dataclasses
+import pickle
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -17,11 +19,16 @@ from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.utils import invoke_custom_layer
 from megatron.core.packed_seq_params import PackedSeqParams, require_flat
-from megatron.core.shared_prefix import capturing_cuda_graph, get_shared_prefix_plan
+from megatron.core.shared_prefix import (
+    capturing_cuda_graph,
+    check_shared_prefix_rows,
+    get_shared_prefix_plan,
+)
 from megatron.core.transformer import cuda_graphs
 from megatron.core.transformer.attention import Attention
 from megatron.core.transformer.enums import AttnMaskType, CudaGraphModule
 from megatron.core.transformer.multi_token_prediction import (
+    MultiTokenPredictionBlock,
     check_shared_prefix_mtp,
     process_mtp_loss,
 )
@@ -102,6 +109,161 @@ def test_plan_geometry():
     # A copy with other fields derives its own plan.
     shorter_head = dataclasses.replace(pack, seq_prefix_len=torch.tensor([0, 0, 5, 0, 4, 6]))
     assert get_shared_prefix_plan(shorter_head).cu_seqlens_kv.tolist() == [0, 10, 17, 27, 34, 44]
+
+
+def _geometry(plan) -> list:
+    """The rows, boundaries, positions and sizes of a plan, as plain values."""
+    fields = (
+        plan.q_index,
+        plan.kv_index,
+        plan.cu_seqlens_q,
+        plan.cu_seqlens_kv,
+        plan.start_positions,
+        plan.max_seqlen_q,
+        plan.max_seqlen_kv,
+        plan.num_rows,
+        plan.num_positions,
+    )
+    return [value.tolist() if torch.is_tensor(value) else value for value in fields]
+
+
+def test_plan_follows_seq_prefix_written_in_place():
+    """A dependent segment that an in-place write moves from segment 0 to segment 1, after the
+    plan was derived, reads the rows of segment 1."""
+    pack = _pack(prefix_len={2: 4})
+    earlier = get_shared_prefix_plan(pack)
+    # The keys of segment 2 follow the 10 rows of segment 0 and the 7 rows of segment 1.
+    assert earlier.kv_index.tolist()[17:21] == _rows((0, 4))
+    pack.seq_prefix[2] = 1
+    plan = get_shared_prefix_plan(pack)
+    assert plan.kv_index.tolist()[17:21] == _rows((12, 16))
+    # Derived once for the changed pack.
+    assert get_shared_prefix_plan(pack) is plan
+    # The earlier plan is not written to: the graph of an earlier forward can hold its rows.
+    assert earlier.kv_index.tolist()[17:21] == _rows((0, 4))
+
+
+def _shorter_head(pack):
+    # Through a view: segment 2 continues 5 tokens instead of 6.
+    pack.seq_prefix_len[2:3].fill_(5)
+
+
+def _fewer_tokens(pack):
+    # Segment 2 stores 4 tokens instead of 5.
+    pack.cu_seqlens_q[3:] -= 1
+
+
+def _moved_slot(pack):
+    # The slot of segment 2 starts one row earlier, on the pad row of segment 1.
+    pack.cu_seqlens_q_padded[2] -= 1
+
+
+def _another_tensor(pack):
+    # The field is set to another tensor: segment 4 continues segment 0 instead of segment 1.
+    pack.seq_prefix = torch.tensor([-1, -1, 0, -1, 0, 0], dtype=torch.int32)
+
+
+@pytest.mark.parametrize(
+    "change, changes",
+    [
+        (_shorter_head, dict(prefix_len={2: 5})),
+        (_fewer_tokens, dict(real={2: 4})),
+        (_moved_slot, dict(slots={1: 7, 2: 9})),
+        (_another_tensor, dict(prefix={4: 0})),
+    ],
+    ids=["seq_prefix_len", "cu_seqlens_q", "cu_seqlens_q_padded", "seq_prefix_set_again"],
+)
+def test_plan_follows_a_changed_pack(change, changes):
+    """A pack that changes after its plan was derived gets the plan of a new pack with its
+    fields: after an in-place write to each layout tensor and after a field is set again."""
+    pack = _pack()
+    earlier = get_shared_prefix_plan(pack)
+    change(pack)
+    plan = get_shared_prefix_plan(pack)
+    assert _geometry(plan) == _geometry(get_shared_prefix_plan(_pack(**changes)))
+    assert _geometry(plan) != _geometry(earlier)
+    assert get_shared_prefix_plan(pack) is plan
+
+
+@pytest.mark.parametrize(
+    "field, value, message",
+    [
+        (
+            "seq_prefix",
+            torch.tensor([-1, -1, 0, -1, 1, 2], dtype=torch.int32),
+            "segment 5 must continue an independent segment, not 2",
+        ),
+        ("seq_prefix_halo", 5, "leave 5 halo tokens after it"),
+        ("total_tokens", 18, "tokens of all context-parallel ranks"),
+    ],
+    ids=["seq_prefix", "seq_prefix_halo", "total_tokens"],
+)
+def test_plan_checks_a_changed_pack(field, value, message):
+    """A change that makes the pack inconsistent is refused, as a new pack with it is."""
+    pack = _pack()
+    get_shared_prefix_plan(pack)
+    setattr(pack, field, value)
+    with pytest.raises(ValueError, match=message):
+        get_shared_prefix_plan(pack)
+
+
+def test_plan_is_derived_for_the_device_asked():
+    """One pack that is read for two devices gets a plan on each."""
+    pack = _pack()
+    assert get_shared_prefix_plan(pack).q_index.device.type == "cpu"
+    assert get_shared_prefix_plan(pack, device="meta").q_index.device.type == "meta"
+    assert get_shared_prefix_plan(pack).q_index.device.type == "cpu"
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [copy.copy, copy.deepcopy, lambda pack: pickle.loads(pickle.dumps(pack))],
+    ids=["copy", "deepcopy", "pickle"],
+)
+def test_copy_of_a_pack_derives_its_own_plan(duplicate):
+    """A copy does not carry the cached plan of its source, which is out of date here."""
+    pack = _pack(prefix_len={2: 4})
+    get_shared_prefix_plan(pack)
+    pack.seq_prefix[2] = 1
+    copied = duplicate(pack)
+    carried = copied.seq_prefix_cache
+    plan = get_shared_prefix_plan(copied)
+    assert plan.kv_index.tolist()[17:21] == _rows((12, 16))
+    assert carried is None
+    assert get_shared_prefix_plan(copied) is plan
+
+
+def test_plan_of_inference_tensors_follows_a_changed_pack():
+    """A tensor created in inference mode has no version counter: the plan is derived per call."""
+    with torch.inference_mode():
+        pack = _pack(prefix_len={2: 4})
+        get_shared_prefix_plan(pack)
+        pack.seq_prefix[2] = 1
+        plan = get_shared_prefix_plan(pack)
+    assert plan.kv_index.tolist()[17:21] == _rows((12, 16))
+
+
+def test_plan_of_a_field_that_is_not_a_tensor_follows_a_changed_pack():
+    """A field without a version counter, a NumPy array here: the plan is derived per call."""
+    pack = _pack(prefix_len={2: 4})
+    pack.seq_prefix = pack.seq_prefix.numpy()
+    assert get_shared_prefix_plan(pack).kv_index.tolist()[17:21] == _rows((0, 4))
+    pack.seq_prefix[2] = 1
+    assert get_shared_prefix_plan(pack).kv_index.tolist()[17:21] == _rows((12, 16))
+
+
+def test_plan_derived_in_inference_mode_is_not_reused_outside_it():
+    """A plan derived in inference mode holds inference tensors. A backward cannot save them."""
+    pack = _pack()
+    with torch.inference_mode():
+        inside = get_shared_prefix_plan(pack)
+        assert get_shared_prefix_plan(pack) is inside
+    plan = get_shared_prefix_plan(pack)
+    keys = torch.ones(36, requires_grad=True)
+    keys.index_select(0, plan.kv_index).sum().backward()
+    # Segment 0 and its two dependents read rows 0 to 5.
+    assert keys.grad[:6].tolist() == [3.0] * 6
+    assert get_shared_prefix_plan(pack) is plan
 
 
 @pytest.mark.parametrize(
@@ -199,14 +361,27 @@ def test_model_check_refuses(monkeypatch, config, halo, error, message):
         (GPTModel.forward, {}, dict(inference_context=object()), "inference does not yet"),
         (HybridModel.forward, {}, dict(inference_context=object()), "inference does not yet"),
         (GPTModel.build_schedule_plan, dict(hidden_dropout=0.1), {}, "hidden dropout"),
+        (
+            HybridModel.forward,
+            {},
+            dict(decoder_input=torch.zeros(36, 1, 4)),
+            "MTP on precomputed embeddings",
+        ),
     ],
 )
 def test_model_entry_refuses(entry, config, arguments, message):
     """Both models refuse an inference context, whose branches never read the pack, and the
-    entry of the schedule plan runs the model check too."""
-    model = SimpleNamespace(config=_model_config(**config))
+    entry of the schedule plan runs the model check too. HybridModel refuses the embeddings a
+    caller computed when its MTP would roll them."""
+    model = SimpleNamespace(config=_model_config(**config), mtp_process=True)
     with pytest.raises(NotImplementedError, match=message):
         entry(model, None, None, None, packed_seq_params=_pack(), **arguments)
+
+
+def _core_attention(attention_dropout) -> SimpleNamespace:
+    """A core attention module that holds a dropout of its own: Transformer Engine stores a
+    number, DotProductAttention a torch.nn.Dropout."""
+    return SimpleNamespace(supports_shared_prefix=True, attention_dropout=attention_dropout)
 
 
 def _attention(**changes) -> SimpleNamespace:
@@ -222,12 +397,7 @@ def _attention(**changes) -> SimpleNamespace:
         attention_cp_layout="zigzag",
         softmax_type="vanilla",
     )
-    layer = dict(
-        core_attention=SimpleNamespace(supports_shared_prefix=True),
-        attention_type="self",
-        num_attention_heads_per_partition=8,
-        num_query_groups_per_partition=2,
-    )
+    layer = dict(core_attention=SimpleNamespace(supports_shared_prefix=True), attention_type="self")
     for name, value in changes.items():
         (layer if name in layer else config)[name] = value
     return SimpleNamespace(config=SimpleNamespace(**config), **layer)
@@ -246,8 +416,8 @@ def _attention(**changes) -> SimpleNamespace:
         (dict(mrope_section=[2, 2]), {}, NotImplementedError, "multimodal RoPE"),
         (dict(attention_cp_layout="contiguous"), {}, NotImplementedError, "contiguous"),
         (
-            dict(num_attention_heads_per_partition=3),
-            dict(cp_size=2),
+            {},
+            dict(cp_size=2, heads=3),
             NotImplementedError,
             "size 2 with 3 heads over 2 key-value heads",
         ),
@@ -262,6 +432,40 @@ def _attention(**changes) -> SimpleNamespace:
         ({}, dict(extra_kwargs=dict(x=None)), NotImplementedError, "extra inputs"),
         ({}, dict(attention_mask=torch.ones(1)), ValueError, "no attention mask or bias"),
         ({}, dict(attn_mask_type=AttnMaskType.no_mask), ValueError, "attention is causal"),
+        # The spec of the core attention module passed a dropout; the config says zero. The
+        # module holds it as a number, as a NumPy scalar or as a torch.nn.Dropout.
+        (
+            dict(core_attention=_core_attention(0.1)),
+            {},
+            NotImplementedError,
+            "attention dropout of the core attention module",
+        ),
+        (
+            dict(core_attention=_core_attention(np.float32(0.1))),
+            {},
+            NotImplementedError,
+            "attention dropout of the core attention module",
+        ),
+        (
+            dict(core_attention=_core_attention(torch.nn.Dropout(0.1))),
+            {},
+            NotImplementedError,
+            "attention dropout of the core attention module",
+        ),
+        # The config has a dropout and the spec passed zero: still refused.
+        (
+            dict(attention_dropout=0.1, core_attention=_core_attention(0.0)),
+            {},
+            NotImplementedError,
+            "attention dropout",
+        ),
+        # 8 heads over 1 key-value group at tensor-parallel size 4: a rank holds 2 query heads.
+        (
+            {},
+            dict(cp_size=4, heads=2, kv_heads=1),
+            NotImplementedError,
+            "size 4 with 2 heads over 1 key-value heads",
+        ),
     ],
 )
 def test_attention_check_refuses(monkeypatch, layer, call, error, message):
@@ -278,10 +482,15 @@ def test_attention_check_refuses(monkeypatch, layer, call, error, message):
             call.get("attn_mask_type", AttnMaskType.causal),
             call.get("extra_kwargs", {}),
             SimpleNamespace(size=lambda: cp_size),
+            # Query and key of this rank: [tokens, heads, head dim].
+            torch.zeros(1, call.get("heads", 8), 4),
+            torch.zeros(1, call.get("kv_heads", 2), 4),
         )
 
     # The stand-in passes, also at context-parallel size 2.
     check({}, dict(cp_size=2))
+    # So does a core attention module that holds no number under the name.
+    check(dict(core_attention=_core_attention(None)), {})
     with pytest.raises(error, match=message):
         check(layer, call)
 
@@ -296,24 +505,46 @@ def test_core_attention_refuses_unless_checked():
         )
 
 
-def test_gathered_call_refuses_a_layout_beyond_its_tokens():
+@pytest.mark.parametrize("rows", [18, 40])
+def test_gathered_call_refuses_rows_that_differ_from_the_layout(rows):
     """Without total_tokens the plan cannot tell that the pack counts the rows of all
-    context-parallel ranks and attention got the rows of one."""
+    context-parallel ranks and attention got the rows of one. A tensor with rows after the last
+    slot is refused too. A layer without RoPE gets the check here."""
     layer = SimpleNamespace(pg_collection=SimpleNamespace(cp=None))
-    tokens = torch.zeros(18, 2, 4)
-    with pytest.raises(ValueError, match="spans 36 rows but attention received 18 tokens"):
+    tokens = torch.zeros(rows, 2, 4)
+    with pytest.raises(ValueError, match=f"spans 36 rows but attention received {rows} tokens"):
         Attention._shared_prefix_core_attention(
             layer, tokens, tokens, tokens, _pack(total_tokens=None)
         )
 
 
-@pytest.mark.parametrize("stack_type", [TransformerBlock, HybridStack])
-def test_stack_refuses_hidden_dropout_of_a_layer(stack_type):
+def test_row_check_names_its_consumer():
+    """A consumer other than attention reports the rows under its own name."""
+    plan = get_shared_prefix_plan(_pack(total_tokens=None))
+    with pytest.raises(ValueError, match="spans 36 rows but the mixer received 18 tokens"):
+        check_shared_prefix_rows(plan, 18, consumer="the mixer")
+
+
+@pytest.mark.parametrize(
+    "entry, arguments",
+    [
+        (TransformerBlock.forward, (None, None)),
+        (HybridStack.forward, (None, None)),
+        # The MTP layers of a GPTModel are outside its decoder stack.
+        (MultiTokenPredictionBlock.forward, (None, None, None, None)),
+        # The schedule plan runs the layers of the model without the forward of their stacks.
+        (GPTModel.build_schedule_plan, (None, None, None)),
+    ],
+    ids=["TransformerBlock", "HybridStack", "MultiTokenPredictionBlock", "schedule_plan"],
+)
+def test_stack_refuses_hidden_dropout_of_a_layer(entry, arguments):
     """A layer can have a dropout of its own, which the model check does not see."""
     stack = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
     stack[1].hidden_dropout = 0.1
+    # The entry of the schedule plan runs the model check on the config first.
+    stack.config = _model_config()
     with pytest.raises(NotImplementedError, match="hidden dropout"):
-        stack_type.forward(stack, None, None, packed_seq_params=_pack())
+        entry(stack, *arguments, packed_seq_params=_pack())
 
 
 def test_moe_partial_cuda_graphs_refuse():
@@ -339,6 +570,23 @@ def test_mtp_loss_needs_a_loss_mask():
             config=config,
             packed_seq_params=_pack(),
             input_ids=torch.zeros(1, 36, dtype=torch.long),
+        )
+
+
+def test_mtp_block_refuses_precomputed_embeddings():
+    """An MTP layer fills a zero row of precomputed embeddings with the mean of the rows a rank
+    stores, and a head row is stored once. The block refuses before it reads anything else, so
+    every rank layout gets this message and not the one of the contiguous roll."""
+    embeddings = torch.ones(36, 1, 4)
+    with pytest.raises(NotImplementedError, match="MTP on precomputed embeddings"):
+        MultiTokenPredictionBlock.forward(
+            SimpleNamespace(),
+            None,
+            None,
+            embeddings,
+            None,
+            decoder_input=embeddings,
+            packed_seq_params=_pack(),
         )
 
 
