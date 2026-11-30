@@ -2,6 +2,8 @@
 """Numerical parity between split-head GLM rings and the serial two-pass model."""
 
 import os
+import sys
+import traceback
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from functools import partial
@@ -91,6 +93,12 @@ def parallel(stages, split_depth=0):
     model_parallel_cuda_manual_seed(54)
     try:
         yield config
+    except BaseException:
+        # NCCL peers can still be blocked in P2P. Print on the failing rank
+        # before group teardown tries to synchronize all the peers.
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        raise
     finally:
         Utils.destroy_model_parallel()
 

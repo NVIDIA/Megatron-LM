@@ -3954,14 +3954,13 @@ class MultiTokenPredictionBlock(MegatronModule):
                     **alignment_kwargs,
                     **(extra_block_kwargs or {}),
                 )
-            hidden_states, input_ids, position_ids, padding_mask, mtp_input_mask = layer_outputs
-            if split_depth and iteration == 0:
-                # Preserve the producer's graph-connected output before checkpointed
-                # consumers bind their own inputs into the per-forward carrier.
-                with bind_sharing_carrier():
+                if split_depth and iteration == 0:
+                    # Export in the producer depth scope so the first call's
+                    # graph-connected key survives later checkpoint consumers.
                     prefix_key, _, _ = shared_attention.get_mtp_checkpoint_tensors(
                         packed_seq_params, attention_mask
                     )
+            hidden_states, input_ids, position_ids, padding_mask, mtp_input_mask = layer_outputs
 
             if hidden_state_mixing_enabled:
                 hidden_state_history.append(hidden_states)
