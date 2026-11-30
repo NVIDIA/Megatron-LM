@@ -50,6 +50,13 @@ refresh the MXFP8 weights from the optimizer's master weights, so this combinati
 is rejected at startup. An optimizer checkpoint written before a recipe changed its
 storage format does not match the new buffer layout.
 
+With GTP weight rematerialization, a quantized recipe that keeps high-precision
+storage (the training default) makes GTP all-gather the weight in high precision
+in forward and in backward, and the layer quantizes the gathered weight on every
+use, with a quantized copy kept per module. This works, and a warning at startup
+lists the affected weights; storing them quantized (`fp8_param` / `fp4_param`)
+avoids it.
+
 The validation precision configurations rely on self.training. They have not
 yet been verified compatible with cuda-graphs and/or activation recompute.
 

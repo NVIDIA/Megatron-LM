@@ -286,6 +286,39 @@ def test_mxfp8_param_is_never_flat_viewed_by_the_optimizer(fp8_recipe):
         )
 
 
+class _Linear(torch.nn.Module):
+    """A layer with one weight and, optionally, a per-module quantization recipe."""
+
+    def __init__(self, *, recipe=None, gtp=True):
+        super().__init__()
+        self.weight = _param()
+        self.weight.is_gtp_weight_remat = gtp
+        if recipe is not None:
+            self.te_quant_params = SimpleNamespace(
+                training_recipe=SimpleNamespace(
+                    fp8_quantization_recipe=recipe, fp4_quantization_recipe=None
+                )
+            )
+
+
+def test_gtp_weights_quantized_only_at_compute_are_reported():
+    """Only a GTP weight left in high precision by a quantized per-module recipe qualifies."""
+    model = torch.nn.Module()
+    model.bf16_stored = _Linear(recipe="mxfp8")
+    model.mxfp8_stored = _Linear(recipe="mxfp8")
+    model.bf16_recipe = _Linear(recipe=None)
+    model.bf16_recipe.te_quant_params = SimpleNamespace(
+        training_recipe=SimpleNamespace(fp8_quantization_recipe=None, fp4_quantization_recipe=None)
+    )
+    model.no_recipe = _Linear()
+    model.not_gtp = _Linear(recipe="mxfp8", gtp=False)
+
+    with _storage_formats(mxfp8=[model.mxfp8_stored.weight]):
+        names = DistributedDataParallel._gtp_weights_quantized_only_at_compute(model)
+
+    assert names == ["bf16_stored.weight"]
+
+
 def _ddp_config(**overrides):
     fields = dict(
         fp8_param_gather=False,
