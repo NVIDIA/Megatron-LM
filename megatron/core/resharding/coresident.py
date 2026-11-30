@@ -174,7 +174,14 @@ def remap_metadata(
     *,
     learner_world_size: int,
 ) -> list["ParameterMetadata"]:
-    """Copy engine metadata into learner-world ranks, retaining group order and names."""
+    """Express engine shard ownership and parallel groups in learner-group ranks.
+
+    The engine and learner number their ranks independently. For example, engine
+    ranks [0, 1] may share GPUs with learner ranks [2, 3]. The refit planner
+    needs learner ranks on both sides to identify same-GPU shards and route
+    residual transfers through the learner process group. Translate each group
+    in order so its members keep their original shard coordinates.
+    """
     world = set(range(len(engine_to_learner)))
     if (
         not world
