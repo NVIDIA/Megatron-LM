@@ -827,25 +827,6 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
     return total_real_tokens / dedup, seqlen_squared_sum / dedup
 
 
-def _dsv4_attention_flops(transformer_cfg, layer_counts, total_tokens, seqlen_squared_sum):
-    """Aggregate the layer-owned DSv4 estimates with the training multiplier."""
-    from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
-    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-        dsv4_attention_flops,
-    )
-
-    forward = 0
-    for symbol, ratio in Symbols.DSV4_COMPRESS_RATIO_MAP.items():
-        if layer_counts[symbol]:
-            forward += layer_counts[symbol] * dsv4_attention_flops(
-                transformer_cfg,
-                compress_ratio=ratio,
-                total_real_tokens_in_batch=total_tokens,
-                seqlen_squared_sum_in_batch=seqlen_squared_sum,
-            )
-    return 3 * forward
-
-
 def _hybrid_model_flops(hybrid_models, **kwargs):
     """Combine local chunk estimates across PP, without counting TP/DP replicas."""
     error = None
@@ -910,9 +891,8 @@ def num_floating_point_operations(
             than ``batch_size * llm_seq_length`` whenever the dataloader added
             CP-alignment padding or end-of-sequence padding, so neither kind of
             padding shows up in the reported FLOPs.
-        hybrid_models: All local, unwrapped HybridModel chunks. Hybrid training and
-            config-list estimates require the constructed chunks. Standalone callers
-            can estimate a legacy pattern from its config alone.
+        hybrid_models: All local, unwrapped chunks of a HybridModel. Required for
+            both pattern-based and config-list HybridModels.
     """
     llm_seq_length = sequence_length
     if isinstance(model_config, T5ModelConfig) and model_config.decoder_seq_length is not None:
@@ -934,6 +914,8 @@ def num_floating_point_operations(
         )
     if (
         hybrid_models is not None
+        or isinstance(model_config, HybridModelConfig)
+        or is_hybrid_model(model_config)
         or getattr(model_config, "hybrid_layer_config_list", None) is not None
     ):
         raise ValueError("Hybrid layer FLOP accounting requires constructed HybridModel chunks.")
@@ -971,9 +953,7 @@ def num_floating_point_operations(
             use_gdn2=transformer_cfg.experimental_attention_variant == "gdn2",
         )
 
-    def indexer_flops(
-        num_layers, *, hybrid_layer_pattern=None, mtp_num_layers=0, mtp_use_repeated_layer=False
-    ):
+    def indexer_flops(num_layers, *, mtp_num_layers=0, mtp_use_repeated_layer=False):
         from megatron.core.transformer.experimental_attention_variant.dsa import (
             dsa_indexer_flops,
             is_dsa_skip_topk_layer,
@@ -992,113 +972,19 @@ def num_floating_point_operations(
                 for layer_number in layer_numbers
             )
 
-        if hybrid_layer_pattern is None:
-            mtp_num_layers = mtp_num_layers or 0
-            num_indexers = count_indexers(range(1, num_layers - mtp_num_layers + 1))
-            # MTP starts numbering at 1; repeated MTP executes layer 1 at every depth.
-            num_indexers += (
-                mtp_num_layers
-                if mtp_use_repeated_layer
-                else count_indexers(range(1, mtp_num_layers + 1))
-            )
-        else:
-            from megatron.core.models.hybrid.hybrid_layer_allocation import (
-                Symbols,
-                parse_hybrid_pattern,
-            )
-
-            parsed = parse_hybrid_pattern(hybrid_layer_pattern)
-
-            def count_pattern(pattern):
-                # All positions advance numbering; pipeline separators do not.
-                return count_indexers(
-                    i
-                    for i, symbol in enumerate(pattern.replace(Symbols.PIPE, ""), start=1)
-                    if symbol == Symbols.DS_ATTENTION
-                )
-
-            num_indexers = count_pattern(parsed.main_pattern or "")
-            if parsed.mtp_pattern:
-                # Each hybrid MTP depth restarts its template's numbering at 1.
-                num_indexers += parsed.mtp_num_depths * count_pattern(parsed.mtp_pattern)
+        mtp_num_layers = mtp_num_layers or 0
+        num_indexers = count_indexers(range(1, num_layers - mtp_num_layers + 1))
+        # MTP starts numbering at 1; repeated MTP executes layer 1 at every depth.
+        num_indexers += (
+            mtp_num_layers
+            if mtp_use_repeated_layer
+            else count_indexers(range(1, mtp_num_layers + 1))
+        )
 
         # The detached indexer has loss-dependent backward costs, unlike the layer's x3.
         return num_indexers * dsa_indexer_flops(
             transformer_cfg, include_backward=True, **batch_stats
         )
-
-    def hybrid_flops():
-        from megatron.core.models.hybrid.hybrid_layer_allocation import (
-            Symbols,
-            get_hybrid_layer_counts,
-            parse_hybrid_pattern,
-        )
-
-        counts = get_hybrid_layer_counts(model_config.hybrid_layer_pattern)
-        # Preserve the legacy pattern estimator's gating convention during the move.
-        attention_config = copy.copy(legacy_config)
-        attention_config.attention_output_gate = False
-        forward = 0
-        if counts[Symbols.ATTENTION]:
-            forward += counts[Symbols.ATTENTION] * self_attention_flops(
-                attention_config, **batch_stats
-            )
-        if counts[Symbols.MLP]:
-            forward += counts[Symbols.MLP] * mlp_flops(legacy_config, total_real_tokens_in_batch)
-        if counts[Symbols.MOE]:
-            forward += counts[Symbols.MOE] * moe_flops(legacy_config, total_real_tokens_in_batch)
-        if counts[Symbols.MAMBA]:
-            from megatron.core.ssm.gated_delta_product import (
-                GatedDeltaProductMixer,
-                gated_delta_product_flops,
-            )
-            from megatron.core.ssm.mamba_mixer import mamba_mixer_flops
-
-            spec = getattr(model_config, "hybrid_stack_spec", None)
-            layer = getattr(getattr(spec, "submodules", None), "mamba_layer", None)
-            mixer = getattr(getattr(layer, "submodules", None), "mixer", None)
-            mixer_flops = (
-                gated_delta_product_flops
-                if getattr(mixer, "module", None) is GatedDeltaProductMixer
-                else mamba_mixer_flops
-            )
-            forward += counts[Symbols.MAMBA] * mixer_flops(
-                legacy_config, total_real_tokens_in_batch
-            )
-        if counts[Symbols.GDN]:
-            forward += counts[Symbols.GDN] * linear_attention_flops()
-        expanded = 0
-        if counts[Symbols.DS_ATTENTION]:
-            from megatron.core.transformer.experimental_attention_variant.dsa import (
-                dsa_attention_flops,
-            )
-
-            forward += counts[Symbols.DS_ATTENTION] * dsa_attention_flops(
-                legacy_config, **batch_stats
-            )
-            expanded += indexer_flops(
-                counts[Symbols.DS_ATTENTION], hybrid_layer_pattern=model_config.hybrid_layer_pattern
-            )
-        mtp_depths = transformer_cfg.mtp_num_layers or 0
-        if any(counts[symbol] for symbol in Symbols.DSV4_COMPRESS_RATIO_MAP):
-            mtp_depths = parse_hybrid_pattern(model_config.hybrid_layer_pattern).mtp_num_depths
-            expanded += _dsv4_attention_flops(
-                transformer_cfg, counts, total_real_tokens_in_batch, seqlen_squared_sum_in_batch
-            )
-            forward += (
-                2
-                * total_real_tokens_in_batch
-                * mtp_depths
-                * (3 * transformer_cfg.hidden_size + 2 * transformer_cfg.hidden_size**2)
-            )
-        forward += (
-            2
-            * total_real_tokens_in_batch
-            * transformer_cfg.hidden_size
-            * vocab_size
-            * (1 + mtp_depths)
-        )
-        return 3 * forward + expanded
 
     def transformer_flops():
         """Count layer executions and model-level work using Core's forward estimates."""
@@ -1222,7 +1108,7 @@ def num_floating_point_operations(
     # Keep legacy non-SiLU GLU accounting unchanged.
     legacy_config = copy.copy(transformer_cfg)
     legacy_config.gated_linear_unit = swiglu
-    return int(hybrid_flops() if is_hybrid_model(model_config) else transformer_flops())
+    return int(transformer_flops())
 
 
 def get_start_time_from_progress_log():

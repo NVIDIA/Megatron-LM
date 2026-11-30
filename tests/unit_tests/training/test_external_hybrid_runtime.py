@@ -10,7 +10,6 @@ import pytest
 import torch
 
 from megatron.core.models.hybrid import MTPSplit, PipelineSplit
-from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.utils import create_layer_config
 from megatron.core.ssm.gated_delta_net.kda import KimiDeltaAttention
@@ -27,41 +26,12 @@ from megatron.training.training import (
 )
 from megatron.training.utils.checkpoint_utils import read_run_config
 from tests.unit_tests.models.hybrid.external_layer import ExternalGainConfig, ExternalGainLayer
+from tests.unit_tests.test_utilities import make_flops_test_layer as _bare
+from tests.unit_tests.test_utilities import make_hybrid_flops_test_chunk as _model
 
 
 def _config(config_type=ExternalGainConfig, **kwargs):
     return config_type(num_layers=3, hidden_size=16, num_attention_heads=2, **kwargs)
-
-
-def _bare(module_type, config, **attributes):
-    """Build only the module hierarchy; constructors would allocate CUDA model state."""
-    module = module_type.__new__(module_type)
-    MegatronModule.__init__(module, config)
-    for name, value in attributes.items():
-        setattr(module, name, value)
-    return module
-
-
-def _stack(config, layers):
-    return _bare(HybridStack, config, layers=torch.nn.ModuleList(layers))
-
-
-def _model(config, layers, *, post_process=True, pp_group=None):
-    return _bare(
-        HybridModel,
-        config,
-        decoder=_stack(config, layers),
-        mtp_process=False,
-        post_process=post_process,
-        vocab_size=32,
-        share_embeddings_and_output_weights=False,
-        output_layer=(
-            torch.nn.Linear(config.hidden_size, 32, bias=False, device="meta")
-            if post_process
-            else None
-        ),
-        pg_collection=SimpleNamespace(pp=pp_group),
-    )
 
 
 def _flops(*models, model_config=None):
@@ -143,11 +113,15 @@ def test_training_propagates_missing_layer_estimator(pattern):
         _flops(*chunks, model_config=model_config)
 
 
+@pytest.mark.parametrize("pattern", ["---", None], ids=["pattern", "config-list"])
 @pytest.mark.parametrize("chunks", [None, []], ids=["omitted", "empty"])
-def test_config_list_flops_requires_constructed_hybrid_model(chunks):
+def test_hybrid_flops_requires_constructed_chunks(chunks, pattern):
     config = _config()
     model_config = HybridModelConfig(
-        transformer=config, hybrid_layer_config_list=[config] * config.num_layers, vocab_size=32
+        transformer=config,
+        hybrid_layer_pattern=pattern,
+        hybrid_layer_config_list=[config] * config.num_layers if pattern is None else None,
+        vocab_size=32,
     )
     with pytest.raises(ValueError, match="constructed HybridModel"):
         num_floating_point_operations(
