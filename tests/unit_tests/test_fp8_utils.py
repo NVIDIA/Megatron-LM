@@ -426,14 +426,17 @@ class TestFP8PaddingSequenceParallel:
         module, x, expected = self._setup(config, parallel_mode, seq_len)
         unwrapped = self._forward(module, x, config)
 
+        # Record what the wrapper pads: TE's own forward (_te_forward) under a layer that keeps
+        # TELinear.forward, which may reduce across TP after it, else the layer's forward.
+        hook = "_te_forward" if type(module).forward is fp8_utils.TELinear.forward else "forward"
         inner_seq_lens = []
-        inner_forward = module.forward
+        inner_forward = getattr(module, hook)
 
         def recording_forward(input_tensor, *args, **kwargs):
             inner_seq_lens.append(input_tensor.shape[0])
             return inner_forward(input_tensor, *args, **kwargs)
 
-        module.forward = recording_forward
+        setattr(module, hook, recording_forward)
         with (
             patch.object(
                 fp8_utils, "Fp8Padding", partial(fp8_utils.Fp8Padding, align_size=align_size)

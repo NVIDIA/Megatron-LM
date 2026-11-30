@@ -995,7 +995,10 @@ if HAVE_TE:
         _pad_funcs = {n: Fp8Padding(n) for n in {1, sp_input_chunks}}
         _unpad_funcs = {n: Fp8Unpadding(n) for n in {1, sp_output_chunks}}
 
-        original_forward = module.forward
+        # Ordered TP reductions must see the unpadded local GEMM output. Such a layer builds TE
+        # with parallel_mode None, so TE does no communication and the wrapper pads one chunk.
+        wrap_te_forward = type(module).forward is TELinear.forward
+        original_forward = module._te_forward if wrap_te_forward else module.forward
 
         @wraps(original_forward)
         def padded_forward(input_tensor, *args, **kwargs):
@@ -1051,8 +1054,15 @@ if HAVE_TE:
             else:
                 return unpadded_output
 
-        module.forward = padded_forward
+        if wrap_te_forward:
+            module._te_forward = padded_forward
+        else:
+            module.forward = padded_forward
         _fp8_inference_wrapped_modules.add(module)
+
+    def is_wrapped_for_fp8_inference(module: torch.nn.Module) -> bool:
+        """Whether prepare_model_for_fp8_inference padded this module's sequence dim (dim 0)."""
+        return module in _fp8_inference_wrapped_modules
 
     def prepare_model_for_fp8_inference(model):
         """Prepare a model for FP8 inference by wrapping TE linear layers with padding support.
@@ -1076,6 +1086,10 @@ if HAVE_TE:
         return model
 
 else:
+
+    def is_wrapped_for_fp8_inference(module: torch.nn.Module) -> bool:
+        """Without TE no module is wrapped for FP8 inference."""
+        return False
 
     def prepare_model_for_fp8_inference(model):
         """If trys using prepare_model_for_fp8_inference without TE we error"""
