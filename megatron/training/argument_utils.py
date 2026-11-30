@@ -1325,6 +1325,7 @@ def inference_cfg_container_from_args(
 
     cfg = InferenceConfigContainer(
         model=model_cfg,
+        input_sequence_length=getattr(args, "seq_length", None),
         checkpoint=checkpoint_config_from_args(args),
         inference=inference_cfg_from_args(args),
         dist=deepcopy(_default_config_from_args(DistributedInitConfig, args)),
