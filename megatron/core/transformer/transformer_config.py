@@ -1442,6 +1442,22 @@ class TransformerConfig(ModelParallelConfig):
     leaving it None selects eager mode (receive buffer sized per step from the received-token
     count)."""
 
+    moe_capacity_overflow_recovery: bool = False
+    """Recover from an expert-rank budget or paged-stash overflow that happens after Transformer
+    Engine whole-MoE CUDA graphs were captured, instead of ending the job. The graphs are torn
+    down, the step is rerun without the static budget (the rerun used before capture), the
+    capacity factor is raised to what the step needed, and the graphs are captured again after
+    ``cuda_graph_warmup_steps`` eager steps. HybridEP only."""
+
+    moe_expert_rank_capacity_max_factor: Optional[float] = None
+    """Upper bound for the capacity factor that ``moe_capacity_overflow_recovery`` may set. A
+    step that needs more is still rerun, but the factor stops here. None: no bound."""
+
+    moe_capacity_overflow_max_recoveries: int = 8
+    """Number of overflows ``moe_capacity_overflow_recovery`` handles in one run. The next
+    overflow after that ends the job as it does without recovery, so a load that never fits
+    cannot keep the run recapturing."""
+
     moe_pad_expert_input_to_capacity: bool = False
     """moe_pad_expert_input_to_capacity (bool): If True, pads the input for each expert to match
     the expert capacity length, effective only after the moe_expert_capacity_factor is set. The
@@ -4798,6 +4814,35 @@ class TransformerConfig(ModelParallelConfig):
             assert not invalid, (
                 f"Invalid choices for gtp_remat_opt_in_modules: {invalid}. "
                 f"Allowed modules are: {_allowed_gtp_remat_opt_in_modules}"
+            )
+
+        if self.moe_capacity_overflow_recovery:
+            if self.moe_expert_rank_capacity_factor is None:
+                raise ValueError(
+                    "moe_capacity_overflow_recovery requires moe_expert_rank_capacity_factor."
+                )
+            if (
+                self.moe_token_dispatcher_type != "flex"
+                or self.moe_flex_dispatcher_backend != "hybridep"
+            ):
+                raise ValueError(
+                    "moe_capacity_overflow_recovery supports the 'hybridep' flex dispatcher "
+                    "backend only."
+                )
+            if self.moe_capacity_overflow_max_recoveries < 1:
+                raise ValueError(
+                    "moe_capacity_overflow_max_recoveries must be at least 1, got "
+                    f"{self.moe_capacity_overflow_max_recoveries}."
+                )
+        if (
+            self.moe_expert_rank_capacity_max_factor is not None
+            and self.moe_expert_rank_capacity_factor is not None
+            and self.moe_expert_rank_capacity_max_factor < self.moe_expert_rank_capacity_factor
+        ):
+            raise ValueError(
+                f"moe_expert_rank_capacity_max_factor ({self.moe_expert_rank_capacity_max_factor}) "
+                "must not be below moe_expert_rank_capacity_factor "
+                f"({self.moe_expert_rank_capacity_factor})."
             )
 
         if self.moe_paged_stash:

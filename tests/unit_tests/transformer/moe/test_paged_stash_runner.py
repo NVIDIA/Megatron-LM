@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import torch
 
 from megatron.core.transformer.moe.paged_stash import PagedStashManager, PagedStashRunner
@@ -351,3 +352,162 @@ def test_hybrid_ep_overflow_flag_accumulates_reported_rows_only():
     manager._record_overflow(torch.tensor(0, dtype=torch.int32), 512)
     assert manager.over_budget.item() and manager.required_recv.item() == 4800
     assert manager._max_tokens_per_rank == 512
+
+
+# --- Capacity overflow recovery (moe_capacity_overflow_recovery) ---------------------------------
+
+
+def _recovery_config(**overrides):
+    values = dict(
+        moe_paged_stash=True,
+        moe_expert_rank_capacity_factor=1.5,
+        moe_expert_rank_capacity_max_factor=None,
+        moe_capacity_overflow_recovery=True,
+        moe_capacity_overflow_max_recoveries=2,
+        cuda_graph_impl="transformer_engine",
+        cuda_graph_modules=[],
+        cuda_graph_warmup_steps=2,
+    )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _recovery_runner(monkeypatch, config, overflow_results):
+    """A real runner over the fake model, with TE graphs marked captured and the overflow
+    results of successive attempts scripted. ``events`` records the order of what it does."""
+    monkeypatch.setattr(
+        "megatron.core.transformer.multi_token_prediction.MultiTokenPredictionLayer",
+        _FakeMTPPredictionLayer,
+    )
+    monkeypatch.setattr(
+        "megatron.core.transformer.moe.paged_stash.nccl_ep_release_context", lambda: None
+    )
+    events = []
+    decoder_moe, mtp_moe = _FakeMoELayer(config), _FakeMoELayer(config)
+    model = _FakeModelChunk(config, decoder_moe, mtp_moe, nested_mtp=False)
+    stash_manager = SimpleNamespace(
+        overflow=None,
+        host_spill=None,
+        release_stash_buffers=lambda: events.append("release_stash"),
+        restart_capture=lambda: events.append("restart_stash_capture"),
+    )
+    monkeypatch.setattr(PagedStashManager, 'STASH_MGR', stash_manager)
+
+    def forward_backward_func(**_):
+        factor = decoder_moe.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor
+        events.append(("step", factor, config.moe_paged_stash))
+
+    runner = PagedStashRunner(
+        config=config,
+        copy_main_params=False,
+        model=[model],
+        optimizer=None,
+        forward_backward_func=forward_backward_func,
+    )
+    runner.set_te_graph_recapture(
+        reset=lambda: events.append("delete_graphs"), capture=lambda: events.append("capture")
+    )
+    runner.mark_te_graph_captured(num_microbatches=1)
+    results = iter(overflow_results)
+
+    def check_moe_overflow():
+        stash, over_budget, required_factor = next(results)
+        runner._required_capacity_factor = required_factor
+        return stash, over_budget, 0
+
+    runner.check_moe_overflow = check_moe_overflow
+
+    def step():
+        runner(
+            model=[model], data_iterator=None, num_microbatches=1, seq_length=1, forward_only=False
+        )
+
+    return runner, step, events, decoder_moe
+
+
+def test_overflow_recovery_reruns_grows_and_captures_again(monkeypatch):
+    config = _recovery_config()
+    clean = (0, 0, None)
+    runner, step, events, moe = _recovery_runner(
+        monkeypatch, config, [(0, 3, 2.31), clean, clean, clean, clean]
+    )
+
+    step()  # overflows after capture: graphs deleted, rerun without the budget, factor raised
+
+    assert events == [
+        ("step", 1.5, True),
+        "delete_graphs",
+        "release_stash",
+        ("step", None, False),
+        "restart_stash_capture",
+    ]
+    # 2.31 needed, plus 10 % headroom, rounded up to two decimals.
+    assert config.moe_expert_rank_capacity_factor == 2.55
+    assert moe.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor == 2.55
+    assert config.moe_paged_stash is True
+    assert not runner._te_graph_capture_finished
+    assert runner._overflow_recoveries == 1
+
+    del events[:]
+    step()
+    step()  # the two warmup steps run eagerly with the new budget
+    assert events == [("step", 2.55, True), ("step", 2.55, True)]
+    assert not runner._te_graph_capture_finished
+
+    del events[:]
+    step()  # then the graphs are captured again, before the step
+    assert events == ["capture", ("step", 2.55, True)]
+    assert runner._te_graph_capture_finished
+
+
+def test_overflow_recovery_is_bounded(monkeypatch):
+    """After moe_capacity_overflow_max_recoveries the next overflow ends the job as before."""
+    config = _recovery_config(moe_capacity_overflow_max_recoveries=1, cuda_graph_warmup_steps=0)
+    clean = (0, 0, None)
+    runner, step, events, _ = _recovery_runner(
+        monkeypatch, config, [(0, 1, 1.8), clean, (0, 1, 2.4)]
+    )
+
+    step()
+    assert runner._overflow_recoveries == 1
+    with pytest.raises(RuntimeError, match="already handled 1 overflow"):
+        step()
+
+
+def test_overflow_after_capture_still_fails_without_recovery(monkeypatch):
+    config = _recovery_config(moe_capacity_overflow_recovery=False)
+    runner, step, events, _ = _recovery_runner(monkeypatch, config, [(0, 1, 1.8)])
+
+    with pytest.raises(RuntimeError, match="Dynamic fallback is not supported"):
+        step()
+    assert "delete_graphs" not in events
+
+
+@pytest.mark.parametrize(
+    "required, max_factor, expected",
+    [
+        (2.31, None, 2.55),  # reported need + 10 %, rounded up
+        (None, None, 1.88),  # need not reported: one step of 25 %
+        (2.31, 2.0, 2.0),  # bounded by moe_expert_rank_capacity_max_factor
+        (2.0, None, 2.2),  # exactly 2.2, not 2.21 from floating point
+        (1.2, None, 1.5),  # never below the current factor
+    ],
+)
+def test_grown_capacity_factor(required, max_factor, expected):
+    runner = PagedStashRunner.__new__(PagedStashRunner)
+    runner.config = _recovery_config(moe_expert_rank_capacity_max_factor=max_factor)
+    runner._recovery_required_factor = required
+
+    assert runner._grown_capacity_factor() == pytest.approx(expected)
+
+
+def test_stash_only_overflow_recovers_without_changing_the_factor(monkeypatch):
+    config = _recovery_config()
+    runner, step, events, moe = _recovery_runner(monkeypatch, config, [(2, 0, None), (0, 0, None)])
+
+    step()
+
+    assert config.moe_expert_rank_capacity_factor == 1.5
+    assert moe.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor == 1.5
+    assert events[-1] == "restart_stash_capture"
+    assert runner._steps_until_recapture == 2

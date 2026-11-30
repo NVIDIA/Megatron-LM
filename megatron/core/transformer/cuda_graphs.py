@@ -3922,6 +3922,18 @@ class TECudaGraphHelper:
         )
         self._graphs_created = False
 
+    def reset_capture(self):
+        """Delete the captured graphs and allow ``create_cudagraphs`` to run again.
+
+        For a caller whose static shapes changed after capture (MoE capacity overflow recovery).
+        The allocator cache is released so the next capture's private pools do not come on top
+        of the blocks the deleted graphs held.
+        """
+        if self._graphs_created:
+            self.delete_cuda_graphs()
+        self._capture_finished = False
+        torch.cuda.empty_cache()
+
 
 def convert_te_cuda_graph_schedule_table_to_order(
     num_warmup_microbatches, num_model_chunks, schedule_table

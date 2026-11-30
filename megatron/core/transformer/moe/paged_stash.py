@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
+import math
 from contextlib import contextmanager, nullcontext
 from typing import Any
 
@@ -26,6 +27,11 @@ logger = logging.getLogger(__name__)
 # One retry only, and it is enough: prepare_for_rerun clears the capacity factor (dropless, so no
 # receive budget to exceed) and disables paged stashing, so the retry cannot fail either way.
 _MAX_RERUN_ATTEMPTS = 2
+
+# Capacity overflow recovery: the factor to continue with is the reported need plus this
+# headroom, or, when the backend only signals the overflow, the current factor times the step.
+_RECOVERY_HEADROOM = 1.10
+_RECOVERY_BLIND_STEP = 1.25
 
 # Dtypes the paged-stash Triton copy kernels address natively. Anything else is
 # moved as uint8 bytes; see _stash_buffer_dtype().
@@ -712,6 +718,26 @@ class PagedStashManager:
             ),
         )
 
+    def restart_capture(self):
+        """Forget the recorded schedule and sizes, so the next eager steps record them again.
+
+        Used when the static token budget changes after capture (capacity overflow recovery):
+        the recorded sizes belong to the old budget. The next ``paged_stash_reset`` calls take
+        the manager through ``capture`` to ``captured`` as at the start of training.
+        """
+        self.release_stash_buffers()
+        self.status = 'begin'
+        self._pp_schedule = None
+        # The layer and micro-batch counters are advanced by the step that just failed; the
+        # recorded schedule must start from the first layer again.
+        self.current_layer = None
+        self.current_microbatch = None
+        self.current_schedule_index = 0
+        self.max_tokens_across_vp_stages = None
+        self.temp_tokens_across_vp_stages = None
+        self.max_avg_tokens_across_vp_stages = None
+        self.temp_avg_tokens_across_vp_stages = None
+
     def prepare_stash_buffers(self, config=None):
         """Allocate and reset buffers for an already-recorded paged-stash schedule.
 
@@ -1277,6 +1303,14 @@ class PagedStashRunner:
         self.forward_backward_func = forward_backward_func
         self._te_graph_capture_finished = False
         self._te_graph_runtime_num_microbatches: int | None = None
+        # Capacity overflow recovery (moe_capacity_overflow_recovery). The training loop hands
+        # over how to tear the TE graphs down and how to capture them again; see
+        # set_te_graph_recapture. _steps_until_recapture counts the eager steps left before the
+        # capture; None when no capture is pending.
+        self._te_graph_reset = None
+        self._te_graph_capture = None
+        self._overflow_recoveries = 0
+        self._steps_until_recapture: int | None = None
         self.moe_layers = []
         # Peak per-rank receive capacity the last over-budget step needed, and the
         # moe_expert_rank_capacity_factor that would have covered it, if the backend reports
@@ -1354,6 +1388,113 @@ class PagedStashRunner:
         """Record rank-consistent TE capture completion and its runtime schedule size."""
         self._te_graph_capture_finished = True
         self._te_graph_runtime_num_microbatches = num_microbatches
+
+    def set_te_graph_recapture(self, reset, capture) -> None:
+        """Give the runner the two callables capacity overflow recovery needs.
+
+        ``reset()`` deletes the captured TE graphs so the layers run eagerly; ``capture()``
+        captures them again exactly as the training loop does at the warmup boundary.
+        """
+        self._te_graph_reset = reset
+        self._te_graph_capture = capture
+
+    def _te_whole_moe_graph_replay(self, training: bool) -> bool:
+        """Whether this step replays captured TE whole-MoE graphs."""
+        return (
+            training
+            and self.config.cuda_graph_impl == "transformer_engine"
+            and is_whole_moe_cuda_graph_scope(self.config.cuda_graph_modules)
+            and self._te_graph_capture_finished
+        )
+
+    def _can_recover_from_overflow(self) -> bool:
+        """Whether an overflow of captured TE graphs is recovered from instead of raised.
+
+        Every input is the same on all ranks (config, wiring, a counter advanced only on reduced
+        overflow counts), so all ranks take the same branch.
+        """
+        return (
+            self.config.moe_capacity_overflow_recovery
+            and self._te_graph_reset is not None
+            and self._overflow_recoveries < self.config.moe_capacity_overflow_max_recoveries
+        )
+
+    def _begin_overflow_recovery(self, overbudget_ranks: int) -> None:
+        """Tear the captured TE graphs down so the overflowed step can be rerun eagerly."""
+        self._overflow_recoveries += 1
+        # check_moe_overflow clears these on the rerun; keep what the overflowed step reported.
+        self._recovery_over_budget = overbudget_ranks > 0
+        self._recovery_required_factor = self._required_capacity_factor
+        self._te_graph_reset()
+        self._te_graph_capture_finished = False
+        self._steps_until_recapture = None
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            "Paged stash: overflow after TE CUDA graph capture; deleted the graphs to rerun the "
+            f"step without the static budget (recovery {self._overflow_recoveries} of "
+            f"{self.config.moe_capacity_overflow_max_recoveries}).",
+        )
+
+    def _grown_capacity_factor(self) -> float:
+        """The capacity factor to continue with after an over-budget step."""
+        current = float(self.config.moe_expert_rank_capacity_factor)
+        if self._recovery_required_factor is not None:
+            target = self._recovery_required_factor * _RECOVERY_HEADROOM
+        else:
+            # The backend only signalled the overflow, so the need is unknown: take a step.
+            target = current * _RECOVERY_BLIND_STEP
+        # Two decimals, rounded up; the inner round keeps 2.2000000000000002 from becoming 2.21.
+        target = max(current, math.ceil(round(target * 100, 6)) / 100)
+        max_factor = self.config.moe_expert_rank_capacity_max_factor
+        if max_factor is not None:
+            target = min(target, float(max_factor))
+        return target
+
+    def _finish_overflow_recovery(self) -> None:
+        """After the rerun: raise the capacity factor and schedule the next graph capture."""
+        current = float(self.config.moe_expert_rank_capacity_factor)
+        factor = self._grown_capacity_factor() if self._recovery_over_budget else current
+        if factor != current:
+            for c in self._configs_to_sync_moe_paged_stash:
+                if getattr(c, 'moe_expert_rank_capacity_factor', None) is not None:
+                    c.moe_expert_rank_capacity_factor = factor
+            for mlp in self.moe_layers:
+                dispatcher = mlp.token_dispatcher
+                dispatcher.config.moe_expert_rank_capacity_factor = factor
+                if hasattr(dispatcher._comm_manager, 'moe_expert_rank_capacity_factor'):
+                    dispatcher._comm_manager.moe_expert_rank_capacity_factor = factor
+        # The stash sizes on record belong to the old budget (or were too small): record again.
+        if self.config.moe_paged_stash:
+            self.stash_manager.restart_capture()
+        self._steps_until_recapture = self.config.cuda_graph_warmup_steps
+        need = (
+            f"the step needed {self._recovery_required_factor:.2f}"
+            if self._recovery_required_factor is not None
+            else "the need was not reported"
+        )
+        change = (
+            f"moe_expert_rank_capacity_factor {current:g} -> {factor:g} ({need})"
+            if factor != current
+            else f"moe_expert_rank_capacity_factor stays {current:g}"
+        )
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            f"Paged stash: recovered from the overflow; {change}. TE CUDA graphs are captured "
+            f"again after {self._steps_until_recapture} eager step(s).",
+        )
+
+    def _recapture_te_graphs_if_due(self, training: bool, num_microbatches: int) -> None:
+        """Capture the TE graphs again once the eager steps after a recovery have run."""
+        if not training or self._steps_until_recapture is None:
+            return
+        if self._steps_until_recapture > 0:
+            self._steps_until_recapture -= 1
+            return
+        self._steps_until_recapture = None
+        self._te_graph_capture()
+        self.mark_te_graph_captured(num_microbatches)
 
     def _reset_qb_histograms(self) -> None:
         """Discard QB observations from a failed full-iteration attempt."""
@@ -1454,14 +1595,16 @@ class PagedStashRunner:
     def _raise_if_te_whole_moe_graph_overflow(
         self, stash_overflow_ranks: int, overbudget_ranks: int, training: bool
     ) -> None:
-        """Fail fast when a captured TE whole-MoE graph exceeds its static buffers."""
-        te_whole_moe_graph_replay = (
-            training
-            and self.config.cuda_graph_impl == "transformer_engine"
-            and is_whole_moe_cuda_graph_scope(self.config.cuda_graph_modules)
-            and self._te_graph_capture_finished
-        )
-        if not te_whole_moe_graph_replay or (stash_overflow_ranks == 0 and overbudget_ranks == 0):
+        """Fail fast when a captured TE whole-MoE graph exceeds its static buffers.
+
+        With moe_capacity_overflow_recovery the overflow is recovered from instead, until the
+        allowed number of recoveries is used up.
+        """
+        if not self._te_whole_moe_graph_replay(training) or (
+            stash_overflow_ranks == 0 and overbudget_ranks == 0
+        ):
+            return
+        if self._can_recover_from_overflow():
             return
 
         raise RuntimeError(
@@ -1471,6 +1614,12 @@ class PagedStashRunner:
             "Dynamic fallback is not supported for an already captured TE whole-MoE graph. "
             "Increase --moe-expert-rank-capacity-factor and/or "
             "--moe-paged-stash-buffer-size-factor-cuda, then restart the job."
+            + (
+                f" (moe_capacity_overflow_recovery already handled {self._overflow_recoveries} "
+                "overflow(s), which is moe_capacity_overflow_max_recoveries.)"
+                if self.config.moe_capacity_overflow_recovery and self._te_graph_reset is not None
+                else ""
+            )
         )
 
     def _validate_te_whole_moe_graph_runtime(self, training: bool, num_microbatches: int) -> None:
@@ -1624,7 +1773,9 @@ class PagedStashRunner:
         training = not kwargs['forward_only']
         data_iterator = kwargs['data_iterator']
         self._restore_full_iteration_paged_stash_replay_state(training)
+        self._recapture_te_graphs_if_due(training, num_microbatches)
         self._validate_te_whole_moe_graph_runtime(training, num_microbatches)
+        recovering = False
         saved_moe_paged_stash_values = [
             (config, config.moe_paged_stash) for config in self._configs_to_sync_moe_paged_stash
         ]
@@ -1670,6 +1821,8 @@ class PagedStashRunner:
                     nccl_ep_release_context()
                 for config, value in saved_moe_paged_stash_values:
                     config.moe_paged_stash = value
+                if recovering:
+                    self._finish_overflow_recovery()
                 break
 
             # Overflow or over-budget: prepare_for_rerun clears capacity factor and paged stash.
@@ -1707,5 +1860,10 @@ class PagedStashRunner:
             assert (
                 num_tries < _MAX_RERUN_ATTEMPTS
             ), f"PagedStashRunner: num_tries {num_tries} exceeded max attempts!!!"
+            if self._te_whole_moe_graph_replay(training):
+                # Reached only with moe_capacity_overflow_recovery: without it the check above
+                # raised. The graphs go first, then the usual rerun without the static budget.
+                recovering = True
+                self._begin_overflow_recovery(overbudget_ranks)
             self.prepare_for_rerun(is_training=training)
         return result
