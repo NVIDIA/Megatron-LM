@@ -1064,13 +1064,18 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             and model_config.inference_moe_token_dispatcher_type == 'nccl'
         )
 
-        # are we using the inference_optimized nvls ep dispatcher for MoEs?
-        # The NVLS dispatcher gathers over the tp_ep group, so it is also active
-        # for EP == 1 with expert tensor parallelism (ETP > 1).
+        # Are MoE layers using the NVLS dispatcher? It gathers over the tp_ep group,
+        # so it is active when that group has more than one rank (EP > 1, or EP == 1
+        # with ETP > 1). Optimized MoE layers also need the flag at a single rank, so
+        # the dispatcher receives the real-token-count tensor and can mask CUDA-graph
+        # padding before its communication-free early return.
         self._nvls_dispatcher = (
             has_moe_layers
-            and get_pg_size(self.expert_tensor_and_model_parallel_group) > 1
             and model_config.inference_moe_token_dispatcher_type == 'nvls'
+            and (
+                get_pg_size(self.expert_tensor_and_model_parallel_group) > 1
+                or model_config.transformer_impl == "inference_optimized"
+            )
         )
 
         # are we using the training a2a dispatcher for MoEs?
@@ -1147,7 +1152,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         InferenceAllGatherDispatcherBase.allocate_valid_tokens_tensor()
         if self._nccl_ep_dispatcher:
             NCCLAllGatherDispatcher.allocate_buffers()
-        elif self._nvls_dispatcher:
+        elif self._nvls_dispatcher and get_pg_size(self.expert_tensor_and_model_parallel_group) > 1:
+            # Symmetric buffers are only needed when the tp_ep gather has more than one
+            # participant: EP > 1, or EP == 1 with expert tensor parallelism (ETP > 1).
             # Use moe_latent_size if set (latent MoE: SuperV3, UltraV3), else hidden_size.
             moe_hidden_size = model_config.moe_latent_size or model_config.hidden_size
             NVLSAllGatherVDispatcher.allocate_buffers(
