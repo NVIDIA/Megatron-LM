@@ -13,7 +13,7 @@ from unittest import mock
 import pytest
 import torch
 
-from megatron.core.distributed.param_and_grad_buffer import _layerwise_gather_sources
+from megatron.core.distributed.param_gather import _layerwise_gather_sources
 from megatron.core.optimizer.emerging_optimizers import _is_muon_excluded
 from megatron.core.optimizer.layer_wise_optimizer import (
     LayerWiseDistributedOptimizer,

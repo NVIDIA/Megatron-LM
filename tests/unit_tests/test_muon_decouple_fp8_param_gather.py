@@ -920,7 +920,7 @@ class TestMuonDecoupleFP8ParamGather:
         Under chunked optimizer-state offload, train_step has by then force-synced the
         LayerWise (Muon) bucket groups and moved their fp32 masters to CPU, so a second
         dispatch would stage the fp8 weights from CPU-bound masters (rejected by
-        ``param_and_grad_buffer._layerwise_gather_sources``) or gather stale weights. The PP=1 tests above
+        ``param_gather._layerwise_gather_sources``) or gather stale weights. The PP=1 tests above
         never reach this entry point; this one runs PP=2, VP=2, DP=world/2: the offload run
         must match the plain aligned-VPP run bitwise, and the aligned entry point must
         actually have met force-synced LayerWise groups.
