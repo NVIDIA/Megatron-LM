@@ -1160,7 +1160,9 @@ def test_conv_decode_bias_matches_training():
         state = torch.zeros(1, 8, 4, device="cuda", dtype=values.dtype)
         return torch.cat(
             [
-                causal_conv1d_update(values[:, i : i + 1], state, weight, bias, "silu", None)
+                causal_conv1d_update(
+                    values[:, i : i + 1], state, weight, bias, "silu", None, batch_invariant=True
+                )
                 for i in range(4)
             ],
             dim=1,

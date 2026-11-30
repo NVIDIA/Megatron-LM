@@ -85,7 +85,7 @@ def _causal_conv(
     assert initial_state.dtype == x.dtype, "GDP convolution history must use the input dtype"
     state = initial_state if update_state else initial_state.clone()
     if cu_seqlens is None:
-        return causal_conv1d_update(x, state, weight, bias, "silu", slots)
+        return causal_conv1d_update(x, state, weight, bias, "silu", slots, batch_invariant=True)
     if slots is None:
         slots = torch.arange(cu_seqlens.numel() - 1, device=x.device, dtype=torch.int32)
     previous = state[slots.long()]

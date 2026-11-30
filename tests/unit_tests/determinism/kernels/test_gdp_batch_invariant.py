@@ -107,6 +107,8 @@ def test_allocator_owned_cache(block_size):
 
 
 def test_convolution_replay_and_gradients():
+    from causal_conv1d import causal_conv1d_fn
+
     x = torch.randn(2, 129, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     w = torch.randn(128, 4, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     bias = torch.randn(128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -118,6 +120,8 @@ def test_convolution_replay_and_gradients():
     actual = causal_conv(x, w, bias)
     with torch.no_grad():
         exact(actual, causal_conv(x, w, bias))
+        training = causal_conv1d_fn(x.transpose(1, 2), w, bias, activation="silu")
+        exact(actual, training.transpose(1, 2))
     go = torch.randn_like(actual)
     grads = torch.autograd.grad(actual, (x, w, bias), go)
     ox, ow, ob = (z.detach().float().requires_grad_() for z in (x, w, bias))
