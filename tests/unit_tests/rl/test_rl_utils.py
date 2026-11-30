@@ -1860,6 +1860,83 @@ class TestRLUtils:
         snapshot = model.load_state_dict.call_args.args[0]
         assert {v.device for v in snapshot.values()} == {model.weight.device}
 
+    @pytest.mark.parametrize(
+        "initialize_model_parallel",
+        [pytest.param((1, 1), id="tp1-pp1")],
+        indirect=["initialize_model_parallel"],
+    )
+    @pytest.mark.parametrize("recompute_module", ["moe", "layernorm"])
+    def test_prepare_data_for_update_restores_moe_recompute(
+        self, initialize_model_parallel, recompute_module
+    ):
+        """A MoE layer built with the engine's local CUDA graphs does not checkpoint itself.
+        Preparing the update switches the graphs off and restores a selective "moe"
+        recomputation: the trainer's eager pass checkpoints the layer and an eval pass does not.
+        A layer that recomputes another module is never checkpointed."""
+        world_size, dp, tp, pp = initialize_model_parallel
+        self.create_test_args(
+            micro_batch_size=2,
+            seq_length=4,
+            curr_iteration=1,
+            tensor_model_parallel_size=tp,
+            pipeline_model_parallel_size=pp,
+            global_batch_size=dp * 2,
+            grpo_prompts_per_step=dp,
+            grpo_group_size=2,
+            cuda_graph_impl="local",
+        )
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_moe_experts=2,
+            moe_grouped_gemm=False,
+            add_bias_linear=False,
+            hidden_dropout=0.0,
+            use_cpu_initialization=True,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            cuda_graph_impl="local",
+            recompute_granularity="selective",
+            recompute_modules=[recompute_module],
+        )
+        spec = get_gpt_layer_with_transformer_engine_spec(num_experts=2, moe_grouped_gemm=False)
+        moe_layer = spec.submodules.mlp(config).cuda()
+        assert not moe_layer.moe_layer_recompute
+
+        tokenizer = MockTokenizer()
+        model = MockModel()
+        # As under a lower-precision wrapper: MockModel cannot register a submodule itself.
+        model.module = SimpleNamespace(module=moe_layer)
+        rollouts = [
+            [
+                make_token_rollout(
+                    [[1, 2, 3, tokenizer.eod]], [[-0.1, -0.2, -0.3]], [[False, True, True, True]]
+                )
+                for _ in range(2)
+            ]
+            for _ in range(dp)
+        ]
+        rl_utils.prepare_data_for_update(
+            [model],
+            {},
+            rollouts,
+            tokenizer,
+            sequence_packing=False,
+            is_correction=False,
+            request_ledger=_ledger_for(*(r for g in rollouts for r in g)),
+        )
+
+        hidden = torch.randn(SEQ, BATCH, config.hidden_size, dtype=torch.bfloat16, device="cuda")
+        with patch(
+            "megatron.core.transformer.moe.moe_layer.precision_aware_checkpoint"
+        ) as checkpoint:
+            moe_layer.train()(hidden)
+            assert checkpoint.called is (recompute_module == "moe")
+            checkpoint.reset_mock()
+            moe_layer.eval()(hidden)
+            checkpoint.assert_not_called()
+
     def test_prepare_trajectories(self):
         """Every row kind becomes one padded training row in a single batch: a single-turn
         rollout (one contiguous generated region), a multi-turn rollout collapsed to its final
