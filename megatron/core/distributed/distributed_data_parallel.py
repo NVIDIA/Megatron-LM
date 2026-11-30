@@ -22,7 +22,12 @@ except ImportError:
 
 from .data_parallel_base import _BaseDataParallel
 from .distributed_data_parallel_config import DistributedDataParallelConfig
-from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers, partition_buckets
+from .param_and_grad_buffer import (
+    _ParamAndGradBuffer,
+    _validate_grad_norm,
+    group_params_for_buffers,
+    partition_buckets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +216,7 @@ class DistributedDataParallel(_BaseDataParallel):
         # Collect all trainable parameters.
         param_to_name = {}
         self.params_with_grad = []
+        self.gtp_owner_params = []
         all_params = []
         for name, param in self.module.named_parameters():
             if not param.requires_grad:
@@ -221,6 +227,16 @@ class DistributedDataParallel(_BaseDataParallel):
             self.params_with_grad.append(param)
 
             param.grad_added_to_main_grad = False
+            if getattr(param, 'gtp_storage_placement', None) == 'whole_matrix':
+                if self.ddp_config.use_distributed_optimizer:
+                    raise ValueError(
+                        "whole_matrix currently requires use_distributed_optimizer=False"
+                    )
+                if self.ddp_config.grad_buffer_offload:
+                    raise ValueError("whole_matrix currently excludes gradient-buffer offload")
+                param.main_grad = torch.zeros(param.shape, dtype=torch.float32, device=param.device)
+                self.gtp_owner_params.append(param)
+                continue
             param_to_name[param] = name
             all_params.append(param)
 
@@ -324,6 +340,9 @@ class DistributedDataParallel(_BaseDataParallel):
                 expert_gradient_scaling_factor = (
                     1.0 / data_parallel_world_size
                 ) * expert_gtp_correction
+
+        for param in self.gtp_owner_params:
+            param._gtp_gradient_scale = expert_gradient_scaling_factor
 
         # Allocate buffers for each group.
         self.buffers = []
@@ -499,6 +518,8 @@ class DistributedDataParallel(_BaseDataParallel):
         # don't go out of scope.
         self.grad_accs = []
         for param in self.module.parameters():
+            if getattr(param, 'gtp_storage_placement', None) == 'whole_matrix':
+                continue  # GTP publishes owner main_grad; there is no DDP bucket to notify.
             if param.requires_grad:
                 # When delay_wgrad_compute is True and the param is marked with
                 # skip_backward_post_hook, register the backward post hook for its module
@@ -737,6 +758,25 @@ class DistributedDataParallel(_BaseDataParallel):
         calls to complete. When overlap_grad_reduce is set to False, calls synchronous
         communication ops.
         """
+        if self.gtp_owner_params:
+            from megatron.core.tensor_parallel.gtp_api import (
+                wait_for_gtp_grad_reduction_on_current_stream,
+            )
+
+            wait_for_gtp_grad_reduction_on_current_stream()
+            if self.ddp_config.check_for_nan_in_grad or self.ddp_config.check_for_large_grads:
+                grads = [param.main_grad for param in self.gtp_owner_params if param.gtp_is_owner]
+                norm = (
+                    torch.linalg.vector_norm(torch.stack(torch._foreach_norm(grads)))
+                    if grads
+                    else torch.zeros((), device=self.gtp_owner_params[0].device)
+                )
+                _validate_grad_norm(
+                    norm,
+                    check_for_nan_or_inf=self.ddp_config.check_for_nan_in_grad,
+                    check_for_large=self.ddp_config.check_for_large_grads,
+                    context="GTP owner gradients after weight-gradient reduction",
+                )
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.finish_grad_sync(force_all_reduce=force_all_reduce)
 
@@ -747,6 +787,8 @@ class DistributedDataParallel(_BaseDataParallel):
 
     def scale_gradients(self, scaling_factor: torch.Tensor):
         """Scale all gradients inside the buffers by `scaling_factor`."""
+        for param in self.gtp_owner_params:
+            param.main_grad.mul_(scaling_factor)
         for buffer in self.buffers + self.expert_parallel_buffers:
             buffer.scale_gradients(scaling_factor)
 
@@ -755,6 +797,9 @@ class DistributedDataParallel(_BaseDataParallel):
         Zeros out all grad buffers. Needs to be called at the beginning of each
         training iteration.
         """
+        for param in self.gtp_owner_params:
+            param.main_grad.zero_()
+            param.grad = None
         if getattr(self.config, 'cuda_graph_impl', 'none') != 'transformer_engine':
             # Don't reset grad_added_to_main_grad when CUDA Graph is used.
             # Because in CUDA Graph it no longer has the opportunity to set it back
@@ -771,6 +816,8 @@ class DistributedDataParallel(_BaseDataParallel):
         Syncs parameters across all DP ranks.
         """
         for param in self.module.parameters():
+            if getattr(param, 'gtp_storage_placement', None) == 'whole_matrix':
+                continue  # No outer replicas in the initial owner path.
             is_expert_parallel = not getattr(param, 'allreduce', True)
 
             if is_expert_parallel:

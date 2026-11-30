@@ -355,6 +355,11 @@ def _get_param_groups(
         for name, param in model_chunk.named_parameters():
             if not param.requires_grad:
                 continue
+            if (
+                getattr(param, 'gtp_storage_placement', None) == 'whole_matrix'
+                and not param.gtp_is_owner
+            ):
+                continue
 
             uses_default_config = False
             # Get optimizer config overrides for this parameter.
@@ -882,6 +887,16 @@ def _get_megatron_emerging_optimizer(
         eopt_name = bare_name
         use_layer_wise = True
 
+    if use_layer_wise and any(
+        getattr(param, 'gtp_storage_placement', None) == 'whole_matrix'
+        for chunk in model_chunks
+        for param in chunk.parameters()
+    ):
+        raise ValueError(
+            "whole_matrix already owns complete optimizer matrices; the initial adapter "
+            "requires use_layer_wise_distributed_optimizer=False"
+        )
+
     if any(isinstance(chunk, FullyShardedDataParallelV2) for chunk in model_chunks):
         if not all(isinstance(chunk, FullyShardedDataParallelV2) for chunk in model_chunks):
             raise ValueError("MFSDP v2 requires every model chunk to be wrapped with MFSDP v2.")
@@ -1039,6 +1054,8 @@ def _get_megatron_emerging_optimizer(
                 )
             else:
                 optimizer = FP32Optimizer(optimizer, config, init_state_fn)
+            if hasattr(optimizer.optimizer, 'configure_ns_homes'):
+                optimizer.optimizer.configure_ns_homes(pg_collection)
             setattr(optimizer, 'grad_stats_parallel_group', model_parallel_group)
             tp_group = pg_collection.tp
             expert_tp_group = getattr(pg_collection, 'expt_tp', tp_group)

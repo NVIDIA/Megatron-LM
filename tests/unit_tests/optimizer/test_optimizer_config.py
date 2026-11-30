@@ -2,12 +2,12 @@
 import pytest
 import torch
 
-from megatron.core.optimizer import get_megatron_optimizer
+from megatron.core.optimizer import _get_megatron_emerging_optimizer, get_megatron_optimizer
 from megatron.core.optimizer.optimizer_config import OptimizerConfig, ParamKey, ParamPredicate
 
 
 def test_layer_sharded_muon_tp_mode_requirements():
-    """muon_tp_mode='layer_sharded' needs muon, the layer-wise path and no split-QKV."""
+    """muon_tp_mode='layer_sharded' needs muon and no split-QKV, with either storage wrapper."""
     ok = dict(optimizer='muon', use_layer_wise_distributed_optimizer=True, muon_split_qkv=False)
     OptimizerConfig(muon_tp_mode='layer_sharded', **ok).validate()
     # dist_muon is the deprecated alias for muon + the layer-wise path.
@@ -24,10 +24,9 @@ def test_layer_sharded_muon_tp_mode_requirements():
         OptimizerConfig(
             muon_tp_mode='layer_sharded', **{**ok, 'optimizer': 'adaptive_muon'}
         ).validate()
-    with pytest.raises(ValueError, match="layer-wise"):
-        OptimizerConfig(
-            muon_tp_mode='layer_sharded', **{**ok, 'use_layer_wise_distributed_optimizer': False}
-        ).validate()
+    OptimizerConfig(
+        muon_tp_mode='layer_sharded', **{**ok, 'use_layer_wise_distributed_optimizer': False}
+    ).validate()
     with pytest.raises(ValueError, match="split-QKV"):
         OptimizerConfig(muon_tp_mode='layer_sharded', **{**ok, 'muon_split_qkv': True}).validate()
 
@@ -72,3 +71,12 @@ def test_paramkey_matches():
     #  it has the attribute.
     setattr(p_with_attr, "is_embedding_or_output_parameter", False)
     assert not has_attr.matches(p_with_attr, "interesting.bias")
+
+
+def test_whole_matrix_rejects_second_storage_owner():
+    """Fail before LayerWise assigns a conflicting owner to GTP's persistent matrices."""
+    model = torch.nn.Linear(4, 4, bias=False)
+    model.weight.gtp_storage_placement = 'whole_matrix'
+    config = OptimizerConfig(optimizer='muon', use_layer_wise_distributed_optimizer=True)
+    with pytest.raises(ValueError, match='already owns complete optimizer matrices'):
+        _get_megatron_emerging_optimizer(config, [model])

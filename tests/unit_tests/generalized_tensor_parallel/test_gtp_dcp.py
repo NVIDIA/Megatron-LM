@@ -2405,3 +2405,90 @@ class TestGtpDcpHelper:
         _worker_save_with_gtp_padded_load_without_gtp_shape_mismatch(
             dist.get_rank(), 4, tmp_path_dist_ckpt
         )
+
+
+@pytest.mark.usefixtures('run_config')
+def test_whole_matrix_changed_owner_restart(tmp_path_dist_ckpt, monkeypatch):
+    """Move every expert matrix to one EGTP peer, restore momentum, and resume training."""
+    from megatron.core import dist_checkpointing
+    from megatron.core.utils import unwrap_model
+    from tests.unit_tests.dist_checkpointing import TempNamedDir
+    from tests.unit_tests.generalized_tensor_parallel.gtp_owner_test_utils import (
+        _case_kwargs,
+        _cleanup,
+        _expert_state,
+        _OwnerHarness,
+    )
+    from tests.unit_tests.test_utilities import Utils
+
+    if Utils.world_size != 4:
+        pytest.skip('requires four ranks')
+    _requires_mxfp8()
+    monkeypatch.setenv('NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE', '1')
+    Utils.initialize_distributed()
+    with TempNamedDir(tmp_path_dist_ckpt / 'gtp_changed_owner', sync=True) as checkpoint:
+        harness = _OwnerHarness()
+        harness.setup_method(None)
+        harness.seq_length, harness.micro_batch_size = 128, 1
+        try:
+            harness._run_test_helper(1, 'mxfp8', num_steps=2, **_case_kwargs('whole_matrix'))
+            saved = _expert_state(harness)
+            model_state = unwrap_model(harness.model).sharded_state_dict()
+            state = {
+                'model': model_state,
+                'optimizer': harness.optimizer.sharded_state_dict(model_state),
+            }
+            dist_checkpointing.save(state, checkpoint)
+            local_map = {
+                p.gtp_matrix_id: torch.distributed.get_process_group_ranks(p.group)[-1]
+                for p in harness.model.parameters()
+                if hasattr(p, 'gtp_matrix_id')
+            }
+            maps = [None] * Utils.world_size
+            torch.distributed.all_gather_object(maps, local_map)
+            owner_map = {key: value for mapping in maps for key, value in mapping.items()}
+            harness.run_train_steps(harness.args, [harness.model], harness.optimizer, num_steps=1)
+            expected = _expert_state(harness)
+            del state, model_state
+        finally:
+            _cleanup(harness)
+
+        harness = _OwnerHarness()
+        harness.setup_method(None)
+        harness.seq_length, harness.micro_batch_size = 128, 1
+        try:
+            harness._run_test_helper(
+                1,
+                'mxfp8',
+                num_steps=0,
+                **_case_kwargs('whole_matrix'),
+                gtp_whole_matrix_owners=owner_map,
+            )
+            model_state = unwrap_model(harness.model).sharded_state_dict()
+            state = dist_checkpointing.load(
+                {
+                    'model': model_state,
+                    'optimizer': harness.optimizer.sharded_state_dict(model_state, is_loading=True),
+                },
+                checkpoint,
+            )
+            print(f'Rank {Utils.rank}: checkpoint tensors loaded', flush=True)
+            with gtp_native_fp8_load_context(harness.model):
+                harness.model.load_state_dict(state['model'], strict=True)
+            print(f'Rank {Utils.rank}: model loaded', flush=True)
+            harness.optimizer.load_state_dict(state['optimizer'])
+            print(f'Rank {Utils.rank}: optimizer loaded', flush=True)
+            harness.optimizer.quantize_and_sync_model_params_from_main_params()
+            print(f'Rank {Utils.rank}: model requantized', flush=True)
+            restored = _expert_state(harness)
+            assert saved.keys() == restored.keys()
+            for name in saved:
+                torch.testing.assert_close(saved[name], restored[name], rtol=0, atol=0, msg=name)
+            harness.run_train_steps(harness.args, [harness.model], harness.optimizer, num_steps=1)
+            actual = _expert_state(harness)
+            for name in expected:
+                torch.testing.assert_close(
+                    expected[name], actual[name], rtol=2e-3, atol=2e-5, msg=name
+                )
+        finally:
+            _cleanup(harness)

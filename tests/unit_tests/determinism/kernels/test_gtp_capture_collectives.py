@@ -4,9 +4,14 @@
 
 import pytest
 import torch
+import transformer_engine_torch as tex
+from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+from megatron.core.tensor_parallel.gtp_whole_matrix import broadcast_weights, reduce_gradients
+from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
+    _requires_mxfp8,
     _torchrun_dist_init,
     reset_gtp_globals,
 )
@@ -165,3 +170,95 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
     finally:
         torch.cuda.synchronize()
         graph.reset()
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize('async_op', [False, True])
+@pytest.mark.parametrize('grad_dtype', [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize('per_token_loss', [False, True])
+@pytest.mark.parametrize('balanced', [False, True])
+def test_owner_collectives_replay_bit_exact(
+    monkeypatch, async_op, grad_dtype, per_token_loss, balanced
+):
+    _requires_mxfp8()
+    group = torch.distributed.group.WORLD
+    if group.size() < 2:
+        pytest.skip('requires at least two ranks')
+    monkeypatch.setattr(gtp.GTP_CONFIG, 'calculate_per_token_loss', per_token_loss)
+    shape = (128, 256)
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    weights = []
+    count = group.size() if balanced else min(2, group.size() - 1)
+    for index in range(count):
+        owner = group.rank() == index
+        if owner:
+            values = torch.arange(128 * 256, device='cuda', dtype=torch.float32).reshape(shape)
+            value = quantizer((values / 32768 + index).to(torch.bfloat16))
+        else:
+            value = quantizer.make_empty((0, shape[1]), dtype=torch.bfloat16, device='cuda')
+        param = gtp._gtp_reclass_native_fp8_shard(torch.nn.Parameter(value))
+        param.gtp_storage_placement = 'whole_matrix'
+        param.gtp_owner_rank = index
+        param.gtp_is_owner = owner
+        param.gtp_matrix_shape = shape
+        param._gtp_gradient_scale = 0.5
+        param.main_grad = torch.zeros(param.shape, device='cuda', dtype=torch.float32)
+        gtp._gtp_attach_attrs(param, group, is_grouped=True, expert_idx=index)
+        weights.append(param)
+    weights[0].weight_list = weights
+
+    # Oracle payloads come directly from the source representation, including its scales.
+    expected = {}
+    for index, param in enumerate(weights):
+        full = quantizer.make_empty(shape, dtype=torch.bfloat16, device='cuda')
+        for key in ('rowwise_data', 'rowwise_scale_inv', 'columnwise_data', 'columnwise_scale_inv'):
+            tensor = full.get_metadata()[key]
+            if param.gtp_is_owner:
+                tensor.copy_(param.get_metadata()[key])
+            torch.distributed.broadcast(tensor, src=param.gtp_owner_rank, group=group)
+            expected[f'{index}.{key}'] = tensor.clone()
+
+    def replay():
+        result = {}
+        for fwd, direction in ((True, 'rowwise'), (False, 'columnwise')):
+            outputs = [
+                quantizer.make_empty(shape, dtype=torch.bfloat16, device='cuda') for _ in weights
+            ]
+            outputs, work = broadcast_weights(weights, outputs, fwd=fwd, async_op=async_op)
+            work.wait()
+            for index, output in enumerate(outputs):
+                for suffix in ('data', 'scale_inv'):
+                    key = f'{direction}_{suffix}'
+                    tensor = output.get_metadata()[key]
+                    torch.testing.assert_close(tensor, expected[f'{index}.{key}'], rtol=0, atol=0)
+                    result[f'{index}.{key}'] = tensor.clone()
+        base = torch.arange(shape[0] * shape[1], device='cuda').reshape(shape).float() / 1024
+
+        def contribution(rank, index):
+            return torch.cos(base + rank + index).to(grad_dtype)
+
+        grads = [contribution(group.rank(), index) for index in range(len(weights))]
+        outputs, work, _ = reduce_gradients(weights[0], grads, async_op)
+        if work is not None:
+            work.wait()
+        for index, (param, output) in enumerate(zip(weights, outputs)):
+            if param.gtp_is_owner:
+                # Independent higher-precision sum tolerates FP32 collective ordering,
+                # including cancellation, while detecting missing/scaled contributions.
+                reference = (
+                    torch.stack(
+                        [contribution(rank, index).double() for rank in range(group.size())]
+                    ).sum(0)
+                    * 0.5
+                )
+                if not per_token_loss:
+                    reference /= group.size()
+                torch.testing.assert_close(output.double(), reference, rtol=5e-7, atol=1e-7)
+            else:
+                assert output.numel() == 0
+            result[f'{index}.gradient'] = output.clone()
+        return result
+
+    assert_replays_bit_exact(
+        replay, (), backward=False, contention=True, what='GTP owner transport'
+    )

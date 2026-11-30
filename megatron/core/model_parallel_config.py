@@ -233,6 +233,12 @@ class ModelParallelConfig:
        expert GTP.
     """
 
+    expert_gtp_storage_placement: str = "row_shard"
+    """Routed expert storage: row_shard or experimental MXFP8 whole_matrix ownership."""
+
+    gtp_whole_matrix_owners: Optional[dict[str, int]] = None
+    """Optional logical module.weightN -> global owner rank overrides, for reproducible layouts."""
+
     ###################
     # Initialization
     ###################
@@ -595,6 +601,8 @@ class ModelParallelConfig:
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
         details.
         """
+        if self.expert_gtp_storage_placement not in ("row_shard", "whole_matrix"):
+            raise ValueError("expert_gtp_storage_placement must be row_shard or whole_matrix")
         if self.dynamic_context_parallel:
             if self.sequence_packing_scheduler is None:
                 self.sequence_packing_scheduler = 'default_dynamic_cp'

@@ -1450,3 +1450,44 @@ def test_te_row_parallel_linear_batch_invariant_replays(tp, shards, sequence_par
                     )
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.usefixtures('run_config')
+@pytest.mark.parametrize('hidden,expert_ffn', [(256, 256), (384, 1280)])
+def test_whole_matrix_lm_loss(hidden, expert_ffn):
+    """Native owner TE views preserve training, including rectangular padded row shards."""
+    from tests.unit_tests.generalized_tensor_parallel.gtp_owner_test_utils import (
+        _case_kwargs,
+        _cleanup,
+        _expert_state,
+        _OwnerHarness,
+    )
+    from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import _requires_mxfp8
+
+    if Utils.world_size != 4:
+        pytest.skip('requires four ranks')
+    _requires_mxfp8()
+    losses = []
+    states = []
+    norms = []
+    for placement in ('row_shard', 'whole_matrix'):
+        harness = _OwnerHarness()
+        harness.setup_method(None)
+        harness.seq_length = 128
+        harness.micro_batch_size = 1
+        kwargs = _case_kwargs(placement)
+        kwargs.update(
+            hidden_size=hidden, ffn_hidden_size=expert_ffn, moe_ffn_hidden_size=expert_ffn
+        )
+        try:
+            losses.append(harness._run_test_helper(1, 'mxfp8', num_steps=4, **kwargs))
+            print(f'{placement} LM losses: {losses[-1].tolist()}', flush=True)
+            states.append(_expert_state(harness))
+            norms.append(torch.tensor(harness.step_norms))
+        finally:
+            _cleanup(harness)
+    torch.testing.assert_close(losses[0], losses[1], rtol=2e-4, atol=2e-4)
+    torch.testing.assert_close(norms[0], norms[1], rtol=2e-4, atol=2e-4)
+    assert states[0].keys() == states[1].keys()
+    for name in states[0]:
+        torch.testing.assert_close(states[0][name], states[1][name], rtol=2e-3, atol=2e-5, msg=name)
