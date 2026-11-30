@@ -11,6 +11,7 @@ include-package-data = true
 include = [
     "megatron.core",
     "megatron.core.*",
+    "megatron.temporal_data",
     "megatron.training",
     "megatron.training.*",
     "megatron.bridge",
