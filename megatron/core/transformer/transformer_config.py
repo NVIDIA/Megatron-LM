@@ -1456,7 +1456,8 @@ class TransformerConfig(ModelParallelConfig):
     moe_capacity_overflow_max_recoveries: int = 8
     """Number of overflows ``moe_capacity_overflow_recovery`` handles in one run. The next
     overflow after that ends the job as it does without recovery, so a load that never fits
-    cannot keep the run recapturing."""
+    cannot keep the run recapturing. 0 removes the limit: for a long run whose factor is held at
+    ``moe_expert_rank_capacity_max_factor`` and that is expected to exceed it now and then."""
 
     moe_pad_expert_input_to_capacity: bool = False
     """moe_pad_expert_input_to_capacity (bool): If True, pads the input for each expert to match
@@ -4829,9 +4830,9 @@ class TransformerConfig(ModelParallelConfig):
                     "moe_capacity_overflow_recovery supports the 'hybridep' flex dispatcher "
                     "backend only."
                 )
-            if self.moe_capacity_overflow_max_recoveries < 1:
+            if self.moe_capacity_overflow_max_recoveries < 0:
                 raise ValueError(
-                    "moe_capacity_overflow_max_recoveries must be at least 1, got "
+                    "moe_capacity_overflow_max_recoveries must be 0 (no limit) or positive, got "
                     f"{self.moe_capacity_overflow_max_recoveries}."
                 )
         if (

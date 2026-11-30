@@ -37,9 +37,13 @@ capture is recovered from instead:
 4. the paged stash records its schedule and sizes again, and the graphs are captured again after
    `--cuda-graph-warmup-steps` eager steps.
 
+If one of those eager steps overflows again, the factor is raised again and the eager steps start
+over, so no capture is spent on a budget that has just overflowed.
+
 Each recovery costs the rerun, the eager steps and one graph capture.
 `--moe-capacity-overflow-max-recoveries` (default 8) bounds how many a run may take; the next
-overflow after that ends the job as described above. Use the option when the load can exceed the
+overflow after that ends the job as described above. 0 removes the limit, for a long run whose
+factor is held at the ceiling and that is expected to exceed it now and then. Use the option when the load can exceed the
 budget now and then, for example while the router is still settling. A budget that is too small
 for the steady load is better fixed by raising the factor.
 

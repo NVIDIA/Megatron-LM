@@ -1413,11 +1413,10 @@ class PagedStashRunner:
         Every input is the same on all ranks (config, wiring, a counter advanced only on reduced
         overflow counts), so all ranks take the same branch.
         """
-        return (
-            self.config.moe_capacity_overflow_recovery
-            and self._te_graph_reset is not None
-            and self._overflow_recoveries < self.config.moe_capacity_overflow_max_recoveries
-        )
+        if not self.config.moe_capacity_overflow_recovery or self._te_graph_reset is None:
+            return False
+        limit = self.config.moe_capacity_overflow_max_recoveries  # 0: no limit
+        return limit == 0 or self._overflow_recoveries < limit
 
     def _begin_overflow_recovery(self, overbudget_ranks: int) -> None:
         """Tear the captured TE graphs down so the overflowed step can be rerun eagerly."""
@@ -1428,13 +1427,19 @@ class PagedStashRunner:
         self._te_graph_reset()
         self._te_graph_capture_finished = False
         self._steps_until_recapture = None
+        limit = self.config.moe_capacity_overflow_max_recoveries
         log_single_rank(
             logger,
             logging.WARNING,
             "Paged stash: overflow after TE CUDA graph capture; deleted the graphs to rerun the "
-            f"step without the static budget (recovery {self._overflow_recoveries} of "
-            f"{self.config.moe_capacity_overflow_max_recoveries}).",
+            f"step without the static budget (recovery {self._overflow_recoveries}"
+            + (f" of {limit})." if limit else ")."),
         )
+
+    def _note_overflow_before_recapture(self, overbudget_ranks: int) -> None:
+        """Keep what an overflow reported during the eager steps that precede the next capture."""
+        self._recovery_over_budget = overbudget_ranks > 0
+        self._recovery_required_factor = self._required_capacity_factor
 
     def _grown_capacity_factor(self) -> float:
         """The capacity factor to continue with after an over-budget step."""
@@ -1451,19 +1456,47 @@ class PagedStashRunner:
             target = min(target, float(max_factor))
         return target
 
+    def _set_capacity_factor(self, factor: float) -> None:
+        """Set ``moe_expert_rank_capacity_factor`` on every config and dispatcher that reads it."""
+        for c in self._configs_to_sync_moe_paged_stash:
+            if getattr(c, 'moe_expert_rank_capacity_factor', None) is not None:
+                c.moe_expert_rank_capacity_factor = factor
+        for mlp in self.moe_layers:
+            dispatcher = mlp.token_dispatcher
+            dispatcher.config.moe_expert_rank_capacity_factor = factor
+            if hasattr(dispatcher._comm_manager, 'moe_expert_rank_capacity_factor'):
+                dispatcher._comm_manager.moe_expert_rank_capacity_factor = factor
+
+    def _regrow_before_recapture(self) -> None:
+        """An eager step before the next capture overflowed again: raise the factor now.
+
+        Capturing at a budget that has just overflowed would be thrown away at the next step.
+        If the factor can still rise, it is raised and the eager steps start over, without using
+        up a recovery (no graphs were deleted). At the ceiling nothing changes: the capture goes
+        ahead, and a later overflow counts as a recovery.
+        """
+        current = float(self.config.moe_expert_rank_capacity_factor)
+        factor = self._grown_capacity_factor() if self._recovery_over_budget else current
+        if factor <= current:
+            return
+        self._set_capacity_factor(factor)
+        if self.config.moe_paged_stash:
+            self.stash_manager.restart_capture()
+        self._steps_until_recapture = self.config.cuda_graph_warmup_steps
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            "Paged stash: overflow again before the TE CUDA graphs were captured; "
+            f"moe_expert_rank_capacity_factor {current:g} -> {factor:g}. The graphs are captured "
+            f"after {self._steps_until_recapture} more eager step(s).",
+        )
+
     def _finish_overflow_recovery(self) -> None:
         """After the rerun: raise the capacity factor and schedule the next graph capture."""
         current = float(self.config.moe_expert_rank_capacity_factor)
         factor = self._grown_capacity_factor() if self._recovery_over_budget else current
         if factor != current:
-            for c in self._configs_to_sync_moe_paged_stash:
-                if getattr(c, 'moe_expert_rank_capacity_factor', None) is not None:
-                    c.moe_expert_rank_capacity_factor = factor
-            for mlp in self.moe_layers:
-                dispatcher = mlp.token_dispatcher
-                dispatcher.config.moe_expert_rank_capacity_factor = factor
-                if hasattr(dispatcher._comm_manager, 'moe_expert_rank_capacity_factor'):
-                    dispatcher._comm_manager.moe_expert_rank_capacity_factor = factor
+            self._set_capacity_factor(factor)
         # The stash sizes on record belong to the old budget (or were too small): record again.
         if self.config.moe_paged_stash:
             self.stash_manager.restart_capture()
@@ -1780,6 +1813,7 @@ class PagedStashRunner:
         self._recapture_te_graphs_if_due(training, num_microbatches)
         self._validate_te_whole_moe_graph_runtime(training, num_microbatches)
         recovering = False
+        overflowed_before_recapture = False
         saved_moe_paged_stash_values = [
             (config, config.moe_paged_stash) for config in self._configs_to_sync_moe_paged_stash
         ]
@@ -1827,6 +1861,8 @@ class PagedStashRunner:
                     config.moe_paged_stash = value
                 if recovering:
                     self._finish_overflow_recovery()
+                elif overflowed_before_recapture:
+                    self._regrow_before_recapture()
                 break
 
             # Overflow or over-budget: prepare_for_rerun clears capacity factor and paged stash.
@@ -1869,5 +1905,8 @@ class PagedStashRunner:
                 # raised. The graphs go first, then the usual rerun without the static budget.
                 recovering = True
                 self._begin_overflow_recovery(overbudget_ranks)
+            elif training and self._steps_until_recapture is not None:
+                overflowed_before_recapture = True
+                self._note_overflow_before_recapture(overbudget_ranks)
             self.prepare_for_rerun(is_training=training)
         return result

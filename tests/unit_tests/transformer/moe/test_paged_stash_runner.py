@@ -548,3 +548,75 @@ def test_rerun_reports_grown_receive_capacity_only_when_a_backend_grew(monkeypat
     runner, _ = _rerun_runner(monkeypatch, grows=True)
     runner.prepare_for_rerun(is_training=False)
     assert "NCCL EP: grew the receive capacity to 4096" in caplog.text
+
+
+def test_overflow_before_recapture_raises_the_factor_without_using_a_recovery(monkeypatch):
+    """A HybridEP build that only signals the overflow: the eager step after the recovery
+    overflows again. The factor rises again and the eager steps start over; no capture is spent
+    on the budget that overflowed, and no second recovery is used."""
+    config = _recovery_config()
+    clean = (0, 0, None)
+    runner, step, events, moe = _recovery_runner(
+        monkeypatch, config, [(0, 2, None), clean, (0, 1, None), clean, clean, clean, clean]
+    )
+
+    step()  # recovery: 1.5 -> 1.88 (one blind step)
+    assert config.moe_expert_rank_capacity_factor == pytest.approx(1.88)
+    assert runner._overflow_recoveries == 1
+
+    del events[:]
+    step()  # first eager step overflows again: 1.88 -> 2.35, eager steps start over
+    assert config.moe_expert_rank_capacity_factor == pytest.approx(2.35)
+    assert moe.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor == pytest.approx(2.35)
+    assert runner._overflow_recoveries == 1
+    assert runner._steps_until_recapture == 2
+    assert "delete_graphs" not in events and "capture" not in events
+    assert events[-1] == "restart_stash_capture"
+
+    del events[:]
+    step()
+    step()
+    assert "capture" not in events
+    del events[:]
+    step()
+    assert events[0] == "capture"
+    assert runner._te_graph_capture_finished
+
+
+def test_overflow_before_recapture_at_the_ceiling_changes_nothing(monkeypatch):
+    config = _recovery_config(moe_expert_rank_capacity_max_factor=1.5)
+    clean = (0, 0, None)
+    runner, step, events, _ = _recovery_runner(
+        monkeypatch, config, [(0, 1, 2.4), clean, (0, 1, 2.4), clean, clean, clean]
+    )
+
+    step()  # recovery; the factor is already at the ceiling
+    step()  # eager step overflows: rerun as before capture, countdown continues
+    assert config.moe_expert_rank_capacity_factor == 1.5
+    assert runner._steps_until_recapture == 1
+
+    del events[:]
+    step()
+    assert "capture" not in events
+    del events[:]
+    step()
+    assert events[0] == "capture"
+
+
+def test_overflow_recovery_without_a_limit(monkeypatch):
+    """moe_capacity_overflow_max_recoveries = 0: every overflow after capture is recovered."""
+    config = _recovery_config(
+        moe_capacity_overflow_max_recoveries=0,
+        moe_expert_rank_capacity_max_factor=1.5,
+        cuda_graph_warmup_steps=0,
+    )
+    clean = (0, 0, None)
+    script = []
+    for _ in range(12):
+        script += [(0, 1, 2.4), clean, clean]  # overflow + rerun, then the step that recaptures
+    runner, step, events, _ = _recovery_runner(monkeypatch, config, script)
+
+    for _ in range(24):
+        step()
+    assert runner._overflow_recoveries == 12
+    assert config.moe_expert_rank_capacity_factor == 1.5
