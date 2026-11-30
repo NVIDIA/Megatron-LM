@@ -375,9 +375,11 @@ Requirements and limits:
 - All layers must share one EP topology. Local token counts must be equal across EP ranks and
   remain fixed after each layer's first forward.
 - Use per-expert parameters with grouped-tensor GEMM, fused gradient accumulation, FP32 router
-  probabilities, and BF16 or native MXFP8 weights. The op fuser is optional. MXFP8 additionally
+  probabilities, and BF16, native MXFP8, or native NVFP4 weights. The op fuser is optional. MXFP8 additionally
   requires `--fp8-param --fp8-param-gather --reuse-grad-buf-for-mxfp8-param-ag` with the
-  `mxfp8` recipe and `e4m3` format.
+  `mxfp8` recipe and `e4m3` format. For NVFP4, use `--fp4-format e2m1 --fp4-recipe nvfp4
+  --fp4-param-gather --moe-router-padding-for-quantization`. Both FCs share a single push
+  of packed values, block scales, and per-expert amax.
 - Use regular DDP or the distributed optimizer with eagerly allocated expert `main_grad` buffers.
   Megatron-FSDP v1/v2 and lazy gradient allocation are unsupported. Expert GTP is supported.
 - Leave `moe_expert_rank_capacity_factor` unset and disable `moe_paged_stash`. MoonEP selects

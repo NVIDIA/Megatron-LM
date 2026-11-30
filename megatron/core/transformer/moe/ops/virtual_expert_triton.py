@@ -701,12 +701,15 @@ def _virtual_expert_weight_push_kernel(
     fc2_bases,
     fc1_scale_bases,
     fc2_scale_bases,
+    fc1_amax_bases,
+    fc2_amax_bases,
     peer_bases,
     signal_bases,
     plan,
     grid_barrier,
     dummy_signal,
     rank,
+    NVFP4: tl.constexpr,
     FC1_BYTES: tl.constexpr,
     FC2_BYTES: tl.constexpr,
     FC1_SCALE_BYTES: tl.constexpr,
@@ -756,6 +759,21 @@ def _virtual_expert_weight_push_kernel(
                 NUM_LOCAL_EXPERTS, NUM_SMS,
             )
             # fmt: on
+    if NVFP4:
+        # One scalar per destination slot. Use regular stores, below TMA granularity.
+        valid = mine & (entry % NUM_SMS == block)
+        dest = entry // NUM_LOCAL_EXPERTS
+        slot = entry % NUM_LOCAL_EXPERTS
+        peer = tl.load(peer_bases.to(tl.pointer_type(tl.int64)) + dest, mask=valid, other=0)
+        offset = FC2_SCALE_ARENA + NUM_LOCAL_EXPERTS * FC2_SCALE_BYTES
+        for fc in tl.static_range(2):
+            src = tl.load((fc1_amax_bases, fc2_amax_bases)[fc] + owner_expert, mask=valid, other=0)
+            value = tl.load(src.to(tl.pointer_type(tl.float32)), mask=valid, other=0)
+            tl.store(
+                (peer + offset).to(tl.pointer_type(tl.float32)) + fc * NUM_LOCAL_EXPERTS + slot,
+                value,
+                mask=valid,
+            )
     _cross_rank_barrier(signal_bases, grid_barrier, dummy_signal, rank, WORLD, NUM_SMS)
 
 
@@ -943,32 +961,29 @@ def launch_virtual_expert_weight_prefetch(
     sources: tuple[torch.Tensor, torch.Tensor],
     experts_to_copy: torch.Tensor,
     scale_sources: tuple[torch.Tensor, torch.Tensor] | None = None,
+    amax_sources: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
-    """Push BF16 or native MXFP8 owner weights into destination virtual slots.
-
-    ``workspace`` is the host's transport workspace: ``weight_arena`` with its symmetric-memory
-    ``weight_handle`` and ``weight_grid_barrier``, plus ``rank``, ``world_size``,
-    ``num_local_experts``, ``member_numels`` and ``num_sms``. ``sources`` and ``scale_sources``
-    are ``int64`` pointer tables with one FC1 or FC2 member base per local expert. A ``uint8``
-    arena selects the MXFP8 layout and requires the matching orientation's scale tables.
+    """Push both FCs in one rendezvous. Quantized weights carry orientation-specific
+    block scales and NVFP4 additionally carries one FP32 amax per expert and FC.
     """
     world_size, num_local_experts = workspace.world_size, workspace.num_local_experts
     member_numels, num_sms = workspace.member_numels, workspace.num_sms
     arena = workspace.weight_arena
-    mxfp8 = arena.dtype == torch.uint8
-    if arena.dtype not in (torch.uint8, torch.bfloat16) or mxfp8 != (scale_sources is not None):
-        raise ValueError(
-            "Virtual-expert weight arena must be uint8 (MXFP8, with scale tables) or bfloat16 "
-            f"(without), got {arena.dtype}."
-        )
+    quantized = scale_sources is not None
+    if arena.dtype != (torch.uint8 if quantized else torch.bfloat16) or (
+        amax_sources is not None and not quantized
+    ):
+        raise ValueError("Weight arena dtype and quantization metadata disagree.")
     tables = [
         _check_table(table, torch.int64, (num_local_experts,), "pointer tables")
-        for table in (*sources, *(scale_sources or sources))
+        for table in (*sources, *(scale_sources or sources), *(amax_sources or sources))
     ]
-    # MXFP8 members are one byte per element plus one E8M0 scale byte per 32 elements in
-    # either orientation, so the arena layout depends only on the member shapes.
-    member_bytes = tuple(numel if mxfp8 else 2 * numel for numel in member_numels)
-    scale_bytes = tuple(numel // 32 for numel in member_numels) if mxfp8 else (0, 0)
+    if amax_sources is not None:
+        member_bytes = tuple(n // 2 for n in member_numels)
+        scale_bytes = tuple(n // 16 for n in member_numels)
+    else:
+        member_bytes = tuple(n * arena.element_size() for n in member_numels)
+        scale_bytes = tuple(n // 32 for n in member_numels) if quantized else (0, 0)
     _launch_with_descriptor_allocator(
         _virtual_expert_weight_push_kernel[(num_sms,)],
         *tables,
@@ -978,12 +993,13 @@ def launch_virtual_expert_weight_prefetch(
         workspace.weight_grid_barrier,
         _barrier_scratch(arena.device.index),
         workspace.rank,
+        NVFP4=amax_sources is not None,
         FC1_BYTES=member_bytes[0],
         FC2_BYTES=member_bytes[1],
         FC1_SCALE_BYTES=scale_bytes[0],
         FC2_SCALE_BYTES=scale_bytes[1],
         TILE_BYTES=_transport_tile(_MAX_TILE_BYTES, *member_bytes),
-        SCALE_TILE_BYTES=(_transport_tile(_MAX_SCALE_TILE_BYTES, *scale_bytes) if mxfp8 else 0),
+        SCALE_TILE_BYTES=(_transport_tile(_MAX_SCALE_TILE_BYTES, *scale_bytes) if quantized else 0),
         NUM_LOCAL_EXPERTS=num_local_experts,
         WORLD=world_size,
         NUM_SMS=num_sms,

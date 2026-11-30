@@ -2919,7 +2919,6 @@ class TransformerConfig(ModelParallelConfig):
                 "moe_token_dispatcher_type": "flex",
                 "bf16": True,
                 "params_dtype": torch.bfloat16,
-                "fp4": None,
                 "add_bias_linear": False,
                 "moe_grouped_gemm": True,
                 "moe_single_grouped_weight": False,
@@ -2979,14 +2978,16 @@ class TransformerConfig(ModelParallelConfig):
                 "moe_latent_size (or hidden_size) divisible by 128",
             )
             require(self.moe_ffn_hidden_size % 128 == 0, "moe_ffn_hidden_size divisible by 128")
+            nvfp4 = self.fp4 == "e2m1" and self.fp4_recipe == Fp4Recipe.nvfp4 and self.fp4_param
+            require(not self.fp4 or nvfp4, "native NVFP4 parameters for FP4 compute")
             mxfp8 = self.fp8 == "e4m3" and self.fp8_recipe == Fp8Recipe.mxfp8 and self.fp8_param
             require(
                 not self.fp8 or mxfp8,
                 "fp8=None for BF16, or fp8='e4m3' with fp8_recipe='mxfp8' " "and fp8_param=True",
             )
             require(
-                not self.moe_router_padding_for_quantization or mxfp8,
-                "moe_router_padding_for_quantization=False unless using native MXFP8",
+                not self.moe_router_padding_for_quantization or mxfp8 or nvfp4,
+                "moe_router_padding_for_quantization=False unless using native MXFP8 or NVFP4",
             )
             require(
                 self.moe_flex_dispatcher_num_sms is None or self.moe_flex_dispatcher_num_sms > 0,

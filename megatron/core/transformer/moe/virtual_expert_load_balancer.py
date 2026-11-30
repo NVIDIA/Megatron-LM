@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 import torch
 import torch.distributed as dist
 
+from megatron.core.fp4_utils import is_nvfp4tensor
 from megatron.core.fp8_utils import is_mxfp8tensor
 from megatron.core.transformer.moe.moe_utils import get_align_size_for_quantization
 
@@ -52,7 +53,7 @@ class WeightDirection(Enum):
     BACKWARD = "backward"
 
 
-_MXFP8_COMPONENTS = (
+_BLOCK_SCALED_COMPONENTS = (
     "_rowwise_data",
     "_rowwise_scale_inv",
     "_columnwise_data",
@@ -117,7 +118,7 @@ class _VirtualExpertConfig:
     ep_size: int
     num_local_experts: int
     member_shapes: tuple  # (out_features, in_features) of FC1 and FC2
-    mxfp8: bool
+    weight_bits: Literal[4, 8, 16]
     grad_dtype: torch.dtype
     num_sms: int
     gtp: tuple[bool, ...] = (False, False)
@@ -143,26 +144,27 @@ class _VirtualExpertStorage:
     def _allocate(self, group, config: _VirtualExpertConfig, templates) -> None:
         import torch.distributed._symmetric_memory as symm_mem
 
-        device, count, mxfp8 = config.device, config.num_local_experts, config.mxfp8
+        device, count, bits = config.device, config.num_local_experts, config.weight_bits
         # What the kernels read.
         self.rank = dist.get_rank(group=group)
         self.world_size = config.ep_size
         self.num_local_experts = count
         self.member_numels = tuple(math.prod(shape) for shape in config.member_shapes)
         self.num_sms = config.num_sms
-        # One E8M0 scale byte per 32 MXFP8 weight bytes, unpadded (the config requires 128-aligned
-        # FC layers so TE's padded scale layout has this exact size).
-        scale_numels = tuple(numel // 32 if mxfp8 else 0 for numel in self.member_numels)
-        self._weight_sections = [
-            count * n for pair in zip(self.member_numels, scale_numels) for n in pair
-        ]
+        # Quantized data is packed into bytes. MXFP8 and NVFP4 carry one block
+        # scale per 32 and 16 logical elements respectively, in either orientation.
+        data_numels = tuple(n // 2 if bits == 4 else n for n in self.member_numels)
+        scale_numels = tuple(n // (4 * bits) if bits < 16 else 0 for n in self.member_numels)
+        self._weight_sections = [count * n for pair in zip(data_numels, scale_numels) for n in pair]
+        if config.weight_bits == 4:
+            self._weight_sections.extend([count * 4] * 2)  # FP32 amax per FC and slot
         self._grad_sections = [count * numel for numel in self.member_numels]
         try:
             if symm_mem.get_backend(device) != "NCCL":
                 symm_mem.set_backend("NCCL")
             self.weight_arena = symm_mem.empty(
                 sum(self._weight_sections),
-                dtype=torch.uint8 if mxfp8 else torch.bfloat16,
+                dtype=torch.uint8 if bits < 16 else torch.bfloat16,
                 device=device,
             )
             self.weight_handle = symm_mem.rendezvous(self.weight_arena, group)
@@ -194,29 +196,6 @@ class _VirtualExpertStorage:
         )
 
     @staticmethod
-    def _wrap_mxfp8(template, shape, views, device) -> tuple[torch.Tensor, ...]:
-        """Wrap ``(rowwise, rowwise_scale, columnwise, columnwise_scale)`` views as MXFP8 tensors
-        with ``template``'s quantization metadata."""
-        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor
-
-        return tuple(
-            MXFP8Tensor(
-                shape=shape,
-                dtype=template.dtype,
-                rowwise_data=rowwise,
-                rowwise_scale_inv=rowwise_scale,
-                columnwise_data=columnwise,
-                columnwise_scale_inv=columnwise_scale,
-                fp8_dtype=template._fp8_dtype,
-                quantizer=template._quantizer,
-                with_gemm_swizzled_scales=template._with_gemm_swizzled_scales,
-                requires_grad=False,
-                device=device,
-            )
-            for rowwise, rowwise_scale, columnwise, columnwise_scale in views
-        )
-
-    @staticmethod
     def _runtime_parameter(
         weight: torch.Tensor, main_grad: torch.Tensor, *, overwrite: bool = True
     ) -> torch.nn.Parameter:
@@ -230,31 +209,38 @@ class _VirtualExpertStorage:
         return parameter
 
     def _slot_parameters(self, fc_layer: int, template) -> tuple[torch.nn.Parameter, ...]:
-        """One runtime parameter per slot of ``fc_layer`` over its arena sections (MXFP8-wrapped
-        with ``template``'s quantization metadata), its ``main_grad`` the matching gradient slot.
-        """
+        """Wrap each slot’s weight and gradient views with the native quantization metadata."""
         count, shape = self.num_local_experts, self.config.member_shapes[fc_layer]
         weights = self.weight_arena.split(self._weight_sections)
-        data = weights[2 * fc_layer].view(count, *shape)
         grads = self.grad_arena.split(self._grad_sections)[fc_layer].view(count, *shape)
-        if not self.config.mxfp8:
-            return tuple(self._runtime_parameter(w, g) for w, g in zip(data, grads))
-        scales = weights[2 * fc_layer + 1].view(count, -1)
-        if _is_gtp(template):
-            rowwise, columnwise = _GTPTEWeightBridge._gtp_scale_shapes(template, shape)
-        else:
-            rowwise, columnwise = (
-                template._rowwise_scale_inv.shape,
-                template._columnwise_scale_inv.shape,
-            )
-        views = tuple(
-            (data[i], scales[i].view(rowwise), data[i], scales[i].view(columnwise))
-            for i in range(count)
+        data, scales = (
+            section.view(count, -1) for section in weights[2 * fc_layer : 2 * fc_layer + 2]
         )
-        # set_() empties the components at teardown but would leave a view's arena _base alive.
-        views = tuple(tuple(view.detach() for view in slot) for slot in views)
-        weights = self._wrap_mxfp8(template, shape, views, data.device)
-        return tuple(self._runtime_parameter(w, g) for w, g in zip(weights, grads))
+        if self.config.weight_bits == 16:
+            return tuple(self._runtime_parameter(w.view(shape), g) for w, g in zip(data, grads))
+
+        from transformer_engine.pytorch.tensor import MXFP8Tensor, NVFP4Tensor
+
+        nvfp4 = self.config.weight_bits == 4
+        wrapper = NVFP4Tensor if nvfp4 else MXFP8Tensor
+        quantizer = template._gtp_gather_quantizer if _is_gtp(template) else template._quantizer
+        rows, cols = shape
+        slots = []
+        for i, grad in enumerate(grads):
+            metadata = template.get_metadata()
+            for columnwise, name in enumerate(("rowwise", "columnwise")):
+                data_shape = shape
+                if nvfp4:
+                    data_shape = (cols, rows // 2) if columnwise else (rows, cols // 2)
+                    metadata["amax_" + name] = (
+                        weights[4 + fc_layer].view(torch.float32)[i : i + 1].detach()
+                    )
+                scale_shape = quantizer.get_scale_shape(shape, columnwise=bool(columnwise))
+                metadata[name + "_data"] = data[i].view(data_shape).detach()
+                metadata[name + "_scale_inv"] = scales[i].view(scale_shape).detach()
+            weight = wrapper(shape=shape, dtype=template.dtype, device=template.device, **metadata)
+            slots.append(self._runtime_parameter(weight, grad))
+        return tuple(slots)
 
     def clear_accumulating_grads(self) -> None:
         """Zero non-GTP virtual-expert gradient slots after their reduction is complete.
@@ -284,8 +270,11 @@ class _VirtualExpertStorage:
             for slots in self.slot_weights:
                 for slot in slots:
                     slot.main_grad = None
-                    if self.config.mxfp8:
-                        for name in _MXFP8_COMPONENTS:
+                    if self.config.weight_bits < 16:
+                        names = _BLOCK_SCALED_COMPONENTS
+                        if self.config.weight_bits == 4:
+                            names += ("_amax_rowwise", "_amax_columnwise")
+                        for name in names:
                             getattr(slot, name).set_()
                     else:
                         slot.set_()
@@ -296,13 +285,12 @@ class _VirtualExpertStorage:
 class _PointerTable(NamedTuple):
     """Device addresses for a kernel and their host snapshot for stability checks."""
 
-    tensor: torch.Tensor
     pointers: list[list[int]]
     row_views: tuple[torch.Tensor, ...]
 
 
 class _GTPTEWeightBridge:
-    """TE DistributedWeight protocol bound to BF16/MXFP8 runtime parameters.
+    """TE DistributedWeight protocol bound to native and replica runtime weights.
 
     TE materializes weights and acquires wgrad buffers. The layer-input hook finalizes
     GTP only after remote virtual-expert gradients arrive."""
@@ -311,28 +299,11 @@ class _GTPTEWeightBridge:
         """Create native weight shells and empty gradients until GTP supplies their buffers."""
         config, storage = self.config, self.storage
         weights = self.parameters[fc_layer]
-        if config.mxfp8:
-            # Borrow slot storage until the weight push binds the gathered native weights.
-            weights = storage._wrap_mxfp8(
-                weights[0],
-                config.member_shapes[fc_layer],
-                tuple(
-                    tuple(getattr(slot, name) for name in _MXFP8_COMPONENTS)
-                    for slot in storage.slot_weights[fc_layer]
-                ),
-                config.device,
-            )
+        if config.weight_bits < 16:
+            weights = tuple(type(slot).make_like(slot) for slot in storage.slot_weights[fc_layer])
         else:
             weights = (torch.empty(0, dtype=torch.bfloat16, device=config.device),) * len(weights)
         return weights, (self.placeholder,) * len(weights)
-
-    @staticmethod
-    def _gtp_scale_shapes(parameter, shape):
-        """Get the gathered MXFP8 scale shapes from GTP's quantizer."""
-        return tuple(
-            parameter._gtp_gather_quantizer.get_scale_shape(shape, columnwise=c)
-            for c in (False, True)
-        )
 
     def _peek_gtp_weights(self, fc_layer: int, direction: WeightDirection):
         """Peek gathered weights and bind runtime shells without advancing GTP's prefetch chain."""
@@ -342,9 +313,12 @@ class _GTPTEWeightBridge:
             if direction == WeightDirection.FORWARD
             else leader.peek_group_for_backward()
         )
-        # bind the ready GTP buffers into the virtual expert weights
+        if self.config.weight_bits == 4 and direction == WeightDirection.BACKWARD:
+            # TE deinterleaves each NVFP4 column gather into fresh data and scale tensors.
+            self._tables[fc_layer].pop(direction, None)
+        # Bind the ready GTP buffers into the virtual expert weights.
         for parameter, source in zip(self.native_weights[fc_layer], sources):
-            if self.config.mxfp8:
+            if self.config.weight_bits < 16:
                 for name in self._components(direction):
                     setattr(parameter, name, getattr(source, name))
             else:
@@ -387,7 +361,13 @@ class _GTPTEWeightBridge:
         )
         # The push already checked the runtime shells. TE computes with these returned sources,
         # so only verify that GTP handed out the same buffers the push read.
-        if self._ptrs(direction, sources) != self._tables[fc_layer][direction].pointers:
+        # Stripping NVFP4 shard padding compacts the columnwise operands at each peek/consume.
+        compacted = (
+            direction == WeightDirection.BACKWARD and self.config.weight_bits == 4 and leader.pad_length
+        )
+        if not compacted and self._ptrs(direction, sources) != (
+            self._tables[fc_layer][direction].pointers
+        ):
             raise RuntimeError(
                 f"FC{fc_layer + 1} {direction}: "
                 "GTP source storage moved between push and materialization."
@@ -488,9 +468,12 @@ class _VirtualExperts(_GTPTEWeightBridge):
         ]
 
     def _components(self, key: WeightDirection | Literal["grad"]) -> tuple[str, ...]:
-        if self.config.mxfp8 and key != "grad":
+        if self.config.weight_bits < 16 and key != "grad":
             offset = 2 if key == WeightDirection.BACKWARD else 0
-            return _MXFP8_COMPONENTS[offset : offset + 2]
+            names = _BLOCK_SCALED_COMPONENTS[offset : offset + 2]
+            if self.config.weight_bits == 4:
+                names += ("_amax_columnwise" if offset else "_amax_rowwise",)
+            return names
         return ("data",)
 
     def _ptrs(self, key: WeightDirection | Literal["grad"], sources) -> list[list[int]]:
@@ -501,7 +484,7 @@ class _VirtualExperts(_GTPTEWeightBridge):
 
     def get_weight_table(
         self, fc_layer: int, key: WeightDirection | Literal["grad"], sources
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, ...]:
         """Create the ``forward``, ``backward`` or ``grad`` table once, then check stability."""
         rows = self._ptrs(key, sources)
         table = self._tables[fc_layer].get(key)
@@ -514,10 +497,13 @@ class _VirtualExperts(_GTPTEWeightBridge):
                 "storage must be static."
             )
         if table is None:
-            tensor = torch.tensor(rows, dtype=torch.int64, device=self.config.device)
-            table = _PointerTable(tensor, rows, tuple(tensor.unbind()))
+            # Captured NVFP4 gather addresses belong to this graph's allocator pool.
+            tensor = torch.tensor(rows, dtype=torch.int64, device="cpu", pin_memory=True).to(
+                self.config.device, non_blocking=True
+            )
+            table = _PointerTable(rows, tensor.unbind())
             self._tables[fc_layer][key] = table
-        return table.tensor
+        return table.row_views
 
     def grad_table(self, fc_layer: int) -> torch.Tensor:
         """Get only this FC's targets; the other FC may not have acquired its wgrad buffers yet."""
@@ -525,7 +511,7 @@ class _VirtualExperts(_GTPTEWeightBridge):
             self.get_weight_table(fc_layer, "grad", self.native_grads[fc_layer])
         return self._tables[fc_layer]["grad"].row_views[0]
 
-    def weight_tables(self, direction: WeightDirection) -> tuple[torch.Tensor, ...]:
+    def weight_tables(self, direction: WeightDirection):
         """Publish DDP parameters or peek GTP gathers before the push, then check their tables.
 
         GTP consumption and its next prefetch remain at the expert GEMMs.
@@ -537,7 +523,7 @@ class _VirtualExperts(_GTPTEWeightBridge):
             elif direction == WeightDirection.FORWARD:
                 ensure_params_ready(sources)
             tables.append(self.get_weight_table(i, direction, sources))
-        return tuple(tables)
+        return zip(*tables)  # one (FC1, FC2) pair per wire component
 
     def prepare_backward(self) -> None:
         """Bind DDP gradient pointers; TE acquires GTP buffers through grad_buffer()."""
@@ -711,6 +697,7 @@ class VirtualExpertLoadBalancer:
             )
         grad_dtype = grad_dtypes.pop()
         num_sms = self.config.moe_flex_dispatcher_num_sms
+        template = parameters[0][0]
         config = _VirtualExpertConfig(
             group_name=self.group.group_name,
             device=self.device,
@@ -719,7 +706,7 @@ class VirtualExpertLoadBalancer:
             member_shapes=tuple(
                 (int(linear.out_features), int(linear.in_features)) for linear in linears
             ),
-            mxfp8=is_mxfp8tensor(parameters[0][0]),
+            weight_bits=4 if is_nvfp4tensor(template) else 8 if is_mxfp8tensor(template) else 16,
             grad_dtype=grad_dtype,
             num_sms=min(32 if num_sms is None else int(num_sms), MAX_VIRTUAL_EXPERT_WEIGHT_SMS),
             gtp=tuple(_is_gtp(p[0]) for p in parameters),
@@ -879,17 +866,16 @@ class VirtualExpertLoadBalancer:
         if self._plan.push_in_flight:
             raise RuntimeError("Virtual-expert weight prefetch is already outstanding.")
         virtual_experts = self.virtual_experts
-        tables = virtual_experts.weight_tables(direction)
+        sources, *metadata = virtual_experts.weight_tables(direction)
         with self._on_side_stream(self.weight_streams, self.prefetch_done) as weight_stream:
             if direction == WeightDirection.FORWARD and self._plan.ready is not None:
                 weight_stream.wait_event(self._plan.ready)
                 self._plan.experts_to_copy.record_stream(weight_stream)
             launch_virtual_expert_weight_prefetch(
                 virtual_experts.storage,
-                sources=tuple(table[0] for table in tables),
-                scale_sources=(
-                    tuple(table[1] for table in tables) if virtual_experts.config.mxfp8 else None
-                ),
+                sources=sources,
+                scale_sources=metadata[0] if metadata else None,
+                amax_sources=metadata[1] if len(metadata) == 2 else None,
                 experts_to_copy=self._plan.experts_to_copy,
             )
         self._plan.push_in_flight = True

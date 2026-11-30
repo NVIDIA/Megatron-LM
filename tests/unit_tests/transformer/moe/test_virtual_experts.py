@@ -129,8 +129,8 @@ def caller_allocator():
 
 
 @requires_cuda
-@pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16-fp32-grad", "mxfp8-bf16-grad"])
-def test_virtual_expert_transport_allocator_replay(monkeypatch, caller_allocator, mxfp8):
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
+def test_virtual_expert_transport_allocator_replay(monkeypatch, caller_allocator, precision):
     """Real transport preserves the caller allocator after success, failure and graph capture."""
     Utils.initialize_distributed()
     rank, world = dist.get_rank(), dist.get_world_size()
@@ -138,25 +138,27 @@ def test_virtual_expert_transport_allocator_replay(monkeypatch, caller_allocator
     dist.all_reduce(torch.zeros(1, device=device))
     symm_mem.set_backend("NCCL")
     local, member = 2, 32768
-    weight_dtype = torch.uint8 if mxfp8 else torch.bfloat16
-    grad_dtype = torch.bfloat16 if mxfp8 else torch.float32
-    scale_member = member // 32 if mxfp8 else 0
+    quantized = precision != "bf16"
+    nvfp4 = precision == "nvfp4"
+    data_member = member // 2 if nvfp4 else member
+    weight_dtype = torch.uint8 if quantized else torch.bfloat16
+    grad_dtype = torch.bfloat16 if quantized else torch.float32
+    scale_member = member // (16 if nvfp4 else 32) if quantized else 0
+    weight_numel = 2 * local * (data_member + scale_member + (4 if nvfp4 else 0))
     w = SimpleNamespace(
         rank=rank,
         world_size=world,
         num_local_experts=local,
         member_numels=(member, member),
         num_sms=32,
-        weight_arena=symm_mem.empty(
-            2 * local * (member + scale_member), dtype=weight_dtype, device=device
-        ),
+        weight_arena=symm_mem.empty(weight_numel, dtype=weight_dtype, device=device),
         grad_arena=symm_mem.empty(4 * local * member, dtype=grad_dtype, device=device),
         weight_grid_barrier=torch.zeros(1, device=device, dtype=torch.int32),
         grad_grid_barrier=torch.zeros(1, device=device, dtype=torch.int32),
     )
     w.weight_handle = symm_mem.rendezvous(w.weight_arena, dist.group.WORLD)
     w.grad_handle = symm_mem.rendezvous(w.grad_arena, dist.group.WORLD)
-    weights = torch.full((2, local, member), rank + 1, device=device, dtype=weight_dtype)
+    weights = torch.full((2, local, data_member), rank + 1, device=device, dtype=weight_dtype)
     scales = torch.full((2, local, scale_member), rank + 11, device=device, dtype=torch.uint8)
     native = w.grad_arena[2 * local * member :].view(2, local, member)
 
@@ -168,8 +170,10 @@ def test_virtual_expert_transport_allocator_replay(monkeypatch, caller_allocator
             for k in range(2)
         )
 
+    amax = torch.full((2, local, 1), rank + 21.0, device=device)
+    amax_sources = tables(amax) if nvfp4 else None
     sources, grads = tables(weights), tables(native)
-    scale_sources = tables(scales) if mxfp8 else None
+    scale_sources = tables(scales) if quantized else None
     plan = torch.tensor(
         [[(d - 1) % world * local + j for j in range(local)] for d in range(world)],
         device=device,
@@ -193,7 +197,11 @@ def test_virtual_expert_transport_allocator_replay(monkeypatch, caller_allocator
 
     def push():
         vt.launch_virtual_expert_weight_prefetch(
-            w, sources=sources, scale_sources=scale_sources, experts_to_copy=plan
+            w,
+            sources=sources,
+            scale_sources=scale_sources,
+            amax_sources=amax_sources,
+            experts_to_copy=plan,
         )
 
     def reduce():
@@ -240,17 +248,20 @@ def test_virtual_expert_transport_allocator_replay(monkeypatch, caller_allocator
                         len(allocations) == count
                     ), "replay must reuse captured descriptor scratch"
                 previous, following = (rank - 1) % world, (rank + 1) % world
-                for section in w.weight_arena.view(2, local * (member + scale_member)):
+                end = 2 * local * (data_member + scale_member)
+                if nvfp4:
+                    assert (w.weight_arena[end:].view(torch.float32) == previous + 21).all()
+                for section in w.weight_arena[:end].view(2, -1):
                     torch.testing.assert_close(
-                        section[: local * member],
-                        torch.full_like(section[: local * member], previous + 1 + step),
+                        section[: local * data_member],
+                        torch.full_like(section[: local * data_member], previous + 1 + step),
                         rtol=0,
                         atol=0,
                     )
-                    if mxfp8:
+                    if quantized:
                         torch.testing.assert_close(
-                            section[local * member :],
-                            torch.full_like(section[local * member :], previous + 11 + step),
+                            section[local * data_member :],
+                            torch.full_like(section[local * data_member :], previous + 11 + step),
                             rtol=0,
                             atol=0,
                         )
