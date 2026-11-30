@@ -386,6 +386,9 @@ def test_page_table_columns():
     """The page table is wide enough for the blocks, the score width and the key tiles."""
     assert plan_lib.page_table_columns(36, 256, 9216, 512) == max(36 * 4, 9216 // 64, 2 * 72)
     assert plan_lib.page_table_columns(1, 64, 100, 2048) == 2048 // 64
+    # The partial final 128-key tile: 129 keys span two tiles (four pages), one more page than
+    # the blocks or the score width need.
+    assert plan_lib.page_table_columns(3, 64, 129, 64) == 4
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
