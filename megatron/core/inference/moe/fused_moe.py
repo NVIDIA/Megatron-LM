@@ -29,6 +29,7 @@ from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor, ensur
 from megatron.core.transformer.moe.ep_invariant_combine import (
     EPInvariantCombineArgs,
     expert_tp_fold,
+    tree_combine_forward,
     tree_combine_topk_forward,
 )
 
@@ -191,19 +192,18 @@ def mcore_fused_moe(
         disable_fused_quant_kernels: if True, disable fused permute+quantize and
             activation+quantize kernels for MXFP8, using separate launches instead.
             Useful for debugging. Ignored when weights are BF16.
-        out: optional pre-allocated output buffer. If provided, unpermute writes
+        out: optional pre-allocated output buffer. If provided, the combine writes
             directly into this tensor (e.g. the RSV symmetric buffer), avoiding a
             separate copy before reduce-scatter.
         activation_clamp_scale: config.activation_func_tanh_clamp_scale. When set, the
             squared-ReLU pre-activation is soft-clamped with ``s * tanh(x / s)`` before the
             square, bounding the activation output by ``s ** 2``.
-        batch_invariant_kwargs: ``moe_ep_invariant_combine`` (batch-invariant mode) only;
-            when set, unpermute returns this rank's EP-invariant combine subtree partial
-            (see ``EPInvariantCombineArgs``).
+        batch_invariant_kwargs: optional EP-invariant combine settings for batch-invariant
+            mode. When supplied, the fused MoE returns this rank's subtree partial.
 
     Returns:
-        [max_tokens, hidden_size] BF16 output. Only the first valid_tokens rows are
-        meaningful; rows beyond that are undefined.
+        [max_tokens, hidden_size] output, allocated in fp32 when out is omitted.
+        Only rows in the live prefix are meaningful.
     """
     assert (
         hidden_states.dtype == torch.bfloat16
@@ -281,8 +281,6 @@ def mcore_fused_moe(
             return_slot_map=not use_inverse_map,
         )
     hidden_states, permuted_probs, permutation_map, offs, combine_map = permuted
-    batch_invariant_inverse_map = combine_map if use_inverse_map else None
-    slot_map = None if use_inverse_map else combine_map
 
     # --- FC1 -> activation -> FC2 ---
     # Quantize if MXFP8 path and hidden_states not already quantized (fused permute+quant
@@ -329,18 +327,17 @@ def mcore_fused_moe(
             activation_out, n_used if batch_invariant_mode else None
         )
     fc2_output = mm_fn(activation_out, fc2_weight, offs)
-    expert_tp_group = (
-        batch_invariant_kwargs.expert_tp_group if batch_invariant_kwargs is not None else None
-    )
-    if expert_tp_group is not None and expert_tp_group.size() > 1:
+    if batch_invariant_kwargs is not None:
+        assert batch_invariant_mode, "moe_ep_invariant_combine requires batch-invariant mode"
+        expert_tp_group = batch_invariant_kwargs.expert_tp_group
+        if expert_tp_group is None or expert_tp_group.size() == 1:
+            return tree_combine_forward(
+                fc2_output, combine_map, batch_invariant_kwargs.leaves, valid_tokens, out
+            )
         # moe_ep_invariant_combine with expert TP: sum each (token, expert) row over expert TP,
         # as training does, in a row order every expert-TP rank shares, then the subtree.
         rows = _rows_in_topk_order(
-            fc2_output,
-            batch_invariant_inverse_map,
-            routing_map,
-            local_expert_start,
-            num_local_experts,
+            fc2_output, combine_map, routing_map, local_expert_start, num_local_experts
         )
         rows = expert_tp_fold(rows, expert_tp_group)
         if out is None:
@@ -358,19 +355,6 @@ def mcore_fused_moe(
             out,
         )
 
-    # --- Post-processing: unpermute ---
-    # One gather for both modes; batch-invariant mode sums in fp64 in expert order (its
-    # probs were applied before FC2), the default path sums prob * row in fp32.
-    output = unpermute_tokens(
-        fc2_output,
-        None if batch_invariant_mode else permuted_probs,
-        slot_map,
-        max_tokens,
-        valid_tokens,
-        out=out,
-        batch_invariant_inverse_map=batch_invariant_inverse_map,
-        ep_invariant_leaves=(
-            batch_invariant_kwargs.leaves if batch_invariant_kwargs is not None else None
-        ),
+    return unpermute_tokens(
+        fc2_output, None if batch_invariant_mode else permuted_probs, combine_map, valid_tokens, out
     )
-    return output

@@ -967,14 +967,13 @@ class TestNVLSAllGatherVDispatcher:
         """
         import importlib
 
-        from megatron.core.inference.moe import batch_invariant as inference_bi
-
-        # The package re-exports the function under the module's name.
+        # The package re-exports vllm_fused_moe (the function) under the module's name.
+        fused_moe = importlib.import_module("megatron.core.inference.moe.fused_moe")
         vllm_moe = importlib.import_module("megatron.core.inference.moe.vllm_fused_moe")
 
         calls = []
         for module, name in (
-            (inference_bi, "tree_combine_forward"),
+            (fused_moe, "tree_combine_forward"),
             (vllm_moe, "tree_combine_topk_forward"),
         ):
             real = getattr(module, name)

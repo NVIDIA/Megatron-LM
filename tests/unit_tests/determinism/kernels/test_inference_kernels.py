@@ -700,45 +700,13 @@ def test_batch_invariant_mxfp8_permute_replays():
     assert not padding_data.any() and not padding_scales.any()
 
 
-def _unpermute_case():
-    from megatron.core.inference.moe import permute
-
-    seeded()
-    num_tokens, hidden, topk, num_local = 8192, 4096, 8, 8
-    hidden_states, probs, routing_map, valid, _ = _permute_case(num_tokens, hidden, topk, num_local)
-    perm_h, _, _, _, slot_map = permute.permute_tokens(
-        hidden_states, probs, routing_map, 0, num_local, valid, return_slot_map=True
-    )
-    expert_output = torch.randn_like(perm_h)
-    return expert_output, slot_map, valid, num_tokens
-
-
-def _batch_invariant_unpermute(expert_output, slot_map, valid, out=None):
-    """unpermute_tokens in batch-invariant mode: the slot-map gather with the fp64 sum."""
-    from megatron.core.inference.moe import permute
+def test_inference_unpermute_batch_invariant_live_tokens_replay():
+    """The fixed grid strides over only the live tokens; tokens past the count stay untouched."""
+    from megatron.core.inference.moe.permute import unpermute_tokens
     from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
         set_batch_invariant_mode,
     )
 
-    with set_batch_invariant_mode(True):
-        return permute.unpermute_tokens(
-            expert_output, None, slot_map, slot_map.shape[0], valid, out=out
-        )
-
-
-def test_inference_unpermute_batch_invariant_path_replays():
-    expert_output, slot_map, valid, _ = _unpermute_case()
-
-    def bi(expert_output):
-        return _batch_invariant_unpermute(expert_output, slot_map, valid)
-
-    assert_replays_bit_exact(
-        bi, (expert_output,), replays=4, backward=False, what="batch-invariant unpermute_tokens"
-    )
-
-
-def test_inference_unpermute_batch_invariant_live_tokens_replay():
-    """The fixed grid strides over only the live tokens; tokens past the count stay untouched."""
     seeded()
     num_tokens, hidden, num_local, topk = 8192, 1024, 16, 4
     valid = 3000  # more live tiles than programs, so the programs stride
@@ -746,11 +714,13 @@ def test_inference_unpermute_batch_invariant_live_tokens_replay():
     expert_output = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
     slot_map = torch.full((num_tokens, topk), -1, device="cuda", dtype=torch.int32)
     slot_map[:valid] = torch.randperm(rows, device="cuda")[: valid * topk].view(valid, topk).int()
+    slot_map[:valid:2, 1] = -1
     valid_t = _dev_scalar(valid)
 
     def bi(expert_output):
         out = torch.full((num_tokens, hidden), 7.0, device="cuda", dtype=torch.float32)
-        return _batch_invariant_unpermute(expert_output, slot_map, valid_t, out)
+        with set_batch_invariant_mode(True):
+            return unpermute_tokens(expert_output, None, slot_map, valid_t, out)
 
     assert_replays_bit_exact(
         bi,
@@ -760,38 +730,6 @@ def test_inference_unpermute_batch_invariant_live_tokens_replay():
         what="batch-invariant unpermute_tokens (live tokens)",
     )
     assert torch.all(bi(expert_output)[valid:] == 7.0)
-
-
-def test_inference_unpermute_batch_invariant_path_accumulates_in_fp64():
-    """The combine must equal an fp64 sum rounded once to fp32, as training's batch-invariant
-    unpermute does; an fp32 accumulator drops small contributions next to a large one."""
-    seeded()
-    num_tokens, hidden, num_local = 256, 1536, 8
-    valid_tokens = num_tokens - 13
-    routed = torch.rand(num_tokens, num_local, device="cuda") < 0.75
-    # One slot per local expert: the row of each (token, expert), -1 where it is not routed.
-    inverse_map = torch.full((num_tokens, num_local), -1, device="cuda", dtype=torch.int32)
-    inverse_map[routed] = torch.randperm(int(routed.sum()), device="cuda", dtype=torch.int32)
-    # Outlier tokens and channels: each row is scaled by its token's and channel's magnitude.
-    row_token = torch.empty(int(routed.sum()), device="cuda", dtype=torch.long)
-    row_token[inverse_map[routed].long()] = routed.nonzero()[:, 0]
-    token_scale = torch.randn(num_tokens, 1, device="cuda").exp()
-    channel_scale = (0.5 * torch.randn(1, hidden, device="cuda")).exp()
-    expert_output = torch.randn(row_token.numel(), hidden, device="cuda")
-    expert_output = (expert_output * token_scale[row_token] * channel_scale).to(torch.bfloat16)
-    # Token 0: one 2**24 contribution and seven 1.0s. fp32 accumulation gives 2**24; the
-    # fp64 sum 2**24 + 7 rounds to 2**24 + 8.
-    inverse_map[0] = torch.arange(num_local, device="cuda", dtype=torch.int32)
-    expert_output[:num_local] = 1.0
-    expert_output[0] = 2.0**24
-    valid = _dev_scalar(valid_tokens)
-
-    out = _batch_invariant_unpermute(expert_output, inverse_map, valid)
-
-    gathered = expert_output.double()[inverse_map.clamp(min=0).long()]
-    expected = (gathered * (inverse_map >= 0)[..., None]).sum(dim=1).float()
-    assert torch.equal(out[:valid_tokens], expected[:valid_tokens])
-    assert torch.all(out[0] == 2.0**24 + 8)
 
 
 def test_inference_default_unpermute_replays():
@@ -811,7 +749,7 @@ def test_inference_default_unpermute_replays():
     expert_output = torch.randn_like(perm_h)
 
     def default(expert_output):
-        return permute.unpermute_tokens(expert_output, perm_p, slot_map, num_tokens, valid)
+        return permute.unpermute_tokens(expert_output, perm_p, slot_map, valid)
 
     assert_replays_bit_exact(
         default, (expert_output,), replays=4, backward=False, what="unpermute_tokens"
@@ -1331,33 +1269,54 @@ def _ep_invariant_case(num_tokens=4096, valid=3000, hidden=512, num_local=24, to
 
 
 def test_ep_invariant_dense_map_replays():
-    """moe_ep_invariant_combine on the torch backend (dense inverse map, 8 leaves of 3
-    experts): live rows replay bit-exactly and rows past the valid prefix stay untouched."""
-    from megatron.core.inference.moe import permute
+    """One-rank fused MoE must select the expert-id tree and preserve the output tail."""
+    from megatron.core.inference.moe.fused_moe import (
+        HAVE_GROUPED_MM,
+        ActivationType,
+        mcore_fused_moe,
+    )
     from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
         set_batch_invariant_mode,
     )
+    from megatron.core.transformer.moe.ep_invariant_combine import EPInvariantCombineArgs
 
-    rows, inverse_map, _, _, _, valid_t, valid = _ep_invariant_case()
+    if not HAVE_GROUPED_MM:
+        pytest.skip("requires BF16 grouped GEMM")
 
-    def fn(rows):
-        out = torch.full((inverse_map.shape[0], rows.shape[1]), 7.0, device="cuda")
-        with set_batch_invariant_mode(True):
-            return permute.unpermute_tokens(
-                rows,
-                None,
-                None,
-                inverse_map.shape[0],
-                valid_t,
-                out=out,
-                batch_invariant_inverse_map=inverse_map,
-                ep_invariant_leaves=8,
-            )
+    x = torch.ones(2, 64, device="cuda", dtype=torch.bfloat16)
+    routing = torch.tensor([[0, 2, 1, 3], [0, 2, 1, 3]], device="cuda")
+    probs = torch.ones_like(routing, dtype=torch.float32)
+    fc1 = x.new_zeros((4, 64, 64))
+    fc1[:, 0, 0] = 1
+    fc2 = torch.zeros_like(fc1)
+    # Expert-id tree gives (2**24 + 1) + (-2**24 + 1) == 1 in fp32.
+    # Both a slot-order tree and the ordinary fp64 gather give 2.
+    fc2[:, :, 0] = x.new_tensor([2**24, 1, -(2**24), 1])[:, None]
+    valid = _dev_scalar(1)
 
-    ref, _ = assert_replays_bit_exact(
-        fn, (rows,), backward=False, contention=True, what="EP-invariant dense-map combine"
-    )
-    assert torch.all(next(iter(ref.values()))[valid:] == 7.0)
+    def fn(x):
+        out = torch.full_like(x, 7.0, dtype=torch.float32)
+        return mcore_fused_moe(
+            x,
+            probs,
+            fc1,
+            fc2,
+            ActivationType.SQUARED_RELU,
+            4,
+            0,
+            valid,
+            routing,
+            out=out,
+            batch_invariant_kwargs=EPInvariantCombineArgs(leaves=4),
+        )
+
+    with set_batch_invariant_mode(True):
+        ref, _ = assert_replays_bit_exact(
+            fn, (x,), backward=False, contention=True, what="EP-invariant fused MoE"
+        )
+    out = ref["out"]
+    assert torch.all(out[0] == 1.0)
+    assert torch.all(out[1] == 7.0)
 
 
 def test_ep_invariant_topk_replays():
