@@ -88,6 +88,7 @@ def device() -> torch.device:
 MODEL_SPECS = {
     "attn": dict(unit="*-", gqa=False, moe=False, mtp=0, gpt=False),
     "attn_gqa": dict(unit="*-", gqa=True, moe=False, mtp=0, gpt=False),
+    "attn_mtp1": dict(unit="*-", gqa=False, moe=False, mtp=1, gpt=False),
     "gpt_attn": dict(unit="*-", gqa=False, moe=False, mtp=0, gpt=True),
     "gpt_mtp1": dict(unit="*-", gqa=True, moe=False, mtp=1, gpt=True),
     "gpt_mtp2": dict(unit="*-", gqa=True, moe=False, mtp=2, gpt=True),

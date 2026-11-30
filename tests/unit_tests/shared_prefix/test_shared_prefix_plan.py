@@ -361,12 +361,19 @@ def test_model_check_refuses(monkeypatch, config, halo, error, message):
         (GPTModel.forward, {}, dict(inference_context=object()), "inference does not yet"),
         (HybridModel.forward, {}, dict(inference_context=object()), "inference does not yet"),
         (GPTModel.build_schedule_plan, dict(hidden_dropout=0.1), {}, "hidden dropout"),
+        (
+            HybridModel.forward,
+            {},
+            dict(decoder_input=torch.zeros(36, 1, 4)),
+            "MTP on precomputed embeddings",
+        ),
     ],
 )
 def test_model_entry_refuses(entry, config, arguments, message):
     """Both models refuse an inference context, whose branches never read the pack, and the
-    entry of the schedule plan runs the model check too."""
-    model = SimpleNamespace(config=_model_config(**config))
+    entry of the schedule plan runs the model check too. HybridModel refuses the embeddings a
+    caller computed when its MTP would roll them."""
+    model = SimpleNamespace(config=_model_config(**config), mtp_process=True)
     with pytest.raises(NotImplementedError, match=message):
         entry(model, None, None, None, packed_seq_params=_pack(), **arguments)
 
@@ -563,6 +570,23 @@ def test_mtp_loss_needs_a_loss_mask():
             config=config,
             packed_seq_params=_pack(),
             input_ids=torch.zeros(1, 36, dtype=torch.long),
+        )
+
+
+def test_mtp_block_refuses_precomputed_embeddings():
+    """An MTP layer fills a zero row of precomputed embeddings with the mean of the rows a rank
+    stores, and a head row is stored once. The block refuses before it reads anything else, so
+    every rank layout gets this message and not the one of the contiguous roll."""
+    embeddings = torch.ones(36, 1, 4)
+    with pytest.raises(NotImplementedError, match="MTP on precomputed embeddings"):
+        MultiTokenPredictionBlock.forward(
+            SimpleNamespace(),
+            None,
+            None,
+            embeddings,
+            None,
+            decoder_input=embeddings,
+            packed_seq_params=_pack(),
         )
 
 

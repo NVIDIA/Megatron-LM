@@ -28,7 +28,12 @@ from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.backends import BackendSpecProvider, get_backend
 from megatron.core.ops.mtp_kl_loss import vocab_parallel_kl_div, vocab_parallel_log_normalizer
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
+from megatron.core.packed_seq_params import (
+    PackedSeqParams,
+    require_flat,
+    resolve_cp_group,
+    resolve_tp_cp_group,
+)
 from megatron.core.pipeline_parallel.utils import is_vp_last_stage
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
@@ -2966,6 +2971,11 @@ class MultiTokenPredictionBlock(MegatronModule):
         Returns:
             (Tensor): The mtp loss tensor of shape [b, s].
         """
+        if decoder_input is not None:
+            # A layer fills a zero row of these embeddings with the mean of the rows this rank
+            # stores (_get_precomputed_embeddings). A shared-prefix pack stores a head row once,
+            # so the fill would differ from the flat pack's.
+            require_flat(packed_seq_params, "MTP on precomputed embeddings (decoder_input)")
         # The MTP layers of a GPTModel are outside its decoder stack, and the spec of one can
         # pass a hidden dropout of its own.
         check_hidden_dropout(packed_seq_params, self)

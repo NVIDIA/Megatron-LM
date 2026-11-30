@@ -483,3 +483,29 @@ def test_model_refuses_dropout_of_a_spec(edit_specs, holder, name, message):
         _, _, shared_pack = build_batch("two_prompts", handle.vocab_size, handle.halo)
         with pytest.raises(NotImplementedError, match=message):
             run_pack(handle, shared_pack, backward=False)
+
+
+@requires_gathered_call
+@pytest.mark.parametrize("tp", [1, 2])
+def test_model_refuses_precomputed_mtp_embeddings(tp):
+    """HybridModel gives its MTP the decoder_input of the caller. MTP rolls these embeddings
+    and fills their zero rows with the mean of the rows a rank stores, and a head row is stored
+    once. The model refuses the pack at its entry, on one rank and under sequence parallelism."""
+    if Utils.world_size % tp:
+        pytest.skip("needs a world size divisible by 2")
+    with model_parallel(tp=tp):
+        handle = build_model("attn_mtp1")
+        _, _, shared_pack = build_batch("tp_even", handle.vocab_size, handle.halo)
+        on = device()
+        tokens = dict(
+            input_ids=shared_pack.input_ids.to(on)[None],
+            position_ids=shared_pack.position_ids.to(on)[None],
+        )
+        with pytest.raises(NotImplementedError, match="MTP on precomputed embeddings"):
+            handle.model(
+                **tokens,
+                attention_mask=None,
+                decoder_input=handle.model.embedding(**tokens),
+                loss_mask=shared_pack.loss_mask.to(on)[None],
+                packed_seq_params=shared_pack.packed_seq_params(on),
+            )
