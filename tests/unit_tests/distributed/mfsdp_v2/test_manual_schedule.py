@@ -85,9 +85,9 @@ class ScheduledLinearFunction(torch.autograd.Function):
 class ScheduledLinear(nn.Linear):
     """Delegate the linear computation and weight lifecycle to a custom Function."""
 
-    def forward(self, inputs, fsdp_context):
-        """Apply the manually scheduled linear operation."""
-        return ScheduledLinearFunction.apply(inputs, self.weight, fsdp_context)
+    def forward(self, inputs):
+        """Apply the operation with the context attached by fully_shard."""
+        return ScheduledLinearFunction.apply(inputs, self.weight, self.context)
 
 
 @pytest.mark.parametrize(
@@ -140,7 +140,7 @@ def test_manual_schedule_matches_dense_training(distributed_setup, shard_layout,
         for step, batch in enumerate(batches):
             optimizer.zero_grad(set_to_none=True)
             inputs = batch.detach().requires_grad_(step > 0)
-            output = model(inputs) if fsdp_context is None else model(inputs, fsdp_context)
+            output = model(inputs)
             loss = output.square().mean()
             history["losses"].append(loss.detach())
             loss.backward()
