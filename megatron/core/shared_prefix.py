@@ -3,6 +3,7 @@
 """The plan of a shared-prefix packed batch, derived from the ``seq_prefix`` fields of
 ``PackedSeqParams``. What a producer sets is stated in docs/developer/shared_prefix.md."""
 
+import numbers
 from dataclasses import dataclass
 
 import torch
@@ -46,6 +47,16 @@ def capturing_cuda_graph() -> bool:
     )
 
 
+def held_dropout(module: object, name: str) -> float:
+    """The dropout probability `module` holds under `name`: a real number, a NumPy scalar
+    included, or the `p` of a torch.nn.Dropout. A layer spec can pass a module a probability
+    that the config does not show. A module without the attribute, or with another kind of
+    value, counts as 0."""
+    value = getattr(module, name, 0.0)
+    value = getattr(value, "p", value)
+    return float(value) if isinstance(value, numbers.Real) else 0.0
+
+
 def check_hidden_dropout(packed_seq_params: PackedSeqParams | None, stack: torch.nn.Module) -> None:
     """Refuse a shared-prefix batch when a layer of `stack` has hidden dropout: one draw on a
     reused row would serve every sequence that reads it."""
@@ -53,6 +64,55 @@ def check_hidden_dropout(packed_seq_params: PackedSeqParams | None, stack: torch
         return
     if any(getattr(module, "hidden_dropout", 0) > 0 for module in stack.modules()):
         raise NotImplementedError("shared-prefix batches do not support hidden dropout")
+
+
+def check_shared_prefix_rows(
+    plan: SharedPrefixPlan, rows: int, consumer: str = "attention"
+) -> None:
+    """Refuse a tensor that does not hold exactly the rows of the padded layout. `rows` counts
+    the rows of all context-parallel ranks. `consumer` names the caller in the message.
+
+    Fused RoPE takes the rows from the segment boundaries and does not compare them with the
+    tensor. Past the last row of the tensor it can read and write out of bounds. A row after
+    the last boundary is written neither in its output nor in its gradient."""
+    if plan.num_rows != rows:
+        raise ValueError(
+            f"the shared-prefix layout spans {plan.num_rows} rows but {consumer} received "
+            f"{rows} tokens; the last slot must end at the last token"
+        )
+
+
+def _layout_key(
+    layout: tuple[Tensor | None, ...], device: torch.device, halo: int, total_tokens: int | None
+) -> tuple | None:
+    """What a cached plan was derived from. The plan is derived again when the key differs.
+
+    A layout tensor enters by identity and by its version counter. Every in-place write advances
+    the counter, also a write through a view. The halo, ``total_tokens``, the device and whether
+    inference mode is on enter by value. A plan derived in inference mode holds inference
+    tensors, which a backward cannot save, so it is not reused outside inference mode.
+
+    The key cannot see a write that leaves the version counter unchanged: a write through
+    ``tensor.data``, through a NumPy or DLPack view, or through another tensor that shares the
+    storage without being a view. Build a new pack after such a write.
+
+    Returns None when a layout field has no version counter: a tensor created in inference mode,
+    or a field that is not a tensor. The plan of such a pack is derived on every call.
+    """
+    if any(
+        tensor is not None and (not isinstance(tensor, Tensor) or tensor.is_inference())
+        for tensor in layout
+    ):
+        return None
+    return (
+        device,
+        halo,
+        total_tokens,
+        torch.is_inference_mode_enabled(),
+        tuple(id(tensor) for tensor in layout),
+        # The counter that autograd checks its saved tensors with.
+        tuple(None if tensor is None else tensor._version for tensor in layout),
+    )
 
 
 def get_shared_prefix_plan(
@@ -74,9 +134,16 @@ def get_shared_prefix_plan(
             f"seq_prefix_halo >= 1 (got {halo!r})"
         )
     device = torch.device(device if device is not None else packed_seq_params.cu_seqlens_q.device)
+    layout = (
+        packed_seq_params.cu_seqlens_q,
+        packed_seq_params.cu_seqlens_q_padded,
+        packed_seq_params.seq_prefix,
+        packed_seq_params.seq_prefix_len,
+    )
+    key = _layout_key(layout, device, halo, packed_seq_params.total_tokens)
     cache = packed_seq_params.seq_prefix_cache
-    if isinstance(cache, SharedPrefixPlan) and cache.q_index.device == device:
-        return cache
+    if key is not None and cache is not None and cache[0] == key:
+        return cache[1]
 
     real = packed_seq_params.cu_seqlens_q.tolist()
     padded = packed_seq_params.cu_seqlens_q_padded
@@ -133,5 +200,7 @@ def get_shared_prefix_plan(
         num_positions=max((prefix_len[s] + padded[s + 1] - padded[s] for s in range(n)), default=0),
         start_positions=torch.tensor(prefix_len, dtype=torch.int32, device=device),
     )
-    packed_seq_params.seq_prefix_cache = plan
+    # The entry holds the layout tensors, so no other tensor takes their ids while it is cached.
+    # A copy of the pack does not carry the entry (PackedSeqParams.__getstate__).
+    packed_seq_params.seq_prefix_cache = None if key is None else (key, plan, layout)
     return plan

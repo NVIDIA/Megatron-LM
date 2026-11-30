@@ -755,6 +755,10 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         check_shared_prefix_mtp(packed_seq_params, self.config)
         if inference_context is not None:
             require_flat(packed_seq_params, "inference")
+        if decoder_input is not None and self.mtp_process and compute_mtp_loss:
+            # MTP rolls these embeddings and fills their zero rows with the mean of the rows a
+            # rank stores. A shared-prefix pack stores a head row once.
+            require_flat(packed_seq_params, "MTP on precomputed embeddings (decoder_input)")
 
         in_inference_mode = InferenceMode.is_active()
         if self._has_custom_layers and (inference_context is not None or in_inference_mode):

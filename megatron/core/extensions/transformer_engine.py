@@ -4356,6 +4356,9 @@ try:
             assert is_te_min_version(
                 "2.10.0"
             ), f"start_positions in fused thd RoPE needs TE >= 2.10.0, found {get_te_version()}"
+            # The kernel reads consecutive int32 values from the data pointer, on the device of
+            # `t`. A dtype cast returns an int32 tensor as it is, with its strides and its device.
+            start_positions = start_positions.to(device=t.device, dtype=torch.int32).contiguous()
             return apply_rotary_pos_emb(
                 t,
                 freqs,
@@ -4365,7 +4368,7 @@ try:
                 cp_size=cp_size,
                 cp_rank=cp_rank,
                 interleaved=interleaved,
-                start_positions=start_positions.to(dtype=torch.int32),
+                start_positions=start_positions,
             )
 
         if is_te_min_version("2.3.0", check_equality=True):

@@ -200,7 +200,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "test_runtime_cp_attention.py. The dynamic-inference flash_decode_and_prefill "
         "dispatch (FA2 prefill/decode) is replayed there with a config-driven softmax_scale. "
         "A shared-prefix pack is replayed there at CP1 and CP2 under torch deterministic "
-        "algorithms: the backward of its key/value gather is an index_add over repeated rows.",
+        "algorithms: the backward of its key/value gather is an index_add_ over repeated rows, "
+        "summed in fp32 and cast once.",
     ),
     KernelEntry(
         name="fused_vocab_parallel_cross_entropy",

@@ -85,6 +85,12 @@ class PackedSeqParams:
                 .unsqueeze(0)  # Add a batch dimension
             )
 
+    def __getstate__(self) -> dict:
+        """The state that copy.copy, copy.deepcopy and pickle take, without the cached
+        shared-prefix plan. The cache names the layout tensors of this pack by id, so a copy
+        derives its own plan."""
+        return {**self.__dict__, "seq_prefix_cache": None}
+
 
 def require_flat(packed_seq_params: PackedSeqParams | None, consumer: str) -> None:
     """Refuse a shared-prefix batch."""
