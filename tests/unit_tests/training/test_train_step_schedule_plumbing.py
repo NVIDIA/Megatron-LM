@@ -648,6 +648,9 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
         mock.patch.object(training_mod.mpu, "model_parallel_is_initialized", return_value=False),
         mock.patch.object(training_mod, "initialize_dsa_metric_tracker") as initialize_tracker,
         mock.patch("megatron.training.utils.start_memory_history_recording"),
+        # report_memory prints the global rank, which needs the default process group;
+        # without this the test passes only after another test has initialized it.
+        mock.patch.object(training_mod, "report_memory"),
     ):
         model, optimizer, scheduler = training_mod.setup_model_and_optimizer(
             ModelType.encoder_or_decoder, cfg_container=cfg, pg_collection=pg_collection
