@@ -351,3 +351,40 @@ def test_hybrid_ep_overflow_flag_accumulates_reported_rows_only():
     manager._record_overflow(torch.tensor(0, dtype=torch.int32), 512)
     assert manager.over_budget.item() and manager.required_recv.item() == 4800
     assert manager._max_tokens_per_rank == 512
+
+
+def _rerun_runner(monkeypatch, grows):
+    """A runner about to rerun a step whose required capacity was reported."""
+    monkeypatch.setattr(
+        "megatron.core.transformer.moe.paged_stash.nccl_ep_release_context", lambda: None
+    )
+    dispatcher = SimpleNamespace(
+        _comm_manager=SimpleNamespace(),
+        grow_ep_recv_capacity=Mock(return_value=grows),
+        reset_over_budget=Mock(),
+        invalidate_ep_bootstrap=Mock(),
+    )
+    runner = PagedStashRunner.__new__(PagedStashRunner)
+    runner.moe_layers = [SimpleNamespace(token_dispatcher=dispatcher)]
+    runner._required_recv_capacity = 4096
+    runner.stash_manager = SimpleNamespace(overflow=None, host_spill=None)
+    runner.copy_main_params = False
+    runner.model = []
+    runner.optimizer = None
+    runner.forward_backward_func = object()
+    runner._set_moe_paged_stash_all = Mock()
+    return runner, dispatcher
+
+
+def test_rerun_reports_grown_receive_capacity_only_when_a_backend_grew(monkeypatch, caplog):
+    """HybridEP reports a required capacity but has no receive budget: no NCCL EP message."""
+    caplog.set_level("INFO", logger="megatron.core.transformer.moe.paged_stash")
+
+    runner, dispatcher = _rerun_runner(monkeypatch, grows=False)
+    runner.prepare_for_rerun(is_training=False)
+    dispatcher.grow_ep_recv_capacity.assert_called_once_with(4096)
+    assert "NCCL EP: grew" not in caplog.text
+
+    runner, _ = _rerun_runner(monkeypatch, grows=True)
+    runner.prepare_for_rerun(is_training=False)
+    assert "NCCL EP: grew the receive capacity to 4096" in caplog.text

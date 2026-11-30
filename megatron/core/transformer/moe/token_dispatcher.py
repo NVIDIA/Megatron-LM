@@ -2709,11 +2709,14 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         else:
             return None
 
-    def grow_ep_recv_capacity(self, new_capacity: int) -> None:
+    def grow_ep_recv_capacity(self, new_capacity: int) -> bool:
         """Grow the backend's receive budget to ``new_capacity`` so an overflowed step can be
-        replayed without dropping. No-op unless the backend supports it."""
+        replayed without dropping. Returns whether the backend has such a budget to grow
+        (NCCL EP does; HybridEP sizes its buffers per dispatch and returns False)."""
         if hasattr(self._comm_manager, 'grow_recv_capacity'):
             self._comm_manager.grow_recv_capacity(new_capacity)
+            return True
+        return False
 
     def invalidate_ep_bootstrap(self) -> None:
         """Force the backend to re-bootstrap on its next dispatch. Call after changing the mode:

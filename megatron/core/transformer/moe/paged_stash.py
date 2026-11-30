@@ -1524,15 +1524,19 @@ class PagedStashRunner:
                 mlp.token_dispatcher.invalidate_ep_bootstrap()
         # Record the peak the dropped step needed while it is still valid
         if self._required_recv_capacity is not None:
-            for mlp in self.moe_layers:
+            # HybridEP reports a required capacity too, but has no receive budget to grow.
+            grew = [
                 mlp.token_dispatcher.grow_ep_recv_capacity(self._required_recv_capacity)
-            log_single_rank(
-                logger,
-                logging.INFO,
-                f"NCCL EP: grew the receive capacity to {self._required_recv_capacity} tokens "
-                "per rank after the token drop; set moe_expert_rank_capacity_factor accordingly "
-                "to avoid the rerun cost.",
-            )
+                for mlp in self.moe_layers
+            ]
+            if any(grew):
+                log_single_rank(
+                    logger,
+                    logging.INFO,
+                    f"NCCL EP: grew the receive capacity to {self._required_recv_capacity} "
+                    "tokens per rank after the token drop; set moe_expert_rank_capacity_factor "
+                    "accordingly to avoid the rerun cost.",
+                )
         if self.stash_manager.overflow is not None:
             self.stash_manager.overflow.zero_()
         if self.stash_manager.host_spill is not None:
