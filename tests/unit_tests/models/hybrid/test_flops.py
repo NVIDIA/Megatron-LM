@@ -36,6 +36,12 @@ def _bare(module_type, config, **attributes):
     return module
 
 
+def _mlp(config):
+    hidden, ffn = config.hidden_size, config.ffn_hidden_size
+    fc1_width = 2 * ffn if config.gated_linear_unit else ffn
+    return _bare(MLP, config, _fc1_dims=(hidden, fc1_width), _fc2_dims=(ffn, hidden))
+
+
 def _stack(config, layers):
     return _bare(HybridStack, config, layers=torch.nn.ModuleList(layers))
 
@@ -58,11 +64,7 @@ def _model(config, layers, *, mtp=None, post_process=True):
 @pytest.mark.parametrize("include_backward,expected", [(False, 66_304), (True, 199_296)])
 def test_mtp_counts_executions_and_output_heads(shared_weights, include_backward, expected):
     config = _config(ffn_hidden_size=64, mtp_num_layers=2, mtp_use_repeated_layer=shared_weights)
-    decoder = [
-        _bare(ExternalGainLayer, config),
-        _bare(MLP, config),
-        _bare(ExternalGainLayer, config),
-    ]
+    decoder = [_bare(ExternalGainLayer, config), _mlp(config), _bare(ExternalGainLayer, config)]
     mtp_layers = [
         _bare(
             MultiTokenPredictionLayer,
@@ -103,7 +105,7 @@ def test_mtp_counts_active_objectives(
         mtp_kl_loss_weight=kl,
         mtp_detach_heads=detach_heads,
     )
-    model = _model(config, [], mtp=_stack(config, [_bare(MLP, config)]))
+    model = _model(config, [], mtp=_stack(config, [_mlp(config)]))
     model.train(training)
     # One FFN for the MTP block and one matmul per vocabulary projection/gradient.
     mtp_forward = 14_336 if compute_mtp_loss else 0
@@ -128,7 +130,7 @@ def test_frozen_backbone_counts_only_mtp_gradients(
     config = _config(
         ffn_hidden_size=32, mtp_num_layers=1, freeze_base_model_for_mtp=True, mtp_kl_loss_weight=1
     )
-    model = _model(config, [_bare(MLP, config)], mtp=_stack(config, [_bare(MLP, config)]))
+    model = _model(config, [_mlp(config)], mtp=_stack(config, [_mlp(config)]))
     model.output_layer.requires_grad_(False)
     # With targets, main and student heads propagate gradients and the KL teacher runs once.
     # Without targets, the MTP block runs forward and its output is discarded.
@@ -164,7 +166,7 @@ def test_frozen_decoder_scopes_forward_grad_mode(monkeypatch, grad_enabled, back
 
 def test_last_token_projection_preserves_decoder_flops():
     config = _config(ffn_hidden_size=32)
-    model = _model(config, [_bare(MLP, config)]).eval()
+    model = _model(config, [_mlp(config)]).eval()
     # The FFN processes all 2,048 prompt tokens; a single last row reaches the main head.
     decoder = 4 * 2048 * 16 * 32
     head = 2 * 1 * 16 * 32
@@ -198,7 +200,7 @@ def test_nested_custom_children_and_wrappers_count_once(include_backward, expect
         config,
         self_attention=_bare(ExternalGainLayer, config),
         cross_attention=IdentityOp(),
-        mlp=_bare(MLP, config),
+        mlp=_mlp(config),
     )
     wrapped = _bare(HyperConnectionHybridLayer, config, inner_layer=transformer)
     shortcut = _bare(
@@ -212,8 +214,8 @@ def test_nested_custom_children_and_wrappers_count_once(include_backward, expect
 @pytest.mark.parametrize("include_backward,expected", [(False, 39_536), (True, 118_704)])
 def test_mixed_ffn_widths_use_actual_child_configs(include_backward, expected):
     config = _config()
-    narrow = _bare(MLP, _config(ffn_hidden_size=24))
-    wide = _bare(MLP, _config(ffn_hidden_size=48))
+    narrow = _mlp(_config(ffn_hidden_size=24))
+    wide = _mlp(_config(ffn_hidden_size=48))
     model = _model(config, [narrow, wide, _bare(ExternalGainLayer, config)])
     assert model.estimate_flops(**BATCH_STATS, include_backward=include_backward) == expected
 

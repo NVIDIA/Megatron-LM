@@ -831,16 +831,15 @@ def _dsv4_attention_flops(transformer_cfg, layer_counts, total_tokens, seqlen_sq
     """Aggregate the layer-owned DSv4 estimates with the training multiplier."""
     from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
     from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-        DSv4HybridSelfAttention,
+        dsv4_attention_flops,
     )
 
     forward = 0
     for symbol, ratio in Symbols.DSV4_COMPRESS_RATIO_MAP.items():
         if layer_counts[symbol]:
-            config = copy.copy(transformer_cfg)
-            config.compress_ratio = ratio
-            forward += layer_counts[symbol] * DSv4HybridSelfAttention.estimate_flops(
-                config,
+            forward += layer_counts[symbol] * dsv4_attention_flops(
+                transformer_cfg,
+                compress_ratio=ratio,
                 total_real_tokens_in_batch=total_tokens,
                 seqlen_squared_sum_in_batch=seqlen_squared_sum,
             )
@@ -939,10 +938,10 @@ def num_floating_point_operations(
     ):
         raise ValueError("Hybrid layer FLOP accounting requires constructed HybridModel chunks.")
 
-    from megatron.core.transformer.attention import SelfAttention
-    from megatron.core.transformer.mlp import MLP
-    from megatron.core.transformer.moe.moe_layer import MoELayer
-    from megatron.core.transformer.multi_latent_attention import MLASelfAttention
+    from megatron.core.transformer.attention import self_attention_flops
+    from megatron.core.transformer.mlp import mlp_flops
+    from megatron.core.transformer.moe.moe_layer import moe_flops
+    from megatron.core.transformer.multi_latent_attention import mla_attention_flops
     from megatron.training.vocab_utils import model_vocab_size
 
     transformer_cfg = model_config.transformer
@@ -958,18 +957,25 @@ def num_floating_point_operations(
         tensor_model_parallel_size=transformer_cfg.tensor_model_parallel_size,
     )
 
-    def estimate(layer_type, config=None):
-        return layer_type.estimate_flops(
-            legacy_config if config is None else config,
-            total_real_tokens_in_batch=total_real_tokens_in_batch,
-            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+    batch_stats = dict(
+        total_real_tokens_in_batch=total_real_tokens_in_batch,
+        seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+    )
+
+    def linear_attention_flops():
+        from megatron.core.ssm.gated_delta_net.common import gdn_flops
+
+        return gdn_flops(
+            legacy_config,
+            total_real_tokens_in_batch,
+            use_gdn2=transformer_cfg.experimental_attention_variant == "gdn2",
         )
 
     def indexer_flops(
         num_layers, *, hybrid_layer_pattern=None, mtp_num_layers=0, mtp_use_repeated_layer=False
     ):
         from megatron.core.transformer.experimental_attention_variant.dsa import (
-            DSAIndexer,
+            dsa_indexer_flops,
             is_dsa_skip_topk_layer,
         )
 
@@ -1017,11 +1023,8 @@ def num_floating_point_operations(
                 num_indexers += parsed.mtp_num_depths * count_pattern(parsed.mtp_pattern)
 
         # The detached indexer has loss-dependent backward costs, unlike the layer's x3.
-        return num_indexers * DSAIndexer.estimate_flops(
-            transformer_cfg,
-            total_real_tokens_in_batch=total_real_tokens_in_batch,
-            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
-            include_backward=True,
+        return num_indexers * dsa_indexer_flops(
+            transformer_cfg, include_backward=True, **batch_stats
         )
 
     def hybrid_flops():
@@ -1037,38 +1040,42 @@ def num_floating_point_operations(
         attention_config.attention_output_gate = False
         forward = 0
         if counts[Symbols.ATTENTION]:
-            forward += counts[Symbols.ATTENTION] * estimate(SelfAttention, attention_config)
+            forward += counts[Symbols.ATTENTION] * self_attention_flops(
+                attention_config, **batch_stats
+            )
         if counts[Symbols.MLP]:
-            forward += counts[Symbols.MLP] * estimate(MLP)
+            forward += counts[Symbols.MLP] * mlp_flops(legacy_config, total_real_tokens_in_batch)
         if counts[Symbols.MOE]:
-            forward += counts[Symbols.MOE] * estimate(MoELayer)
+            forward += counts[Symbols.MOE] * moe_flops(legacy_config, total_real_tokens_in_batch)
         if counts[Symbols.MAMBA]:
-            from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
-            from megatron.core.ssm.mamba_mixer import MambaMixer
+            from megatron.core.ssm.gated_delta_product import (
+                GatedDeltaProductMixer,
+                gated_delta_product_flops,
+            )
+            from megatron.core.ssm.mamba_mixer import mamba_mixer_flops
 
             spec = getattr(model_config, "hybrid_stack_spec", None)
             layer = getattr(getattr(spec, "submodules", None), "mamba_layer", None)
             mixer = getattr(getattr(layer, "submodules", None), "mixer", None)
-            mixer_type = (
-                GatedDeltaProductMixer
+            mixer_flops = (
+                gated_delta_product_flops
                 if getattr(mixer, "module", None) is GatedDeltaProductMixer
-                else MambaMixer
+                else mamba_mixer_flops
             )
-            forward += counts[Symbols.MAMBA] * estimate(mixer_type)
+            forward += counts[Symbols.MAMBA] * mixer_flops(
+                legacy_config, total_real_tokens_in_batch
+            )
         if counts[Symbols.GDN]:
-            from megatron.core.ssm.gated_delta_net import GatedDeltaNet, GatedDeltaNet2
-
-            gdn_type = (
-                GatedDeltaNet2
-                if transformer_cfg.experimental_attention_variant == "gdn2"
-                else GatedDeltaNet
-            )
-            forward += counts[Symbols.GDN] * estimate(gdn_type)
+            forward += counts[Symbols.GDN] * linear_attention_flops()
         expanded = 0
         if counts[Symbols.DS_ATTENTION]:
-            from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
+            from megatron.core.transformer.experimental_attention_variant.dsa import (
+                dsa_attention_flops,
+            )
 
-            forward += counts[Symbols.DS_ATTENTION] * estimate(DSAttention)
+            forward += counts[Symbols.DS_ATTENTION] * dsa_attention_flops(
+                legacy_config, **batch_stats
+            )
             expanded += indexer_flops(
                 counts[Symbols.DS_ATTENTION], hybrid_layer_pattern=model_config.hybrid_layer_pattern
             )
@@ -1168,14 +1175,7 @@ def num_floating_point_operations(
                     "Invalid experimental_attention_variant: "
                     f"{transformer_cfg.experimental_attention_variant}"
                 )
-            from megatron.core.ssm.gated_delta_net import GatedDeltaNet, GatedDeltaNet2
-
-            linear_type = (
-                GatedDeltaNet2
-                if transformer_cfg.experimental_attention_variant == "gdn2"
-                else GatedDeltaNet
-            )
-            linear_flops = num_linear_attention_layers * estimate(linear_type)
+            linear_flops = num_linear_attention_layers * linear_attention_flops()
         else:
             linear_flops = 0
             num_standard_attention_layers = num_layers
@@ -1184,25 +1184,29 @@ def num_floating_point_operations(
             assert not group_query_attention
         expanded = 0
         if transformer_cfg.experimental_attention_variant == "dsa":
-            from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
+            from megatron.core.transformer.experimental_attention_variant.dsa import (
+                dsa_attention_flops,
+            )
 
-            attention_type = DSAttention
+            attention_flops = dsa_attention_flops
             expanded = indexer_flops(
                 num_layers,
                 mtp_num_layers=mtp_num_layers,
                 mtp_use_repeated_layer=transformer_cfg.mtp_use_repeated_layer,
             )
         else:
-            attention_type = (
-                MLASelfAttention if transformer_cfg.multi_latent_attention else SelfAttention
+            attention_flops = (
+                mla_attention_flops
+                if transformer_cfg.multi_latent_attention
+                else self_attention_flops
             )
         forward = linear_flops
         if num_dense_layers:
-            forward += num_dense_layers * estimate(MLP)
+            forward += num_dense_layers * mlp_flops(legacy_config, total_real_tokens_in_batch)
         if num_moe_layers:
-            forward += num_moe_layers * estimate(MoELayer)
+            forward += num_moe_layers * moe_flops(legacy_config, total_real_tokens_in_batch)
         if num_standard_attention_layers:
-            forward += num_standard_attention_layers * estimate(attention_type)
+            forward += num_standard_attention_layers * attention_flops(legacy_config, **batch_stats)
         # MTP norms/projections and output heads belong to the model, not individual layers.
         hidden_size = transformer_cfg.hidden_size
         forward += (

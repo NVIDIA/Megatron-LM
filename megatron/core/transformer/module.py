@@ -2,8 +2,6 @@
 
 """Megatron Module."""
 
-from functools import wraps
-from types import SimpleNamespace
 from typing import Any, Optional, Tuple
 
 import torch
@@ -22,25 +20,6 @@ from megatron.core.transformer.utils import (
 _FLOAT_TYPES = (torch.FloatTensor, torch.cuda.FloatTensor)
 _HALF_TYPES = (torch.HalfTensor, torch.cuda.HalfTensor)
 _BF16_TYPES = (torch.BFloat16Tensor, torch.cuda.BFloat16Tensor)
-
-
-def accepts_flops_config(estimate):
-    """Keep the config-only call used by training reports for built-in layer types."""
-
-    @wraps(estimate)
-    def from_module_or_config(module_or_config=None, /, config=None, **batch_stats):
-        if config is None:
-            if isinstance(module_or_config, MegatronModule):
-                return estimate(module_or_config, **batch_stats)
-            if module_or_config is None:
-                raise TypeError("estimate_flops requires a layer or config")
-            config = module_or_config
-        # A config describes the attention arithmetic but cannot own an indexer.
-        # Config-only reports count indexer executions separately.
-        layer = SimpleNamespace(config=config, core_attention=None, indexer=None)
-        return estimate(layer, **batch_stats)
-
-    return from_module_or_config
 
 
 def estimate_layer_flops(layer, *, include_backward=False, **batch_stats) -> float:

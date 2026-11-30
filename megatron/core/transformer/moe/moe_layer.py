@@ -19,7 +19,7 @@ from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_rout
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
-from megatron.core.transformer.module import MegatronModule, accepts_flops_config
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
     build_megakernel_backend,
     megakernel_shared_expert_init_context,
@@ -243,6 +243,25 @@ class BaseMoELayer(MegatronModule, ABC):
         self.router.set_layer_number(layer_number)
 
 
+def moe_flops(config: TransformerConfig, total_real_tokens_in_batch: float) -> float:
+    """Estimate FLOPs for routed/shared experts and latent projections."""
+    tokens = total_real_tokens_in_batch
+    projections = 3 if config.gated_linear_unit else 2
+    expert_width = config.moe_ffn_hidden_size or config.ffn_hidden_size
+    routed_hidden = config.hidden_size if config.moe_latent_size is None else config.moe_latent_size
+    routed = 2 * projections * tokens * routed_hidden * expert_width * config.moe_router_topk
+    if config.moe_latent_size is not None:
+        routed += 4 * tokens * config.hidden_size * config.moe_latent_size
+    shared = (
+        2
+        * projections
+        * tokens
+        * config.hidden_size
+        * (config.moe_shared_expert_intermediate_size or 0)
+    )
+    return routed + shared
+
+
 class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
     """Mixture of Experts layer.
 
@@ -251,7 +270,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
     strategies such as All-to-All and All-Gather.
     """
 
-    @accepts_flops_config
     def estimate_flops(
         self,
         *,
@@ -260,24 +278,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         include_backward: bool = False,
     ) -> float:
         """Estimate FLOPs for routed/shared experts and latent projections."""
-        config = self.config
-        tokens = total_real_tokens_in_batch
-        projections = 3 if config.gated_linear_unit else 2
-        expert_width = config.moe_ffn_hidden_size or config.ffn_hidden_size
-        routed_hidden = (
-            config.hidden_size if config.moe_latent_size is None else config.moe_latent_size
-        )
-        routed = 2 * projections * tokens * routed_hidden * expert_width * config.moe_router_topk
-        if config.moe_latent_size is not None:
-            routed += 4 * tokens * config.hidden_size * config.moe_latent_size
-        shared = (
-            2
-            * projections
-            * tokens
-            * config.hidden_size
-            * (config.moe_shared_expert_intermediate_size or 0)
-        )
-        forward = routed + shared
+        forward = moe_flops(self.config, total_real_tokens_in_batch)
         return (3 if include_backward else 1) * forward
 
     def __init__(

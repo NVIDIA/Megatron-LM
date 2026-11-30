@@ -63,17 +63,13 @@ def test_example_gain_counts_parameter_gradient_reduction(tokens, training_flops
     assert layer.estimate_flops(**stats, include_backward=True) == training_flops
 
 
-def test_builtin_flops_accepts_an_explicit_config_on_class_or_instance():
-    built = _root_config(ffn_hidden_size=64)
-    override = _root_config(ffn_hidden_size=128)
-    mlp = make_flops_test_layer(MLP, built)
+def test_builtin_estimate_flops_uses_built_projection_widths():
+    config = _root_config(ffn_hidden_size=128)
+    mlp = make_flops_test_layer(MLP, config, _fc1_dims=(32, 64), _fc2_dims=(64, 32))
     stats = dict(total_real_tokens_in_batch=7, seqlen_squared_sum_in_batch=49)
     assert mlp.estimate_flops(**stats) == 4 * 7 * 32 * 64
-    expected = 4 * 7 * 32 * 128
-    assert MLP.estimate_flops(override, **stats) == expected
-    assert MLP.estimate_flops(config=override, **stats) == expected
-    assert mlp.estimate_flops(override, **stats) == expected
-    assert mlp.estimate_flops(config=override, **stats) == expected
+    with pytest.raises(TypeError):
+        mlp.estimate_flops(config=config, **stats)
 
 
 @pytest.mark.parametrize("wrap", [False, True])

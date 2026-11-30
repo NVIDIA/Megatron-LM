@@ -6,12 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from megatron.core.ssm.mamba_mixer import MambaMixer
+from megatron.core.ssm.mamba_mixer import MambaMixer, mamba_mixer_flops
 from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
     AbsorbedMLASelfAttention,
 )
 from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
     DSv4HybridSelfAttention,
+    dsv4_attention_flops,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexer, DSAttention
 from megatron.core.transformer.multi_latent_attention import MLASelfAttention
@@ -88,7 +89,7 @@ def test_mamba_flops_use_resolved_mixer_dimensions():
         hidden_size=8, mamba_head_dim=2, mamba_num_heads=3, mamba_state_dim=4, mamba_num_groups=1
     )
     # Three heads give inner width 6. Each token costs 368 + 168 + 96 FLOPs.
-    assert MambaMixer.estimate_flops(config, **BATCH_STATS) == 2528
+    assert mamba_mixer_flops(config, BATCH_STATS["total_real_tokens_in_batch"]) == 2528
 
     # A nondefault constructor expansion of 1.5 gives six heads and inner width 12.
     config.mamba_num_heads = None
@@ -131,4 +132,4 @@ def test_csa_counts_score_backward_for_the_configured_kernel(
     assert attention.estimate_flops(**stats) == 10832
     config.compress_ratio = 0
     assert attention.estimate_flops(**stats, include_backward=True) == expected_training
-    assert DSv4HybridSelfAttention.estimate_flops(config, **stats) == 3968
+    assert dsv4_attention_flops(config, compress_ratio=0, **stats) == 3968

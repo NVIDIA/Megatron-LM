@@ -25,6 +25,7 @@ from megatron.core.ssm.gated_delta_net.common import (
     a2a_cp_to_hp,
     causal_conv1d,
     chunk_gated_delta_rule,
+    gdn_flops,
     get_parameter_local_cp,
     l2norm,
 )
@@ -38,7 +39,6 @@ from megatron.core.ssm.ops.gdp import (
     fused_recurrent_gated_delta_rule_update,
 )
 from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
-from megatron.core.transformer.module import accepts_flops_config
 from megatron.core.utils import (
     deprecate_inference_params,
     get_pg_size,
@@ -78,7 +78,6 @@ def get_parameter_local_cp_headwise(
 
 class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
     # pylint: disable=missing-class-docstring
-    @accepts_flops_config
     def estimate_flops(
         self,
         *,
@@ -87,7 +86,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         include_backward: bool = False,
     ) -> float:
         """Estimate projection, convolution, and gated-delta-rule FLOPs."""
-        forward = _GDNBase._estimate_flops(self.config, total_real_tokens_in_batch, use_gdn2=False)
+        forward = gdn_flops(self.config, total_real_tokens_in_batch, use_gdn2=False)
         return (3 if include_backward else 1) * forward
 
     def _setup_variant_attrs(self):
