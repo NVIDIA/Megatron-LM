@@ -26,6 +26,8 @@ per draft token and no re-read of the running state.
 
 import torch
 
+from megatron.core.inference.triton_pdl import gdc_wait, pdl_kwargs
+
 from .common import HAVE_TRITON, exp, softplus, tl, triton
 
 
@@ -83,8 +85,11 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     HAS_DT_BIAS: tl.constexpr,
     APPLY_BETA_SIGMOID: tl.constexpr,
     COMPACT_OUTPUT: tl.constexpr = False,
+    USE_PDL: tl.constexpr = False,
 ):
     """Walk one sequence token by token, carrying the `[K, V]` state."""
+    if USE_PDL:
+        gdc_wait()
     # Value tiles and (sequence, head) pairs share grid axis 0, the value tile varying fastest:
     # CUDA caps axes 1 and 2 at 65535 programs, which N * HV passes from 2048 requests of 32
     # heads. int64 sequence and head indices, so the offsets below are int64 products: the
@@ -471,5 +476,6 @@ def fused_recurrent_gated_delta_rule_update(
         APPLY_BETA_SIGMOID=use_beta_sigmoid_in_kernel,
         num_warps=1,
         num_stages=3,
+        **pdl_kwargs(),
     )
     return o, final_state

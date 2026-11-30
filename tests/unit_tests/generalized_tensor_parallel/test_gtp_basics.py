@@ -1033,6 +1033,39 @@ class TestGTPRematPgCollectionWithoutParallelState:
             assert gtp_remat_group is None
 
 
+@pytest.mark.parametrize(
+    "flag", ["delay_wgrad_compute", "overlap_dispatch_backward_with_experts_wgrad"]
+)
+def test_te_grouped_linear_rejects_delayed_wgrad_with_gtp_sharding(flag):
+    """TE cannot defer the weight-gradient GEMM of GTP-sharded grouped expert weights."""
+    from megatron.core.extensions.transformer_engine import TEGroupedLinear
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.core.utils import init_method_normal
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_model_parallel(1, 1)
+    config = TransformerConfig(
+        num_attention_heads=1, num_layers=1, hidden_size=4, tensor_model_parallel_size=1
+    )
+    setattr(config, flag, True)
+    pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+    pg_collection.expt_gtp_remat = _FakeGroup(size=2)
+
+    with pytest.raises(ValueError, match="GTP-sharded grouped expert weights"):
+        TEGroupedLinear(
+            2,
+            4,
+            4,
+            parallel_mode=None,
+            config=config,
+            init_method=init_method_normal(0.02),
+            bias=False,
+            skip_bias_add=False,
+            is_expert=True,
+            pg_collection=pg_collection,
+        )
+
+
 # ---------------------------------------------------------------------------
 # weight_prefetch=False: forward still produces correct output
 # ---------------------------------------------------------------------------
@@ -2416,14 +2449,10 @@ class TestGTPReplicatedBias:
 _NO_CALCULATOR = object()
 
 
-class TestWgradAccumBatchScheduleGate:
-    """Pre-RS wgrad accumulation stays off when num_microbatches can change mid-run.
+class TestWgradAccumBatchSchedule:
+    """Accumulation requires PP1, regardless of the global batch calculator."""
 
-    A rising consume count double-fires DDP grad-ready and drops that iteration's last
-    consume (see _is_last_expected_consume). CPU-only: the gate is decided at tagging time.
-    """
-
-    def _tag_output_layer(self, monkeypatch, schedule):
+    def _tag_output_layer(self, monkeypatch, schedule, pipeline_size):
         """Enabled flag for one output_layer param, under the calculator production builds."""
         from types import SimpleNamespace
 
@@ -2438,22 +2467,24 @@ class TestWgradAccumBatchScheduleGate:
                 data_parallel_size=1,
                 step_batch_size_schedule=schedule,
             )
-        # The stub stands in for a GTPShardedParam; only the name drives the decision.
+        # Only the parameter name and pipeline size drive eligibility.
         monkeypatch.setattr(gtp_module, "is_gtp_param", lambda p: True)
         param = SimpleNamespace()
         try:
             gtp_module.tag_gtp_params_with_names(
-                SimpleNamespace(named_parameters=lambda: [("module.output_layer.weight", param)])
+                SimpleNamespace(
+                    config=SimpleNamespace(pipeline_model_parallel_size=pipeline_size),
+                    named_parameters=lambda: [("module.output_layer.weight", param)],
+                )
             )
         finally:
             nmb.destroy_num_microbatches_calculator()
         return param._wgrad_accum_enabled
 
     @pytest.mark.parametrize(
-        "schedule, enabled",
-        # "THRESHOLD:BS THRESHOLD:BS ..." is what --step-batch-size-schedule takes.
-        [(None, True), ("0:16 1000:32", False), (_NO_CALCULATOR, True)],
-        ids=["fixed-batch", "step-schedule", "no-calculator"],
+        "schedule, pipeline_size, enabled",
+        [(None, 1, True), ("0:16 1000:32", 1, True), (_NO_CALCULATOR, 1, True), (None, 2, False)],
+        ids=["fixed-batch", "step-schedule", "no-calculator", "pipeline"],
     )
-    def test_gate(self, monkeypatch, schedule, enabled):
-        assert self._tag_output_layer(monkeypatch, schedule) is enabled
+    def test_accumulation_enabled(self, monkeypatch, schedule, pipeline_size, enabled):
+        assert self._tag_output_layer(monkeypatch, schedule, pipeline_size) is enabled
