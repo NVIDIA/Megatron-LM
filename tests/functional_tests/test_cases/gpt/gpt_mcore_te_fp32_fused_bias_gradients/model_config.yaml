@@ -11,6 +11,8 @@ MODEL_ENV_VARS:
     GPUS_PER_NODE: 2
 TEST_TYPE: checkpoint-consistency
 MODE: pretraining
+# Compare gradients saved in the checkpoints, with no TensorBoard metric assertions.
+METRICS: []
 BASE_MODEL_ARGS: &BASE_MODEL_ARGS
   --num-layers: 2
   --hidden-size: 128
