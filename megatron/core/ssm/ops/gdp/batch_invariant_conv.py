@@ -109,7 +109,7 @@ def _conv_update(
     channel, column = offset // C, offset % C
     valid = channel < D
     source = length + column - C
-    x = tl.load(X + (start + source) * D + channel, valid & (source >= 0), other=0)
+    x = tl.load(X + (start + source).to(tl.int64) * D + channel, valid & (source >= 0), other=0)
     old = tl.load(State + (slot * D + channel) * C + length + column, valid & (source < 0), other=0)
     tl.store(State + slot * D * C + offset, tl.where(source >= 0, x, old), valid)
 

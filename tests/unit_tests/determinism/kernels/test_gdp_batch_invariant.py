@@ -294,6 +294,29 @@ def test_convolution_more_than_65535_rows():
     exact(dx[:1], dx[1:])
 
 
+def test_packed_convolution_input_offsets_beyond_int32():
+    """Packed input rows need 64-bit addresses even when token counts fit int32."""
+    from megatron.core.ssm.ops.gdp.batch_invariant_conv import _conv_update
+
+    if torch.cuda.mem_get_info()[0] < 12 * 2**30:
+        pytest.skip("Large-offset regression requires 12 GiB of free GPU memory")
+    channels, width = 32768, 4
+    tokens = 2**31 // channels + 8
+    guard = 2**31
+    # Keep the old wrapped address inside a zero-filled guard allocation: an
+    # unfixed kernel produces wrong history rather than an illegal GPU access.
+    storage = torch.zeros(guard + tokens * channels, device="cuda", dtype=torch.bfloat16)
+    x = storage[guard:].view(1, tokens, channels)
+    x[0, -width:] = torch.arange(1, width + 1, device="cuda", dtype=x.dtype)[:, None]
+    state = torch.zeros(1, channels, width, device="cuda", dtype=x.dtype)
+    slots = torch.zeros(1, device="cuda", dtype=torch.int32)
+    cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    _conv_update[(1, (channels * width + 127) // 128)](
+        x, state, slots, cu, tokens, channels, width, True, 128, num_warps=4, enable_fp_fusion=False
+    )
+    exact(state[0], x[0, -width:].T)
+
+
 def test_cache_offsets_beyond_int32():
     """Slot indexing must promote before multiplying a large cache row stride."""
     from tests.unit_tests.ssm.test_gdp_batch_invariant_recurrence import inputs as recurrence_inputs
