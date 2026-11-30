@@ -797,6 +797,9 @@ def test_bulk_offload_group_keeps_untracked_sources_until_copied():
             torch.cuda._sleep(200_000_000)
         chunk.bulk_offload_group(group)
         del source
+        assert not chunk.d2h_stream.query()
+        chunk._release_copied_offload_sources()
+        assert len(group._unrecorded_sources) == 1
         # Without the held reference the buffer is free again, and this same-size allocation on
         # the compute stream takes it and overwrites it before the delayed copy reads it.
         overwrite = torch.full_like(expected, -1)
