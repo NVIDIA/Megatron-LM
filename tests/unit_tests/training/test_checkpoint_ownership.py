@@ -184,7 +184,7 @@ def test_projection_round_trips_every_spelling_of_the_aliased_fields(name, alias
                 "--no-load-optim",
                 "--ckpt-fully-parallel-load",
                 "--ckpt-fully-parallel-load-exchange-algo",
-                "gather_rounds",
+                "gather_object",
             ],
             "only with",
         ),

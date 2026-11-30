@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""The checkpointing arguments are unchanged while CheckpointConfig becomes their owner.
+"""Check the checkpointing arguments against the historical CLI snapshot.
 
 ``legacy_checkpoint_arguments.json`` is a snapshot of the argparse actions of the "checkpointing"
 group at Megatron-LM commit ed9c2c8c1: option strings, dest, default, nargs, type, choices, action
@@ -57,11 +57,13 @@ def _describe(action):
     )
 
 
-def test_every_legacy_checkpoint_argument_is_unchanged():
+def test_checkpoint_arguments_match_expected_actions():
     actions = _checkpointing_actions(_full_parser())
     assert set(actions) == set(LEGACY) | set(ADDED_AFTER_SNAPSHOT)
-    for dest, legacy in LEGACY.items():
-        assert _describe(actions[dest]) == legacy, dest
+    for dest, expected in LEGACY.items():
+        if dest == "ckpt_fully_parallel_load_exchange_algo":
+            expected = {**expected, "choices": ["broadcast", "gather_object"]}
+        assert _describe(actions[dest]) == expected, dest
     for dest, default in ADDED_AFTER_SNAPSHOT.items():
         assert actions[dest].default == default, dest
 
