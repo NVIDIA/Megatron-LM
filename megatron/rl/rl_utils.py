@@ -873,10 +873,6 @@ def colocated_inference(
     else:
         inference_model = model
 
-    inference_pg_collection = get_attr_wrapped_model(inference_model[0], "pg_collection")
-    pg_size = get_pg_size(inference_pg_collection.ep)
-    assert (n_prompts % pg_size == 0), f"{n_prompts=} must be divisible by {pg_size=}"
-
     with nvtx_range("rl/rollout-collection", time=True):
         loop = get_asyncio_loop()
         with megatron_rl_inference_mode(
