@@ -1762,6 +1762,9 @@ class TestGemma4SharedKVTraining:
         model = Gemma4DenseModelBuilder(model_config).build_model(
             pg_collection=ProcessGroupCollection.use_mpu_process_groups()
         )
+        # build_distributed_models() moves a built stage to the GPU, including the per-layer-input modules the
+        # builder attaches after construction; this test calls build_model() directly.
+        model = model.to(device)
 
         input_ids = torch.randint(0, 64, (2, 12), device=device)
         loss = model(
