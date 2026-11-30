@@ -18,6 +18,7 @@
 import copy
 import inspect
 
+from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_inference_stack_spec as default_hybrid_inference_stack_spec,
 )
@@ -212,7 +213,7 @@ class BridgeHybridModelBuilder(HybridModelBuilder):
         post_process = (
             post_process if post_process is not None else is_pp_last_stage(pg_collection.pp)
         )
-        return HybridModel(
+        model = HybridModel(
             config=model_config.transformer,
             hybrid_stack_spec=with_norm_backend(
                 self._resolve_hybrid_stack_spec(), model_config.transformer.rmsnorm_impl
@@ -228,14 +229,29 @@ class BridgeHybridModelBuilder(HybridModelBuilder):
             position_embedding_type=model_config.position_embedding_type,
             rotary_percent=model_config.rotary_percent,
             rotary_base=model_config.rotary_base,
-            rope_scaling=model_config.rope_scaling,
-            rope_scaling_factor=model_config.rope_scaling_factor,
             seq_len_interpolation_factor=model_config.seq_len_interpolation_factor,
             pre_process=pre_process,
             post_process=post_process,
             pg_collection=pg_collection,
             vp_stage=vp_stage,
         )
+        if (
+            model_config.rope_scaling
+            and model_config.position_embedding_type == "rope"
+            and isinstance(getattr(model, "rotary_pos_emb", None), RotaryEmbedding)
+        ):
+            # Configure standard RoPE before HF loading or distributed wrapping.
+            model.rotary_pos_emb = RotaryEmbedding(
+                kv_channels=model.config.kv_channels,
+                rotary_percent=model_config.rotary_percent,
+                seq_len_interpolation_factor=model_config.seq_len_interpolation_factor,
+                rotary_base=model_config.rotary_base,
+                rope_scaling=True,
+                rope_scaling_factor=model_config.rope_scaling_factor,
+                use_cpu_initialization=model.config.use_cpu_initialization,
+                cp_group=model.pg_collection.cp,
+            )
+        return model
 
 
 __all__ = [

@@ -332,6 +332,20 @@ class TestBuilderStackSpec:
         assert hybrid_stack_spec.submodules.final_norm is TENorm
 
     @patch("megatron.bridge.models.hybrid.hybrid_builder.HybridModel")
+    def test_llama3_scaling_does_not_replace_yarn(self, mock_model) -> None:
+        from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
+            YarnRotaryEmbedding,
+        )
+
+        config = _make_model_config(position_embedding_type="yarn", rope_scaling=True)
+        original = Mock(spec=YarnRotaryEmbedding)
+        mock_model.return_value.rotary_pos_emb = original
+        model = BridgeHybridModelBuilder(config).build_model(
+            Mock(), pre_process=True, post_process=True
+        )
+        assert model.rotary_pos_emb is original
+
+    @patch("megatron.bridge.models.hybrid.hybrid_builder.HybridModel")
     def test_build_model_passes_the_resolved_spec_and_restores_the_config(self, mock_model) -> None:
         def config_factory(config):
             return hybrid_stack_spec

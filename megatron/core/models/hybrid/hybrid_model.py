@@ -160,8 +160,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         seq_len_interpolation_factor (Optional[float], optional): scale of linearly
             interpolating RoPE for longer sequences. The value must be a float larger than 1.0.
              Defaults to None.
-        rope_scaling (bool, optional): Apply Llama 3 frequency scaling to RoPE.
-        rope_scaling_factor (float, optional): Llama 3 frequency scaling factor. Defaults to 8.
         output_vocab_size (int, optional): Physical output head width, including padding.
             Defaults to the input vocabulary width.
         pg_collection (ProcessGroupCollection, optional): Model communication process groups.
@@ -196,8 +194,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         pg_collection: Optional[ProcessGroupCollection] = None,
         vp_stage: Optional[int] = None,
         hybrid_layer_config_list: Optional[Sequence[HybridLayerEntry]] = None,
-        rope_scaling: bool = False,
-        rope_scaling_factor: float = 8.0,
         output_vocab_size: int | None = None,
     ) -> None:
         if vocab_size is None or max_sequence_length is None:
@@ -536,8 +532,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 rotary_percent=rotary_percent,
                 seq_len_interpolation_factor=seq_len_interpolation_factor,
                 rotary_base=rotary_base,
-                rope_scaling=rope_scaling,
-                rope_scaling_factor=rope_scaling_factor,
                 use_cpu_initialization=self.config.use_cpu_initialization,
                 cp_group=self.pg_collection.cp,
             )
