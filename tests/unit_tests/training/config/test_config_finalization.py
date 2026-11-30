@@ -421,6 +421,19 @@ def test_container_applies_precision_before_expert_overlap_checks(
         assert not cfg._finalized
 
 
+@pytest.mark.parametrize(
+    "metric", ["layer-residual-accumulator-l2:10", "layer-residual-contribution-l2:5"]
+)
+def test_shortcut_fusion_tensor_metrics(run_config, metric):
+    run_config.logger.tensor_metrics = [metric]
+    run_config.validate()
+    run_config.model.transformer.moe_shortcut_wide_residual_norm_fusion = True
+    with pytest.raises(ValueError, match=metric.split(":")[0]):
+        run_config.validate()
+    run_config.logger.tensor_metrics = ["global-param-l2:10"]
+    run_config.validate()
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_dataset_content_limit_and_execution_bound_are_distinct(run_config, packed):
     cfg = run_config

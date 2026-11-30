@@ -32,7 +32,10 @@ from megatron.core.transformer.residual_connection import (
     ResidualConnectionOperation,
     ResidualConnectionState,
 )
-from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
+from megatron.core.transformer.residual_recompute import (
+    ResidualStreamRecomputeContext,
+    build_recompute_block_end_plan,
+)
 from megatron.core.transformer.streamwise_residual_ops import (
     streamwise_sigmoid_read,
     streamwise_sigmoid_writeback,
@@ -534,15 +537,14 @@ class WriteReadNorm(_FusedWideResidualConnection):
             torch.ones(config.hidden_size, dtype=config.params_dtype, device=device)
         )
         setattr(self.weight, "sequence_parallel", config.sequence_parallel)
+        self.weight.is_rmsnorm_weight = True
         self.eps = config.layernorm_epsilon
         self.fuse_wgrad_accumulation = config.gradient_accumulation_fusion
         # Stack links must not register neighboring layers as checkpoint submodules.
         self.consumers, self.previous_read = (), None
         self.consumer_formats = ()
         self.interval = self.pending = None
-        # The first seam applies layer one's write at the read of layer two.
-        every = config.residual_stream_recompute_num_layers
-        self.starts_replay = every is None or every <= 1 or (layer_number - 2) % every == 0
+        self.starts_replay = True
 
     def resolve_formats(self, gemm_format) -> None:
         """Choose formats in consumer order and hook Linears that need replayed columns."""
@@ -564,7 +566,7 @@ class WriteReadNorm(_FusedWideResidualConnection):
 
     @staticmethod
     def _install_replayed_columns_for_wgrad(module, args, kwargs, output):
-        if not torch.is_grad_enabled():
+        if not torch.is_grad_enabled() or not module.weight.requires_grad:
             return
         operand = args[0] if args else next(iter(kwargs.values()))
         slot = column_slot(operand)
@@ -588,7 +590,10 @@ class WriteReadNorm(_FusedWideResidualConnection):
     def _open_interval(self) -> ReplayInterval:
         """Start a linked replay interval or continue the previous read's interval."""
         previous = self.previous_read.interval if self.previous_read is not None else None
-        self.interval = ReplayInterval(previous) if self.starts_replay else previous
+        if self.starts_replay or not self.training:
+            self.interval = ReplayInterval(previous)
+        else:
+            self.interval = previous
         return self.interval
 
     def _hooked_weight(self) -> Tensor:
@@ -646,7 +651,7 @@ class WriteReadNorm(_FusedWideResidualConnection):
     ):
         """Apply the write handed to this read with this read and norm."""
         # The kernel keeps the residual's dtype; ``hidden_states`` is the unwritten input residual.
-        # Fusion rejects residual-stream recomputation (seams replay through their intervals).
+        # Fused seams own their residual replay intervals.
         del hidden_states, fp32_residual_connection, branch_input_dtype
         del execution_context, recompute_context
         item = self.take()
@@ -840,16 +845,25 @@ def link_residual_seams(stack, *, prefix: str) -> None:
             return "mxfp8"
         return "bf16"
 
+    # A seam applies the preceding physical layer's write. Start a new interval after
+    # each replay block ends, or at every write when residual checkpointing is disabled.
+    starts = (True,) * len(connections)
+    if "residual_stream" in stack.config.recompute_modules:
+        ends = build_recompute_block_end_plan(
+            len(connections),
+            stack.config.residual_stream_recompute_num_layers,
+            atomic_layer_pairs=stack._residual_stream_atomic_layer_pairs,
+        )
+        starts = (True, *ends[:-1])
     last_read = None
-    for (layer, _, write), (successor, read, _) in zip(connections, connections[1:]):
+    for (layer, _, write), (successor, read, _), start in zip(connections, connections[1:], starts):
         if not isinstance(write, DeferredWrite):
             raise _unfused_error(layer)
         if not isinstance(read, WriteReadNorm):
             raise _unfused_error(successor)
         write.link(read, layer, gemm_format)
         object.__setattr__(read, "previous_read", last_read)
-        if last_read is None and not read.starts_replay:
-            raise ValueError("a fused stack's first seam must start a replay interval")
+        read.starts_replay = start
         last_read = read
         if not read.consumers:
             if isinstance(getattr(successor, "mlp", None), MoELayer):

@@ -349,7 +349,8 @@ class ShortcutMoEBlock(MegatronModule):
         a pair, one tensor per consumer: the router's (BF16) and preprocess's (the latent
         projection's, MXFP8 when it quantizes, or the dispatcher's)."""
         preprocess_input = None
-        if isinstance(shortcut_hidden, tuple):  # the fused read's norm is an identity
+        if self.fused_shortcut_read:
+            # Unpack the normalized inputs in consumer order: router, then preprocessing.
             shortcut_hidden, preprocess_input = shortcut_hidden
         if recompute_context is not None:
             shortcut_input = recompute_context.checkpoint(

@@ -11,7 +11,8 @@ import gc
 import itertools
 import weakref
 from contextlib import ExitStack, nullcontext
-from dataclasses import fields, is_dataclass, replace
+from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -43,7 +44,11 @@ from megatron.core.tensor_parallel.random import (
 from megatron.core.transformer import wide_residual
 from megatron.core.transformer.streamwise_residual_ops import streamwise_sigmoid_writeback
 from megatron.core.transformer.transformer_config import TransformerConfig
-from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, bytes_equal
+from tests.unit_tests.determinism.kernels.harness import (
+    assert_replays_bit_exact,
+    bytes_equal,
+    clone_inputs,
+)
 from tests.unit_tests.test_utilities import Utils
 
 try:
@@ -178,34 +183,20 @@ def backward_args(raw, streams=3, **options):
     return current, (saved, raw[0], dys, torch.randn_like(current))
 
 
-def buffers(outputs):
-    """Every buffer of BF16 tensors and rowwise MXFP8 operands (data, then scales); a reader
-    emitting both formats is an (MXFP8, BF16) pair."""
+def buffers(outputs, *, columnwise=False):
+    """Walk nested kernel outputs in order, exposing MXFP8 data and its scale bytes."""
     for tensor in outputs:
         if isinstance(tensor, tuple):
-            yield from buffers(tensor)
+            yield from buffers(tensor, columnwise=columnwise)
         elif type(tensor) is torch.Tensor:
             yield tensor
+        elif columnwise:
+            if tensor is not None:  # Backward omits gradients and columns that were not requested.
+                yield tensor._columnwise_data
+                yield tensor._columnwise_scale_inv
         else:
             yield tensor._rowwise_data
             yield tensor._rowwise_scale_inv
-
-
-def workspace_tensors(value):
-    """Owned scratch and outputs, for poisoning and storage-ownership assertions."""
-    if hasattr(value, "allocations"):
-        yield from value.allocations
-    elif is_dataclass(value):
-        for field in fields(value):
-            yield from workspace_tensors(getattr(value, field.name))
-    elif isinstance(value, tuple):
-        for item in value:
-            yield from workspace_tensors(item)
-    elif type(value) is torch.Tensor:
-        yield value
-    elif isinstance(value, torch.Tensor):
-        yield value._columnwise_data
-        yield value._columnwise_scale_inv
 
 
 def poison(tensors, integer=37):
@@ -219,10 +210,11 @@ def poison_bytes(tensors, byte=0xA5):
 
 
 def all_bytes_equal(actual, expected):
-    actual, expected = list(actual), list(expected)
-    assert len(actual) == len(expected)
-    for a, b in zip(actual, expected):
-        assert (a is None and b is None) or bytes_equal(a, b)
+    for a, b in zip(actual, expected, strict=True):
+        if a is None or b is None:
+            assert a is b
+        else:
+            assert bytes_equal(a, b)
 
 
 def replay_poisoned(graph, scratch, actual, expected, fill=poison):
@@ -234,39 +226,34 @@ def replay_poisoned(graph, scratch, actual, expected, fill=poison):
         all_bytes_equal(actual, expected)
 
 
-def run_with_scratch(backward, *args, **kwargs):
+def backward_with_scratch(*args, **kwargs):
     """Run a backward recording its CUDA allocations and last (non-warmup) kernel launch."""
     allocations, launches = [], []
 
-    def record_allocation(function):
-        def allocate(*args, **kwargs):
-            tensor = function(*args, **kwargs)
-            if tensor.is_cuda:
-                allocations.append(tensor)
-            return tensor
-
-        return allocate
-
-    def record_launch(original_run):
-        def record(*args, **kwargs):
-            kernel = original_run(*args, **kwargs)
-            if not kwargs.get("warmup", False):
-                launches.append(kernel)
-            return kernel
-
-        return record
+    def launch(run, *args, **kwargs):
+        kernel = run(*args, **kwargs)
+        if not kwargs.get("warmup"):
+            launches.append(kernel)
+        return kernel
 
     with ExitStack() as stack:
         for owner, name in ((torch, "empty"), (torch, "empty_like"), (torch.Tensor, "new_empty")):
-            stack.enter_context(patch.object(owner, name, record_allocation(getattr(owner, name))))
+            def allocate(*args, factory=getattr(owner, name), **kwargs):
+                tensor = factory(*args, **kwargs)
+                if tensor.is_cuda:
+                    allocations.append(tensor)
+                return tensor
+
+            stack.enter_context(patch.object(owner, name, allocate))
         for variant in backward_kernel.BACKWARD_KERNELS.values():
-            stack.enter_context(patch.object(variant, "run", record_launch(variant.run)))
-        grads, columns = backward(*args, **kwargs)
+            stack.enter_context(patch.object(variant, "run", partial(launch, variant.run)))
+        grads, columns = backward_kernel.backward(*args, **kwargs)
     # TE allocates column buffers in C++; include those through returned operands.
-    allocations.extend(workspace_tensors((grads, columns)))
+    outputs = list(buffers((grads, columns), columnwise=True))
+    allocations.extend(outputs)
     allocations = list({t.untyped_storage().data_ptr(): t for t in allocations}.values())
-    return grads, SimpleNamespace(
-        grads=grads, columns=columns, allocations=allocations, kernel=launches[-1]
+    return SimpleNamespace(
+        grads=grads, columns=columns, outputs=outputs, allocations=allocations, kernel=launches[-1]
     )
 
 
@@ -723,6 +710,9 @@ def test_rejects_invalid_inputs():
     ]:
         with torch.no_grad(), pytest.raises(ValueError, match=message):
             run(raw, 3)
+    for grad_enabled in (True, False):
+        with torch.set_grad_enabled(grad_enabled), pytest.raises(ValueError, match="only the last"):
+            run(inputs(3, 2), outputs=(("bf16", "bf16"), "bf16"))
     for outputs in [("fp8",), ("bf16", "bf16"), ()]:
         with torch.no_grad(), pytest.raises(ValueError, match="output format"):
             fwd((r, us, cs, gs), outputs=outputs)
@@ -793,13 +783,13 @@ def test_reader_formats_store_one_normalization(dtype, readers, updates, inferen
         all_bytes_equal(written(actual_current, actual_saved, ()), tape)
         for fmt, operand, (quantized, plain) in zip(outputs, operands, both, strict=True):
             expected = {"bf16": [plain], "mxfp8": [quantized], "both": [quantized, plain]}[fmt]
-            all_bytes_equal(list(buffers([operand])), list(buffers(expected)))
+            all_bytes_equal(buffers([operand]), buffers(expected))
 
 
 def test_config_tables():
     """Check forward schedule legality, long-row stability and cached backward grids."""
     choose = configs.choose_forward_config
-    for (m, h), readers, mxfp8 in itertools.product(NANO_SUPER_ULTRA_SHAPES, (1, 2), (F, T)):
+    for (m, h), readers in itertools.product(NANO_SUPER_ULTRA_SHAPES, (1, 2)):
         knobs = configs.get_backward_knobs(m, h, 3, readers)
         assert knobs.TARGET_CTAS == {3072: 456, 4096: 448, 10240: 440}[h]
         # Shared memory sets the CTAs per SM: four BF16 one-reader CTAs (128 registers), three
@@ -887,38 +877,31 @@ def test_replay_matches_saved_states(ops, interval, dtype, streams, hidden, rete
     """Replay frees the seams' input residuals in forward, restores each bit for bit and
     reproduces every gradient; backward leaves the intervals holding no tensor, and a retained
     graph's second backward raises."""
-    torch.manual_seed(853)
-    m, size = 1024, streams + pad
-    original = [torch.randn(m, streams * hidden, device="cuda", dtype=dtype)]
-    for op in ops:
-        readers, updates = _OPS[op]
-        logits = dict(device="cuda", dtype=dtype if readers else F32)
-        update_dtype = F32 if op == "N" else BF16
-        original += [
-            torch.randn(m, hidden, device="cuda", dtype=update_dtype) for _ in range(updates)
-        ]
-        original += [torch.randn(size, **logits), torch.full((size,), -0.5, **logits)]
-        if not retention:
-            original[-1] = None
-        original += [torch.randn(size, device="cuda", dtype=dtype) for _ in range(readers)]
-        original += [torch.randn(hidden, device="cuda", dtype=BF16) for _ in range(readers)]
-
     def execute(replay):
-        leaves = [v if v is None else v.detach().clone().requires_grad_() for v in original]
-        values = iter(leaves[1:])
-        current, outputs, states, inputs, storages, intervals = leaves[0], [], [], [], [], []
+        torch.manual_seed(853)
+
+        def leaf(*shape, dtype):
+            return torch.randn(*shape, device="cuda", dtype=dtype, requires_grad=True)
+
+        m, size = 1024, streams + pad
+        current = leaf(m, streams * hidden, dtype=dtype)
+        leaves = [current]
+        outputs, states, storages, intervals = [], [], [], []
         for op in ops:
             readers, updates = _OPS[op]
-            us = [next(values) for _ in range(updates)]
-            controllers = [next(values) for _ in range(2 + readers)]
-            gammas = [next(values) for _ in range(readers)]
+            logit_dtype = dtype if readers else F32
+            us = [leaf(m, hidden, dtype=F32 if op == "N" else BF16) for _ in range(updates)]
+            retain = torch.full((size,), -0.5, device="cuda", dtype=logit_dtype, requires_grad=True)
+            controllers = [leaf(size, dtype=logit_dtype), retain if retention else None]
+            controllers.extend(leaf(size, dtype=dtype) for _ in range(readers))
+            gammas = [leaf(hidden, dtype=BF16) for _ in range(readers)]
+            leaves.extend(t for t in (*us, *controllers, *gammas) if t is not None)
             if readers:
                 options = {}
                 if replay:  # every N seams start an interval, as a fused stack's reads do
-                    if len(inputs) % interval == 0:
+                    if len(storages) % interval == 0:
                         intervals.append(ReplayInterval(intervals[-1] if intervals else None))
                     options["interval"] = intervals[-1]
-                inputs.append(current.detach().clone())
                 storages.append(StorageWeakRef(current.untyped_storage()))
                 current, *ys = run((current, us, controllers, gammas), streams, **options)
                 outputs += ys
@@ -935,7 +918,6 @@ def test_replay_matches_saved_states(ops, interval, dtype, streams, hidden, rete
         # Replay frees the seams' intermediate input residuals; without it the seams keep them.
         assert any(storage.expired() for storage in storages) == replay
         loss = current.float().square().mean() + sum(y.float().square().mean() for y in outputs)
-        leaves = [leaf for leaf in leaves if leaf is not None]
         first = torch.autograd.grad(loss, leaves, retain_graph=True, allow_unused=True)
         if replay:
             # Each seam took its input residual, bit for bit (the gradients below match), and
@@ -966,7 +948,12 @@ def test_replay_interval_records_one_connected_chain():
 # ---------------------------------------------------------------- MXFP8 handoff
 
 
-mxfp8_test = QUALIFIED
+@pytest.fixture
+def model_parallel():
+    Utils.initialize_model_parallel(1, 1)
+    model_parallel_cuda_manual_seed(123)
+    yield
+    Utils.destroy_model_parallel()
 
 
 def linear(h, *, mcore=False, bias=False):
@@ -1011,12 +998,26 @@ def consume(layer, q):
     return y
 
 
+def observe_weight_grad(weight):
+    """Record the gradient visible to a post-accumulation hook."""
+    observed = []
+    weight.register_post_accumulate_grad_hook(lambda p: observed.append(p.main_grad.clone()))
+    return observed
+
+
 def leaf_grads(raw, *extra):
     return [t.grad for t in (raw[0], *raw[1], *raw[2], *raw[3])] + list(extra)
 
 
-def checkpointed_loss(layer, operand, hooks=nullcontext()):
-    """Consume ``operand`` under a reentrant (GDP-style) checkpoint: (output, loss)."""
+def consumer_loss(layer, operand, checkpointed, *, detach_saved_input=False):
+    """Return the GEMM output and its loss, optionally under a GDP-style checkpoint."""
+    if not checkpointed:
+        output = consume(layer, operand)
+        return output, output.square().sum()
+    hooks = (
+        torch.autograd.graph.saved_tensors_hooks(lambda t: t.detach(), lambda t: t)
+        if detach_saved_input else nullcontext()
+    )
     checkpoint = CheckpointWithoutOutput(fp8=MXFP8BlockScaling())
     with te.fp8_autocast(enabled=True, fp8_recipe=MXFP8BlockScaling()), hooks:
         output = checkpoint.checkpoint(lambda value: consume(layer, value), operand)
@@ -1052,7 +1053,7 @@ def reference_operand(operand, raw):
     return _ReferenceQuantization.apply(operand, normalized).requires_grad_(True)
 
 
-@mxfp8_test
+@QUALIFIED
 @pytest.mark.parametrize("m,h", MX_SHAPES)
 @pytest.mark.parametrize("readers", [1, 2])
 def test_fp32_bytes_and_te_weight_gradient(m, h, readers):
@@ -1067,8 +1068,7 @@ def test_fp32_bytes_and_te_weight_gradient(m, h, readers):
     out = boundary(raw)
     q, slot = out[1], column_slot(out[1])
     assert q._columnwise_data is None
-    assert torch.equal(q._rowwise_data, qref._rowwise_data)
-    assert torch.equal(q._rowwise_scale_inv, qref._rowwise_scale_inv)
+    all_bytes_equal(buffers((q,)), buffers((qref,)))
     if readers == 2:
         assert torch.equal(out[2], operands[1])
     dy = torch.randn(m, 128, device="cuda", dtype=BF16)
@@ -1083,13 +1083,12 @@ def test_fp32_bytes_and_te_weight_gradient(m, h, readers):
         (y, out[0], *out[2:]),
         (dy, torch.zeros_like(out[0]), *(torch.zeros_like(value) for value in out[2:])),
     )
-    assert torch.equal(slot.columns._columnwise_data, qref._columnwise_data)
-    assert torch.equal(slot.columns._columnwise_scale_inv, qref._columnwise_scale_inv)
+    assert_columns_equal((slot.columns,), (qref,))
     assert torch.equal(layer.weight.main_grad, wg)
     assert r.grad is not None and torch.isfinite(r.grad).all()
 
 
-@mxfp8_test
+@QUALIFIED
 @pytest.mark.parametrize("m,h", MX_SHAPES)
 @pytest.mark.parametrize("readers", [1, 2])
 def test_mcore_fused_backward_matches_independent_columns(m, h, readers):
@@ -1097,10 +1096,7 @@ def test_mcore_fused_backward_matches_independent_columns(m, h, readers):
     for exclusive in [False, True]:
         raw = mx_inputs(m, h, readers)
         layer = linear(h, mcore=True, bias=True)
-        observed_wgrad = []
-        layer.weight.register_post_accumulate_grad_hook(
-            lambda weight: observed_wgrad.append(weight.main_grad.clone())
-        )
+        observed_wgrad = observe_weight_grad(layer.weight)
         out = boundary(raw)
         q = out[1].view(1, m, h)  # Megatron's layout: the consumer takes a view of the read
         y = consume(layer, q if exclusive else reference_operand(out[1], raw).view(1, m, h))
@@ -1121,7 +1117,7 @@ def test_mcore_fused_backward_matches_independent_columns(m, h, readers):
     assert_grads_close(records[0][1][:-2], records[1][1][:-2])
 
 
-@mxfp8_test
+@QUALIFIED
 @pytest.mark.parametrize("replay", [False, True])
 def test_multiple_live_calls_and_replay(replay):
     raw = mx_inputs(8192, 4096, 1)
@@ -1136,7 +1132,7 @@ def test_multiple_live_calls_and_replay(replay):
     assert torch.isfinite(raw[0].grad).all() and torch.isfinite(layer.weight.main_grad).all()
 
 
-@mxfp8_test
+@QUALIFIED
 def test_handoff_rejects_missing_column_slots():
     """In training an MXFP8 read needs a ColumnSlot, and a BF16 one takes none."""
     raw = mx_inputs(2048, 2048, 1)
@@ -1145,7 +1141,7 @@ def test_handoff_rejects_missing_column_slots():
             run(raw, 3, outputs=outputs, columns=columns)
 
 
-@mxfp8_test
+@QUALIFIED
 @pytest.mark.parametrize("native_fp8_weight", [False, True])
 def test_saved_weight_keeps_identity_and_metadata(native_fp8_weight):
     # GTP's native FP8 parameter carries prefetch/communication state in Python attributes,
@@ -1164,7 +1160,7 @@ def test_saved_weight_keeps_identity_and_metadata(native_fp8_weight):
     assert torch.isfinite(layer.weight.main_grad).all()
 
 
-@mxfp8_test
+@QUALIFIED
 @pytest.mark.parametrize("m,h", NANO_SUPER_ULTRA_SHAPES)
 @torch.no_grad()
 def test_native_update_rebinding_and_captured_descriptors(m, h):
@@ -1178,28 +1174,23 @@ def test_native_update_rebinding_and_captured_descriptors(m, h):
         column = ws.columns[0]
         return (*ws.grads, column._columnwise_data, column._columnwise_scale_inv)
 
-    graphs, workspaces, expected = [], [], []
-    for state in (saved, changed):
-        _, independent = run_with_scratch(backward_kernel.backward, state, r, dys, carry, **options)
-        expected.append(tuple(None if x is None else x.clone() for x in outputs(independent)))
+    def capture(state):
+        independent = backward_with_scratch(state, r, dys, carry, **options)
+        expected = tuple(None if x is None else x.clone() for x in outputs(independent))
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            _, workspace = run_with_scratch(
-                backward_kernel.backward, state, r, dys, carry, **options
-            )
-        graphs.append(graph)
-        workspaces.append(workspace)
-    # Alternating captures must preserve independent outputs and descriptor addresses.
-    for index in (0, 1, 1, 0):
-        scratch, actual = workspace_tensors(workspaces[index]), outputs(workspaces[index])
-        replay_poisoned(graphs[index], scratch, actual, expected[index])
-    # The changed saved update must affect a derivative with an unchanged predecessor.
-    assert not torch.equal(expected[0][2], expected[1][2])
+            workspace = backward_with_scratch(state, r, dys, carry, **options)
+        return graph, workspace, expected
+
+    original, rebound = capture(saved), capture(changed)
+    for graph, workspace, expected in (original, rebound, rebound, original):
+        replay_poisoned(graph, workspace.allocations, outputs(workspace), expected)
+    assert not torch.equal(original[2][2], rebound[2][2])  # The saved update affects this derivative.
 
 
-@mxfp8_test
+@QUALIFIED
 @pytest.mark.parametrize("native_fp8_weight", [False, True])
-def test_checkpointed_handoff_publishes_one_weight_gradient(native_fp8_weight):
+def test_checkpointed_handoff_publishes_one_weight_gradient(model_parallel, native_fp8_weight):
     """A consumer under a reentrant (GDP-style) checkpoint recomputes on the seam's MXFP8
     operand in its inner graph and publishes one weight gradient, equal to the uncheckpointed
     one: the handoff never touches the GEMMs or their gradient readiness.
@@ -1207,49 +1198,36 @@ def test_checkpointed_handoff_publishes_one_weight_gradient(native_fp8_weight):
     The last variant drops every reference to the seam's operand before backward and stashes the
     checkpoint input through a detaching saved-tensor hook, as a model does: the rebuild then
     consumes a detached alias, which must still find its read's ColumnSlot."""
-    Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
-    model_parallel_cuda_manual_seed(123)
-    try:
-        with te.fp8_model_init(enabled=native_fp8_weight, recipe=MXFP8BlockScaling()):
-            layer = linear(4096, mcore=True)
-        observed = []
-        # Use the same AccumulateGrad-node hook that Megatron DDP registers.
-        accumulator = torch.autograd.graph.get_gradient_edge(layer.weight).node
-        accumulator.register_hook(lambda *unused: observed.append(layer.weight.main_grad.clone()))
-        weight_grads = []
-        for checkpointed, drop_operand in ((False, False), (True, False), (True, True)):
-            observed.clear()
-            layer.weight.main_grad.zero_()
-            current, q, router = boundary(mx_inputs(8192, 4096, 2))
-            if checkpointed:
-                stash_hooks = (
-                    torch.autograd.graph.saved_tensors_hooks(lambda t: t.detach(), lambda t: t)
-                    if drop_operand
-                    else nullcontext()
-                )
-                _, loss = checkpointed_loss(layer, q, stash_hooks)
-            else:
-                loss = consume(layer, q).square().sum()
-            if drop_operand:
-                # Only the checkpoint's detached alias remains; the rebuild must still find the
-                # ColumnSlot (otherwise TE's backward lacks the columnwise operand).
-                del q
-                gc.collect()
-            torch.autograd.backward(
-                (loss, current, router), (None, torch.ones_like(current), torch.ones_like(router))
-            )
-            assert len(observed) == 1
-            assert torch.equal(observed[0], layer.weight.main_grad)
-            assert torch.count_nonzero(observed[0]) > 0
-            weight_grads.append(observed[0])
-        assert all(torch.equal(weight_grads[0], grad) for grad in weight_grads[1:])
-    finally:
-        Utils.destroy_model_parallel()
+    with te.fp8_model_init(enabled=native_fp8_weight, recipe=MXFP8BlockScaling()):
+        layer = linear(4096, mcore=True)
+    observed = []
+    # Use the same AccumulateGrad-node hook that Megatron DDP registers.
+    accumulator = torch.autograd.graph.get_gradient_edge(layer.weight).node
+    accumulator.register_hook(lambda *unused: observed.append(layer.weight.main_grad.clone()))
+    weight_grads = []
+    for checkpointed, drop_operand in ((False, False), (True, False), (True, True)):
+        observed.clear()
+        layer.weight.main_grad.zero_()
+        current, q, router = boundary(mx_inputs(8192, 4096, 2))
+        _, loss = consumer_loss(layer, q, checkpointed, detach_saved_input=drop_operand)
+        if drop_operand:
+            # Only the checkpoint's detached alias remains; the rebuild must still find the
+            # ColumnSlot (otherwise TE's backward lacks the columnwise operand).
+            del q
+            gc.collect()
+        torch.autograd.backward(
+            (loss, current, router), (None, torch.ones_like(current), torch.ones_like(router))
+        )
+        assert len(observed) == 1
+        assert torch.equal(observed[0], layer.weight.main_grad)
+        assert torch.count_nonzero(observed[0]) > 0
+        weight_grads.append(observed[0])
+    assert all(torch.equal(weight_grads[0], grad) for grad in weight_grads[1:])
 
 
 @QUALIFIED
 @pytest.mark.parametrize("checkpointed", [False, True])
-def test_gtp_weight_gradient_matches_independent_columns(checkpointed):
+def test_gtp_weight_gradient_matches_independent_columns(model_parallel, checkpointed):
     """A GTP consumer finalizes its own weight gradient from the replayed columns, also under
     a checkpoint, exactly as from independently encoded ones.
 
@@ -1261,14 +1239,11 @@ def test_gtp_weight_gradient_matches_independent_columns(checkpointed):
     )
     from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import _make_gtp_linear
 
-    Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
-    group = None
+    world_size = torch.distributed.get_world_size()
+    if world_size < 2:
+        pytest.skip("requires at least two torchrun ranks for real GTP sharding")
+    group = torch.distributed.new_group(list(range(world_size)))
     try:
-        world_size = torch.distributed.get_world_size()
-        if world_size < 2:
-            pytest.skip("requires at least two torchrun ranks for real GTP sharding")
-        group = torch.distributed.new_group(list(range(world_size)))
-        model_parallel_cuda_manual_seed(123)
         records = []
         for handoff in (False, True):
             reset_gtp_state()
@@ -1282,12 +1257,7 @@ def test_gtp_weight_gradient_matches_independent_columns(checkpointed):
             current, q, router = boundary(raw)
             if not handoff:
                 q = reference_operand(q, raw)
-            if checkpointed:
-                output, loss = checkpointed_loss(layer, q)
-            else:
-                output = consume(layer, q)
-                loss = output.square().sum()
-
+            output, loss = consumer_loss(layer, q, checkpointed)
             torch.autograd.backward(
                 (loss, current, router), (None, torch.ones_like(current), torch.ones_like(router))
             )
@@ -1297,18 +1267,15 @@ def test_gtp_weight_gradient_matches_independent_columns(checkpointed):
             grads = [g.cpu() for g in leaf_grads(raw)]
             records.append((output.detach().cpu(), weight.main_grad.cpu(), grads))
 
-        torch.testing.assert_close(records[1][0], records[0][0], rtol=0, atol=0)
-        torch.testing.assert_close(records[1][1], records[0][1], rtol=0, atol=0)
+        torch.testing.assert_close(records[1][:2], records[0][:2], rtol=0, atol=0)
         assert_grads_close(records[1][2], records[0][2])
     finally:
         reset_gtp_state()
         _GTP_PARAMS.clear()
-        if group is not None:
-            torch.distributed.destroy_process_group(group)
-        Utils.destroy_model_parallel()
+        torch.distributed.destroy_process_group(group)
 
 
-@mxfp8_test
+@QUALIFIED
 @pytest.mark.parametrize("hidden", [32, 96, 256, 2048, 3072, 6144, 10240])
 @pytest.mark.parametrize("compact", [False, True])
 def test_generic_norm_matches_unfused_oracle(hidden, compact):
@@ -1350,11 +1317,10 @@ def test_generic_norm_matches_unfused_oracle(hidden, compact):
     expected = reference_mxfp8(
         (x * actual_rs[:, None]) * gamma.float(), columnwise=False, compact=compact
     )
-    assert torch.equal(actual._rowwise_data, expected._rowwise_data)
-    assert torch.equal(actual._rowwise_scale_inv, expected._rowwise_scale_inv)
+    all_bytes_equal(buffers((actual,)), buffers((expected,)))
 
 
-@mxfp8_test
+@QUALIFIED
 @pytest.mark.parametrize("formats,counts", [(("both",), (2,)), (("mxfp8", "both"), (1, 1))])
 def test_reads_feed_every_declared_linear_from_one_column_take(monkeypatch, formats, counts):
     """Declared Linears take each MXFP8 read directly (a "both" read is a (BF16, MXFP8) pair: BF16
@@ -1429,7 +1395,7 @@ def test_reads_feed_every_declared_linear_from_one_column_take(monkeypatch, form
     assert interval.predecessors == [None]
 
 
-@mxfp8_test
+@QUALIFIED
 @pytest.mark.parametrize(
     "streams,readers,hidden,rows,residual,formats",
     [
@@ -1499,7 +1465,7 @@ def test_fused_wgrad_accumulation_matches_ddp(readers, retention, logits, main, 
 
     plain, _, raw_plain = step(False)
     fused, flags, raw_fused = step(True)
-    assert all(bytes_equal(a, b) for a, b in zip(plain, fused))
+    all_bytes_equal(plain, fused)
     assert torch.equal(raw_plain[0].grad, raw_fused[0].grad)
     # Every used parameter took the fused path; a missing reader's read and norm weight did not.
     expected = [True] * len(flags)
@@ -1529,15 +1495,47 @@ def test_two_consumers_gradients_reach_the_kernel_separately(monkeypatch, dtype,
     assert torch.equal(dys[-1][1], g1)
     paired = [t.grad.clone() for t in (raw[0], *raw[1])]
 
-    clone = lambda t: t.detach().clone().requires_grad_()
-    raw_ref = (clone(raw[0]), *(tuple(map(clone, group)) for group in raw[1:]))
+    raw_ref = clone_inputs(raw)
     ref = run(raw_ref, 3)
     torch.autograd.backward(ref[1 : readers + 1], (*zeros, g0 + g1))
     for actual, expected in zip(paired, (raw_ref[0].grad, *(u.grad for u in raw_ref[1]))):
         torch.testing.assert_close(actual.float(), expected.float(), rtol=2e-2, atol=2e-2)
 
 
-@mxfp8_test
+@QUALIFIED
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_frozen_mxfp8_consumer_preserves_input_gradients(checkpointed):
+    m, h = 2048, 2048
+    layer = linear(h, mcore=True)
+    layer.register_forward_hook(
+        wide_residual.WriteReadNorm._install_replayed_columns_for_wgrad, with_kwargs=True
+    )
+
+    def project(x):
+        with te.fp8_autocast(enabled=True, fp8_recipe=MXFP8BlockScaling()):
+            return layer(x)[0]
+
+    dy = torch.randn(m, 128, device="cuda", dtype=BF16)
+    gradients = []
+    for trainable in (True, False):
+        layer.weight.requires_grad_(trainable)
+        raw = mx_inputs(m, h, 1)
+        interval = ReplayInterval()
+        _, x = boundary(raw, interval=interval)
+        if checkpointed:
+            y = torch.utils.checkpoint.checkpoint(project, x, use_reentrant=True)
+        else:
+            y = project(x)
+        interval.replay_before(y)
+        layer.weight.main_grad.zero_()
+        y.backward(dy)
+        assert bool(torch.count_nonzero(layer.weight.main_grad)) == trainable
+        gradients.append((raw[0].grad, raw[3][0].grad))  # Input residual and RMSNorm gamma.
+    torch.testing.assert_close(gradients[0], gradients[1], rtol=0, atol=0)
+    assert all(torch.count_nonzero(g) for g in gradients[1])
+
+
+@QUALIFIED
 def test_recomputed_consumer_and_retained_graph_backward():
     """A consumer re-run in backward (reentrant checkpoint) takes the read as an ordinary input and
     unpacks its replayed columns; a retained graph's second backward raises."""
@@ -1547,7 +1545,7 @@ def test_recomputed_consumer_and_retained_graph_backward():
     consumer = lambda x: consume(layer, x)
     grads = []
     for checkpointed in (False, True):
-        out = run(mx_inputs(m, h, 1), 3, **handoff(("mxfp8",)))
+        out = boundary(mx_inputs(m, h, 1))
         if checkpointed:
             y = torch.utils.checkpoint.checkpoint(consumer, out[1], use_reentrant=True)
         else:

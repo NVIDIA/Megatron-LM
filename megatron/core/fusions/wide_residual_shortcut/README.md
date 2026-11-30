@@ -33,12 +33,15 @@ A standalone MoE layer (outside a shortcut block, or every MoE layer without
 and dispatcher, whose gradients autograd sums. Under MXFP8 its Linears quantize that read
 themselves, unlike a block's MoE read, which goes to the shared expert's first Linear as MXFP8.
 
-During training, `--residual-stream-recompute-num-layers` sets the replay interval length
-(default one write). Each interval retains its first input residual and each write's tape.
-Before its backward GEMMs run, a replay kernel reconstructs the predecessor residuals and
-any columnwise MXFP8 operands needed for weight gradients. A second kernel swizzles scales for operands
-that need Transformer Engine's GEMM layout. Each interval triggers replay for its
-predecessor. A stack output hook handles the final interval when its consumers need columns.
+Training saves each seam's input residual by default. To checkpoint residuals, select
+`--recompute-granularity selective --recompute-modules residual_stream`. The local stack
+forms one replay block unless `--residual-stream-recompute-num-layers N` sets a block size.
+Shortcut layer pairs stay together. Each block retains its first input residual and each
+write's tape. Backward reconstructs intermediate residuals within the block. With or without
+residual checkpointing, MXFP8 weight gradients need columnwise operands prepared from the tape.
+A second kernel swizzles scales for operands that need Transformer Engine's GEMM layout.
+Each interval triggers replay for its predecessor. A stack output hook handles the final
+interval when its consumers need columns.
 Replay hands out each predecessor once, so a second backward on a retained graph raises.
 
 Residual writes are bit-identical across schedules and to replay; reader outputs differ by at
