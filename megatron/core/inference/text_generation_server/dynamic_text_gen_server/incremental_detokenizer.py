@@ -5,6 +5,7 @@
 
 import itertools
 import logging
+import re
 from typing import Any
 
 from megatron.core.inference.utils import detokenize_tokens, model_eos_token_ids
@@ -16,6 +17,8 @@ _INVALID_PREFIX_ERROR = "Invalid prefix encountered"
 # decode the first generated tokens as they read after the prompt (with or without a leading
 # space), and they bound the cost of a long prompt, which would otherwise be decoded in full.
 _PROMPT_CONTEXT_TOKENS = 8
+# A ByteFallback byte piece, as the decoder recognizes it.
+_BYTE_PIECE = re.compile(r"<0x[0-9A-Fa-f]{2}>")
 
 
 class HuggingFaceFastIncrementalDetokenizer:
@@ -65,8 +68,8 @@ class HuggingFaceFastIncrementalDetokenizer:
         self._skipped_token_ids = frozenset(huggingface_tokenizer.all_special_ids)
         self._pending_eos_token_ids: list[int] = []
         # The decoder withholds an incomplete UTF-8 character until a later token
-        # completes it. Track the withheld ids, and the ids of the decoder's last
-        # fragment as their context, so `finish` can flush them like a batch decode.
+        # completes it. Track the withheld ids, and the last decoded ids as their context,
+        # so `finish` can flush them like a batch decode.
         self._withheld_token_ids: list[int] = []
         self._context_token_ids = self._prompt_context(prompt_token_ids)
         self._decode_stream = self._new_decode_stream(self._context_token_ids)
@@ -144,6 +147,7 @@ class HuggingFaceFastIncrementalDetokenizer:
         return delta
 
     def _decode_next(self, token_id: int) -> str:
+        withheld_text = ""
         try:
             fragment = self._decode_stream.step(self._native_tokenizer, token_id)
         except (OverflowError, TypeError):
@@ -156,24 +160,45 @@ class HuggingFaceFastIncrementalDetokenizer:
                 "Resetting the incremental decoder after an invalid prefix for token ID %r.",
                 token_id,
             )
-            self._decode_stream = self._new_decode_stream()
-            self._withheld_token_ids, self._context_token_ids = [], []
+            # Emit what the decoder withheld, then restart it after the byte run that broke
+            # its prefix, so the next token keeps its spacing.
+            withheld_text = self._withheld_text()
+            self._context_token_ids = self._before_byte_run(self._context_token_ids)
+            self._decode_stream = self._new_decode_stream(self._context_token_ids)
             fragment = self._decode_stream.step(self._native_tokenizer, token_id)
         if fragment:
-            self._context_token_ids = self._withheld_token_ids + [token_id]
+            context = self._context_token_ids + self._withheld_token_ids + [token_id]
+            self._context_token_ids = context[-_PROMPT_CONTEXT_TOKENS:]
             self._withheld_token_ids = []
         else:
             self._withheld_token_ids.append(token_id)
-        return fragment or ""
+        return withheld_text + (fragment or "")
 
     def _withheld_text(self) -> str:
         """Decode the withheld ids as a batch decode would, e.g. a cut character as U+FFFD."""
-        context = self._native_tokenizer.decode(self._context_token_ids, skip_special_tokens=False)
-        text = self._native_tokenizer.decode(
-            self._context_token_ids + self._withheld_token_ids, skip_special_tokens=False
-        )
-        self._withheld_token_ids = []
-        return text[len(context) :] if text.startswith(context) else ""
+        withheld, self._withheld_token_ids = self._withheld_token_ids, []
+        if not withheld:
+            return ""
+        context = self._context_token_ids
+        for candidate in (context, self._before_byte_run(context)):
+            context_text = self._decode_text(candidate)
+            text = self._decode_text(candidate + withheld)
+            if text.startswith(context_text):
+                return text[len(context_text) :]
+        return self._decode_text(withheld)
+
+    def _before_byte_run(self, token_ids: list[int]) -> list[int]:
+        """Drop a trailing run of byte-fallback pieces (`<0xNN>`).
+
+        The ByteFallback decoder decodes a run of byte pieces as one, so withheld bytes after
+        such a run can change how its bytes decode, and the context text is then no prefix.
+        """
+        end = len(token_ids)
+        while end and _BYTE_PIECE.fullmatch(
+            self._native_tokenizer.id_to_token(token_ids[end - 1]) or ""
+        ):
+            end -= 1
+        return token_ids[:end]
 
     @property
     def text(self) -> str:

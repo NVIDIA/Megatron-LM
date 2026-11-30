@@ -56,11 +56,15 @@ class _IncrementalDetokenizer:
         return ""
 
 
-def _make_byte_level_fast_tokenizer():
+def _make_byte_level_fast_tokenizer(byte_fallback=False):
     alphabet = pre_tokenizers.ByteLevel.alphabet()
     backend = Tokenizer(models.BPE(vocab={token: i for i, token in enumerate(alphabet)}, merges=[]))
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
     backend.decoder = decoders.ByteLevel()
+    if byte_fallback:  # SentencePiece-style: ASCII pieces, and <0xNN> pieces decoded run by run
+        vocab = {chr(i): i for i in range(32, 127)} | {f"<0x{i:02X}>": 128 + i for i in range(256)}
+        backend = Tokenizer(models.BPE(vocab, [], byte_fallback=True))
+        backend.decoder = decoders.ByteFallback()
     huggingface_tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
     return SimpleNamespace(
         _tokenizer=SimpleNamespace(tokenizer=huggingface_tokenizer, include_special_tokens=True)
@@ -461,15 +465,21 @@ def test_streaming_chat_parser_handles_single_multi_turn_tool_call_request():
     )
 
 
-def test_huggingface_fast_incremental_detokenizer_preserves_utf8_boundaries():
-    tokenizer = _make_byte_level_fast_tokenizer()
+# ByteFallback: a prompt ending in the byte pieces of é, then 中 cut to its first byte.
+@pytest.mark.parametrize("prompt,text", [("", "😀 café"), ("say hé", "中"), ("say hé", "中 world")])
+def test_huggingface_fast_incremental_detokenizer_preserves_utf8_boundaries(prompt, text):
+    tokenizer = _make_byte_level_fast_tokenizer(byte_fallback=bool(prompt))
     huggingface_tokenizer = tokenizer._tokenizer.tokenizer
-    token_ids = huggingface_tokenizer.encode("😀 café", add_special_tokens=False)
-    detokenizer = HuggingFaceFastIncrementalDetokenizer(tokenizer, [])
+    prompt_token_ids = huggingface_tokenizer.encode(prompt, add_special_tokens=False)
+    token_ids = huggingface_tokenizer.encode(text, add_special_tokens=False)
+    del token_ids[1 : 3 if prompt else 1]
+    detokenizer = HuggingFaceFastIncrementalDetokenizer(tokenizer, prompt_token_ids)
 
     streamed_text = "".join(detokenizer.update([token_id]) for token_id in token_ids)
+    streamed_text += detokenizer.finish()
 
     assert streamed_text == huggingface_tokenizer.decode(token_ids, skip_special_tokens=False)
+    assert streamed_text == detokenize_generated_tokens(tokenizer, prompt_token_ids, token_ids)
     assert detokenizer.text == streamed_text
     assert detokenizer.text_length == len(streamed_text)
 
