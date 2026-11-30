@@ -1507,7 +1507,7 @@ def _ring_chunk(
 
 
 def _separate_ring_chunk(config, roles, offset, length, rank):
-    """Identify a physical GLM slice and keep each cross-layer selector group local."""
+    """Identify a physical GLM slice and validate the selector sources for its boundaries."""
     stages = config.pipeline_model_parallel_size
     if rank is None or not 0 <= rank < stages:
         raise ValueError("Separate ring chunks require their physical pipeline rank")
@@ -1541,14 +1541,13 @@ def _separate_ring_chunk(config, roles, offset, length, rank):
         if 2 * (first_dsa - 1) < end and is_dsa_skip_topk_layer(
             first_dsa, selector_offset, config.dsa_indexer_topk_freq
         ):
-            if role != "coda" or not getattr(config, "loop_ring_mtp_split_depth", 0):
+            crosses_with_reuse = role == "core" and getattr(config, "loop_reuse_sparse_kv", False)
+            if not (role == "coda" or crosses_with_reuse) or not getattr(
+                config, "loop_ring_mtp_split_depth", 0
+            ):
                 raise ValueError(
                     f"{role} chunk starts inside a DSA top-k sharing group at layer {first_dsa}"
                 )
-            from megatron.core.transformer.loop.ring_selector_p2p import coda_selector_edges
-
-            # Validate every crossing on every rank before any communicator is created.
-            coda_selector_edges(config, offset, length)
     local = LoopRoles(
         length if role == "prelude" else 0,
         length if role == "core" else 0,
@@ -1636,14 +1635,18 @@ def validate_ring_layout(
         chunks.append(chunk)
         offset += len(segment)
     if getattr(config, "loop_ring_mtp_split_depth", 0):
-        from megatron.core.transformer.loop.ring_selector_p2p import coda_selector_edges
+        from megatron.core.transformer.loop.ring_selector_p2p import selector_edges
 
-        previous = None
-        for chunk in chunks[2 * config.pipeline_model_parallel_size:]:
-            incoming, outgoing = coda_selector_edges(config, chunk.offset, chunk.local.coda)
-            if incoming != previous:
-                raise ValueError("A coda selector must be produced by the adjacent pipeline stage")
-            previous = outgoing
+        stages = config.pipeline_model_parallel_size
+        for role, section in (("core", chunks[stages:2 * stages]), ("coda", chunks[2 * stages:])):
+            previous = None
+            for chunk in section:
+                incoming, previous_out = selector_edges(
+                    config, chunk.offset, getattr(chunk.local, role), role
+                )
+                if incoming != previous:
+                    raise ValueError(f"A {role} selector must come from the adjacent pipeline stage")
+                previous = previous_out
     refuse_ring(*dict.fromkeys(violations))
     return chunks
 

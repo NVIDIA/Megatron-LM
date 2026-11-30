@@ -103,10 +103,12 @@ def parallel(stages, split_depth=0):
         Utils.destroy_model_parallel()
 
 
-def build(config, stages):
+def build(config, stages, core_counts=None):
     counts = CHUNKS[stages] if stages > 1 else [78]
     if getattr(config, "loop_ring_mtp_split_depth", 0):
         counts = [*counts[:8], 9, 9, 6, 0]
+    if core_counts:
+        counts = [*counts[:4], *core_counts, *counts[8:]]
     chunks = ["D-" * n for n in counts]
     pattern = ("|" if stages > 1 else "").join(chunks) + "/DE" * DEPTHS
     models, offsets = [], []
@@ -230,7 +232,7 @@ def check_cp_prefix_adjoint(group):
     torch.testing.assert_close(local_key.grad, expected, atol=0, rtol=0)
 
 
-def match_serial(stages, *, check_packets=False, split_depth=0):
+def match_serial(stages, *, check_packets=False, split_depth=0, core_counts=None):
     rows = torch.randint(VOCAB, (BATCH, SEQUENCE + 1), generator=torch.Generator().manual_seed(734))
     # Identical inputs on the serial DP replicas make their averaged gradients
     # the reference for a single DP replica running the same global batch in PP.
@@ -252,7 +254,10 @@ def match_serial(stages, *, check_packets=False, split_depth=0):
 
     with parallel(stages, split_depth) as cfg:
         rank = ps.get_pipeline_model_parallel_rank()
-        models, offsets = build(cfg, stages)
+        if core_counts:
+            # Two microbatch groups exercise native interleaving of core and coda packets.
+            cfg.microbatch_group_size_per_vp_stage = stages
+        models, offsets = build(cfg, stages, core_counts)
         for model, offset in zip(models, offsets):
             model.load_state_dict(
                 {n: state[_global_name(n, offset)] for n in model.state_dict()}, strict=True
@@ -363,3 +368,47 @@ def test_pp4_split_heads_matches_serial_two_pass(full_precision_gemms):
 )
 def test_pp4_async_mtp_matches_serial_two_pass(full_precision_gemms):
     match_serial(4, check_packets=True, split_depth=3)
+
+
+@pytest.mark.skipif(
+    not CUDA or os.environ.get("WORLD_SIZE") != "4", reason="requires four CUDA ranks"
+)
+def test_pp4_core_6868_matches_serial_two_pass(full_precision_gemms, monkeypatch):
+    from megatron.core.transformer.forward_replay import in_forward_replay
+    from megatron.core.transformer.loop.cross_loop_kv import CrossLoopPass
+    from megatron.core.transformer.loop.ring_selector_p2p import SelectorLink
+
+    sends, receives, bank_reads = Counter(), Counter(), Counter()
+    publish, consume, read = SelectorLink.publish, SelectorLink.consume, CrossLoopPass.read
+
+    def record_send(link, *args, **kwargs):
+        if link.ends.role == "core":
+            assert not in_forward_replay()
+            sends[link.ends.outgoing] += 1
+        return publish(link, *args, **kwargs)
+
+    def record_receive(link):
+        if link.ends.role == "core":
+            assert not in_forward_replay()
+            receives[link.ends.incoming] += 1
+        return consume(link)
+
+    def record_read(scope, module, name):
+        result = read(scope, module, name)
+        if (
+            name == "dsa_topk" and ps.get_pipeline_model_parallel_world_size() == 4
+            and not in_forward_replay()
+        ):
+            assert not scope.is_source
+            bank_reads[module.layer_number] += 1
+        return result
+
+    monkeypatch.setattr(SelectorLink, "publish", record_send)
+    monkeypatch.setattr(SelectorLink, "consume", record_receive)
+    monkeypatch.setattr(CrossLoopPass, "read", record_read)
+    match_serial(4, check_packets=True, split_depth=3, core_counts=(6, 8, 6, 8))
+    rank = int(os.environ["RANK"])
+    assert sends == ({31: BATCH}, {39: BATCH}, {}, {})[rank]
+    assert receives == ({}, {31: BATCH}, {39: BATCH}, {})[rank]
+    boundaries = (27, 33, 41, 47, 55)
+    assert bank_reads == {layer: BATCH for layer in range(*boundaries[rank:rank + 2])}

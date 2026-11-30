@@ -392,7 +392,7 @@ class LoopRingRoundView(nn.Module):
         if self._float16:
             kwargs["fp32_output"] = roles.post_process and self.view_index == self.views - 1
         selector_context = (
-            self.selector_communicator.for_microbatch(microbatch)
+            self.selector_communicator.for_microbatch(self.view_index, microbatch)
             if self.selector_communicator is not None else contextlib.nullcontext()
         )
         with selector_context, loop_ring_call(decoder, roles):
@@ -979,7 +979,7 @@ class LoopRingSchedule:
             from megatron.core.transformer.loop.ring_selector_p2p import RingSelectorCommunicator
 
             selector_communicator = RingSelectorCommunicator(
-                pp_group, ring_config, num_microbatches, coda=states[-1].decoder
+                pp_group, ring_config, num_microbatches, core=states[1].decoder, coda=states[-1].decoder
             )
             communicator = selector_communicator
         elif uses_split_mtp_heads(ring_config):
@@ -1011,7 +1011,7 @@ class LoopRingSchedule:
                 depths=depths,
                 work_by_depth=work_by_depth,
                 online_exit=online_exit,
-                selector_communicator=selector_communicator if view == views - 1 else None,
+                selector_communicator=selector_communicator,
             )
             for view, chunk, round_index in scheduled_laps
         ]

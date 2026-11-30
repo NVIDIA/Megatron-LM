@@ -89,12 +89,12 @@ class GLMDSALoopStack(GLMRingStack):
         try:
             if (
                 getattr(self.config, "loop_ring_mtp_split_depth", 0)
-                and self.loop_ring is not None and self.loop_ring.role == "coda"
+                and self.loop_ring is not None and self.loop_ring.role in ("core", "coda")
             ):
-                from megatron.core.transformer.loop.ring_selector_p2p import prewarm_coda_link
+                from megatron.core.transformer.loop.ring_selector_p2p import prewarm_selector_link
 
                 if "glm_selector_link" not in chunk_carriers:
-                    chunk_carriers["glm_selector_link"] = prewarm_coda_link(self)
+                    chunk_carriers["glm_selector_link"] = prewarm_selector_link(self)
                 link = chunk_carriers["glm_selector_link"]
             with link.bind() if link is not None else nullcontext():
                 yield

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Early integer DSA selector exchange on adjacent stages of the split-depth ring."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from weakref import WeakKeyDictionary
 
@@ -20,26 +20,32 @@ def current_ring_selector_link():
     return _ACTIVE.get()
 
 
-def coda_selector_edges(config, offset, length):
-    """Return the one-based producer ordinals that enter and leave this coda chunk."""
+def selector_edges(config, offset, length, role):
+    """One-based producer ordinals needed across either boundary of this chunk."""
     from megatron.core.transformer.experimental_attention_variant.dsa import (
         source_dsa_compute_layer,
     )
 
-    if not length:
+    first, last = (offset + 1) // 2 + 1, (offset + length + 1) // 2
+    if first > last:
         return None, None
-    first, last = offset // 2 + 1, (offset + length) // 2
     coda_start = (config.num_layers - config.loop_coda_sublayers) // 2 + 1
+    if role == "core":
+        start, end = config.loop_prelude_sublayers // 2 + 1, coda_start - 1
+    elif role == "coda":
+        start, end = coda_start, config.num_layers // 2
+    else:
+        raise ValueError(f"Unsupported ring selector role {role}")
 
     def source(block):
-        return source_dsa_compute_layer(block, coda_start, config.dsa_indexer_topk_freq)
+        return source_dsa_compute_layer(block, start, config.dsa_indexer_topk_freq)
 
     incoming = source(first) if source(first) != first else None
     outgoing = (
-        source(last + 1) if last < config.num_layers // 2 and source(last + 1) <= last else None
+        source(last + 1) if last < end and source(last + 1) <= last else None
     )
     if outgoing is not None and outgoing < first:
-        raise ValueError("A coda selector sharing group may cross only one pipeline edge")
+        raise ValueError(f"A {role} selector sharing group may cross only one pipeline edge")
     return incoming, outgoing
 
 
@@ -80,10 +86,11 @@ def get_ring_pair(pp, left):
 
 
 class _Endpoints:
-    def __init__(self, pp, config, coda, include_mtp):
+    def __init__(self, pp, config, decoder, include_mtp, role="coda"):
         stage = pp.rank()
-        self.incoming, self.outgoing = coda_selector_edges(
-            config, coda.loop_ring.offset, coda.loop_ring.local.coda
+        self.role = role
+        self.incoming, self.outgoing = selector_edges(
+            config, decoder.loop_ring.offset, getattr(decoder.loop_ring.local, role), role
         )
         self.mtp_out = include_mtp and stage == pp.size() - 2
         mtp_in = include_mtp and stage == pp.size() - 1
@@ -172,45 +179,53 @@ class SelectorLink:
 class RingSelectorCommunicator(ShiftedHeadsCommunicator):
     """Prepost each selector receive alongside, and before waiting for, its hidden state."""
 
-    def __init__(self, pp_group, config, num_microbatches, *, coda):
+    def __init__(self, pp_group, config, num_microbatches, *, core, coda):
         super().__init__(pp_group, config, num_microbatches)
-        endpoints = _Endpoints(pp_group, config, coda, include_mtp=True)
-        self._links = [SelectorLink(endpoints) for _ in range(num_microbatches)]
         views = config.virtual_pipeline_model_parallel_size
+        self._links = {}
+        # Later visits read the first-core selection from each consumer's sparse bank.
+        for view, decoder, role in ((1, core, "core"), (views - 1, coda, "coda")):
+            ends = _Endpoints(pp_group, config, decoder, include_mtp=role == "coda", role=role)
+            if ends.recv_pair is not None or ends.send_pair is not None:
+                self._links[view] = [SelectorLink(ends) for _ in range(num_microbatches)]
         self._selector_receives = iter(
             get_schedule_table(num_microbatches, views, config.microbatch_group_size_per_vp_stage)
         )
-        self._last_view = views - 1
 
-    def for_microbatch(self, microbatch):
-        return self._links[microbatch].bind()
+    def for_microbatch(self, view, microbatch):
+        links = self._links.get(view)
+        return links[microbatch].bind() if links is not None else nullcontext()
 
     def _communicate(self, *, recv_prev, tensor_shape, **kwargs):
         if recv_prev and self.current_stage > 0:
             mb, view = next(self._selector_receives)
-            link = self._links[mb]
-            if view == self._last_view and link.ends.recv_pair is not None:
+            links = self._links.get(view)
+            if links is not None and links[mb].ends.recv_pair is not None:
                 # DCP packs each local activation to a constant row cap even when the
                 # ordinary P2P code exchanges the shape at runtime.
                 if self.config.dynamic_context_parallel:
                     rows, batch = self.config.max_seqlen_per_dp_cp_rank, 1
                 else:
                     rows, batch = tensor_shape[:2]
-                link.prepost(batch, rows, torch.cuda.current_device())
+                links[mb].prepost(batch, rows, torch.cuda.current_device())
         return super()._communicate(recv_prev=recv_prev, tensor_shape=tensor_shape, **kwargs)
 
     def finish(self):
-        for link in self._links:
-            if link.ends.recv_pair is not None and not link.consumed:
-                raise RuntimeError("A split-ring selector was never consumed")
-            if link.ends.send_pair is not None and link.send is None:
-                raise RuntimeError("A split-ring selector was never sent")
-            link.finish_send()
+        for links in self._links.values():
+            for link in links:
+                if link.ends.recv_pair is not None and not link.consumed:
+                    raise RuntimeError("A split-ring selector was never consumed")
+                if link.ends.send_pair is not None and link.send is None:
+                    raise RuntimeError("A split-ring selector was never sent")
+                link.finish_send()
 
 
-def prewarm_coda_link(decoder):
+def prewarm_selector_link(decoder):
     """The single synthetic layer-prewarm request uses real cross-rank selectors."""
     return SelectorLink(
-        _Endpoints(decoder.pg_collection.pp, decoder.config, decoder, include_mtp=False),
+        _Endpoints(
+            decoder.pg_collection.pp, decoder.config, decoder, include_mtp=False,
+            role=decoder.loop_ring.role,
+        ),
         prewarm=True,
     )

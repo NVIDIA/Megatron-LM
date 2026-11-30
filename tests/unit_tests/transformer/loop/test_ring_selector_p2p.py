@@ -8,8 +8,8 @@ import torch
 
 from megatron.core.transformer.loop.ring_selector_p2p import (
     SelectorLink,
-    coda_selector_edges,
     current_ring_selector_link,
+    selector_edges,
 )
 
 
@@ -18,11 +18,24 @@ def test_coda_group_ownership():
     offset = 108
     edges = []
     for count in (9, 9, 6, 0):
-        edges.append(coda_selector_edges(config, offset, count * 2))
+        edges.append(selector_edges(config, offset, count * 2, "coda"))
         offset += count * 2
     assert edges == [(None, 63), (63, 71), (71, None), (None, None)]
     with pytest.raises(ValueError, match="only one pipeline edge"):
-        coda_selector_edges(config, 110, 2)
+        selector_edges(config, 110, 2, "coda")
+
+
+def test_core_6868_group_ownership():
+    config = SimpleNamespace(
+        num_layers=156, loop_prelude_sublayers=52, loop_coda_sublayers=48,
+        dsa_indexer_topk_freq=4,
+    )
+    offset = 52
+    edges = []
+    for blocks in (6, 8, 6, 8):
+        edges.append(selector_edges(config, offset, blocks * 2, "core"))
+        offset += blocks * 2
+    assert edges == [(None, 31), (31, 39), (39, None), (None, None)]
 
 
 def test_async_selector_requests(monkeypatch):
