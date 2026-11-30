@@ -34,7 +34,7 @@ import logging
 import os
 import warnings
 from datetime import timedelta
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 import torch
@@ -43,6 +43,9 @@ from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 
 from .tensor_parallel.gtp_parallel_layout import GTPParallelLayout
 from .utils import GlobalMemoryBuffer, is_torch_min_version
+
+if TYPE_CHECKING:
+    from .process_groups_config import ProcessGroupCollection
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +180,8 @@ _DATA_PARALLEL_GLOBAL_RANKS_WITH_CP = None
 # Partial Data parallel group information with context parallel combined.
 _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = None
 _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO = None
+# Aliases _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP when the instance counts match.
+_INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = None
 
 # combined parallel group of TP and CP
 _TENSOR_AND_CONTEXT_PARALLEL_GROUP = None
@@ -680,7 +685,9 @@ def initialize_model_parallel(
     dynamic_context_parallel: bool = False,
     min_dynamic_context_parallel_size: int = 1,
     gtp_remat_num_sequence_shards: int = 1,
-) -> None:
+    expert_num_distributed_optimizer_instances: Optional[int] = None,
+    create_separate_param_all_gather_groups: bool = False,
+) -> "ProcessGroupCollection":
     """Initialize model data parallel groups.
 
     Args:
@@ -827,6 +834,24 @@ def initialize_model_parallel(
             By default (None), it is enabled from dp group.
             Available options (choose one): [dp, dp_replica]
 
+        expert_num_distributed_optimizer_instances (int, default = None):
+            Same as ``num_distributed_optimizer_instances``, for the expert data-parallel
+            domain. Defaults to ``num_distributed_optimizer_instances``.
+
+        create_separate_param_all_gather_groups (bool, default = False):
+            Create separate dense and, when EP > 1, expert all-gather communicators
+            over the inner shard ranks. Include them in the returned collection.
+            This creates communicators; parameter-gather overlap is configured separately.
+
+    Returns:
+        ProcessGroupCollection containing the initialized ordinary groups and optional
+        all-gather groups. The AG fields are None when create_separate_param_all_gather_groups is False;
+        expt_dp_ag is also None when EP is 1. Retain this collection and pass it to model
+        components. Ordinary groups still use the existing single-grid MPU bootstrap;
+        no AG handles are stored in MPU globals. Callers may ignore the return value,
+        but it is no longer None.
+
+
     Let's say we have a total of 16 GPUs denoted by g0 ... g15 and we
     use 2 GPUs to parallelize the model tensor, and 4 GPUs to parallelize
     the model pipeline. The present function will
@@ -843,6 +868,9 @@ def initialize_model_parallel(
     with a total of 16 GPUs, rank 0 to 7 belong to the first box and
     ranks 8 to 15 belong to the second box.
     """
+    if expert_num_distributed_optimizer_instances is None:
+        expert_num_distributed_optimizer_instances = num_distributed_optimizer_instances
+
     # NCCL restricts IB SHARP usage to a single communicator group—the first one created
     # with NCCL_COLLNET_ENABLE=1. After this group is created, NCCL_COLLNET_ENABLE must be
     # set to 0 for subsequent groups.
@@ -858,8 +886,8 @@ def initialize_model_parallel(
             assert sharp_enabled_group in ["dp", "dp_replica"], "Invalid sharp_enabled_group"
             if sharp_enabled_group == "dp_replica":
                 assert (
-                    num_distributed_optimizer_instances > 1
-                ), "dp_replica group requires num_distributed_optimizer_instances > 1"
+                    expert_num_distributed_optimizer_instances > 1
+                ), "dp_replica group requires expert_num_distributed_optimizer_instances > 1"
     else:
         assert (
             sharp_enabled_group is None
@@ -882,7 +910,7 @@ def initialize_model_parallel(
     # assume one instance when GTP_remat/EGTP is active.
     assert not (
         (gtp_remat_size > 1 or expert_gtp_remat_size > 1)
-        and num_distributed_optimizer_instances > 1
+        and max(num_distributed_optimizer_instances, expert_num_distributed_optimizer_instances) > 1
     ), "GTP_remat with num_distributed_optimizer_instances > 1 is not yet supported."
 
     # Resolve weight placement separately from token ownership. Only bootstrap sees
@@ -1616,10 +1644,10 @@ def initialize_model_parallel(
     ), "Inter partial expert data group is already initialized"
 
     assert (
-        expert_data_parallel_size % num_distributed_optimizer_instances == 0
+        expert_data_parallel_size % expert_num_distributed_optimizer_instances == 0
     ), "Expert data parallel size should be divisible by partial DistOpt shard factor"
     intra_partial_expert_data_parallel_size = (
-        expert_data_parallel_size // num_distributed_optimizer_instances
+        expert_data_parallel_size // expert_num_distributed_optimizer_instances
     )
 
     # Gloo only on the non-EGTP path (EGTP + Gloo out of scope; the EGTP optimizer uses DCP).
@@ -1642,7 +1670,7 @@ def initialize_model_parallel(
             _EXPERT_DATA_PARALLEL_GROUP = group
             _EXPERT_DATA_PARALLEL_GROUP_GLOO = group_gloo
 
-        if num_distributed_optimizer_instances > 1:
+        if expert_num_distributed_optimizer_instances > 1:
             # Create groups for Partial DistOpt, one for intra-partial DP domain
             # Another for inter-partial DP domain
 
@@ -1652,7 +1680,10 @@ def initialize_model_parallel(
             hierarchical_groups, hierarchical_groups_gloo = create_hierarchical_groups(
                 rank,
                 ranks,
-                [intra_partial_expert_data_parallel_size, num_distributed_optimizer_instances],
+                [
+                    intra_partial_expert_data_parallel_size,
+                    expert_num_distributed_optimizer_instances,
+                ],
                 create_gloo_process_groups=create_gloo_process_groups,
                 pg_options=[
                     get_nccl_options("intra_ep_dp", nccl_comm_cfgs),
@@ -1706,6 +1737,23 @@ def initialize_model_parallel(
 
     ### End of expert related parallel groups initialization
 
+    # Dense inter-instance group: the expert one when the counts match, else built from dense ranks.
+    global _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP
+    if num_distributed_optimizer_instances == expert_num_distributed_optimizer_instances:
+        _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
+    elif num_distributed_optimizer_instances > 1:
+        for ranks_with_cp in weight_replica_rank_sets:
+            for offset in range(intra_partial_data_parallel_size):
+                inter_ranks = ranks_with_cp[offset::intra_partial_data_parallel_size]
+                group = create_group(
+                    inter_ranks,
+                    timeout=timeout,
+                    pg_options=get_nccl_options("inter_ep_dp", nccl_comm_cfgs),
+                    group_desc="INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP",
+                )
+                if rank in inter_ranks:
+                    _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = group
+
     # build the intra distributed optimizer instance group
     global _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
     assert (
@@ -1753,13 +1801,32 @@ def initialize_model_parallel(
     # we could stick it there
     _set_global_memory_buffer()
 
+    # Bootstrap compatibility: ordinary groups still come from the existing MPU grid.
+    # Import here because process_groups_config itself imports parallel_state.
+    from .process_groups_config import ProcessGroupCollection
+
+    pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+    if create_separate_param_all_gather_groups:
+        pg_collection.dp_cp_ag, pg_collection.expt_dp_ag = create_all_gather_groups(
+            for_expert_parallelism=expert_model_parallel_size > 1,
+            timeout=timeout,
+            nccl_comm_cfgs=nccl_comm_cfgs,
+        )
+    return pg_collection
+
 
 def create_all_gather_groups(for_expert_parallelism=False, timeout=None, nccl_comm_cfgs=None):
     """
     Helper function to create all-gather process groups for AG/RS overlap.
 
-    Creates separate communicators with the same ranks as data parallel groups
-    to enable overlapping all-gather operations with reduce-scatter operations.
+    Creates separate communicators with the same ordered ranks as the inner data
+    parallel shard groups, including CP for dense parameters. With one optimizer
+    instance these are the full data parallel groups. This enables overlapping
+    all-gather operations with reduce-scatter operations. Megatron-FSDP v1 rejects
+    separate AG groups with HSDP and HFSDP.
+    Prefer initialize_model_parallel(create_separate_param_all_gather_groups=True) for standard bootstrap
+    and retain its returned collection. This helper always creates new, caller-owned groups;
+    do not call it again to retrieve groups already created by the initializer.
 
     Args:
         for_expert_parallelism (bool): If True, also creates AG group for expert parameters.
@@ -1794,15 +1861,22 @@ def create_all_gather_groups(for_expert_parallelism=False, timeout=None, nccl_co
     # Reconstructing it from CP and GTP sizes would count shared ranks twice.
     dp_cp_ag_group = None
     assert _WEIGHT_REPLICA_RANK_SETS is not None
-    for ranks_with_cp in _WEIGHT_REPLICA_RANK_SETS:
-        group_with_cp_ag = create_group(
-            ranks_with_cp,
-            timeout=timeout,
-            pg_options=get_nccl_options('dp_cp', nccl_comm_cfgs or {}),
-            group_desc='DATA_PARALLEL_GROUP_WITH_CP_AG',
-        )
-        if rank in ranks_with_cp:
-            dp_cp_ag_group = group_with_cp_ag
+    inner_dp_size = get_data_parallel_group(
+        with_context_parallel=True, with_gtp_remat=False, partial_data_parallel=True
+    ).size()
+    for replica_ranks in _WEIGHT_REPLICA_RANK_SETS:
+        # Match initialize_model_parallel's contiguous inner-DP partition. Enumerate
+        # every group on every rank to preserve collective group-creation order.
+        for start in range(0, len(replica_ranks), inner_dp_size):
+            shard_ranks = replica_ranks[start : start + inner_dp_size]
+            group_with_cp_ag = create_group(
+                shard_ranks,
+                timeout=timeout,
+                pg_options=get_nccl_options('dp_cp', nccl_comm_cfgs or {}),
+                group_desc='DATA_PARALLEL_GROUP_WITH_CP_AG',
+            )
+            if rank in shard_ranks:
+                dp_cp_ag_group = group_with_cp_ag
 
     # Create expert DP all-gather group if requested
     expt_dp_ag_group = None
@@ -1822,15 +1896,20 @@ def create_all_gather_groups(for_expert_parallelism=False, timeout=None, nccl_co
             rank_offset=0,
         )
 
+        inner_expert_dp_size = get_expert_data_parallel_group(
+            with_gtp_remat=False, partial_expert_data_parallel=True
+        ).size()
         for expert_dp_ranks in expert_rank_gen.get_ranks('dp'):
-            expert_dp_ag = create_group(
-                expert_dp_ranks,
-                timeout=timeout,
-                pg_options=get_nccl_options("ep_dp", nccl_comm_cfgs or {}),
-                group_desc='EXPERT_DATA_PARALLEL_GROUP_AG',
-            )
-            if rank in expert_dp_ranks:
-                expt_dp_ag_group = expert_dp_ag
+            for start in range(0, len(expert_dp_ranks), inner_expert_dp_size):
+                shard_ranks = expert_dp_ranks[start : start + inner_expert_dp_size]
+                expert_dp_ag = create_group(
+                    shard_ranks,
+                    timeout=timeout,
+                    pg_options=get_nccl_options("ep_dp", nccl_comm_cfgs or {}),
+                    group_desc='EXPERT_DATA_PARALLEL_GROUP_AG',
+                )
+                if rank in shard_ranks:
+                    expt_dp_ag_group = expert_dp_ag
 
     return dp_cp_ag_group, expt_dp_ag_group
 
@@ -2975,21 +3054,23 @@ def get_intra_distributed_optimizer_instance_group(check_initialized=True):
     return _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
 
 
-def get_inter_distributed_optimizer_instance_group(check_initialized=True):
-    """Get the group spanning the different distributed optimizer instances.
-    Attention and MLP/Expert share same inter-instance group, so only built
-    inter_partial_expert_data_parallel_group, and return it at here.
+def get_inter_distributed_optimizer_instance_group(check_initialized=True, expert=False):
+    """Get the group spanning the different distributed optimizer instances, for the dense
+    (default) or expert parameters. Both are the same group when their instance counts match.
 
     Deprecated: reads the global parallel state. Use the caller-provided
-    pg_collection.inter_dist_opt group. See docs/developer/parallel-state-deprecation.md for
-    migration details and optional-group handling.
+    pg_collection.inter_dist_opt (dense) or pg_collection.inter_expt_dist_opt (expert) group.
+    See docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    handling.
     """
+    group = (
+        _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
+        if expert
+        else _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP
+    )
     if check_initialized:
-        assert _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP is not None, (
-            "Attention and MLP/Expert share same inter distributed optimize instance group, "
-            "which has not been initialized"
-        )
-    return _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
+        assert group is not None, "Inter distributed optimizer instance group is not initialized"
+    return group
 
 
 ### End of expert-related functions region
@@ -3226,6 +3307,9 @@ def destroy_model_parallel():
     global _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
     _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP = None
     # End of expert parallelism destroy.
+
+    global _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP
+    _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = None
 
     global _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
     _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = None
