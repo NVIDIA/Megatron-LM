@@ -293,6 +293,8 @@ class MultiLatentAttention(Attention):
         is_mtp_layer: bool = False,
         name: str | None = None,
     ) -> None:
+        if config.context_parallel_size > 1 and config.attention_cp_layout == "contiguous":
+            raise ValueError("MultiLatentAttention does not support contiguous attention CP.")
         # TODO(nschank): Restructure so that the Attention initializer knows which specific
         # submodules it will construct, so that MLASelfAttentionSubmodules honors that interface.
         super().__init__(
@@ -497,13 +499,8 @@ class MultiLatentAttention(Attention):
         *,
         inference_params: BaseInferenceContext | None = None,
         packed_sequence_cp_metadata=None,
-        shared_prefix_forest=None,
     ):
         """Forward pass for multi-latent attention"""
-        if shared_prefix_forest is not None:
-            raise NotImplementedError(
-                "shared-prefix forest attention does not support multi-latent attention"
-            )
         assert (
             packed_sequence_cp_metadata is None
         ), "MLA does not support packed-sequence chunkwise CP metadata."
