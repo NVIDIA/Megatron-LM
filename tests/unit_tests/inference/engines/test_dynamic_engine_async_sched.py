@@ -958,6 +958,7 @@ _ASYNC_PARALLEL_SCENARIOS = (
             "expert_tensor_parallel_size": 2,
             "num_moe_experts": 4,
             "use_moe_layer_spec": True,
+            "moe_token_dispatcher_type": "allgather",
         },
         signals=("etp", "moe", "parallel"),
     ),
@@ -2575,7 +2576,9 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                 )
             graph_output_pointers = _recorded(runtime, "cuda-graph-output-pointer", 1)
             assert graph_output_pointers
-            assert controller._all_logits_cuda.data_ptr() not in graph_output_pointers
+            # A block graph outputs the controller's logits buffer; layer graphs never do.
+            block_scope = context.inference_cuda_graph_scope == InferenceCudaGraphScope.block
+            assert (controller._all_logits_cuda.data_ptr() in graph_output_pointers) == block_scope
         if "graph-decode-config" in signals:
             assert not context.use_cuda_graphs_for_non_decode_steps
             assert context.config.cuda_graph_sizing_distribution == (

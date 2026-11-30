@@ -1386,6 +1386,7 @@ class DynamicEngineTestConfig:
     use_moe_layer_spec: bool = False
     num_moe_experts: Optional[int] = None
     moe_grouped_gemm: Optional[bool] = None
+    moe_token_dispatcher_type: str = TransformerConfig.moe_token_dispatcher_type
     sequence_parallel: bool = False
 
     use_fixed_output_lengths: bool = False
@@ -1779,6 +1780,7 @@ class DynamicInferenceEngineTestBase:
                 expert_tensor_parallel_size=test_config.expert_tensor_parallel_size,
                 num_moe_experts=num_moe_experts,
                 moe_grouped_gemm=bool(test_config.moe_grouped_gemm),
+                moe_token_dispatcher_type=test_config.moe_token_dispatcher_type,
                 sequence_parallel=test_config.sequence_parallel,
                 pipeline_dtype=torch.bfloat16,
                 add_bias_linear=test_config.expert_model_parallel_size == 1
@@ -1937,6 +1939,7 @@ class DynamicInferenceEngineTestBase:
                 expert_tensor_parallel_size=test_config.expert_tensor_parallel_size,
                 num_moe_experts=num_moe_experts,
                 moe_grouped_gemm=bool(test_config.moe_grouped_gemm),
+                moe_token_dispatcher_type=test_config.moe_token_dispatcher_type,
                 sequence_parallel=test_config.sequence_parallel,
                 pipeline_dtype=torch.bfloat16,
                 add_bias_linear=test_config.expert_model_parallel_size == 1
