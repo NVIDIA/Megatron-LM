@@ -32,6 +32,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.quantized_dbu
     QuantizedDBuffer,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
+from tests.unit_tests.distributed.mfsdp_v2.training_utils import MSETrainer
 
 
 class TinyModel(nn.Module):
@@ -296,36 +297,17 @@ def test_local_accumulation_matches_reference(
     )
     microbatches = tuple(zip(inputs.unbind(), targets.unbind()))
 
-    def train(model, optimizer, *, reduce_grads: bool) -> list[torch.Tensor]:
-        losses = []
-        for _ in range(5):
-            optimizer.zero_grad(set_to_none=set_to_none)
-            for index, (inputs, targets) in enumerate(microbatches):
-                with context.finalize_gradients(
-                    mode=(
-                        gradient_finalization_mode
-                        if index == num_microbatches - 1
-                        else GradientFinalizationMode.SKIP_OUTER
-                    )
-                ):
-                    loss = torch.nn.functional.mse_loss(model(inputs), targets)
-                    losses.append(loss.detach())
-                    backward_loss = loss / num_microbatches
-                    if reduce_grads:
-                        # Without FSDP, the reference averages gradients across ranks below
-                        # and applies grad_scale through its loss.
-                        backward_loss *= grad_scale
-                    backward_loss.backward()
-            if reduce_grads:
-                for parameter in model.parameters():
-                    dist.all_reduce(parameter.grad, op=dist.ReduceOp.AVG)
-            elif gradient_finalization_mode is GradientFinalizationMode.REDUCE_OUTER:
-                context.finish_grad_sync()
-            optimizer.step()
-        return losses
-
-    actual_losses = train(model, optimizer, reduce_grads=False)
-    expected_losses = train(reference, reference_optimizer, reduce_grads=True)
+    trainer = MSETrainer(set_to_none=set_to_none, finalization_mode=gradient_finalization_mode)
+    reference_trainer = MSETrainer(
+        set_to_none=set_to_none,
+        reduce_grads=True,
+        backward_scale=grad_scale,
+        finalization_mode=gradient_finalization_mode,
+    )
+    actual_losses = trainer.train(model, optimizer, microbatches, context=context)
+    expected_losses = reference_trainer.train(
+        reference, reference_optimizer, microbatches, context=context
+    )
     torch.testing.assert_close(torch.stack(actual_losses), torch.stack(expected_losses))
 
 
