@@ -66,7 +66,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.training.config.instantiate_utils import instantiate
-from tests.unit_tests.test_utilities import clear_nvte_env_vars
+from tests.unit_tests.test_utilities import Utils, clear_nvte_env_vars
 
 
 def _config(**kwargs):
@@ -1664,14 +1664,25 @@ def _cpu_sliding_window_causal_mask(sq, skv, window_size):
 
 
 class TestGemma4SharedKVTraining:
-    """Run a real tiny dense model with shared KV through forward and backward on CPU."""
+    """Run a real tiny dense model with shared KV through forward and backward.
+
+    A launched distributed run (such as Megatron-LM's unit-test CI) runs it on its GPU; a plain pytest run runs it on
+    CPU in its own single-rank gloo group.
+    """
 
     @pytest.fixture
-    def cpu_model_parallel(self, monkeypatch, tmp_path):
+    def model_parallel_device(self, monkeypatch, tmp_path):
         if torch.distributed.is_initialized():
-            # The test builds on CPU in its own single-rank gloo group, which a launched
-            # distributed run (such as Megatron-LM's unit-test CI) has already replaced.
-            pytest.skip("Needs its own single-rank CPU process group.")
+            if not torch.cuda.is_available():
+                pytest.skip("A launched run builds the model on its GPU.")
+            Utils.initialize_model_parallel(1, 1)
+            tensor_parallel.model_parallel_cuda_manual_seed(0)
+            try:
+                with torch.compiler.set_stance("force_eager"):
+                    yield "cuda"
+            finally:
+                Utils.destroy_model_parallel()
+            return
         # The local dense layer spec runs on CPU once RoPE, the sliding-window mask, the dropout RNG fork and the
         # final norm stop assuming CUDA, and MCore's torch.compile'd activations run eagerly.
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -1705,13 +1716,14 @@ class TestGemma4SharedKVTraining:
         parallel_state.initialize_model_parallel()
         try:
             with torch.compiler.set_stance("force_eager"):
-                yield
+                yield "cpu"
         finally:
             parallel_state.destroy_model_parallel()
             torch.distributed.destroy_process_group()
             clear_nvte_env_vars()
 
-    def test_every_trainable_parameter_gets_a_gradient(self, cpu_model_parallel):
+    def test_every_trainable_parameter_gets_a_gradient(self, model_parallel_device):
+        device = model_parallel_device
         hf_config = Gemma4TextConfig(
             hidden_size=32,
             intermediate_size=64,
@@ -1742,7 +1754,7 @@ class TestGemma4SharedKVTraining:
         model_config.make_vocab_size_divisible_by = 1
         model_config.params_dtype = torch.float32
         model_config.bf16 = False
-        model_config.use_cpu_initialization = True
+        model_config.use_cpu_initialization = device == "cpu"
         model_config.gradient_accumulation_fusion = False
         model_config.cross_entropy_loss_fusion = False
         model_config.finalize()
@@ -1751,12 +1763,14 @@ class TestGemma4SharedKVTraining:
             pg_collection=ProcessGroupCollection.use_mpu_process_groups()
         )
 
-        input_ids = torch.randint(0, 64, (2, 12))
+        input_ids = torch.randint(0, 64, (2, 12), device=device)
         loss = model(
             input_ids=input_ids,
-            position_ids=torch.arange(12).expand(2, -1),
-            attention_mask=torch.ones(1, 1, 12, 12, dtype=torch.bool).triu(diagonal=1),
-            labels=torch.randint(0, 64, (2, 12)),
+            position_ids=torch.arange(12, device=device).expand(2, -1),
+            attention_mask=torch.ones(1, 1, 12, 12, dtype=torch.bool, device=device).triu(
+                diagonal=1
+            ),
+            labels=torch.randint(0, 64, (2, 12), device=device),
         )
         loss.mean().backward()
 
