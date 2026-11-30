@@ -1,7 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import asyncio
-import gc
 import logging
 import time
 from collections import OrderedDict, deque
@@ -25,8 +24,7 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
     DecodeOnly,
     TextGenerationController,
 )
-from megatron.core.inference.utils import Counter, InferenceMode
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.inference.utils import Counter, DeferredFullGC, InferenceMode
 from megatron.core.transformer.cuda_graphs import CudaGraphManager, delete_cuda_graphs
 from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
@@ -166,6 +164,8 @@ class DynamicInferenceEngine(
     # object.__new__), and admitting a request reads this. An int is immutable, so
     # the += in resume() still rebinds onto the instance.
     _weight_epoch: int = 0
+    # True while a start_suspended engine awaits its first resume().
+    _deferred_cuda_graph_capture: bool = False
 
     # Defaults for instances created without __init__ (tests build the engine via __new__).
     payload_stager: Optional[RequestPayloadStager] = None
@@ -176,8 +176,6 @@ class DynamicInferenceEngine(
     # Instances created without __init__ run in the default gc mode whatever the config default
     # is, so their suspend, resume, step and idle hooks leave Python GC unchanged.
     gc_mode: str = "default"
-    _in_custom_gc_mode: bool = False
-    _gc_freeze_pending: bool = False
 
     @deprecate_args(
         *DEPRECATED_ARGS,
@@ -202,10 +200,7 @@ class DynamicInferenceEngine(
                 if isinstance(module, ShortcutMoEBlock):
                     module.setup_inference_overlap()
 
-        if inference_config.pg_collection is not None:
-            self.pg_collection = inference_config.pg_collection
-        else:
-            self.pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        self.pg_collection = inference_config.resolve_pg_collection()
 
         # Initialization options.
         self.controller = controller
@@ -230,6 +225,7 @@ class DynamicInferenceEngine(
         self.metrics_writer = inference_config.metrics_writer
         self.logging_step_interval = inference_config.logging_step_interval
         self.unified_memory_level = inference_config.unified_memory_level
+        start_suspended = inference_config.start_suspended
         self.use_synchronous_zmq_collectives = inference_config.use_synchronous_zmq_collectives
         self.ep_consensus_interval = inference_config.ep_consensus_interval
         self.gc_mode = inference_config.gc_mode
@@ -295,13 +291,31 @@ class DynamicInferenceEngine(
                             max_step = int(val)
                     self.inference_step_offset = int(max_step)
 
-        # Mark the inference engine as active. Cleared in `suspend()` and re-set in `resume()`.
-        InferenceMode.set_active()
+        if start_suspended:
+            # The weights may not be present yet, so CUDA-graph capture waits for the first
+            # resume(), and gc_mode entry follows capture as on every resume(). Requests can
+            # still be queued. The buffers follow kv_cache_management_mode, as after a suspend().
+            self._deferred_cuda_graph_capture = True
+            InferenceMode.unset_active()
+            self.context.deallocate_inference_state_buffers()
+            self.resume_request_ids = []
+            self.state = EngineState.SUSPENDED
+            self._state_events[EngineState.RUNNING].clear()
+            # PAUSED too, as after pause() then suspend(), so a pause() before resume() returns.
+            self._state_events[EngineState.PAUSED].set()
+            self._state_events[EngineState.SUSPENDED].set()
+            logger.info(
+                "> dynamic_engine.py: constructed suspended; "
+                "the first resume() captures cuda graphs."
+            )
+        else:
+            # Mark the inference engine as active. Cleared in `suspend()` and re-set in `resume()`.
+            InferenceMode.set_active()
 
-        # Create cuda graphs.
-        self.create_cuda_graphs()
+            # Create cuda graphs.
+            self.create_cuda_graphs()
 
-        self._enter_custom_gc_mode()
+            self._enter_custom_gc_mode()
 
     def _initialize_disaggregation_state(self) -> None:
         """Hook overridden by the KV-handoff engine composition."""
@@ -538,6 +552,10 @@ class DynamicInferenceEngine(
 
         context = self.context
         controller = self.controller
+
+        # Pre-compile the ReplaySSM commit kernel, which runs eagerly outside the graphs.
+        if getattr(context, "mamba_replay", None) is not None:
+            context.mamba_replay.warmup_commit()
 
         time_start = time.time()
         mem_stats_start = torch.cuda.memory_stats()
@@ -789,69 +807,24 @@ class DynamicInferenceEngine(
             )
 
     def _enter_custom_gc_mode(self) -> None:
-        """Apply `gc_mode` after CUDA graph capture during engine start or resume.
+        """Apply `gc_mode` during engine start or resume (see `DeferredFullGC`)."""
+        if self.gc_mode == "defer_full":
+            DeferredFullGC.set_active()
 
-        On PyTorch < 2.9 (`FREEZE_GC` in `cuda_graphs.py`), each capture is bracketed with a
-        process-wide `gc.freeze()` and `gc.unfreeze()`, so a graph captured inline later, for
-        a batch shape that `create_cuda_graphs` skipped, would unfreeze the heap frozen here.
-        Serving is not expected to hit that path.
-        """
-        if self.gc_mode == "default":
-            return
-        self._in_custom_gc_mode = True
-        self._collect_and_freeze_gc()
-        # freeze_pending=True means we want to freeze again when the engine first drains,
-        # after the first requests have built their long-lived state. A drain only counts
-        # after an engine step has run, so we need to record the _gc_mode_entry_step.
-        self._gc_freeze_pending = True
-        self._gc_mode_entry_step = self.context.step_count
-
-    def _freeze_gc_after_first_request_drain(self) -> None:
-        """Freeze the state built by the first requests, then start scheduled collection."""
-        self._gc_freeze_pending = False
-        self._collect_and_freeze_gc()
-        if self.gc_mode == "freeze_overlap":
-            # Automatic GC stays on until here. Disabling it from engine setup left all garbage
-            # from first-use kernel compilation for one long collection after the first forward.
-            self._gc_was_enabled = gc.isenabled()
-            gc.disable()
-            self.controller._overlap_gc = True
-
-    def _collect_and_freeze_gc(self) -> None:
-        """Collect, then exclude long-lived engine objects from later GC scans."""
-        gc.collect()
-        gc.freeze()
-        # A second collect() is needed for freeze() to take effect.
-        gc.collect()
-
-    def _collect_gc_while_idle(self, drained: bool) -> None:
-        """Do the GC work `gc_mode` owes while every EP rank is idle."""
-        if not self._in_custom_gc_mode:
-            return
-        if self._gc_freeze_pending:
-            if drained and self.context.step_count > self._gc_mode_entry_step:
-                self._freeze_gc_after_first_request_drain()
-        elif self.controller._overlap_gc:
-            self.controller._trigger_gc_now()
+    def _collect_gc_while_idle(self) -> None:
+        """Run the full collection `gc_mode` deferred, if one is due, while the engine is idle."""
+        if self.gc_mode == "defer_full":
+            DeferredFullGC.collect_if_due()
 
     def _exit_custom_gc_mode(self) -> None:
-        """Stop using custom `gc_mode` and go back to the Python default GC mode."""
-        if not self._in_custom_gc_mode:
+        """Restore CPython's automatic full collections and run the one `gc_mode` deferred."""
+        if self.gc_mode != "defer_full":
             return
-        self._in_custom_gc_mode = False
-        self._gc_freeze_pending = False
-        if self.controller._overlap_gc:
-            self.controller._overlap_gc = False
-            if self._gc_was_enabled:
-                gc.enable()
-        gc.collect()
-        gc.unfreeze()
-        # Anything collected now became cyclic garbage while frozen, so freezing kept it alive.
         allocated = torch.cuda.memory_allocated()
-        collected = gc.collect()
+        collected = DeferredFullGC.unset_active()
         if collected:
             logger.info(
-                f"gc_mode={self.gc_mode} retained {collected} garbage objects holding "
+                f"gc_mode={self.gc_mode} deferred {collected} garbage objects holding "
                 f"{allocated - torch.cuda.memory_allocated()} bytes of CUDA memory until now"
             )
 
@@ -986,12 +959,18 @@ class DynamicInferenceEngine(
             alloc_time = time.time() - alloc_time
 
             capture_time = time.time()
-            if (
+            if self._deferred_cuda_graph_capture or (
                 self.context.kv_cache_management_mode != KVCacheManagementMode.PERSIST
                 and not self.context.static_kv_memory_pointers
             ):
                 self.create_cuda_graphs()
             capture_time = time.time() - capture_time
+
+            if self._deferred_cuda_graph_capture:
+                # Media queued before the first resume() was encoded without the weights, and
+                # the capture cleared its context entries: re-encode it in the refresh below.
+                self._invalidate_vision_state(ignore_allow_stale=True)
+                self._deferred_cuda_graph_capture = False
 
             # Request records outlive the context buffers. Refresh every stale
             # VLM record, including PERSIST/OFFLOAD requests that need not be
