@@ -5208,27 +5208,45 @@ class TestRollTensorWithCPSubgroup:
         chunks = tensor.chunk(2 * cp_size, dim=dim)
         return torch.cat([chunks[cp_rank], chunks[2 * cp_size - 1 - cp_rank]], dim=dim)
 
+    @staticmethod
+    def _spy_boundary_exchange(monkeypatch):
+        """Record the group of each all-gather and fail on any P2P launch.
+
+        P2P would be the only point-to-point traffic on the CP communicator, so NCCL
+        connects it lazily inside the first roll, which can hang when CP spans nodes.
+        """
+        seen_groups = []
+        real_all_gather = torch.distributed.all_gather_into_tensor
+
+        def spy_all_gather(output, tensor, group=None, **kwargs):
+            seen_groups.append(group)
+            return real_all_gather(output, tensor, group=group, **kwargs)
+
+        def no_p2p(ops):
+            raise AssertionError("CP boundary exchange must not use P2P")
+
+        monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", spy_all_gather)
+        monkeypatch.setattr(torch.distributed, "batch_isend_irecv", no_p2p)
+        return seen_groups
+
+    @staticmethod
+    def _values(shape, dtype):
+        """Distinct float values, or a bool pattern that changes across shard boundaries."""
+        values = torch.arange(torch.Size(shape).numel(), device="cuda").reshape(shape)
+        return values % 3 == 0 if dtype == torch.bool else values.to(dtype)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bool])
     @pytest.mark.parametrize("dims", [0, 1, -1])
-    def test_roll_tensor_cp_boundary_exchange(self, monkeypatch, dims):
+    def test_roll_tensor_cp_boundary_exchange(self, monkeypatch, dims, dtype):
         cp_group = get_context_parallel_group()
         cp_size = cp_group.size()
         cp_rank = torch.distributed.get_rank(group=cp_group)
 
-        # Spy on the batched P2P launch: every boundary-exchange op must be
-        # addressed to the CP communicator, never the default (WORLD) group.
-        seen_groups = []
-        calls = []
-        real_batch_isend_irecv = torch.distributed.batch_isend_irecv
+        # Every boundary exchange must be one all-gather on the CP communicator, never
+        # P2P and never the default (WORLD) group.
+        seen_groups = self._spy_boundary_exchange(monkeypatch)
 
-        def spy_batch_isend_irecv(ops):
-            seen_groups.extend(op.group for op in ops)
-            calls.append(len(ops))
-            return real_batch_isend_irecv(ops)
-
-        monkeypatch.setattr(torch.distributed, "batch_isend_irecv", spy_batch_isend_irecv)
-
-        full = torch.arange(16 * 2 * 3, dtype=torch.float32, device="cuda").reshape(16, 2, 3)
-        full = full.movedim(0, dims)
+        full = self._values((16, 2, 3), dtype).movedim(0, dims)
         # Oracle: the documented single-rank semantics on the full sequence.
         expected_full, _ = roll_tensor(full.clone(), shifts=-1, dims=dims)
         expected_local = self._cp_shard(expected_full, cp_rank, cp_size, dim=dims)
@@ -5238,28 +5256,21 @@ class TestRollTensorWithCPSubgroup:
 
         assert torch.equal(rolled, expected_local)
         assert rolled_sum == expected_local.sum()
-        assert seen_groups, "CP boundary exchange must go through batch_isend_irecv"
-        assert len(calls) == 1
-        assert all(group is cp_group for group in seen_groups)
+        assert len(seen_groups) == 1, "CP boundary exchange must be one all-gather"
+        assert seen_groups[0] is cp_group
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bool])
     @pytest.mark.parametrize("dims", [-1, 0, 1])
-    def test_roll_tensor_packed_seq_cp_boundary_exchange(self, monkeypatch, dims):
+    def test_roll_tensor_packed_seq_cp_boundary_exchange(self, monkeypatch, dims, dtype):
         cp_group = get_context_parallel_group()
         cp_size = cp_group.size()
         cp_rank = torch.distributed.get_rank(group=cp_group)
 
-        seen_batches = []
-        real_batch_isend_irecv = torch.distributed.batch_isend_irecv
-
-        def spy_batch_isend_irecv(ops):
-            seen_batches.append([op.group for op in ops])
-            return real_batch_isend_irecv(ops)
-
-        monkeypatch.setattr(torch.distributed, "batch_isend_irecv", spy_batch_isend_irecv)
+        seen_groups = self._spy_boundary_exchange(monkeypatch)
 
         seq_lengths = [8, 16]  # each divisible by 2 * cp_size
         cu_seqlens = torch.tensor([0, 8, 24], dtype=torch.int32, device="cuda")
-        full = torch.arange(2 * 3 * 24, dtype=torch.float32, device="cuda").reshape(2, 3, 24)
+        full = self._values((2, 3, 24), dtype)
 
         packed_seq_params = PackedSeqParams(cu_seqlens_q=cu_seqlens)
         # Oracle: single-rank packed semantics (per-sequence roll) on the full tensor.
@@ -5284,9 +5295,8 @@ class TestRollTensorWithCPSubgroup:
 
         assert torch.equal(rolled, expected_local)
         assert rolled_sum == expected_local.sum()
-        assert len(seen_batches) == 1, "All packed documents must share one boundary exchange"
-        assert seen_batches[0]
-        assert all(group is cp_group for group in seen_batches[0])
+        assert len(seen_groups) == 1, "All packed documents must share one all-gather"
+        assert seen_groups[0] is cp_group
 
 
 class TestLearnedOutputContract:
