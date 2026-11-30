@@ -65,6 +65,9 @@ AutoMapping.register_module_type("Gemma4TransformerLayer", "replicated")
 AutoMapping.register_module_type("Gemma4TopKRouter", "replicated")
 AutoMapping.register_module_type("Gemma4MoELayer", "replicated")
 AutoMapping.register_module_type("SharedExpertMLP", "column")
+# The MoE layer spec uses this post-norm linear as linear_proj. Unregistered, its name falls
+# through to AutoMapping's norm fallback and the weight would be treated as replicated.
+AutoMapping.register_module_type("TERowParallelLinearLayerNorm", "row")
 
 
 class _Gemma4QKVMapping(QKVMapping):

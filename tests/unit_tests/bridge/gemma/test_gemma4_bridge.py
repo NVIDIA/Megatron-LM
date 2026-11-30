@@ -905,32 +905,40 @@ def _saved_tensors(path):
 class TestGemma4WeightRoundTrip:
     """HF -> Megatron -> HF weight round trip through the Gemma 4 builders."""
 
-    def setup_method(self, method):
-        Utils.initialize_model_parallel(1, 1)
-
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
-    @pytest.mark.parametrize("variant", sorted(_TEXT_TOY_VARIANTS))
-    def test_hf_weights_round_trip_exactly(self, tmp_path_dist_ckpt, variant):
+    @pytest.mark.parametrize(
+        ("variant", "tp"), [("dense", 1), ("moe", 1), ("moe", 2)], ids=["dense", "moe", "moe-tp2"]
+    )
+    def test_hf_weights_round_trip_exactly(self, tmp_path_dist_ckpt, variant, tp):
         from transformers import Gemma4ForCausalLM
 
         from megatron.bridge.models import AutoBridge
         from tests.unit_tests.dist_checkpointing import TempNamedDir
 
-        config = Gemma4TextConfig(**_TEXT_TOY_CONFIG, **_TEXT_TOY_VARIANTS[variant])
+        if Utils.world_size % tp:
+            pytest.skip(f"Needs a world size divisible by TP={tp}.")
+        Utils.initialize_model_parallel(tp, 1)
+        # TP=2 needs every attention type's KV heads to split; the toy's global layers have one.
+        overrides = {"num_global_key_value_heads": 2} if tp > 1 else {}
+        config = Gemma4TextConfig(
+            **{**_TEXT_TOY_CONFIG, **_TEXT_TOY_VARIANTS[variant], **overrides}
+        )
         torch.manual_seed(1234)
         hf_model = Gemma4ForCausalLM(config).to(torch.bfloat16)
 
         # Transformers saves only on rank 0 once torch.distributed is initialized, so every rank
         # reads the checkpoint from one shared directory.
-        with TempNamedDir(tmp_path_dist_ckpt / f"gemma4_{variant}_round_trip") as hf_path:
+        with TempNamedDir(tmp_path_dist_ckpt / f"gemma4_{variant}_tp{tp}_round_trip") as hf_path:
             if torch.distributed.get_rank() == 0:
                 hf_model.save_pretrained(hf_path)
             torch.distributed.barrier()
             expected = _saved_tensors(hf_path)
             bridge = AutoBridge.from_hf_pretrained(hf_path)
-            models = bridge.get_model(wrap_with_ddp=False)
+            model_config = bridge.get_model_config()
+            model_config.transformer.tensor_model_parallel_size = tp
+            models = bridge.get_model(model_config, wrap_with_ddp=False)
             exported = {
                 name: tensor
                 for name, tensor in bridge.export_hf_weights(models, cpu=True, show_progress=False)
