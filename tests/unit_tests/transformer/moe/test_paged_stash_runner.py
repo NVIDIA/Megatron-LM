@@ -376,15 +376,20 @@ def _rerun_runner(monkeypatch, grows):
     return runner, dispatcher
 
 
-def test_rerun_reports_grown_receive_capacity_only_when_a_backend_grew(monkeypatch, caplog):
+def test_rerun_reports_grown_receive_capacity_only_when_a_backend_grew(monkeypatch):
     """HybridEP reports a required capacity but has no receive budget: no NCCL EP message."""
-    caplog.set_level("INFO", logger="megatron.core.transformer.moe.paged_stash")
+    messages = []
+    # log_single_rank writes on rank 0 only; record the calls so the test holds on every rank.
+    monkeypatch.setattr(
+        "megatron.core.transformer.moe.paged_stash.log_single_rank",
+        lambda logger, level, message: messages.append(message),
+    )
 
     runner, dispatcher = _rerun_runner(monkeypatch, grows=False)
     runner.prepare_for_rerun(is_training=False)
     dispatcher.grow_ep_recv_capacity.assert_called_once_with(4096)
-    assert "NCCL EP: grew" not in caplog.text
+    assert not any("NCCL EP: grew" in m for m in messages)
 
     runner, _ = _rerun_runner(monkeypatch, grows=True)
     runner.prepare_for_rerun(is_training=False)
-    assert "NCCL EP: grew the receive capacity to 4096" in caplog.text
+    assert any("NCCL EP: grew the receive capacity to 4096" in m for m in messages)
