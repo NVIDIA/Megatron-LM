@@ -13,7 +13,7 @@ from megatron.core.inference.moe.sigmoid_topk import is_sigmoid_topk_supported, 
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
-from megatron.core.shared_prefix import get_shared_prefix_plan
+from megatron.core.shared_prefix import capturing_cuda_graph, get_shared_prefix_plan
 from megatron.core.ssm.mamba_context_parallel import _redo_attention_load_balancing
 from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
@@ -958,9 +958,11 @@ class TopKRouter(Router):
                 # Ranks hold unequal shares of a shared-prefix batch:
                 # each divides by the group's mean share, not its own.
                 num_local_tokens = token_weights.sum().float()
+                num_ranks = 1
                 for group in self._get_aux_loss_groups(packed_seq_params).loss_reduce_groups:
                     torch.distributed.all_reduce(num_local_tokens, group=group)
-                num_local_tokens = num_local_tokens.clamp(min=1) / self.tp_cp_group.size()
+                    num_ranks *= group.size()
+                num_local_tokens = num_local_tokens.clamp(min=1) / num_ranks
                 z_loss = (logits.logsumexp(-1).square() * token_weights).sum()
                 z_loss = z_loss * moe_z_loss_coeff / num_local_tokens
             if self.calculate_per_token_loss:
@@ -1361,8 +1363,6 @@ class TopKRouter(Router):
         """Segments reading each of this rank's rows of a shared-prefix batch, else None."""
         if packed_seq_params is None or packed_seq_params.seq_prefix is None:
             return None
-        from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
-
         config = self.config
         cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
         cp_size = cp_group.size() if cp_group is not None else 1
@@ -1375,17 +1375,21 @@ class TopKRouter(Router):
                     f"{self.routing_type} routing",
                 ),
                 (config.moe_expert_capacity_factor is not None, "expert capacity"),
+                (config.moe_expert_rank_capacity_factor is not None, "expert-rank capacity"),
                 # Every segment reading a row would share its one random draw.
                 (config.moe_input_jitter_eps is not None, "input jitter"),
                 (config.moe_router_force_load_balancing, "forced load balancing"),
+                (config.moe_router_force_biased is not None, "forced biased routing"),
                 # A chunk's offset into the rows does not reach the router.
                 (config.mlp_chunks_for_training > 1, "chunked MLPs"),
+                # The batch dimension it restores puts the rows in another order.
+                (packed_seq_params.tokens_per_sample is not None, "tokens_per_sample"),
                 (
                     cp_size > 1
                     and "contiguous" in (config.attention_cp_layout, config.linear_cp_layout),
                     "the contiguous context-parallel layout",
                 ),
-                (is_graph_capturing() or is_graph_warmup(), "CUDA graphs"),
+                (capturing_cuda_graph(), "CUDA graphs"),
             )
             if hit
         ]
