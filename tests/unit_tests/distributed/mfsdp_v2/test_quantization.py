@@ -39,6 +39,23 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.quantized_dbu
 )
 
 
+def build_mesh(distributed_setup, inner_dp_size=None):
+    """Build a 1-D DP mesh when inner_dp_size is None, otherwise a named 2-D mesh."""
+    world_size = distributed_setup.world_size
+    mesh_shape = (world_size,)
+    mesh_dim_names = None
+    if inner_dp_size is not None:
+        if world_size < 2 * inner_dp_size or world_size % inner_dp_size != 0:
+            pytest.skip(
+                "Requires at least two outer ranks and world size divisible by inner DP size."
+            )
+        mesh_shape = (world_size // inner_dp_size, inner_dp_size)
+        mesh_dim_names = ("dp_outer", "dp_inner")
+    return init_device_mesh(
+        distributed_setup.device.type, mesh_shape, mesh_dim_names=mesh_dim_names
+    )
+
+
 def _make_mlp(device):
     kwargs = {"params_dtype": torch.bfloat16, "device": device}
     return nn.Sequential(te.Linear(64, 128, **kwargs), nn.GELU(), te.Linear(128, 32, **kwargs))
@@ -203,18 +220,7 @@ def test_mxfp8_mlp_training_matches_reference(
     world_size = distributed_setup.world_size
     if world_size < 2:
         pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
-    mesh_shape = (world_size,)
-    mesh_dim_names = None
-    if inner_dp_size is not None:
-        if world_size < 2 * inner_dp_size or world_size % inner_dp_size != 0:
-            pytest.skip(
-                "Requires at least two outer ranks and world size divisible by inner DP size."
-            )
-        mesh_shape = (world_size // inner_dp_size, inner_dp_size)
-        mesh_dim_names = ("dp_outer", "dp_inner")
-    mesh = init_device_mesh(
-        distributed_setup.device.type, mesh_shape, mesh_dim_names=mesh_dim_names
-    )
+    mesh = build_mesh(distributed_setup, inner_dp_size)
     device = distributed_setup.device
     recipe = MXFP8BlockScaling()
     with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
