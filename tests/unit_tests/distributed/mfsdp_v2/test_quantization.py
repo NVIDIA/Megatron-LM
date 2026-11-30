@@ -271,42 +271,64 @@ def _check_mxfp8_mlp_matches_reference(
 
 @pytest.mark.launch_on_gb200
 @requires_mxfp8
-@pytest.mark.parametrize("placements", _MXFP8_PLACEMENTS)
 @pytest.mark.parametrize(
-    "shard_layout", [ShardLayout.PADDED, ShardLayout.UNPADDED], ids=["padded", "unpadded"]
+    "placements, shard_layout, num_microbatches, inner_dp_size",
+    [
+        pytest.param(
+            *case.values,
+            shard_layout,
+            1,
+            None,
+            id=f"{case.id}-{shard_layout.value}",
+            marks=case.marks,
+        )
+        for case in _MXFP8_PLACEMENTS
+        for shard_layout in (ShardLayout.PADDED, ShardLayout.UNPADDED)
+    ]
+    + [
+        pytest.param(
+            *case.values,
+            ShardLayout.PADDED,
+            num_microbatches,
+            inner_dp_size,
+            id=f"{case.id}-inner{inner_dp_size}-mb{num_microbatches}",
+            marks=case.marks,
+        )
+        for case in _MXFP8_2D_PLACEMENTS
+        for inner_dp_size in (1, 4)
+        for num_microbatches in (1, 3)
+    ],
 )
-def test_mxfp8_mlp_training_matches_reference(distributed_setup, placements, shard_layout):
-    """MXFP8 MLP losses track an independently trained unsharded model.
+def test_mxfp8_mlp_training_matches_reference(
+    distributed_setup, placements, shard_layout, num_microbatches, inner_dp_size
+):
+    """MXFP8 MLP losses on 1-D and 2-D DP meshes track an independently trained unsharded model.
 
     With ``ShardLayout.UNPADDED`` the two weights (128x64 and 32x128) pack into 12288 elements
     split at 32-row block boundaries, so on 8 ranks some ranks own no weight rows at all.
     """
-    if distributed_setup.world_size < 2:
-        pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
-    mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
-    _check_mxfp8_mlp_matches_reference(
-        distributed_setup, mesh, placements, num_microbatches=1, shard_layout=shard_layout
-    )
-
-
-@pytest.mark.launch_on_gb200
-@requires_mxfp8
-@pytest.mark.parametrize("placements", _MXFP8_2D_PLACEMENTS)
-@pytest.mark.parametrize("num_microbatches", [1, 3])
-@pytest.mark.parametrize("inner_dp_size", [1, 4])
-def test_mxfp8_mlp_training_on_2d_mesh_matches_reference(
-    distributed_setup, placements, num_microbatches, inner_dp_size
-):
-    """MXFP8 MLP losses on a 2-D DP mesh track an independently trained unsharded model."""
     world_size = distributed_setup.world_size
-    if world_size < 2 * inner_dp_size or world_size % inner_dp_size != 0:
-        pytest.skip("Requires at least two outer ranks and world size divisible by inner DP size.")
+    if world_size < 2:
+        pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
+    mesh_shape = (world_size,)
+    mesh_dim_names = None
+    if inner_dp_size is not None:
+        if world_size < 2 * inner_dp_size or world_size % inner_dp_size != 0:
+            pytest.skip(
+                "Requires at least two outer ranks and world size divisible by inner DP size."
+            )
+        mesh_shape = (world_size // inner_dp_size, inner_dp_size)
+        mesh_dim_names = ("dp_outer", "dp_inner")
     mesh = init_device_mesh(
-        distributed_setup.device.type,
-        (world_size // inner_dp_size, inner_dp_size),
-        mesh_dim_names=("dp_outer", "dp_inner"),
+        distributed_setup.device.type, mesh_shape, mesh_dim_names=mesh_dim_names
     )
-    _check_mxfp8_mlp_matches_reference(distributed_setup, mesh, placements, num_microbatches)
+    _check_mxfp8_mlp_matches_reference(
+        distributed_setup,
+        mesh,
+        placements,
+        num_microbatches=num_microbatches,
+        shard_layout=shard_layout,
+    )
 
 
 @pytest.mark.launch_on_gb200
