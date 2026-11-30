@@ -488,6 +488,8 @@ class PretrainConfigContainer(ConfigContainerBase):
             optimizer = replace(optimizer, **dict.fromkeys(_FROZEN_OPTIMIZER_FLAGS, False))
         # Every optimizer check sees the policy that will run; the live config stays unchanged.
         effective = replace(self, optimizer=optimizer)
+        if not self.builds_optimizer():
+            effective.checkpoint = replace(self.checkpoint, load_optim=False)
         ConfigContainerBase.validate(effective)
         # Config-only topology checks also run when validating a recipe off-cluster.
         # Launch world-size checks remain in the runtime parallel-size helpers.

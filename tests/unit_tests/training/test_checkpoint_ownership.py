@@ -14,6 +14,7 @@ from megatron.training import async_utils, global_vars, training
 from megatron.training.argument_utils import (
     checkpoint_config_from_args,
     inference_cfg_container_from_args,
+    pretrain_cfg_container_from_args,
     project_checkpoint_policy,
 )
 from megatron.training.arguments import parse_args, validate_args
@@ -21,6 +22,7 @@ from megatron.training.config import (
     CheckpointConfig,
     InferenceConfigContainer,
     InferenceSetupConfig,
+    RLConfig,
 )
 from megatron.training.utils import common_utils
 
@@ -407,6 +409,35 @@ def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, 
     run_config.finalize()
     assert run_config.checkpoint.load_optim is False
     assert warnings_log == ['enabling --no-load-optim: the run builds no optimizer.']
+
+
+@pytest.mark.parametrize("cli", [False, True], ids=["native", "cli"])
+def test_a_run_without_an_optimizer_accepts_the_streaming_load(run_config, warnings_log, cli):
+    """--stream-ckpt-dequant requires load_optim off; it is left unset here. A rollout-only run is
+    rejected while it builds its optimizer and accepted under --rl-skip-optimizer: validate() checks
+    the load policy finalize() derives, which validate_args has already derived on the CLI."""
+
+    def container(**skips):
+        rl = dict(perform_rl_step=True, rl_rollout_only=True, **skips)
+        if cli:
+            flags = ["--" + name.replace("_", "-") for name in rl]
+            args = _validated("--stream-ckpt-dequant", "--train-iters", "10", *flags)
+            return pretrain_cfg_container_from_args(args)
+        run_config.checkpoint = CheckpointConfig(stream_ckpt_dequant=True)
+        run_config.rl = RLConfig(**rl)
+        run_config.train.micro_batch_size, run_config.train.train_iters = 1, 10
+        return run_config
+
+    with pytest.raises(AssertionError, match="requires --no-load-optim"):
+        container(rl_skip_trainer_logprobs=True).validate()
+    cfg = container(rl_skip_optimizer=True, rl_skip_trainer_logprobs=True)
+    before = asdict(cfg.checkpoint)
+    cfg.validate()
+    assert asdict(cfg.checkpoint) == before and cfg.checkpoint.load_optim is (not cli)
+    cfg.finalize()
+    cfg.finalize()
+    assert cfg.checkpoint.load_optim is False
+    assert len(warnings_log) == (0 if cli else 1)
 
 
 def test_set_global_variables_finalizes_an_inference_container(monkeypatch):
