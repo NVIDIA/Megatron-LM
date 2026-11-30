@@ -87,6 +87,7 @@ SAMPLING_FIELD_POLICY = {
     "streaming": "preserve",
     "streaming_interval": "preserve",
     "do_kv_handoff": "preserve",
+    "is_greedy": "preserve",
 }
 
 
