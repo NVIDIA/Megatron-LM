@@ -450,6 +450,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             gtp_remat_group is not None
             and get_pg_size(gtp_remat_group) > 1
             and getattr(p, 'is_gtp_weight_remat', False)
+            and getattr(p, 'gtp_storage_placement', None) != 'whole_matrix'
         )
         gtp_remat_size = get_pg_size(gtp_remat_group) if gtp_active else 1
 
