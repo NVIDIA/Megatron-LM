@@ -21,6 +21,7 @@ The FP32 state is committed only at fixed block boundaries. Cache right-hand
 sides and inverse-factor rows are BF16; all mode switches preserve this contract.
 """
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -486,30 +487,33 @@ class GDPCache:
         ):
             raise ValueError("Supported C=16/32 and K,V=16/32/64/128")
 
-        def zeros(shape: tuple, dtype: torch.dtype) -> torch.Tensor:
-            return torch.zeros(shape, device=device, dtype=dtype)
+        storage = torch.zeros(
+            (slots, cls.storage_size(heads, key_dim, value_dim, block_size)),
+            device=device,
+            dtype=torch.float32,
+        )
+        return cls.from_storage(storage, heads, key_dim, value_dim, block_size)
 
-        return cls(
-            zeros((slots, heads, key_dim, value_dim), torch.float32),
-            zeros((slots, heads, block_size, key_dim), torch.bfloat16),
-            zeros((slots, heads, block_size), torch.float32),
-            zeros((slots, heads, block_size, block_size), torch.bfloat16),
-            zeros((slots, heads, block_size, value_dim), torch.bfloat16),
-            zeros((slots, heads), torch.int32),
+    @staticmethod
+    def _field_specs(heads: int, key_dim: int, value_dim: int, block_size: int):
+        """One layout definition for allocation, packed views, and validation."""
+        c = block_size
+        return (
+            ((heads, key_dim, value_dim), torch.float32),
+            ((heads, c, key_dim), torch.bfloat16),
+            ((heads, c), torch.float32),
+            ((heads, c, c), torch.bfloat16),
+            ((heads, c, value_dim), torch.bfloat16),
+            ((heads,), torch.int32),
         )
 
     @staticmethod
     def storage_size(heads: int, key_dim: int, value_dim: int, block_size: int = 16) -> int:
         """Return FP32 storage elements for one complete request cache."""
-        c = block_size
-        sizes = (
-            heads * key_dim * value_dim * 4,
-            heads * c * key_dim * 2,
-            heads * c * 4,
-            heads * c * c * 2,
-            heads * c * value_dim * 2,
-            heads * 4,
-        )
+        sizes = [
+            math.prod(shape) * dtype.itemsize
+            for shape, dtype in GDPCache._field_specs(heads, key_dim, value_dim, block_size)
+        ]
         if any(n % 4 for n in sizes):
             raise ValueError("Cache fields must be aligned to four bytes")
         return sum(sizes) // 4
@@ -528,14 +532,7 @@ class GDPCache:
             or not storage.is_contiguous()
         ):
             raise ValueError("Expected contiguous FP32 [slots,complete_cache_size]")
-        specs = (
-            ((heads, key_dim, value_dim), torch.float32),
-            ((heads, c, key_dim), torch.bfloat16),
-            ((heads, c), torch.float32),
-            ((heads, c, c), torch.bfloat16),
-            ((heads, c, value_dim), torch.bfloat16),
-            ((heads,), torch.int32),
-        )
+        specs = cls._field_specs(heads, key_dim, value_dim, c)
         fields = []
         offset_bytes = 0
         for shape, dtype in specs:
@@ -623,17 +620,10 @@ def _validate(
     c = cache.keys.shape[2]
     if c not in (16, 32) or d not in (16, 32, 64, 128) or w not in (16, 32, 64, 128):
         raise ValueError("Supported C=16/32 and K,V=16/32/64/128")
-    specs = (
-        ((count, h, d, w), torch.float32),
-        ((count, h, c, d), torch.bfloat16),
-        ((count, h, c), torch.float32),
-        ((count, h, c, c), torch.bfloat16),
-        ((count, h, c, w), torch.bfloat16),
-        ((count, h), torch.int32),
-    )
+    specs = cache._field_specs(h, d, w, c)
     for x, (shape, dtype) in zip(cache.tensors(), specs):
         if (
-            x.shape != shape
+            x.shape != (count, *shape)
             or x.dtype != dtype
             or x.device != q.device
             or count < 1
