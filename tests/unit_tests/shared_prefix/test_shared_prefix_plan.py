@@ -379,3 +379,13 @@ def test_custom_hybrid_layer_must_opt_in():
     invoke_custom_layer(layer, hidden_states, packed_seq_params=_flat_pack())
     layer.supports_shared_prefix = True
     invoke_custom_layer(layer, hidden_states, packed_seq_params=_pack())
+
+
+def test_plan_forks():
+    """One fork per (first row of the holder, head length); the rows of a shorter dependent
+    end in -1."""
+    plan = get_shared_prefix_plan(_pack())
+    assert [(start, length, rows.tolist()) for start, length, rows in plan.forks] == [
+        (0, 6, [[20, 21, 22, 23, 24], [32, 33, 34, 35, -1]]),
+        (12, 4, [[28, 29, 30]]),
+    ]

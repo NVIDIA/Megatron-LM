@@ -728,6 +728,52 @@ def test_chunk_gated_delta_product_varlen_replays(M):
     )
 
 
+def test_gdp_shared_prefix_states_replays():
+    """A shared-prefix pack hands each prefix head's end state to the sequences that continue it.
+
+    Two forks on one head gather its rows twice and every dependent of a fork gathers the same
+    state, so both gathers accumulate duplicates in backward. A sum per sequence stands in for
+    the FLA kernel, whose own replays differ.
+    """
+    from megatron.core.ssm.gated_delta_product import _shared_prefix_states
+
+    seeded()
+    M, H, K, V = 2, 4, 32, 32
+    head, dependent, dependents = 1024, 32, 64
+    T = 2 * head + dependents * dependent
+    q = torch.randn(1, T, H, K, device="cuda", requires_grad=True)
+    k = torch.randn(1, T * M, H, K, device="cuda", requires_grad=True)
+    v = torch.randn(1, T * M, H, V, device="cuda", requires_grad=True)
+    g = (-torch.rand(1, T, H, device="cuda") * 0.1).requires_grad_(True)
+    beta = torch.rand(1, T * M, H, device="cuda", requires_grad=True)
+    cu_seqlens = torch.tensor(
+        [0, head, *range(2 * head, T + 1, dependent)], dtype=torch.int32, device="cuda"
+    )
+    rows = torch.arange(2 * head, T, device="cuda").unflatten(0, (dependents, dependent))
+    # (first row of the head, head tokens reused, rows of the dependents)
+    forks = ((0, 1000, rows[:32]), (0, 500, rows[32:48]), (head, 700, rows[48:]))
+
+    def end_states(q, k, v, g, beta, num_householder, cu_seqlens, **_):
+        states = []
+        for first, last in cu_seqlens.unfold(0, 2, 1).tolist():
+            steps = slice(first * num_householder, last * num_householder)
+            state = torch.einsum("thk,thv->hkv", k[0, steps] * beta[0, steps, :, None], v[0, steps])
+            decayed = q[0, first:last] * g[0, first:last, :, None].exp()
+            states.append(state + decayed.sum(0)[..., None])
+        return None, torch.stack(states)
+
+    assert_replays_bit_exact(
+        lambda q, k, v, g, beta: _shared_prefix_states(
+            end_states, q, k, v, g, beta, cu_seqlens, forks
+        ),
+        (q, k, v, g, beta),
+        replays=3,
+        grad_outputs={"out": torch.randn(cu_seqlens.numel() - 1, H, K, V, device="cuda")},
+        contention=True,
+        what="GDP shared-prefix states",
+    )
+
+
 @pytest.mark.parametrize("gate_in_kernel", [False, True])
 def test_fused_recurrent_gated_delta_rule_update_replays(gate_in_kernel):
     from megatron.core.ssm.ops.gdp.fused_recurrent import fused_recurrent_gated_delta_rule_update

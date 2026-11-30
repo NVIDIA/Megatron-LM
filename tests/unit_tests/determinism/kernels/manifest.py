@@ -615,7 +615,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(C + "test_ssm_conv1d.py",),
         kind="external-lib",
         notes="Dao-AILab causal_conv1d; channel-last backward reduces dweight/dbias with "
-        "atomicAdd unless CAUSAL_CONV1D_DETERMINISTIC (>=1.6.0) picks the workspace path.",
+        "atomicAdd unless CAUSAL_CONV1D_DETERMINISTIC (>=1.6.0) picks the workspace path. The "
+        "channel-first redo of the first outputs of shared-prefix dependents replays through "
+        "the mixer.",
     ),
     KernelEntry(
         name="ssm_mamba2_varlen_kernels",
@@ -963,7 +965,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "(ops/mamba2/cudnn_ssd.py). Module-level replay, on both training backends: "
         "test_ssm_conv1d.py::TestMambaMixerDeterminism; "
         "kernels replayed piecewise in test_ssm_kernels.py. Runtime helper projections, "
-        "convolution and CP collectives are replayed in runtime/test_ssm_replay.py.",
+        "convolution and CP collectives are replayed in runtime/test_ssm_replay.py. A "
+        "shared-prefix pack replays through the mixer in TestMambaMixerDeterminism under torch "
+        "deterministic algorithms.",
     ),
     KernelEntry(
         name="ssm_runtime_cp_collectives",
@@ -988,7 +992,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "where causal_conv1d_update and the fused recurrence take several draft tokens per step and "
         "fill the conv / SSM rollback snapshot buffers; both are replayed there with the snapshots "
         "as outputs. Runtime chunkwise full-head gating and headwise helper convolution/collectives "
-        "are replayed in runtime/test_ssm_replay.py.",
+        "are replayed in runtime/test_ssm_replay.py. The hand-off of prefix-head end states to "
+        "shared-prefix dependents is replayed in test_ssm_kernels.py with a stand-in for the "
+        "FLA kernel.",
     ),
     KernelEntry(
         name="rope_dispatch",

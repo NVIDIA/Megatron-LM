@@ -257,6 +257,55 @@ class TestMambaMixerDeterminism:
             assert torch.isfinite(out_a).all()
             assert_bit_exact(out_a, grads_a, out_explicit, grads_explicit)
 
+    @requires_deterministic_conv1d
+    def test_shared_prefix_pack_replays_bit_exactly(self, monkeypatch):
+        """Two runs of one mixer on a shared-prefix pack agree bitwise.
+
+        The dependents of a head redo their first conv outputs in one channel-first call, whose
+        weight gradient reduces over one block per dependent, 56 here, and they read the head's
+        state through gathers and an ``index_add``. The scan is the unfused one, pinned by
+        ``MAMBA_DETERMINISTIC`` like the fused one above. torch's deterministic algorithms are
+        on, as under ``--deterministic-mode``.
+        """
+        monkeypatch.setenv("MAMBA_DETERMINISTIC", "1")
+        monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
+        mixer = _build_mixer()
+        # As BitExactRunner sets it; the autouse fixture restores it.
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        dependents = (_SEQ_LEN - 128) // 16
+
+        def int32(values):
+            return torch.tensor(values, device="cuda", dtype=torch.int32)
+
+        bounds = int32([0, *range(128, _SEQ_LEN + 1, 16)])
+        packed_seq_params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=bounds,
+            cu_seqlens_kv=bounds,
+            total_tokens=_SEQ_LEN,
+            seq_prefix=int32([-1] + [0] * dependents),
+            seq_prefix_len=int32([0] + [100] * dependents),
+            seq_prefix_halo=1,
+        )
+        torch.manual_seed(7)
+        hidden_states = torch.randn(_SEQ_LEN, 1, mixer.config.hidden_size, device="cuda")
+        grad = torch.randn(_SEQ_LEN, 1, mixer.config.hidden_size, device="cuda")
+
+        def fwd_bwd():
+            output, _ = mixer(hidden_states, packed_seq_params=packed_seq_params)
+            output.backward(grad)
+            return output.detach().clone(), collect_grads([mixer])
+
+        state = capture_rng_state()
+        out_a, grads_a = fwd_bwd()
+        torch.cuda.synchronize()
+        restore_rng_state(state)
+        zero_grads(mixer)
+        out_b, grads_b = fwd_bwd()
+
+        assert torch.isfinite(out_a).all()
+        assert_bit_exact(out_a, grads_a, out_b, grads_b)
+
     @pytest.mark.skipif(not HAVE_CAUSAL_CONV1D, reason="causal_conv1d is not installed")
     def test_deterministic_mode_requires_a_deterministic_conv(self, monkeypatch):
         """``MambaMixer.__init__`` actually calls the guard, so a disabled reduction raises."""
