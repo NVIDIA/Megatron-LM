@@ -10,7 +10,10 @@ the two CUDA locality domains: each domain runs FC1 and FC2 over its half on its
 green-context stream and adds its partial sum into the output.
 
 Weights are repacked bit-exactly (no requantization) from MCore's Triton/cuBLAS MXFP8 layout,
-with the intermediate dimension zero-padded to a multiple of 128.
+with the intermediate dimension zero-padded to a multiple of 128. The expert hidden size must
+be a multiple of 128. Locality domains need an intermediate size that is a multiple of 256, so
+each domain gets whole 128-row tiles without padding; with them only the per-domain halves hold
+storage, and there is no full-width execution copy.
 """
 
 from __future__ import annotations
@@ -74,17 +77,40 @@ def _round_up(value: int, multiple: int) -> int:
     return (value + multiple - 1) // multiple * multiple
 
 
+def check_locality_domain_intermediate_size(intermediate_size: int) -> None:
+    """Each of the two locality domains must hold whole 128-row tiles of the intermediate
+    dimension. Other sizes would need padding that costs more than locality domains gain."""
+    if intermediate_size % (2 * _SCALE_TILE_ROWS):
+        raise ValueError(
+            "inference_moe_locality_domains requires an expert intermediate size that is a "
+            f"multiple of {2 * _SCALE_TILE_ROWS}; got {intermediate_size}"
+        )
+
+
+def check_expert_hidden_size(hidden_size: int) -> None:
+    """FlashInfer's FC1 requires the activation and weight K to match, and the activation is
+    quantized with K aligned to 128, so the expert hidden size must be a multiple of 128."""
+    if hidden_size % _SCALE_TILE_ROWS:
+        raise ValueError(
+            "inference_grouped_gemm_backend='flashinfer_fused_finalize' requires an expert "
+            f"hidden size that is a multiple of {_SCALE_TILE_ROWS}; got {hidden_size}"
+        )
+
+
 @dataclass
 class FlashInferFusedFinalizeMXFP8Weights:
     """FC1/FC2 expert stacks in the cute_dsl_fused_moe MXFP8 layout, optionally split across
-    locality domains."""
+    locality domains. With locality domains the full-width fields keep their shapes and dtypes
+    but have no storage: FlashInfer validates their metadata and reads only
+    locality_domain_weights."""
 
     fc1_data: torch.Tensor  # [E, I_pad, H] float8_e4m3fn
-    fc1_scale: torch.Tensor  # 6-D MMA-layout E8M0 bytes (32, 4, I_pad/128, 4, ceil(H/128), E)
+    fc1_scale: torch.Tensor  # 6-D MMA-layout E8M0 bytes (32, 4, I_pad/128, 4, H/128, E)
     fc2_data: torch.Tensor  # [E, H, I_pad] float8_e4m3fn
-    fc2_scale: torch.Tensor  # (32, 4, ceil(H/128), 4, I_pad/128, E)
+    fc2_scale: torch.Tensor  # (32, 4, H/128, 4, I_pad/128, E)
     global_scale: torch.Tensor  # [E] float32 ones (per-expert global scale)
     hidden_size: int
+    num_local_experts: int
     locality_domain_weights: Optional[list] = None
     locality_domain_streams: Optional[list] = None
     sms_per_locality_domain: Optional[int] = None
@@ -190,7 +216,9 @@ def prepare_flashinfer_fused_finalize_mxfp8_weights(
         fc2: [E, H, I] stacked MCore MXFP8 FC2 weights.
         locality_domains: split every local expert's intermediate dimension across the
             device's two CUDA locality domains (domain d holds FC1 rows and FC2 columns
-            [d*I/2, (d+1)*I/2) of every expert), placing each half in its domain's memory.
+            [d*I_pad/2, (d+1)*I_pad/2) of every expert), placing each half in its domain's
+            memory. Only the halves keep storage; the full-width fields of the result keep their
+            metadata, which FlashInfer validates, and release their storage.
         top_k: router top-k, used to size each locality domain's FC1 output buffers.
     """
     require_flashinfer_fused_finalize_mxfp8()
@@ -205,26 +233,26 @@ def prepare_flashinfer_fused_finalize_mxfp8_weights(
         raise ValueError(
             f"FC2 shape {tuple(fc2.data.shape)} does not match FC1 {tuple(fc1.data.shape)}"
         )
-    if hidden % 16:
-        raise ValueError(f"The fused-finalize MXFP8 MoE requires hidden % 16 == 0; got {hidden}")
-    padded_intermediate_size = _round_up(intermediate_size, _SCALE_TILE_ROWS)
+    check_expert_hidden_size(hidden)
+    if locality_domains:
+        check_locality_domain_intermediate_size(intermediate_size)
+    padded_intermediate = _round_up(intermediate_size, _SCALE_TILE_ROWS)
     device = fc1.data.device
 
     # Zero rows of FC1 give zero (ReLU^2) activations; the matching FC2 columns are zero too.
     fc1_data = torch.zeros(
-        experts, padded_intermediate_size, hidden, dtype=fc1.data.dtype, device=device
+        experts, padded_intermediate, hidden, dtype=fc1.data.dtype, device=device
     )
     fc1_data[:, :intermediate_size].copy_(fc1.data)
     fc2_data = torch.zeros(
-        experts, hidden, padded_intermediate_size, dtype=fc2.data.dtype, device=device
+        experts, hidden, padded_intermediate, dtype=fc2.data.dtype, device=device
     )
     fc2_data[:, :, :intermediate_size].copy_(fc2.data)
-    padded_hidden_size = _round_up(hidden, _SCALE_TILE_ROWS)
     fc1_scale = _unswizzle_and_pad_scales(
-        fc1, intermediate_size, hidden, padded_intermediate_size, padded_hidden_size
+        fc1, intermediate_size, hidden, padded_intermediate, hidden
     )
     fc2_scale = _unswizzle_and_pad_scales(
-        fc2, hidden, intermediate_size, padded_hidden_size, padded_intermediate_size
+        fc2, hidden, intermediate_size, hidden, padded_intermediate
     )
 
     weights = FlashInferFusedFinalizeMXFP8Weights(
@@ -234,6 +262,7 @@ def prepare_flashinfer_fused_finalize_mxfp8_weights(
         fc2_scale=_swizzle_to_mma(fc2_scale),
         global_scale=torch.ones(experts, dtype=torch.float32, device=device),
         hidden_size=hidden,
+        num_local_experts=experts,
     )
     if not locality_domains:
         return weights
@@ -242,24 +271,24 @@ def prepare_flashinfer_fused_finalize_mxfp8_weights(
 
     domains = get_localized_domains(device, sm_split=LOCALITY_DOMAIN_SM_SPLIT)
     return _split_intermediate_across_locality_domains(
-        weights, domains, fc1_data, fc2_data, padded_intermediate_size, top_k=top_k
+        weights, domains, padded_intermediate, top_k=top_k
     )
 
 
-def _split_intermediate_across_locality_domains(
-    weights, domains, fc1_data, fc2_data, padded_intermediate_size, *, top_k
-):
+def _split_intermediate_across_locality_domains(weights, domains, padded_intermediate, *, top_k):
     """Intermediate split + add (fc2_split="k"): locality domain d holds rows
     domain_row_ranges[d] of every local expert's FC1 and the same columns (K) of its FC2, data
-    and scales sliced bit-exactly at a 128-row scale-tile boundary and placed in its own memory."""
-    tiles = padded_intermediate_size // _SCALE_TILE_ROWS
+    and scales sliced bit-exactly at a 128-row scale-tile boundary and placed in its own memory.
+    The full-width storage is released afterwards: FlashInfer reads only the domain halves."""
+    tiles = padded_intermediate // _SCALE_TILE_ROWS
     if tiles % 2:
         raise ValueError(
             f"the intermediate split needs an even number of 128-row FC1 tiles; got {tiles} "
-            f"(padded intermediate size {padded_intermediate_size})"
+            f"(padded intermediate size {padded_intermediate})"
         )
-    half_size = padded_intermediate_size // 2
-    domain_row_ranges = [(0, half_size), (half_size, padded_intermediate_size)]
+    half_size = padded_intermediate // 2
+    domain_row_ranges = [(0, half_size), (half_size, padded_intermediate)]
+    fc1_data, fc2_data = weights.fc1_data, weights.fc2_data
     fc1_scale_tiles = weights.fc1_scale.permute(5, 2, 4, 0, 1, 3)  # (E, mt, kt, 32, 4, 4)
     fc2_scale_tiles = weights.fc2_scale.permute(5, 2, 4, 0, 1, 3)  # (E, H tiles, I tiles, ...)
     domain_weights = []
@@ -289,6 +318,10 @@ def _split_intermediate_across_locality_domains(
     weights.locality_domain_weights = domain_weights
     weights.locality_domain_streams = list(domains.streams)
     weights.sms_per_locality_domain = int(domains.sm_counts[0])  # SMs per locality domain
+    # FlashInfer still validates the full-width tensors' shapes and dtypes but, without the
+    # nonlocalized fallback, never reads their data: keep the metadata, release the storage.
+    for full_width in (weights.fc1_data, weights.fc1_scale, weights.fc2_data, weights.fc2_scale):
+        full_width.untyped_storage().resize_(0)
     return weights
 
 
@@ -309,9 +342,10 @@ def flashinfer_fused_finalize_mxfp8_moe(
     ``clamped_relu2_limit`` is the (1,) FP32 limit L of ActivationType.ClampedRelu2
     (relu(L * tanh(x / L)) ** 2), required with that activation and None otherwise.
 
-    Rows whose expert IDs are outside this rank's local range (including -1) are skipped
-    and produce zero output rows. The BF16 -> MXFP8 activation quantization runs on every
-    call.
+    ``routing_map`` and ``probabilities`` are [tokens, top_k], or [tokens] for top-1 routing
+    (the router squeezes the top-k dimension when top_k == 1). Rows whose expert IDs are
+    outside this rank's local range (including -1) are skipped and produce zero output rows.
+    The BF16 -> MXFP8 activation quantization runs on every call.
 
     ``out``: optional output buffer with at least as many rows as ``hidden_states`` (such as
     the NVLS dispatcher's FP32 combine buffer); its leading rows receive a copy of the BF16
@@ -327,14 +361,18 @@ def flashinfer_fused_finalize_mxfp8_moe(
             "The FlashInfer fused-finalize MoE requires FP32 probabilities; "
             f"got {probabilities.dtype}"
         )
+    if routing_map.ndim == 1:
+        routing_map = routing_map.unsqueeze(1)
+    if probabilities.ndim == 1:
+        probabilities = probabilities.unsqueeze(1)
     num_tokens = hidden_states.shape[0]
     if out is not None and (out.shape[0] < num_tokens or out.shape[1:] != hidden_states.shape[1:]):
         raise ValueError(
             f"output buffer shape {tuple(out.shape)} cannot hold "
             f"{(num_tokens, *hidden_states.shape[1:])}"
         )
-    # alignment=128 zero-pads K (data and scales) to a multiple of 128; FC1 reads the
-    # weights' true K and zero-fills its residual tile.
+    # The expert hidden size is a multiple of 128 (check_expert_hidden_size), so alignment=128
+    # adds no padding and the activation K matches the FC1 weight K, as FlashInfer requires.
     quantized, scale = mxfp8_quantize(
         hidden_states.contiguous(), is_sf_swizzled_layout=False, alignment=128
     )
@@ -364,7 +402,7 @@ def flashinfer_fused_finalize_mxfp8_moe(
         w2_alpha=weights.global_scale,
         num_experts=num_experts,
         top_k=routing_map.shape[1],
-        num_local_experts=weights.fc1_data.shape[0],
+        num_local_experts=weights.num_local_experts,
         local_expert_offset=local_expert_offset,
         output_dtype=torch.bfloat16,
         activation_type=activation_type,
