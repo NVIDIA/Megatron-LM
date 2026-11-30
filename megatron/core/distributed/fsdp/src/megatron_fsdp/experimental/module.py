@@ -108,10 +108,11 @@ class FsdpModule:
                 )
             )
         self._parameter_groups = tuple(parameter_groups)
+        self._num_trainable_parameters = sum(1 for _ in self._trainable_fsdp_parameters())
         self._trainable_parameter_countdown = Countdown(
             schedule_policy.grad_accumulation_count
             if schedule_policy.grad_accumulation_count is not None
-            else sum(1 for _ in self._trainable_fsdp_parameters())
+            else self._num_trainable_parameters
         )
         # The state-dict safety hook is registered unconditionally. It is still
         # required to keep loading a state dict safe when ``schedule_policy.register_hooks`` is
@@ -200,10 +201,11 @@ class FsdpModule:
                 return
             group = get_containing_parameter_group(parameter)
             assert group is not None
-            # A declared callback window may still be accumulating this parameter.
+            # Repeated contributions must accumulate before this parameter is copied.
             if (
                 group.requires_inner_reduction
-                and module._schedule_policy.grad_accumulation_count is None
+                and module._trainable_parameter_countdown.initial_value
+                == module._num_trainable_parameters
             ):
                 current_stream = module.context.current_stream()
                 reduction_stream = module.context.inner_reduction_stream
@@ -518,9 +520,9 @@ class FsdpModule:
                 partial_grad = group.allocate_partial_grad_buffer()
             current_stream.wait_stream(inner_reduction_stream)
             group.copy_gradients_to_partial_buffer(partial_grad)
+            inner_reduction_stream.wait_stream(current_stream)
         else:
             group.partial_grad = None
-        inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients(partial_grad)
 

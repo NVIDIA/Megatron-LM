@@ -3,6 +3,7 @@
 """Per-parameter gradient staging lifetimes and exact update parity."""
 
 import copy
+from weakref import ref
 
 import pytest
 import torch
@@ -19,6 +20,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard_context,
     fully_shard_optimizer,
 )
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     FsdpParameterGroup,
 )
@@ -57,6 +59,19 @@ class SharedModel(nn.Module):
         return self.output(hidden)
 
 
+def _register_module_end_gradient_hook(module, callback):
+    """Use the former module-end completion hook for the bitwise reference."""
+    module_ref = ref(module)
+
+    def parameter_ready(_parameter):
+        owner = module_ref()
+        if owner is not None and owner._trainable_parameter_countdown.decrement():
+            callback(owner)
+
+    for parameter in module._trainable_fsdp_parameters():
+        parameter.unsharded.register_post_accumulate_grad_hook(parameter_ready)
+
+
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("side_stream", [False, True])
 @pytest.mark.parametrize("set_to_none", [False, True])
@@ -79,20 +94,15 @@ def test_staging_preserves_bf16_gradients_and_updates(
     )
     placements = Placements([0], [Shard(0)], [Shard(0)], [Shard(0)])
     for model in (original, staged):
-        with fully_shard_context(FsdpContext(device=setup.device)):
-            # An explicit callback window exercises the original module-end copy.
-            schedule = (
-                SchedulePolicy(grad_accumulation_count=sum(1 for _ in model.parameters()))
-                if model is original
-                else SchedulePolicy()
-            )
-            fully_shard(
-                model,
-                mesh=mesh,
-                placements=placements,
-                mixed_precision_policy=policy,
-                schedule_policy=schedule,
-            )
+        with monkeypatch.context() as reference_hooks:
+            if model is original:
+                reference_hooks.setattr(
+                    FsdpModule,
+                    "register_post_accumulate_grad_hook",
+                    _register_module_end_gradient_hook,
+                )
+            with fully_shard_context(FsdpContext(device=setup.device)):
+                fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
 
     def assert_gradient_released(parameter):
         assert parameter.grad is None
@@ -184,8 +194,8 @@ def test_partial_buffer_can_be_allocated_before_all_gradients(distributed_setup)
         group.copy_gradient_to_partial_buffer(0, partial)
 
 
-def test_explicit_callback_count_retains_module_end_packing(distributed_setup, monkeypatch):
-    """An explicit callback window retains the original local-gradient lifetime."""
+def test_explicit_callback_count_copies_each_completed_gradient(distributed_setup):
+    """An explicit one-callback-per-parameter count still releases gradients early."""
     setup = distributed_setup
     mesh = init_device_mesh(setup.device.type, (setup.world_size,))
     model = nn.Linear(8, 8, device=setup.device, dtype=torch.bfloat16)
@@ -197,19 +207,16 @@ def test_explicit_callback_count_retains_module_end_packing(distributed_setup, m
             mixed_precision_policy=MixedPrecisionPolicy(grad_comm_dtype=torch.float32),
             schedule_policy=SchedulePolicy(grad_accumulation_count=2),
         )
-    copied = set()
-    copy_gradient = FsdpParameterGroup.copy_gradient_to_partial_buffer
+    expected = {parameter.unsharded for parameter in model._trainable_fsdp_parameters()}
+    released = set()
 
-    def copy_after_all_gradients(group, index, partial_grad):
-        if not copied:
-            assert all(parameter.unsharded.grad is not None for parameter in group.fsdp_parameters)
-        copied.add(index)
-        return copy_gradient(group, index, partial_grad)
+    def assert_gradient_released(parameter):
+        assert parameter.grad is None
+        released.add(parameter)
 
-    monkeypatch.setattr(
-        FsdpParameterGroup, "copy_gradient_to_partial_buffer", copy_after_all_gradients
-    )
+    for parameter in expected:
+        parameter.register_post_accumulate_grad_hook(assert_gradient_released)
     model(torch.randn(4, 8, device=setup.device, dtype=torch.bfloat16)).float().sum().backward()
     model.context.finish_grad_sync()
-    assert copied == set(range(len(model.parameter_groups[0].fsdp_parameters)))
+    assert released == expected
     assert all(parameter.grad is not None for parameter in model.parameters())
