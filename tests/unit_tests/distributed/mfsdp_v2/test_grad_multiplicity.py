@@ -79,7 +79,9 @@ def test_gradients_and_updates_match_baseline(distributed_setup, nodes):
         setup.device
     )
     model = _sharded_unit(
-        setup, copy.deepcopy(baseline), sum(2 if node is None else 1 for node in nodes)
+        setup,
+        copy.deepcopy(baseline),
+        None if len(nodes) == 1 else sum(2 if node is None else 1 for node in nodes),
     )
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
     fully_shard_optimizer(optimizer)

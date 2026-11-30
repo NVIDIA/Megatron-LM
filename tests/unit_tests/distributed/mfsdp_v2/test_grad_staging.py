@@ -80,9 +80,19 @@ def test_staging_preserves_bf16_gradients_and_updates(
     placements = Placements([0], [Shard(0)], [Shard(0)], [Shard(0)])
     for model in (original, staged):
         with fully_shard_context(FsdpContext(device=setup.device)):
-            fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
-    # Exercise the original reduction path as the reference, on the same code/math/layout.
-    original._early_grad_staging = False
+            # An explicit callback window exercises the original module-end copy.
+            schedule = (
+                SchedulePolicy(grad_accumulation_count=sum(1 for _ in model.parameters()))
+                if model is original
+                else SchedulePolicy()
+            )
+            fully_shard(
+                model,
+                mesh=mesh,
+                placements=placements,
+                mixed_precision_policy=policy,
+                schedule_policy=schedule,
+            )
 
     def assert_gradient_released(parameter):
         assert parameter.grad is None
@@ -187,8 +197,6 @@ def test_explicit_callback_count_retains_module_end_packing(distributed_setup, m
             mixed_precision_policy=MixedPrecisionPolicy(grad_comm_dtype=torch.float32),
             schedule_policy=SchedulePolicy(grad_accumulation_count=2),
         )
-    assert not model._early_grad_staging
-
     copied = set()
     copy_gradient = FsdpParameterGroup.copy_gradient_to_partial_buffer
 

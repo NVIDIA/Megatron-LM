@@ -113,11 +113,6 @@ class FsdpModule:
             if schedule_policy.grad_accumulation_count is not None
             else sum(1 for _ in self._trainable_fsdp_parameters())
         )
-        # Explicit callback windows may span GraphTasks. Keep their local
-        # accumulation in the original dtype until the complete window.
-        self._early_grad_staging = (
-            schedule_policy.register_hooks and schedule_policy.grad_accumulation_count is None
-        )
         # The state-dict safety hook is registered unconditionally. It is still
         # required to keep loading a state dict safe when ``schedule_policy.register_hooks`` is
         # False (i.e. execution hooks are disabled), so it must not be turned off
@@ -203,18 +198,21 @@ class FsdpModule:
             module = module_ref()
             if module is None:
                 return
-            if module._early_grad_staging:
-                group = get_containing_parameter_group(parameter)
-                assert group is not None
-                if group.requires_inner_reduction:
-                    current_stream = module.context.current_stream()
-                    reduction_stream = module.context.inner_reduction_stream
-                    if group.partial_grad is None:
-                        with torch.cuda.stream(reduction_stream):
-                            group.partial_grad = group.allocate_partial_grad_buffer()
-                    current_stream.wait_stream(reduction_stream)
-                    group.copy_gradient_to_partial_buffer(index, group.partial_grad)
-                    reduction_stream.wait_stream(current_stream)
+            group = get_containing_parameter_group(parameter)
+            assert group is not None
+            # A declared callback window may still be accumulating this parameter.
+            if (
+                group.requires_inner_reduction
+                and module._schedule_policy.grad_accumulation_count is None
+            ):
+                current_stream = module.context.current_stream()
+                reduction_stream = module.context.inner_reduction_stream
+                if group.partial_grad is None:
+                    with torch.cuda.stream(reduction_stream):
+                        group.partial_grad = group.allocate_partial_grad_buffer()
+                current_stream.wait_stream(reduction_stream)
+                group.copy_gradient_to_partial_buffer(index, group.partial_grad)
+                reduction_stream.wait_stream(current_stream)
             if module._trainable_parameter_countdown.decrement():
                 post_accumulate_grad_hook(module)
 
