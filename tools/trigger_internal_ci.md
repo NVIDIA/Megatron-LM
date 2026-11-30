@@ -62,11 +62,10 @@ python tools/trigger_internal_ci.py \
 > with the convention `release-testing/mcore-v<X.Y.Z>` (e.g.
 > `release-testing/mcore-v0.17.0`).
 >
-> On `dev`, pass the release test cases explicitly with
-> `--functional-test-cases` (comma-separated, exact `test_case` names) instead
-> of `all`. The BERT and T5 functional tests were removed from `dev`, so the
-> `bert_release` and `t5_release` jobs that `all` still selects fail on their
-> missing configs.
+> On `dev`, the BERT and T5 functional tests are disabled: a run that selects
+> `all` test cases skips every `bert` and `t5` recipe, including the
+> `bert_release` and `t5_release` jobs. To run one anyway, name it with
+> `--functional-test-cases`.
 
 ## Example
 
