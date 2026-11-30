@@ -270,7 +270,7 @@ def no_gc_during_capture(freeze: bool = False):
     gc.unfreeze() thaws every frozen object, so a guard inside one that froze the heap leaves the
     freeze to it. A freeze from other code is not detected: on Python 3.12, which Megatron still
     supports, collections move immortal objects into the frozen generation, so gc.get_freeze_count()
-    is nonzero even when nothing was frozen (from 3.13 it is zero then). Set
+    can be nonzero even when nothing was frozen (from 3.13 it is zero then). Set
     CUDA_GRAPH_CAPTURE_FREEZE_GC=0 to keep such a freeze through captures before PyTorch 2.9.
     """
     global _CAPTURE_FROZE_HEAP
