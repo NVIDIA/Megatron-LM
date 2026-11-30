@@ -180,7 +180,7 @@ def test_mok_rejects_megatron_fsdp_in_typed_config(monkeypatch, backend):
         ),
     )
     with pytest.raises(ValueError, match="MOK has not been validated with FSDP"):
-        container._validate_ddp_config()
+        container.validate()
 
 
 def test_native_moe_still_accepts_fp64_router():
