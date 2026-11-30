@@ -947,6 +947,68 @@ class TestGraphedCommitPass:
         assert torch.equal(call["hidden_states"][:, 0, 0], expected_hidden)
         assert torch.equal(call["next_token_ids"][0], expected_tokens)
 
+    def _eager_commit_on_shared_metadata(
+        self, shared_context, req_id, query_len, kv_offset, chunked
+    ):
+        """Run the eager commit pass for one prefill chunk of `req_id`, sharing the MTP metadata
+        (and so the chunk-boundary carry) with `shared_context`. Returns its context and model."""
+        chunk_context = _make_context(
+            prefill_query_lengths=(query_len,),
+            prefill_kv_offsets=(kv_offset,),
+            request_ids=[req_id],
+            chunked_prefill_request_id=req_id if chunked else -1,
+            num_speculative_tokens=self.NUM_SPEC,
+        )
+        chunk_context.mtp_metadata = shared_context.mtp_metadata
+        model = _make_model()
+        _make_controller(chunk_context, model)._mtp_commit_pass(
+            chunk_context,
+            model,
+            _hidden(query_len),
+            num_decode_requests=0,
+            active_request_count=1,
+            base_position=torch.tensor([kv_offset + query_len], device=DEVICE),
+        )
+        return chunk_context, model
+
+    def test_hidden_chunk_keeps_its_boundary_across_a_graphed_decode_step(self):
+        """A graphed decode-only step must not drop an in-flight chunk's boundary carry.
+
+        The scheduler can hold the chunked request out of a step (it stays in flight, with no
+        active row) while decode requests run, so the step is graphed and decode-only. When the
+        chunk resumes, its seam position `off - 1` must still be written from the carried hidden.
+        """
+        controller, model, context = self._setup()
+        chunked_id = 42
+        # First chunk: positions 0..3, carrying its last hidden (row 3) for seam position 3.
+        self._eager_commit_on_shared_metadata(context, chunked_id, 4, 0, chunked=True)
+        assert context.mtp_metadata.chunk_boundary_req_id == chunked_id
+
+        # The chunk is hidden for one graphed decode-only step.
+        context.chunked_prefill_request_id = chunked_id
+        self._run(controller)
+        controller._mtp_commit_pass.assert_not_called()
+        assert len(model.kv_write_calls) == 1
+
+        # The final chunk resumes at off=4 and writes the seam entry at position 3 first.
+        resumed, resumed_model = self._eager_commit_on_shared_metadata(
+            context, chunked_id, 3, 4, chunked=False
+        )
+        call = resumed.setup_prefill_calls[-1]
+        assert call["append_counts"].cpu().tolist() == [3]
+        assert call["request_start_positions"].cpu().tolist() == [3]
+        # The first chunk's last hidden (its row 3) leads, then this chunk's rows 0 and 1.
+        assert _row_ids(resumed_model.mtp_layer_calls[-1]["hidden_states"]) == [3, 0, 1]
+        assert not context.mtp_metadata.chunk_boundary_valid
+
+    def test_graphed_decode_step_clears_a_stale_boundary_when_no_chunk_is_in_flight(self):
+        controller, model, context = self._setup()
+        _seed_carry(context, req_id=7, position=3)
+        self._run(controller)
+        assert len(model.kv_write_calls) == 1
+        assert not context.mtp_metadata.chunk_boundary_valid
+        assert context.mtp_metadata.chunk_boundary_req_id == -1
+
     def test_mixed_step_takes_eager_commit(self):
         controller, model, context = self._setup(prefill_req_count=1)
         self._run(controller)

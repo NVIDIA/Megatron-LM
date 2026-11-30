@@ -251,8 +251,11 @@ class MTPControllerMixin:
                 hidden, group=self.inference_wrapped_model.tp_group
             )
 
-        # A graphed decode-only step has no in-flight chunked prefill to carry a boundary for.
-        context.mtp_metadata.invalidate_chunk_boundary()
+        # Same rule as `_mtp_commit_pass`: drop the carried boundary hidden only when no chunked
+        # request is in flight. The scheduler can hold a chunked request out of a step while
+        # decode requests run, so a decode-only step does not imply no chunk is in flight.
+        if context.chunked_prefill_request_id == -1:
+            context.mtp_metadata.invalidate_chunk_boundary()
         active_slice = slice(context.paused_request_count, context.total_request_count)
         context._mtp_setup_commit_graphed(
             active_request_count,
