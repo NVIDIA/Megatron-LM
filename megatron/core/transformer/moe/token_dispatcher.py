@@ -40,11 +40,10 @@ from megatron.core.transformer.moe.fused_a2a import (
     set_deepep_num_sms,
 )
 from megatron.core.transformer.moe.moe_utils import (
+    COMPACT_ROUTE_PROBS_FLEX_BACKENDS,
     ProcessGroupCollection,
     get_align_size_for_quantization,
     get_capacity,
-    is_compact_route_probs,
-    mark_compact_route_probs,
     maybe_move_tensor_to_cpu,
     pad_routing_map,
     permute,
@@ -981,23 +980,22 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         return tokens_per_expert
 
 
-def _is_compact_route_probs(routing_map: torch.Tensor, probs: torch.Tensor) -> bool:
-    """Whether probs are compact per-route weights aligned with dense top-k indices.
+def _compact_route_metadata(routing_map: torch.Tensor, probs: torch.Tensor):
+    """Dense top-k indices and the compact per-route probs paired with them, for the 'deepep' /
+    'ncclep' managers.
 
-    Routers may hand the 'deepep' / 'ncclep' managers [num_tokens, topk] probabilities in the
-    order of the dense [num_tokens, topk] indices (see TopKRouter's moe_router_fused_aux_scores)
-    instead of the full [num_tokens, num_experts] weights. They are tagged explicitly
-    (mark_compact_route_probs): with topk == num_experts the full weights have the same shape.
-    Routes marked -1 must already carry zero weight.
+    With dense indices the router hands these backends [num_tokens, topk] probs in the order of
+    the indices (COMPACT_ROUTE_PROBS_FLEX_BACKENDS). Routes marked -1 must already carry zero
+    weight. Returns int64 indices and the probs.
     """
-    if not is_compact_route_probs(probs):
-        return False
-    assert routing_map.dtype != torch.bool and probs.shape == routing_map.shape, (
-        "compact route probs must be [num_tokens, topk] like the dense top-k indices, got "
-        f"probs {tuple(probs.shape)} and routing map {tuple(routing_map.shape)} "
-        f"({routing_map.dtype})"
+    assert probs.shape == routing_map.shape, (
+        "dense top-k indices need compact [num_tokens, topk] route probs, got probs "
+        f"{tuple(probs.shape)} and indices {tuple(routing_map.shape)}"
     )
-    return True
+    token_indices = routing_map.contiguous()
+    if token_indices.dtype != torch.int64:
+        token_indices = token_indices.to(torch.int64)
+    return token_indices, probs
 
 
 class _DispatchManager(ABC):
@@ -1527,29 +1525,14 @@ class _DeepepManager(_DispatchManager):
         packed_seq_params: Optional[PackedSeqParams] = None,
     ):
         num_tokens = routing_map.shape[0]
-        compact_probs = _is_compact_route_probs(routing_map, probs)
 
-        probs = probs.reshape(num_tokens, -1)
         if routing_map.dtype == torch.bool:
+            probs = probs.reshape(num_tokens, -1)
             routing_map = routing_map.reshape(num_tokens, self.num_experts)
             # Convert the format of routing map from multihot to indices.
             self.token_probs, self.token_indices = torch.topk(probs, self.router_topk, dim=-1)
-        elif compact_probs:
-            # Per-route weights already aligned with the dense top-k indices.
-            self.token_indices = routing_map.contiguous()
-            if self.token_indices.dtype != torch.int64:
-                self.token_indices = self.token_indices.to(torch.int64)
-            self.token_probs = probs
         else:
-            # Dense top-k indices (TE's fused router output) paired with the full-width
-            # [num_tokens, num_experts] probs; select the weights at those indices here.
-            self.token_indices = routing_map.reshape(num_tokens, -1).contiguous()
-            if self.token_indices.dtype != torch.int64:
-                self.token_indices = self.token_indices.to(torch.int64)
-            # -1 marks an invalid route (padding rows, dropped tokens); give it zero weight.
-            invalid_routes = self.token_indices < 0
-            self.token_probs = probs.gather(1, self.token_indices.masked_fill(invalid_routes, 0))
-            self.token_probs = self.token_probs.masked_fill(invalid_routes, 0)
+            self.token_indices, self.token_probs = _compact_route_metadata(routing_map, probs)
         # Mask the indices of dropped tokens with -1
         if self.capacity_factor is not None:
             mask = self.token_probs == 0
@@ -1971,8 +1954,6 @@ class _NCCLEPManager(_DispatchManager):
         packed_seq_params: Optional[PackedSeqParams] = None,
     ):
         num_tokens = routing_map.shape[0]
-        compact_probs = _is_compact_route_probs(routing_map, probs)
-        probs = probs.reshape(num_tokens, -1)
         padding_rows = None
         if padding_mask is not None:
             # The mask is batch-first [b, s] while tokens are flattened from sequence-first
@@ -1983,33 +1964,15 @@ class _NCCLEPManager(_DispatchManager):
             ), f"padding_mask has {padding_rows.shape[0]} tokens, routing_map has {num_tokens}"
         if routing_map.dtype == torch.bool:
             # Convert the multihot routing map to (topk weights, topk indices).
+            probs = probs.reshape(num_tokens, -1)
             self.token_probs, self.token_indices = torch.topk(probs, self.router_topk, dim=-1)
-            if padding_rows is not None:
-                # topk still returns valid ids for a padded row; -1 makes NCCL EP skip the route
-                # and combine writes zeros back for the row.
-                self.token_indices = self.token_indices.masked_fill(padding_rows, -1)
-                self.token_probs = self.token_probs.masked_fill(padding_rows, 0)
-        elif compact_probs:
-            # Per-route weights already aligned with the dense top-k indices.
-            self.token_indices = routing_map.contiguous()
-            if self.token_indices.dtype != torch.int64:
-                self.token_indices = self.token_indices.to(torch.int64)
-            self.token_probs = probs
-            if padding_rows is not None:
-                self.token_indices = self.token_indices.masked_fill(padding_rows, -1)
-                self.token_probs = self.token_probs.masked_fill(padding_rows, 0)
         else:
-            # Dense top-k indices (TE's fused router output) paired with the full-width
-            # [num_tokens, num_experts] probs; select the weights at those indices here.
-            self.token_indices = routing_map.reshape(num_tokens, -1).contiguous()
-            if self.token_indices.dtype != torch.int64:
-                self.token_indices = self.token_indices.to(torch.int64)
-            if padding_rows is not None:
-                self.token_indices = self.token_indices.masked_fill(padding_rows, -1)
-            # -1 marks an invalid route (padding rows, dropped tokens); give it zero weight.
-            invalid_routes = self.token_indices < 0
-            self.token_probs = probs.gather(1, self.token_indices.masked_fill(invalid_routes, 0))
-            self.token_probs = self.token_probs.masked_fill(invalid_routes, 0)
+            self.token_indices, self.token_probs = _compact_route_metadata(routing_map, probs)
+        if padding_rows is not None:
+            # topk still returns valid ids for a padded row; -1 makes NCCL EP skip the route
+            # and combine writes zeros back for the row.
+            self.token_indices = self.token_indices.masked_fill(padding_rows, -1)
+            self.token_probs = self.token_probs.masked_fill(padding_rows, 0)
         self.num_local_tokens = num_tokens
         # tokens_per_sample marks fixed-length samples (inter-document masking), whose per-rank
         # count is fixed like BSHD; only variable-length packing needs the config bound.
@@ -2380,13 +2343,16 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
 
         Bool routing maps are expanded from [num_local_tokens, num_experts] to
         [num_local_tokens, world_size, num_local_experts]. Dense top-k indices are expanded
-        from [num_local_tokens, topk] to [num_local_tokens, topk * expert_tp_size]. probs are
-        always the router's full [num_local_tokens, num_experts] weights and are expanded like a
-        bool map; the backend managers select the per-route weights from them. Compact
-        [num_local_tokens, topk] probs aligned with dense indices (see _is_compact_route_probs)
-        are expanded like the indices, to [num_local_tokens, topk * expert_tp_size].
+        from [num_local_tokens, topk] to [num_local_tokens, topk * expert_tp_size]. With dense
+        indices the 'deepep' / 'ncclep' backends get compact [num_local_tokens, topk] probs
+        aligned with them (COMPACT_ROUTE_PROBS_FLEX_BACKENDS), which are expanded like the
+        indices; all other probs are the router's full [num_local_tokens, num_experts] weights
+        and are expanded like a bool map.
         """
-        compact_probs = _is_compact_route_probs(routing_map, probs)
+        compact_probs = (
+            routing_map.dtype != torch.bool
+            and self.config.moe_flex_dispatcher_backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS
+        )
         num_local_tokens = routing_map.shape[0]
         world_size = self.tp_size * self.ep_size
         if routing_map.dtype == torch.bool:
@@ -2412,7 +2378,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
             )
         if compact_probs:
             if self.tp_size > 1:
-                probs = mark_compact_route_probs(
+                probs = (
                     probs.unsqueeze(-1).expand(-1, -1, self.tp_size).reshape(num_local_tokens, -1)
                 )
             return routing_map, probs

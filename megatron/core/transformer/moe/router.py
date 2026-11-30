@@ -17,11 +17,11 @@ from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
-from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP_DENSE_ROUTING
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.moe.moe_utils import (
+    COMPACT_ROUTE_PROBS_FLEX_BACKENDS,
     MoEAuxLossAutoScaler,
     ProcessGroupCollection,
     apply_biased_logits,
@@ -32,7 +32,6 @@ from megatron.core.transformer.moe.moe_utils import (
     fused_topk_with_aux_loss_scores,
     fused_topk_with_score_function_supports_topk_indices,
     get_tokens_per_expert_and_token_count,
-    mark_compact_route_probs,
     qb_dual_update,
     router_gating_linear,
     sinkhorn,
@@ -497,8 +496,8 @@ class TopKRouter(Router):
                 # use the reference router to stay bitwise identical across passes.
                 allow_batch_invariant_sigmoid_topk=False,
             )
-            if self.config.moe_virtual_expert_load_balance and fused:
-                # MoonEP consumes compact probabilities as well as compact expert IDs.
+            if fused and self._compact_route_probs(dense_output):
+                # TE returns compact IDs but full-width probabilities; normalize the pair.
                 probs = probs.gather(1, routing_map)
             return probs, routing_map
 
@@ -616,7 +615,7 @@ class TopKRouter(Router):
         if config.moe_virtual_expert_load_balance:
             # The MoonEP planner consumes int64 IDs for every routing mode.
             return torch.int64
-        elif fused_dense_routing and backend in ("deepep", "ncclep"):
+        elif fused_dense_routing and backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS:
             return torch.int64
         elif (
             fused_dense_routing
@@ -628,6 +627,18 @@ class TopKRouter(Router):
             return torch.int16
         else:
             return None
+
+    def _compact_route_probs(self, dense_output: bool) -> bool:
+        """Whether dense top-k indices come with compact [num_tokens, topk] probs.
+
+        MoonEP and the 'deepep' / 'ncclep' flex backends (COMPACT_ROUTE_PROBS_FLEX_BACKENDS)
+        take per-route probs aligned with the dense indices; HybridEP keeps the full-width
+        [num_tokens, num_experts] probs. The layout follows from the config alone.
+        """
+        return dense_output and (
+            self.config.moe_virtual_expert_load_balance
+            or self.config.moe_flex_dispatcher_backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS
+        )
 
     def _apply_aux_loss(
         self,
@@ -1169,20 +1180,13 @@ class TopKRouter(Router):
             and not self.is_hash_layer
             # dense int64 top-k indices for the 'deepep' / 'ncclep' flex dispatchers
             and topk_indices_dtype == torch.int64
-            and config.moe_flex_dispatcher_backend in ("deepep", "ncclep")
+            and config.moe_flex_dispatcher_backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS
             and not config.moe_virtual_expert_load_balance
             and config.moe_expert_capacity_factor is None
             and self.router_replay is None
             and set(routing_types) <= {"aux_loss", "seq_aux_loss", "global_aux_loss", "none"}
             # TE's fused top-k has no pre-softmax option.
             and not (self.score_function == "softmax" and config.moe_router_pre_softmax)
-            # A TE CUDA graph of moe_router without moe_preprocess hands its outputs to the eager
-            # preprocessing as new tensors, without the compact-layout tag.
-            and not (
-                config.cuda_graph_impl == "transformer_engine"
-                and CudaGraphModule.moe_router in config.cuda_graph_modules
-                and CudaGraphModule.moe_preprocess not in config.cuda_graph_modules
-            )
             # the fused counts are per expert, not per (sequence, expert)
             and (bsz == 1 or self.get_aux_loss_coeff("seq_aux_loss") == 0)
             and (self.expert_bias is None or self.expert_bias.dtype == torch.float32)
@@ -1203,11 +1207,11 @@ class TopKRouter(Router):
         kernels, with the same results.
 
         Produces what the moe_router_fusion + moe_router_aux_loss_fusion path produces, bit for
-        bit, except that the probabilities are compact: [num_tokens, topk], aligned with the
-        returned dense top-k indices. With expert TP == 1 they are float32, the dtype the
-        'deepep' and 'ncclep' dispatchers convert them to, so that cast and its backward
-        disappear; with expert TP > 1 they keep the logits dtype so that the dispatcher's
-        per-TP-rank expansion sums their gradient as before.
+        bit: compact [num_tokens, topk] probabilities aligned with the returned dense top-k
+        indices. With expert TP == 1 they are float32, the dtype the 'deepep' and 'ncclep'
+        dispatchers convert them to, so that cast and its backward disappear; with expert TP > 1
+        they keep the logits dtype so that the dispatcher's per-TP-rank expansion sums their
+        gradient as before.
         """
         probs, top_indices, scores_for_aux_loss, aux_tokens_per_expert = (
             fused_topk_with_aux_loss_scores(
@@ -1242,7 +1246,7 @@ class TopKRouter(Router):
         probs = self._apply_global_aux_loss(
             probs, scores_for_aux_loss, None, local_tokens_per_expert=aux_tokens_per_expert
         )
-        return mark_compact_route_probs(probs), top_indices
+        return probs, top_indices
 
     def routing(
         self,
@@ -1261,8 +1265,9 @@ class TopKRouter(Router):
                 Required when this is a hash-routing layer.
 
         Returns:
-            probs (torch.Tensor): Routing probabilities shaped [num_tokens, topk] for
-                MoonEP, or [num_tokens, num_experts] otherwise.
+            probs (torch.Tensor): Routing probabilities shaped [num_tokens, topk], aligned with
+                the dense top-k indices, for MoonEP and the 'deepep' / 'ncclep' flex backends
+                (see _compact_route_probs), or [num_tokens, num_experts] otherwise.
             routing_map (torch.Tensor): The mapping of token to experts assignment,
                 with shape [num_tokens, num_experts], or dense top-k indices with shape
                 [num_tokens, topk] for supported Flex backends.
@@ -1346,7 +1351,7 @@ class TopKRouter(Router):
                 topk_indices=topk_indices,
                 dense_output=dense_output and not fused,
             )
-            if self.config.moe_virtual_expert_load_balance and fused:
+            if fused and self._compact_route_probs(dense_output):
                 # TE returns compact IDs but full-width probabilities; normalize the pair.
                 probs = probs.gather(1, routing_map)
 

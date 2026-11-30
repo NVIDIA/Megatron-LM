@@ -535,14 +535,17 @@ def test_virtual_expert_routing_adapter_replay(dtype, compiled):
 def test_ncclep_padding_mask_metadata_replays(routing):
     """NCCL EP routing metadata under a padding mask: padded rows become -1 routes with zero
     weight (the kernels skip them and combine writes zeros back), valid rows keep their ids and
-    weights, and the packed-sequence flag is recorded; bit-exact on replay."""
+    weights, and the packed-sequence flag is recorded; bit-exact on replay. Dense indices come
+    with compact per-route probs."""
     Utils.initialize_distributed()
     seeded()
     num_tokens, num_experts, topk = 258, 64, 8
     routing_map, full_probs = _routing(num_tokens=num_tokens, num_experts=num_experts, topk=topk)
     expected_ids = full_probs.topk(topk, dim=1).indices
+    probs = full_probs
     if routing == "indices":
         routing_map = expected_ids.to(torch.int32)
+        probs = full_probs.gather(1, expected_ids)
     padding_mask = torch.zeros((2, 129), dtype=torch.bool, device="cuda")
     padding_mask[0, 3::7] = True
     flat_padding = padding_mask.t().reshape(-1)
@@ -558,7 +561,7 @@ def test_ncclep_padding_mask_metadata_replays(routing):
         )
         return manager.token_indices, manager.token_probs
 
-    indices, selected_probs = adapt(full_probs)
+    indices, selected_probs = adapt(probs)
     assert manager._is_thd and manager.num_local_tokens == num_tokens
     expected_ids = expected_ids.masked_fill(flat_padding[:, None], -1)
     torch.testing.assert_close(indices, expected_ids, rtol=0, atol=0)
@@ -567,7 +570,7 @@ def test_ncclep_padding_mask_metadata_replays(routing):
     torch.testing.assert_close(selected_probs, expected_probs, rtol=0, atol=0)
     assert_replays_bit_exact(
         adapt,
-        (full_probs,),
+        (probs,),
         replays=3,
         contention=True,
         what=f"ncclep padding-mask metadata[{routing=}]",
@@ -1253,8 +1256,8 @@ class TestMoEModules:
     @pytest.mark.parametrize("expert_bias", [False, True], ids=["no_bias", "bias"])
     def test_topk_router_dense_indices_replays(self, backend, expert_bias):
         """With TE dense fused output, flex deepep/ncclep routers return dense int64
-        [tokens, topk] indices next to the full-width [tokens, num_experts] probs (the dispatcher
-        selects the weights) and count expert loads from the indices."""
+        [tokens, topk] indices next to compact [tokens, topk] probs gathered at the indices, and
+        count expert loads from the indices."""
         self._init()
         seeded()
         config = _moe_config(
@@ -1277,7 +1280,7 @@ class TestMoEModules:
         hidden = torch.randn(2048, 4, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         probs, routing_map = router(hidden)
         assert routing_map.dtype == torch.int64 and routing_map.shape == (8192, 8)
-        assert probs.shape == (8192, 64)
+        assert probs.shape == (8192, 8)
         assert_module_replays_bit_exact(
             router, (hidden,), replays=3, what=f"TopKRouter[flex-{backend}-dense]"
         )

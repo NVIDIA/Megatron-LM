@@ -31,8 +31,6 @@ from megatron.core.transformer.moe.moe_utils import (
     get_default_pg_collection,
     get_tokens_per_expert_and_token_count,
     get_updated_expert_bias,
-    is_compact_route_probs,
-    mark_compact_route_probs,
     router_gating_linear,
     topk_routing_with_score_function,
 )
@@ -792,7 +790,7 @@ class TestTop2Router:
     @pytest.mark.parametrize("topk", [2, 4])
     def test_router_diagnostics_accept_dense_routing_indices(self, monkeypatch, backend, topk):
         """With TE dense fused output, flex deepep/ncclep return int64 [num_tokens, topk]
-        indices next to full-width probs; the diagnostics need the bool [num_tokens, num_experts]
+        indices next to compact probs; the diagnostics need the bool [num_tokens, num_experts]
         map (topk == num_experts used to misread ids as flags)."""
         monkeypatch.setattr(
             router_module, "fused_topk_with_score_function_supports_topk_indices", True
@@ -815,7 +813,7 @@ class TestTop2Router:
             probs, routing_map = self.router(hidden_states)
 
         assert routing_map.dtype == torch.int64 and routing_map.shape == (64, topk)
-        assert probs.shape == (64, num_experts)
+        assert probs.shape == (64, topk)
         assert len(observed) == 1
         diagnostics = observed[0][3]
         assert diagnostics.shape == (2, ROUTER_DIAGNOSTIC_CHANNEL_COUNT, num_experts)
@@ -1538,13 +1536,13 @@ class TestAuxLossFreeTop2Router:
     )
     @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
     @pytest.mark.parametrize("dense_te_indices", [False, True])
-    def test_flex_dense_backends_get_full_width_probs_from_router(
+    def test_flex_dense_backends_get_compact_probs_from_router(
         self, monkeypatch, backend, dense_te_indices
     ):
-        """The router knows nothing about the dispatcher: for the deepep/ncclep flex backends it
-        returns the same full-width [num_tokens, num_experts] probs as for alltoall. Only the
-        route representation differs when TE emits dense indices (int64 [num_tokens, topk]);
-        the per-route weight selection is the dispatcher's job."""
+        """When TE emits dense indices (int64 [num_tokens, topk]) for the deepep/ncclep flex
+        backends, the router pairs them with compact [num_tokens, topk] probs: the alltoall
+        router's full-width probs gathered at the indices, bit for bit. Without dense indices the
+        router returns the alltoall outputs."""
         if dense_te_indices and not HAVE_DENSE_ROUTER_FUSION:
             pytest.skip("TE dense fused router output is not available")
         monkeypatch.setattr(
@@ -1567,15 +1565,16 @@ class TestAuxLossFreeTop2Router:
         with torch.no_grad():
             probs, routing_map = self.router(hidden_states)
 
-        torch.testing.assert_close(probs, full_probs)
         topk = self.router.config.moe_router_topk
         if dense_te_indices:
             assert routing_map.dtype == torch.int64
             assert routing_map.shape == (8, topk)
             assert bool_map.gather(1, routing_map).all()
+            assert torch.equal(probs, full_probs.gather(1, routing_map))
         else:
             assert routing_map.dtype == torch.bool
             assert torch.equal(routing_map, bool_map)
+            assert torch.equal(probs, full_probs)
 
     def test_expert_bias_ignores_2d_padding_mask(self):
         self.router = self.router.cuda()
@@ -1671,6 +1670,47 @@ def _float_bits(t: torch.Tensor) -> torch.Tensor:
     return t.view({2: torch.int16, 4: torch.int32}[t.element_size()])
 
 
+def _flex_preprocess(backend, routing_map, probs, num_experts, tp_size=1, ep_size=1):
+    """The eager 'deepep' / 'ncclep' dispatch preprocessing (MoEFlexTokenDispatcher's
+    _initialize_metadata, then the backend manager's setup_metadata) for dense indices.
+    Returns the manager's (token_indices, token_probs)."""
+    dispatcher = SimpleNamespace(
+        tp_size=tp_size,
+        ep_size=ep_size,
+        num_local_experts=num_experts // ep_size,
+        config=SimpleNamespace(moe_flex_dispatcher_backend=backend),
+    )
+    init = token_dispatcher_module.MoEFlexTokenDispatcher._initialize_metadata
+    routing_map, probs = init(dispatcher, routing_map, probs)
+    manager_cls = {
+        "deepep": token_dispatcher_module._DeepepManager,
+        "ncclep": token_dispatcher_module._NCCLEPManager,
+    }[backend]
+    manager = SimpleNamespace(capacity_factor=None)
+    manager_cls.setup_metadata(manager, routing_map, probs)
+    return manager.token_indices, manager.token_probs
+
+
+def _previous_full_width_routes(full_probs, indices, num_experts, tp_size=1, ep_size=1):
+    """The per-route weights of the previous layout, where dense indices came with full-width
+    probs: the dispatcher expanded the probs like a bool map and the manager gathered them at
+    the expanded indices. Returns (token_indices, token_probs)."""
+    num_tokens = indices.shape[0]
+    num_local_experts = num_experts // ep_size
+    topk_indices = indices.long()
+    tp_idx = torch.arange(tp_size, device=indices.device).view(1, 1, tp_size)
+    expanded_indices = (
+        (topk_indices // num_local_experts).unsqueeze(-1) * tp_size + tp_idx
+    ) * num_local_experts + (topk_indices % num_local_experts).unsqueeze(-1)
+    expanded_indices = expanded_indices.reshape(num_tokens, -1)
+    expanded_probs = (
+        full_probs.reshape(num_tokens, ep_size, 1, num_local_experts)
+        .expand(-1, -1, tp_size, -1)
+        .reshape(num_tokens, -1)
+    )
+    return expanded_indices, expanded_probs.gather(1, expanded_indices)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not HAVE_FUSED_AUX_SCORES,
     reason="TE fused_topk_with_aux_loss_scores is not available",
@@ -1721,27 +1761,39 @@ class TestFusedAuxScoresRouter:
         if router.expert_bias is not None:
             with torch.no_grad():
                 router.expert_bias.copy_(0.02 * torch.randn_like(router.expert_bias))
+        # Count the calls that take the fused path.
+        router.fused_calls = []
+        fused_routing = router._fused_aux_scores_routing
+
+        def counted_fused_routing(*args, **kwargs):
+            router.fused_calls.append(True)
+            return fused_routing(*args, **kwargs)
+
+        router._fused_aux_scores_routing = counted_fused_routing
         return router
 
-    def _run(self, router, hidden, grad_probs, fused):
-        """One training forward/backward; returns the dispatcher-side per-route weights."""
-        router.config.moe_router_fused_aux_scores = fused
+    def _reset(self, router):
+        router.fused_calls.clear()
         router.zero_grad(set_to_none=True)
         if router.local_tokens_per_expert is not None:
             router.local_tokens_per_expert.zero_()
         router.reset_global_aux_loss_tracker()
+
+    def _run(self, router, hidden, grad_probs, fused):
+        """One training forward/backward; returns the dispatcher-side per-route weights."""
+        router.config.moe_router_fused_aux_scores = fused
+        self._reset(router)
         x = hidden.detach().clone().requires_grad_(True)
         probs, routing_map = router(x)
-        topk, num_experts = router.topk, router.config.num_moe_experts
+        topk = router.topk
+        assert router.fused_calls == [True] * fused
         assert routing_map.dtype == torch.int64 and routing_map.shape == (self.num_tokens, topk)
-        assert is_compact_route_probs(probs) == fused
+        # Both paths pair the dense indices with compact probs.
+        assert probs.shape == (self.num_tokens, topk)
         if fused:
-            assert probs.shape == (self.num_tokens, topk) and probs.dtype == torch.float32
-            route_probs = probs
-        else:
-            assert probs.shape == (self.num_tokens, num_experts)
-            # What the deepep / ncclep managers do with full-width probs
-            route_probs = probs.gather(1, routing_map).float()
+            assert probs.dtype == torch.float32
+        # The deepep / ncclep dispatch casts the probs to float32.
+        route_probs = probs.float()
         (route_probs * grad_probs).sum().backward()
         return (
             route_probs.detach(),
@@ -1827,6 +1879,47 @@ class TestFusedAuxScoresRouter:
             )
         assert torch.equal(values[0], values[1])
 
+    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("router_dtype", [None, "fp32"])
+    @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
+    def test_route_weights_match_previous_full_width_layout(self, backend, router_dtype, fused):
+        """The dispatched per-route weights, and the input and router-weight gradients, are bit
+        for bit those of the previous layout, where the unfused router returned full-width probs
+        next to the dense indices and the manager gathered the weights."""
+        router = self._router(moe_flex_dispatcher_backend=backend, moe_router_dtype=router_dtype)
+        num_experts = router.config.num_moe_experts
+        hidden = torch.randn(self.num_tokens, 1, 64, device="cuda", dtype=torch.bfloat16)
+        grad_probs = torch.randn(self.num_tokens, router.topk, device="cuda")
+
+        def run(previous_layout):
+            router.config.moe_router_fused_aux_scores = fused and not previous_layout
+            self._reset(router)
+            x = hidden.detach().clone().requires_grad_(True)
+            if previous_layout:
+                # The unfused router before compact probs: full-width probs, dense indices.
+                router._compact_route_probs = lambda dense_output: False
+            try:
+                probs, routing_map = router(x)
+            finally:
+                router.__dict__.pop("_compact_route_probs", None)
+            if previous_layout:
+                assert probs.shape == (self.num_tokens, num_experts)
+                indices, route_probs = _previous_full_width_routes(probs, routing_map, num_experts)
+            else:
+                assert router.fused_calls == [True] * fused
+                assert probs.shape == (self.num_tokens, router.topk)
+                indices, route_probs = _flex_preprocess(backend, routing_map, probs, num_experts)
+            # The deepep / ncclep dispatch casts the weights to float32.
+            route_probs = route_probs.float()
+            (route_probs * grad_probs).sum().backward()
+            return indices, route_probs.detach(), x.grad, router.weight.grad.clone()
+
+        ref = run(previous_layout=True)
+        out = run(previous_layout=False)
+        assert torch.equal(out[0], ref[0])
+        for actual, expected in zip(out[1:], ref[1:]):
+            assert torch.equal(_float_bits(actual), _float_bits(expected))
+
     @pytest.mark.parametrize(
         "case", ["padding_mask", "bsz2_seq_aux_loss", "eval", "no_grad", "alltoall"]
     )
@@ -1847,13 +1940,20 @@ class TestFusedAuxScoresRouter:
             router.eval()
         context = torch.no_grad() if case == "no_grad" else nullcontext()
         with context:
-            probs, _ = router(hidden, **kwargs)
-        assert probs.shape == (256, router.config.num_moe_experts)
+            probs, routing_map = router(hidden, **kwargs)
+        assert not router.fused_calls
+        if case == "alltoall":
+            assert routing_map.dtype == torch.bool
+            assert probs.shape == (256, router.config.num_moe_experts)
+        else:
+            # The unfused path gives the flex backend the same layout as the fused one.
+            assert routing_map.dtype == torch.int64
+            assert probs.shape == routing_map.shape == (256, router.topk)
 
     def test_pre_softmax_router_keeps_unfused_path(self):
         """TE's fused top-k has no pre-softmax option, so moe_router_pre_softmax keeps the unfused
-        path. With topk=1 and no scaling the selected expert's weight is then its softmax score
-        (not 1), so the task loss gives the router a gradient."""
+        path, which also gives compact probs. With topk=1 and no scaling the selected expert's
+        weight is then its softmax score (not 1), so the task loss gives the router a gradient."""
         router = self._router(
             moe_router_fused_aux_scores=True,
             num_moe_experts=64,
@@ -1869,117 +1969,87 @@ class TestFusedAuxScoresRouter:
         )
         hidden = torch.randn(256, 1, 64, device="cuda", dtype=torch.bfloat16)
         probs, routing_map = router(hidden)
-        assert not is_compact_route_probs(probs)
-        assert probs.shape == (256, 64)
-        route_probs = probs.gather(1, routing_map)
-        assert (route_probs < 1).all()
-        (route_probs.float() * torch.randn_like(route_probs, dtype=torch.float32)).sum().backward()
+        assert not router.fused_calls
+        assert probs.shape == routing_map.shape == (256, 1)
+        assert (probs < 1).all()
+        (probs.float() * torch.randn_like(probs, dtype=torch.float32)).sum().backward()
         assert router.weight.grad.abs().sum() > 0
 
-    @pytest.mark.parametrize("with_preprocess", [False, True])
-    def test_te_cuda_graph_of_router_without_preprocess(self, with_preprocess):
-        """A transformer_engine CUDA graph of moe_router without moe_preprocess returns the router
-        outputs to the eager preprocessing as new tensors, without the compact-layout tag; the
-        router then gives full-width probs, which the dispatcher handles untagged."""
-        modules = ["moe_router", "moe_preprocess"] if with_preprocess else ["moe_router"]
+    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    def test_te_cuda_graph_of_router_without_preprocess(self, backend):
+        """A transformer_engine CUDA graph of moe_router without moe_preprocess keeps the fused
+        path. Replay hands the router outputs to the eager preprocessing as new tensors; the
+        layout follows from the config, so the dispatched weights and the gradients equal those
+        of the eager router."""
+        te_pytorch = pytest.importorskip("transformer_engine.pytorch")
         router = self._router(
             moe_router_fused_aux_scores=True,
+            moe_flex_dispatcher_backend=backend,
             cuda_graph_impl="transformer_engine",
-            cuda_graph_modules=modules,
+            cuda_graph_modules=["moe_router"],
         )
-        hidden = torch.randn(256, 1, 64, device="cuda", dtype=torch.bfloat16)
-        probs, routing_map = router(hidden)
-        assert is_compact_route_probs(probs) == with_preprocess
-        if with_preprocess:
-            return
-        # What graph replay hands to the eager preprocessing.
-        replayed_probs, replayed_map = probs.detach().clone(), routing_map.clone()
         num_experts = router.config.num_moe_experts
-        dispatcher = SimpleNamespace(tp_size=1, ep_size=1, num_local_experts=num_experts)
-        init = token_dispatcher_module.MoEFlexTokenDispatcher._initialize_metadata
-        replayed_map, replayed_probs = init(dispatcher, replayed_map, replayed_probs)
-        manager = SimpleNamespace(capacity_factor=None)
-        token_dispatcher_module._NCCLEPManager.setup_metadata(manager, replayed_map, replayed_probs)
-        assert torch.equal(manager.token_indices, routing_map)
-        assert torch.equal(manager.token_probs, probs.detach().gather(1, routing_map))
+        hidden = torch.randn(256, 1, 64, device="cuda", dtype=torch.bfloat16)
+        grad_probs = torch.randn(256, router.topk, device="cuda")
+
+        def run(module):
+            router.zero_grad(set_to_none=True)
+            x = hidden.detach().clone().requires_grad_(True)
+            probs, routing_map = module(x)
+            indices, route_probs = _flex_preprocess(backend, routing_map, probs, num_experts)
+            route_probs = route_probs.float()
+            (route_probs * grad_probs).sum().backward()
+            return indices, route_probs.detach(), x.grad, router.weight.grad.clone()
+
+        eager = run(router)
+        assert router.fused_calls
+        graphed_router = te_pytorch.make_graphed_callables(
+            router, (hidden.detach().clone().requires_grad_(True),), num_warmup_iters=2
+        )
+        router.fused_calls.clear()
+        replay = run(graphed_router)
+        assert not router.fused_calls, "replay must not run the router eagerly"
+        assert torch.equal(replay[0], eager[0])
+        for actual, expected in zip(replay[1:], eager[1:]):
+            assert torch.equal(_float_bits(actual), _float_bits(expected))
 
     def test_requires_router_fusion(self):
         with pytest.raises(ValueError, match="moe_router_fused_aux_scores requires"):
             self._router(moe_router_fused_aux_scores=True, moe_router_aux_loss_fusion=False)
 
 
+@pytest.mark.parametrize("backend", ["deepep", "ncclep"])
 @pytest.mark.parametrize("tp_size", [1, 2])
-def test_flex_dispatcher_compact_probs_match_dense_probs(tp_size):
-    """Compact [tokens, topk] probs reach the deepep / ncclep managers as the same per-route
-    weights the managers gather from full-width probs, for any expert TP size."""
-    num_tokens, num_experts, topk, ep_size = 16, 32, 4, 2
+@pytest.mark.parametrize("topk", [4, 8], ids=["topk4", "topk_eq_num_experts"])
+def test_flex_dispatcher_compact_probs_match_previous_full_width_layout(backend, tp_size, topk):
+    """Compact [tokens, topk] probs reach the deepep / ncclep managers as the per-route weights
+    the managers used to gather from full-width probs, for any expert TP size and also with
+    topk == num_experts and permuted indices; the gradient of the full-width probs is the same
+    bit for bit."""
+    num_tokens, num_experts, ep_size = 16, 8, 2
     generator = torch.Generator().manual_seed(0)
     dense = torch.rand(num_tokens, num_experts, generator=generator)
     indices = torch.stack(
         [torch.randperm(num_experts, generator=generator)[:topk] for _ in range(num_tokens)]
     )
-    compact = mark_compact_route_probs(dense.gather(1, indices))
-    dispatcher = SimpleNamespace(
-        tp_size=tp_size, ep_size=ep_size, num_local_experts=num_experts // ep_size
+    grad = torch.randn(num_tokens, topk * tp_size, generator=generator)
+
+    previous_full = dense.clone().requires_grad_(True)
+    ref_indices, ref_probs = _previous_full_width_routes(
+        previous_full, indices, num_experts, tp_size, ep_size
     )
-    init = token_dispatcher_module.MoEFlexTokenDispatcher._initialize_metadata
-    dense_map, dense_probs = init(dispatcher, indices, dense)
-    compact_map, compact_probs = init(dispatcher, indices, compact)
-    assert torch.equal(compact_map, dense_map)
-    assert compact_probs.shape == compact_map.shape
+    (ref_probs * grad).sum().backward()
 
-    for manager_cls in (
-        token_dispatcher_module._NCCLEPManager,
-        token_dispatcher_module._DeepepManager,
-    ):
-        managers = []
-        for routing_map, probs in ((dense_map, dense_probs), (compact_map, compact_probs)):
-            manager = SimpleNamespace(capacity_factor=None)
-            manager_cls.setup_metadata(manager, routing_map, probs)
-            managers.append(manager)
-        assert torch.equal(managers[0].token_indices, managers[1].token_indices)
-        assert torch.equal(managers[0].token_probs, managers[1].token_probs)
-
-
-@pytest.mark.parametrize("tp_size", [1, 2])
-def test_flex_dispatcher_full_width_probs_with_topk_equal_num_experts(tp_size):
-    """With topk == num_experts the router's full-width probs have the shape of the dense
-    indices. Unless tagged compact they must still be gathered at the (permuted) indices, so
-    every weight pairs with its own expert."""
-    num_tokens, num_experts, ep_size = 16, 8, 2
-    topk = num_experts
-    generator = torch.Generator().manual_seed(1)
-    dense = torch.rand(num_tokens, num_experts, generator=generator)
-    indices = torch.stack(
-        [torch.randperm(num_experts, generator=generator) for _ in range(num_tokens)]
+    full = dense.clone().requires_grad_(True)
+    out_indices, out_probs = _flex_preprocess(
+        backend, indices, full.gather(1, indices), num_experts, tp_size, ep_size
     )
-    assert dense.shape == indices.shape == (num_tokens, topk)
-    dispatcher = SimpleNamespace(
-        tp_size=tp_size, ep_size=ep_size, num_local_experts=num_experts // ep_size
-    )
-    init = token_dispatcher_module.MoEFlexTokenDispatcher._initialize_metadata
-    full = init(dispatcher, indices, dense)
-    compact = init(dispatcher, indices, mark_compact_route_probs(dense.gather(1, indices)))
-    for manager_cls in (
-        token_dispatcher_module._NCCLEPManager,
-        token_dispatcher_module._DeepepManager,
-    ):
-        managers = []
-        for routing_map, probs in (full, compact):
-            manager = SimpleNamespace(capacity_factor=None)
-            manager_cls.setup_metadata(manager, routing_map, probs)
-            managers.append(manager)
-        assert torch.equal(managers[0].token_indices, managers[1].token_indices)
-        assert torch.equal(managers[0].token_probs, managers[1].token_probs)
+    (out_probs * grad).sum().backward()
 
-
-def test_compact_route_probs_tag_requires_index_shape():
-    """Tagged compact probs whose shape differs from the dense indices are rejected."""
-    indices = torch.zeros(4, 2, dtype=torch.int64)
-    probs = mark_compact_route_probs(torch.rand(4, 8))
-    with pytest.raises(AssertionError, match="compact route probs must be"):
-        token_dispatcher_module._is_compact_route_probs(indices, probs)
-    assert not token_dispatcher_module._is_compact_route_probs(indices, torch.rand(4, 2))
+    assert out_indices.dtype == torch.int64
+    assert torch.equal(out_indices, ref_indices)
+    assert torch.equal(_float_bits(out_probs.detach()), _float_bits(ref_probs.detach()))
+    assert torch.equal(_float_bits(full.grad), _float_bits(previous_full.grad))
 
 
 @pytest.mark.internal

@@ -1220,15 +1220,16 @@ class TransformerConfig(ModelParallelConfig):
 
     moe_router_fused_aux_scores: bool = False
     """Compute the top-k routing, the aux-loss scores and both token counts (aux loss and expert
-    bias) in one Transformer Engine kernel (``fused_topk_with_aux_loss_scores``), and hand the
-    'deepep' / 'ncclep' flex dispatcher compact [num_tokens, topk] float32 probabilities instead
-    of dense [num_tokens, num_experts] ones. Results are bitwise identical to
-    ``moe_router_fusion`` with ``moe_router_aux_loss_fusion``, which it requires. TE runs
+    bias) in one Transformer Engine kernel (``fused_topk_with_aux_loss_scores``) for the 'deepep'
+    / 'ncclep' flex dispatcher. Like the unfused router for these backends, it returns dense
+    [num_tokens, topk] indices with compact [num_tokens, topk] probabilities; with expert TP 1
+    the probabilities are float32, the dtype the dispatcher uses. Results are bitwise identical
+    to ``moe_router_fusion`` with ``moe_router_aux_loss_fusion``, which it requires. TE runs
     DeepSeek-V3 routing (sigmoid scores, 256 experts, top-8, optionally 8 groups with group
     top-4) as a single kernel in each direction and composes other router configurations from its
     separate router kernels. Used for training steps without padding mask, token dropping or
-    router replay, and not with moe_router_pre_softmax (softmax scores) or a transformer_engine
-    CUDA graph of moe_router without moe_preprocess; all other calls take the unfused path."""
+    router replay, and not with moe_router_pre_softmax (softmax scores); all other calls take the
+    unfused path."""
 
     moe_apply_probs_on_input: bool = False
     """Apply probs on input of experts instead of applying after activation and glu."""

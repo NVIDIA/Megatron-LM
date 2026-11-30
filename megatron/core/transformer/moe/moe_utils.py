@@ -1741,21 +1741,11 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         return grad_input, grad_weight, grad_bias, None
 
 
-_COMPACT_ROUTE_PROBS_ATTR = "_moe_compact_route_probs"
-
-
-def mark_compact_route_probs(probs: torch.Tensor) -> torch.Tensor:
-    """Tag ``probs`` as compact per-route weights: [num_tokens, topk], aligned with the dense
-    top-k indices returned with them (see TopKRouter's moe_router_fused_aux_scores), instead of
-    the full [num_tokens, num_experts] weights. The tag is explicit because the two can have the
-    same shape (topk == num_experts). Returns ``probs``."""
-    setattr(probs, _COMPACT_ROUTE_PROBS_ATTR, True)
-    return probs
-
-
-def is_compact_route_probs(probs: torch.Tensor) -> bool:
-    """Whether ``probs`` was tagged by :func:`mark_compact_route_probs`."""
-    return getattr(probs, _COMPACT_ROUTE_PROBS_ATTR, False)
+COMPACT_ROUTE_PROBS_FLEX_BACKENDS = ("deepep", "ncclep")
+"""Flex dispatcher backends that take dense int64 top-k indices paired with compact
+[num_tokens, topk] route probs, aligned with the indices, instead of the full
+[num_tokens, num_experts] probs. The router returns this layout whenever it returns dense indices
+for these backends; HybridEP's int16 indices keep the full-width probs."""
 
 
 def router_gating_linear(
