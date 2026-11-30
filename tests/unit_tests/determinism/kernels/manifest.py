@@ -881,10 +881,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="mtp_speculative_decoding_kernels",
         sources=("megatron/core/inference/text_generation_controllers/mtp_utils_triton.py",),
-        tests=("tests/unit_tests/inference/text_generation_controllers/test_mtp_utils.py",),
+        tests=(
+            "tests/unit_tests/inference/text_generation_controllers/test_mtp_utils.py",
+            K + "test_mtp_commit_metadata.py",
+        ),
         kind="triton",
         training_path=False,
-        notes="Integer bookkeeping and state copies checked for exact equality against the torch reference.",
+        notes="Integer bookkeeping and state copies checked for exact equality against the torch reference; "
+        "the graphed commit-pass metadata kernel is also replayed bit-exactly.",
     ),
     KernelEntry(
         name="inference_integer_bookkeeping",
