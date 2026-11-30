@@ -104,9 +104,10 @@ def test_training_static_decode(canonical_mixer):
     mixer.eval()
     context = StaticInferenceContext(max_batch_size=2, max_sequence_length=128)
     with torch.no_grad():
-        parts = [mixer(x[:5].detach(), inference_context=context)[0]]
-        context.sequence_len_offset = 5
-        for token in range(5, 23):
+        # A two-token prompt also exercises left-padding the width-four conv cache.
+        parts = [mixer(x[:2].detach(), inference_context=context)[0]]
+        context.sequence_len_offset = 2
+        for token in range(2, 23):
             parts.append(mixer(x[token : token + 1].detach(), inference_context=context)[0])
             context.sequence_len_offset += 1
         exact(expected, torch.cat(parts))

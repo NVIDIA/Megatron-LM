@@ -52,7 +52,15 @@ def _cache(mixer, storage):
 
 
 def _causal_conv(
-    x, weight, bias=None, *, state=None, slots=None, cu_seqlens=None, prefill_metadata=None
+    x,
+    weight,
+    bias=None,
+    *,
+    state=None,
+    slots=None,
+    seq_idx=None,
+    static_prefill=False,
+    prefill_metadata=None,
 ):
     """Adapt the existing training and serving convolutions to the BF16 GDP contract."""
     assert weight.dtype == torch.bfloat16 and (
@@ -65,7 +73,9 @@ def _causal_conv(
     )
     if requires_grad and (state is not None or slots is not None):
         raise ValueError("Convolution cache and slot mapping are inference-only")
-    if state is None:
+    if state is not None:
+        assert state.dtype == x.dtype, "GDP convolution history must use the input dtype"
+    if state is None or static_prefill:
         if slots is not None or prefill_metadata is not None:
             raise ValueError("Convolution slot mapping and updates require a cache")
         from causal_conv1d import causal_conv1d_fn
@@ -74,15 +84,17 @@ def _causal_conv(
             assert_causal_conv1d_deterministic(True)
         # Use one CUDA forward/backward specialization for packed and dense
         # inputs; its sequence-boundary branch also changes gradient rounding.
-        if cu_seqlens is None:
+        if seq_idx is None:
             seq_idx = torch.zeros(x.shape[:2], device=x.device, dtype=torch.int32)
-        else:
-            rows = torch.arange(x.shape[1], device=x.device)
-            seq_idx = torch.bucketize(rows, cu_seqlens[1:], right=True).to(torch.int32)[None]
-        return causal_conv1d_fn(
+        output = causal_conv1d_fn(
             x.transpose(1, 2), weight, bias, activation="silu", seq_idx=seq_idx
         ).transpose(1, 2)
-    assert state.dtype == x.dtype, "GDP convolution history must use the input dtype"
+        if static_prefill:
+            # Seed decode from the raw prompt tail, left-padding short prompts.
+            state.copy_(
+                torch.nn.functional.pad(x.transpose(1, 2), (weight.shape[-1] - x.shape[1], 0))
+            )
+        return output
     if prefill_metadata is None:
         return causal_conv1d_update(x, state, weight, bias, "silu", slots, batch_invariant=True)
     slots = prefill_metadata.batch_indices_prefill
@@ -108,8 +120,9 @@ def _prepare(
     zvkqba,
     conv_state=None,
     slots=None,
-    cu=None,
     *,
+    seq_idx=None,
+    static_prefill=False,
     runtime_cp,
     prefill_metadata=None,
     conv_snapshots=None,
@@ -133,7 +146,8 @@ def _prepare(
         runtime_cp.helper.get_conv1d_bias(),
         state=conv_state,
         slots=slots,
-        cu_seqlens=cu,
+        seq_idx=seq_idx,
+        static_prefill=static_prefill,
         prefill_metadata=prefill_metadata,
     )
     b, t, _ = x.shape
@@ -173,7 +187,7 @@ class GDPPackedTrainingPlan:
     source: torch.Tensor
     version: int | None
     total: int
-    cu: torch.Tensor
+    seq_idx: torch.Tensor
     buckets: tuple[tuple[int, int], ...]
     gather: torch.Tensor | None
     valid: torch.Tensor | None
@@ -215,10 +229,9 @@ def _packed_plan(params, total):
         or any(end < start for start, end in zip(bounds, bounds[1:]))
     ):
         raise ValueError("Packed GDP offsets must partition the input in order")
-    cu = source.to(dtype=torch.int32).contiguous()
+    cu = source.contiguous()
     if bounds[-1] < total:
         bounds.append(total)
-        cu = torch.cat([cu, cu.new_tensor([total])])
     groups = {}
     for seq, (start, end) in enumerate(zip(bounds, bounds[1:])):
         length = end - start
@@ -227,6 +240,8 @@ def _packed_plan(params, total):
     buckets = tuple(
         (len(sequences), max(length for _, _, length in sequences)) for sequences in groups.values()
     )
+    rows = torch.arange(total, device=source.device)
+    seq_idx = torch.bucketize(rows, cu[1:], right=True, out_int32=True)
     gather = valid = restore = None
     if len(buckets) != 1 or buckets[0][0] * buckets[0][1] != total:
         indices, masks, row_bases, base = [], [], [0] * (len(bounds) - 1), 0
@@ -241,11 +256,9 @@ def _packed_plan(params, total):
                 row_bases[seq] = base + row * width
             base += batch * width
         gather, valid = torch.cat(indices), torch.cat(masks)
-        rows = torch.arange(total, device=source.device)
-        seq = torch.bucketize(rows, cu[1:], right=True)
-        restore = torch.tensor(row_bases, device=source.device)[seq] + rows - cu[seq]
+        restore = torch.tensor(row_bases, device=source.device)[seq_idx] + rows - cu[seq_idx]
     plan = GDPPackedTrainingPlan(
-        source, version, total, cu, buckets, gather, valid, restore, source.clone()
+        source, version, total, seq_idx[None], buckets, gather, valid, restore, source.clone()
     )
     params._gdp_packed_plan = plan if version is not None else None
     return plan
@@ -286,21 +299,26 @@ def chunk_forward(
     # the output projection reduce-scatters them afterwards. Packed boundaries
     # describe this complete sequence, not the rank-local hidden-state shard.
     sequence_length = projection.shape[0]
-    cu = None
     plan = None
     if packed_seq_params is not None:
         if hidden_states.shape[1] != 1 or ssm_state is not None:
             raise ValueError('Packed training requires B=1 and no inference state')
         plan = _packed_plan(packed_seq_params, sequence_length)
-        cu = plan.cu
-    z, xs = _prepare(mixer, projection, conv_state=conv_state, cu=cu, runtime_cp=runtime_cp)
+    z, xs = _prepare(
+        mixer,
+        projection,
+        conv_state=conv_state,
+        seq_idx=plan.seq_idx if plan is not None else None,
+        static_prefill=conv_state is not None,
+        runtime_cp=runtime_cp,
+    )
     if ssm_state is not None:
         core, _ = prefill(
             *xs,
             cache=_cache(mixer, ssm_state),
             block_size=mixer.config.gdp_batch_invariant_block_size,
         )
-    elif cu is not None:
+    elif plan is not None:
         core = _packed_train(xs, plan, mixer.config.gdp_batch_invariant_block_size)
     else:
         core, _ = train(*xs, block_size=mixer.config.gdp_batch_invariant_block_size)

@@ -493,49 +493,38 @@ class GDPCache:
         )
 
     @staticmethod
-    def storage_size(heads: int, key_dim: int, value_dim: int, block_size: int = 16) -> int:
-        """Return FP32 storage elements for one complete request cache."""
-        sizes = [
-            math.prod(shape) * dtype.itemsize
-            for shape, dtype in GDPCache._field_specs(heads, key_dim, value_dim, block_size)
-        ]
-        if any(n % 4 for n in sizes):
+    def _field_sizes(specs):
+        """Sizes of the cache fields in FP32 slab elements."""
+        sizes = [math.prod(shape) * dtype.itemsize for shape, dtype in specs]
+        if any(size % 4 for size in sizes):
             raise ValueError("Cache fields must be aligned to four bytes")
-        return sum(sizes) // 4
+        return [size // 4 for size in sizes]
+
+    @classmethod
+    def storage_size(cls, heads: int, key_dim: int, value_dim: int, block_size: int = 16) -> int:
+        """Return FP32 storage elements for one complete request cache."""
+        return sum(cls._field_sizes(cls._field_specs(heads, key_dim, value_dim, block_size)))
 
     @classmethod
     def from_storage(
         cls, storage: torch.Tensor, heads: int, key_dim: int, value_dim: int, block_size: int = 16
     ) -> "GDPCache":
         """View one FP32 request slab without copies; allocator owns its lifecycle."""
-        c = block_size
-        size = cls.storage_size(heads, key_dim, value_dim, c)
+        specs = cls._field_specs(heads, key_dim, value_dim, block_size)
+        sizes = cls._field_sizes(specs)
         if (
             storage.ndim != 2
-            or storage.shape[1] != size
+            or storage.shape[1] != sum(sizes)
             or storage.dtype != torch.float32
             or not storage.is_contiguous()
         ):
             raise ValueError("Expected contiguous FP32 [slots,complete_cache_size]")
-        specs = cls._field_specs(heads, key_dim, value_dim, c)
-        fields = []
-        offset_bytes = 0
-        for shape, dtype in specs:
-            typed = storage.view(dtype)
-            itemsize = typed.element_size()
-            strides: list[int] = []
-            elements = 1
-            for dim in reversed(shape):
-                strides.insert(0, elements)
-                elements *= dim
-            field = typed.as_strided(
-                (storage.shape[0], *shape),
-                (size * 4 // itemsize, *strides),
-                storage_offset=typed.storage_offset() + offset_bytes // itemsize,
+        return cls(
+            *(
+                field.view(dtype).unflatten(-1, shape)
+                for field, (shape, dtype) in zip(storage.split(sizes, dim=1), specs)
             )
-            fields.append(field)
-            offset_bytes += elements * itemsize
-        return cls(*fields)
+        )
 
     def tensors(self) -> tuple[torch.Tensor, ...]:
         """Return every logical cache field in its kernel argument order."""
@@ -1335,6 +1324,7 @@ def prefill(
 
     A supplied cache must contain fresh request slots with zero cursors. Its state
     supplies the initial boundary state unless initial_state is also provided.
+    Only the first B slots belong to this batch.
     Use append/append_packed for continuation of partially filled blocks.
     """
     if torch.is_grad_enabled() and any(x.requires_grad for x in (q, k, v, g, beta)):
@@ -1348,14 +1338,15 @@ def prefill(
     if q.shape[0] > cache.state.shape[0]:
         raise ValueError("Default slots exceed cache capacity")
     if initial_state is not None:
+        active_state = cache.state[: q.shape[0]]
         if (
-            initial_state.shape != cache.state.shape
+            initial_state.shape != active_state.shape
             or initial_state.dtype != torch.float32
             or initial_state.device != q.device
             or initial_state.requires_grad
         ):
             raise ValueError("initial_state must be FP32 [B,H,K,V]")
-        cache.state.copy_(initial_state)
+        active_state.copy_(initial_state)
     slots = torch.arange(q.shape[0], device=q.device, dtype=torch.int32)
     output, _ = _run(
         q,

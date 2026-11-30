@@ -157,9 +157,10 @@ def test_convolution_replay_and_gradients():
 def test_prefill_writes_allocator_storage(block_size):
     """Parallel prefill must preserve the complete caller-owned cache and decode tail."""
     xs = inputs(2, 23, heads=4)
-    expected, expected_cache = prefill(*xs, block_size=block_size)
+    initial = torch.randn(2, 4, 128, 64, device="cuda")
+    expected, expected_cache = prefill(*xs, initial_state=initial, block_size=block_size)
     storage = torch.zeros(
-        2, GDPCache.storage_size(4, 128, 64, block_size), device="cuda", dtype=torch.float32
+        8, GDPCache.storage_size(4, 128, 64, block_size), device="cuda", dtype=torch.float32
     )
     cache = GDPCache.from_storage(storage, 4, 128, 64, block_size)
     too_small = GDPCache.from_storage(storage[:1], 4, 128, 64, block_size)
@@ -171,11 +172,14 @@ def test_prefill_writes_allocator_storage(block_size):
             block_size=block_size,
         )
     assert not storage.count_nonzero()
-    actual, returned = prefill(*xs, cache=cache, block_size=block_size)
+    sentinel = torch.randn_like(storage[2:])
+    storage[2:].copy_(sentinel)
+    actual, returned = prefill(*xs, cache=cache, initial_state=initial, block_size=block_size)
+    exact(storage[2:], sentinel)
     assert returned is cache
     exact(actual, expected)
     for a, b in zip(cache.tensors(), expected_cache.tensors()):
-        exact(a, b)
+        exact(a[:2], b)
     one = tuple(x[:, :1].contiguous() for x in xs)
     exact(append(*one, cache), append(*one, expected_cache))
 
@@ -192,14 +196,17 @@ def test_packed_convolution_gradients(with_bias):
     )
     offsets = [0, 1, 9, 129, 256, 517]
     cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    seq_idx = torch.bucketize(
+        torch.arange(x.shape[1], device=x.device), cu[1:], right=True, out_int32=True
+    )[None]
     variables = (x, weight, bias) if with_bias else (x, weight)
     assert_replays_bit_exact(
-        lambda *args: causal_conv(*args, cu_seqlens=cu),
+        lambda *args: causal_conv(*args, seq_idx=seq_idx),
         variables,
         contention=True,
         what="packed shared conv4 gradients",
     )
-    actual = causal_conv(*variables, cu_seqlens=cu)
+    actual = causal_conv(*variables, seq_idx=seq_idx)
     grad_output = torch.randn_like(actual)
     gradients = torch.autograd.grad(actual, variables, grad_output)
     reference_variables = tuple(v.detach().double().requires_grad_() for v in variables)
@@ -399,6 +406,11 @@ def test_bucketed_packed_training_replays_and_graph(block_size):
     params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, max_seqlen_q=65)
     xs = tuple(x.requires_grad_() for x in inputs(1, 97, heads=4))
     plan = _packed_plan(params, 97)
+    # Empty sequence 1 has no token IDs. Trailing padding belongs to sequence 4.
+    expected_ids = torch.tensor(
+        [0] * 5 + [2] * 9 + [3] * 65 + [4] * 18, device="cuda", dtype=torch.int32
+    )
+    exact(plan.seq_idx, expected_ids[None])
     assert sum(batch * width for batch, width in plan.buckets) < 2 * 97
 
     def forward(*args):
