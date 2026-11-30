@@ -77,17 +77,7 @@ def _ordered_row_sum(x, PREPARED: tl.constexpr):
     # factor preparation and incremental inference. Pair adjacent logical rows
     # explicitly, independent of their distribution across lanes and warps.
     M: tl.constexpr = x.shape[0]
-    if M >= 64:
-        x = _pair_rows(x, PREPARED)
-    if M >= 32:
-        x = _pair_rows(x, PREPARED)
-    if M >= 16:
-        x = _pair_rows(x, PREPARED)
-    if M >= 8:
-        x = _pair_rows(x, PREPARED)
-    if M >= 4:
-        x = _pair_rows(x, PREPARED)
-    if M >= 2:
+    for _ in tl.static_range(M.bit_length() - 1):
         x = _pair_rows(x, PREPARED)
     return tl.sum(x, 0)
 

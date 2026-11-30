@@ -5,8 +5,16 @@ import os
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
-from megatron.core.ssm.ops.gdp.batch_invariant import GDPCache, append, prefill, train
+from megatron.core.ssm.ops.gdp.batch_invariant import (
+    GDPCache,
+    _ordered_row_sum,
+    append,
+    prefill,
+    train,
+)
 from megatron.core.ssm.ops.gdp.batch_invariant_mixer import _causal_conv as causal_conv
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 
@@ -446,3 +454,25 @@ def test_uniform_packed_training_uses_dense_views():
     dy = torch.randn_like(actual)
     for a, e in zip(torch.autograd.grad(actual, xs, dy), torch.autograd.grad(expected, xs, dy)):
         exact(a, e)
+
+
+@triton.jit
+def _ordered_sum_probe(X, Out, C: tl.constexpr, PREPARED: tl.constexpr):
+    rows, cols = tl.arange(0, C), tl.arange(0, C)
+    values = tl.load(X + rows[:, None] * C + cols[None, :])
+    tl.store(Out + cols, _ordered_row_sum(values, PREPARED))
+
+
+@pytest.mark.parametrize("block_size", [16, 32])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_ordered_factor_sum_cancellation(block_size, prepared):
+    """Pin adjacent logical row pairs across preparation and decode layouts."""
+    # Adjacent pairs cancel to zero; a sequential sum leaves one, while
+    # pairing the large terms first preserves the small terms instead.
+    rows = torch.tensor([2.0**26, 1.0, -(2.0**26), 1.0], device="cuda", dtype=torch.float32)
+    values = rows.repeat(block_size // 4)[:, None].expand(-1, block_size).contiguous()
+    actual = torch.empty(block_size, device="cuda", dtype=torch.float32)
+    _ordered_sum_probe[(1,)](
+        values, actual, block_size, prepared, num_warps=1 if prepared else 4, enable_fp_fusion=False
+    )
+    exact(actual, torch.zeros_like(actual))
