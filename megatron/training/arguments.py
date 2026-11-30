@@ -2184,14 +2184,13 @@ def _add_inference_args(parser):
                             'reordering them to prepare-before-resolve. Select "legacy" to '
                             'disable async scheduling and use the resolve-before-prepare path.')
     group.add_argument('--inference-gc-mode',
-                       type=str, default='freeze_overlap',
-                       choices=['default', 'freeze', 'freeze_overlap'],
+                       type=str, default='defer_full',
+                       choices=['default', 'defer_full'],
                        help='Python garbage collection policy while the inference engine serves '
                             'requests. "default" leaves automatic collection unchanged. '
-                            '"freeze" freezes the long-lived heap after engine setup so '
-                            'collections skip it. "freeze_overlap" also runs due collections '
-                            'right after each forward pass is submitted, overlapping them with '
-                            'GPU work. Defaults to freeze_overlap.')
+                            '"defer_full" keeps collecting young objects and defers full '
+                            'collections until the engine is idle, suspended or shut down. '
+                            'Defaults to defer_full.')
     group.add_argument('--inference-dynamic-batching-logprobs-mode',
                        type=str, default='raw_logprobs',
                        choices=['raw_logprobs', 'processed_logprobs'],
@@ -3024,9 +3023,6 @@ def _add_distributed_args(parser):
     group.add_argument('--fsdp-manual-registration', action='store_true', dest='fsdp_manual_registration',
                        default=False, help='Manually register the FSDP communication buffers to NCCL user buffer.'
                        'This option is only effective when use-megatron-fsdp and use-nccl-ub is set.')
-    group.add_argument('--create-all-gather-group', action='store_true',
-                       help='Create a separate process group for all-gather operations '
-                       'to overlap reduce-scatter and all-gather operations.')
     group.add_argument('--data-parallel-sharding-strategy', type=str, default='optim_grads_params',
                        choices=['no_shard', 'optim', 'optim_grads', 'optim_grads_params'],
                        help='Sharding strategy of data parallelism.')
