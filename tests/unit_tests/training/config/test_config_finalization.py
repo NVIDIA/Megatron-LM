@@ -123,6 +123,35 @@ def test_llava_requires_the_language_execution_width():
 
 
 @pytest.mark.parametrize(
+    "cp,global_layout,linear_layout,rejected",
+    [
+        (1, "contiguous", "auto", False),
+        (2, "zigzag", "auto", False),
+        (2, "contiguous", "auto", True),
+        (2, "auto", "contiguous", True),
+    ],
+)
+def test_llava_config_keeps_its_legacy_cp_boundary(cp, global_layout, linear_layout, rejected):
+    transformer = TransformerConfig(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=4,
+        context_parallel_size=cp,
+        global_cp_layout=global_layout,
+        linear_attention_cp_layout=linear_layout,
+        max_seq_length_per_sample=32,
+    )
+    model = LLaVAModelConfig(transformer=transformer, seq_length=32)
+    if rejected:
+        with pytest.raises(
+            ValueError, match="LLaVA context parallelism.*global_cp_layout='zigzag'"
+        ):
+            model.validate()
+    else:
+        model.validate()
+
+
+@pytest.mark.parametrize(
     "bound,capacity,error", [(33, 64, "alignment"), (64, 32, "position capacity"), (32, 64, None)]
 )
 def test_sft_pack_validates_physical_shape(run_config, bound, capacity, error):

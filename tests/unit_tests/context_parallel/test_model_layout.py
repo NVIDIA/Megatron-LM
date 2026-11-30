@@ -80,8 +80,7 @@ def test_mimo_global_boundary_to_attention_roundtrip(boundary):
 
 
 @pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("boundary", ["contiguous", "zigzag"])
-def test_llava_shards_embeddings_and_labels_in_global_layout(packed, boundary):
+def test_legacy_llava_zigzag_inputs_reach_gpt(packed):
     from types import SimpleNamespace
 
     from megatron.core.models.multimodal.llava_model import LLaVAModel
@@ -94,10 +93,13 @@ def test_llava_shards_embeddings_and_labels_in_global_layout(packed, boundary):
         groups = ProcessGroupCollection.use_mpu_process_groups()
         config = TransformerConfig(
             num_layers=1,
-            hidden_size=8,
-            num_attention_heads=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            ffn_hidden_size=256,
             context_parallel_size=2,
-            global_cp_layout=boundary,
+            global_cp_layout="zigzag",
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
         )
         model = SimpleNamespace(
             config=config,
@@ -107,43 +109,77 @@ def test_llava_shards_embeddings_and_labels_in_global_layout(packed, boundary):
             sequence_parallel_lm=False,
             tp_comm_overlap_lm=False,
             pg_collection=groups,
+            cp_group=groups.cp,
         )
         tokens = torch.arange(8, device="cuda").reshape(1, 8)
-        cu = torch.tensor(
-            [0, 3 if boundary == "contiguous" else 4, 8], device="cuda", dtype=torch.int32
-        )
+        embeddings = torch.sin(
+            torch.arange(8 * config.hidden_size, device="cuda").float() / 7
+        ).reshape(1, 8, config.hidden_size)
+        cu = torch.tensor([0, 4, 8], device="cuda", dtype=torch.int32)
         params = (
             PackedSeqParams(
                 qkv_format="thd",
                 cu_seqlens_q=cu,
                 cu_seqlens_kv=cu,
-                max_seqlen_q=5,
-                max_seqlen_kv=5,
-                cu_seqlens_q_padded=cu if boundary == "zigzag" else None,
-                cu_seqlens_kv_padded=cu if boundary == "zigzag" else None,
+                max_seqlen_q=4,
+                max_seqlen_kv=4,
+                cu_seqlens_q_padded=cu,
+                cu_seqlens_kv_padded=cu,
             )
             if packed
             else None
         )
         hidden, labels, mask, local_params = LLaVAModel._process_embedding_token_parallel(
-            model, tokens.unsqueeze(-1).float(), tokens + 1, torch.ones_like(tokens), params
+            model, embeddings, tokens + 1, torch.ones_like(tokens), params
         )
         rank = groups.cp.rank()
-        if boundary == "contiguous":
-            expected = tokens.chunk(2, dim=1)[rank]
-        elif packed:
+        if packed:
             expected = tokens[:, [[0, 3, 4, 7], [1, 2, 5, 6]][rank]]
         else:
             expected = torch.cat(
                 (tokens.chunk(4, dim=1)[rank], tokens.chunk(4, dim=1)[3 - rank]), dim=1
             )
-        torch.testing.assert_close(hidden.flatten(), expected.flatten().float())
+        torch.testing.assert_close(
+            hidden, embeddings.index_select(1, expected.flatten()).transpose(0, 1)
+        )
         torch.testing.assert_close(labels, expected + 1)
         assert mask.sum() == 4
-        if packed:
-            assert local_params.cp_partition_mode == boundary
-            if boundary == "contiguous":
-                assert local_params.cp_layout_views is not None
+        assert local_params is params
+
+        model_parallel_cuda_manual_seed(123)
+        language_model = GPTModel(
+            config=config,
+            transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
+            vocab_size=16,
+            max_sequence_length=8,
+            position_embedding_type="none",
+            pg_collection=groups,
+        ).cuda()
+
+        def run(cp_batch):
+            value = hidden.detach().requires_grad_()
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                loss = language_model(
+                    input_ids=None,
+                    position_ids=None,
+                    attention_mask=None,
+                    decoder_input=value,
+                    labels=labels,
+                    packed_seq_params=local_params,
+                    cp_batch=cp_batch,
+                )
+            (loss * mask).sum().backward()
+            gradient = value.grad.detach().clone()
+            language_model.zero_grad(set_to_none=True)
+            return loss.detach(), gradient
+
+        legacy_loss, legacy_grad = run(None)
+        tagged_loss, tagged_grad = run(
+            ContextParallelBatch.from_single_layout("zigzag", {}, local_params)
+        )
+        torch.testing.assert_close(legacy_loss, tagged_loss)
+        torch.testing.assert_close(legacy_grad, tagged_grad)
+        assert legacy_grad.abs().max() > 0
     finally:
         Utils.destroy_model_parallel()
 

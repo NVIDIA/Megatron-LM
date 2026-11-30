@@ -176,8 +176,14 @@ acyclic `CPLayoutViews`: leaves have no back reference, tensors and the canonica
 plan are reused, and module calls neither copy metadata nor build routes.
 RoPE preparation covers the largest physical sequence length among the views.
 
-MIMO and LLaVA inputs use the global boundary policy; packed LLaVA metadata uses
-the shared producer and conversion plan. Offline teacher-logit
+MIMO inputs use the global boundary policy. LLaVA retains its existing zigzag
+CP input partitioning; its global-layout and packed conversion adapter is deferred.
+With LLaVA and CP greater than one, set `global_cp_layout=zigzag`, including when
+the linear-layout default would select contiguous. `LLaVAModelConfig.validate()`
+rejects a different boundary before training initialization. Direct `LLaVAModel`
+callers must also keep this boundary; its library constructor is unchanged.
+This restriction does not affect CP size one or add a restriction to standalone
+GPT/Hybrid models. Offline teacher-logit
 cache readers and writers use the same policy to preserve token order. Fixed-length
 inter-document batches keep whole-sample zigzag partitioning when no alternate
 layout is requested; per-document padding must not enlarge their pipeline tensors.
