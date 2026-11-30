@@ -277,35 +277,6 @@ def log_packing_efficiency(packing_context: PackingContext):
                 f"[Sequence Packing]  - Max deviation from average: {max_deviation:.0f} sequences ({max_deviation/avg_seqs_per_rank*100:.1f}%)",
             )
 
-def get_actual_sequence_lengths(sequences: torch.Tensor, pad_token: int) -> List[int]:
-    """Get actual sequence lengths for pre-padded sequences.
-
-    Args:
-        sequences: Tensor of shape [batch_size, seq_len] with pre-padded sequences
-        pad_token: The padding token ID
-
-    Returns:
-        List of actual sequence lengths (excluding padding)
-    """
-    if len(sequences.shape) != 2:
-        raise ValueError(f"Expected 2D tensor, got shape {sequences.shape}")
-
-    actual_lengths = []
-
-    # Find actual length of each sequence by locating where padding starts
-    for seq in sequences:
-        # Find the last non-padding token
-        non_pad_mask = seq != pad_token
-        if non_pad_mask.any():
-            # Get the position of the last non-padding token
-            actual_length = non_pad_mask.nonzero(as_tuple=True)[0][-1].item() + 1
-        else:
-            actual_length = 0  # All padding
-        actual_lengths.append(actual_length)
-
-    return actual_lengths
-
-
 def create_empty_bins(
     num_empty_bins : int,
     bin_size : int,
@@ -694,12 +665,10 @@ class SequencePacker:
         trajs: torch.Tensor,
         generation_masks: Optional[torch.Tensor] = None,
         *,
-        seq_lengths: Optional[List[int]] = None,
+        seq_lengths: List[int],
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PackingInfo]:
-        """Pack sequences into bins, using pre-padding lengths when supplied."""
-        if seq_lengths is None:
-            seq_lengths = get_actual_sequence_lengths(trajs, self.pad_token)
-        elif any(not 0 <= length <= trajs.size(1) for length in seq_lengths):
+        """Pack sequences into bins using their lengths before padding."""
+        if any(not 0 <= length <= trajs.size(1) for length in seq_lengths):
             raise ValueError("Sequence lengths must be between zero and the padded width")
         sequences = [row[:length] for row, length in zip(trajs, seq_lengths, strict=True)]
 
