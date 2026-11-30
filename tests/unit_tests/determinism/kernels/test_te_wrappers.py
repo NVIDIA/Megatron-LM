@@ -1261,6 +1261,62 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("given_as", ["strided_view", "other_device"])
+def test_te_fused_rope_takes_start_positions_of_any_layout(given_as, monkeypatch):
+    """The kernel reads consecutive int32 values from the data pointer of the start positions,
+    on the device of the tokens. A strided view and a tensor on another device give the output
+    and the gradient of the plain tensor."""
+    from megatron.core.models.common.embeddings import rope_utils
+    from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+
+    if rope_utils.fused_apply_rotary_pos_emb_thd is None:
+        pytest.skip("TE fused RoPE unavailable")
+    if not is_te_min_version("2.10.0"):
+        pytest.skip("fused thd RoPE takes start positions from Transformer Engine 2.10")
+    kernel = te_ext.apply_rotary_pos_emb
+
+    def checked_kernel(t, *args, start_positions, **kwargs):
+        # A host pointer must not reach the kernel in the test process.
+        assert start_positions.device == t.device
+        return kernel(t, *args, start_positions=start_positions, **kwargs)
+
+    monkeypatch.setattr(te_ext, "apply_rotary_pos_emb", checked_kernel)
+    Utils.initialize_model_parallel()
+    try:
+        seeded()
+        config = _config(apply_rope_fusion=True, rotary_interleaved=False)
+        heads, dim, max_seqlen = 4, 64, 256
+        freqs = RotaryEmbedding(kv_channels=dim, rotary_percent=1.0)(max_seqlen)
+        t = torch.randn(64, heads, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        cu_seqlens = torch.tensor([0, 16, 32, 48, 64], dtype=torch.int32, device="cuda")
+        plain = torch.tensor([0, 100, 200, 0], dtype=torch.int32, device="cuda")
+        if given_as == "strided_view":
+            # Every other entry of [0, 7, 100, 7, 200, 7, 0, 7]. Consecutive reads from its data
+            # pointer give [0, 7, 100, 7], which stays inside the table.
+            given = torch.stack([plain, torch.full_like(plain, 7)], dim=1).flatten()[::2]
+            assert not given.is_contiguous() and given.tolist() == plain.tolist()
+        else:
+            given = plain.cpu().long()
+
+        def run(start_positions):
+            out = rope_utils.apply_rotary_pos_emb(
+                t,
+                freqs,
+                config,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                start_positions=start_positions,
+            )
+            (grad,) = torch.autograd.grad(out, t, torch.ones_like(out))
+            return out, grad
+
+        expected, actual = run(plain), run(given)
+        assert bytes_equal(actual[0], expected[0])
+        assert bytes_equal(actual[1], expected[1])
+    finally:
+        Utils.destroy_model_parallel()
+
+
 def test_te_fused_mla_kv_rope_mxfp8_replays():
     """The fused MLA key/value split + key RoPE + MXFP8 quantization that MLA dispatches with
     use_fused_mla_kv_rope_quant (its backward is the replayed Triton key/value split RoPE)."""
