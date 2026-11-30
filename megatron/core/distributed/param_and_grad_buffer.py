@@ -310,6 +310,9 @@ class _ParamAndGradBucketGroup:
                 self.param_to_bucket[param] = bucket
                 self.params.add(param)
 
+        # PP copies of a recurrent block can have different optimizer shard layouts.
+        # Keep its full DP-reduced gradient for the subsequent cross-pipeline SUM.
+        self.has_pipeline_shared_mtp = any(getattr(p, "pipeline_shared_mtp", False) for p in self.params)
         self.next_param_gather_bucket_group = None
         # Set in DistributedDataParallel.__init__ when reduce_scatter_with_fp32_accumulation is on:
         # points to the bucket group whose grad-reduce was dispatched immediately before mine in
@@ -794,6 +797,7 @@ class _ParamAndGradBucketGroup:
         communication call. When ddp_config.overlap_grad_reduce is set to False, makes
         synchronous call.
         """
+        force_all_reduce = force_all_reduce or self.has_pipeline_shared_mtp
         if self.is_first_batch and self.grad_reduce_handle is not None:
             # Make this start_grad_sync call a no-op if in first batch and collective has
             # already been dispatched.

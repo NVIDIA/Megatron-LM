@@ -980,6 +980,15 @@ def finalize_model_grads(
     if config.timers is not None:
         config.timers('all-grads-sync').stop()
 
+    if getattr(config, "loop_ring_mtp_split_depth", 0):
+        # Reduce across stages last, after each DP group has formed its contribution.
+        # Reversing these two sums permits independent BF16 DP collectives on the
+        # stages to round differently before their Muon optimizers see the gradients.
+        for model_chunk in model:
+            module = get_attr_wrapped_model(model_chunk, "decoder", return_model_obj=True)
+            if module.mtp_process:
+                module.mtp_pipeline_replica.sum_gradients(module.mtp)
+
     # All-reduce t_embedder grads (for pp & vpp of DiT).
     if config.timers is not None:
         config.timers('conditional-embedder-grads-all-reduce', log_level=1).start(

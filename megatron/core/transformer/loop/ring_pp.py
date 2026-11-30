@@ -615,10 +615,6 @@ class RingFinalize:
         # outlives both, including a training-step retry after the trim succeeded.
         if self.trimmed_models is not None:
             trim_cache_before_first_grad_sync(chunks, self.trimmed_models)
-        if getattr(self.model_config, "loop_ring_mtp_split_depth", 0):
-            for state in self.states:
-                if state.built[2]:
-                    state.model.mtp_pipeline_replica.sum_gradients(state.model.mtp)
         self.calls += 1
         return finalize(
             chunks, num_tokens, pg_collection=pg_collection, force_all_reduce=force_all_reduce

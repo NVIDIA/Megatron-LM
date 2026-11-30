@@ -31,6 +31,7 @@ class MTPPipelineReplica:
         self.secondary = pp_group.rank() == pp_group.size() - 1
         device = "cuda" if dist.get_backend(self.group) == "nccl" else "cpu"
         for param in mtp.parameters():
+            param.pipeline_shared_mtp = True
             if self.secondary:
                 param.shared = True
                 param.mtp_pipeline_replica = True
@@ -47,7 +48,8 @@ class MTPPipelineReplica:
 
     @torch.no_grad()
     def sum_gradients(self, mtp):
-        # The two optimizers can shard the same weights differently after DP reduce-scatter.
+        # Gradients here are native DP all-reduces. The final pairwise sum puts the
+        # same bits on both stages, including on different LayerWise Muon owners.
         grads_by_type = {}
         for param in mtp.parameters():
             if param.requires_grad:
