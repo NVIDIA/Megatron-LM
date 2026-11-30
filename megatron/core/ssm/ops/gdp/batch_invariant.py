@@ -93,12 +93,20 @@ def _append_factor(a, factor, start, end, C: tl.constexpr, PREPARED: tl.constexp
     return factor
 
 
+@triton.jit
+def _block_and_head(N, R: tl.constexpr, C: tl.constexpr):
+    # Flatten both dimensions onto grid X. Either a long sequence or a large
+    # bucket of short sequences can exceed CUDA's 65,535-program grid Y limit.
+    blocks = tl.cdiv(N * R, C)
+    pid = tl.program_id(0)
+    return pid % blocks, (pid // blocks).to(tl.int64)
+
+
 @triton.jit(do_not_specialize=["N"])
 def _prepare(
     K, G, Beta, Trans, Prefix, N, H: tl.constexpr, D: tl.constexpr, R: tl.constexpr, C: tl.constexpr
 ):
-    block = tl.program_id(0)
-    bh = tl.program_id(1).to(tl.int64)
+    block, bh = _block_and_head(N, R, C)
     batch, head = bh // H, bh % H
     cs = tl.arange(0, C)
     ds = tl.arange(0, D)
@@ -407,7 +415,7 @@ def _outputs(
     C: tl.constexpr,
     SCALE: tl.constexpr,
 ):
-    block, bh = tl.program_id(0), tl.program_id(1).to(tl.int64)
+    block, bh = _block_and_head(N, R, C)
     batch, head = bh // H, bh % H
     cs, ds, vs = tl.arange(0, C), tl.arange(0, D), tl.arange(0, W)
     row = block * C + cs
@@ -664,7 +672,7 @@ def _run(
         updates = torch.empty((b, nb, h, c, w), device=q.device, dtype=torch.bfloat16)
         rhs = torch.empty_like(updates) if tape else q
         prefix = torch.empty((b, nb, h, c), device=q.device, dtype=torch.float32)
-        _prepare[(nb, b * h)](
+        _prepare[(b * h * nb,)](
             k, g, beta, factor, prefix, t, h, d, k.shape[2], c, num_warps=1, enable_fp_fusion=False
         )
     else:
@@ -712,7 +720,7 @@ def _run(
         enable_fp_fusion=False,
     )
     if prepared:
-        _outputs[(nb, b * h)](
+        _outputs[(b * h * nb,)](
             q,
             k,
             prefix,
@@ -868,11 +876,12 @@ def _local_backward(
     SCALE: tl.constexpr,
     BV: tl.constexpr,
 ):
-    block, bh, part = tl.program_id(0), tl.program_id(1).to(tl.int64), tl.program_id(2).to(tl.int64)
+    block, bh = _block_and_head(N, R, C)
+    part = tl.program_id(1).to(tl.int64)
     batch, head = bh // H, bh % H
     cs, ds, vs = tl.arange(0, C), tl.arange(0, D), part * BV + tl.arange(0, BV)
     nb = tl.cdiv(N * R, C)
-    span = tl.num_programs(1).to(tl.int64)
+    span = tl.num_programs(0).to(tl.int64) // nb
     ti = (batch * nb + block) * H + head
     DQ += part * span * N * D
     DK += part * span * N * R * D
@@ -987,7 +996,7 @@ def _factor_backward(
     C: tl.constexpr,
     PARTS: tl.constexpr,
 ):
-    block, bh = tl.program_id(0), tl.program_id(1).to(tl.int64)
+    block, bh = _block_and_head(N, R, C)
     batch, head = bh // H, bh % H
     cs, ds = tl.arange(0, C), tl.arange(0, D)
     row = block * C + cs
@@ -1008,8 +1017,8 @@ def _factor_backward(
     dq = tl.full((C, D), 0.0, tl.float32)
     if PARTS > 1:
         dq = tl.load(DQPartial + qbase, qvalid, other=0)
-    span = tl.num_programs(1).to(tl.int64)
     nb = tl.cdiv(N * R, C)
+    span = tl.num_programs(0).to(tl.int64) // nb
     for part in range(1, PARTS):
         dt += tl.load(DT + part * span * nb * C * C + ti * C * C + cs[:, None] * C + cs[None, :])
         dratio += tl.load(
@@ -1203,7 +1212,7 @@ class _Train(torch.autograd.Function):
             else torch.empty((parts, *q.shape), device=q.device, dtype=torch.float32)
         )
         db_partial = torch.empty((parts, *beta.shape), device=q.device, dtype=torch.float32)
-        _local_backward[(nb, b * h, parts)](
+        _local_backward[(b * h * nb, parts)](
             q,
             k,
             v,
@@ -1234,7 +1243,7 @@ class _Train(torch.autograd.Function):
             num_warps=4,
             enable_fp_fusion=False,
         )
-        _factor_backward[(nb, b * h)](
+        _factor_backward[(b * h * nb,)](
             k,
             prefix,
             beta,

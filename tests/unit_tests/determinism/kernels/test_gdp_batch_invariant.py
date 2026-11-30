@@ -456,6 +456,31 @@ def test_bucketed_packed_training_replays_and_graph(block_size):
     assert _packed_plan(params, 97) is not plan
 
 
+def test_large_batch_head_grid_forward_and_backward():
+    # A bucket of 1,024 one-token sequences with 64 local heads crosses grid Y.
+    b, h = 1024, 64
+
+    def vector(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16).requires_grad_()
+
+    xs = (
+        vector(b, 1, h, 16),
+        vector(b, 1, 1, h, 16),
+        vector(b, 1, 1, h, 16),
+        torch.rand(b, 1, h, device="cuda", requires_grad=True),
+        torch.rand(b, 1, 1, h, device="cuda", requires_grad=True),
+    )
+    actual, _ = train(*xs)
+    dy = torch.randn_like(actual)
+    grads = torch.autograd.grad(actual, xs, dy)
+    for sl in (slice(0, 1), slice(-1, None)):
+        single = tuple(x[sl].detach().requires_grad_() for x in xs)
+        expected, _ = train(*single)
+        exact(actual[sl], expected)
+        for grad, ref in zip(grads, torch.autograd.grad(expected, single, dy[sl])):
+            exact(grad[sl], ref)
+
+
 def test_uniform_packed_training_uses_dense_views():
     """Equal-length sequences need neither input gathers nor output restoration."""
     from megatron.core.packed_seq_params import PackedSeqParams
