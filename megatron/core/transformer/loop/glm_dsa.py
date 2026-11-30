@@ -7,6 +7,8 @@ from contextvars import ContextVar
 from dataclasses import replace
 from types import SimpleNamespace
 
+import torch.distributed as dist
+
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.layers.utils import Symbols
 from megatron.core.transformer.experimental_attention_variant.dsa import (
@@ -57,6 +59,17 @@ class GLMDSALoopStack(GLMRingStack):
         if any(n is None or n % 2 for n in splits):
             raise ValueError("GLM loop splits must be specified in complete DSA/FFN pairs")
         super().__init__(config, **kwargs)
+        if (
+            getattr(config, "loop_ring_mtp_split_depth", 0)
+            and self.loop_ring is not None
+            and self.loop_ring.role == "prelude"
+            and dist.is_initialized()
+        ):
+            # The first decoder is built before PP0 synchronizes its token embedding
+            # with the MTP stages, which may only reach that collective in their coda.
+            from megatron.core.transformer.loop.ring_selector_p2p import initialize_ring_pairs
+
+            initialize_ring_pairs(self.pg_collection.pp)
         pattern = self.layer_type_list
         offset = self.loop_ring.offset if self.loop_ring is not None else 0
         for i, symbol in enumerate(pattern, offset):

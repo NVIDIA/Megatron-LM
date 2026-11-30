@@ -7,6 +7,7 @@ import torch.distributed as dist
 from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.mapping import ShardedBase
 from megatron.core.fp8_utils import get_grouped_tensor_members, is_float8tensor, is_grouped_tensor
+from megatron.core.transformer.loop.ring_selector_p2p import get_ring_pair
 
 
 def _weight_storage(tensor):
@@ -26,7 +27,7 @@ class MTPPipelineReplica:
     @torch.no_grad()
     def __init__(self, mtp, pp_group):
         pair = [dist.get_global_rank(pp_group, pp_group.size() - i) for i in (2, 1)]
-        self.group = dist.new_group(ranks=pair, use_local_synchronization=True)
+        self.group = get_ring_pair(pp_group, pp_group.size() - 2)
         self.secondary = pp_group.rank() == pp_group.size() - 1
         device = "cuda" if dist.get_backend(self.group) == "nccl" else "cpu"
         for param in mtp.parameters():

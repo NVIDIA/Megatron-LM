@@ -43,22 +43,40 @@ def coda_selector_edges(config, offset, length):
     return incoming, outgoing
 
 
-def _pair_group(pp, left):
-    """Use a separate two-peer communicator for each direction of forward progress.
+def initialize_ring_pairs(pp):
+    """Create the same ordered list of stage-pair groups on the entire training world.
 
-    Creating adjacent pairs in pipeline order avoids overlapping-group initialization
-    cycles. Independent CP lanes have disjoint members and may initialize concurrently.
+    Adjacent pairs overlap. With local-synchronization group creation the membership-
+    dependent creation count can differ between peers, yielding different NCCL/Gloo
+    rendezvous keys. Enumerating actual PP lanes also supports noncontiguous ranks.
     """
-    cache = _PAIR_GROUPS.setdefault(pp, {})
-    if left not in cache:
-        peers = [dist.get_global_rank(pp, stage) for stage in (left, left + 1)]
-        backend = dist.get_backend(pp)
-        pair = dist.new_group(peers, backend=backend, use_local_synchronization=True)
-        device = torch.device("cuda", torch.cuda.current_device()) if backend == "nccl" else "cpu"
-        # Eagerly create the NCCL communicator before recording any full-iteration graph.
+    if pp in _PAIR_GROUPS:
+        return
+    lane = tuple(dist.get_process_group_ranks(pp))
+    lanes = [None] * dist.get_world_size()
+    dist.all_gather_object(lanes, lane)
+    unique = sorted(set(lanes))
+    if sorted(rank for group in unique for rank in group) != list(range(dist.get_world_size())):
+        raise ValueError("Split ring requires disjoint pipeline lanes covering the training world")
+    rank = dist.get_rank()
+    backend = dist.get_backend(pp)
+    cache = {}
+    for group in unique:
+        for left, (src, dst) in enumerate(zip(group, group[1:])):
+            pair = dist.new_group(ranks=[src, dst], backend=backend)
+            if rank in (src, dst):
+                cache[left] = pair
+    # Bootstrap before any vertex captures its first NCCL operation. At this point
+    # all groups are registered in the same order; bring up neighbors from left to right.
+    device = torch.device("cuda", torch.cuda.current_device()) if backend == "nccl" else "cpu"
+    for pair in cache.values():
         dist.all_reduce(torch.zeros(1, dtype=torch.int32, device=device), group=pair)
-        cache[left] = pair
-    return cache[left]
+    _PAIR_GROUPS[pp] = cache
+
+
+def get_ring_pair(pp, left):
+    """Look up an initialized lane-local pair without creating communicators at run time."""
+    return _PAIR_GROUPS[pp][left]
 
 
 class _Endpoints:
@@ -72,10 +90,10 @@ class _Endpoints:
         self.width = config.dsa_indexer_topk
         self.recv_pair = self.send_pair = None
         if self.incoming is not None or mtp_in:
-            self.recv_pair = _pair_group(pp, stage - 1)
+            self.recv_pair = get_ring_pair(pp, stage - 1)
             self.prev = dist.get_global_rank(pp, stage - 1)
         if self.outgoing is not None or self.mtp_out:
-            self.send_pair = _pair_group(pp, stage)
+            self.send_pair = get_ring_pair(pp, stage)
             self.next = dist.get_global_rank(pp, stage + 1)
 
 

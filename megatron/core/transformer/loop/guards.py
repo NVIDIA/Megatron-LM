@@ -1635,6 +1635,15 @@ def validate_ring_layout(
             violations += broken
         chunks.append(chunk)
         offset += len(segment)
+    if getattr(config, "loop_ring_mtp_split_depth", 0):
+        from megatron.core.transformer.loop.ring_selector_p2p import coda_selector_edges
+
+        previous = None
+        for chunk in chunks[2 * config.pipeline_model_parallel_size:]:
+            incoming, outgoing = coda_selector_edges(config, chunk.offset, chunk.local.coda)
+            if incoming != previous:
+                raise ValueError("A coda selector must be produced by the adjacent pipeline stage")
+            previous = outgoing
     refuse_ring(*dict.fromkeys(violations))
     return chunks
 
