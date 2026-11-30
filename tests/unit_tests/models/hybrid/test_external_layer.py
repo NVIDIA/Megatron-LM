@@ -167,7 +167,7 @@ def test_layer_construction_name_matches_registered_path(with_mhc, target):
     class RecipeProbe(torch.nn.Module):
         """Resolves its rule at construction and in finish_init(), as TE linears do."""
 
-        def __init__(self, name, recipe):
+        def __init__(self, name, recipe) -> None:
             super().__init__()
             self.at_construction = get_quant_config_or_none(name, recipe)
             self.at_finish_init = None
@@ -176,7 +176,7 @@ def test_layer_construction_name_matches_registered_path(with_mhc, target):
             self.at_finish_init = quant_config
 
     class ProbeLayer(ExternalGainLayer):
-        def __init__(self, config, *, name=None, **kwargs):
+        def __init__(self, config, *, name=None, **kwargs) -> None:
             super().__init__(config, name=name, **kwargs)
             self.probe = RecipeProbe(name + ".probe", config.quant_recipe)
 

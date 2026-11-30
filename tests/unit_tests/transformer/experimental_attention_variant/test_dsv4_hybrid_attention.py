@@ -1218,7 +1218,7 @@ class TestDSv4HybridGroupedOutput:
                 is_mtp_layer=False,
                 mtp_layer_number=None,
                 name=None,
-            ):
+            ) -> None:
                 super().__init__(config)
                 self.layer_number = layer_number
                 self.tp_group = pg_collection.tp
