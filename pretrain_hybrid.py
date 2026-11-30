@@ -59,6 +59,7 @@ from megatron.training.arguments import parse_and_validate_args
 from megatron.training.datasets.providers import build_gpt_datasets, is_dataset_built_on_rank
 from megatron.training.datasets.utils import get_dataset_input_length
 from megatron.training.global_vars import get_run_config, set_run_config
+from megatron.training.recurrence import recurrence_forward_kwargs
 from megatron.training.training import update_seqlen_stats_from_cu_seqlens
 from megatron.training.utils import is_first_or_last_pipeline_stage
 
@@ -335,9 +336,8 @@ def forward_step(data_iterator, model: HybridModel):
 
     with stimer(bdata=True):
         vp_stage = get_attr_wrapped_model(model, "vp_stage")
-        cp_batch = get_batch(
-            data_iterator, vp_stage, pg_collection=get_attr_wrapped_model(model, "pg_collection")
-        )
+        pg_collection = get_attr_wrapped_model(model, "pg_collection")
+        cp_batch = get_batch(data_iterator, vp_stage, pg_collection=pg_collection)
         batch = cp_batch.get_batch()
         attention_mask = batch.get("attention_mask")
         cu_seqlens = batch.get("cu_seqlens")
@@ -367,12 +367,13 @@ def forward_step(data_iterator, model: HybridModel):
 
     timers('batch-generator').stop()
 
-    recurrence_kwargs = {}
-    if ":" in (getattr(get_args(), "hybrid_layer_pattern", None) or ""):
-        train_state = get_train_state()
-        if train_state is not None:
-            # iteration is constant across all accumulation microbatches and restored on resume.
-            recurrence_kwargs["recurrence_step"] = train_state.iteration
+    train_state = get_train_state()
+    recurrence_kwargs = recurrence_forward_kwargs(
+        get_run_config().model,
+        training=model.training,
+        step=train_state.iteration if train_state is not None else None,
+        pg_collection=pg_collection,
+    )
 
     with stimer:
         output_tensor = model(

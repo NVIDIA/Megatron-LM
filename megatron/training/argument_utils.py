@@ -772,6 +772,7 @@ def hybrid_config_from_args(
     kwargs["hybrid_layer_pattern"] = args.hybrid_layer_pattern
     kwargs["n_loops_distribution"] = getattr(args, "n_loops_distribution", None)
     kwargs["inference_n_loops"] = getattr(args, "inference_n_loops", None)
+    kwargs["independent_dp_loop_counts"] = getattr(args, "independent_dp_loop_counts", False)
     kwargs["position_embedding_type"] = args.position_embedding_type
     kwargs["rotary_percent"] = args.rotary_percent
     kwargs["rotary_base"] = args.rotary_base

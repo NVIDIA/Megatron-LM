@@ -22,11 +22,10 @@ either outer section may be empty. For example, `:*-:` repeats the entire
 decoder, while `G-:G-:G-*G-:G-` repeats two differently sized regions. Empty
 interior sections, such as `G-:G-::G-`, are invalid.
 
-All regions use the same sampled loop count `k` for a training minibatch. They
-execute in order: `prefix`, `body1` repeated `k` times, `body2` repeated `k`
-times, then `suffix`. This is not a loop over the concatenation of the bodies.
-Each body has its own parameters, shared across that body's iterations, not with
-other bodies.
+All regions on a rank use the same loop count `k` for a minibatch. They execute
+in order: `prefix`, `body1` repeated `k` times, `body2` repeated `k` times, then
+`suffix`. This is not a loop over the concatenation of the bodies. Each body has
+its own parameters, shared across that body's iterations, not with other bodies.
 
 Colons are not layers and do not contribute to `num_layers`, layer numbering,
 parameter counts, or checkpoint tensor shapes.
@@ -39,51 +38,29 @@ to all four counts. Already normalized probabilities are accepted as well. A
 fixed count uses a single pair, e.g., `4:1.0`. Omitting the distribution runs
 one loop. A distribution without loop boundaries is an error.
 
-The loop count is selected with Python's standard-library RNG:
-`random.Random(step).choices(counts, weights=probabilities, k=1)[0]`. Each call
-creates a local RNG seeded with the logical training minibatch step. Every rank,
-every gradient-accumulation microbatch in that step, and every recurrent region
-uses the same count. Sampling performs no communication or device
-synchronization and does not read, advance, or reseed the global Python or
-PyTorch RNGs. Microbatch IDs and local forward counters do not affect sampling.
+The training caller selects the depth and passes it to the model as `n_loops`.
+The model does not read the distribution or the training iteration. Without an
+explicit count, a direct Core forward runs one pass.
 
-The step alone determines the draw; no separate seed or persistent sampler state
-is needed. Restarting or retrying a step with the same policy reproduces its
-count. Changing the distribution changes how that step's draw maps to a count.
+`pretrain_hybrid.py` uses the checkpointed `TrainState.iteration` to seed a
+local Python RNG and draw a count from the configured weights. By default,
+every model- and data-parallel rank uses the same seed. All microbatches in an
+optimizer step reuse that depth, and every region on a rank uses it. Restarts
+and retries with the same step and policy reproduce the count without sampler
+state.
 
-`pretrain_hybrid.py` supplies `recurrence_step` from the checkpointed
-`TrainState.iteration`. Direct Core callers must pass a non-negative integer
-`recurrence_step` when training with a stochastic distribution, unless they
-explicitly override `n_loops`. Keep the step constant across all microbatches
-making up one minibatch, and advance it only when advancing to the next
-training step. Fixed distributions and evaluation need no step. For example:
+`--independent-dp-loop-counts` allows different data-parallel replicas to draw
+different training depths. It adds the data-parallel rank to the seed input,
+using Python's stable string-seed hashing. Model-parallel peers within a replica
+still draw the same depth. Neither mode communicates the sampled depth or
+modifies global RNG state. Independent mode requires EP=1, matching dense and
+expert TP sizes, and no MoE `global_aux_loss`, since those collectives could
+otherwise span replicas executing different numbers of passes.
 
-```python
-for input_ids, position_ids, attention_mask, labels in minibatch:
-    loss = model(
-        input_ids, position_ids, attention_mask,
-        labels=labels, recurrence_step=step,
-    )
-    loss.mean().backward()
-```
-
-Use the same step and distribution on all participating ranks.
-
-`--inference-n-loops` sets a fixed positive loop count for both inference and
-evaluation (`model.eval()`). It does not affect training sampling. Its default
-is `None` (omit the flag), which uses the largest count in the shared training
-distribution without sampling. The same count applies to every recurrent region.
-For example, `--inference-n-loops 2` evaluates at two loops even when the
-training distribution includes larger counts.
-
-The precedence for evaluation and inference is:
-
-1. Explicit forward argument `n_loops`.
-2. Configured `inference_n_loops`, if not `None`.
-3. Largest training-distribution count.
-
-Direct Core callers can set `HybridModel(..., inference_n_loops=2)` or use a
-per-forward override, e.g.:
+`--inference-n-loops` sets the fixed depth that the caller forwards during
+evaluation. If omitted, the caller uses the largest training-distribution count.
+Evaluation never samples and is unaffected by independent DP sampling. To select
+a fixed depth when calling Core directly, pass it on the forward:
 
 ```python
 model.eval()
@@ -91,11 +68,9 @@ with torch.no_grad():
     logits = model(input_ids, position_ids, attention_mask, n_loops=2)
 ```
 
-The override applies to every region for this forward only and does not modify
-the training policy. Use the same override on every participating rank and
-throughout a training minibatch's accumulation microbatches. Selecting an
-inference loop count does not enable cached decoding; inference contexts remain
-unsupported as of yet.
+Use the same depth on all model-parallel participants and throughout one
+replica's accumulation microbatches. Cached decoding remains unsupported as of
+yet.
 
 ## State and gradients
 
@@ -145,12 +120,11 @@ setting for each run, or omit it to use the largest training loop count.
 ## Initial scope
 
 The implementation supports multiple recurrent regions of different lengths with
-one shared loop-count policy, eager execution, full backpropagation, and
-Megatron DDP. Separate per-region loop counts or distributions (including
-pipe-delimited distribution syntax) are not exposed yet. Parsing stores physical
-ranges separately from layer configs, and execution uses indices rather than
-replicated modules, leaving room for later schedules without changing weight
-ownership.
+one loop count per replica, eager execution, full backpropagation, and Megatron
+DDP. Separate per-region loop counts or distributions (including pipe-delimited
+distribution syntax) are not exposed yet. Parsing stores physical ranges
+separately from layer configs, and execution uses indices rather than replicated
+modules, leaving room for later schedules without changing weight ownership.
 
 The following combinations fail explicitly rather than silently executing the
 wrong graph:

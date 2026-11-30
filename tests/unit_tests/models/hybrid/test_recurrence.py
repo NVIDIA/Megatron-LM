@@ -22,13 +22,13 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import (
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.recurrence import (
-    LoopDistribution,
     recurrent_layer_indices,
     validate_recurrence_config,
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.utils import is_te_min_version
+from megatron.training.recurrence import LoopDistribution, recurrence_forward_kwargs
 from megatron.training.state import TrainState
 from tests.unit_tests.test_utilities import Utils
 
@@ -131,7 +131,9 @@ def test_direct_loop_distribution_normalizes_probabilities():
 @pytest.mark.parametrize("pattern", [":*-:", ":*:-*-:"])
 @pytest.mark.parametrize("inference_n_loops", [None, 2])
 @pytest.mark.parametrize("distribution", ["1:.5,4:.5", "1:1,4:1"])
-def test_cli_policy_reaches_native_builder(monkeypatch, pattern, inference_n_loops, distribution):
+def test_cli_policy_stays_with_training_caller(
+    monkeypatch, pattern, inference_n_loops, distribution
+):
     from megatron.training.argument_utils import hybrid_config_from_args
     from megatron.training.arguments import parse_args, validate_args
     from megatron.training.models.hybrid import HybridModelBuilder
@@ -169,9 +171,11 @@ def test_cli_policy_reaches_native_builder(monkeypatch, pattern, inference_n_loo
     monkeypatch.setattr("megatron.training.models.hybrid.HybridModel", lambda **kwargs: kwargs)
     builder = HybridModelBuilder(model_config)
     kwargs = builder.build_model(SimpleNamespace(), pre_process=True, post_process=True)
-    assert kwargs["n_loops_distribution"] == distribution
-    assert LoopDistribution.from_string(kwargs["n_loops_distribution"]).probabilities == (0.5, 0.5)
-    assert kwargs["inference_n_loops"] == inference_n_loops
+    assert "n_loops_distribution" not in kwargs
+    assert "inference_n_loops" not in kwargs
+    assert recurrence_forward_kwargs(model_config, training=False) == {
+        "n_loops": inference_n_loops if inference_n_loops is not None else 4
+    }
     assert kwargs["hybrid_layer_pattern"] == pattern
     with pytest.raises(ValueError, match="FSDP"):
         builder.build_distributed_models(SimpleNamespace(), use_megatron_fsdp=True)
@@ -265,6 +269,62 @@ def test_sampling_is_stateless_and_does_not_communicate(monkeypatch):
         random.setstate(python_state)
 
 
+@pytest.mark.parametrize("independent", [False, True])
+def test_loop_policy_shares_depth_within_each_dp_replica(monkeypatch, independent):
+    config = SimpleNamespace(
+        hybrid_layer_pattern=":*-:",
+        n_loops_distribution="1:1,3:1",
+        independent_dp_loop_counts=independent,
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Sampling must not communicate")
+
+    for name in ("broadcast", "all_reduce", "all_gather", "get_rank"):
+        monkeypatch.setattr(torch.distributed, name, forbidden)
+
+    def trace(dp_rank):
+        pg_collection = SimpleNamespace(dp=SimpleNamespace(rank=lambda: dp_rank))
+        return [
+            recurrence_forward_kwargs(
+                config, training=True, step=step, pg_collection=pg_collection
+            )["n_loops"]
+            for step in range(32)
+        ]
+
+    replica_zero = trace(0)
+    replica_one = trace(1)
+    assert replica_zero == trace(0)  # TP peers and retries see the same replica ID.
+    assert replica_one == trace(1)
+    assert (replica_zero != replica_one) is independent
+    assert set(replica_zero) == set(replica_one) == {1, 3}
+    assert recurrence_forward_kwargs(config, training=False) == {"n_loops": 3}
+
+
+@pytest.mark.parametrize(
+    "overrides, error",
+    [
+        ({"expert_model_parallel_size": 2}, "EP=1"),
+        ({"expert_tensor_parallel_size": 2}, "matching expert/dense TP"),
+        ({"moe_router_load_balancing_type": ["aux_loss", "global_aux_loss"]}, "global_aux_loss"),
+    ],
+)
+def test_independent_loop_counts_reject_cross_replica_moe_collectives(overrides, error):
+    config = SimpleNamespace(
+        hybrid_layer_pattern=":E:",
+        n_loops_distribution="1:1,3:1",
+        independent_dp_loop_counts=True,
+        **overrides,
+    )
+    with pytest.raises(ValueError, match=error):
+        recurrence_forward_kwargs(
+            config,
+            training=True,
+            step=0,
+            pg_collection=SimpleNamespace(dp=SimpleNamespace(rank=lambda: 0)),
+        )
+
+
 @pytest.mark.parametrize("step", [None, -1, True, 1.5, "1"])
 def test_stochastic_sampling_requires_a_logical_step(step):
     with pytest.raises(
@@ -283,14 +343,13 @@ def test_step_sampling_respects_distribution():
 
 
 @pytest.mark.parametrize("pattern", ["-*--", "-:*-:-", "-:*:-*:-"])
-def test_pretrain_supplies_minibatch_step_to_all_microbatches(monkeypatch, pattern):
+def test_pretrain_supplies_depth_to_all_microbatches(monkeypatch, pattern):
     import pretrain_hybrid
 
-    train_state = TrainState(iteration=11)
-    model = Mock(pg_collection=object(), vp_stage=None)
-    monkeypatch.setattr(
-        pretrain_hybrid, "get_args", lambda: SimpleNamespace(hybrid_layer_pattern=pattern)
-    )
+    train_state = TrainState(iteration=0)
+    model = Mock(pg_collection=object(), vp_stage=None, training=True)
+    config = SimpleNamespace(hybrid_layer_pattern=pattern, n_loops_distribution="1:1,3:1")
+    monkeypatch.setattr(pretrain_hybrid, "get_run_config", lambda: SimpleNamespace(model=config))
     monkeypatch.setattr(pretrain_hybrid, "get_train_state", lambda: train_state)
     monkeypatch.setattr(pretrain_hybrid, "get_timers", lambda: Mock())
     batch = SimpleNamespace(get_batch=lambda: {}, get_packed_seq_params=lambda: None)
@@ -306,9 +365,9 @@ def test_pretrain_supplies_minibatch_step_to_all_microbatches(monkeypatch, patte
     train_state.iteration += 1
     pretrain_hybrid.forward_step(None, model)
     if ":" in pattern:
-        assert [call.kwargs["recurrence_step"] for call in model.call_args_list] == [11, 11, 12]
+        assert [call.kwargs["n_loops"] for call in model.call_args_list] == [3, 3, 1]
     else:
-        assert all("recurrence_step" not in call.kwargs for call in model.call_args_list)
+        assert all("n_loops" not in call.kwargs for call in model.call_args_list)
 
 
 @pytest.mark.parametrize(
@@ -342,7 +401,6 @@ def model_factory():
 
     def build(
         pattern="-:*-:-",
-        distribution="3:1",
         dtype=torch.float32,
         grad_fusion=False,
         config_overrides=None,
@@ -373,7 +431,6 @@ def model_factory():
             vocab_size=32,
             max_sequence_length=4,
             hybrid_layer_pattern=pattern,
-            n_loops_distribution=distribution,
             **kwargs,
         ).cuda()
 
@@ -419,10 +476,10 @@ def test_repeated_forward_and_gradients_match_manual_unroll(
     model_factory, pattern, flat, execution_order, dtype
 ):
     model = model_factory(pattern=pattern, dtype=dtype)
-    reference = model_factory(pattern=flat, distribution=None, dtype=dtype)
+    reference = model_factory(pattern=flat, dtype=dtype)
     reference.load_state_dict(model.state_dict())
     tokens, positions = _inputs()
-    actual = model(tokens, positions, None)
+    actual = model(tokens, positions, None, n_loops=3)
     hidden = reference.embedding(tokens, positions)
     for index in execution_order:
         hidden, _ = reference.decoder.layers[index](hidden, attention_mask=None)
@@ -457,9 +514,7 @@ def test_recurrence_matches_independent_layer_instances(model_factory, pattern, 
                 execution_order.extend(body)
         execution_order.append(len(flat) - 1)
         reference = model_factory(
-            pattern="".join(flat[index] for index in execution_order),
-            distribution=None,
-            dtype=dtype,
+            pattern="".join(flat[index] for index in execution_order), dtype=dtype
         )
         reference.embedding.load_state_dict(model.embedding.state_dict())
         reference.decoder.final_norm.load_state_dict(model.decoder.final_norm.state_dict())
@@ -515,8 +570,8 @@ def test_recurrence_matches_independent_layer_instances(model_factory, pattern, 
 
 @pytest.mark.parametrize("pattern", ["-:*-:-", "-:*:-*:-"])
 def test_one_loop_and_policy_changes_preserve_checkpoint_structure(model_factory, pattern):
-    baseline = model_factory(pattern=pattern.replace(":", ""), distribution=None)
-    recurrent = model_factory(pattern=pattern, distribution="1:.5,3:.5")
+    baseline = model_factory(pattern=pattern.replace(":", ""))
+    recurrent = model_factory(pattern=pattern)
     recurrent.load_state_dict(baseline.state_dict(), strict=True)
     baseline.eval()
     recurrent.eval()
@@ -540,18 +595,20 @@ def test_one_loop_and_policy_changes_preserve_checkpoint_structure(model_factory
                 expected.global_shape,
                 expected.global_offset,
             )
-    restarted = model_factory(pattern=pattern, distribution="2:1")
+    restarted = model_factory(pattern=pattern)
     restarted.load_state_dict(recurrent.state_dict(), strict=True)
-    assert restarted.decoder.loop_distribution.counts == (2,)
+    torch.testing.assert_close(
+        restarted(tokens, positions, None, n_loops=2), recurrent(tokens, positions, None, n_loops=2)
+    )
 
 
 @pytest.mark.parametrize("pattern", ["-:*-:-", "-:*:-*:-"])
 def test_distributed_checkpoint_policy_restart(model_factory, tmp_path_dist_ckpt, pattern):
-    baseline = model_factory(pattern=pattern.replace(":", ""), distribution=None)
+    baseline = model_factory(pattern=pattern.replace(":", ""))
     path = tmp_path_dist_ckpt / f"hybrid_recurrence_{len(baseline.decoder.layers)}"
     path.mkdir(parents=True, exist_ok=True)
     dist_checkpointing.save({"model": baseline.sharded_state_dict()}, path)
-    recurrent = model_factory(pattern=pattern, distribution="2:1")
+    recurrent = model_factory(pattern=pattern)
     loaded = dist_checkpointing.load({"model": recurrent.sharded_state_dict()}, path)
     recurrent.load_state_dict(loaded["model"], strict=True)
     baseline.eval()
@@ -560,14 +617,14 @@ def test_distributed_checkpoint_policy_restart(model_factory, tmp_path_dist_ckpt
     torch.testing.assert_close(
         recurrent(tokens, positions, None, n_loops=1), baseline(tokens, positions, None)
     )
-    assert recurrent.decoder.loop_distribution.counts == (2,)
+    assert torch.isfinite(recurrent(tokens, positions, None, n_loops=2)).all()
 
 
 @pytest.mark.parametrize("pattern", ["-:*-:-", "-:*:-*:-"])
 def test_non_recurrent_checkpoint_resumes_optimizer_and_loop_training(
     model_factory, tmp_path, pattern
 ):
-    baseline = model_factory(pattern=pattern.replace(":", ""), distribution=None)
+    baseline = model_factory(pattern=pattern.replace(":", ""))
     optimizer = torch.optim.AdamW(baseline.parameters(), lr=1e-3)
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.9)
     train_state = TrainState()
@@ -600,7 +657,7 @@ def test_non_recurrent_checkpoint_resumes_optimizer_and_loop_training(
     )
     loaded = torch.load(path, map_location="cpu", weights_only=True)
     assert ":" not in loaded["hybrid_layer_pattern"]
-    recurrent = model_factory(pattern=pattern, distribution="2:.5,4:.5")
+    recurrent = model_factory(pattern=pattern)
     recurrent.load_state_dict(loaded["model"], strict=True)
     resumed_optimizer = torch.optim.AdamW(recurrent.parameters(), lr=1e-3)
     resumed_scheduler = torch.optim.lr_scheduler.StepLR(resumed_optimizer, step_size=1, gamma=0.9)
@@ -632,8 +689,12 @@ def test_non_recurrent_checkpoint_resumes_optimizer_and_loop_training(
     handle = recurrent.decoder.layers[1].register_forward_hook(lambda *args: calls.append(1))
     previous_weight = recurrent.output_layer.weight.detach().clone()
     try:
+        policy = SimpleNamespace(hybrid_layer_pattern=pattern, n_loops_distribution="2:1,4:1")
         update(
-            recurrent, resumed_optimizer, resumed_scheduler, recurrence_step=resumed_state.iteration
+            recurrent,
+            resumed_optimizer,
+            resumed_scheduler,
+            **recurrence_forward_kwargs(policy, training=True, step=resumed_state.iteration),
         )
         assert calls == [1, 1, 1, 1]
         assert not torch.equal(previous_weight, recurrent.output_layer.weight)
@@ -746,7 +807,6 @@ def test_recurrent_moe_te_grouped_linear_accumulates_wgrad(
         # main_grad buffer or fused wgrad accumulation is used by the reference.
         reference = model_factory(
             pattern="E" * count,
-            distribution=None,
             dtype=torch.bfloat16,
             config_overrides=config,
             use_cpu_initialization=False,
@@ -803,7 +863,7 @@ def test_recurrent_moe_te_grouped_linear_accumulates_wgrad(
     [("-:*-:-", [0, 1, 2, 1, 2, 1, 2, 3]), ("-:*:-*:-", [0, 1, 1, 1, 2, 3, 2, 3, 2, 3, 4])],
 )
 def test_override_and_eval_execution_order(model_factory, pattern, execution_order):
-    model = model_factory(pattern=pattern, distribution="1:.5,3:.5")
+    model = model_factory(pattern=pattern)
     calls = []
     handles = [
         layer.register_forward_hook(lambda module, inputs, output, i=i: calls.append(i))
@@ -817,14 +877,13 @@ def test_override_and_eval_execution_order(model_factory, pattern, execution_ord
     try:
         model.eval()
         state = torch.get_rng_state()
-        model(tokens, positions, None)
+        model(tokens, positions, None, n_loops=3)
         assert torch.equal(state, torch.get_rng_state())
         assert calls == execution_order
         assert norm_calls == [1]
         calls.clear()
-        model(tokens, positions, None, n_loops=1)
+        model(tokens, positions, None)
         assert calls == list(range(len(model.decoder.layers)))
-        assert model.decoder.loop_distribution.counts == (1, 3)
         with pytest.raises(ValueError, match="cached inference"):
             model(tokens, positions, None, inference_context=SimpleNamespace())
         calls.clear()
@@ -841,7 +900,8 @@ def test_override_and_eval_execution_order(model_factory, pattern, execution_ord
     [("-:*-:-", [0, 1, 2, 1, 2, 1, 2, 3]), ("-:*:-*:-", [0, 1, 1, 1, 2, 3, 2, 3, 2, 3, 4])],
 )
 def test_training_keeps_one_count_per_minibatch(model_factory, pattern, execution_order):
-    model = model_factory(pattern=pattern, distribution="1:2,3:2")
+    model = model_factory(pattern=pattern)
+    policy = SimpleNamespace(hybrid_layer_pattern=pattern, n_loops_distribution="1:2,3:2")
     calls = []
     handles = [
         layer.register_forward_hook(lambda module, inputs, output, i=i: calls.append(i))
@@ -853,12 +913,13 @@ def test_training_keeps_one_count_per_minibatch(model_factory, pattern, executio
         for step in (0, 1, 0):
             for _ in range(3):
                 calls.clear()
-                model(tokens, positions, None, recurrence_step=step)
+                kwargs = recurrence_forward_kwargs(policy, training=True, step=step)
+                model(tokens, positions, None, **kwargs)
                 expected = list(range(len(model.decoder.layers))) if step == 1 else execution_order
                 assert calls == expected
         calls.clear()
         with pytest.raises(ValueError, match="non-negative integer step"):
-            model(tokens, positions, None)
+            recurrence_forward_kwargs(policy, training=True)
         assert calls == []
     finally:
         for handle in handles:
@@ -874,9 +935,10 @@ def test_later_recompute_setting_cannot_bypass_recurrence(model_factory):
 
 
 @pytest.mark.parametrize("inference_n_loops", [0, -1, True, 1.5])
-def test_invalid_inference_loop_counts(model_factory, inference_n_loops):
+def test_invalid_inference_loop_counts(inference_n_loops):
+    config = SimpleNamespace(hybrid_layer_pattern=":*-:", inference_n_loops=inference_n_loops)
     with pytest.raises(ValueError, match="inference_n_loops must be a positive integer"):
-        model_factory(inference_n_loops=inference_n_loops)
+        recurrence_forward_kwargs(config, training=False)
 
 
 @pytest.mark.parametrize("pattern", ["-:*-:-", "-:*:-*:-"])
@@ -887,8 +949,11 @@ def test_invalid_inference_loop_counts(model_factory, inference_n_loops):
 def test_inference_loop_count_precedence(
     model_factory, pattern, inference_n_loops, override, expected
 ):
-    model = model_factory(
-        pattern=pattern, distribution="1:.5,3:.5", inference_n_loops=inference_n_loops
+    model = model_factory(pattern=pattern)
+    policy = SimpleNamespace(
+        hybrid_layer_pattern=pattern,
+        n_loops_distribution="1:1,3:1",
+        inference_n_loops=inference_n_loops,
     )
     calls = []
     handle = model.decoder.layers[1].register_forward_hook(lambda *args: calls.append(1))
@@ -896,15 +961,20 @@ def test_inference_loop_count_precedence(
     try:
         with torch.no_grad():
             model.eval()
-            model(tokens, positions, None, n_loops=override)
+            kwargs = recurrence_forward_kwargs(policy, training=False)
+            if override is not None:
+                kwargs["n_loops"] = override
+            model(tokens, positions, None, **kwargs)
             assert len(calls) == expected
             calls.clear()
             model.train()
-            model(tokens, positions, None, recurrence_step=0)
+            model(
+                tokens, positions, None, **recurrence_forward_kwargs(policy, training=True, step=0)
+            )
             assert len(calls) == 3  # The inference setting must not change training sampling.
             calls.clear()
             model.eval()
-            model(tokens, positions, None)
+            model(tokens, positions, None, **recurrence_forward_kwargs(policy, training=False))
             assert len(calls) == (3 if inference_n_loops is None else inference_n_loops)
             with pytest.raises(ValueError, match="cached inference"):
                 model(tokens, positions, None, inference_context=SimpleNamespace())
@@ -912,10 +982,10 @@ def test_inference_loop_count_precedence(
         handle.remove()
 
 
-def test_distribution_requires_boundaries(model_factory):
-    with pytest.raises(ValueError, match="requires ':' boundaries"):
-        model_factory(pattern="-*--")
-    with pytest.raises(ValueError, match="requires ':' boundaries"):
-        model_factory(pattern="-*--", distribution=None, inference_n_loops=2)
+def test_explicit_depth_requires_boundaries(model_factory):
+    model = model_factory(pattern="-*--")
+    tokens, positions = _inputs()
+    with pytest.raises(ValueError, match="requires a recurrent hybrid layer pattern"):
+        model(tokens, positions, None, n_loops=2)
     with pytest.raises(ValueError, match="complete non-pipelined"):
         model_factory(pre_process=False)

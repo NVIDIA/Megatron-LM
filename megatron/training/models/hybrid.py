@@ -61,7 +61,9 @@ class HybridModelConfig(ModelConfig):
     hybrid_override_pattern: str | None = None
     hybrid_layer_pattern: str | None = None
     n_loops_distribution: str | None = None
-    """Shared loop-count policy for all colon-delimited recurrent decoder regions."""
+    """Caller-side loop-count policy for all colon-delimited recurrent decoder regions."""
+    independent_dp_loop_counts: bool = False
+    """Allow the training caller to sample independently across data-parallel replicas."""
     inference_n_loops: int | None = None
     """Loop count for inference and evaluation. None uses the largest training loop count."""
     seq_length: int = 8192
@@ -237,8 +239,6 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             vocab_size=padded_vocab_size,
             max_sequence_length=self._model_config.seq_length,
             hybrid_layer_pattern=self._model_config.hybrid_layer_pattern,
-            n_loops_distribution=self._model_config.n_loops_distribution,
-            inference_n_loops=self._model_config.inference_n_loops,
             fp16_lm_cross_entropy=self._model_config.fp16_lm_cross_entropy,
             logit_dtype=self._model_config.logit_dtype,
             parallel_output=self._model_config.parallel_output,

@@ -29,7 +29,6 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import (
 from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
 from megatron.core.models.hybrid.recurrence import (
-    LoopDistribution,
     recurrent_layer_indices,
     validate_recurrence_config,
 )
@@ -127,7 +126,6 @@ class HybridStack(MegatronModule):
         hash_moe_layer_threshold (int, optional): global Hybrid layer-number threshold used
             to select hash-routed MoE layers.
         recurrent_layer_ranges: Half-open physical layer ranges to repeat with tied weights.
-        n_loops_distribution: Training loop-count policy, e.g., "1:0.5,4:0.5".
     """
 
     def __init__(
@@ -149,7 +147,6 @@ class HybridStack(MegatronModule):
         layer_config_list: Sequence[TransformerConfig] | None = None,
         boundary_layout: CPLayout | None = None,
         recurrent_layer_ranges: tuple[tuple[int, int], ...] = (),
-        n_loops_distribution: str | None = None,
     ) -> None:
         """
         Args:
@@ -181,7 +178,6 @@ class HybridStack(MegatronModule):
             layer_utils.validate_tp_comm_overlap(layer_config, segment, has_mtp=is_mtp_layer)
 
         self.recurrent_layer_ranges = tuple(recurrent_layer_ranges)
-        self.loop_distribution = LoopDistribution.from_string(n_loops_distribution)
         if self.recurrent_layer_ranges:
             validate_recurrence_config(config)
             tuple(recurrent_layer_indices(len(layer_config_list), self.recurrent_layer_ranges, 1))
@@ -196,8 +192,6 @@ class HybridStack(MegatronModule):
                         and layer_config.moe_enable_routing_replay
                     ):
                         raise ValueError("Routing replay is not supported for recurrent MoE layers")
-        elif n_loops_distribution is not None:
-            raise ValueError("n_loops_distribution requires recurrent_layer_ranges")
 
         super().__init__(config=config)
         self.pre_process = pre_process
@@ -649,7 +643,6 @@ class HybridStack(MegatronModule):
         cp_layout_plan: THDCPLayoutPlan | None = None,
         input_ids: Optional[Tensor] = None,
         n_loops: int | None = None,
-        recurrence_step: int | None = None,
     ):
         """
         Forward function of the HybridStack class.
@@ -665,9 +658,7 @@ class HybridStack(MegatronModule):
             inference_context (BaseInferenceContext): the inference parameters.
             rotary_pos_emb (Tensor, optional): the rotary positional embeddings.
                 Defaults to None.
-            n_loops (int, optional): Positive loop-count override for this forward only.
-            recurrence_step (int, optional): Shared logical minibatch step for stochastic
-                training. All microbatches in an accumulation step must pass the same value.
+            n_loops (int, optional): Caller-selected positive loop count, defaulting to one.
             input_ids (Tensor, optional): Token IDs forwarded to hash-routed
                 TransformerLayer instances and custom layers. Defaults to None.
                 Custom layers must accept None; HybridModel does not forward IDs to MTP stacks.
@@ -725,7 +716,7 @@ class HybridStack(MegatronModule):
         execution_indices = range(len(self.layers))
         if recurrent_ranges:
             if n_loops is None:
-                n_loops = self.loop_distribution.sample(self.training, step=recurrence_step)
+                n_loops = 1
             execution_indices = recurrent_layer_indices(len(self.layers), recurrent_ranges, n_loops)
 
         if self.config.enable_mhc_connections and self.pre_process and not self.is_mtp_layer:
