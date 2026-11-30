@@ -17,8 +17,9 @@
 
 """Inkling2 image encoder: a Perception Encoder-style vision transformer and its decoder adapter.
 
-No Transformers implementation of this encoder exists, so it is defined here
-with the reference implementation's parameter names and arithmetic. Inputs are
+It is defined here with the reference implementation's parameter names and
+arithmetic. Transformers 5.23 also ships this encoder, as ``Inkling2VisionModel``
+with its own parameter names. Inputs are
 merged 40x40 patches with two identical temporal slices; each is split into
 four native 20x20 patches. A vision transformer with a CLS token, interpolated
 learned position embeddings, 2D rotary embeddings, and LayerScale encodes each
