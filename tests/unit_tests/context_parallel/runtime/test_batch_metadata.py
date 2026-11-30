@@ -35,7 +35,7 @@ def test_fixed_length_inter_document_batch_keeps_pipeline_shape():
             dict(
                 tokens=tokens,
                 labels=tokens + 1,
-                cu_seqlens=torch.tensor([[0, 3, 8]], device="cuda"),
+                cu_seqlens=torch.tensor([[0, 3, 8]], dtype=torch.int32, device="cuda"),
                 max_seqlen=torch.tensor([5], device="cuda"),
             ),
             boundary_layout="zigzag",

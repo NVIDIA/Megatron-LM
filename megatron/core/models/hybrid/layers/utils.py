@@ -169,6 +169,9 @@ def invoke_custom_layer(
             reverse,
             source_partition_mode=reverse.target_partition_mode,
             target_partition_mode=reverse.source_partition_mode,
+            thd_plan_forward=(
+                None if reverse.thd_plan_forward is None else not reverse.thd_plan_forward
+            ),
         )
         input_ids = forward.convert(input_ids, seq_dim=1)
         padding_mask = (

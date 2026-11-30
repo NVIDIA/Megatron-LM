@@ -43,6 +43,8 @@ class PackedSeqParams:
     cp_partition_mode: Literal["zigzag", "contiguous"] | None = None
     # Producer-owned acyclic route/metadata context; filtered before calling TE.
     cp_layout_views: "CPLayoutViews | None" = None
+    # Fixed-row IDM zigzag differs from the per-document zigzag used by THD kernels.
+    cp_sequence_balancing: bool = False
 
     def __post_init__(self):
         """Pre-compute seq_idx for Mamba mixer CUDA graph compatibility.

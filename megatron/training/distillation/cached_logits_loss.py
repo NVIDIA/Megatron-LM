@@ -110,6 +110,7 @@ from megatron.training.distillation.utils import (
     sorted_batched_tars,
     storage_basename,
     storage_glob_with_caching,
+    uses_row_cp_partition,
     v2_iter_logprobs_tar_entries,
     v2_sorted_batched_tars,
 )
@@ -241,6 +242,7 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
     ):
         self.logprobs_dir = logprobs_dir
         self.cp_layout = cp_layout
+        self.cp_sequence_balancing = uses_row_cp_partition(get_run_config())
         self.cp_rank = cp_rank
         self.cp_size = cp_size
         self.dp_rank = dp_rank
@@ -276,7 +278,9 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
         # with cp_size > 1. When True, a decoded payload missing
         # cu_seqlens_padded means it was written before the CP+packing fix
         # and can't be correctly resharded; see _decode_entry.
-        self._requires_cu_seqlens = self.cp_size > 1 and is_packed_sequence_run()
+        self._requires_cu_seqlens = (
+            self.cp_size > 1 and is_packed_sequence_run() and not self.cp_sequence_balancing
+        )
 
         # Packed (--sft) documents are padded per-document to a multiple of
         # 2 * context_parallel_size of whichever run built the SFTDataset
@@ -589,7 +593,7 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
         """
         if self.cp_size <= 1:
             return values_list, indices_list
-        if cu_seqlens_list is None:
+        if cu_seqlens_list is None or getattr(self, "cp_sequence_balancing", False):
             cu_seqlens_list = [None] * len(values_list)
         return (
             [

@@ -10,6 +10,8 @@ from megatron.core.context_parallel import (
     convert_cp_layout,
     get_batches_on_this_cp_rank,
 )
+from megatron.core.context_parallel.module import prepare_module_cp_input
+from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_thd
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import wide_residual_hybrid_stack_spec
@@ -19,6 +21,78 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
 from tests.unit_tests.test_utilities import Utils
+
+
+@pytest.mark.parametrize("offsets", [(0, 8, 16), (0, 3, 8)])
+def test_idm_row_boundary_rope_roundtrip(offsets):
+    """Keep the PP row fixed while THD RoPE receives per-document token order."""
+    from types import SimpleNamespace
+
+    if Utils.world_size < 2:
+        pytest.skip("Requires CP2")
+    Utils.initialize_model_parallel(context_parallel_size=2)
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        total = offsets[-1]
+        positions = torch.cat(
+            [torch.arange(end - start, device="cuda") for start, end in zip(offsets, offsets[1:])]
+        )
+        batch = get_batches_on_this_cp_rank(
+            dict(
+                tokens=torch.arange(total, device="cuda").view(1, -1),
+                cu_seqlens=torch.tensor([offsets], dtype=torch.int32, device="cuda"),
+                max_seqlen=torch.tensor(
+                    [max(b - a for a, b in zip(offsets, offsets[1:]))], device="cuda"
+                ),
+            ),
+            boundary_layout="zigzag",
+            dynamic_cp=False,
+            cp_group=groups.cp,
+            use_per_sequence_balancing=True,
+            tokens_per_sample=total,
+        ).prepare_module_layouts()
+        ids = batch.get_batch()["tokens"].flatten()
+        assert ids.numel() == total // 2
+        value = torch.stack((ids.float() + 1, ids.float() + 2), dim=-1).unsqueeze(1)
+        value.requires_grad_()
+        module = SimpleNamespace(
+            config=SimpleNamespace(
+                global_cp_layout="zigzag", sequence_parallel=False, cuda_graph_impl="none"
+            ),
+            pg_collection=groups,
+        )
+        outputs, gradients = [], []
+        for _ in range(2):
+            local, params, reverse = prepare_module_cp_input(
+                module, value, batch.get_packed_seq_params(), target_layout="zigzag"
+            )
+            assert not params.cp_sequence_balancing
+            freqs = (
+                (torch.arange(params.max_seqlen_q, device="cuda").float() / 10)
+                .view(-1, 1, 1, 1)
+                .expand(-1, 1, 1, 2)
+            )
+            rotated = _apply_rotary_pos_emb_thd(
+                local,
+                params.cu_seqlens_q_padded,
+                freqs,
+                cp_group=groups.cp,
+                max_seqlen=params.max_seqlen_q,
+            )
+            output = reverse.convert(rotated)
+            angle = (positions[ids].float() / 10).view(-1, 1, 1)
+            rotated_half = torch.stack((-value[..., 1], value[..., 0]), dim=-1)
+            expected = value * angle.cos() + rotated_half * angle.sin()
+            torch.testing.assert_close(output, expected, atol=0, rtol=0)
+            gradient = torch.autograd.grad(output.sum(), value)[0]
+            expected_gradient = torch.autograd.grad(expected.sum(), value)[0]
+            torch.testing.assert_close(gradient, expected_gradient, atol=0, rtol=0)
+            outputs.append(output.detach())
+            gradients.append(gradient)
+        assert torch.equal(outputs[0], outputs[1])
+        assert torch.equal(gradients[0], gradients[1])
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.fixture(autouse=True)
@@ -227,6 +301,8 @@ def _check_projection_gradient(reference, candidate, values, cp_group):
         (1, 1, False, "*-*"),
         (1, 2, False, "*-*"),
         (2, 2, True, "*-*"),
+        (1, 2, "idm", "*-*"),
+        (2, 2, "idm", "*-*"),
         (2, 2, True, "contiguous-attention"),
         (1, 2, False, "G-*"),
         (1, 2, False, "M-*"),
@@ -359,6 +435,7 @@ def test_model_residual_layout_forward_backward(tp, cp, packed, pattern):
             sequence_parallel=tp > 1,
             tp_group=groups.tp,
             tp_cp_group=groups.tp_cp,
+            use_per_sequence_balancing=packed == "idm",
         ).prepare_module_layouts()
         inputs, outputs = {}, {}
         for mode, model in (("zigzag", reference), ("contiguous", fixed)):

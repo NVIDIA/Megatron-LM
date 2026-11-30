@@ -549,15 +549,17 @@ def _redistribute_thd_layout(
     sequence_parallel: bool,
     tp_group: torch.distributed.ProcessGroup | None,
     tp_cp_group: torch.distributed.ProcessGroup | None,
+    *,
+    forward: bool | None = None,
 ) -> torch.Tensor:
     """Apply a packed sequence layout plan with a differentiable all-to-all-v."""
-    if source_layout == target_layout:
+    if source_layout == target_layout and forward is None:
         return input_
+    if forward is None:
+        forward = source_layout == "contiguous"
     context = _get_layout_parallel_context(cp_group, sequence_parallel, tp_group, tp_cp_group)
     expected_token_count = (
-        plan.contiguous_local_token_count
-        if source_layout == "contiguous"
-        else plan.zigzag_local_token_count
+        plan.contiguous_local_token_count if forward else plan.zigzag_local_token_count
     )
     if input_.shape[0] != expected_token_count:
         raise ValueError(
@@ -569,16 +571,14 @@ def _redistribute_thd_layout(
     if plan.forward_send_indices.device != input_.device:
         raise ValueError("The THD layout plan and input must be on the same device")
 
-    if source_layout == "contiguous" and target_layout == "zigzag":
+    if forward:
         send_indices = plan.forward_send_indices
         input_split_sizes = plan.forward_input_split_sizes
         output_split_sizes = plan.forward_output_split_sizes
-    elif source_layout == "zigzag" and target_layout == "contiguous":
+    else:
         send_indices = plan.reverse_send_indices
         input_split_sizes = plan.forward_output_split_sizes
         output_split_sizes = plan.forward_input_split_sizes
-    else:
-        raise ValueError(f"Unsupported THD layout conversion: {source_layout} to {target_layout}")
 
     send_buffer = input_.index_select(0, send_indices)
     received = all_to_all(
@@ -587,7 +587,7 @@ def _redistribute_thd_layout(
         output_split_sizes_=list(output_split_sizes),
         input_split_sizes=list(input_split_sizes),
     )
-    if source_layout == "contiguous":
+    if forward:
         output = received.new_zeros((plan.zigzag_local_token_count, *received.shape[1:]))
         output.index_copy_(0, plan.forward_receive_positions, received)
         return output
@@ -653,9 +653,26 @@ def convert_cp_layout(
     tp_group: torch.distributed.ProcessGroup | None = None,
     tp_cp_group: torch.distributed.ProcessGroup | None = None,
     thd_plan: THDCPLayoutPlan | None = None,
+    thd_plan_forward: bool | None = None,
 ) -> torch.Tensor:
     """Convert a tensor between physical CP layouts."""
-    if source_layout == target_layout or cp_group.size() == 1:
+    if cp_group.size() == 1:
+        return input_
+    if thd_plan_forward is not None:
+        if thd_plan is None:
+            raise ValueError("An explicit packed route direction requires a THD plan")
+        return _redistribute_thd_layout(
+            input_,
+            cp_group,
+            thd_plan,
+            source_layout,
+            target_layout,
+            sequence_parallel,
+            tp_group,
+            tp_cp_group,
+            forward=thd_plan_forward,
+        )
+    if source_layout == target_layout:
         return input_
     if source_layout == "contiguous" and target_layout == "zigzag":
         return contiguous_to_zigzag(
@@ -679,6 +696,7 @@ def convert_cp_partition_mode(
     tp_group: torch.distributed.ProcessGroup | None = None,
     tp_cp_group: torch.distributed.ProcessGroup | None = None,
     thd_plan: THDCPLayoutPlan | None = None,
+    thd_plan_forward: bool | None = None,
 ) -> torch.Tensor:
     """Convert a tensor using the canonical CP or TP x CP redistribution plan.
 
@@ -691,7 +709,11 @@ def convert_cp_partition_mode(
     for mode in (source_partition_mode, target_partition_mode):
         if mode not in ("contiguous", "zigzag"):
             raise ValueError(f"Expected a concrete CP partition mode, got {mode!r}")
-    if cp_group is None or cp_group.size() == 1 or source_partition_mode == target_partition_mode:
+    if (
+        cp_group is None
+        or cp_group.size() == 1
+        or (source_partition_mode == target_partition_mode and thd_plan_forward is None)
+    ):
         return x
     moved = x.movedim(seq_dim, 0) if seq_dim != 0 else x
     converted = convert_cp_layout(
@@ -703,5 +725,6 @@ def convert_cp_partition_mode(
         tp_group,
         tp_cp_group,
         thd_plan,
+        thd_plan_forward,
     )
     return converted.movedim(0, seq_dim).contiguous() if seq_dim != 0 else converted

@@ -247,6 +247,17 @@ def is_packed_sequence_run(data: "DataConfig | None" = None) -> bool:
     return bool(data.has_cu_seqlens())
 
 
+def uses_row_cp_partition(cfg=None) -> bool:
+    """Match the fixed-row IDM producer; packing schedulers own their partitioning."""
+    cfg = get_run_config() if cfg is None else cfg
+    transformer = getattr(getattr(cfg, "model", None), "transformer", None)
+    return (
+        cfg.data.use_per_sequence_balancing()
+        and getattr(transformer, "sequence_packing_scheduler", None) is None
+        and not getattr(transformer, "dynamic_context_parallel", False)
+    )
+
+
 def get_consumed_train_samples() -> int:
     """Return the cumulative global sample count consumed so far.
 

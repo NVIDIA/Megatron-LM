@@ -284,14 +284,15 @@ def get_batches_on_this_cp_rank(
     requested_layouts = set(additional_layouts)
     requested_layouts.add(boundary_layout)
     cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
+    fixed_row = use_per_sequence_balancing and not dynamic_cp
 
     build_packed_zigzag_view = (
         cp_size > 1
         and batch.get('cu_seqlens') is not None
         and "zigzag" in requested_layouts
-        and (dynamic_cp or "contiguous" in requested_layouts)
+        and (dynamic_cp or fixed_row or "contiguous" in requested_layouts)
     )
-    build_thd_plan = build_packed_zigzag_view and "contiguous" in requested_layouts
+    build_thd_plan = build_packed_zigzag_view and ("contiguous" in requested_layouts or fixed_row)
 
     if build_packed_zigzag_view:
         # Build the padded zigzag ordering directly from the unsharded batch metadata.
@@ -306,13 +307,26 @@ def get_batches_on_this_cp_rank(
 
         batches_by_layout = {
             "zigzag": _get_batch_on_this_cp_rank_padded_zigzag(
-                dict(batch),
+                (
+                    {
+                        key: batch.get(key)
+                        for key in (
+                            "cu_seqlens",
+                            "cu_seqlens_padded",
+                            "max_seqlen",
+                            "local_cp_size",
+                            "dynamic_cp_group",
+                        )
+                    }
+                    if fixed_row
+                    else dict(batch)
+                ),
                 cp_group=cp_group,
                 rank_order_indices=zigzag_metadata.rank_order_indices,
                 target_cu_seqlens_padded=zigzag_metadata.cu_seqlens_padded,
             )
         }
-        if build_thd_plan:
+        if "contiguous" in requested_layouts:
             batches_by_layout["contiguous"] = get_batch_on_this_cp_rank(
                 dict(batch),
                 dynamic_cp=dynamic_cp,
@@ -335,6 +349,11 @@ def get_batches_on_this_cp_rank(
 
         thd_plan = None
         if build_thd_plan:
+            if "contiguous" not in packed_seq_params_by_layout:
+                # Only metadata is needed for a zigzag-only fixed-row boundary.
+                packed_seq_params_by_layout["contiguous"] = _build_packed_seq_params(
+                    batch, "contiguous", cp_size, tokens_per_sample
+                )
             # The route is a separate artifact connecting the two completed layout views.
             contiguous_packed_seq_params = packed_seq_params_by_layout["contiguous"]
             assert contiguous_packed_seq_params is not None
@@ -346,6 +365,47 @@ def get_batches_on_this_cp_rank(
                 sequence_parallel,
                 tp_group,
                 tp_cp_group,
+            )
+        if fixed_row:
+            # Keep the PP/residual row fixed. THD compute consumers use the padded
+            # per-document view, even when their layout policy is also "zigzag".
+            compute_params = packed_seq_params_by_layout
+            row_batch = get_batch_on_this_cp_rank(
+                dict(batch), dynamic_cp=False, cp_group=cp_group, use_per_sequence_balancing=True
+            )
+            row_params = _build_packed_seq_params(row_batch, "zigzag", cp_size, tokens_per_sample)
+            row_params.cp_sequence_balancing = True
+            total_tokens = row_params.total_tokens
+            if total_tokens % (2 * cp_size):
+                raise ValueError("Fixed-row zigzag requires a token count divisible by 2 * CP")
+            chunks = torch.arange(total_tokens, device=cu_seqlens.device).view(2 * cp_size, -1)
+            cp_ranks = torch.arange(cp_size, device=cu_seqlens.device)
+            row_order = torch.stack((cp_ranks, 2 * cp_size - cp_ranks - 1), dim=1).flatten()
+            inverse_row_order = chunks.index_select(0, row_order).flatten().argsort()
+            indices = zigzag_metadata.rank_order_indices
+            row_indices = torch.where(
+                indices >= 0, inverse_row_order[indices.clamp_min(0)], indices
+            )
+            row_plan = build_thd_cp_layout_plan(
+                row_indices, total_tokens, cp_group, sequence_parallel, tp_group, tp_cp_group
+            )
+            public_params = {
+                layout: row_params if layout == "zigzag" else compute_params[layout]
+                for layout in requested_layouts
+            }
+            public_params = attach_cp_layout_views(
+                public_params,
+                thd_plan,
+                compute_params_by_layout=compute_params,
+                row_zigzag_plan=row_plan,
+            )
+            batches_by_layout["zigzag"] = row_batch
+            return ContextParallelBatch(
+                boundary_layout=boundary_layout,
+                batches_by_layout=batches_by_layout,
+                packed_seq_params_by_layout=public_params,
+                # Public views are whole-row C/Z and use the existing fixed-shape route.
+                thd_plan=None,
             )
         return ContextParallelBatch(
             boundary_layout=boundary_layout,

@@ -16,6 +16,7 @@ from megatron.core import InferenceParams, parallel_state, tensor_parallel
 from megatron.core.context_parallel import ContextParallelBatch, convert_cp_layout
 from megatron.core.context_parallel.module import get_cp_boundary_layout
 from megatron.core.context_parallel.sequence_roll import (
+    _continuation_mask,
     exchange_neighbor_tokens,
     roll_contiguous,
     roll_contiguous_fields,
@@ -289,6 +290,15 @@ def roll_tensor(
 
     # Handle packed sequences cases
     if packed_seq_params is not None:
+        if packed_seq_params.cp_sequence_balancing:
+            rolled, _ = roll_tensor(
+                tensor, shifts=shifts, dims=dims, cp_group=cp_group, return_sum=False
+            )
+            valid = _continuation_mask(tensor, packed_seq_params, cp_group, dims)
+            shape = [1] * tensor.ndim
+            shape[dims] = tensor.shape[dims]
+            rolled = rolled.masked_fill(~valid.view(shape), fill_value)
+            return rolled, rolled.sum() if return_sum else None
         rolled = _roll_tensor_packed_seq(tensor, dims, packed_seq_params, cp_group)
         return rolled, rolled.sum() if return_sum else None
 
@@ -420,6 +430,33 @@ def _packed_seq_params_for_local_hsm_roll(
     cu_seqlens = packed_seq_params.cu_seqlens_q
     if cu_seqlens is None:
         return None
+    if packed_seq_params.cp_sequence_balancing:
+        cp_size, cp_rank = get_pg_size(cp_group), get_pg_rank(cp_group)
+        cp_length = local_seq_length * get_pg_size(tp_group)
+        half = cp_length // 2
+        front = cp_rank * half
+        if cp_rank == cp_size - 1:
+            cp_local = cu_seqlens.clamp(front, front + cp_length) - front
+        else:
+            back = (2 * cp_size - cp_rank - 1) * half
+            cp_local = torch.cat(
+                (
+                    cu_seqlens.clamp(front, front + half) - front,
+                    cu_seqlens.clamp(back, back + half) - back + half,
+                )
+            )
+        start = get_pg_rank(tp_group) * local_seq_length
+        local = cp_local.clamp(start, start + local_seq_length) - start
+        return replace(
+            packed_seq_params,
+            cu_seqlens_q=local,
+            cu_seqlens_kv=local,
+            cu_seqlens_q_padded=None,
+            cu_seqlens_kv_padded=None,
+            total_tokens=None,
+            seq_idx=None,
+            cp_sequence_balancing=False,
+        )
     padded = packed_seq_params.cu_seqlens_q_padded
     if padded is not None and padded is not cu_seqlens:
         cp_size = get_pg_size(cp_group)

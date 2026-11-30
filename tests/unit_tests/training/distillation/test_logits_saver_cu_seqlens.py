@@ -107,6 +107,26 @@ def test_gather_full_cp_microbatch_cp_size_one_passes_through_ignoring_cu_seqlen
     assert out_indices is indices
 
 
+def test_idm_saver_reassembles_fixed_row_despite_document_metadata(monkeypatch):
+    saver = _bare_saver(cp_size=2)
+    saver.cp_sequence_balancing = True
+    saver.cp_group = object()
+    saver._cp_dst_rank_global = 0
+    full = torch.arange(8).reshape(8, 1, 1)
+    shards = [full[[0, 1, 6, 7]], full[[2, 3, 4, 5]]]
+
+    def gather(tensor, output, **kwargs):
+        for destination, value in zip(output, shards):
+            destination.copy_(value)
+
+    monkeypatch.setattr(logits_saver.dist, "gather", gather)
+    values, indices = saver._gather_full_cp_microbatch(
+        shards[0], shards[0], torch.tensor([[0, 3, 8]])
+    )
+    assert torch.equal(values, full)
+    assert torch.equal(indices, full)
+
+
 # ---------------------------------------------------------------------------
 # _save_accumulated_log_probs -> _buffer_iteration: cu_seqlens_padded persisted
 # ---------------------------------------------------------------------------

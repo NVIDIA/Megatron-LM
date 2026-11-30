@@ -15,6 +15,20 @@ def _continuation_mask(tensor, packed_seq_params, cp_group, dims, sp_group=None)
     physical = packed_seq_params.cu_seqlens_q_padded
     physical = real if physical is None else physical.to(device=tensor.device)
     rows = torch.arange(rank * length, (rank + 1) * length, device=tensor.device)
+    if (
+        getattr(packed_seq_params, "cp_sequence_balancing", False)
+        and cp_group is not None
+        and cp_group.size() > 1
+    ):
+        sp_size = sp_group.size() if sp_group is not None else 1
+        sp_rank = sp_group.rank() if sp_group is not None else 0
+        local = torch.arange(sp_rank * length, (sp_rank + 1) * length, device=tensor.device)
+        half = length * sp_size // 2
+        rows = torch.where(
+            local < half,
+            cp_group.rank() * half + local,
+            (2 * cp_group.size() - cp_group.rank() - 1) * half + local - half,
+        )
     if real.numel() == 1:
         return torch.ones_like(rows, dtype=torch.bool)
     seq = torch.bucketize(rows, physical[1:], right=True)

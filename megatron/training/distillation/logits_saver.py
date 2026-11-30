@@ -69,6 +69,7 @@ from megatron.training.distillation.utils import (
     storage_glob_with_caching,
     storage_makedirs,
     storage_move,
+    uses_row_cp_partition,
     v2_batched_tar_filename,
     v2_pack_indices,
 )
@@ -219,6 +220,7 @@ class LogitsSaverHooks:
 
         self.save_dir = save_dir
         self.cp_layout = cp_layout
+        self.cp_sequence_balancing = uses_row_cp_partition(get_run_config())
         self.k = k
         self.p = p
         self.min_k = min_k
@@ -275,7 +277,11 @@ class LogitsSaverHooks:
         # Surface the resulting load-time CP constraint up front rather than
         # only when a student's TeacherTarDataset construction later raises
         # or warns about it (see the cp_size_save checks there).
-        if is_packed_sequence_run(cfg.data) and self.cp_size > 1:
+        if (
+            is_packed_sequence_run(cfg.data)
+            and self.cp_size > 1
+            and not self.cp_sequence_balancing
+        ):
             print_rank_last(
                 f"Cached-logits saver: writing packed (--sft) sequences with "
                 f"context-parallel size {self.cp_size}. Document padding is "
@@ -581,6 +587,9 @@ class LogitsSaverHooks:
         """
         if self.cp_size == 1:
             return values, indices
+        # IDM retains document metadata but distributes the whole fixed row.
+        if getattr(self, "cp_sequence_balancing", False):
+            cu_seqlens = None
 
         if self.cp_rank == 0:
             values_gather_list = [torch.empty_like(values) for _ in range(self.cp_size)]
