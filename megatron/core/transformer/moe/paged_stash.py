@@ -217,6 +217,8 @@ class PagedTensor:
         self.page_size = page_size
         self.offload_tokens = offload_tokens
         self._pinned_offload_buffer = pinned_offload_buffer
+        self._recording_rows: int | None = None
+        self._recording_restore_event: torch.cuda.Event | None = None
 
         # Original tensor information
         self.original_shape = list(tensor.shape) if original_shape is None else original_shape
@@ -235,6 +237,61 @@ class PagedTensor:
     def schedule_layer(self):
         """Get the schedule layer."""
         return self.schedule_layer_no
+
+    def stash_for_recording(self, valid_rows: int, offload_stream: torch.cuda.Stream | None):
+        """Keep only the valid suffix on GPU while recording the eager schedule."""
+        self._recording_rows = valid_rows
+        prefix_rows = min(valid_rows, self.offload_tokens)
+        prefix_elements = prefix_rows * self.hidden_size
+        valid_elements = valid_rows * self.hidden_size
+        source = self._tensor
+        suffix = torch.empty(valid_elements - prefix_elements, dtype=self.dtype, device=self.device)
+        if prefix_rows:
+            assert self._pinned_offload_buffer is not None and offload_stream is not None
+            offload_stream.wait_stream(torch.cuda.current_stream())
+            source.record_stream(offload_stream)
+            suffix.record_stream(offload_stream)
+            # Keep both pieces ordered on the same stream, even when backward runs
+            # on another compute stream or the pinned reservation is later reused.
+            with torch.cuda.stream(offload_stream):
+                prefix = source[:prefix_elements].view(prefix_rows, self.hidden_size)
+                self._pinned_offload_buffer[:prefix_rows].copy_(prefix, non_blocking=True)
+                suffix.copy_(source[prefix_elements:valid_elements])
+        else:
+            suffix.copy_(source[:valid_elements])
+        suffix.grouped_tensor_scale_inv = self.is_columnwise_scale_inv
+        self._tensor = suffix
+
+    def restore_from_recording(self, offload_stream: torch.cuda.Stream | None):
+        """Reassemble the valid recording rows and restore zero padding once."""
+        valid_rows = self._recording_rows
+        assert valid_rows is not None
+        prefix_rows = min(valid_rows, self.offload_tokens)
+        valid_elements = valid_rows * self.hidden_size
+        total_elements = torch.Size(self.original_shape).numel()
+        suffix = self._tensor
+        # Padding kernels do not support every single-byte activation dtype.
+        if suffix.element_size() == 1:
+            suffix = suffix.view(torch.uint8)
+        if prefix_rows:
+            assert self._pinned_offload_buffer is not None and offload_stream is not None
+            restored = torch.empty(total_elements, dtype=suffix.dtype, device=self.device)
+            offload_stream.wait_stream(torch.cuda.current_stream())
+            restored.record_stream(offload_stream)
+            prefix_elements = prefix_rows * self.hidden_size
+            with torch.cuda.stream(offload_stream):
+                # Use the original dtype for the pinned-to-device prefix copy.
+                prefix = restored[:prefix_elements].view(self.dtype).view(
+                    prefix_rows, self.hidden_size
+                )
+                prefix.copy_(self._pinned_offload_buffer[:prefix_rows], non_blocking=True)
+                restored[prefix_elements:valid_elements].copy_(suffix)
+                restored[valid_elements:].zero_()
+            self._recording_restore_event = offload_stream.record_event()
+        else:
+            restored = torch.nn.functional.pad(suffix, (0, total_elements - valid_elements))
+        self._tensor = restored.view(self.dtype)
+        self._recording_rows = None
 
     def offload_to_stash(
         self,
@@ -896,12 +953,10 @@ class PagedStashManager:
             if (self.paged_stash_offload_factor > 0 and effective_avg is not None)
             else 0
         )
+        recording_rows = None
         if self.status == 'capture':
-
-            self.num_tokens = self.num_tokens_tensor.item()
-            actual_num_tokens = (
-                self.num_tokens // SCALE_INV_BLOCK_SIZE if columnwise_scale_inv else self.num_tokens
-            )
+            num_tokens = self.num_tokens_tensor.item()
+            recording_rows = num_tokens // SCALE_INV_BLOCK_SIZE if columnwise_scale_inv else num_tokens
 
             if (dtype, hidden_size) not in self.temp_tokens_across_vp_stages:
                 self.temp_tokens_across_vp_stages[dtype, hidden_size] = 0
@@ -909,7 +964,7 @@ class PagedStashManager:
                 self.temp_avg_tokens_across_vp_stages[dtype, hidden_size] = 0
                 self.max_avg_tokens_across_vp_stages[dtype, hidden_size] = 0
 
-            self.temp_tokens_across_vp_stages[dtype, hidden_size] += actual_num_tokens
+            self.temp_tokens_across_vp_stages[dtype, hidden_size] += recording_rows
             self.max_tokens_across_vp_stages[dtype, hidden_size] = max(
                 self.max_tokens_across_vp_stages[dtype, hidden_size],
                 self.temp_tokens_across_vp_stages[dtype, hidden_size],
@@ -928,15 +983,8 @@ class PagedStashManager:
                     self.temp_avg_tokens_across_vp_stages[dtype, hidden_size],
                 )
 
-            # Since capture stage does not use CUDA graph, we can truncate
-            # the saved tensor to actual num_tokens
-            new_size = (actual_num_tokens * hidden_size,)
-
-            tensor_truncated = torch.empty(new_size, dtype=dtype, device=tensor.device)
-            tensor_truncated.copy_(tensor[: actual_num_tokens * hidden_size])
-            tensor = tensor_truncated
-
-        tensor.grouped_tensor_scale_inv = columnwise_scale_inv
+        if recording_rows is None:
+            tensor.grouped_tensor_scale_inv = columnwise_scale_inv
         pinned_offload_buffer = None
         if offload_tokens > 0:
             if self._offload_stream is None:
@@ -973,7 +1021,9 @@ class PagedStashManager:
             pinned_offload_buffer=pinned_offload_buffer,
         )
 
-        if self.status == 'captured':
+        if recording_rows is not None:
+            paged_tensor.stash_for_recording(recording_rows, self.offload_stream)
+        elif self.status == 'captured':
             self.add_paged_tensor_to_stash(paged_tensor)
         return paged_tensor
 
@@ -983,42 +1033,26 @@ class PagedStashManager:
         Returns the actual tensor (potentially reloading from CPU).
         """
         if isinstance(saved_state, (PagedTensor)):
-            columnwise_scale_inv = saved_state.is_columnwise_scale_inv
-            if self.status == 'capture':
+            recording_rows = saved_state._recording_rows
+            if recording_rows is not None:
+                saved_state.restore_from_recording(self.offload_stream)
+                # A later stash can reuse this buffer immediately. Its D2H copy
+                # will run after the H2D copy ordered on the same stream.
                 self._recycle_pinned_offload_buffer(saved_state)
-                num_tokens = saved_state.num_tokens_tensor.item()
                 key = (saved_state.dtype, saved_state.hidden_size)
-                if key in self.temp_tokens_across_vp_stages:
-                    self.temp_tokens_across_vp_stages[key] -= (
-                        num_tokens
-                        if not columnwise_scale_inv
-                        else num_tokens // SCALE_INV_BLOCK_SIZE
-                    )
-                if (
-                    saved_state.avg_num_tokens is not None
-                    and key in self.temp_avg_tokens_across_vp_stages
-                ):
+                self.temp_tokens_across_vp_stages[key] -= recording_rows
+                if saved_state.avg_num_tokens is not None:
                     self.temp_avg_tokens_across_vp_stages[key] -= (
-                        int(saved_state.avg_num_tokens)
-                        if not columnwise_scale_inv
-                        else int(saved_state.avg_num_tokens) // SCALE_INV_BLOCK_SIZE
+                        saved_state.avg_num_tokens // SCALE_INV_BLOCK_SIZE
+                        if saved_state.is_columnwise_scale_inv
+                        else saved_state.avg_num_tokens
                     )
 
-                # Handle 1-byte tensors (torch.uint8)
-                dtype = saved_state._tensor.dtype
-                if saved_state._tensor.element_size() == 1:
-                    saved_state._tensor = saved_state._tensor.view(torch.uint8)
-
-                # Pad the tensor to the max number of tokens
-                # check if the tensor is 1D
-                assert (
-                    saved_state._tensor.ndim == 1
-                ), f"saved_state._tensor.ndim is not 1 {saved_state._tensor.ndim}"
-                npad = (self.max_num_tokens - num_tokens) * saved_state.hidden_size
-                if columnwise_scale_inv:
-                    npad = npad // SCALE_INV_BLOCK_SIZE
-                pad = (0, npad)
-                saved_state._tensor = torch.nn.functional.pad(saved_state._tensor, pad).view(dtype)
+            if saved_state._recording_restore_event is not None:
+                # Repeated unpacks can use the restored tensor without another host copy.
+                stream = torch.cuda.current_stream()
+                stream.wait_event(saved_state._recording_restore_event)
+                saved_state._tensor.record_stream(stream)
 
             assert (
                 saved_state._tensor is not None

@@ -44,6 +44,118 @@ def test_paged_stash_schedule_requires_nonnegative_integer(field, value):
 @pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("offload_factor", [0.0, 0.5])
+@pytest.mark.parametrize("columnwise_scale", [False, True], ids=["activation", "scale"])
+def test_recording_retains_only_gpu_suffix(monkeypatch, offload_factor, columnwise_scale):
+    """Recording stores valid bytes only and restores the original FP8 shape."""
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    block = paged_stash.SCALE_INV_BLOCK_SIZE
+    max_tokens, avg_tokens = 512, 256
+    split = avg_tokens // 2
+    if columnwise_scale:
+        dtype, divisor, width = torch.float8_e8m0fnu, block, 16
+    else:
+        dtype, divisor, width = torch.float8_e4m3fn, 1, 64
+    prefix = int(offload_factor * (avg_tokens // divisor))
+    manager = paged_stash.PagedStashManager()
+    monkeypatch.setattr(paged_stash.PagedStashManager, "STASH_MGR", manager)
+    paged_stash.paged_stash_reset(config=_config(paged_stash_offload_factor=offload_factor))
+    assert manager.status == "capture"
+    generator = torch.Generator(device="cuda").manual_seed(1979)
+    compute_stream = torch.cuda.Stream()
+    reuse_stream = torch.cuda.Stream()
+
+    def save(count):
+        reference = torch.randint(
+            0,
+            256,
+            (max_tokens // divisor, width),
+            generator=generator,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        # Exercise the copy of a non-contiguous grouped tensor as well as the partial
+        # scale block when the real token count is not a multiple of the scale divisor.
+        source = reference.t().contiguous().view(dtype).t()
+        source.grouped_tensor_scale_inv = columnwise_scale
+        assert not source.is_contiguous()
+        paged_stash.get_paged_stash_context(
+            max_num_tokens=max_tokens,
+            num_tokens_tensor=torch.tensor([count], dtype=torch.int64, device="cuda"),
+            avg_num_tokens=avg_tokens,
+            paged_stash_offload_factor=offload_factor,
+        )
+        state = manager.on_save_for_backward(source)
+        valid_rows = count // divisor
+        prefix_rows = min(valid_rows, prefix)
+        assert state.offload_tokens == prefix
+        assert state._tensor.is_cuda
+        assert state._tensor.untyped_storage().nbytes() == (valid_rows - prefix_rows) * width
+        return reference, state, valid_rows, prefix_rows
+
+    # Cover below, at, and above the nominal prefix length, including zero rows.
+    with torch.cuda.stream(compute_stream):
+        cases = [save(count) for count in (0, split - block + 3, split, split + block + 5)]
+    torch.cuda.synchronize()
+
+    pinned_addresses = set()
+    for reference, state, valid_rows, prefix_rows in cases:
+        suffix = state._tensor.view(torch.uint8).reshape(-1, width)
+        assert torch.equal(suffix, reference[prefix_rows:valid_rows])
+        pinned = state._pinned_offload_buffer
+        if offload_factor:
+            assert pinned.is_pinned() and pinned.shape == (prefix, width)
+            assert torch.equal(pinned.view(torch.uint8)[:prefix_rows], reference[:prefix_rows].cpu())
+            pinned_addresses.add(pinned.data_ptr())
+        else:
+            assert pinned is None
+    assert len(pinned_addresses) == (len(cases) if offload_factor else 0)
+    assert (manager.offload_stream is not None) == bool(offload_factor)
+
+    def unpack(state):
+        restored = manager.on_get_saved_tensor(state)
+        assert restored.dtype == dtype
+        # Consume on the caller's stream before the test synchronizes the device.
+        return restored.view(torch.uint8).clone().view(dtype)
+
+    def check(restored, reference, valid_rows):
+        assert restored.shape == reference.shape and restored.dtype == dtype
+        actual = restored.view(torch.uint8)
+        assert torch.equal(actual[:valid_rows], reference[:valid_rows])
+        assert torch.count_nonzero(actual[valid_rows:]) == 0
+
+    with torch.cuda.stream(compute_stream):
+        if offload_factor:
+            # Leave prior copies in flight when the second stream reuses their storage.
+            torch.cuda._sleep(10_000_000)
+        outputs = [unpack(state) for _, state, _, _ in cases]
+    # Reuse from a distinct stream without synchronizing the prior restore, then
+    # read the new tensor from the original stream as well.
+    with torch.cuda.stream(reuse_stream):
+        reused_case = save(split + 2 * block + 3)
+        reused_state = reused_case[1]
+        if offload_factor:
+            assert reused_state._pinned_offload_buffer.data_ptr() in pinned_addresses
+    with torch.cuda.stream(compute_stream):
+        if not offload_factor:
+            # The GPU-only path uses the caller's ordinary producer ordering.
+            compute_stream.wait_stream(reuse_stream)
+        reused_output = unpack(reused_state)
+        repeated = [unpack(state) for _, state, _, _ in cases]
+    torch.cuda.synchronize()
+
+    for output, repeat, (reference, state, valid_rows, _) in zip(outputs, repeated, cases):
+        check(output, reference, valid_rows)
+        check(repeat, reference, valid_rows)
+        assert state._pinned_offload_buffer is None
+    check(reused_output, reused_case[0], reused_case[2])
+    assert reused_state._pinned_offload_buffer is None
+    assert not any(manager.temp_tokens_across_vp_stages.values())
+    assert not any(manager.temp_avg_tokens_across_vp_stages.values())
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("offload_factor", [0.0, 0.5])
 @pytest.mark.parametrize(
     "stash_first,limit,lookahead",
     [(True, 0, 1), (False, 1, 1), (True, 0, 0), (False, 1, 2)],
