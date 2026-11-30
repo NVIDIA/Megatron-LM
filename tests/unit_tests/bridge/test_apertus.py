@@ -14,11 +14,12 @@ from transformers.activations import XIELUActivation
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.apertus.apertus_bridge import ApertusBridge
 from megatron.bridge.models.apertus.model_config import ApertusModelConfig
+from megatron.bridge.models.apertus.modeling.mlp import ApertusMLP
+from megatron.bridge.models.apertus.modeling.xielu import XIELU, xielu
 from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.ops.activation.xielu import XIELU, xielu
 from megatron.core.transformer.enums import AttnBackend
-from megatron.core.transformer.mlp import MLP, MLPSubmodules
+from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 _IEEE_FP32 = os.environ.get("NVIDIA_TF32_OVERRIDE") == "0"
@@ -209,9 +210,7 @@ def test_xielu_tp_gradient_sum_and_padded_loss(tmp_path):
         dp_group = dp_groups[rank]
         try:
             torch.manual_seed(123)
-            mlp = MLP(
-                config, MLPSubmodules(_Linear, _Linear, activation_module=XIELU), tp_group=group
-            )
+            mlp = ApertusMLP(config, MLPSubmodules(_Linear, _Linear), tp_group=group)
             expected = {name: value.clone() for name, value in mlp.state_dict().items()}
             metadata = {"dp_cp_group": dp_group}
             sharded = mlp.sharded_state_dict(metadata=metadata)
@@ -265,7 +264,7 @@ def test_mlp_stateful_activation_recompute_and_gradients():
     from torch.utils.checkpoint import checkpoint
 
     config = _transformer()
-    mlp = MLP(config, MLPSubmodules(_Linear, _Linear, activation_module=XIELU), tp_group=Mock())
+    mlp = ApertusMLP(config, MLPSubmodules(_Linear, _Linear), tp_group=Mock())
     x = torch.randn(3, 2, 8, requires_grad=True)
     expected = torch.nn.functional.linear(
         mlp.activation_func(torch.nn.functional.linear(x, mlp.linear_fc1.weight)),

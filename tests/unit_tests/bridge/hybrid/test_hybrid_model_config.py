@@ -315,7 +315,23 @@ class TestBuilderStackSpec:
         assert resolved.submodules.mamba_layer.submodules.mixer.params["chunk_size"] == 256
         assert "chunk_size" not in hybrid_stack_spec.submodules.mamba_layer.submodules.mixer.params
 
-    @patch("megatron.training.models.hybrid.HybridModel")
+    @pytest.mark.parametrize("explicit_spec", [False, True])
+    @patch("megatron.bridge.models.hybrid.hybrid_builder.HybridModel")
+    def test_build_model_preserves_norm_backend(self, mock_model, explicit_spec) -> None:
+        from megatron.core.extensions.transformer_engine import TENorm
+        from megatron.core.ops.norm.liger_norm import LigerRMSNorm
+
+        config = _make_model_config(
+            transformer=dict(rmsnorm_impl="liger", normalization="RMSNorm"),
+            hybrid_stack_spec=hybrid_stack_spec if explicit_spec else None,
+        )
+        BridgeHybridModelBuilder(config).build_model(Mock(), pre_process=True, post_process=True)
+        resolved = mock_model.call_args.kwargs["hybrid_stack_spec"]
+        assert resolved.submodules.final_norm is LigerRMSNorm
+        assert resolved.submodules.moe_layer.submodules.pre_mlp_layernorm is LigerRMSNorm
+        assert hybrid_stack_spec.submodules.final_norm is TENorm
+
+    @patch("megatron.bridge.models.hybrid.hybrid_builder.HybridModel")
     def test_build_model_passes_the_resolved_spec_and_restores_the_config(self, mock_model) -> None:
         def config_factory(config):
             return hybrid_stack_spec

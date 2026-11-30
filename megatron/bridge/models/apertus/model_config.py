@@ -5,6 +5,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
 
+from megatron.bridge.models.apertus.modeling.mlp import ApertusMLP
+from megatron.bridge.models.apertus.modeling.xielu import xielu
 from megatron.bridge.models.hybrid import BridgeHybridModelConfig
 from megatron.core.extensions.transformer_engine import (
     TELayerNormColumnParallelLinear,
@@ -12,8 +14,7 @@ from megatron.core.extensions.transformer_engine import (
 )
 from megatron.core.extensions.transformer_engine_spec_provider import TESpecProvider
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
-from megatron.core.ops.activation.xielu import XIELU, xielu
-from megatron.core.transformer.mlp import MLP, MLPSubmodules
+from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.spec_utils import ModuleSpec
 
 
@@ -24,11 +25,9 @@ def apertus_hybrid_stack_spec() -> ModuleSpec:
     attention.q_layernorm = TESpecProvider().layer_norm(for_qk=True)
     attention.k_layernorm = TESpecProvider().layer_norm(for_qk=True)
     spec.submodules.mlp_layer.submodules.mlp = partial(
-        MLP.as_mlp_submodule,
+        ApertusMLP.as_mlp_submodule,
         submodules=MLPSubmodules(
-            linear_fc1=TELayerNormColumnParallelLinear,
-            linear_fc2=TERowParallelLinear,
-            activation_module=XIELU,
+            linear_fc1=TELayerNormColumnParallelLinear, linear_fc2=TERowParallelLinear
         ),
     )
     return spec

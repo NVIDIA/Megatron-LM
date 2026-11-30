@@ -132,7 +132,9 @@ PEFT training, or a unified end-to-end training entrypoint.
 
 Apertus uses `HybridModel` with one attention position and one dense MLP position
 per HF block. It uses the standard Hybrid builder, per-head Q/K RMSNorm, llama3
-RoPE, and a stateful eager PyTorch xIELU activation. The activation parameters and
+RoPE, and a stateful eager PyTorch xIELU activation in
+`megatron.bridge.models.apertus.modeling`. The model-specific MLP reuses Core MLP
+execution and checkpointing. The activation parameters and
 buffers retain the checkpoint dtype; scalar parameter gradients are summed across TP.
 
 ```python

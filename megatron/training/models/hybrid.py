@@ -70,18 +70,10 @@ class HybridModelConfig(ModelConfig):
     position_embedding_type: Literal["learned_absolute", "rope", "none"] = "none"
     rotary_percent: float = 1.0
     rotary_base: int = 10000
-    rope_scaling: bool = False
-    """Apply llama3 rotary frequency scaling."""
-    rope_scaling_factor: float = 8.0
-    """Scale factor for llama3 RoPE when ``rope_scaling`` is enabled."""
     seq_len_interpolation_factor: float | None = None
     make_vocab_size_divisible_by: int = 128
     hybrid_stack_spec: ModuleSpec | None = None
     vocab_size: int | None = None
-    output_vocab_size: int | None = None
-    """Logical output vocabulary size; ``None`` uses the embedding vocabulary and legacy padding behavior."""
-    embedding_padding_idx: int | None = None
-    """Input token whose embedding lookup contributes no weight gradient; ``None`` disables it."""
     should_pad_vocab: bool = False
 
     tp_comm_overlap_cfg: str | dict[str, Any] | None = None
@@ -231,9 +223,6 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
         assert (
             self._model_config.vocab_size is not None
         ), "vocab_size must be configured before calling build_model()"
-        padding_idx = self._model_config.embedding_padding_idx
-        if padding_idx is not None and not 0 <= padding_idx < self._model_config.vocab_size:
-            raise ValueError("embedding_padding_idx must be within the logical input vocabulary.")
         if self._model_config.should_pad_vocab:
             padded_vocab_size = calculate_padded_vocab_size(
                 self._model_config.vocab_size,
@@ -242,22 +231,6 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             )
         else:
             padded_vocab_size = self._model_config.vocab_size
-
-        output_vocab_size = self._model_config.output_vocab_size
-        if output_vocab_size is not None:
-            if output_vocab_size < 1:
-                raise ValueError("output_vocab_size must be positive.")
-            if (
-                self._model_config.share_embeddings_and_output_weights
-                and output_vocab_size != self._model_config.vocab_size
-            ):
-                raise ValueError("Tied embeddings require equal input and output vocabulary sizes.")
-            if self._model_config.should_pad_vocab:
-                output_vocab_size = calculate_padded_vocab_size(
-                    output_vocab_size,
-                    self._model_config.make_vocab_size_divisible_by,
-                    self._model_config.transformer.tensor_model_parallel_size,
-                )
 
         pre_process = (
             pre_process if pre_process is not None else is_pp_first_stage(pg_collection.pp)
@@ -269,9 +242,6 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             config=self._model_config.transformer,
             hybrid_stack_spec=hybrid_stack_spec,
             vocab_size=padded_vocab_size,
-            output_vocab_size=output_vocab_size,
-            unpadded_output_vocab_size=self._model_config.output_vocab_size,
-            embedding_padding_idx=self._model_config.embedding_padding_idx,
             max_sequence_length=self._model_config.seq_length,
             hybrid_layer_pattern=self._model_config.hybrid_layer_pattern,
             fp16_lm_cross_entropy=self._model_config.fp16_lm_cross_entropy,
@@ -281,8 +251,6 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             position_embedding_type=self._model_config.position_embedding_type,
             rotary_percent=self._model_config.rotary_percent,
             rotary_base=self._model_config.rotary_base,
-            rope_scaling=self._model_config.rope_scaling,
-            rope_scaling_factor=self._model_config.rope_scaling_factor,
             seq_len_interpolation_factor=self._model_config.seq_len_interpolation_factor,
             pre_process=pre_process,
             post_process=post_process,

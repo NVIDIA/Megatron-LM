@@ -27,8 +27,8 @@ from typing import Callable
 import torch
 import torch.nn.functional as F
 
+from megatron.bridge.models.apertus.modeling.xielu import xielu
 from megatron.core.activations import fast_gelu, squared_relu
-from megatron.core.ops.activation.xielu import xielu
 
 try:
     from megatron.core.fusions.fused_bias_geglu import quick_gelu

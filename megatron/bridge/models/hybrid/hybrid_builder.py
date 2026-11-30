@@ -24,7 +24,9 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_stack_spec as default_hybrid_stack_spec,
 )
+from megatron.core.models.hybrid.hybrid_layer_specs import with_norm_backend
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.post_training.modelopt.hybrid.model_specs import get_hybrid_stack_modelopt_spec
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import ModuleSpec
@@ -34,6 +36,7 @@ from megatron.training.models.hybrid import (
     HybridModelConfig,
     resolve_hybrid_stack_spec,
 )
+from megatron.training.vocab_utils import calculate_padded_vocab_size
 
 DEFAULT_MAMBA_CHUNK_SIZE = 128
 
@@ -175,12 +178,69 @@ class BridgeHybridModelBuilder(HybridModelBuilder):
             The constructed Hybrid model stage.
         """
         model_config = self._model_config
-        configured_spec = model_config.hybrid_stack_spec
-        model_config.hybrid_stack_spec = self._resolve_hybrid_stack_spec()
-        try:
-            return super().build_model(pg_collection, pre_process, post_process, vp_stage)
-        finally:
-            model_config.hybrid_stack_spec = configured_spec
+        assert (
+            model_config.vocab_size is not None
+        ), "vocab_size must be configured before calling build_model()"
+        padding_idx = model_config.embedding_padding_idx
+        if padding_idx is not None and not 0 <= padding_idx < model_config.vocab_size:
+            raise ValueError("embedding_padding_idx must be within the logical input vocabulary.")
+        if model_config.should_pad_vocab:
+            padded_vocab_size = calculate_padded_vocab_size(
+                model_config.vocab_size,
+                model_config.make_vocab_size_divisible_by,
+                model_config.transformer.tensor_model_parallel_size,
+            )
+        else:
+            padded_vocab_size = model_config.vocab_size
+
+        output_vocab_size = model_config.output_vocab_size
+        if output_vocab_size is not None:
+            if output_vocab_size < 1:
+                raise ValueError("output_vocab_size must be positive.")
+            if (
+                model_config.share_embeddings_and_output_weights
+                and output_vocab_size != model_config.vocab_size
+            ):
+                raise ValueError("Tied embeddings require equal input and output vocabulary sizes.")
+            if model_config.should_pad_vocab:
+                output_vocab_size = calculate_padded_vocab_size(
+                    output_vocab_size,
+                    model_config.make_vocab_size_divisible_by,
+                    model_config.transformer.tensor_model_parallel_size,
+                )
+
+        pre_process = (
+            pre_process if pre_process is not None else is_pp_first_stage(pg_collection.pp)
+        )
+        post_process = (
+            post_process if post_process is not None else is_pp_last_stage(pg_collection.pp)
+        )
+        return HybridModel(
+            config=model_config.transformer,
+            hybrid_stack_spec=with_norm_backend(
+                self._resolve_hybrid_stack_spec(), model_config.transformer.rmsnorm_impl
+            ),
+            vocab_size=padded_vocab_size,
+            output_vocab_size=output_vocab_size,
+            unpadded_output_vocab_size=model_config.output_vocab_size,
+            embedding_padding_idx=model_config.embedding_padding_idx,
+            max_sequence_length=model_config.seq_length,
+            hybrid_layer_pattern=model_config.hybrid_layer_pattern,
+            fp16_lm_cross_entropy=model_config.fp16_lm_cross_entropy,
+            logit_dtype=model_config.logit_dtype,
+            parallel_output=model_config.parallel_output,
+            share_embeddings_and_output_weights=model_config.share_embeddings_and_output_weights,
+            position_embedding_type=model_config.position_embedding_type,
+            rotary_percent=model_config.rotary_percent,
+            rotary_base=model_config.rotary_base,
+            rope_scaling=model_config.rope_scaling,
+            rope_scaling_factor=model_config.rope_scaling_factor,
+            seq_len_interpolation_factor=model_config.seq_len_interpolation_factor,
+            pre_process=pre_process,
+            post_process=post_process,
+            pg_collection=pg_collection,
+            vp_stage=vp_stage,
+        )
 
 
 __all__ = [

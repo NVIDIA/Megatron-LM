@@ -1133,7 +1133,7 @@ class TestQwen35BuilderConfig:
         original_pattern = config.hybrid_layer_pattern
         builder = config.get_builder_cls()(config)
         constructor = Mock()
-        monkeypatch.setattr("megatron.training.models.hybrid.HybridModel", constructor)
+        monkeypatch.setattr("megatron.bridge.models.hybrid.hybrid_builder.HybridModel", constructor)
         monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
         group = Mock()
         group.size.return_value = 2
