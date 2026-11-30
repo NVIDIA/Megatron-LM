@@ -198,7 +198,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Packed SelfAttention dispatch through RoPE and TE attention is replayed with runtime "
         "CP1/CP2/CP4, including input/parameter gradients and CP-state restoration, in "
         "test_runtime_cp_attention.py. The dynamic-inference flash_decode_and_prefill "
-        "dispatch (FA2 prefill/decode) is replayed there with a config-driven softmax_scale.",
+        "dispatch (FA2 prefill/decode) is replayed there with a config-driven softmax_scale. "
+        "A shared-prefix pack is replayed there at CP1 and CP2 under torch deterministic "
+        "algorithms: the backward of its key/value gather is an index_add over repeated rows.",
     ),
     KernelEntry(
         name="fused_vocab_parallel_cross_entropy",
@@ -993,7 +995,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/models/common/embeddings/rope_utils.py",),
         tests=(K + "test_te_wrappers.py", R + 'test_mla_replay.py', R + 'test_indexer_replay.py'),
         kind="dispatch",
-        notes="apply_rotary_pos_emb selects TE fused RoPE (replayed in test_te_wrappers.py), "
+        notes="apply_rotary_pos_emb selects TE fused RoPE (replayed in test_te_wrappers.py, also "
+        "with the start positions of a shared-prefix pack), "
         "flash-attn apply_rotary_emb (not in the CI container) or the unfused torch path.",
     ),
     KernelEntry(

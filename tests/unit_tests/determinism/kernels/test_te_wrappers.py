@@ -1187,18 +1187,20 @@ class TestTEWrappers:
 # --- fused RoPE --------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("layout", ["sbhd", "thd", "thd_per_token"])
+@pytest.mark.parametrize("layout", ["sbhd", "thd", "thd_per_token", "thd_start_positions"])
 @pytest.mark.parametrize("rotary_interleaved", [False, True])
 def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
     from megatron.core.models.common.embeddings import rope_utils
     from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 
-    kernel_name = (
-        "fused_apply_rotary_pos_emb_thd" if layout == "thd" else "fused_apply_rotary_pos_emb"
-    )
+    # One table row per position of a sequence, read by the thd kernel.
+    shared_table = layout in ("thd", "thd_start_positions")
+    kernel_name = "fused_apply_rotary_pos_emb_thd" if shared_table else "fused_apply_rotary_pos_emb"
     kernel = getattr(rope_utils, kernel_name)
     if kernel is None:
         pytest.skip("TE fused RoPE unavailable")
+    if layout == "thd_start_positions" and not is_te_min_version("2.10.0"):
+        pytest.skip("fused thd RoPE takes start positions from Transformer Engine 2.10")
     calls = []
 
     def checked_kernel(t, *args, **kwargs):
@@ -1212,7 +1214,7 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         config = _config(apply_rope_fusion=True, rotary_interleaved=rotary_interleaved)
         s, b, h, d = 4096, 2, 32, 128
         max_seqlen = None if layout == "sbhd" else 2048
-        freq_rows = max_seqlen if layout == "thd" else s
+        freq_rows = max_seqlen if shared_table else s
         freqs = RotaryEmbedding(
             kv_channels=d, rotary_percent=1.0, rotary_interleaved=rotary_interleaved
         )(freq_rows)
@@ -1222,10 +1224,22 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         else:
             t = torch.randn(s, h, d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
             cu_seqlens = torch.tensor([0, 1000, 1500, 2048, 4096], dtype=torch.int32, device="cuda")
+        # The second and third sequences continue shared prefixes of 500 and 1500 tokens; the
+        # third ends on the last row of the table.
+        start_positions = (
+            torch.tensor([0, 500, 1500, 0], dtype=torch.int32, device="cuda")
+            if layout == "thd_start_positions"
+            else None
+        )
 
-        def fn(t):
+        def fn(t, start_positions=start_positions):
             return rope_utils.apply_rotary_pos_emb(
-                t, freqs, config, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+                t,
+                freqs,
+                config,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                start_positions=start_positions,
             )
 
         outputs, gradients = assert_replays_bit_exact(
@@ -1240,6 +1254,9 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         assert calls == [expected_shape] * 3
         assert outputs["out"].shape == t.shape
         assert gradients["in[0]"].shape == t.shape
+        if start_positions is not None:
+            # The start positions must reach the kernel: without them the rotation differs.
+            assert not bytes_equal(outputs["out"], fn(t, start_positions=None))
     finally:
         Utils.destroy_model_parallel()
 

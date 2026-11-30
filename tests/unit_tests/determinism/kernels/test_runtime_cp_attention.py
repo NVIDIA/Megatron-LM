@@ -6,7 +6,8 @@ Comparisons are bit-exact for repeated execution at the *same* CP size, includin
 intervening microbatches with other CP sizes. Different reduction topologies are not
 required to produce identical bits. The real RoPE, TE attention, and projection kernels
 run here; no compute kernel is mocked. Offload replays also compare against resident
-execution across warmup and steady state for supported Q/K input layouts.
+execution across warmup and steady state for supported Q/K input layouts. A shared-prefix
+pack is replayed at CP1 and CP2.
 """
 
 from contextlib import contextmanager
@@ -20,6 +21,7 @@ from tests.unit_tests.determinism.kernels.harness import (
     assert_module_replays_bit_exact,
     assert_replays_bit_exact,
     bytes_equal,
+    deterministic_algorithms,
     seeded,
 )
 
@@ -323,6 +325,130 @@ def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypa
                     )
                     _assert_same_replay(result, recovered)
                     assert_restored()
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Transformer Engine")
+@pytest.mark.parametrize("cp_size,fused_rope", [(1, False), (1, True), (2, True)])
+def test_shared_prefix_attention_replays(cp_size, fused_rope, monkeypatch):
+    """Replay a shared-prefix pack: rotary start positions, the gathered bottom-right causal
+    call and, at CP2, the head exchange around it.
+
+    Twelve and eight dependent segments read the keys and values of their prefix heads, so the
+    backward of the gather adds up to 13 gradients into each reused row. torch orders that sum
+    only under its deterministic algorithms, which ``--deterministic-mode`` enables.
+    """
+    from megatron.core.extensions.transformer_engine import HAVE_TE
+
+    if not HAVE_TE:
+        pytest.skip("requires Transformer Engine")
+
+    from transformer_engine.pytorch.attention.dot_product_attention import (
+        dot_product_attention as te_dpa,
+    )
+
+    from megatron.core.extensions.transformer_engine import TEDotProductAttention
+    from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+    from megatron.core.models.gpt.gpt_layer_specs import (
+        get_gpt_layer_with_transformer_engine_submodules,
+    )
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.attention import SelfAttention
+    from megatron.core.transformer.enums import AttnMaskType
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.core.utils import is_te_min_version
+    from tests.unit_tests.test_utilities import Utils
+
+    if not is_te_min_version("2.15.0"):
+        pytest.skip("the gathered attention call requires Transformer Engine >= 2.15")
+    if Utils.world_size % cp_size:
+        pytest.skip(f"CP{cp_size} requires a world size divisible by {cp_size}")
+
+    Utils.initialize_model_parallel(context_parallel_size=cp_size)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        seeded()
+        monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+        monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+        monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
+        monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
+        # TE caches backend selection; a preceding test may have chosen another backend.
+        monkeypatch.setattr(
+            te_dpa, "_attention_backends", dict(te_dpa._attention_backends, attention_params=None)
+        )
+        monkeypatch.setattr(TEDotProductAttention, "cp_stream", None)
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=512,
+            num_attention_heads=4,
+            num_query_groups=2,
+            kv_channels=128,
+            context_parallel_size=cp_size,
+            cp_comm_type="p2p",
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            add_bias_linear=False,
+            apply_rope_fusion=fused_rope,
+            deterministic_mode=True,
+        )
+        module = SelfAttention(
+            config,
+            get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
+            layer_number=1,
+            attn_mask_type=AttnMaskType.causal,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp']),
+        ).cuda()
+        cp_group = module.pg_collection.cp
+
+        # (head tokens, tokens a dependent reuses, dependents); a dependent stores 128 tokens.
+        # Every length is divisible by 2 * CP2.
+        lengths, seq_prefix, seq_prefix_len = [], [], []
+        for head, reused, dependents in ((1024, 896, 12), (512, 384, 8)):
+            seq_prefix += [-1] + [len(lengths)] * dependents
+            seq_prefix_len += [0] + [reused] * dependents
+            lengths += [head] + [128] * dependents
+        # The rotary table ends at the last position a segment reaches.
+        max_seqlen = max(start + length for start, length in zip(seq_prefix_len, lengths))
+        cu_seqlens = torch.tensor([0] + lengths, device="cuda").cumsum(0).int()
+        packed = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_kv=cu_seqlens,
+            cu_seqlens_q_padded=cu_seqlens,
+            cu_seqlens_kv_padded=cu_seqlens,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_kv=max_seqlen,
+            seq_prefix=torch.tensor(seq_prefix, device="cuda", dtype=torch.int32),
+            seq_prefix_len=torch.tensor(seq_prefix_len, device="cuda", dtype=torch.int32),
+            seq_prefix_halo=1,
+        )
+        hidden = torch.randn(
+            sum(lengths), 1, config.hidden_size, device="cuda", dtype=torch.bfloat16
+        )
+        inputs = dict(
+            hidden_states=_zigzag_shard(hidden, lengths, cp_size, cp_group.rank()).requires_grad_(),
+            attention_mask=None,
+            rotary_pos_emb=RotaryEmbedding(
+                kv_channels=config.kv_channels, rotary_percent=1.0, cp_group=cp_group
+            )(max_seqlen, packed_seq=True),
+            packed_seq_params=packed,
+        )
+        with deterministic_algorithms(True):
+            result = assert_module_replays_bit_exact(
+                module,
+                inputs,
+                replays=3,
+                contention=True,
+                what=f"shared-prefix attention CP{cp_size}, fused RoPE {fused_rope}",
+            )
+        assert "in.hidden_states" in result[1]
+        assert any("linear_qkv" in name for name in result[1])
+        for tensors in result:
+            assert all(torch.isfinite(t).all() for t in tensors.values())
     finally:
         Utils.destroy_model_parallel()
 
