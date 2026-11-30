@@ -69,7 +69,18 @@ The producer is the code that builds the pack.
 
 `get_shared_prefix_plan(packed_seq_params)` derives the plan on the host and checks the
 fields. An inconsistent pack raises `ValueError`. The plan is cached on the pack in
-`seq_prefix_cache`. `dataclasses.replace` drops the cached plan. `copy.copy` keeps it.
+`seq_prefix_cache`. It is derived and checked again when `cu_seqlens_q`,
+`cu_seqlens_q_padded`, `seq_prefix` or `seq_prefix_len` was written in place or set to
+another tensor, and when `seq_prefix_halo` or `total_tokens` changed. A copy of the pack
+derives its own plan: `dataclasses.replace`, `copy.copy`, `copy.deepcopy` and a pickle do not
+carry the cached plan.
+
+An in-place write is seen through the version counter of the tensor. A write that leaves this
+counter unchanged is not seen: a write through `tensor.data`, through a NumPy or DLPack view,
+or through another tensor that shares the storage without being a view. Build a new pack
+after such a write. A tensor created in inference mode has no version counter, so the plan of
+its pack is derived on every call. A plan derived in inference mode holds inference tensors,
+which a backward cannot save. It is derived again outside inference mode.
 
 | Plan field | Content |
 | --- | --- |

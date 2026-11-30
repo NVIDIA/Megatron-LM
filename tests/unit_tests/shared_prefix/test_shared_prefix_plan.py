@@ -7,6 +7,7 @@ These tests run on the CPU.
 
 import copy
 import dataclasses
+import pickle
 from types import SimpleNamespace
 
 import pytest
@@ -106,6 +107,161 @@ def test_plan_geometry():
     # A copy with other fields derives its own plan.
     shorter_head = dataclasses.replace(pack, seq_prefix_len=torch.tensor([0, 0, 5, 0, 4, 6]))
     assert get_shared_prefix_plan(shorter_head).cu_seqlens_kv.tolist() == [0, 10, 17, 27, 34, 44]
+
+
+def _geometry(plan) -> list:
+    """The rows, boundaries, positions and sizes of a plan, as plain values."""
+    fields = (
+        plan.q_index,
+        plan.kv_index,
+        plan.cu_seqlens_q,
+        plan.cu_seqlens_kv,
+        plan.start_positions,
+        plan.max_seqlen_q,
+        plan.max_seqlen_kv,
+        plan.num_rows,
+        plan.num_positions,
+    )
+    return [value.tolist() if torch.is_tensor(value) else value for value in fields]
+
+
+def test_plan_follows_seq_prefix_written_in_place():
+    """A dependent segment that an in-place write moves from segment 0 to segment 1, after the
+    plan was derived, reads the rows of segment 1."""
+    pack = _pack(prefix_len={2: 4})
+    earlier = get_shared_prefix_plan(pack)
+    # The keys of segment 2 follow the 10 rows of segment 0 and the 7 rows of segment 1.
+    assert earlier.kv_index.tolist()[17:21] == _rows((0, 4))
+    pack.seq_prefix[2] = 1
+    plan = get_shared_prefix_plan(pack)
+    assert plan.kv_index.tolist()[17:21] == _rows((12, 16))
+    # Derived once for the changed pack.
+    assert get_shared_prefix_plan(pack) is plan
+    # The earlier plan is not written to: the graph of an earlier forward can hold its rows.
+    assert earlier.kv_index.tolist()[17:21] == _rows((0, 4))
+
+
+def _shorter_head(pack):
+    # Through a view: segment 2 continues 5 tokens instead of 6.
+    pack.seq_prefix_len[2:3].fill_(5)
+
+
+def _fewer_tokens(pack):
+    # Segment 2 stores 4 tokens instead of 5.
+    pack.cu_seqlens_q[3:] -= 1
+
+
+def _moved_slot(pack):
+    # The slot of segment 2 starts one row earlier, on the pad row of segment 1.
+    pack.cu_seqlens_q_padded[2] -= 1
+
+
+def _another_tensor(pack):
+    # The field is set to another tensor: segment 4 continues segment 0 instead of segment 1.
+    pack.seq_prefix = torch.tensor([-1, -1, 0, -1, 0, 0], dtype=torch.int32)
+
+
+@pytest.mark.parametrize(
+    "change, changes",
+    [
+        (_shorter_head, dict(prefix_len={2: 5})),
+        (_fewer_tokens, dict(real={2: 4})),
+        (_moved_slot, dict(slots={1: 7, 2: 9})),
+        (_another_tensor, dict(prefix={4: 0})),
+    ],
+    ids=["seq_prefix_len", "cu_seqlens_q", "cu_seqlens_q_padded", "seq_prefix_set_again"],
+)
+def test_plan_follows_a_changed_pack(change, changes):
+    """A pack that changes after its plan was derived gets the plan of a new pack with its
+    fields: after an in-place write to each layout tensor and after a field is set again."""
+    pack = _pack()
+    earlier = get_shared_prefix_plan(pack)
+    change(pack)
+    plan = get_shared_prefix_plan(pack)
+    assert _geometry(plan) == _geometry(get_shared_prefix_plan(_pack(**changes)))
+    assert _geometry(plan) != _geometry(earlier)
+    assert get_shared_prefix_plan(pack) is plan
+
+
+@pytest.mark.parametrize(
+    "field, value, message",
+    [
+        (
+            "seq_prefix",
+            torch.tensor([-1, -1, 0, -1, 1, 2], dtype=torch.int32),
+            "segment 5 must continue an independent segment, not 2",
+        ),
+        ("seq_prefix_halo", 5, "leave 5 halo tokens after it"),
+        ("total_tokens", 18, "tokens of all context-parallel ranks"),
+    ],
+    ids=["seq_prefix", "seq_prefix_halo", "total_tokens"],
+)
+def test_plan_checks_a_changed_pack(field, value, message):
+    """A change that makes the pack inconsistent is refused, as a new pack with it is."""
+    pack = _pack()
+    get_shared_prefix_plan(pack)
+    setattr(pack, field, value)
+    with pytest.raises(ValueError, match=message):
+        get_shared_prefix_plan(pack)
+
+
+def test_plan_is_derived_for_the_device_asked():
+    """One pack that is read for two devices gets a plan on each."""
+    pack = _pack()
+    assert get_shared_prefix_plan(pack).q_index.device.type == "cpu"
+    assert get_shared_prefix_plan(pack, device="meta").q_index.device.type == "meta"
+    assert get_shared_prefix_plan(pack).q_index.device.type == "cpu"
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [copy.copy, copy.deepcopy, lambda pack: pickle.loads(pickle.dumps(pack))],
+    ids=["copy", "deepcopy", "pickle"],
+)
+def test_copy_of_a_pack_derives_its_own_plan(duplicate):
+    """A copy does not carry the cached plan of its source, which is out of date here."""
+    pack = _pack(prefix_len={2: 4})
+    get_shared_prefix_plan(pack)
+    pack.seq_prefix[2] = 1
+    copied = duplicate(pack)
+    carried = copied.seq_prefix_cache
+    plan = get_shared_prefix_plan(copied)
+    assert plan.kv_index.tolist()[17:21] == _rows((12, 16))
+    assert carried is None
+    assert get_shared_prefix_plan(copied) is plan
+
+
+def test_plan_of_inference_tensors_follows_a_changed_pack():
+    """A tensor created in inference mode has no version counter: the plan is derived per call."""
+    with torch.inference_mode():
+        pack = _pack(prefix_len={2: 4})
+        get_shared_prefix_plan(pack)
+        pack.seq_prefix[2] = 1
+        plan = get_shared_prefix_plan(pack)
+    assert plan.kv_index.tolist()[17:21] == _rows((12, 16))
+
+
+def test_plan_of_a_field_that_is_not_a_tensor_follows_a_changed_pack():
+    """A field without a version counter, a NumPy array here: the plan is derived per call."""
+    pack = _pack(prefix_len={2: 4})
+    pack.seq_prefix = pack.seq_prefix.numpy()
+    assert get_shared_prefix_plan(pack).kv_index.tolist()[17:21] == _rows((0, 4))
+    pack.seq_prefix[2] = 1
+    assert get_shared_prefix_plan(pack).kv_index.tolist()[17:21] == _rows((12, 16))
+
+
+def test_plan_derived_in_inference_mode_is_not_reused_outside_it():
+    """A plan derived in inference mode holds inference tensors. A backward cannot save them."""
+    pack = _pack()
+    with torch.inference_mode():
+        inside = get_shared_prefix_plan(pack)
+        assert get_shared_prefix_plan(pack) is inside
+    plan = get_shared_prefix_plan(pack)
+    keys = torch.ones(36, requires_grad=True)
+    keys.index_select(0, plan.kv_index).sum().backward()
+    # Segment 0 and its two dependents read rows 0 to 5.
+    assert keys.grad[:6].tolist() == [3.0] * 6
+    assert get_shared_prefix_plan(pack) is plan
 
 
 @pytest.mark.parametrize(
