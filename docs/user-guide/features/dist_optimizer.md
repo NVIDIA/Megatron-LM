@@ -59,3 +59,37 @@ The following figures show the sharding scheme and the main steps of the paramet
 - Call all-gather on each DP rank.
 - The parameter buffer now contains all 16 updated `bf16` model parameter elements. Parameters in PyTorch modules already point to the correct views in this buffer, so forward passes can start after the all-gather completes.
 - At this point, you can zero the gradient buffer for the next iteration.
+
+## Layer-Wise Distributed Optimizer
+
+Muon updates each weight matrix as a whole. With `--optimizer muon --use-distributed-optimizer`, one data-parallel rank updates each Muon-managed matrix and the layer-wise distributed optimizer gathers it to the other ranks. A sibling distributed optimizer shards the remaining parameters (embeddings, output layer, biases, norms) as described above.
+
+`--layer-wise-param-layout` selects the memory layout of the Muon-managed matrices.
+
+| Layout | Buffers | Gradient communication | Parameter gather |
+| --- | --- | --- | --- |
+| `padded` (default) | Equal-size shards with padding so each matrix fits in one shard | Reduce-scatter | Fixed-size all-gather |
+| `compact` | Whole matrices assigned to owners without shard padding | All-reduce (twice the gradient traffic) | Variable-size all-gather of the owners' matrices |
+
+Muon chunked optimizer-state offload requires the compact layout.
+
+Both layouts store the same optimizer state, so a `torch_dist` checkpoint saved with one layout loads with the other. Parameters managed by the sibling distributed optimizer use reduce-scatter in both cases. The layer-wise optimizer supports `--ckpt-format torch_dist` only.
+
+For Muon-managed matrices, both layouts support plain MXFP8 parameter gather. The padded layout stages BF16 values from the FP32 masters through the gradient buffer for its fixed-size all-gather. The compact layout also supports blockwise FP8. Every rank requantizes the gathered BF16 values. Both layouts reject per-tensor FP8 and NVFP4 parameter gather because the scaling metadata would otherwise be stale on non-owner ranks.
+
+### Migrating from the boolean layout flags
+
+`--layer-wise-param-layout` replaces the boolean `--use-layer-wise-param-layout` and `--no-use-layer-wise-param-layout` flags.
+
+- Runs on the compact layout pass `--layer-wise-param-layout compact`. Compact was the dev default from July 2026 until this change, and `--no-use-layer-wise-param-layout` selected it starting in October 2026.
+- Runs on the padded layout, the default in June 2026 and selected by `--use-layer-wise-param-layout` since July 2026, get it from the new default, `padded`.
+
+The `torch_dist` checkpoints of both layouts load, optimizer state included.
+
+### Checkpoints of the removed legacy layout
+
+The legacy layout kept the Adam-managed parameters inside the layer-wise optimizer. It was the only layout before the layer-wise optimizer gained its sibling distributed optimizer in June 2026, and `--no-use-layer-wise-param-layout` selected it until July 2026. Its checkpoints store their optimizer state in a format that the current layouts do not read. Loading the optimizer state of such a checkpoint fails with a `KeyError` naming a `chained_*.optimizer.distributed.*` key.
+
+- To start a new run from such a checkpoint, such as fine-tuning, load only the model weights with `--no-load-optim`. The optimizer state starts fresh.
+- To resume an interrupted run, keep using the Megatron-LM version that wrote the checkpoint.
+- To carry the optimizer state over, convert the checkpoint yourself: the Muon state uses the same keys in every layout, and only the state of the Adam-managed parameters differs. Otherwise, open an issue describing the use case.

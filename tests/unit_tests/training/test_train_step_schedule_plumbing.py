@@ -10,6 +10,8 @@ from unittest import mock
 import pytest
 
 from megatron.core.enums import ModelType
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.optimizer_config import OptimizerConfig
 from megatron.training import training as training_mod
 from megatron.training.models import ModelConfig
 from megatron.training.state import TrainState
@@ -159,6 +161,13 @@ def test_train_step_drives_chunked_optimizer_state_offload_lifecycle():
         empty_unused_memory_level=0,
     )
     optimizer = FakeOptimizer()
+    # The delayed master offload follows the DistributedOptimizer whose MXFP8 parameter
+    # buffer reuses the gradient buffer with an overlapped gather.
+    distopt_child = DistributedOptimizer.__new__(DistributedOptimizer)
+    distopt_child.ddp_config = SimpleNamespace(
+        reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True
+    )
+    optimizer.chained_optimizers = [distopt_child]
     model = [
         SimpleNamespace(
             force_all_reduce=False,
@@ -552,16 +561,21 @@ def test_train_step_wraps_sequence_packing_after_rerun_check():
     assert result[8:] == (3, 12.0, 34.0, None, 3)
 
 
+@pytest.mark.parametrize("layer_wise", [True, False])
+@pytest.mark.parametrize("wrap_with_ddp", [True, False])
 @pytest.mark.parametrize(
     ("dsa_indexer_loss_coeff", "expect_tracker_init"), [(0.1, True), (None, False)]
 )
-@pytest.mark.parametrize("ddp_layout", [False, True])
 def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
-    dsa_indexer_loss_coeff, expect_tracker_init, ddp_layout
+    dsa_indexer_loss_coeff, expect_tracker_init, layer_wise, wrap_with_ddp
 ):
-    """The config-container path must preserve Muon's layer-wise DDP routing flag."""
+    """The config-container path must preserve Muon's layer-wise DDP routing flag.
+
+    Only LayerWise wrapping receives the layout keyword. Other optimizers can use
+    builders written against the earlier ``build_distributed_models`` signature.
+    """
     args = SimpleNamespace(
-        skip_train=True,
+        skip_train=not wrap_with_ddp,
         freeze_all_layers=False,
         freeze_base_model_for_mtp=False,
         perform_rl_step=False,
@@ -577,6 +591,7 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
         fp16=False,
         ckpt_convert_format=None,
         dsa_indexer_loss_coeff=dsa_indexer_loss_coeff,
+        dump_param_to_param_group_map=None,
     )
     builder = mock.Mock()
     wrapped_model = mock.Mock()
@@ -588,21 +603,26 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
     model_config = mock.Mock(spec=ModelConfig)
     model_config.get_builder_cls.return_value = builder_cls
     model_config.transformer = mock.Mock(
-        freeze_base_model_for_mtp=False, gtp_weight_remat_size=1, expert_gtp_weight_remat_size=1
+        freeze_base_model_for_mtp=False,
+        gtp_weight_remat_size=1,
+        expert_gtp_weight_remat_size=1,
+        use_mup=False,
     )
     cfg = SimpleNamespace(
         model=model_config,
         profiling=mock.Mock(),
-        ddp=SimpleNamespace(use_layer_wise_param_layout=ddp_layout, use_megatron_fsdp=False),
-        optimizer=SimpleNamespace(
-            overlap_param_gather_with_optimizer_step=False,
-            use_layer_wise_distributed_optimizer=True,
-            use_layer_wise_param_layout=False,
+        ddp=SimpleNamespace(use_megatron_fsdp=False),
+        optimizer=OptimizerConfig(
+            optimizer="muon" if layer_wise else "adam",
+            use_layer_wise_distributed_optimizer=layer_wise,
+            layer_wise_param_layout="compact" if layer_wise else "padded",
         ),
-        dist=SimpleNamespace(use_megatron_fsdp=False, use_torch_fsdp2=False),
+        dist=SimpleNamespace(
+            use_megatron_fsdp=False, use_torch_fsdp2=False, use_gloo_process_groups=True
+        ),
         rng=SimpleNamespace(data_parallel_random_init=False),
         rl=SimpleNamespace(perform_rl_step=False),
-        validation=SimpleNamespace(skip_train=True),
+        validation=SimpleNamespace(skip_train=not wrap_with_ddp),
         train=SimpleNamespace(micro_batch_size=1),
         # setup_model_and_optimizer reads the load policy from the checkpoint section (#8558).
         checkpoint=SimpleNamespace(
@@ -615,7 +635,10 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
 
     with (
         mock.patch.object(training_mod, "get_args", return_value=args),
-        mock.patch("megatron.post_training.checkpointing.get_args", return_value=args),
+        mock.patch.object(training_mod, "has_nvidia_modelopt", False),
+        mock.patch.object(training_mod, "get_megatron_optimizer") as make_optimizer,
+        mock.patch.object(training_mod, "get_optimizer_param_scheduler") as make_scheduler,
+        mock.patch.object(training_mod, "report_memory"),
         mock.patch.object(training_mod, "get_timers", return_value=mock.Mock()),
         mock.patch.object(training_mod, "get_one_logger", return_value=None),
         mock.patch.object(training_mod, "get_train_state", return_value=TrainState()),
@@ -631,8 +654,8 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
         )
 
     assert model == [wrapped_model]
-    assert optimizer is None
-    assert scheduler is None
+    assert optimizer is (make_optimizer.return_value if wrap_with_ddp else None)
+    assert scheduler is (make_scheduler.return_value if wrap_with_ddp else None)
     if expect_tracker_init:
         initialize_tracker.assert_called_once_with([unwrapped_model], pg_collection)
     else:
@@ -644,61 +667,11 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
         overlap_param_gather_with_optimizer_step=False,
         use_megatron_fsdp=False,
         use_torch_fsdp2=False,
-        wrap_with_ddp=False,
+        wrap_with_ddp=wrap_with_ddp,
         data_parallel_random_init=False,
-        use_layer_wise_distributed_optimizer=True,
+        use_layer_wise_distributed_optimizer=layer_wise,
+        **({"layer_wise_param_layout": "compact"} if layer_wise and wrap_with_ddp else {}),
     )
-
-
-def test_layerwise_wrapper_uses_ddp_config_as_single_layout_source():
-    """Compact and padded LayerWise layouts must both run through layout computation."""
-
-    class FakeDDP:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    param = SimpleNamespace(requires_grad=True)
-    chunk = SimpleNamespace(parameters=lambda: [param])
-    layout = object()
-    dp_cp_group = object()
-    expert_dp_group = object()
-    pg_collection = SimpleNamespace(dp_cp=dp_cp_group, expt_dp=expert_dp_group)
-    ddp_config = SimpleNamespace(
-        bucket_size=17, use_distributed_optimizer=False, use_layer_wise_param_layout=False
-    )
-
-    # The layout choice lives on ddp_config. A second wrapper argument can disagree with
-    # it and caused the compact (False) path to skip layout/tag setup during the sync.
-    assert (
-        "use_layer_wise_param_layout"
-        not in inspect.signature(training_mod.wrap_model_chunks_with_ddp).parameters
-    )
-
-    with (
-        mock.patch.object(training_mod, "DDP", FakeDDP),
-        mock.patch.object(training_mod, "get_pg_size", return_value=8),
-        mock.patch.object(training_mod, "tag_params_for_buffer_routing") as tag_params,
-        mock.patch.object(
-            training_mod.LayerWiseDistributedOptimizer,
-            "compute_full_param_layout",
-            return_value=layout,
-        ) as compute_layout,
-    ):
-        wrapped = training_mod.wrap_model_chunks_with_ddp(
-            [chunk],
-            config=object(),
-            ddp_config=ddp_config,
-            use_layer_wise_distributed_optimizer=True,
-            DP=FakeDDP,
-            pg_collection=pg_collection,
-        )
-
-    assert ddp_config.use_distributed_optimizer is True
-    tag_params.assert_called_once_with([chunk])
-    compute_layout.assert_called_once_with(
-        [param], 17, 8, ddp_config, expert_data_parallel_world_size=8
-    )
-    assert wrapped[0].kwargs["full_param_layout"] is layout
 
 
 def test_dynamic_cp_cuda_graph_upper_bound_uses_dp_cp_and_sp_padding():
