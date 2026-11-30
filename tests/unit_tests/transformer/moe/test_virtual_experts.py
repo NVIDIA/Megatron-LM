@@ -57,7 +57,7 @@ from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.moe_logging import destroy_moe_metrics_tracker
 from megatron.core.transformer.moe.ops import virtual_expert_triton as vt
 from megatron.core.transformer.moe.router import TopKRouter
-from megatron.core.transformer.moe.token_dispatcher import _VirtualExpertHybridEPManager
+from megatron.core.transformer.moe.token_dispatcher import _HybridEPManager
 from megatron.core.transformer.moe.virtual_expert_load_balancer import VirtualExpertLoadBalancer
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.initialize import _set_random_seed
@@ -630,13 +630,24 @@ def test_virtual_expert_hybrid_training_parity(monkeypatch, egtp_size):
 
 
 @requires_hybridep
-@pytest.mark.parametrize("use_op_fuser", [True, False], ids=["op-fuser", "grouped-tensor"])
-def test_bf16_virtual_expert_routing_parity(monkeypatch, use_op_fuser):
+@pytest.mark.parametrize(
+    "backend,use_op_fuser",
+    [
+        ("hybridep", True),
+        ("hybridep", False),
+        ("ncclep", True),
+        ("ncclep", False),
+    ],
+    ids=["op-fuser", "grouped-tensor", "ncclep", "ncclep-eager"],
+)
+def test_bf16_virtual_expert_routing_parity(monkeypatch, backend, use_op_fuser):
     """Moving routes preserves outputs/input/probability gradients; wgrad sums may round."""
     from megatron.core.fusions import fused_weighted_squared_relu as srelu
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
     from megatron.core.transformer.spec_utils import get_submodules
 
+    if backend == "ncclep" and not fused_a2a.HAVE_TE_EP:
+        pytest.skip("requires NCCL EP")
     # Compare routing with the same probability-gradient reduction strategy in both runs,
     # even when virtual experts change the number of rows processed on a rank.
     monkeypatch.setattr(
@@ -688,6 +699,7 @@ def test_bf16_virtual_expert_routing_parity(monkeypatch, use_op_fuser):
             moe_router_load_balancing_type='none',
             moe_aux_loss_coeff=0,
             moe_virtual_expert_load_balance=virtual,
+            moe_flex_dispatcher_backend=backend if virtual else "hybridep",
             activation_func=squared_relu,
             gated_linear_unit=False,
             use_transformer_engine_op_fuser=use_op_fuser,
@@ -758,7 +770,7 @@ def test_bf16_virtual_expert_routing_parity(monkeypatch, use_op_fuser):
                 x.requires_grad_()
                 y, bias = layer(x)
                 assert bias is None
-                if virtual:
+                if virtual and backend == "hybridep":
                     assert manager._alignment == moe_utils.get_align_size_for_quantization(config)
                     assert manager.pad_multiple == manager._alignment
                     assert manager.tokens_per_expert.sum() <= manager.rank_capacity
@@ -1155,9 +1167,7 @@ def test_virtual_expert_manager_rejects_mismatched_topk():
     try:
         config = _virtual_expert_hybridep_config(moe_router_topk=1, moe_router_pre_softmax=True)
         with pytest.raises(ValueError, match="topk=2"):
-            _VirtualExpertHybridEPManager(
-                ps.get_expert_model_parallel_group(), 1, 2, config, router_topk=2
-            )
+            _HybridEPManager(ps.get_expert_model_parallel_group(), 1, 2, config, router_topk=2)
     finally:
         Utils.destroy_model_parallel()
 
@@ -1275,11 +1285,11 @@ def test_virtual_expert_upstream_router_formats(monkeypatch, mode, compact_suppo
                 assert ids.dtype == torch.int64
                 # Exercise the actual dispatcher adapter without allocating transport
                 # storage; the CPU oracle below checks its IDs, weights and gradients.
-                manager = object.__new__(_VirtualExpertHybridEPManager)
+                manager = object.__new__(_HybridEPManager)
                 manager.router_topk = config.moe_router_topk
                 planned = []
                 monkeypatch.setattr(manager, "plan_dispatch", planned.append)
-                manager.setup_metadata(ids, probs)
+                manager.plan_metadata(ids, probs)
                 (ids,) = planned
                 probs = manager.token_probs
             else:
@@ -1308,7 +1318,7 @@ def test_virtual_expert_upstream_router_formats(monkeypatch, mode, compact_suppo
                 # gradients. Quantile beta accumulation is checked separately below.
                 def route(logits):
                     scores, indices = router.routing(logits, **routing_kwargs)
-                    manager.setup_metadata(indices, scores)
+                    manager.plan_metadata(indices, scores)
                     return manager.token_probs, indices
 
                 router.eval()

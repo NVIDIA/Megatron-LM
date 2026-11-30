@@ -1034,7 +1034,45 @@ class _DispatchManager(ABC):
         return output
 
 
-class _HybridEPManager(_DispatchManager):
+class _VirtualExpertManager(VirtualExpertLoadBalancer, _DispatchManager):
+    """Size the transport for runtime experts and plan compact routes when MoonEP is enabled."""
+
+    moon_enabled = False
+
+    def __init__(self, group, num_local_experts, num_experts, config, router_topk=None):
+        self.moon_enabled = config.moe_virtual_expert_load_balance
+        self.group = group
+        self.config = config
+        self.router_topk = config.moe_router_topk if router_topk is None else router_topk
+        if self.moon_enabled:
+            self.initialize_virtual_expert_load_balancer(
+                group=group,
+                num_local_experts=num_local_experts,
+                num_experts=num_experts,
+                config=config,
+                router_topk=self.router_topk,
+            )
+            num_local_experts = self.num_runtime_experts
+            num_experts = self.ep_size * num_local_experts
+        self.num_local_experts = num_local_experts
+        self.num_experts = num_experts
+
+    def plan_metadata(self, routing_map, probs, padding_mask=None):
+        if (
+            routing_map.dtype not in (torch.int16, torch.int32, torch.int64)
+            or routing_map.ndim != 2
+            or routing_map.shape[1] != self.router_topk
+            or probs.shape != routing_map.shape
+        ):
+            raise ValueError("MoonEP requires expert IDs and probabilities shaped [tokens, topk].")
+        top_indices = routing_map.long()
+        if padding_mask is not None:
+            probs = probs.masked_fill(padding_mask.transpose(0, 1).reshape(-1, 1), 0)
+        self.token_probs = probs
+        self.plan_dispatch(top_indices)
+
+
+class _HybridEPManager(_VirtualExpertManager):
     """
     A manager class to handle fused all-to-all communication processes for MoE models using
     HybridEP backend. See https://github.com/deepseek-ai/DeepEP/tree/hybrid-ep for more details.
@@ -1068,11 +1106,7 @@ class _HybridEPManager(_DispatchManager):
             config (TransformerConfig): The configuration for the transformer model.
             router_topk (int, optional): The top-k width after expert-TP expansion.
         """
-        self.group = group
-        self.num_local_experts = num_local_experts
-        self.num_experts = num_experts
-        self.config = config
-        self.router_topk = router_topk if router_topk is not None else config.moe_router_topk
+        super().__init__(group, num_local_experts, num_experts, config, router_topk)
         self.permute_fusion = config.moe_permute_fusion
         self.capacity_factor = config.moe_expert_capacity_factor
         # Drop and pad the input to capacity.
@@ -1089,6 +1123,8 @@ class _HybridEPManager(_DispatchManager):
             and self.config.moe_hybridep_routing_map_mode == "indices"
             and not self.drop_and_pad
         )
+        if self.moon_enabled and not self.dense_routing_supported:
+            raise ValueError("MoonEP requires HybridEP dense top-k routing.")
         if self.drop_and_pad:
             assert self.capacity_factor is not None
         self.capacity = None
@@ -1123,6 +1159,11 @@ class _HybridEPManager(_DispatchManager):
         padding_mask: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
     ):
+        if self.moon_enabled:
+            return self.plan_metadata(routing_map, probs, padding_mask)
+        self._setup_transport_metadata(routing_map, probs, padding_mask)
+
+    def _setup_transport_metadata(self, routing_map, probs, padding_mask=None):
         num_tokens = routing_map.shape[0]
         self._original_num_tokens = num_tokens
 
@@ -1245,6 +1286,11 @@ class _HybridEPManager(_DispatchManager):
         *,
         rank_capacity: Optional[int] = None,
     ) -> torch.Tensor:
+        if self.moon_enabled:
+            hidden_states, ids = self.prepare_virtual_expert_dispatch(hidden_states)
+            probs = self.token_probs.new_zeros((ids.size(0), self.num_experts))
+            self._setup_transport_metadata(ids, probs.scatter(1, ids.long(), self.token_probs))
+            rank_capacity = self.rank_capacity
         # HybridEP only supports float32 probs
         if self.token_probs.dtype != torch.float32:
             if self.token_probs.dtype in [torch.bfloat16, torch.float16]:
@@ -1332,6 +1378,8 @@ class _HybridEPManager(_DispatchManager):
             self.num_permuted_tokens = None
         self._original_num_tokens = None
         self._padded_num_tokens = None
+        if self.moon_enabled:
+            self.token_probs = self.routing_map = self.topk_idx = None
         return hidden_states
 
     def get_permuted_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1345,92 +1393,6 @@ class _HybridEPManager(_DispatchManager):
         Get the number of tokens per expert.
         '''
         return self.tokens_per_expert
-
-
-class _VirtualExpertHybridEPManager(VirtualExpertLoadBalancer, _HybridEPManager):
-    """Glue virtual-expert load balancing onto the HybridEP transport."""
-
-    def __init__(self, group, num_local_experts: int, num_experts: int, config, router_topk=None):
-        router_topk = router_topk if router_topk is not None else config.moe_router_topk
-        self.initialize_virtual_expert_load_balancer(
-            group=group,
-            num_local_experts=num_local_experts,
-            router_topk=router_topk,
-            num_experts=num_experts,
-            config=config,
-        )
-        # HybridEP transports to the runtime experts: the natives plus the virtual-expert slots.
-        super().__init__(
-            group=group,
-            num_local_experts=self.num_runtime_experts,
-            num_experts=self.ep_size * self.num_runtime_experts,
-            config=config,
-            router_topk=router_topk,
-        )
-        assert (
-            self.dense_routing_supported
-        ), "Virtual experts require HybridEP's dense top-k routing API for runtime experts."
-
-    def setup_metadata(
-        self,
-        routing_map: torch.Tensor,
-        probs: torch.Tensor,
-        padding_mask: Optional[torch.Tensor] = None,
-        packed_seq_params: Optional[PackedSeqParams] = None,
-    ):
-        """Consume compact router metadata and start the planner and weight push."""
-        if (
-            routing_map.dtype not in (torch.int16, torch.int32, torch.int64)
-            or routing_map.ndim != 2
-            or routing_map.shape[1] != self.router_topk
-            or probs.shape != routing_map.shape
-        ):
-            raise ValueError("MoonEP requires expert IDs and probabilities shaped [tokens, topk].")
-        top_indices = routing_map.long()
-        # ``token_probs`` holds the router's probabilities until dispatch, where the dispatcher's
-        # preprocessing returns them; HybridEP's ``setup_metadata`` then replaces them with the
-        # dense runtime probabilities it transports (a CUDA-graph attribute, so one field).
-        if padding_mask is not None:
-            probs = probs.masked_fill(padding_mask.transpose(0, 1).reshape(-1, 1), 0)
-        self.token_probs = probs
-        self.plan_dispatch(top_indices)
-
-    def dispatch(
-        self,
-        hidden_states: torch.Tensor,
-        async_finish: bool = True,
-        allocate_on_comm_stream: bool = True,
-    ) -> torch.Tensor:
-        hidden_states, runtime_experts = self.prepare_virtual_expert_dispatch(hidden_states)
-        # HybridEP's metadata from the planner's runtime ids and the router's probabilities.
-        # Upstream HybridEP accepts expert IDs with full-width probabilities.
-        runtime_probs = self.token_probs.new_zeros(
-            (runtime_experts.shape[0], self.num_experts)
-        ).scatter(1, runtime_experts.long(), self.token_probs)
-        super().setup_metadata(runtime_experts, runtime_probs)
-
-        return super().dispatch(
-            hidden_states,
-            async_finish=async_finish,
-            allocate_on_comm_stream=allocate_on_comm_stream,
-            # Capacity includes each logical expert's final partial alignment block.
-            rank_capacity=self.rank_capacity,
-        )
-
-    def combine(
-        self,
-        hidden_states: torch.Tensor,
-        async_finish: bool = True,
-        allocate_on_comm_stream: bool = True,
-    ) -> torch.Tensor:
-        hidden_states = self.prepare_virtual_expert_combine(hidden_states)
-        hidden_states = super().combine(
-            hidden_states,
-            async_finish=async_finish,
-            allocate_on_comm_stream=allocate_on_comm_stream,
-        )
-        self.token_probs = self.routing_map = self.topk_idx = None
-        return hidden_states
 
 
 class _DeepepManager(_DispatchManager):
@@ -1806,7 +1768,7 @@ class _DeepepV2Manager(_DeepepManager):
         return hidden_states
 
 
-class _NCCLEPManager(_DispatchManager):
+class _NCCLEPManager(_VirtualExpertManager):
     """A manager class to handle dispatch/combine for MoE models using the NCCL Expert
     Parallelism backend, via TransformerEngine's transformer_engine.pytorch.ep API
     (wrapped in fused_a2a.py).
@@ -1862,11 +1824,7 @@ class _NCCLEPManager(_DispatchManager):
             num_experts (int): The total number of experts in the group (TP-folded).
             config (TransformerConfig): The configuration for the transformer model.
         """
-        self.group = group
-        self.num_local_experts = num_local_experts
-        self.router_topk = router_topk
-        self.num_experts = num_experts
-        self.config = config
+        super().__init__(group, num_local_experts, num_experts, config, router_topk)
         # With MoE latent projections, the dispatcher operates on latent-dim tensors
         # (fc1_latent_proj runs before dispatch; see moe_layer.py), so the EP buffers must be
         # sized to the latent dim, not hidden_size.
@@ -1874,12 +1832,12 @@ class _NCCLEPManager(_DispatchManager):
         # Per-expert packing alignment for the receive buffer (grouped-GEMM tile)
         self.alignment = get_align_size_for_quantization(config)
         self.moe_expert_rank_capacity_factor = config.moe_expert_rank_capacity_factor
-        self.eager = self.moe_expert_rank_capacity_factor is None
+        self.eager = self._use_eager_dispatch()
         self.zero_copy = config.moe_ncclep_zero_copy
         self._zc_quant = self.zero_copy and bool(config.fp8 or config.fp4)
         # Grown by grow_recv_capacity() after an overflow, to the peak the dropped step needed.
         self._recv_capacity_override = None
-        if not self.eager:
+        if not self.eager and not self.moon_enabled:
             # Accumulated device-side per dispatch, so the happy path never syncs.
             self.over_budget = torch.zeros(1, dtype=torch.bool, device='cuda')
             self.required_recv = torch.zeros(1, dtype=torch.int64, device='cuda')
@@ -1946,6 +1904,16 @@ class _NCCLEPManager(_DispatchManager):
         padding_mask: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
     ):
+        self.num_local_tokens = routing_map.shape[0]
+        # tokens_per_sample marks fixed-length samples (inter-document masking), whose per-rank
+        # count is fixed like BSHD; only variable-length packing needs the config bound.
+        self._is_thd = (
+            packed_seq_params is not None
+            and packed_seq_params.qkv_format == "thd"
+            and packed_seq_params.tokens_per_sample is None
+        )
+        if self.moon_enabled:
+            return self.plan_metadata(routing_map, probs, padding_mask)
         num_tokens = routing_map.shape[0]
         probs = probs.reshape(num_tokens, -1)
         padding_rows = None
@@ -1976,14 +1944,6 @@ class _NCCLEPManager(_DispatchManager):
             invalid_routes = self.token_indices < 0
             self.token_probs = probs.gather(1, self.token_indices.masked_fill(invalid_routes, 0))
             self.token_probs = self.token_probs.masked_fill(invalid_routes, 0)
-        self.num_local_tokens = num_tokens
-        # tokens_per_sample marks fixed-length samples (inter-document masking), whose per-rank
-        # count is fixed like BSHD; only variable-length packing needs the config bound.
-        self._is_thd = (
-            packed_seq_params is not None
-            and packed_seq_params.qkv_format == "thd"
-            and packed_seq_params.tokens_per_sample is None
-        )
 
     def _dispatch_token_bound(self) -> int:
         """Upper bound on the tokens one rank feeds into a dispatch, fixed at bootstrap.
@@ -2023,6 +1983,12 @@ class _NCCLEPManager(_DispatchManager):
         )
         return bound
 
+    def _use_eager_dispatch(self):
+        # The op fuser can consume the planner's padded receive buffer directly.
+        return self.moe_expert_rank_capacity_factor is None and not (
+            self.moon_enabled and self.config.use_transformer_engine_op_fuser
+        )
+
     def _ensure_bootstrap(self):
         """
         Bootstrap NCCL EP and size the receive buffer on first use or after paged stash rerun
@@ -2031,7 +1997,7 @@ class _NCCLEPManager(_DispatchManager):
         if self._bootstrapped and is_nccl_ep_bootstrapped():
             return
         # PagedStashRunner will set factor to None during rerun to enable eager mode
-        self.eager = self.moe_expert_rank_capacity_factor is None
+        self.eager = self._use_eager_dispatch()
         # TODO: support eager mode with zero_copy
         self.zero_copy = self.config.moe_ncclep_zero_copy and not self.eager
         self._zc_quant = self.zero_copy and bool(self.config.fp8 or self.config.fp4)
@@ -2043,6 +2009,8 @@ class _NCCLEPManager(_DispatchManager):
         self._max_tokens_per_rank = bound + -bound % _HT_TOKENS_PER_CHUNK
         if self.eager:
             self._recv_capacity = None
+        elif self.moon_enabled:
+            self._recv_capacity = self._compute_rank_capacity(bound)
         else:
             budget = int(
                 self._max_tokens_per_rank * self.router_topk * self.moe_expert_rank_capacity_factor
@@ -2105,6 +2073,9 @@ class _NCCLEPManager(_DispatchManager):
     ) -> torch.Tensor:
         # Note: this needs to stay out of the torch.compile region because TE's ep_bootstrap does
         # opaque ProcessGroup._get_backend()._comm_ptr() access that dynamo cannot trace.
+        if self.moon_enabled:
+            hidden_states, ids = self.prepare_virtual_expert_dispatch(hidden_states)
+            self.token_indices = ids.long()
         self._ensure_bootstrap()
         if hidden_states.shape[0] > self._max_tokens_per_rank:
             remedy = (
@@ -2150,7 +2121,7 @@ class _NCCLEPManager(_DispatchManager):
             ),
         )
         self.tokens_per_expert = tokens_per_expert.to(torch.int64)
-        if not self.eager:
+        if not self.eager and not self.moon_enabled:
             # ep_prepare fills total_recv_tokens from the routing map, before any dropping, so
             # it is the capacity this step actually needed.
             total_recv_tokens = self._buffer.total_recv_tokens
@@ -2273,12 +2244,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
             )
             self.cudagraph_attrs = ['_comm_manager.token_probs', '_comm_manager.token_indices']
         elif self.config.moe_flex_dispatcher_backend == "hybridep":
-            manager_cls = (
-                _VirtualExpertHybridEPManager
-                if self.config.moe_virtual_expert_load_balance
-                else _HybridEPManager
-            )
-            self._comm_manager = manager_cls(
+            self._comm_manager = _HybridEPManager(
                 group=self.tp_ep_group,
                 num_local_experts=self.num_local_experts,
                 num_experts=self.tp_size * self.config.num_moe_experts,
@@ -2308,10 +2274,14 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
 
     def wrap_layer_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Attach virtual-expert backward work to the MoE layer input when enabled."""
+        if not self.config.moe_virtual_expert_load_balance:
+            return hidden_states
         return self._comm_manager.wrap_layer_input(hidden_states)
 
     def finalize_layer_output(self, output: torch.Tensor) -> torch.Tensor:
         """Attach virtual-expert backward work to the MoE layer output when enabled."""
+        if not self.config.moe_virtual_expert_load_balance:
+            return output
         return self._comm_manager.finalize_layer_output(output)
 
     def get_expert_zero_copy_buffers(self):
@@ -2417,7 +2387,6 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         # Initialize metadata
         if not self.config.moe_virtual_expert_load_balance:
             routing_map, probs = self._initialize_metadata(routing_map, probs)
-
         self._comm_manager.setup_metadata(
             routing_map, probs, padding_mask=padding_mask, packed_seq_params=packed_seq_params
         )
@@ -2508,6 +2477,8 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         # when CUDA_DEVICE_MAX_CONNECTIONS>1.
         if self.shared_experts is not None:
             self.shared_experts.wait_current_stream()
+        if self.config.moe_virtual_expert_load_balance:
+            hidden_states = self._comm_manager.prepare_virtual_expert_combine(hidden_states)
         return self._comm_manager.combine(hidden_states, async_finish, allocate_on_comm_stream)
 
     def combine_postprocess(self, hidden_states: torch.Tensor):

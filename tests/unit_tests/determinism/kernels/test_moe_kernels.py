@@ -48,10 +48,7 @@ from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.ops.virtual_expert_triton import VirtualExpertPlannerWorkspace
 from megatron.core.transformer.moe.router import InferenceTopKRouter, TopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
-from megatron.core.transformer.moe.token_dispatcher import (
-    _NCCLEPManager,
-    _VirtualExpertHybridEPManager,
-)
+from megatron.core.transformer.moe.token_dispatcher import _HybridEPManager, _NCCLEPManager
 from megatron.core.transformer.moe.virtual_expert_load_balancer import (
     VirtualExpertLoadBalancer,
     plan_virtual_expert_routes,
@@ -493,7 +490,8 @@ def test_virtual_expert_routing_adapter_replay(dtype, compiled):
     padding_mask = torch.zeros((2, 129), dtype=torch.bool, device="cuda")
     padding_mask[0, 3::7] = True
     flat_padding = padding_mask.t().reshape(-1)
-    manager = object.__new__(_VirtualExpertHybridEPManager)
+    manager = object.__new__(_HybridEPManager)
+    manager.moon_enabled = True
     manager.router_topk = 10
     planned = []
     manager.plan_dispatch = planned.append

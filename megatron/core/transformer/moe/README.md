@@ -331,29 +331,26 @@ After routing, tokens are **dispatched** to the GPU hosting the assigned expert.
 | **FlexDispatcher with [DeepEP](https://github.com/deepseek-ai/DeepEP) backend** | Removes redundant tokens during cross-node communication, fuses intra/inter-node communication into single kernel | Cross-node EP, fine-grained MoE (DeepSeek-V3) | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepep` |
 | **FlexDispatcher with [DeepEP v2](https://github.com/deepseek-ai/DeepEP) backend** | Uses the NCCL Gin-based `ElasticBuffer` dispatch/combine API | Expert parallelism with a DeepEP v2 container | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend deepepv2` |
 | **FlexDispatcher with [HybridEP](https://github.com/deepseek-ai/DeepEP/tree/hybrid-ep) backend** | NVIDIA's optimized dispatcher using TMA and IBGDA, fewer SMs, native MNNVL support | GB200 NVL72, Multi-Node NVLink | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend hybridep` |
-| **HybridEP with virtual-expert load balancing** | Balances overloaded experts with runtime virtual-expert slots and asynchronously transfers only selected weights/gradients | Fixed-shape NVLink HybridEP training | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend hybridep --moe-virtual-expert-load-balance` |
+| **HybridEP or NCCL EP with virtual-expert load balancing** | Balances overloaded experts with runtime virtual-expert slots and asynchronously transfers only selected weights/gradients | Fixed-shape NVLink training | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend hybridep --moe-virtual-expert-load-balance` |
 | **allgather** | Gathers all tokens to each GPU, no inter-GPU token movement | TP-only setups, small EP, large Top-K | `--moe-token-dispatcher-type allgather` |
 
 #### Virtual-expert load balancing
 
-Enable with `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend hybridep
---moe-virtual-expert-load-balance`. MoonEP balances overloaded experts by temporarily copying
+Enable with `--moe-token-dispatcher-type flex --moe-virtual-expert-load-balance` and select
+`hybridep` or `ncclep` with `--moe-flex-dispatcher-backend`. MoonEP balances overloaded experts by temporarily copying
 selected experts to other EP ranks. The planner uses the algorithm from
 [MoonshotAI/MoonEP](https://github.com/MoonshotAI/MoonEP); the integration here combines custom
 Triton kernels, a virtual-expert dispatcher, and Transformer Engine's grouped expert computation.
 
-- **Dispatcher:** Flex selects `_VirtualExpertHybridEPManager` in
-  [token_dispatcher.py](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/moe/token_dispatcher.py), which extends the existing HybridEP manager with
-  `VirtualExpertLoadBalancer`. It accepts the router's `[tokens, topk]` expert IDs and
-  probabilities, starts planning and weight prefetch, then supplies remapped runtime expert
-  IDs to HybridEP. HybridEP handles token dispatch and combine using a fixed receive capacity
-  calculated to cover the balanced workload and padding.
+- **Dispatcher:** HybridEP and NCCL EP inherit the MoonEP planner. It consumes compact
+  expert IDs and probabilities, starts the weight push, and supplies each transport with
+  remapped expert IDs and a receive capacity that accounts for quantization padding.
 - **Triton kernels:** [virtual_expert_triton.py](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/moe/ops/virtual_expert_triton.py) implements planning,
   selected-weight prefetch, and replica-gradient reduction. The planner combines histogram
   construction, cross-rank histogram exchange, placement, and route remapping in one cooperative
   kernel launch. Separate transport kernels push selected weights into peer virtual slots and
   read replica gradients back into their owners' native gradients through NCCL symmetric memory.
-  These kernels move expert weights and gradients; token movement remains with HybridEP.
+  These kernels move expert weights and gradients; the selected dispatcher handles token movement.
 - **Expert buffers:** [virtual_expert_load_balancer.py](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/moe/virtual_expert_load_balancer.py) binds
   native weights and temporary virtual slots into the FC1/FC2 runtime weight lists consumed by
   TE's grouped GEMMs. Compatible layers share persistent weight and gradient arenas, reusing
@@ -384,9 +381,9 @@ Requirements and limits:
 - Use regular DDP or the distributed optimizer with eagerly allocated expert `main_grad` buffers.
   Megatron-FSDP v1/v2 and lazy gradient allocation are unsupported. Expert GTP is supported.
 - Leave `moe_expert_rank_capacity_factor` unset and disable `moe_paged_stash`. MoonEP selects
-  static-capacity HybridEP transport and calculates its own dropless budget, including padding.
+  the receive capacity from its dropless routing budget, including padding.
   Token dropping and expert capacity limits are unsupported.
-- Use `moe_hybridep_routing_map_mode='indices'` (the default) and a HybridEP build supporting
+- For HybridEP, use `moe_hybridep_routing_map_mode='indices'` (the default) and a HybridEP build supporting
   `topk_idx`. MoonEP routers return selected expert IDs and probabilities directly. If TE
   cannot emit expert IDs, routing uses the unfused implementation.
 - Sinkhorn routing and DeepSeek-style expert bias (`--moe-router-enable-expert-bias`) are

@@ -1179,7 +1179,7 @@ class TransformerConfig(ModelParallelConfig):
     TransformerEngine's transformer_engine.pytorch.ep API."""
 
     moe_virtual_expert_load_balance: bool = False
-    """Balance MoE routes by materializing virtual experts over HybridEP."""
+    """Balance MoE routes by materializing virtual experts with a supported flex dispatcher."""
 
     moe_permute_fusion_into_hybridep: bool = False
     """Fuse token rearrangement ops during token dispatching for HybridEP."""
@@ -2917,8 +2917,6 @@ class TransformerConfig(ModelParallelConfig):
 
             required_values = {
                 "moe_token_dispatcher_type": "flex",
-                "moe_flex_dispatcher_backend": "hybridep",
-                "moe_hybridep_routing_map_mode": "indices",
                 "bf16": True,
                 "params_dtype": torch.bfloat16,
                 "fp4": None,
@@ -2941,6 +2939,9 @@ class TransformerConfig(ModelParallelConfig):
                 "moe_token_dropping": False,
                 "moe_apply_probs_on_input": False,
             }
+            require(self.moe_flex_dispatcher_backend in ("hybridep", "ncclep"), "HybridEP or NCCL EP")
+            if self.moe_flex_dispatcher_backend == "hybridep":
+                required_values["moe_hybridep_routing_map_mode"] = "indices"
             for name, value in required_values.items():
                 require(getattr(self, name) == value, f"{name}={value!r}")
             require(

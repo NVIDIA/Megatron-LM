@@ -78,21 +78,11 @@ def _check_barrier_timeout(start, polls, LABEL: tl.constexpr):
     polls += 1
     if polls % _BARRIER_CLOCK_INTERVAL == 0:
         now = tl.extra.cuda.globaltimer()
-        # Compare elapsed nanoseconds ($1) with the timeout ($2) as unsigned 64-bit
-        # values, then execute trap only if elapsed >= timeout. Write an unused zero
-        # to $0 to satisfy the inline-asm output contract. This avoids assert/printf
-        # call overhead; LABEL identifies the wait in PTX, not a host message.
-        tl.inline_asm_elementwise(
-            "{ .reg .pred expired;\n"
-            "setp.ge.u64 expired, $1, $2;\n"
-            f"@expired trap; // {LABEL}\n"
-            "mov.u32 $0, 0; }",
-            "=r,l,l",
-            [now - start, _BARRIER_TIMEOUT_NS],
-            dtype=tl.int32,
-            is_pure=False,
-            pack=1,
-        )
+        if (now - start).to(tl.uint64) >= _BARRIER_TIMEOUT_NS:
+            # tl.device_assert is disabled in release builds. A stalled collective must abort.
+            tl.inline_asm_elementwise(
+                f"trap; // {LABEL}\n", "=l,0", [now], dtype=tl.int64, is_pure=False, pack=1
+            )
     return polls
 
 
@@ -629,8 +619,8 @@ def _cross_rank_barrier(
     # Bridge the system-scope acquire's generic-proxy visibility to subsequent TMA reads.
     threads = tl.zeros([tl.extra.cuda.num_threads()], tl.int32)
     tl.inline_asm_elementwise(
-        "fence.proxy.async.global; mov.u32 $0, 0;",
-        "=r,r",
+        "fence.proxy.async.global;",
+        "=r,0",
         [threads],
         dtype=tl.int32,
         is_pure=False,
