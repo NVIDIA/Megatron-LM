@@ -27,7 +27,7 @@ from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope, LayerType
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
@@ -56,7 +56,6 @@ from megatron.core.utils import (
 )
 
 if TYPE_CHECKING:
-    from megatron.core.datasets.shared_prefix.layout import SharedPrefixPack
     from megatron.core.inference.contexts import BaseInferenceContext
 
 logger = logging.getLogger(__name__)
@@ -779,7 +778,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
         *,
         inference_params: Optional[Any] = None,
-        shared_prefix_forest: Optional[SharedPrefixPack] = None,
     ):
         """
         Perform a forward pass through the attention layer and the layernorms before and after
@@ -806,10 +804,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 MoE layers use them later in ``_forward_mlp``.
             residual_stream_recompute_context (ResidualStreamRecomputeContext, optional):
                 Call-local ordered replay state for configured residual connections.
-            shared_prefix_forest (SharedPrefixPack, optional): The pack stored in
-                ``hidden_states``. A pack is several trees, and a tree is one prompt with its
-                completions. It is passed to self-attention, which then runs the
-                shared-prefix forest attention, only when set.
 
         Returns:
             Tuple[Tensor, Tensor]: A tuple containing:
@@ -833,10 +827,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             # operation in attention's out_proj (linear_proj)
             self._set_proj_residual(residual)
 
-        # Only SelfAttention accepts a forest; other attention modules never see the keyword.
-        attention_kwargs = {}
-        if shared_prefix_forest is not None:
-            attention_kwargs["shared_prefix_forest"] = shared_prefix_forest
         nvtx_range_push(suffix="self_attention")
         with _otel_managed_span('layer', 'megatron.layer.self_attention'):
             attention_output_with_bias = self.self_attention(
@@ -850,7 +840,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 attention_bias=attention_bias,
                 packed_seq_params=packed_seq_params,
                 sequence_len_offset=sequence_len_offset,
-                **attention_kwargs,
             )
         nvtx_range_pop(suffix="self_attention")
 
@@ -2172,6 +2161,8 @@ class MoETransformerLayer(TransformerLayer):
             )
 
         if self.use_partial_cudagraphs:
+            # The router graph gets no pack: its statistics would count every stored row once.
+            require_flat(packed_seq_params, "MoE partial CUDA graphs (moe_router, moe_preprocess)")
             hidden_states, padding_mask, input_ids, moe_unflatten_mbs = (
                 self._maybe_unflatten_for_moe(
                     hidden_states, padding_mask, input_ids, packed_seq_params

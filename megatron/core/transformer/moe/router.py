@@ -12,7 +12,12 @@ from megatron.core.inference.moe.sigmoid_topk import HAVE_TRITON as HAVE_SIGMOID
 from megatron.core.inference.moe.sigmoid_topk import is_sigmoid_topk_supported, sigmoid_topk_routing
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
+from megatron.core.packed_seq_params import (
+    PackedSeqParams,
+    require_flat,
+    resolve_cp_group,
+    resolve_tp_cp_group,
+)
 from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
@@ -464,20 +469,40 @@ class TopKRouter(Router):
             accumulate_histogram = (
                 self.training and torch.is_grad_enabled() and not self.frozen_expert_bias
             )
-            return topk_routing_with_score_function(
+            # Match ordinary top-k routing: older TE versions need the unfused path
+            # when the dispatcher requests compact expert IDs.
+            fused = self.config.moe_router_fusion and (
+                not dense_output or fused_topk_with_score_function_supports_topk_indices
+            )
+            topk_indices = (
+                torch.empty(
+                    (logits.shape[0], self.topk),
+                    dtype=self._dense_route_indices_dtype() or torch.int64,
+                    device=logits.device,
+                )
+                if dense_output and fused
+                else None
+            )
+            probs, routing_map = topk_routing_with_score_function(
                 logits,
                 self.topk,
                 use_pre_softmax=self.config.moe_router_pre_softmax,
                 scaling_factor=self.config.moe_router_topk_scaling_factor,
                 score_function=self.score_function,
                 expert_bias=self.expert_bias,
-                fused=self.config.moe_router_fusion,
+                fused=fused,
+                topk_indices=topk_indices,
+                dense_output=dense_output and not fused,
                 qb_histogram=self.qb_histogram if accumulate_histogram else None,
                 qb_bin_bounds=self.qb_bin_bounds if accumulate_histogram else None,
                 # The histogram is only supplied while accumulating, so every pass must
                 # use the reference router to stay bitwise identical across passes.
                 allow_batch_invariant_sigmoid_topk=False,
             )
+            if self.config.moe_virtual_expert_load_balance and fused:
+                # MoonEP consumes compact probabilities as well as compact expert IDs.
+                probs = probs.gather(1, routing_map)
+            return probs, routing_map
 
         assert (
             not self.config.moe_router_fusion
@@ -1324,6 +1349,8 @@ class TopKRouter(Router):
             input_ids (torch.Tensor, optional): Token IDs with shape [batch, sequence].
                 Required when this is a hash-routing layer.
         """
+        # Router statistics count physical rows; a shared-prefix batch stands for more.
+        require_flat(packed_seq_params, "TopKRouter")
         self._maintain_float32_expert_bias()
 
         # Apply input jitter
@@ -1575,6 +1602,7 @@ class InferenceTopKRouter(TopKRouter):
                 - top_indices: Selected expert indices [num_tokens, topk]
         """
 
+        require_flat(packed_seq_params, "InferenceTopKRouter")
         if not InferenceMode.is_active():
             return super().forward(
                 input, padding_mask, input_ids, packed_seq_params=packed_seq_params

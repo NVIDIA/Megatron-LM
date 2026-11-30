@@ -1,0 +1,381 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+"""The shared-prefix fields of PackedSeqParams: the plan, its checks and the refusals.
+
+These tests run on the CPU.
+"""
+
+import copy
+import dataclasses
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.models.hybrid.hybrid_block import HybridStack
+from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.models.hybrid.layers.utils import invoke_custom_layer
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat
+from megatron.core.shared_prefix import capturing_cuda_graph, get_shared_prefix_plan
+from megatron.core.transformer import cuda_graphs
+from megatron.core.transformer.attention import Attention
+from megatron.core.transformer.enums import AttnMaskType, CudaGraphModule
+from megatron.core.transformer.multi_token_prediction import (
+    check_shared_prefix_mtp,
+    process_mtp_loss,
+)
+from megatron.core.transformer.transformer_block import TransformerBlock
+from megatron.core.transformer.transformer_layer import MoETransformerLayer
+from megatron.core.transformer.transformer_layer_mixins import TECudaGraphTransformerLayerMixin
+
+# Six segments with a halo of 2. Segments 0 and 1 hold a prompt, segment 3 is empty, segments
+# 2 and 5 continue 6 tokens of segment 0, and segment 4 continues 4 tokens of segment 1.
+PACK = dict(
+    real=[10, 7, 5, 0, 3, 4],
+    slots=[12, 8, 8, 0, 4, 4],
+    prefix=[-1, -1, 0, -1, 1, 0],
+    prefix_len=[0, 0, 6, 0, 4, 6],
+    halo=2,
+    total_tokens=36,
+    qkv_format="thd",
+)
+
+
+def _pack(**changes) -> PackedSeqParams:
+    """PACK with ``changes``: a new value, or {index: value} for one entry of a list."""
+    fields = copy.deepcopy(PACK)
+    for name, change in changes.items():
+        if isinstance(change, dict):
+            for index, value in change.items():
+                fields[name][index] = value
+        else:
+            fields[name] = change
+
+    def cumulative(lengths):
+        return torch.tensor([sum(lengths[:end]) for end in range(len(lengths) + 1)]).int()
+
+    def optional(values):
+        return None if values is None else torch.tensor(values, dtype=torch.int32)
+
+    real, padded = cumulative(fields["real"]), cumulative(fields["slots"])
+    return PackedSeqParams(
+        qkv_format=fields["qkv_format"],
+        cu_seqlens_q=real,
+        cu_seqlens_kv=real,
+        cu_seqlens_q_padded=padded,
+        cu_seqlens_kv_padded=padded,
+        max_seqlen_q=12,
+        max_seqlen_kv=12,
+        total_tokens=fields["total_tokens"],
+        seq_prefix=optional(fields["prefix"]),
+        seq_prefix_len=optional(fields["prefix_len"]),
+        seq_prefix_halo=fields["halo"],
+    )
+
+
+def _flat_pack() -> PackedSeqParams:
+    return _pack(prefix=None, prefix_len=None, halo=None)
+
+
+def _rows(*ranges):
+    return [row for start, stop in ranges for row in range(start, stop)]
+
+
+def test_plan_geometry():
+    """Every segment reads the head of its prefix and then its own rows, at padded offsets."""
+    pack = _pack()
+    plan = get_shared_prefix_plan(pack)
+
+    assert plan.q_index.tolist() == _rows((0, 10), (12, 19), (20, 25), (28, 31), (32, 36))
+    assert plan.kv_index.tolist() == _rows(
+        (0, 10), (12, 19), (0, 6), (20, 25), (12, 16), (28, 31), (0, 6), (32, 36)
+    )
+    # The empty segment has no entry.
+    assert plan.cu_seqlens_q.tolist() == [0, 10, 17, 22, 25, 29]
+    assert plan.cu_seqlens_kv.tolist() == [0, 10, 17, 28, 35, 45]
+    assert (plan.max_seqlen_q, plan.max_seqlen_kv) == (10, 11)
+    assert plan.start_positions.tolist() == [0, 0, 6, 0, 4, 6]
+    # Rows of the padded layout, and positions a dependent's slot reaches (6 + 8).
+    assert (plan.num_real_tokens, plan.num_rows, plan.num_positions) == (29, 36, 14)
+    assert get_shared_prefix_plan(pack) is plan
+    # A copy with other fields derives its own plan.
+    shorter_head = dataclasses.replace(pack, seq_prefix_len=torch.tensor([0, 0, 5, 0, 4, 6]))
+    assert get_shared_prefix_plan(shorter_head).cu_seqlens_kv.tolist() == [0, 10, 17, 27, 34, 44]
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [
+        (dict(halo=None), "seq_prefix_halo >= 1"),
+        (dict(halo=0), "seq_prefix_halo >= 1"),
+        (dict(prefix_len=None), "seq_prefix_len"),
+        (dict(qkv_format="sbhd"), "qkv_format 'thd'"),
+        (dict(prefix=[-1, -1, 0, -1, 1]), "one entry per cu_seqlens_q segment"),
+        # The token count of one of two context-parallel ranks.
+        (dict(total_tokens=18), "tokens of all context-parallel ranks"),
+        (dict(slots={1: 6}), "segment 1 has 7 tokens in a slot of 6"),
+        (dict(prefix_len={1: 3}), "independent segment 1 has seq_prefix_len 3"),
+        (dict(prefix={5: 2}), "segment 5 must continue an independent segment, not 2"),
+        (dict(prefix={2: 2}), "segment 2 must continue an independent segment, not 2"),
+        (dict(prefix={2: 6}), "segment 2 must continue an independent segment, not 6"),
+        (dict(prefix={2: -2}), "segment 2 must continue an independent segment, not -2"),
+        (dict(prefix_len={2: 9}), "leave 2 halo tokens after it"),
+        (dict(prefix_len={2: 0}), "the head must be non-empty"),
+        (dict(real={4: 1}), "segment 4 has 1 tokens, fewer than the halo of 2"),
+    ],
+)
+def test_plan_refuses_an_inconsistent_pack(changes, message):
+    with pytest.raises(ValueError, match=message):
+        get_shared_prefix_plan(_pack(**changes))
+
+
+def test_require_flat():
+    require_flat(None, "consumer")
+    require_flat(_flat_pack(), "consumer")
+    with pytest.raises(NotImplementedError, match="consumer does not yet"):
+        require_flat(_pack(), "consumer")
+
+
+@pytest.mark.parametrize("state", ["capturing", "warmup", "captured_stream"])
+def test_capturing_cuda_graph(monkeypatch, state):
+    """A capture of the whole iteration sets no flag of cuda_graphs; the stream tells."""
+    assert not capturing_cuda_graph()
+    if state == "captured_stream":
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    else:
+        monkeypatch.setattr(cuda_graphs, f"_IS_GRAPH_{state.upper()}", True)
+    assert capturing_cuda_graph()
+
+
+def _model_config(**changes) -> SimpleNamespace:
+    """The settings the model check and the entry of the two models read."""
+    defaults = dict(
+        mtp_num_layers=1,
+        attention_cp_layout="zigzag",
+        linear_cp_layout="zigzag",
+        context_parallel_size=1,
+        fine_grained_activation_offloading=False,
+        moe_paged_stash=False,
+    )
+    return SimpleNamespace(**{**defaults, **changes})
+
+
+@pytest.mark.parametrize(
+    "config, halo, error, message",
+    [
+        (dict(mtp_num_layers=2), 2, ValueError, "MTP with 2 depths needs seq_prefix_halo >= 3"),
+        (dict(mtp_num_layers=None), None, ValueError, "needs seq_prefix_halo >= 1, got None"),
+        (dict(attention_cp_layout="contiguous"), 2, NotImplementedError, "zigzag CP layout"),
+        (
+            dict(linear_cp_layout="contiguous", context_parallel_size=2),
+            2,
+            NotImplementedError,
+            "zigzag CP layout",
+        ),
+        (dict(mtp_hsm=True), 2, NotImplementedError, "hidden-state mixing"),
+        (dict(hidden_dropout=0.1), 2, NotImplementedError, "hidden dropout"),
+        (dict(batch_invariant_mode=True), 2, NotImplementedError, "batch-invariant mode"),
+        (dict(graph_warmup=True), 2, NotImplementedError, "CUDA graphs"),
+    ],
+)
+def test_model_check_refuses(monkeypatch, config, halo, error, message):
+    """The check GPTModel and HybridModel run on every forward."""
+    # Accepted: a halo of at least MTP depth + 1, and the contiguous layout of the rows without
+    # context parallelism.
+    check_shared_prefix_mtp(_pack(halo=3), _model_config(linear_cp_layout="contiguous"))
+    monkeypatch.setattr(cuda_graphs, "_IS_GRAPH_WARMUP", config.get("graph_warmup", False))
+    config = _model_config(**config)
+    with pytest.raises(error, match=message):
+        check_shared_prefix_mtp(_pack(halo=halo), config)
+    # A flat pack is never refused.
+    check_shared_prefix_mtp(_flat_pack(), config)
+
+
+@pytest.mark.parametrize(
+    "entry, config, arguments, message",
+    [
+        (GPTModel.forward, {}, dict(inference_context=object()), "inference does not yet"),
+        (HybridModel.forward, {}, dict(inference_context=object()), "inference does not yet"),
+        (GPTModel.build_schedule_plan, dict(hidden_dropout=0.1), {}, "hidden dropout"),
+    ],
+)
+def test_model_entry_refuses(entry, config, arguments, message):
+    """Both models refuse an inference context, whose branches never read the pack, and the
+    entry of the schedule plan runs the model check too."""
+    model = SimpleNamespace(config=_model_config(**config))
+    with pytest.raises(NotImplementedError, match=message):
+        entry(model, None, None, None, packed_seq_params=_pack(), **arguments)
+
+
+def _attention(**changes) -> SimpleNamespace:
+    """What _check_shared_prefix_call reads of an attention layer that passes it."""
+    config = dict(
+        attention_dropout=0.0,
+        window_size=None,
+        fp8_dot_product_attention=False,
+        fp8_multi_head_attention=False,
+        qk_clip=False,
+        log_max_attention_logit=False,
+        attn_logit_softcapping=None,
+        attention_cp_layout="zigzag",
+        softmax_type="vanilla",
+    )
+    layer = dict(
+        core_attention=SimpleNamespace(supports_shared_prefix=True),
+        attention_type="self",
+        num_attention_heads_per_partition=8,
+        num_query_groups_per_partition=2,
+    )
+    for name, value in changes.items():
+        (layer if name in layer else config)[name] = value
+    return SimpleNamespace(config=SimpleNamespace(**config), **layer)
+
+
+@pytest.mark.parametrize(
+    "layer, call, error, message",
+    [
+        (dict(core_attention=SimpleNamespace()), {}, NotImplementedError, "core attention"),
+        (dict(attention_type="cross"), {}, NotImplementedError, "cross attention"),
+        (dict(attention_dropout=0.1), {}, NotImplementedError, "attention dropout"),
+        (dict(window_size=(8, 0)), {}, NotImplementedError, "sliding-window attention"),
+        (dict(fp8_dot_product_attention=True), {}, NotImplementedError, "FP8 attention"),
+        (dict(log_max_attention_logit=True), {}, NotImplementedError, "qk-clip statistics"),
+        (dict(attn_logit_softcapping=30.0), {}, NotImplementedError, "logit softcapping"),
+        (dict(mrope_section=[2, 2]), {}, NotImplementedError, "multimodal RoPE"),
+        (dict(attention_cp_layout="contiguous"), {}, NotImplementedError, "contiguous"),
+        (
+            dict(num_attention_heads_per_partition=3),
+            dict(cp_size=2),
+            NotImplementedError,
+            "size 2 with 3 heads over 2 key-value heads",
+        ),
+        (
+            dict(softmax_type="learnable"),
+            dict(cp_size=2),
+            NotImplementedError,
+            "learnable softmax under context parallelism",
+        ),
+        ({}, dict(graph_warmup=True), NotImplementedError, "CUDA graphs"),
+        ({}, dict(inference_context=object()), NotImplementedError, "inference"),
+        ({}, dict(extra_kwargs=dict(x=None)), NotImplementedError, "extra inputs"),
+        ({}, dict(attention_mask=torch.ones(1)), ValueError, "no attention mask or bias"),
+        ({}, dict(attn_mask_type=AttnMaskType.no_mask), ValueError, "attention is causal"),
+    ],
+)
+def test_attention_check_refuses(monkeypatch, layer, call, error, message):
+    """Every setting and input the gathered attention call does not reproduce exactly."""
+
+    def check(layer, call):
+        cp_size = call.get("cp_size", 1)
+        monkeypatch.setattr(cuda_graphs, "_IS_GRAPH_WARMUP", call.get("graph_warmup", False))
+        Attention._check_shared_prefix_call(
+            _attention(**layer),
+            call.get("inference_context"),
+            call.get("attention_mask"),
+            None,
+            call.get("attn_mask_type", AttnMaskType.causal),
+            call.get("extra_kwargs", {}),
+            SimpleNamespace(size=lambda: cp_size),
+        )
+
+    # The stand-in passes, also at context-parallel size 2.
+    check({}, dict(cp_size=2))
+    with pytest.raises(error, match=message):
+        check(layer, call)
+
+
+def test_core_attention_refuses_unless_checked():
+    """An attention class with a forward of its own, which calls the core-attention helpers
+    without the checks and the rotary start positions, does not get the gathered call."""
+    tokens = torch.zeros(36, 2, 4)
+    with pytest.raises(NotImplementedError, match="SimpleNamespace does not yet"):
+        Attention._run_core_attention(
+            SimpleNamespace(), tokens, tokens, tokens, None, packed_seq_params=_pack()
+        )
+
+
+def test_gathered_call_refuses_a_layout_beyond_its_tokens():
+    """Without total_tokens the plan cannot tell that the pack counts the rows of all
+    context-parallel ranks and attention got the rows of one."""
+    layer = SimpleNamespace(pg_collection=SimpleNamespace(cp=None))
+    tokens = torch.zeros(18, 2, 4)
+    with pytest.raises(ValueError, match="spans 36 rows but attention received 18 tokens"):
+        Attention._shared_prefix_core_attention(
+            layer, tokens, tokens, tokens, _pack(total_tokens=None)
+        )
+
+
+@pytest.mark.parametrize("stack_type", [TransformerBlock, HybridStack])
+def test_stack_refuses_hidden_dropout_of_a_layer(stack_type):
+    """A layer can have a dropout of its own, which the model check does not see."""
+    stack = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
+    stack[1].hidden_dropout = 0.1
+    with pytest.raises(NotImplementedError, match="hidden dropout"):
+        stack_type.forward(stack, None, None, packed_seq_params=_pack())
+
+
+def test_moe_partial_cuda_graphs_refuse():
+    """The router graph of a partial CUDA graph is called without the pack, so its statistics
+    would count every stored row once."""
+    layer = SimpleNamespace(use_partial_cudagraphs=True)
+    with pytest.raises(NotImplementedError, match="MoE partial CUDA graphs"):
+        MoETransformerLayer._forward_mlp(layer, torch.zeros(36, 1, 8), packed_seq_params=_pack())
+
+
+def test_mtp_loss_needs_a_loss_mask():
+    """Over all tokens the MTP loss would count a reused prompt row once per pack."""
+    config = SimpleNamespace(mtp_num_layers=1, attention_cp_layout="zigzag", mtp_detach_heads=False)
+    with pytest.raises(ValueError, match="needs a loss_mask"):
+        process_mtp_loss(
+            hidden_states=torch.zeros(72, 1, 4),
+            labels=None,
+            loss_mask=None,
+            output_layer=None,
+            output_weight=None,
+            is_training=True,
+            compute_language_model_loss=None,
+            config=config,
+            packed_seq_params=_pack(),
+            input_ids=torch.zeros(1, 36, dtype=torch.long),
+        )
+
+
+def test_te_cuda_graph_replay_refuses_before_eager_attention():
+    """With attention outside the graph the layer runs it eagerly and then drops the pack, so
+    the graphed router would see no shared-prefix fields: the refusal must come first."""
+
+    class Layer(TECudaGraphTransformerLayerMixin):
+        config = SimpleNamespace(
+            cuda_graph_modules=[CudaGraphModule.moe_router], sequence_packing_scheduler=None
+        )
+
+        def __init__(self):
+            self.attention_calls = 0
+
+        def _forward_attention(self, hidden_states, **kwargs):
+            self.attention_calls += 1
+            return hidden_states, None
+
+    layer, hidden_states = Layer(), torch.zeros(36, 1, 8)
+    with pytest.raises(NotImplementedError, match="CUDA graphs"):
+        layer._te_cuda_graph_prepare_replay(hidden_states, packed_seq_params=_pack())
+    assert layer.attention_calls == 0
+    layer._te_cuda_graph_prepare_replay(hidden_states, packed_seq_params=_flat_pack())
+    assert layer.attention_calls == 1
+
+
+def test_custom_hybrid_layer_must_opt_in():
+    """A custom layer gets a shared-prefix batch only when it declares that it handles one."""
+
+    class Layer(torch.nn.Module):
+        def forward(self, hidden_states, **kwargs):
+            return hidden_states
+
+    layer, hidden_states = Layer(), torch.zeros(36, 1, 8)
+    with pytest.raises(NotImplementedError, match="Layer does not yet"):
+        invoke_custom_layer(layer, hidden_states, packed_seq_params=_pack())
+    invoke_custom_layer(layer, hidden_states, packed_seq_params=_flat_pack())
+    layer.supports_shared_prefix = True
+    invoke_custom_layer(layer, hidden_states, packed_seq_params=_pack())

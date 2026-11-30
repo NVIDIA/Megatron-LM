@@ -1,0 +1,117 @@
+# Shared-Prefix Packed Batches
+
+Several sequences of a packed batch can start with the same prompt. A shared-prefix batch
+stores that prompt once, and the other sequences read it. The batch is an ordinary THD pack:
+a `PackedSeqParams` with `qkv_format="thd"` and three more fields. Every consumer reads the
+fields through `get_shared_prefix_plan` in `megatron/core/shared_prefix.py`. A consumer that
+does not handle them refuses the batch through `require_flat` in
+`megatron/core/packed_seq_params.py`.
+
+## The three fields
+
+A segment is one sequence of the pack: one interval of `cu_seqlens_q`. An independent segment
+is stored whole. A dependent segment continues the prompt of an independent segment of the
+same pack. The head is the leading part of the independent segment that the dependent segment
+reuses. The halo is the prompt tokens that follow the head. A dependent segment stores the
+halo and then its own tokens. The flat pack is the pack of the same sequences without the
+fields.
+
+| Field | Type | Value |
+| --- | --- | --- |
+| `seq_prefix` | integer tensor, one entry per segment | `-1` for an independent segment. For a dependent segment, the index of the independent segment that holds its prompt. |
+| `seq_prefix_len` | integer tensor, one entry per segment | `0` for an independent segment. For a dependent segment, the length of its head. |
+| `seq_prefix_halo` | integer, at least 1 | The length of the halo. It is at least the MTP depth plus one. |
+
+Example: a prompt of 10 tokens, two completions `A` and `B`, and a halo of 1.
+
+| Segment | Stored tokens | `seq_prefix` | `seq_prefix_len` | First position |
+| --- | --- | --- | --- | --- |
+| 0 | prompt tokens 0 to 9, then `A` | `-1` | `0` | 0 |
+| 1 | prompt token 9, then `B` | `0` | `9` | 9 |
+
+Segment 1 reads prompt tokens 0 to 8 from the rows of segment 0. With MTP depth `d` the halo
+is `d + 1`. Every head row then takes its MTP inputs and labels from prompt tokens only.
+
+## What a producer sets
+
+The producer is the code that builds the pack.
+
+- Set the fields only on a pack that holds a dependent segment. A pack that sets them without
+  one still takes the gathered attention call, and every consumer that refuses shared
+  prefixes refuses it.
+- With CUDA graphs in the training forward, refuse shared prefixes when the run is set up.
+  The model refuses a capture only when the captured batch is a shared-prefix pack. A graph
+  of the whole iteration (`FullCudaGraphWrapper`) that was captured on flat packs replays the
+  flat computation for every later pack, and no check runs.
+- Build the model without hidden dropout, attention dropout and batch-invariant mode. The
+  first shared-prefix pack is refused otherwise.
+- The head covers only tokens that both sequences share. The halo repeats the tokens that
+  follow the head. The model checks lengths, not tokens: the producer compares the prompts
+  token by token.
+- A dependent segment names an independent segment of the same pack. It cannot name another
+  dependent segment.
+- `cu_seqlens_q` holds the stored lengths. `cu_seqlens_q_padded`, when set, holds the slots.
+- The larger of `max_seqlen_q` and `max_seqlen_kv` is at least `seq_prefix_len` plus the slot
+  length, for every segment. The rotary table is sized from it.
+- `total_tokens`, when set, counts the tokens of all context-parallel ranks.
+- With learned absolute positions, the `position_ids` of a dependent segment start at its
+  `seq_prefix_len`. Rotary positions come from the plan.
+- A head row is stored once, so a loss term on it counts once, not once per sequence that
+  reads it. Mask the head rows out of the loss or weight them. A training forward with MTP
+  requires `loss_mask` for this reason. The mask is 0 on every target of a head row.
+
+## The plan
+
+`get_shared_prefix_plan(packed_seq_params)` derives the plan on the host and checks the
+fields. An inconsistent pack raises `ValueError`. The plan is cached on the pack in
+`seq_prefix_cache`. `dataclasses.replace` drops the cached plan. `copy.copy` keeps it.
+
+| Plan field | Content |
+| --- | --- |
+| `q_index` | The stored rows of every segment, in the unsharded, padded token order. |
+| `kv_index` | For each segment, the rows of its head and then its own rows. |
+| `cu_seqlens_q`, `cu_seqlens_kv`, `max_seqlen_q`, `max_seqlen_kv` | The segment boundaries of the gathered attention call. |
+| `start_positions` | The first position of each segment: its `seq_prefix_len`. |
+| `num_rows`, `num_positions` | The rows the padded layout spans, and the positions the segments reach. |
+
+## What each consumer does
+
+| Consumer | What it does with the plan |
+| --- | --- |
+| Attention | It makes one call to the existing Transformer Engine THD kernel. The queries are `q_index`. The keys and values are `kv_index`, so a segment sees its head and then its own rows. The mask type is `AttnMaskType.padding_causal_bottom_right`. The output is copied back to the rows of the pack. The call needs Transformer Engine 2.15 or later. |
+| RoPE | The positions of a segment start at its `seq_prefix_len`. `apply_rotary_pos_emb` takes them as `start_positions`, unfused or fused. The fused path needs Transformer Engine 2.10 or later. |
+| Context parallelism | Segments are sharded as sequences are, in the zigzag layout. Attention runs head-parallel. An all-to-all gives each rank every token for its share of the heads. The gathered call runs. A second all-to-all returns the output. |
+| MTP | It runs on the pack as on any pack: inputs and labels roll inside each segment. `check_shared_prefix_mtp` checks the halo and the model settings in `GPTModel`, `HybridModel` and `MultiTokenPredictionLayer`. |
+
+## What is refused
+
+A consumer or a setting without support raises `NotImplementedError`. A pack or an input that
+does not fit raises `ValueError`.
+
+| Where | Refused |
+| --- | --- |
+| Attention | An attention mask or bias. A mask type that is not causal. Cross attention. A core attention module that does not set `supports_shared_prefix`, such as `DotProductAttention`. Attention dropout. Sliding-window attention. FP8 attention. `qk_clip` and `log_max_attention_logit`. Logit softcapping. Multimodal RoPE. Core-attention variants with extra inputs. An attention class with a forward of its own that calls `_run_core_attention` or `_checkpointed_attention_forward`. |
+| RoPE | A rotary table shorter than the positions that are read: `num_positions` with fused RoPE, the largest `seq_prefix_len` plus stored length without it. A frequency table with one row per packed token. |
+| Context parallelism | `attention_cp_layout="contiguous"`, at every context-parallel size. Above size 1: `linear_cp_layout="contiguous"`; a size that does not divide the attention heads per tensor-parallel rank; key-value heads per rank that neither divide the size nor are divisible by it; a `softmax_type` other than `vanilla`. |
+| Mamba | Every shared-prefix batch. |
+| Gated delta product | Every shared-prefix batch. |
+| Whole model | A halo below the MTP depth plus one. Hidden dropout in the model config or in a layer of the stack. MTP hidden-state mixing (`mtp_hsm`). `batch_invariant_mode`. A CUDA graph capture or warm-up pass that holds a shared-prefix pack. An inference context. An MTP loss with gradients and without `loss_mask`. |
+| MoE router | Every shared-prefix batch. |
+| Consumers that do not handle the fields | `GatedDeltaNet`, `GatedDeltaNet2` and `KimiDeltaAttention`. Multi-latent attention and `AbsorbedMLASelfAttention`. `DSAttention` and the packed DSv4 and CSA attention. A custom hybrid layer that does not set `supports_shared_prefix`. A transformer layer under Transformer Engine CUDA graphs, at every replay. An MoE layer with partial CUDA graphs (`moe_router`, `moe_preprocess`). The LLaVA truncation of a pack. |
+
+## Limits
+
+- Sharing has one level, inside one pack.
+- The model does not compare the tokens of a dependent segment with those of its head.
+- A shared-prefix batch does not run with an inference context, CUDA graphs, dropout or
+  batch-invariant mode.
+- The model cannot refuse a CUDA graph that was captured on flat packs. The replay of a
+  full-iteration graph runs no check and computes a later shared-prefix pack as a flat pack.
+  The producer refuses this combination.
+- `check_shared_prefix_mtp` runs in `GPTModel`, `HybridModel` and `MultiTokenPredictionLayer`.
+  A layer that is called outside them runs only its own checks. These do not include the
+  halo and batch-invariant mode.
+- A shared-prefix pack and its flat pack sum in a different order. Their results agree to
+  rounding, not bit for bit.
+- No test runs a model with pipeline parallelism above 1, dynamic context parallelism
+  (`local_cp_size`) or fine-grained activation offloading.
