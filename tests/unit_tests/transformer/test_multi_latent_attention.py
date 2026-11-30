@@ -1,7 +1,9 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
 import contextlib
+import logging
 import os
+import warnings
 from inspect import signature
 from unittest import mock
 
@@ -2195,11 +2197,58 @@ def _fused_kv_rope_quant_config(**overrides):
     return MLATransformerConfig(**kwargs)
 
 
-def test_fused_qkv_rope_quant_config_requires_kv_rope_quant():
-    with pytest.raises(ValueError, match="use_fused_mla_qkv_rope_quant"):
-        _fused_kv_rope_quant_config(
-            use_fused_mla_kv_rope_quant=False, use_fused_mla_qkv_rope_quant=True
+class TestFusedMLARoPEQuantSelection:
+    """use_fused_mla_kv_rope_quant selects the fused query kernel whenever Transformer Engine
+    provides it, and otherwise keeps the key/value-only path without a warning."""
+
+    @pytest.fixture(scope='function', autouse=True)
+    def setup_and_teardown(self):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+        yield
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("te_has_q_kernel", [False, True])
+    @pytest.mark.parametrize("kv_rope_quant", [False, True])
+    def test_selection(self, monkeypatch, kv_rope_quant, te_has_q_kernel):
+        if mla_module._FusedMLARoPEKVSplit is None:
+            pytest.skip("The Triton MLA RoPE kernels are unavailable")
+        # Only the presence of the TE kernels matters here: none of them is called.
+        for name in ("fused_mla_kv_rope_mxfp8", "mxfp8_quantize_only", "mxfp8_transpose_swizzle"):
+            if getattr(mla_module, name) is None:
+                monkeypatch.setattr(mla_module, name, mock.Mock())
+        monkeypatch.setattr(
+            mla_module, "fused_mla_q_rope_mxfp8", mock.Mock() if te_has_q_kernel else None
         )
+        config = _fused_kv_rope_quant_config(use_fused_mla_kv_rope_quant=kv_rope_quant)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            module = MLASelfAttention(
+                config,
+                get_mla_self_attn_submodules(),
+                layer_number=1,
+                attn_mask_type=AttnMaskType.causal,
+            )
+        assert module._use_fused_kv_rope_quant == kv_rope_quant
+        assert module._use_fused_qkv_rope_quant == (kv_rope_quant and te_has_q_kernel)
+        assert not [w for w in caught if "rope" in str(w.message).lower()]
+
+
+def test_fused_qkv_rope_quant_kv_size_limit(monkeypatch, caplog):
+    """TE's query RoPE + MXFP8 kernel rejects a BF16 key/value up-projection output of 2 GiB or
+    more; such shapes are not selected for it, and this is logged once."""
+    monkeypatch.setattr(mla_module, "_logged_fused_mla_qkv_rope_quant_size", False)
+    # 8192 tokens, batch size 4, 128 heads: exactly 2 GiB.
+    at_limit = torch.empty(8192, 4, 128, 256, dtype=torch.bfloat16, device="meta")
+    below_limit = torch.empty(8191, 4, 128, 256, dtype=torch.bfloat16, device="meta")
+    with caplog.at_level(logging.INFO, logger=mla_module.__name__):
+        assert mla_module._fits_fused_mla_qkv_rope_quant_kernels(below_limit)
+        assert not caplog.records
+        assert not mla_module._fits_fused_mla_qkv_rope_quant_kernels(at_limit)
+        assert not mla_module._fits_fused_mla_qkv_rope_quant_kernels(at_limit)
+        assert mla_module._fits_fused_mla_qkv_rope_quant_kernels(below_limit)
+    assert [r.levelno for r in caplog.records] == [logging.INFO]
+    assert "2 GiB limit" in caplog.records[0].getMessage()
 
 
 @pytest.mark.parametrize("dpa_option", ["fp8_dot_product_attention", "attention_dropout"])
@@ -2419,8 +2468,9 @@ def _run_mla_fwd_bwd(attention, config, hidden_states, grad_output, spies=()):
     reason="The fused MLA RoPE + MXFP8 kernels require SM100+",
 )
 class TestFusedMLAQKVRoPEQuant:
-    """use_fused_mla_qkv_rope_quant feeds attention the same MXFP8 q/k/v, and gives the same
-    gradients, as use_fused_mla_kv_rope_quant and as the unfused path."""
+    """The fused query kernel path of use_fused_mla_kv_rope_quant feeds attention the same MXFP8
+    q/k/v, and gives the same gradients, as the key/value-only path (Transformer Engine without
+    the query kernel) and as the unfused path."""
 
     @pytest.fixture(scope='function', autouse=True)
     def setup_and_teardown(self):
@@ -2446,20 +2496,18 @@ class TestFusedMLAQKVRoPEQuant:
                 if variant == "fused_mla"
                 else (MLASelfAttention, get_mla_self_attn_submodules())
             )
-            options = [(False, False), (True, False), (True, True)]  # (kv_rope, qkv_rope)
+            # (use_fused_mla_kv_rope_quant, TE has the query kernel)
+            options = [(False, True), (True, False), (True, True)]
             modules, configs = [], []
-            for kv_rope, qkv_rope in options:
-                config = _fused_kv_rope_quant_config(
-                    use_fused_mla_kv_rope_quant=kv_rope, use_fused_mla_qkv_rope_quant=qkv_rope
-                )
+            for kv_rope, te_has_q_kernel in options:
+                config = _fused_kv_rope_quant_config(use_fused_mla_kv_rope_quant=kv_rope)
                 configs.append(config)
-                modules.append(
-                    attention_cls(
+                q_kernel = mla_module.fused_mla_q_rope_mxfp8 if te_has_q_kernel else None
+                with mock.patch.object(mla_module, "fused_mla_q_rope_mxfp8", q_kernel):
+                    module = attention_cls(
                         config, submodules, layer_number=1, attn_mask_type=AttnMaskType.causal
                     )
-                    .cuda()
-                    .bfloat16()
-                )
+                modules.append(module.cuda().bfloat16())
             for module in modules[1:]:
                 module.load_state_dict(modules[0].state_dict())
             assert [m._use_fused_qkv_rope_quant for m in modules] == [False, False, True]
@@ -2484,11 +2532,10 @@ class TestFusedMLAQKVRoPEQuant:
                 assert torch.equal(grad, ref_grads[name]), name
 
     def test_fp32_rope_tables_use_kv_rope_quant_path(self):
-        """The kernels take BF16 cos / sin; other tables keep the use_fused_mla_kv_rope_quant
-        path."""
+        """The kernels take BF16 cos / sin; other tables keep the key/value-only path."""
         if mla_module.fused_mla_q_rope_mxfp8 is None:
             pytest.skip("Transformer Engine lacks fused_mla_q_rope_mxfp8")
-        config = _fused_kv_rope_quant_config(use_fused_mla_qkv_rope_quant=True)
+        config = _fused_kv_rope_quant_config()
         attention = (
             MLASelfAttention(
                 config,
@@ -2520,6 +2567,46 @@ class TestFusedMLAQKVRoPEQuant:
                 ("fused_mla_q_rope_mxfp8", "fused_mla_kv_rope_mxfp8"),
             )
         assert calls == [0, 1]
+
+    @pytest.mark.parametrize("over_limit", [False, True])
+    def test_kv_size_limit_uses_kv_rope_quant_path(self, monkeypatch, caplog, over_limit):
+        """At or above the query kernel's key/value size limit (lowered here to the test shape)
+        the module keeps the key/value-only path, and logs it once."""
+        if mla_module.fused_mla_q_rope_mxfp8 is None:
+            pytest.skip("Transformer Engine lacks fused_mla_q_rope_mxfp8")
+        config = _fused_kv_rope_quant_config()
+        attention = (
+            MLASelfAttention(
+                config,
+                get_mla_self_attn_submodules(),
+                layer_number=1,
+                attn_mask_type=AttnMaskType.causal,
+            )
+            .cuda()
+            .bfloat16()
+        )
+        s, b = 256, 2
+        kv_bytes = s * b * attention.num_attention_heads_per_partition * 256 * 2
+        limit = kv_bytes if over_limit else kv_bytes + 1
+        monkeypatch.setattr(mla_module, "_FUSED_MLA_QKV_ROPE_QUANT_MAX_KV_BYTES", limit)
+        monkeypatch.setattr(mla_module, "_logged_fused_mla_qkv_rope_quant_size", False)
+        hidden_states = torch.randn(s, b, 512, dtype=torch.bfloat16, device="cuda")
+        with (
+            mock.patch.dict(
+                os.environ, {"NVTE_FUSED_ATTN": "1", "NVTE_FLASH_ATTN": "0"}, clear=False
+            ),
+            caplog.at_level(logging.INFO, logger=mla_module.__name__),
+        ):
+            _, _, _, calls = _run_mla_fwd_bwd(
+                attention,
+                config,
+                hidden_states,
+                torch.randn_like(hidden_states),
+                ("fused_mla_q_rope_mxfp8", "fused_mla_kv_rope_mxfp8", "mxfp8_transpose_swizzle"),
+            )
+        logged = [r for r in caplog.records if "2 GiB limit" in r.getMessage()]
+        assert len(logged) == (1 if over_limit else 0)
+        assert calls == ([0, 1, 1] if over_limit else [1, 1, 0])
 
     def test_cuda_graph_replay(self):
         """The query and key/value autograd functions, forward and backward, captured in a CUDA

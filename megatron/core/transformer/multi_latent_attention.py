@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 from __future__ import annotations
 
+import logging
 import math
 import os
 from dataclasses import dataclass
@@ -137,6 +138,8 @@ if TYPE_CHECKING:
     from megatron.core.inference.contexts import BaseInferenceContext
     from megatron.core.packed_seq_params import PackedSeqParams
 
+logger = logging.getLogger(__name__)
+
 
 class _QuantizeKVForFusedAttn(torch.autograd.Function):
     """Bridge the autograd graph across mxfp8_quantize_only's tensor reconstruction."""
@@ -224,6 +227,30 @@ class _FusedQRoPEQuantForFusedAttn(torch.autograd.Function):
         """Attention returns a bf16 query gradient"""
         cos, sin = ctx.saved_tensors
         return fused_mla_q_rope_backward_(dq.contiguous(), cos, sin), None, None
+
+
+# TE's query RoPE + MXFP8 kernel and the key/value kernel writing attention's scale layout use
+# 32-bit offsets: they reject a BF16 key/value up-projection output [s, b, h, 256] of 2 GiB or more.
+_FUSED_MLA_QKV_ROPE_QUANT_MAX_KV_BYTES = 2**31
+_logged_fused_mla_qkv_rope_quant_size = False
+
+
+def _fits_fused_mla_qkv_rope_quant_kernels(kv: torch.Tensor) -> bool:
+    """Whether TE's fused query (and attention-layout key/value) RoPE + MXFP8 kernels accept the
+    key/value up-projection output ``kv`` [s, b, h, 256]; logs once when it is too large."""
+    global _logged_fused_mla_qkv_rope_quant_size
+    if kv.shape[2] % 2 != 0:
+        return False
+    if kv.numel() * kv.element_size() < _FUSED_MLA_QKV_ROPE_QUANT_MAX_KV_BYTES:
+        return True
+    if not _logged_fused_mla_qkv_rope_quant_size:
+        _logged_fused_mla_qkv_rope_quant_size = True
+        logger.info(
+            f"use_fused_mla_kv_rope_quant: the key/value up-projection output {tuple(kv.shape)} "
+            "is at or above the 2 GiB limit of the fused MLA query RoPE + MXFP8 kernel; the "
+            "query is RoPE'd and quantized separately."
+        )
+    return False
 
 
 def _is_mxfp8_attention_active() -> bool:
@@ -373,12 +400,11 @@ class MultiLatentAttention(Attention):
             and self.config.qk_pos_emb_head_dim == 64
             and self.config.v_head_dim == 128
         )
-        # On top of the key/value kernel: the query RoPE and quantization in one TE kernel, and
-        # both kernels writing the scales in attention's layout (no separate scale permute and
-        # swizzle).
+        # When TE has it, use_fused_mla_kv_rope_quant also runs the query RoPE and quantization in
+        # one TE kernel, with both kernels writing the scales in attention's layout (no separate
+        # scale permute and swizzle). Same bits; an older TE keeps the key/value-only path.
         self._use_fused_qkv_rope_quant = (
             self._use_fused_kv_rope_quant
-            and getattr(self.config, "use_fused_mla_qkv_rope_quant", False)
             and fused_mla_q_rope_mxfp8 is not None
             and self.config.qk_head_dim + self.config.qk_pos_emb_head_dim == 192
         )
@@ -1186,6 +1212,7 @@ class MLASelfAttention(MultiLatentAttention):
                 and q.dtype == torch.bfloat16
                 and rotary_pos_cos.dtype == torch.bfloat16
                 and rotary_pos_sin.dtype == torch.bfloat16
+                and _fits_fused_mla_qkv_rope_quant_kernels(kv)
             )
             if use_fused_qkv_rope_quant:
                 # One kernel each for q and for k/v: RoPE, MXFP8 quantization and the scales in

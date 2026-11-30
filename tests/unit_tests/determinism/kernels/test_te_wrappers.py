@@ -1087,8 +1087,8 @@ def test_te_fused_mla_kv_rope_mxfp8_replays():
 
 def test_te_fused_mla_qkv_rope_mxfp8_attn_layout_replays():
     """The query RoPE + MXFP8 kernel and the key/value kernel writing attention's scale layout,
-    which MLA dispatches with use_fused_mla_qkv_rope_quant, and the query RoPE backward kernel
-    (in place) that is their backward."""
+    which use_fused_mla_kv_rope_quant dispatches when TE has them, and the query RoPE backward
+    kernel (in place) that is their backward."""
     from megatron.core.transformer import multi_latent_attention as mla
 
     if not _IS_BLACKWELL or mla.fused_mla_q_rope_mxfp8 is None:

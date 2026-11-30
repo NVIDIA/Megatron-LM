@@ -846,7 +846,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "quantization (fused_mla_kv_rope_mxfp8, use_fused_mla_kv_rope_quant), both replayed in "
         "test_te_wrappers.py, as are TE's query RoPE + MXFP8 kernel, the key/value kernel writing "
         "attention's scale layout and the in-place query RoPE backward "
-        "(use_fused_mla_qkv_rope_quant). "
+        "(the use_fused_mla_kv_rope_quant path when TE has them). "
         "The TE attention replay there also covers the config-derived "
         "softmax_scale MultiLatentAttention hands to its core attention. The TE FusedMLAQUpProj "
         "GEMM path and mxfp8_quantize_only are not replayed.",
