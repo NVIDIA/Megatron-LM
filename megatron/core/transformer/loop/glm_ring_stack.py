@@ -22,7 +22,7 @@ from megatron.core.utils import make_viewless_tensor
 
 
 def _publish_gate_input(value, bank, key):
-    """Retain the full pass input on the last PP rank while a distinct tensor is sent."""
+    """Retain the full pass input on its owning PP rank while a distinct tensor is sent."""
     entry = RingInjection(bank, key, value)
     outgoing = ring_injection_source(value, entry)
     # In forward-only mode the entry holds value itself. The scheduler may replace
@@ -68,8 +68,25 @@ class GLMRingStack(LoopHybridStack):
                 2,
                 getattr(self.config, "loop_recompute_ring_gates", False),
             )
-        if lap == self.config.loop_iterations + 1 and self.loop_ring.round_end:
-            yield from flops.head_schedule_work(self, tokens, tokens * sequence, sequence)
+        if lap == self.config.loop_iterations + 1:
+            if getattr(self.config, "loop_ring_shifted_heads", False):
+                if len(self.layers) == 0:
+                    yield from self._shifted_head_work(tokens, sequence)
+            elif self.loop_ring.round_end:
+                yield from flops.head_schedule_work(self, tokens, tokens * sequence, sequence)
+
+    def _shifted_head_work(self, tokens, sequence):
+        """Attribute MTP blocks to their producer and vocabulary projections to their consumer."""
+        # head_work_terms orders the LM projection, optional TV teacher projection,
+        # MTP block work, and the aggregate draft projections. Preserve the serial
+        # schedule's backward and recompute coefficients.
+        terms = tuple(flops.head_schedule_work(self, tokens, tokens * sequence, sequence))
+        projections = {0, len(terms) - 1}
+        if self.config.mtp_loss_type == "e2e_tv":
+            projections.add(1)
+        for i, term in enumerate(terms):
+            if (i in projections) == self.loop_ring.round_end:
+                yield term
 
     def ring_microbatch_work(self, sequence, batch, codes, *, depth=None):
         if not getattr(self.config, "loop_ring_separate_edges", False):
@@ -103,10 +120,18 @@ class GLMRingStack(LoopHybridStack):
         role = "prelude" if lap == 0 else "coda" if lap == rounds + 1 else "core"
         if chunk.role != role:
             raise ValueError(f"GLM lap {lap} cannot run the physical {chunk.role} chunk")
+        valid_mtp_role = not call.mtp_process or call.post_process
+        if getattr(self.config, "loop_ring_shifted_heads", False):
+            owns_mtp = (
+                role == "coda"
+                and len(self.layers) == 0
+                and self.pg_collection.pp.rank() == self.config.pipeline_model_parallel_size - 2
+            )
+            valid_mtp_role = call.mtp_process == owns_mtp
         if (
             call.pre_process != (lap == 0 and chunk.round_start)
             or call.post_process != (lap == rounds + 1 and chunk.round_end)
-            or (call.mtp_process and not call.post_process)
+            or not valid_mtp_role
         ):
             raise ValueError("GLM ring embedding and output roles do not match this call")
         if self._loop_depths is not None:

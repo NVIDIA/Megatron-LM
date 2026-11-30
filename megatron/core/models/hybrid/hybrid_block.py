@@ -729,6 +729,8 @@ class HybridStack(MegatronModule):
         """``post_process`` of the current call (see ``call_pre_process``): the stream readouts
         and the final norm."""
         roles = self.call_roles
+        if roles is not None and getattr(self.config, "loop_ring_shifted_heads", False):
+            return self.post_process and roles.mtp_process
         return self.post_process and (roles is None or roles.post_process)
 
     def physical_layers(self) -> tuple[nn.Module, ...]:

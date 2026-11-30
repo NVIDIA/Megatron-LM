@@ -10,7 +10,7 @@ from torch import Tensor
 
 from megatron.core import tensor_parallel
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
-from megatron.core.context_parallel import ContextParallelBatch
+from megatron.core.context_parallel import ContextParallelBatch, convert_cp_layout
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
@@ -22,7 +22,7 @@ from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import Yar
 from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.models.hybrid import HybridLayerEntry
 from megatron.core.models.hybrid.layers import utils as layer_utils
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
@@ -41,6 +41,8 @@ from megatron.core.transformer.mtp_sequence_roll import (
 )
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
+    MultiTokenPredictionInputs,
+    mtp_cp_layouts,
     mtp_on_this_rank,
     process_mtp_loss,
 )
@@ -515,10 +517,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         self.mtp_process = (
             (self.mtp_pattern is not None or self.mtp_layer_config_list is not None)
             and self.mtp_num_depths > 0
-            # The following forces MTP to be on the final pipeline stage. It might be more optimal
-            # to split the hybrid layer pattern into pipeline stages before parsing the pattern for
-            # the current pipeline stage. This could also enable MTP standalone (MTP in a pipeline
-            # stage separate from loss) to be supported in the hybrid model.
             and mtp_on_this_rank(
                 layout=self.config.pipeline_model_parallel_layout,
                 mtp_num_layers=self.config.mtp_num_layers,
@@ -526,6 +524,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 vp_stage=self.vp_stage,
                 pp_group=self.pg_collection.pp,
                 vp_size=self.config.virtual_pipeline_model_parallel_size,
+                shifted_heads=getattr(self.config, "loop_ring_shifted_heads", False),
             )
         )
         list_section_needs_standard_rope = not self._decoder_uses_mla or (
@@ -626,7 +625,11 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             layer_config_list=layer_config_list,
             pp_layer_offset=layer_offset,
             vp_stage=self.vp_stage,
-            post_process=self.post_process,
+            post_process=(
+                self.mtp_process
+                if getattr(config, "loop_ring_shifted_heads", False)
+                else self.post_process
+            ),
             dtype=config.params_dtype,
             pg_collection=self.pg_collection,
             hash_moe_layer_threshold=hash_moe_layer_threshold or None,
@@ -671,7 +674,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
 
         # Output. LinearCrossEntropyModule is a ColumnParallelLinear that can also fuse the LM head
         # with the cross-entropy loss (`--cross-entropy-fusion-impl linear`), as in GPTModel.
-        if post_process or self.mtp_process:
+        if post_process or (
+            self.mtp_process and not getattr(config, "loop_ring_shifted_heads", False)
+        ):
             self.output_layer = LinearCrossEntropyModule(
                 config.hidden_size,
                 self.vocab_size,
@@ -877,6 +882,10 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
         in_inference_mode = InferenceMode.is_active()
+        if getattr(self.config, "loop_ring_shifted_heads", False) and (
+            in_inference_mode or inference_context is not None or not compute_mtp_loss
+        ):
+            raise ValueError("The shifted ring requires a training or evaluation forward with MTP enabled")
         if self._has_custom_layers and (inference_context is not None or in_inference_mode):
             raise ValueError("Custom hybrid layers do not support inference contexts yet.")
 
@@ -886,6 +895,12 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         # Caller-supplied embeddings also feed the MTP block (the same object: embed() passes a
         # given decoder_input through untouched).
         mtp_decoder_input = decoder_input
+        received_mtp = None
+        if getattr(self.config, "loop_ring_shifted_heads", False) and self.call_post_process:
+            received_mtp = self._receive_mtp_heads(
+                input_ids=input_ids, position_ids=position_ids, labels=labels, loss_mask=loss_mask,
+                mtp_input_mask=mtp_input_mask, packed_seq_params=packed_seq_params, cp_batch=cp_batch,
+            )
 
         decoder_input, decoder_padding_mask, hash_input_ids = self.embed(
             input_ids,
@@ -995,6 +1010,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 loss_mask=loss_mask,
                 mtp_input_mask=mtp_input_mask,
                 mtp_decoder_input=mtp_decoder_input,
+                received_mtp=received_mtp,
                 packed_seq_params=packed_seq_params,
                 padding_mask=padding_mask,
                 cp_batch=cp_batch,
@@ -1007,6 +1023,45 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 output_processor_context=output_processor_context,
                 decoder_input=decoder_input,
             )
+
+    def _receive_mtp_heads(
+        self, *, input_ids, position_ids, labels, loss_mask, mtp_input_mask, packed_seq_params, cp_batch
+    ):
+        """Unpack the MTP edge. Only the normalized trunk enters the empty loss-stage decoder."""
+        packet = self.decoder.input_tensor
+        states = 1 + self.config.mtp_num_layers
+        if packet is None or packet.ndim != 3 or packet.size(0) % states:
+            raise ValueError(f"Shifted MTP heads require {states} equal sequence-major activations")
+        trunk = packet.narrow(0, 0, packet.size(0) // states)
+        boundary, attention = mtp_cp_layouts(self.config, cp_batch)
+        cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
+        if cp_group.size() > 1 and boundary != attention:
+            if cp_batch is None:
+                raise ValueError("Split MTP with different CP layouts requires cp_batch")
+            # The first row group is the live normalized trunk in the MTP layout.
+            # Main CE consumes boundary-layout labels. TV and draft CE retain the
+            # original packet and use the same attention-layout rows as the producer.
+            trunk = convert_cp_layout(
+                trunk, attention, boundary, cp_group, self.config.sequence_parallel,
+                self.tp_group,
+                resolve_tp_cp_group(
+                    self.pg_collection.tp_cp, packed_seq_params,
+                    sequence_parallel=self.config.sequence_parallel, tp_group=self.tp_group,
+                ),
+                cp_batch.thd_plan,
+            )
+            batch = cp_batch.get_batch(attention)
+            input_ids, position_ids = batch["tokens"], batch["position_ids"]
+            labels, loss_mask = batch["labels"], batch["loss_mask"]
+            if mtp_input_mask is not None:
+                mtp_input_mask = batch["mtp_input_mask"]
+            packed_seq_params = cp_batch.get_packed_seq_params(attention)
+        self.decoder.set_input_tensor(trunk)
+        return packet, MultiTokenPredictionInputs(
+            hidden_states=trunk, input_ids=input_ids, position_ids=position_ids,
+            labels=labels, loss_mask=loss_mask, mtp_input_mask=mtp_input_mask,
+            packed_seq_params=packed_seq_params, decoder_input=None, mhc_multistream=None,
+        )
 
     def embed(
         self,
@@ -1206,6 +1261,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         loss_mask: Optional[Tensor] = None,
         mtp_input_mask: Optional[Tensor] = None,
         mtp_decoder_input: Optional[Tensor] = None,
+        received_mtp: Optional[tuple[Tensor, MultiTokenPredictionInputs]] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         padding_mask: Optional[Tensor] = None,
         cp_batch: ContextParallelBatch | None = None,
@@ -1291,6 +1347,10 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                     "MTP requires both input_ids and position_ids when precomputed "
                     "decoder_input embeddings are not provided."
                 )
+        elif received_mtp is not None:
+            mtp_hidden_states, mtp_inputs = received_mtp
+
+        if mtp_inputs is not None:
             # Prepare only after converting to the MTP layout: prepared rows belong
             # to these token IDs and this packed metadata, not the decoder layout.
             mtp_cp_group = resolve_cp_group(self.pg_collection.cp, mtp_inputs.packed_seq_params)
@@ -1323,9 +1383,11 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 and mtp_inputs.mtp_input_mask is None
                 and getattr(self.config, "attention_cp_layout", None) != "contiguous"
             ):
-                roll_position_ids = getattr(self.embedding, "add_position_embedding", True)
+                roll_position_ids = mtp_forward_ran and getattr(
+                    self.embedding, "add_position_embedding", True
+                )
                 fields = []
-                if mtp_inputs.input_ids is not None:
+                if mtp_inputs.input_ids is not None and (mtp_forward_ran or mtp_inputs.labels is None):
                     fields.append(MTPSequenceRollField("input_ids", mtp_inputs.input_ids, -1, 0, 0))
                 if roll_position_ids and mtp_inputs.position_ids is not None:
                     fields.append(
@@ -1345,6 +1407,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 sequence_roll_context = sequence_roll_context.prepare_fields(
                     fields, max_offset=max_offset
                 )
+        if mtp_forward_ran:
             mtp_hidden_states = self.mtp(
                 input_ids=mtp_inputs.input_ids,
                 position_ids=mtp_inputs.position_ids,
@@ -1372,7 +1435,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         if not post_process:
             return mtp_hidden_states if mtp_forward_ran else hidden_states
 
-        if self.config.mtp_num_layers is not None and mtp_process:
+        if self.config.mtp_num_layers is not None and (mtp_process or received_mtp is not None):
             assert self.config.mtp_num_layers > 0
             if is_spec_decode:
                 assert inference_context is not None
@@ -1388,8 +1451,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                     # Non-block scope: direct assignment; the controller will set
                     # this back to None after reading to allow GC.
                     inference_context.mtp_decoder_hidden_states = hidden_states
-            elif mtp_forward_ran:
-                assert mtp_inputs is not None
+            elif mtp_inputs is not None:
                 # For RL (labels is None), process_mtp_loss derives labels from
                 # input_ids to match the SFT label format.
                 hidden_states = process_mtp_loss(

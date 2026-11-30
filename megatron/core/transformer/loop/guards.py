@@ -1542,6 +1542,13 @@ def _separate_ring_chunk(config, roles, offset, length, rank):
         length if role == "core" else 0,
         length if role == "coda" else 0,
     )
+    if getattr(config, "loop_ring_shifted_heads", False):
+        # The final physical rank starts each core pass and then starts the coda.
+        # The penultimate rank finishes the prelude and both passes, sharing their
+        # residual locally. The empty head chunk finishes the entire coda.
+        start = rank == 0 if role == "prelude" else rank == stages - 1 and bool(length)
+        end = rank == stages - 2 if role != "coda" else rank == stages - 1 and not length
+        return LoopRingChunk(offset, local, start, end, role=role)
     return LoopRingChunk(offset, local, rank == 0, rank == stages - 1, role=role)
 
 
@@ -1589,7 +1596,18 @@ def validate_ring_layout(
             rank = index % config.pipeline_model_parallel_size
             chunk = _separate_ring_chunk(config, roles, offset, len(segment), rank)
             section = index // config.pipeline_model_parallel_size
-            if section >= 3 or chunk.role != ("prelude", "core", "coda")[section]:
+            if getattr(config, "loop_ring_shifted_heads", False):
+                last = config.pipeline_model_parallel_size - 1
+                roles_by_chunk = (
+                    ("core", "coda", "coda") if rank == last else ("prelude", "core", "coda")
+                )
+                # MTP and the output heads each own a physical chunk after the trunk.
+                heads = section == 2 and rank >= last - 1
+                if section >= 3 or chunk.role != roles_by_chunk[section] or bool(segment) == heads:
+                    raise ValueError(
+                        "Shifted ring pattern does not match the two-pass split-head layout"
+                    )
+            elif section >= 3 or chunk.role != ("prelude", "core", "coda")[section]:
                 raise ValueError(
                     "Separate ring patterns must contain P prelude, P core and P coda chunks"
                 )

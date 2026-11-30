@@ -991,6 +991,8 @@ def mtp_on_this_rank(
     vp_stage: Optional[int] = None,
     pp_group: Optional[torch.distributed.ProcessGroup] = None,
     vp_size: Optional[int] = None,
+    shifted_heads: bool = False,
+    include_loss_stage: bool = False,
 ) -> bool:
     """
     Check if there is MTP on the current rank.
@@ -1002,7 +1004,9 @@ def mtp_on_this_rank(
             - Otherwise, checks all virtual pipeline ranks of the current pipeline rank. Returns
               True if any virtual sub-rank includes at least one MTP layer.
         - If no custom layout is provided, assumes all MTP layers (if any) are placed on the last
-          pipeline stage. The function returns True only on the last pipeline stage.
+          pipeline stage. A shifted ring builds the block on the penultimate stage.
+        - For data loading, include_loss_stage also requests token IDs and position IDs on
+          the shifted projection rank, including when losses derive labels from input IDs.
     """
     if layout is not None and hasattr(layout, "pipeline_model_parallel_layout"):
         # Backward-compat: some callers pass a TransformerConfig as the first
@@ -1010,6 +1014,7 @@ def mtp_on_this_rank(
         _config = layout
         layout = _config.pipeline_model_parallel_layout
         mtp_num_layers = _config.mtp_num_layers
+        shifted_heads = getattr(_config, "loop_ring_shifted_heads", False)
     if layout is None and mtp_num_layers is None:
         # No MTP layers anywhere, so the pipeline rank is not needed.
         return False
@@ -1039,11 +1044,12 @@ def mtp_on_this_rank(
                     mtp_on_this_rank = True
                     break
     else:
-        # without custom PP layout, we only support put all of MTP layers on the last pipeline stage
+        # The shifted ring places the recurrent MTP block one PP hop before the loss.
         if mtp_num_layers is not None:
             if pp_size is None:
                 pp_size = parallel_state.get_pipeline_model_parallel_world_size()
-            mtp_on_this_rank = pp_rank == pp_size - 1
+            mtp_stage = pp_size - (2 if shifted_heads else 1)
+            mtp_on_this_rank = pp_rank == mtp_stage or (include_loss_stage and pp_rank == pp_size - 1)
             if mtp_on_this_rank and not ignore_virtual and vp_size not in (None, 1):
                 assert (
                     vp_stage is not None
@@ -1060,7 +1066,7 @@ def get_mtp_ranks(pp_ranks: List[int], config: TransformerConfig) -> List[int]:
     if config.mtp_num_layers is None:
         return []
     if config.pipeline_model_parallel_layout is None:
-        return [pp_ranks[-1]]
+        return [pp_ranks[-2 if getattr(config, "loop_ring_shifted_heads", False) else -1]]
     layout = config.pipeline_model_parallel_layout.layout
     for pp_rank in range(len(layout)):
         for vpp_rank in range(len(layout[pp_rank])):
@@ -1126,9 +1132,11 @@ def get_mtp_num_layers_to_build(
         if vp_size not in (None, 1):
             assert vp_stage is not None, "vp_stage must be passed if virtual pipeline is enabled"
         is_last_vp_stage = vp_size in (None, 1) or vp_stage == vp_size - 1
-        is_last_pp_stage = pp_rank == config.pipeline_model_parallel_size - 1
+        mtp_stage = config.pipeline_model_parallel_size - (
+            2 if getattr(config, "loop_ring_shifted_heads", False) else 1
+        )
         num_layers_to_build = (
-            config.mtp_num_layers if is_last_pp_stage and is_last_vp_stage else 0
+            config.mtp_num_layers if pp_rank == mtp_stage and is_last_vp_stage else 0
         ) or 0
     return num_layers_to_build
 
@@ -3180,6 +3188,25 @@ class MultiTokenPredictionInputs:
     attn_res_sources: Optional[tuple] = None
 
 
+def mtp_cp_layouts(config, cp_batch):
+    """Return decoder-boundary and MTP attention layouts for this microbatch."""
+    source_layout = (
+        cp_batch.boundary_layout
+        if cp_batch is not None
+        else (
+            config.linear_cp_layout
+            if getattr(config, "_linear_cp_layout_explicit", True)
+            else config.cp_partition_mode
+        )
+    )
+    target_layout = (
+        config.attention_cp_layout
+        if getattr(config, "_linear_cp_layout_explicit", True)
+        else source_layout
+    )
+    return source_layout, target_layout
+
+
 def _scatter_mtp_padding_mask(
     padding_mask: Optional[Tensor], *, sequence_parallel: bool, tp_group
 ) -> Optional[Tensor]:
@@ -3393,20 +3420,7 @@ class MultiTokenPredictionBlock(MegatronModule):
         attn_res_sources: Optional[tuple] = None,
     ) -> MultiTokenPredictionInputs:
         """Prepare MTP inputs, including the batch-major, optionally SP-sharded padding mask."""
-        source_layout = (
-            cp_batch.boundary_layout
-            if cp_batch is not None
-            else (
-                self.config.linear_cp_layout
-                if getattr(self.config, "_linear_cp_layout_explicit", True)
-                else self.config.cp_partition_mode
-            )
-        )
-        target_layout = (
-            self.config.attention_cp_layout
-            if getattr(self.config, "_linear_cp_layout_explicit", True)
-            else source_layout
-        )
+        source_layout, target_layout = mtp_cp_layouts(self.config, cp_batch)
         runtime_cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
         assert runtime_cp_group is not None, "MTP requires a context-parallel group"
         runtime_tp_cp_group = resolve_tp_cp_group(

@@ -262,6 +262,10 @@ class P2PCommunicator:
 
         return recv_prev_shape, recv_next_shape
 
+    def _static_recv_shapes(self, tensor_shape, recv_prev, recv_next):
+        """Return receive-buffer shapes for the two independently posted directions."""
+        return tensor_shape, tensor_shape
+
     def _communicate(
         self,
         *,
@@ -289,9 +293,8 @@ class P2PCommunicator:
                 whether tensor should be received from next rank.
 
             tensor_shape (List[int] or torch.Size, required):
-                shape of tensor to receive (this method assumes that all
-                tensors sent and received in a single function call are
-                the same shape).
+                Base activation shape used to allocate static receive buffers.
+                A layout-specific communicator can adjust it in each direction.
 
             wait_on_reqs (boolean, optional, default=False):
                 For non-batched p2p communication, wait on each request
@@ -317,8 +320,9 @@ class P2PCommunicator:
                 tensor_send_next, tensor_send_prev, recv_prev, recv_next
             )
         else:
-            recv_prev_shape = tensor_shape
-            recv_next_shape = tensor_shape
+            recv_prev_shape, recv_next_shape = self._static_recv_shapes(
+                tensor_shape, recv_prev, recv_next
+            )
 
         def create_tensor_recv_prev():
             return torch.empty(

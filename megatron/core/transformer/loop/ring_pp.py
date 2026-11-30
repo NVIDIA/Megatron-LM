@@ -100,8 +100,8 @@ class LoopRingCall(HybridStackCallRoles):
     checkpoint: bool = False
     # A step-owned dictionary shared by this physical chunk's round views.
     sparse_banks: Optional[dict] = field(default=None, compare=False, repr=False)
-    # In the separate-edge schedule each call runs only its physical section. On the
-    # last PP rank the prelude publishes a gated residual for the next core view.
+    # In the separate-edge schedule each call runs one logical section. The rank
+    # closing the prelude and each core pass retains the residual for the next gate.
     lap: Optional[int] = None
     depth: Optional[int] = None
     model_work: Optional[Tuple[float, float, float]] = field(default=None, repr=False)
@@ -322,6 +322,12 @@ class LoopRingRoundView(nn.Module):
         self.chunk_index = chunk_index
         self.rounds = rounds
         self.lap = lap
+        if getattr(config, "loop_ring_shifted_heads", False):
+            # Physical visits remain 0..3 on all ranks for the 1F1B schedule.
+            # On the last rank they execute core1, core2, coda and the heads.
+            self.lap = {"prelude": 0, "core": round_index + 1, "coda": rounds + 1}[
+                decoder.loop_ring.role
+            ]
         self.view_index = round_index * chunks + chunk_index if lap is None else lap
         self.views = rounds * chunks if lap is None else rounds + 2
         self.gate_banks = gate_banks
@@ -379,9 +385,9 @@ class LoopRingRoundView(nn.Module):
                 f"Ring round view {self.view_index}: call {self.calls} of the step got microbatch "
                 f"{current} (the schedule runs every chunk's microbatches in order)"
             )
-        if self._float16:
-            kwargs["fp32_output"] = self.view_index == self.views - 1
         roles = self.roles_for(microbatch)
+        if self._float16:
+            kwargs["fp32_output"] = roles.post_process and self.view_index == self.views - 1
         with loop_ring_call(decoder, roles):
             output = self.module(*args, **kwargs)
         if self.online_exit is not None and not roles.post_process:
@@ -672,7 +678,7 @@ def _check_chunk_counts(
             rounds if role in (None, "core") else 0,
             int(ring.round_start and role in (None, "prelude")),
             int(ring.round_end and role in (None, "coda")),
-            int(state.built[2] and ring.round_end and role in (None, "coda")),
+            int(state.built[2]),
         )
         got = {key: tuple(value) for key, value in chunk_counts.items()}
         want = {
@@ -687,9 +693,14 @@ def _check_chunk_counts(
             )
 
 
-def _ring_view_layout(config):
+def _ring_view_layout(config, stage=None):
     """Ordered (physical chunk, zero-based core pass) pairs seen by interleaved 1F1B."""
     rounds = config.loop_iterations
+    if getattr(config, "loop_ring_shifted_heads", False):
+        if stage is None:
+            raise ValueError("Shifted ring views require the physical PP rank")
+        if stage == config.pipeline_model_parallel_size - 1:
+            return ((0, 0), (0, 1), (1, 1), (2, 1))
     if getattr(config, "loop_ring_separate_edges", False):
         return ((0, 0), *((1, r) for r in range(rounds)), (2, rounds - 1))
     chunks = getattr(config, "virtual_pipeline_model_parallel_size", None) or 1
@@ -777,7 +788,7 @@ class LoopRingSchedule:
         ``[sequence, batch]``: the sum of every chunk's ``ring_microbatch_work`` over the
         pipeline (one all-reduce per model and shape; every pipeline rank runs the same steps, so
         every rank asks at the same step)."""
-        layout = _ring_view_layout(states[0].decoder.config)
+        layout = _ring_view_layout(states[0].decoder.config, pp_group.rank())
         cache = self._model_work.setdefault(states[0].model, {})
         key = (int(sequence), int(batch), depth, getattr(states[0].decoder, "ring_issued_sequence", None))
         if key not in cache:
@@ -861,10 +872,10 @@ class LoopRingSchedule:
         model_config = get_model_config(chunks[0])
         states = self._chunk_states(chunks, model_config)
         chunk_count = len(states)
-        layout = _ring_view_layout(model_config)
         separate_edges = getattr(model_config, "loop_ring_separate_edges", False)
         pp_group = pg_collection.pp
         stages, stage = pp_group.size(), pp_group.rank()
+        layout = _ring_view_layout(model_config, stage)
         if stages != model_config.pipeline_model_parallel_size:
             raise ValueError(
                 f"Loop ring: the pipeline group has {stages} ranks, the config "
@@ -956,8 +967,13 @@ class LoopRingSchedule:
         ring_config.finalize_model_grads_func = (
             finalize if model_config.finalize_model_grads_func is not None else None
         )
-        communicator_type = RingOnlineCommunicator if online_exit is not None else P2PCommunicator
-        communicator = communicator_type(pp_group=pp_group, config=ring_config)
+        if getattr(ring_config, "loop_ring_shifted_heads", False):
+            from megatron.core.transformer.loop.shifted_heads_p2p import ShiftedHeadsCommunicator
+
+            communicator = ShiftedHeadsCommunicator(pp_group, ring_config, num_microbatches)
+        else:
+            communicator_type = RingOnlineCommunicator if online_exit is not None else P2PCommunicator
+            communicator = communicator_type(pp_group=pp_group, config=ring_config)
 
         # No cache survives an abandoned schedule invocation. Checkpoint replays capture
         # their specific microbatch banks, independent of this forward lookup table.
@@ -1042,6 +1058,7 @@ class LoopRingSchedule:
             depths=depths,
             grad_enabled=grad_enabled,
             finalized=ring_config.finalize_model_grads_func is not None and not forward_only,
+            layout=layout,
         )
         counts = [state.decoder.take_ring_counts() for state in states]
         _check_chunk_counts(states, counts, num_microbatches, depths)
@@ -1065,7 +1082,7 @@ class LoopRingSchedule:
                 model_work,
                 pp_group,
                 getattr(pg_collection, "tp_dp_cp", None),
-                core_indices=(1,) if separate_edges else None,
+                core_indices=(layout[1][0],) if separate_edges else None,
                 max_depth=model_config.loop_iterations if depths is not None else None,
                 online_decisions=online_exit.records() if online_exit is not None else (),
             )
@@ -1088,6 +1105,7 @@ class LoopRingSchedule:
         batch,
         grad_enabled,
         finalized,
+        layout,
         depths=None,
     ) -> None:
         """The step-end invariants of the module docstring (raise on the first violation)."""
@@ -1114,7 +1132,6 @@ class LoopRingSchedule:
             raise RuntimeError(
                 f"Loop ring: the finalize wrapper ran {finalize.calls} times in this step"
             )
-        layout = _ring_view_layout(states[0].decoder.config)
         for index, state in enumerate(states):
             chunk_codes = _chunk_codes(layout, codes, index)
             if depths is None:

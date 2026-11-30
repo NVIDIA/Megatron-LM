@@ -131,6 +131,8 @@ def get_batch(data_iterator, vp_stage=None, pg_collection: Optional[ProcessGroup
             mtp_on_this_rank=mtp_on_this_rank_func(
                 layout=cfg.model.transformer.pipeline_model_parallel_layout,
                 mtp_num_layers=cfg.model.transformer.mtp_num_layers,
+                shifted_heads=getattr(cfg.model.transformer, "loop_ring_shifted_heads", False),
+                include_loss_stage=True,
                 ignore_virtual=False,
                 vp_stage=vp_stage,
                 pp_group=pg_collection.pp,
@@ -175,6 +177,8 @@ def get_batch(data_iterator, vp_stage=None, pg_collection: Optional[ProcessGroup
     mtp_on_this_rank = mtp_on_this_rank_func(
         layout=cfg.model.transformer.pipeline_model_parallel_layout,
         mtp_num_layers=cfg.model.transformer.mtp_num_layers,
+        shifted_heads=getattr(cfg.model.transformer, "loop_ring_shifted_heads", False),
+        include_loss_stage=True,
         ignore_virtual=False,
         vp_stage=vp_stage,
         pp_group=pp_group,
@@ -707,12 +711,19 @@ if __name__ == "__main__":
         args, model_cfg, data_cfg=gpt_data_config_from_args(args)
     )
     set_run_config(full_config)
+    get_embedding_ranks = None
+    if full_config.model.transformer.loop_ring_shifted_heads:
+        # Include the embedding and recurrent MTP stages. Include the output
+        # stage only when its projection shares the input embedding weight.
+        from pretrain_gpt import get_embedding_ranks
+
     pretrain(
         full_config,
         train_valid_test_datasets_provider,
         ModelType.encoder_or_decoder,
         forward_step,
         store=store,
+        get_embedding_ranks=get_embedding_ranks,
     )
     if (
         full_config.model.transformer.cuda_graph_impl == "full_iteration"

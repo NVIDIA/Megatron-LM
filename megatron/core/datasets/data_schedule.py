@@ -371,7 +371,7 @@ def prepare_thd_static_batch_for_full_iteration_cuda_graph(
             data_iterator,
             vpp_size=vpp_size,
             mtp_on_this_rank=mtp_on_this_pipeline_rank(
-                config, ignore_virtual=False, vp_stage=vp_stage
+                config, ignore_virtual=False, vp_stage=vp_stage, include_loss_stage=True
             ),
             vp_stage=vp_stage,
             dynamic_cp=dynamic_cp,
@@ -747,13 +747,16 @@ class DpBalancedScheduler(BasePackingScheduler):
         is_first_pp = pp_group.rank() == 0
         is_last_pp = pp_group.rank() == pp_group.size() - 1
         vpp_size = config.virtual_pipeline_model_parallel_size or 1
-        mtp_on_this_pp = mtp_on_this_pipeline_rank(
+        needs_mtp_data = partial(
+            mtp_on_this_pipeline_rank,
             layout=getattr(config, 'pipeline_model_parallel_layout', None),
             mtp_num_layers=getattr(config, 'mtp_num_layers', None),
-            ignore_virtual=True,
             pp_group=pp_group,
             vp_size=vpp_size,
+            shifted_heads=getattr(config, 'loop_ring_shifted_heads', False),
+            include_loss_stage=True,
         )
+        mtp_on_this_pp = needs_mtp_data(ignore_virtual=True)
 
         vpp_needs_data = None
         if vpp_size > 1:
@@ -770,14 +773,7 @@ class DpBalancedScheduler(BasePackingScheduler):
                 vpp_needs_data[-1] = True
             if mtp_on_this_pp:
                 for vp_stage in range(vpp_size):
-                    if mtp_on_this_pipeline_rank(
-                        layout=getattr(config, 'pipeline_model_parallel_layout', None),
-                        mtp_num_layers=getattr(config, 'mtp_num_layers', None),
-                        ignore_virtual=False,
-                        vp_stage=vp_stage,
-                        pp_group=pp_group,
-                        vp_size=vpp_size,
-                    ):
+                    if needs_mtp_data(ignore_virtual=False, vp_stage=vp_stage):
                         vpp_needs_data[vp_stage] = True
 
         # Only TP rank 0 reads data, so a rank that runs out must tell the others
