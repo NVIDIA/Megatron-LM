@@ -366,8 +366,10 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         self.attention_type = attention_type
         self.batch_invariant_mode = config.batch_invariant_mode
         self.flash_attention_version = config.flash_attention_version
-        if torch.cuda.is_available():
-            # Read the device for FlashAttention-4's num_splits here, off the forward path.
+        if torch.cuda.is_available() and not config.use_cpu_initialization:
+            # Read the device for FlashAttention-4's num_splits here, off the forward path. A layer
+            # built under CPU initialization must not query the CUDA device; its first forward
+            # reads it instead.
             _fa4_can_split_kv(torch.cuda.current_device())
 
         # Cache the YaRN concentration factor (a.k.a. attention factor / mscale),
