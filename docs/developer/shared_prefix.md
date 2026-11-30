@@ -105,7 +105,35 @@ does not fit raises `ValueError`.
 | Gated delta product | Chunkwise context parallelism. The CuTeDSL kernel. A forward that carries a convolution state. An inference context. A CUDA graph capture or warm-up pass. |
 | Whole model | A halo below the MTP depth plus one. Hidden dropout in the model config or in a layer of the stack. MTP hidden-state mixing (`mtp_hsm`). `batch_invariant_mode`. A CUDA graph capture or warm-up pass that holds a shared-prefix pack. An inference context. An MTP loss with gradients and without `loss_mask`. |
 | MoE router | Sinkhorn and quantile-balancing routing. `moe_expert_capacity_factor`. `moe_expert_rank_capacity_factor`. `moe_input_jitter_eps`. `moe_router_force_load_balancing`. `moe_router_force_biased`. `mlp_chunks_for_training` above 1. `tokens_per_sample` on the pack. The contiguous context-parallel layout above context-parallel size 1. A CUDA graph capture or warm-up pass. |
+| megatron/rl | At launch: `--rl-training-cuda-graphs`, `--cuda-graph-impl full_iteration`, local CUDA graphs of the MoE router, hidden dropout, attention dropout, batch-invariant mode, the cuDNN Mamba backend and `global_aux_loss`. |
 | Consumers that do not handle the fields | `GatedDeltaNet`, `GatedDeltaNet2` and `KimiDeltaAttention`. Multi-latent attention and `AbsorbedMLASelfAttention`. `DSAttention` and the packed DSv4 and CSA attention. A custom hybrid layer that does not set `supports_shared_prefix`. A transformer layer under Transformer Engine CUDA graphs, at every replay. An MoE layer with partial CUDA graphs (`moe_router`, `moe_preprocess`). The LLaVA truncation of a pack. |
+
+## The megatron/rl packer
+
+`--rl-sequence-packing-share-prefixes` makes the sequence packer of `megatron/rl` a producer.
+It needs `--rl-use-sequence-packing`.
+
+- A prompt is the tokens before the first generated token.
+- `find_shared_prefixes` groups the sequences by the tokens of their prompts.
+- In each bin, the first sequence with a prompt is stored whole. The other sequences with
+  that prompt keep their halo and their own tokens.
+- The halo is the MTP depth of the model plus one.
+- A bin gets the fields only when it holds a dependent segment.
+- A CUDA graph captured on a bin without the fields would replay the flat computation on a
+  later bin. `RLConfig.validate_run` therefore stops the run at launch with
+  `--rl-training-cuda-graphs` or `--cuda-graph-impl full_iteration`.
+- The first bin with the fields comes after the first rollouts. `check_share_prefixes_model`
+  therefore refuses at launch the model settings that such a bin does not support.
+- The loss mask is 0 on prompt tokens. With the option the training forward of `train_rl.py`
+  gives it to `get_logprobs`, which passes it to the model for the MTP loss. The MTP loss
+  then counts generated tokens only. Without the option the MTP loss counts every token of
+  a bin. For a model with MTP the two settings therefore train different MTP objectives.
+- Under context parallelism the packer pads every sequence to a slot. In a bin with the
+  fields the pad rows weigh 0 in the router statistics. In a bin without them the router
+  counts the pad rows, as it does without the option: `megatron/rl` passes no padding mask.
+- `global_aux_loss` reduces over the data-parallel ranks. A bin without the fields takes its
+  rows times the ranks as the token count of the step. A bin with the fields takes the
+  tokens of the ranks. `check_share_prefixes_model` therefore refuses this loss at launch.
 
 ## Limits
 
@@ -121,5 +149,7 @@ does not fit raises `ValueError`.
   halo and batch-invariant mode.
 - A shared-prefix pack and its flat pack sum in a different order. Their results agree to
   rounding, not bit for bit.
+- An MoE router behind a Mamba layer gets inputs that agree with the flat pack to rounding
+  only. A token with two nearly tied router scores can then go to another expert.
 - No test runs a model with pipeline parallelism above 1, dynamic context parallelism
   (`local_cp_size`), fine-grained activation offloading or the HybridEP dispatcher.
