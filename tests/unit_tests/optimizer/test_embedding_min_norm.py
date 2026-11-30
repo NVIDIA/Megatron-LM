@@ -1,13 +1,20 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import argparse
+import json
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+import megatron.core.optimizer as optimizer_factory
+from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
-from megatron.core.optimizer import _get_megatron_optimizer_based_on_param_groups
+from megatron.core.optimizer import (
+    _get_megatron_optimizer_based_on_param_groups,
+    get_megatron_optimizer,
+)
 from megatron.core.optimizer.apply_param_norm_constraints import bind_param_norm_constraint
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer import MixedPrecisionOptimizer, copy_optimizer_param_metadata
@@ -18,6 +25,8 @@ from megatron.core.optimizer.param_norm_constraints import (
     ParamNormConstraint,
     collect_param_norm_constraints,
 )
+from megatron.core.optimizer.param_norm_validation import ParamNormCheck
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import _add_regularization_args
@@ -299,7 +308,7 @@ def test_embedding_min_norm_disabled_is_noop(monkeypatch):
         lambda *_args, **_kwargs: pytest.fail("disabled norm floor communicated"),
     )
 
-    DistributedOptimizer._configure_param_norm_constraints(optimizer)
+    DistributedOptimizer._configure_param_norm_constraints(optimizer, None)
     DistributedOptimizer._post_optimizer_step(optimizer)
 
     torch.testing.assert_close(embedding.main_param, torch.tensor([0.25, 0.0]))
@@ -397,12 +406,83 @@ def test_embedding_min_norm_rejects_non_distributed_embedding_optimizer():
     embedding = torch.nn.Parameter(torch.zeros(2, 2, dtype=torch.bfloat16))
     embedding.is_word_embedding_parameter = True
 
-    with pytest.raises(ValueError, match="distributed optimizer"):
+    with pytest.raises(ValueError, match="distributed optimizer, but .* replicated adam"):
         _get_megatron_optimizer_based_on_param_groups(
             OptimizerConfig(embedding_min_norm=1.0, bf16=True),
             model_chunks=[],
             param_groups=[{"params": [embedding]}],
         )
+
+
+@pytest.fixture
+def factory_peers(request):
+    """Use a bounded Gloo group for the factory's setup exchanges."""
+    dist = torch.distributed
+    timeout = timedelta(seconds=30)
+    if dist.is_initialized():
+        peers = dist.new_group(backend="gloo", timeout=timeout)
+    else:
+        if Utils.world_size == 1:
+            store, rank, size = dist.HashStore(), 0, 1
+        else:
+            store, rank, size = next(dist.rendezvous("env://", timeout=timeout))
+        # Consecutive tests can share torchrun's store, so give each group its own keys.
+        dist.init_process_group(
+            "gloo",
+            store=dist.PrefixStore(request.node.nodeid, store),
+            rank=rank,
+            world_size=size,
+            timeout=timeout,
+        )
+        peers = dist.group.WORLD
+    try:
+        yield peers
+    finally:
+        dist.destroy_process_group(peers)
+
+
+def test_megatron_fsdp_v2_rejects_floor_even_without_muon_wrappers(monkeypatch, factory_peers):
+    """The empty Muon route builds no FullyShardedOptimizer, so the factory rejects the floor."""
+    model = torch.nn.Linear(2, 2)
+    model.requires_grad_(False)  # No parameter group, so no wrapper would be built.
+    monkeypatch.setattr(optimizer_factory, "FullyShardedDataParallelV2", torch.nn.Linear)
+    monkeypatch.setattr(optimizer_factory, "HAVE_EMERGING_OPTIMIZERS", True)
+    monkeypatch.setattr(optimizer_factory, "_get_default_param_overrides", lambda *_: {})
+    config = OptimizerConfig(
+        optimizer="muon",
+        muon_split_qkv=False,
+        embedding_min_norm=1.0 if factory_peers.rank() == 0 else None,
+    )
+    with pytest.raises(
+        ValueError, match="setup failed on rank 0: .*not supported with Megatron FSDP"
+    ):
+        get_megatron_optimizer(
+            config,
+            [model],
+            pg_collection=ProcessGroupCollection(),
+            param_group_process_group=factory_peers,
+        )
+
+
+def test_muon_route_accepts_floor_without_ddp_wrapper(monkeypatch, factory_peers):
+    """A floor on rank 0 permits unwrapped and DDP chunks. FSDP v1 fails on every peer."""
+    monkeypatch.setattr(optimizer_factory, "HAVE_EMERGING_OPTIMIZERS", True)
+    monkeypatch.setattr(optimizer_factory, "_get_default_param_overrides", lambda *_: {})
+    config = OptimizerConfig(
+        optimizer="muon",
+        muon_split_qkv=False,
+        embedding_min_norm=1.0 if factory_peers.rank() == 0 else None,
+    )
+    frozen = torch.nn.Linear(2, 2).requires_grad_(False)  # No parameter group to build.
+    groups = dict(pg_collection=ProcessGroupCollection(), param_group_process_group=factory_peers)
+    get_megatron_optimizer(config, [frozen], **groups)
+    frozen.ddp_config = DistributedDataParallelConfig(use_megatron_fsdp=False)
+    get_megatron_optimizer(config, [frozen], **groups)
+    frozen.ddp_config = DistributedDataParallelConfig(use_megatron_fsdp=True)
+    with pytest.raises(
+        ValueError, match="setup failed on rank 0: .*not supported with Megatron FSDP"
+    ):
+        get_megatron_optimizer(config, [frozen], **groups)
 
 
 def test_embedding_min_norm_cli_flag():
@@ -480,3 +560,101 @@ def test_direct_optimizer_applies_embedding_floor(ddp_embedding):
     # With lr=0 every row keeps norm 1/4 until the floor rescales it to 2.
     norms = weight.float().norm(dim=1)
     torch.testing.assert_close(norms, torch.full_like(norms, 2.0))
+
+
+@pytest.mark.parametrize(
+    ("threshold", "use_dp_group"),
+    [(None, False), (1.0, False), (1.0, True)],
+    ids=["disabled", "world", "dp-construction-group"],
+)
+def test_embedding_floor_through_optimizer_builder(
+    threshold, use_dp_group, ddp_embedding, tmp_path, monkeypatch
+):
+    """The factory binds only when enabled and checks once; a step publishes the FP32 masters."""
+    model = ddp_embedding.module
+    lr = 1 / 64
+    if use_dp_group:
+        # A DP construction group holds every fragment of its TP tile's rows, so each TP tile
+        # can use its own threshold; TP partitions outside the group are not compared.
+        threshold += parallel_state.get_tensor_model_parallel_rank()
+    config = OptimizerConfig(
+        bf16=True,
+        use_distributed_optimizer=True,
+        lr=lr,
+        adam_beta1=0.0,
+        adam_beta2=0.0,
+        adam_eps=0.0,
+        weight_decay=0.0,
+        clip_grad=0.0,
+        embedding_min_norm=threshold,
+        config_logger_dir=str(tmp_path),
+    )
+    calls = []
+    for owner, method in [
+        (DistributedOptimizer, "_build_norm_plan_for_owned_params"),
+        (ParamNormCheck, "validate"),
+    ]:
+        original = getattr(owner, method)
+        monkeypatch.setattr(
+            owner, method, lambda *a, _f=original, _m=method: calls.append(_m) or _f(*a)
+        )
+    optimizer = get_megatron_optimizer(
+        config,
+        [ddp_embedding],
+        param_group_process_group=ddp_embedding.dp_cp_group if use_dp_group else None,
+    )
+    assert calls == (
+        ["validate"] if threshold is None else ["_build_norm_plan_for_owned_params", "validate"]
+    )
+    log_path = tmp_path / f"DistributedOptimizer.rank_{parallel_state.get_all_ranks()}.iter0.json"
+    assert json.loads(log_path.read_text())
+    [distributed_optimizer] = optimizer.chained_optimizers
+    plan = distributed_optimizer._param_norm_plan
+    assert plan is None if threshold is None else len(plan.entries) == 1
+
+    # With zero moments, zero epsilon and gradients of +-1, Adam subtracts exactly lr * grad.
+    # Identical inputs on every rank, with distinct rows in each TP and DP shard.
+    signs = torch.randint(2, (256, 64), device="cpu", generator=torch.Generator().manual_seed(17))
+    grad = signs.to(device=model.weight.device, dtype=torch.float32) * 2 - 1
+    vocab = slice(model.vocab_start_index, model.vocab_end_index)
+    model.weight.main_grad.copy_(grad[vocab])
+    assert optimizer.step()[0]
+
+    expected = 1 / 32 - lr * grad
+    if threshold is not None:  # Every row is below the threshold after Adam.
+        expected = 2 * threshold * torch.nn.functional.normalize(expected, dim=1)
+    local = expected[vocab]
+    start, end = distributed_optimizer._local_param_range(model.weight)
+    if start < end:
+        [master] = optimizer.get_parameters()
+        torch.testing.assert_close(master, local.flatten()[start:end])
+    torch.testing.assert_close(model.weight, local.bfloat16(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("ddp_embedding", [2], indirect=True, ids=["pp2"])
+def test_embedding_floor_enabled_only_on_input_stage(ddp_embedding):
+    """Both stages finish optimizer setup when only the untied input stage requests the floor."""
+    input_stage = parallel_state.is_pipeline_first_stage()
+    weight = ddp_embedding.module.weight
+    weight.is_word_embedding_parameter = input_stage
+    config = OptimizerConfig(
+        bf16=True,
+        use_distributed_optimizer=True,
+        lr=0.0,
+        clip_grad=0.0,
+        embedding_min_norm=1.0 if input_stage else None,
+    )
+
+    # Bound the wait if one stage skips the optimizer setup check.
+    peers = torch.distributed.new_group(backend="gloo", timeout=timedelta(seconds=30))
+    try:
+        optimizer = get_megatron_optimizer(config, [ddp_embedding], param_group_process_group=peers)
+        # Both stages must finish setup before either enters optimizer-step collectives.
+        torch.distributed.barrier(group=peers)
+    finally:
+        torch.distributed.destroy_process_group(peers)
+
+    weight.main_grad.zero_()
+    assert optimizer.step()[0]
+    norms = weight.float().norm(dim=1)
+    torch.testing.assert_close(norms, torch.full_like(norms, 2.0 if input_stage else 0.25))

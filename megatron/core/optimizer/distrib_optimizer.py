@@ -84,6 +84,7 @@ from .param_norm_constraints import (
     collect_param_norm_constraints,
     get_param_norm_recipe,
 )
+from .param_norm_validation import ParamNormCheck
 
 logger = getLogger(__name__)
 
@@ -779,6 +780,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         data_parallel_group_gloo: Optional[torch.distributed.ProcessGroup],
         data_parallel_group_idx: int,
         distributed_optimizer_instance_id: int,
+        param_norm_check: Optional[ParamNormCheck] = None,
     ):
         """Initializes the distributed optimizer for FP16, BF16, and FP32.
 
@@ -810,6 +812,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 used by distributed checkpointing logic.
             distributed_optimizer_instance_id (int): Unique identifier for the
                 distributed optimizer instance.
+            param_norm_check (ParamNormCheck, optional): Internal to get_megatron_optimizer,
+                which checks parameter norm plans on all construction peers before training.
+                Without it, as for direct callers, binding errors raise here and peers are not
+                compared: every DP peer must build this optimizer with the same config, param
+                groups and buffers, as for its other collectives.
         """
 
         if has_config_logger_enabled(config):
@@ -839,6 +846,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # but still need a stub DistributedOptimizer class
         if optimizer is None:
             self.is_stub_optimizer = True
+            if param_norm_check is not None:
+                param_norm_check.record_distributed_optimizer(None, data_parallel_group, stub=True)
             return
 
         self.is_stub_optimizer = False
@@ -899,7 +908,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.gbuf_ranges.append(self._build_gbuf_range_map(buffer))
         self.model_param_gbuf_map = self._build_model_param_gbuf_map(self.gbuf_ranges)
 
-        self._configure_param_norm_constraints()
+        self._configure_param_norm_constraints(param_norm_check)
 
         # Add main_param field to each parameter. We will use this fp32 copy to compute
         # the param norm.
@@ -955,15 +964,24 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         param_range = self._get_model_param_range_map(param)["param"]
         return param_range.start, param_range.end
 
-    def _configure_param_norm_constraints(self) -> None:
-        """Build a norm plan for this optimizer when its configuration selects a recipe."""
+    def _configure_param_norm_constraints(self, param_norm_check: Optional[ParamNormCheck]) -> None:
+        """Build the configured plan and record setup with the factory check, if supplied."""
         recipe = get_param_norm_recipe(self.config)
         if recipe is not None:
-            if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
-                raise ValueError(
-                    "embedding_min_norm requires optimizer-managed FP32 master parameters"
-                )
-            self._build_norm_plan_for_owned_params(recipe)
+            try:
+                if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+                    raise ValueError(
+                        "embedding_min_norm requires optimizer-managed FP32 master parameters"
+                    )
+                self._build_norm_plan_for_owned_params(recipe)
+            except Exception as error:  # Peers wait for this rank in the factory's check.
+                if param_norm_check is None:
+                    raise
+                param_norm_check.record_error(error)
+        if param_norm_check is not None:
+            param_norm_check.record_distributed_optimizer(
+                self._param_norm_plan, self.data_parallel_group, stub=False
+            )
 
     def _build_norm_plan_for_owned_params(self, recipe: ParamNormRecipe) -> None:
         """Build and store one plan for the recipe-selected parameters this optimizer owns.
