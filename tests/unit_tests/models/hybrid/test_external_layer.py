@@ -21,6 +21,8 @@ from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.quantization.quant_config import GlobMatcher, RecipeConfig
+from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
 from megatron.core.transformer.enums import AttnBackend
@@ -150,6 +152,70 @@ def test_external_layer_cpu_stack_forward_backward_and_context(shortcut):
     assert not torch.equal(stack.layers[0].gain, before)
     assert source.notes == ["external"]
     assert source.gain_init == 1.25
+
+
+@pytest.mark.parametrize("with_mhc", [False, True])
+@pytest.mark.parametrize("target", ["registered", "unwrapped"])
+def test_layer_construction_name_matches_registered_path(with_mhc, target):
+    """Per-module recipes resolve once at construction (storage) and again in finish_init().
+
+    HybridModel.finish_init() looks modules up by their registered path. mHC registers each layer
+    under ``inner_layer``, so the stack must build the layer under that same path; otherwise a rule
+    naming one path matches only one of the two lookups.
+    """
+
+    class RecipeProbe(torch.nn.Module):
+        """Resolves its rule at construction and in finish_init(), as TE linears do."""
+
+        def __init__(self, name, recipe):
+            super().__init__()
+            self.at_construction = get_quant_config_or_none(name, recipe)
+            self.at_finish_init = None
+
+        def finish_init(self, quant_config):
+            self.at_finish_init = quant_config
+
+    class ProbeLayer(ExternalGainLayer):
+        def __init__(self, config, *, name=None, **kwargs):
+            super().__init__(config, name=name, **kwargs)
+            self.probe = RecipeProbe(name + ".probe", config.quant_recipe)
+
+    class ProbeConfig(ExternalGainConfig):
+        layer_type = ProbeLayer
+
+    registered = "decoder.layers.1" + (".inner_layer" if with_mhc else "")
+    pattern = registered if target == "registered" else "decoder.layers.1"
+    recipe = RecipeConfig(
+        matchers=[GlobMatcher(pattern=pattern + ".probe", config_key="target")],
+        config_dict={"target": {}},
+    )
+    root = _root_config(
+        num_layers=2,
+        enable_mhc_connections=with_mhc,
+        mhc_num_residual_streams=2,
+        quant_recipe=recipe,
+    )
+    source = ProbeConfig.from_config(root)
+    stack = HybridStack(
+        config=root,
+        submodules=HybridStackSubmodules(),
+        layer_config_list=clone_hybrid_layer_config_list([source, source]),
+        pg_collection=_single_rank_groups(),
+        post_layer_norm=False,
+        name="decoder",
+    )
+    # The same lookup HybridModel.__init__ runs once the stack is attached as ``decoder``.
+    for module_name, module in stack.named_modules(prefix="decoder"):
+        if hasattr(module, "finish_init"):
+            module.finish_init(get_quant_config_or_none(module_name, root.quant_recipe))
+
+    probes = dict(stack.named_modules(prefix="decoder"))
+    assert isinstance(probes[registered + ".probe"], RecipeProbe)
+    for index, layer in enumerate(stack.layers):
+        probe = (layer.inner_layer if with_mhc else layer).probe
+        matched = index == 1 and (target == "registered" or not with_mhc)
+        assert (probe.at_construction is not None) == matched
+        assert (probe.at_finish_init is not None) == matched
 
 
 def test_external_forward_receives_packing():
