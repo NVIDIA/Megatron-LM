@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""The sampling contract both backends implement, checked against an fp64 reference.
+"""The sampling contract both backends implement, checked against the shared fp64 reference.
 
 * Top-k and top-p together: top-p applies to the renormalized top-k set (top-k first).
 * Greedy (`is_greedy`, which temperature 0 and top_k=1 set): the lowest-index argmax of the
@@ -21,6 +21,7 @@ from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngin
 from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.inference.sampling.torch_sampling import TorchSampling
 from megatron.core.inference.sampling_params import SamplingParams
+from tests.unit_tests.inference.sampling.sampling_reference import reference_probs
 
 try:
     import flashinfer  # noqa: F401
@@ -55,18 +56,6 @@ def _fixed_rows(rows):
     logits = torch.full((rows, VOCAB), -30.0, dtype=torch.bfloat16, device=DEVICE)
     logits[:, : len(REAL_LOGITS)] = torch.tensor(REAL_LOGITS, dtype=torch.bfloat16)
     return logits
-
-
-def _reference_probs(logits_row, temperature, top_k, top_p):
-    """fp64 top-k-then-top-p distribution of one row (top-p keeps the crossing token)."""
-    x = logits_row.double().cpu() / temperature
-    order = torch.argsort(x, descending=True)
-    kept = order[:top_k] if top_k > 0 else order
-    probs = torch.softmax(x[kept], dim=-1)
-    if 0.0 < top_p < 1.0:
-        keep = torch.cumsum(probs, 0) - probs <= top_p
-        kept, probs = kept[keep], probs[keep] / probs[keep].sum()
-    return torch.zeros_like(x).index_put_((kept,), probs)
 
 
 SAMPLING_COLUMNS = ("temperature", "top_k", "top_p", "is_greedy")
@@ -134,7 +123,7 @@ def test_top_k_and_top_p_sample_from_reference_support(backend, top_k, top_p):
         [(SamplingParams(), plain), (SamplingParams(top_k=top_k, top_p=top_p), filtered)]
     )
     sampler = _sampler(backend, VOCAB)
-    reference = _reference_probs(logits[0], 1.0, top_k, top_p)
+    reference = reference_probs(logits[0], 1.0, top_k, top_p)
     support = set(torch.nonzero(reference).flatten().tolist())
 
     tokens = _sample(sampler, logits, context)
