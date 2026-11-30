@@ -1982,10 +1982,12 @@ class DynamicInferenceEngineTestBase:
                 expert_model_parallel_size=test_config.expert_model_parallel_size,
                 expert_tensor_parallel_size=test_config.expert_tensor_parallel_size,
                 num_moe_experts=num_moe_experts,
-                moe_grouped_gemm=(
-                    TransformerConfig.moe_grouped_gemm
+                # Unset keeps the config's default. Tests may patch TransformerConfig with a
+                # partial, so the builder reads no class attribute here.
+                **(
+                    {}
                     if test_config.moe_grouped_gemm is None
-                    else test_config.moe_grouped_gemm
+                    else {"moe_grouped_gemm": test_config.moe_grouped_gemm}
                 ),
                 moe_token_dispatcher_type=test_config.moe_token_dispatcher_type,
                 sequence_parallel=test_config.sequence_parallel,

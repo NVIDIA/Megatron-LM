@@ -1250,11 +1250,22 @@ _CUDA_GRAPH_DIFFERENTIAL_SCENARIOS = (
 )
 
 
-# Main's plain EP2 NCCL case and the all-gather ETP case run eagerly here.
+# Main's plain EP2 NCCL case and the all-gather ETP case run eagerly here. So do three NCCL
+# cases: a block graph replays a later pipeline stage's capture-time input buffer (PP2), the
+# hash-route check synchronizes during capture, and EP graphs are decode-only, so no chunked
+# step replays one.
 _ASYNC_PARALLEL_GRAPH_SCENARIOS = tuple(
     scenario
     for scenario in _ASYNC_PARALLEL_SCENARIOS
-    if scenario.name not in {"tp2-pp2-sp-dp2", "moe-ep2-nccl", "moe-ep2-etp2-local-allgather"}
+    if scenario.name
+    not in {
+        "tp2-pp2-sp-dp2",
+        "moe-ep2-nccl",
+        "moe-ep2-etp2-local-allgather",
+        "moe-ep2-pp2-nccl",
+        "hybrid-gdn-moe-ep2-nccl",
+        "moe-ep2-chunked-nccl",
+    }
 ) + (
     _variant(
         "moe-ep2-nccl",
@@ -3773,6 +3784,7 @@ class TestAsyncSchedulePairwiseParallel(_AsyncPairwiseHarness):
         world_size = int(os.environ.get("WORLD_SIZE", "1"))
         if world_size < 4:
             pytest.skip("parallel CUDA-graph pair owners require at least four GPUs")
+        _check_scenario_prerequisite(scenario)
         config = scenario.config
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=config.get("tensor_model_parallel_size", 1),
