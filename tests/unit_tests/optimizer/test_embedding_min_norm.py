@@ -6,7 +6,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.optimizer import _get_megatron_optimizer_based_on_param_groups
+from megatron.core.optimizer.apply_param_norm_constraints import bind_param_norm_constraint
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer import MixedPrecisionOptimizer, copy_optimizer_param_metadata
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
@@ -16,7 +18,18 @@ from megatron.core.optimizer.param_norm_constraints import (
     ParamNormConstraint,
     collect_param_norm_constraints,
 )
+from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
+from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import _add_regularization_args
+from tests.unit_tests.test_utilities import Utils
+
+
+def _chunk(*params):
+    """A model chunk without TP or GTP groups, as a single-rank DDP chunk would have."""
+    chunk = torch.nn.ParameterList(params)
+    chunk.tp_group = chunk.gtp_remat_group = None
+    chunk.config = SimpleNamespace(tensor_model_parallel_size=1, gtp_weight_remat_size=1)
+    return chunk
 
 
 def _fake_distributed_optimizer(
@@ -28,13 +41,18 @@ def _fake_distributed_optimizer(
     owns_shard=True,
     data_parallel_rank=0,
     optimizer_instance_id=0,
+    registered=True,
 ):
     if end is None:
         end = embedding.numel()
     param_range = SimpleNamespace(start=start, end=end)
+    embedding.is_word_embedding_parameter = True
     return SimpleNamespace(
         config=SimpleNamespace(embedding_min_norm=min_norm),
-        _word_embedding_params=[embedding],
+        optimizer=SimpleNamespace(param_groups=[{"params": [embedding]}]),
+        buffers=[SimpleNamespace(params=[embedding])],
+        model_chunks=[_chunk(embedding) if registered else _chunk()],
+        _param_norm_plan=None,
         _embedding_min_norm_stats=None,
         model_param_gbuf_map={embedding: object()} if owns_shard else {},
         data_parallel_group=SimpleNamespace(rank=lambda: data_parallel_rank),
@@ -44,9 +62,11 @@ def _fake_distributed_optimizer(
 
 
 def _initialize_embedding_min_norm(optimizer):
-    optimizer._embedding_min_norm_states = DistributedOptimizer._build_embedding_min_norm_states(
-        optimizer
+    optimizer._local_param_range = lambda param: DistributedOptimizer._local_param_range(
+        optimizer, param
     )
+    recipe = EmbeddingMinNormRecipe(optimizer.config.embedding_min_norm)
+    DistributedOptimizer._build_norm_plan_for_owned_params(optimizer, recipe)
 
 
 def test_embedding_min_norm_projects_split_master_shard(monkeypatch):
@@ -140,23 +160,34 @@ def test_embedding_min_norm_nonowner_still_enters_collective(monkeypatch):
 
     assert padding_calls == 1
     assert len(calls) == 2
-    assert calls[0][0] is calls[1][0] is optimizer._embedding_min_norm_states[0].row_sums
+    assert calls[0][0] is calls[1][0] is optimizer._param_norm_plan.entries[0].square_sums
     torch.testing.assert_close(calls[0][1], torch.zeros(3))
     torch.testing.assert_close(calls[1][1], torch.zeros(3))
     assert all(call[2] is optimizer.data_parallel_group for call in calls)
 
 
-@pytest.mark.parametrize(("data_parallel_rank", "optimizer_instance_id"), [(1, 0), (0, 1)])
-def test_embedding_min_norm_stats_recorded_once_per_model_replica(
-    monkeypatch, data_parallel_rank, optimizer_instance_id
+@pytest.mark.parametrize(
+    ("data_parallel_rank", "optimizer_instance_id", "shared", "registered"),
+    [(1, 0, False, True), (0, 1, False, True), (0, 0, True, True), (0, 0, False, False)],
+    ids=["dp-replica", "optimizer-instance", "tied-copy", "missing-from-chunks"],
+)
+def test_embedding_min_norm_projects_every_owned_copy_and_reports_once(
+    monkeypatch, data_parallel_rank, optimizer_instance_id, shared, registered
 ):
+    """Every owned copy is projected; DP replicas, other instances and tied copies don't report.
+
+    As on main, a weight in this optimizer's groups and buffers is floored even when no model
+    chunk enumerates it.
+    """
     embedding = torch.nn.Parameter(torch.zeros(1, 2, dtype=torch.bfloat16))
     embedding.main_param = torch.tensor([0.25, 0.0])
+    embedding.shared = shared
     optimizer = _fake_distributed_optimizer(
         embedding,
         min_norm=1.0,
         data_parallel_rank=data_parallel_rank,
         optimizer_instance_id=optimizer_instance_id,
+        registered=registered,
     )
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
@@ -168,26 +199,9 @@ def test_embedding_min_norm_stats_recorded_once_per_model_replica(
     DistributedOptimizer._post_optimizer_step(optimizer)
 
     torch.testing.assert_close(embedding.main_param, torch.tensor([2.0, 0.0]))
-    assert DistributedOptimizer._consume_embedding_min_norm_stats(optimizer) is None
-
-
-def test_embedding_min_norm_projects_tied_copy_without_recounting_it(monkeypatch):
-    """A tied copy on another pipeline stage is projected, but its rows are not counted twice."""
-    embedding = torch.nn.Parameter(torch.zeros(1, 2, dtype=torch.bfloat16))
-    embedding.main_param = torch.tensor([0.25, 0.0])
-    embedding.shared = True
-    optimizer = _fake_distributed_optimizer(embedding, min_norm=1.0)
-    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        "megatron.core.optimizer.distrib_optimizer.tensor_parallel.gtp_local_pad_zero_count",
-        lambda *_: 0,
-    )
-    _initialize_embedding_min_norm(optimizer)
-
-    DistributedOptimizer._post_optimizer_step(optimizer)
-
-    torch.testing.assert_close(embedding.main_param, torch.tensor([2.0, 0.0]))
-    assert DistributedOptimizer._consume_embedding_min_norm_stats(optimizer) is None
+    stats = DistributedOptimizer._consume_embedding_min_norm_stats(optimizer)
+    reports = data_parallel_rank == 0 == optimizer_instance_id and not shared
+    assert (stats is not None) == reports
 
 
 def test_embedding_min_norm_excludes_complete_gtp_padding_rows(monkeypatch):
@@ -240,6 +254,41 @@ def test_shared_weight_declarations_must_agree_on_vector_axis(output_axis):
         assert constraint.parameter is embedding.weight
 
 
+@pytest.mark.parametrize(
+    ("shape", "attrs", "local_range", "error", "match"),
+    [
+        ((2, 2, 2), {}, None, NotImplementedError, "N-D"),
+        ((2, 2), dict(allreduce=False), None, NotImplementedError, "expert"),
+        ((2, 2), dict(grouped=True), None, NotImplementedError, "grouped"),
+        ((2,), {}, None, ValueError, "2-D weight"),
+        ((2, 0), {}, None, ValueError, "nonempty rows"),
+        ((2, 2), dict(tensor_model_parallel=True, partition_dim=2), None, ValueError, "0 or 1"),
+        ((2, 2), dict(tensor_model_parallel=True), None, ValueError, "0 or 1"),
+        ((2, 2), dict(is_gtp_weight_remat=True), None, ValueError, "Missing gtp_remat group"),
+        ((2, 2), {}, (1, 5), ValueError, "outside"),
+    ],
+    ids=["3-d", "expert", "grouped", "1-d", "zero-width", "tp-dim", "no-tp-dim", "no-gtp", "range"],
+)
+def test_binder_rejects_unimplemented_layouts_and_invalid_inputs(
+    shape, attrs, local_range, error, match, monkeypatch
+):
+    weight = torch.nn.Parameter(torch.ones(shape))
+    for key, value in attrs.items():
+        setattr(weight, key, value)
+    monkeypatch.setattr(  # Stands in for a Transformer Engine grouped tensor.
+        "megatron.core.optimizer.apply_param_norm_constraints.is_grouped_tensor",
+        lambda tensor: getattr(tensor, "grouped", False),
+    )
+    constraint = ParamNormConstraint(weight, EmbeddingMinNorm(1.0), vector_axis="rows", name="w")
+    with pytest.raises(error, match=match):
+        bind_param_norm_constraint(
+            constraint,
+            chunk=_chunk(),
+            local_range=lambda _: local_range or (0, 0),
+            data_parallel_group=None,
+        )
+
+
 def test_embedding_min_norm_disabled_is_noop(monkeypatch):
     embedding = torch.nn.Parameter(torch.zeros(1, 2, dtype=torch.bfloat16))
     embedding.main_param = torch.tensor([0.25, 0.0])
@@ -250,6 +299,7 @@ def test_embedding_min_norm_disabled_is_noop(monkeypatch):
         lambda *_args, **_kwargs: pytest.fail("disabled norm floor communicated"),
     )
 
+    DistributedOptimizer._configure_param_norm_constraints(optimizer)
     DistributedOptimizer._post_optimizer_step(optimizer)
 
     torch.testing.assert_close(embedding.main_param, torch.tensor([0.25, 0.0]))
@@ -371,3 +421,62 @@ def test_copy_optimizer_metadata_preserves_word_embedding_marker():
     copy_optimizer_param_metadata(destination, source)
 
     assert destination.is_word_embedding_parameter is True
+
+
+@pytest.fixture
+def ddp_embedding(request):
+    if not torch.cuda.is_available():
+        pytest.skip("requires the CUDA distributed optimizer")
+    pp_size = getattr(request, "param", 1)
+    if Utils.world_size % pp_size:
+        pytest.skip(f"requires a world size divisible by {pp_size} pipeline stages")
+    # Exercise DP at two ranks and both TP and DP on larger even-sized launches.
+    tp_size = 2 if pp_size == 1 and Utils.world_size >= 4 and Utils.world_size % 2 == 0 else 1
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=tp_size, pipeline_model_parallel_size=pp_size
+    )
+    try:
+        config = TransformerConfig(
+            num_layers=pp_size,
+            hidden_size=64,
+            num_attention_heads=2,
+            tensor_model_parallel_size=tp_size,
+            pipeline_model_parallel_size=pp_size,
+            pipeline_dtype=torch.bfloat16,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            perform_initialization=False,
+        )
+        model = VocabParallelEmbedding(256, 64, init_method=torch.nn.init.zeros_, config=config)
+        torch.nn.init.constant_(model.weight, 1 / 32)  # Every row has norm 1/4.
+        model.weight.is_word_embedding_parameter = True
+        yield DistributedDataParallel(
+            config, DistributedDataParallelConfig(use_distributed_optimizer=True), model
+        )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_direct_optimizer_applies_embedding_floor(ddp_embedding):
+    """DistributedOptimizer floors marked weights in its groups and buffers, as on main."""
+    weight = ddp_embedding.module.weight
+    config = OptimizerConfig(
+        bf16=True, use_distributed_optimizer=True, embedding_min_norm=1.0, clip_grad=0.0
+    )
+    optimizer = DistributedOptimizer(
+        torch.optim.AdamW([weight], lr=0.0),
+        config,
+        grad_scaler=None,
+        init_state_fn=None,
+        model_chunks=[ddp_embedding],
+        per_model_buffers={0: ddp_embedding.buffers},
+        data_parallel_group=ddp_embedding.intra_dp_cp_group,
+        data_parallel_group_gloo=None,
+        data_parallel_group_idx=0,
+        distributed_optimizer_instance_id=0,
+    )
+    weight.main_grad.zero_()
+    assert optimizer.step()[0]
+    # With lr=0 every row keeps norm 1/4 until the floor rescales it to 2.
+    norms = weight.float().norm(dim=1)
+    torch.testing.assert_close(norms, torch.full_like(norms, 2.0))
