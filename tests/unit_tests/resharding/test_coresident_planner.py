@@ -434,3 +434,68 @@ def test_partial_world_refit_preserves_send_only_sources_and_full_destinations()
 def test_rank_remap_rejects_invalid_placement(mapping, world):
     with pytest.raises(ValueError):
         remap_metadata([], mapping, learner_world_size=world)
+
+
+def test_refit_subgroup_preserves_shard_order(monkeypatch):
+    from megatron.core.resharding import coresident, planner
+
+    tensor = torch.ones(4)
+    record = meta("w", tensor, 3, [3, 2])
+    group = object()
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 3)
+    monkeypatch.setattr(torch.distributed, "get_group_rank", lambda pg, r: [2, 3].index(r))
+    monkeypatch.setattr(planner, "_extract_module_metadata", lambda *args: [record])
+    (actual,) = coresident.refit_metadata(torch.nn.Module(), group=group)
+    assert actual.owner_rank == 1
+    assert actual.tensor_parallel_group_ranks == [1, 0]
+    assert actual.data_parallel_group_ranks == [1]
+
+
+def test_integer_router_buffer_publication(monkeypatch):
+    from unittest.mock import Mock
+
+    from megatron.core.resharding import execution
+
+    model = torch.nn.Module()
+    source = torch.arange(8, dtype=torch.int32).reshape(4, 2)
+    model.register_buffer("tid2eid", torch.zeros_like(source))
+    item = meta("tid2eid", source, 0, [0], is_tp=False)
+    plan = plan_local_sources({"tid2eid": source}, [item], [item], learner_rank=0)
+    observations = []
+    monkeypatch.setattr(
+        execution, "refresh_module_caches", lambda module: observations.append("cache")
+    )
+    stream = Mock()
+    stream.synchronize.side_effect = lambda: observations.append("ready")
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    for _ in range(2):
+        source.add_(1)
+        plan.refresh(model)
+        assert torch.equal(source, model.tid2eid)
+    assert observations == ["cache", "ready"] * 2
+
+
+def test_ipc_rebuild_uses_consumers_ordinal(monkeypatch):
+    from types import SimpleNamespace
+
+    from torch.multiprocessing import reductions
+
+    from megatron.core.resharding import coresident
+
+    source = SimpleNamespace(is_cuda=True, device=1, detach=lambda: None)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda d: SimpleNamespace(uuid="shared")
+    )
+    args = (torch.Tensor, (2,), (1,), 0, object, torch.int32, 1, "handle")
+    monkeypatch.setattr(
+        reductions, "reduce_tensor", lambda _: (reductions.rebuild_cuda_tensor, args)
+    )
+    handles = coresident.export_refit_handles([("w", source)])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(reductions, "rebuild_cuda_tensor", lambda *args: args)
+    assert coresident.open_refit_handles(handles)["w"] == (*args[:6], 0, "handle")
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda d: SimpleNamespace(uuid="other")
+    )
+    with pytest.raises(ValueError, match="different physical GPU"):
+        coresident.open_refit_handles(handles)

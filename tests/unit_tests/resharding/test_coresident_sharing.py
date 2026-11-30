@@ -16,6 +16,7 @@
 """CPU numerical checks using native MCore metadata and shard planning."""
 
 import gc
+import os
 import time
 import traceback
 from multiprocessing.queues import Queue
@@ -366,7 +367,7 @@ def _tp_ipc_engine(device: int, from_learner: Queue, to_learner: Queue, results:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA IPC and GPU linear kernels")
-def test_tp_ipc_shards_two_processes_two_publications() -> None:
+def test_tp_ipc_shards_two_processes_two_publications(monkeypatch) -> None:
     """Conceptual TP2 shards on one GPU; no distributed TP or MPS performance claim."""
     device = torch.cuda.current_device()
     context = torch.multiprocessing.get_context("spawn")
@@ -375,8 +376,13 @@ def test_tp_ipc_shards_two_processes_two_publications() -> None:
     engine = context.Process(target=_tp_ipc_engine, args=(device, to_engine, to_learner, results))
     processes = (learner, engine)
     try:
-        for process in processes:
-            process.start()
+        learner.start()
+        # The engine sees only the paired board, even when its learner uses cuda:1 or higher.
+        mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+        paired = mask.split(",")[device] if mask else str(device)
+        with monkeypatch.context() as env:
+            env.setenv("CUDA_VISIBLE_DEVICES", paired)
+            engine.start()
         reports = {}
         deadline = time.monotonic() + 300
         for _ in processes:

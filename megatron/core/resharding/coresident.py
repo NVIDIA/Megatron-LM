@@ -27,7 +27,15 @@ import torch
 from megatron.core.resharding.utils import ParameterMetadata
 
 _FOREACH_COPY_MAX_BYTES = 512 * 1024
-_FLOAT_BYTES = {torch.float16: 2, torch.bfloat16: 2, torch.float32: 4}
+_CAST_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
+_REFIT_DTYPES = _CAST_DTYPES | {
+    torch.bool,
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+}
 _GROUP_FIELDS = (
     "tensor_parallel_group_ranks",
     "expert_parallel_group_ranks",
@@ -78,9 +86,10 @@ class LocalSourcePlan:
             if self._cast_receives.keys() != self.cast_destination_dtypes.keys():
                 raise RuntimeError("Export remote cast buffers before publishing inference weights")
             sources = sources | self._cast_receives
-        stats = copy_refit(sources, ((name, tensors[name]) for name in sources))
+        stats = _enqueue_refit_copies(sources, ((name, tensors[name]) for name in sources))
         with torch.inference_mode():
             refresh_module_caches(core)
+        torch.cuda.current_stream().synchronize()
         return stats
 
     def export_destinations(self, core: torch.nn.Module, previous_fingerprint: str | None):
@@ -119,7 +128,7 @@ def _validate_metadata(metadata: "ParameterMetadata") -> str:
         raise ValueError("Refit metadata needs explicit local and resolved names")
     if type(metadata.owner_rank) is not int or metadata.owner_rank < 0:
         raise ValueError(f"Invalid owner rank for {metadata.name}")
-    if metadata.dtype not in _FLOAT_BYTES or metadata.element_size != _FLOAT_BYTES[metadata.dtype]:
+    if metadata.dtype not in _REFIT_DTYPES or metadata.element_size != metadata.dtype.itemsize:
         raise ValueError(f"Unsupported dtype or element size for {metadata.name}")
     if metadata.is_gtp or metadata.gtp_pad_length or metadata.gtp_remat_group_ranks:
         raise ValueError("Co-resident residual refit does not support GTP weights")
@@ -249,8 +258,15 @@ def plan_local_sources(
         if len(source_dtypes) != 1:
             raise ValueError(f"Source replicas have inconsistent dtypes for {resolved}")
         source_dtype = next(iter(source_dtypes))
+        if (
+            source_dtype != destination.dtype
+            and not {source_dtype, destination.dtype} <= _CAST_DTYPES
+        ):
+            raise ValueError(
+                f"Integer and boolean refit tensors require matching dtypes: {resolved}"
+            )
         transport_destination = replace(
-            destination, dtype=source_dtype, element_size=_FLOAT_BYTES[source_dtype]
+            destination, dtype=source_dtype, element_size=source_dtype.itemsize
         )
         selected = select_src_metadata_balanced(candidates, transport_destination, learner_rank)
         operations = plan_sharded_transfer(resolved, candidates, selected, transport_destination)
@@ -286,7 +302,27 @@ def export_refit_handles(named: Iterable[tuple[str, torch.Tensor]]) -> dict[str,
     """Learner side, once: picklable CUDA IPC handles of its local refit tensors, by name."""
     from torch.multiprocessing.reductions import reduce_tensor
 
-    return {name: reduce_tensor(t.detach()) for name, t in named}
+    handles = {}
+    for name, tensor in named:
+        rebuild, args = reduce_tensor(tensor.detach())
+        if tensor.is_cuda:
+            uuid = str(torch.cuda.get_device_properties(tensor.device).uuid)
+            handles[name] = (_rebuild_paired_cuda_tensor, (uuid, *args))
+        else:
+            handles[name] = (rebuild, args)
+    return handles
+
+
+def _rebuild_paired_cuda_tensor(
+    uuid, tensor_cls, size, stride, offset, storage_cls, dtype, _producer_device, *rest
+):
+    from torch.multiprocessing.reductions import rebuild_cuda_tensor
+
+    # PyTorch serializes the producer's process-local storage device ordinal.
+    local = torch.cuda.current_device()
+    if str(torch.cuda.get_device_properties(local).uuid) != uuid:
+        raise ValueError("Co-resident CUDA IPC handle belongs to a different physical GPU")
+    return rebuild_cuda_tensor(tensor_cls, size, stride, offset, storage_cls, dtype, local, *rest)
 
 
 def storage_fingerprint(named: Iterable[tuple[str, torch.Tensor]]) -> str:
@@ -301,21 +337,31 @@ def storage_fingerprint(named: Iterable[tuple[str, torch.Tensor]]) -> str:
     return h.hexdigest()
 
 
-def refit_metadata(core: torch.nn.Module) -> list[ParameterMetadata]:
-    """Extract native logical shard coordinates for this rank's refit tensors."""
+def refit_metadata(core: torch.nn.Module, *, group=None) -> list[ParameterMetadata]:
+    """Extract shard coordinates in the supplied refit group (default: the world)."""
     from megatron.core.resharding.planner import _extract_module_metadata
 
-    return _extract_module_metadata(
+    records = _extract_module_metadata(
         core,
         torch.distributed.get_rank(),
         getattr(getattr(core, "config", None), "num_moe_experts", None),
         0,
         {},
     )
+    if group is not None and group is not torch.distributed.group.WORLD:
+        for record in records:
+            record.owner_rank = torch.distributed.get_group_rank(group, record.owner_rank)
+            for field in (*_GROUP_FIELDS, "gtp_remat_group_ranks"):
+                ranks = getattr(record, field)
+                if ranks is not None:
+                    setattr(
+                        record, field, [torch.distributed.get_group_rank(group, r) for r in ranks]
+                    )
+    return records
 
 
 def open_refit_handles(handles: dict[str, tuple]) -> dict[str, torch.Tensor]:
-    """Map the exported tensors into this process and retain their logical names."""
+    """Map exported tensors on the paired physical GPU selected by the caller."""
     return {name: rebuild(*args) for name, (rebuild, args) in handles.items()}
 
 
@@ -378,6 +424,12 @@ def copy_refit(
     Call with the engine paused and learner writes complete. Resolve destinations at each
     publication so inference can move or repack its storage between calls.
     """
+    stats = _enqueue_refit_copies(src, named_dst)
+    torch.cuda.current_stream().synchronize()
+    return stats
+
+
+def _enqueue_refit_copies(src, named_dst):
     dst = dict(named_dst)
     _check_names(src, dst)
     copied = shared = 0
@@ -412,14 +464,14 @@ def copy_refit(
             copied += nbytes
         for copy_src, copy_dst in copy_groups.values():
             torch._foreach_copy_(copy_dst, copy_src)
-    torch.cuda.current_stream().synchronize()
     return {"bytes": float(copied), "bytes_shared": float(shared)}
 
 
 class ResidualRefit:
     """Transfer private destination shards through the colocated learner process group.
 
-    Metadata uses ranks in the supplied group. The inference process owns the
+    Use refit_metadata(group=group) for source ranks and shard coordinates.
+    Destination metadata must use that same group-relative namespace. The inference process owns the
     destination storage and keeps it alive until outstanding copies finish.
     """
 
