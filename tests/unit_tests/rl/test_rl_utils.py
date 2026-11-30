@@ -1274,7 +1274,7 @@ class TestRLUtils:
     def test_vocab_parallel_selective_log_softmax_writes_gradient_into_logits(
         self, dtype, monkeypatch
     ):
-        """Given the logits of a model (an intermediate result of the graph), the backward pass
+        """Owning the logits of a model (an intermediate result of the graph), the backward pass
         writes their gradient into their own storage and allocates no second tensor of their
         size. Log-probs and gradients equal, bit for bit, those of the allocating path, which a
         leaf still takes, called with the slice logits[:, :-1, :] as get_logprobs called it."""
@@ -1291,22 +1291,29 @@ class TestRLUtils:
                 logits[:, :-1, :], tokens[:, 1:], chunk_tokens=chunk
             )
 
-        def whole(logits):
+        def whole(logits, **kwargs):
             """As get_logprobs calls it: a dummy label for the last position, dropped after."""
             labels = torch.cat([tokens[:, 1:], tokens[:, -1:]], dim=1)
             return rl_utils.vocab_parallel_selective_log_softmax(
-                logits, labels, chunk_tokens=chunk
+                logits, labels, chunk_tokens=chunk, **kwargs
             )[:, :-1]
+
+        def owned(logits):
+            return whole(logits, owns_logits=True)
 
         # A leaf, or a view of one, is the caller's tensor: it keeps its values.
         leaf = values.clone().requires_grad_(True)
         want = sliced(leaf)
         want.backward(grad_out)
         assert torch.equal(leaf.detach(), values)
+        for logits_of in (lambda kept: kept, lambda kept: kept.view_as(kept)):
+            kept = values.clone().requires_grad_(True)
+            owned(logits_of(kept)).backward(grad_out)
+            assert torch.equal(kept.detach(), values) and torch.equal(kept.grad, leaf.grad)
 
         source = values.clone().requires_grad_(True)
         logits = source.clone()
-        got = whole(logits)
+        got = owned(logits)
         assert got.dtype == want.dtype and torch.equal(got, want)
         got.backward(grad_out, retain_graph=True)
         assert torch.equal(source.grad, leaf.grad)
@@ -1319,13 +1326,38 @@ class TestRLUtils:
 
         # A second consumer of the logits whose backward pass does not read them.
         grads = []
-        for function, logits_of in ((sliced, lambda leaf: leaf), (whole, torch.clone)):
+        for function, logits_of in ((sliced, lambda leaf: leaf), (owned, torch.clone)):
             source = values.clone().requires_grad_(True)
             logits = logits_of(source)
             other = (logits.float() * 0.5).sum()
             torch.autograd.backward([function(logits), other], [grad_out, torch.ones(())])
             grads.append(source.grad)
         assert torch.equal(grads[1], grads[0])
+
+        # Not owned (the default), the logits stay as they are for whoever saved them for its
+        # own backward pass: their producer (tanh) or a second loss (square).
+        for produce, other_of in ((torch.tanh, torch.zeros_like), (torch.clone, torch.square)):
+            grads = []
+            for function in (sliced, whole):
+                source = values.clone().requires_grad_(True)
+                logits = produce(source)
+                (other_of(logits).sum() + (function(logits) * grad_out).sum()).backward()
+                grads.append(source.grad)
+            assert torch.equal(grads[1], grads[0])
+
+        # Only the dropped position overflows (finite hidden state and weight, infinite logits):
+        # its normalizer is NaN, and it still adds exactly zero to the gradients.
+        hidden = values.clone()
+        hidden[:, -1] = torch.finfo(dtype).max
+        weight = torch.tensor(2.0, dtype=dtype, requires_grad=True)
+        results = []
+        for function in (sliced, owned):
+            logits = hidden * weight
+            logprobs = function(logits)
+            weight_grad, logits_grad = torch.autograd.grad(logprobs, [weight, logits], grad_out)
+            assert torch.all(logits_grad[:, -1] == 0)
+            results.append((logprobs, weight_grad, logits_grad))
+        assert all(torch.equal(got, want) for got, want in zip(results[1], results[0]))
 
     @pytest.mark.parametrize(
         "ratio, advantage, clamp_eps, kl_beta, entropy_weight, expected",
