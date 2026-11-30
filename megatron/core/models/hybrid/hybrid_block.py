@@ -35,6 +35,7 @@ from megatron.core.models.hybrid.shortcut_block import (
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
+from megatron.core.shared_prefix import check_hidden_dropout
 from megatron.core.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_observation import observe_layer_residuals
@@ -88,6 +89,7 @@ class HybridStackSubmodules:
     moe_layer: ModuleSpec | type | None = None
     mtp_block_spec: ModuleSpec | None = None
     mtp_stack_submodules: "HybridStackSubmodules | None" = None
+    final_norm: ModuleSpec | type = TENorm
 
 
 class HybridStack(MegatronModule):
@@ -417,7 +419,8 @@ class HybridStack(MegatronModule):
 
         if self.post_process and self.post_layer_norm:
             # Final layer norm before output.
-            self.final_norm = TENorm(
+            self.final_norm = build_module(
+                submodules.final_norm,
                 config=self.config,
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
@@ -637,6 +640,7 @@ class HybridStack(MegatronModule):
             Tensor: the output tensor.
         """
 
+        check_hidden_dropout(packed_seq_params, self)
         inference_context = deprecate_inference_params(inference_context, inference_params)
         if self._has_custom_layers and (inference_context is not None or InferenceMode.is_active()):
             raise ValueError("Custom hybrid layers do not support inference contexts yet.")

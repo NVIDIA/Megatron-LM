@@ -2451,7 +2451,9 @@ class TextGenerationController(MTPControllerMixin):
         base_position = (context.gpu_view.token_to_pos_ids[self._last_accepted_seq_indices] + 1).to(
             torch.int64
         )
-        self._compute_serial_mtp_and_sample(base_position=base_position)
+        self._compute_serial_mtp_and_sample(
+            base_position=base_position, token_row_indices=token_row_indices
+        )
         self._replace_partial_prefill_sample_with_prompt_token()
         sampled_tokens_gpu = self._sampled_tokens_cuda[:active_request_count]
         sampled_mtp_tokens_gpu = self._sampled_mtp_tokens_cuda[:, :active_request_count]
@@ -2891,7 +2893,7 @@ class TextGenerationController(MTPControllerMixin):
             input_ids_gpu_view, position_ids_gpu_view, bookkeeping_done_event = (
                 self._dynamic_step_context_init(record_bookkeeping_done_event=True)
             )
-            if self.num_speculative_tokens > 0 and self.model_config.expert_model_parallel_size > 1:
+            if self.num_speculative_tokens > 0 and self._moe_dispatch_spans_ranks():
                 self._run_dummy_serial_mtp_forward()
             self._run_async_sched_forward(input_ids_gpu_view, position_ids_gpu_view)
 
@@ -3228,7 +3230,7 @@ class TextGenerationController(MTPControllerMixin):
                     assert primer_launched, "Initial no-overlap step must launch a forward primer."
                     launched_decode_only = context.is_decode_only()
                     self._synchronize_async_sched_event(bookkeeping_done_event)
-            elif had_pending_forward and self.model_config.expert_model_parallel_size > 1:
+            elif had_pending_forward and self._moe_dispatch_spans_ranks():
                 self._run_dummy_async_sched_base_step()
 
         decode_only = DecodeOnly(consumed=consumed_decode_only, launched=launched_decode_only)

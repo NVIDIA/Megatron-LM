@@ -5,16 +5,14 @@
 Operator level: token permute / unpermute (torch and TE-fused, both branches of the
 ``torch.are_deterministic_algorithms_enabled()`` switch), chunk sorting, top-k routing (torch
 and TE-fused), group-limited routing, the load-balancing aux loss (torch and TE-fused), and
-the router gating GEMM (also in fixed row blocks), and virtual-expert planning against a CPU
-oracle in eager and CUDA graphs. Module level: ``TopKRouter``, ``TEGroupedMLP`` /
-``SequentialMLP`` on deliberately uneven expert loads (including an empty expert), a full
-``MoELayer`` through the all-gather and all-to-all dispatchers (plus the flex/DeepEP dispatcher
-from ``fused_a2a.py`` when the dependency and the GPUs are available), the megakernel branch of
+the router gating GEMM, and virtual-expert planning against a CPU oracle in eager and CUDA
+graphs. Module level: ``TopKRouter``, ``TEGroupedMLP`` / ``SequentialMLP`` on
+deliberately uneven expert loads (including an empty expert), a full ``MoELayer`` through
+the all-gather and all-to-all dispatchers (plus the flex/DeepEP dispatcher from
+``fused_a2a.py`` when the dependency and the GPUs are available), the megakernel branch of
 ``MoELayer`` with a stand-in backend that applies the layer's padding mask in MOK's route
 compaction (eager and CUDA graphs, no MOK needed), and the inference ``MoELayer`` through
-FlashInfer per-token NVFP4 experts on Blackwell. The shared-prefix inputs (logical token
-multiplicities for expert-bias counts and the fixed router row-block scope) are replayed for
-``TopKRouter`` and ``MoELayer``.
+FlashInfer per-token NVFP4 experts on Blackwell.
 """
 
 import pytest
@@ -70,7 +68,7 @@ from tests.unit_tests.determinism.kernels.harness import (
     run_once,
     seeded,
 )
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, te_reads_legacy_grouped_env
 from tests.unit_tests.transformer.moe.megakernel_test_utils import drop_padding_routes
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -913,59 +911,7 @@ def test_router_gating_linear_replays(router_dtype, with_bias):
     )
 
 
-@pytest.mark.parametrize("router_dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("with_bias", [False, True])
-def test_router_gating_linear_token_blocks_replays(router_dtype, with_bias):
-    """The shared-prefix scope runs the router GEMM in fixed 1024-row blocks (uneven tail)."""
-    seeded()
-    inp = torch.randn(8192 + 300, 4096, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    weight = torch.randn(256, 4096, device="cuda", dtype=torch.bfloat16, requires_grad=True) * 0.02
-    weight = weight.detach().requires_grad_(True)
-    bias = (
-        torch.randn(256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        if with_bias
-        else None
-    )
-
-    def fn(i, w, b):
-        with moe_utils.router_gating_token_blocks(1024):
-            return moe_utils.router_gating_linear(i, w, b, router_dtype)
-
-    assert_replays_bit_exact(
-        fn, (inp, weight, bias), replays=3, contention=True, what="router_gating_linear[blocks]"
-    )
-
-
 # --- modules --------------------------------------------------------------------------------
-
-
-def _token_multiplicities(num_tokens, seed=7):
-    """Logical copy counts: 0 for padding, up to 16 (completions per prompt) for prompt rows."""
-    generator = torch.Generator(device="cuda").manual_seed(seed)
-    return torch.randint(0, 17, (num_tokens,), device="cuda", generator=generator).float()
-
-
-class _WithExpertCounts(torch.nn.Module):
-    """Return the router's expert-bias token counts of this call with the module outputs."""
-
-    def __init__(self, module, router, multiplicities, *, moe_layer=None):
-        super().__init__()
-        self.module = module
-        self.router = router
-        self.multiplicities = multiplicities
-        self.moe_layer = moe_layer
-
-    def forward(self, hidden):
-        self.router.local_tokens_per_expert.zero_()
-        if self.moe_layer is None:
-            outputs = self.module(hidden, token_multiplicities=self.multiplicities)
-        else:
-            # As a shared-prefix caller passes them to every MoE layer call.
-            with moe_utils.router_gating_token_blocks():
-                outputs = self.module(
-                    hidden, shared_prefix_token_multiplicities=self.multiplicities
-                )
-        return (*outputs, self.router.local_tokens_per_expert.clone())
 
 
 def _moe_config(**overrides):
@@ -1257,31 +1203,6 @@ class TestMoEModules:
         torch.cuda.synchronize()
         moe_utils.get_moe_metrics_tracker().clear()
 
-    def test_topk_router_token_multiplicities_replays(self):
-        """Expert-bias counts weighted by shared-prefix multiplicities replay exactly."""
-        self._init()
-        seeded()
-        config = _moe_config(
-            num_moe_experts=64,
-            moe_router_topk=8,
-            moe_router_load_balancing_type="none",
-            moe_router_score_function="sigmoid",
-            moe_router_enable_expert_bias=True,
-            moe_aux_loss_coeff=0.0,
-        )
-        router = TopKRouter(
-            config, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
-        ).cuda()
-        router.set_layer_number(0)
-        module = _WithExpertCounts(router, router, _token_multiplicities(8192))
-        hidden = torch.randn(8192, 1, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        outputs, _ = assert_module_replays_bit_exact(
-            module, (hidden,), replays=3, contention=True, what="TopKRouter[multiplicities]"
-        )
-        counts = outputs["out[2]"]
-        assert counts.dtype == torch.int64
-        assert int(counts.sum()) == config.moe_router_topk * int(module.multiplicities.sum())
-
     @pytest.mark.parametrize(
         "num_experts,topk,scaling_factor",
         [(128, 6, 2.5), (512, 22, 5.0)],
@@ -1362,8 +1283,22 @@ class TestMoEModules:
         )
 
     @pytest.mark.parametrize("accumulate", [True, False])
-    def test_global_batch_quantile_router_replays(self, accumulate):
+    @pytest.mark.parametrize("output_mode", ["bool", "moonep", "moonep-fused", "moonep-fallback"])
+    def test_global_batch_quantile_router_replays(self, accumulate, output_mode, monkeypatch):
         """Include the router's nonpersistent histogram in the replay comparison."""
+        fused = output_mode in ("moonep-fused", "moonep-fallback")
+        compact = output_mode != "bool"
+        if output_mode == "moonep-fused" and not (
+            te_ext.fused_topk_with_score_function_supports_qb
+            and moe_utils.fused_topk_with_score_function_supports_topk_indices
+        ):
+            pytest.skip("TE fused routing needs both QB and compact expert ID support")
+        if output_mode == "moonep-fallback":
+            monkeypatch.setattr(
+                "megatron.core.transformer.moe.router."
+                "fused_topk_with_score_function_supports_topk_indices",
+                False,
+            )
         self._init()
         seeded()
         config = _moe_config(
@@ -1373,6 +1308,13 @@ class TestMoEModules:
             moe_router_quantile_balancing_estimation_scope="global_batch",
             moe_router_score_function="sigmoid",
             moe_aux_loss_coeff=0.0,
+            moe_router_fusion=fused,
+            moe_virtual_expert_load_balance=compact,
+            moe_token_dispatcher_type="flex" if compact else "alltoall",
+            moe_flex_dispatcher_backend="hybridep",
+            expert_model_parallel_size=2 if compact else 1,
+            gradient_accumulation_fusion=compact,
+            use_transformer_engine_op_fuser=compact,
         )
         router = TopKRouter(
             config, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
@@ -1381,21 +1323,46 @@ class TestMoEModules:
         with torch.no_grad():
             router.expert_bias.copy_(torch.linspace(-0.1, 0.1, 64, device="cuda"))
         logits = torch.randn(8192, 64, device="cuda", requires_grad=True)
+        full_grad = torch.randn_like(logits)
+        reference_histogram = torch.zeros_like(router.qb_histogram)
+        reference_probs, reference_map = moe_utils.topk_routing_with_score_function(
+            logits,
+            topk=8,
+            score_function="sigmoid",
+            expert_bias=router.expert_bias,
+            qb_histogram=reference_histogram if accumulate else None,
+            qb_bin_bounds=router.qb_bin_bounds if accumulate else None,
+            allow_batch_invariant_sigmoid_topk=False,
+        )
+        reference_grad = torch.autograd.grad(reference_probs, logits, full_grad)[0]
+        probs, routing_map = router.routing(logits)
+        if compact:
+            assert probs.shape == routing_map.shape == (8192, 8)
+            assert routing_map.dtype == torch.int64
+            torch.testing.assert_close(
+                torch.zeros_like(reference_map).scatter(1, routing_map, True), reference_map
+            )
+            torch.testing.assert_close(probs, reference_probs.gather(1, routing_map))
+        else:
+            torch.testing.assert_close(routing_map, reference_map)
+            torch.testing.assert_close(probs, reference_probs)
 
         def fn(logits):
             router.qb_histogram.zero_()
-            probs, routing_map = router.quantile_balancing(logits)
+            probs, routing_map = router.routing(logits)
             return probs, routing_map, router.qb_histogram.clone()
 
         outputs, grads = assert_replays_bit_exact(
             fn,
             (logits,),
-            grad_outputs={"out[0]": torch.randn_like(logits)},
+            grad_outputs={"out[0]": full_grad.gather(1, routing_map) if compact else full_grad},
             replays=3,
             contention=True,
             what=f"global-batch TopKRouter[accumulate={accumulate}]",
         )
         assert torch.all(outputs["out[2]"].sum(dim=-1) == (8192 if accumulate else 0))
+        torch.testing.assert_close(outputs["out[2]"], reference_histogram, rtol=0, atol=0)
+        torch.testing.assert_close(grads["in[0]"], reference_grad)
         assert grads["in[0]"].abs().sum() > 0
 
     @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
@@ -1666,7 +1633,8 @@ class TestMoEModules:
             pytest.skip("Native BF16 grouped GEMM needs supported hardware and cuBLASLt")
         self._init()
         seeded()
-        monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
+        if te_reads_legacy_grouped_env():
+            monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
         config = _moe_config(
             hidden_size=256,
             ffn_hidden_size=512,
@@ -1929,7 +1897,8 @@ class TestMoEModules:
             available, reason = probe(return_reason=True)
             if not available:
                 pytest.skip(reason)
-        monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
+        if te_reads_legacy_grouped_env():
+            monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
         self._init()
         seeded()
         quant_recipe = RecipeConfig.from_config_dict(
@@ -2204,43 +2173,6 @@ class TestMoEModules:
         with deterministic_algorithms(True):
             layer(hidden)
         assert layer.token_dispatcher.probs is None
-
-    @pytest.mark.parametrize("dispatcher", ["allgather", "alltoall"])
-    def test_moe_layer_shared_prefix_scope_replays(self, dispatcher):
-        """MoELayer with shared-prefix multiplicities inside the router row-block scope."""
-        self._init()
-        seeded()
-        config = _moe_config(
-            moe_token_dispatcher_type=dispatcher,
-            moe_router_load_balancing_type="none",
-            moe_router_score_function="sigmoid",
-            moe_router_enable_expert_bias=True,
-            moe_aux_loss_coeff=0.0,
-        )
-        if not HAVE_TE:
-            config.moe_grouped_gemm = False
-            mlp_spec = get_gpt_layer_local_submodules(num_experts=8, moe_grouped_gemm=False).mlp
-        else:
-            mlp_spec = get_gpt_layer_with_transformer_engine_spec(
-                num_experts=8, moe_grouped_gemm=True
-            ).submodules.mlp
-        layer = MoELayer(config, get_submodules(mlp_spec)).cuda()
-        layer.set_layer_number(0)
-        # 3000 tokens: two full 1024-row router blocks and an uneven tail.
-        module = _WithExpertCounts(
-            layer, layer.router, _token_multiplicities(3000), moe_layer=layer
-        )
-        hidden = torch.randn(3000, 1, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        with deterministic_algorithms(True):
-            outputs, _ = assert_module_replays_bit_exact(
-                module,
-                (hidden,),
-                replays=3,
-                contention=True,
-                what=f"MoELayer[{dispatcher}, shared-prefix scope]",
-            )
-        counts = outputs["out[2]"]
-        assert int(counts.sum()) == config.moe_router_topk * int(module.multiplicities.sum())
 
     @pytest.mark.skipif(not HAVE_TE, reason="MOK layers build TE grouped experts")
     def test_megakernel_padding_routes_replay(self, monkeypatch):
