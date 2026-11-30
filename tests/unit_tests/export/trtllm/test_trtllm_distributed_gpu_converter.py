@@ -117,6 +117,43 @@ class TestTRTLLMDistributedGPUConverter:
                 expected_result[key] == value.shape
             ), f"Shape mismatch for {key}. Expected {expected_result[key]} but got {value.shape}"
 
+    @pytest.mark.parametrize("device", ["cpu", "cuda"])
+    def test_convert_returns_ready_pinned_weights(self, mocker, device):
+        mocker.patch(
+            "megatron.core.export.trtllm.trtllm_weights_converter.distributed_trtllm_model_weights_converter.str_dtype_to_torch",
+            return_value=torch.float32,
+        )
+        config = self.gpt_model.config
+        converter = DistributedTRTLLMModelWeightsConverter(config, DataType.bfloat16)
+        expected = torch.arange(config.hidden_size, dtype=torch.float32, device="cpu")
+        weight = expected.to(device)
+        stream = torch.cuda.Stream(device=weight.device) if weight.is_cuda else None
+        synchronize_stream = mocker.spy(torch.cuda.Stream, "synchronize")
+        synchronize_device = mocker.spy(torch.cuda, "synchronize")
+
+        with torch.cuda.stream(stream):
+            current_stream = mocker.spy(torch.cuda, "current_stream")
+            if stream is not None:
+                # Queue work ahead of the device-to-host copy on the active stream.
+                torch.cuda._sleep(100_000_000)
+            converter.convert(
+                model_state_dict={"decoder.final_layernorm.weight": weight},
+                trtllm_conversion_dict=DEFAULT_CONVERSION_DICT,
+                tokenizer_vocab_size=_VOCAB_SIZE,
+            )
+
+            result = converter.trtllm_model_weights["transformer.ln_f.weight"]
+            assert result.device.type == "cpu"
+            assert result.is_pinned()
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+            synchronize_device.assert_not_called()
+            if stream is None:
+                current_stream.assert_not_called()
+                synchronize_stream.assert_not_called()
+            else:
+                synchronize_stream.assert_called_once_with(stream)
+
     def test_requires_model_parallel_groups(self, mocker):
         """
         Without model parallel groups the converter raises instead of exporting TP1/PP1.
