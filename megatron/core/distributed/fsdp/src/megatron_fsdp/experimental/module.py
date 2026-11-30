@@ -566,10 +566,10 @@ def _group_parameters(
     parameters: dict[str, nn.Parameter], parameter_grouping: ParameterGrouping
 ) -> list[dict[str, nn.Parameter]]:
     if parameter_grouping is ParameterGrouping.PER_PARAMETER:
-        by_parameter: dict[nn.Parameter, dict[str, nn.Parameter]] = {}
+        names_by_parameter: dict[nn.Parameter, list[str]] = {}
         for name, parameter in parameters.items():
-            by_parameter.setdefault(parameter, {})[name] = parameter
-        return list(by_parameter.values())
+            names_by_parameter.setdefault(parameter, []).append(name)
+        return [dict.fromkeys(names, parameter) for parameter, names in names_by_parameter.items()]
 
     grouped: dict[tuple[torch.dtype, bool], dict[str, nn.Parameter]] = {}
     for name, parameter in parameters.items():

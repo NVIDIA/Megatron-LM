@@ -31,15 +31,28 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_gro
 
 
 class ScheduledLinearFunction(torch.autograd.Function):
-    """Compute a linear and explicitly schedule its weight's backward lifecycle."""
+    """Own the linear weight's forward and backward lifecycle."""
 
     @staticmethod
-    def forward(ctx, inputs, weight, fsdp_context):
-        """Run the forward GEMM with the gathered weight."""
+    def forward(ctx, inputs, sharded_weight, fsdp_context):
+        """Gather W, run the forward GEMM, and release full weight storage."""
+        group = get_containing_parameter_group(sharded_weight)
+        (fsdp_parameter,) = group.fsdp_parameters
+        allgather_stream = fsdp_context.allgather_stream
+        compute_stream = fsdp_context.current_stream()
+        allgather_stream.wait_stream(compute_stream)
+        with torch.cuda.stream(allgather_stream):
+            group.unshard_parameters()
+        compute_stream.wait_stream(allgather_stream)
+        weight = fsdp_parameter.unsharded
         ctx.weight = weight
         ctx.fsdp_context = fsdp_context
         ctx.save_for_backward(inputs)
-        return F.linear(inputs, weight)
+        output = F.linear(inputs, weight)
+        allgather_stream.wait_stream(compute_stream)
+        with torch.cuda.stream(allgather_stream):
+            group.reshard_parameters()
+        return output
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -70,22 +83,11 @@ class ScheduledLinearFunction(torch.autograd.Function):
 
 
 class ScheduledLinear(nn.Linear):
-    """Gather and release the linear weight explicitly, with execution hooks disabled."""
+    """Delegate the linear computation and weight lifecycle to a custom Function."""
 
     def forward(self, inputs, fsdp_context):
-        """Gather W for forward compute and release it afterward."""
-        group = get_containing_parameter_group(self.weight)
-        allgather_stream = fsdp_context.allgather_stream
-        compute_stream = fsdp_context.current_stream()
-        allgather_stream.wait_stream(compute_stream)
-        with torch.cuda.stream(allgather_stream):
-            group.unshard_parameters()
-        compute_stream.wait_stream(allgather_stream)
-        output = ScheduledLinearFunction.apply(inputs, self.weight, fsdp_context)
-        allgather_stream.wait_stream(compute_stream)
-        with torch.cuda.stream(allgather_stream):
-            group.reshard_parameters()
-        return output
+        """Apply the manually scheduled linear operation."""
+        return ScheduledLinearFunction.apply(inputs, self.weight, fsdp_context)
 
 
 @pytest.mark.parametrize(
