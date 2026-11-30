@@ -5,7 +5,7 @@ This directory provides Hugging Face import/export examples backed by
 
 ## Supported models and scope
 
-The registered families are DeepSeek-V3 (including checkpoints that declare its architecture,
+The registered families are Apertus 1.0 and the Apertus 1.5 text backbone, DeepSeek-V3 (including checkpoints that declare its architecture,
 such as Kimi-K2 and Moonlight), GPT-OSS, Llama (including Llama 3.1 RoPE scaling), Nemotron-H
 (including Nemotron 3.5 Lightning), Nemotron 3.5 Super VL, and the Qwen 3.5 family's dense/MoE
 text and vision-language models, including Qwen 3.8 checkpoints such as the dense
@@ -59,7 +59,8 @@ uv sync --extra training --extra dev --extra ssm --extra bridge --group test
 
 The optional `bridge` extra declares Transformers, safetensors, Accelerate,
 OmegaConf, PyYAML, Pydantic, einops and Rich. Transformers follows Bridge's
-`>=5.21.1,<5.24` range, with 5.23.0 in the lockfile. The NeMo Run launcher additionally
+`>=5.21.1,<5.25` range, with 5.24.1 in the lockfile. Apertus 1.5 requires
+Transformers 5.24.1 or later. The NeMo Run launcher additionally
 uses `nemo-run`, included in MLM's test dependency group; direct worker invocation
 does not require that launcher.
 
@@ -126,6 +127,43 @@ constructing a model. Model construction uses only the config/builder APIs above
 the older model-provider classes and APIs are not included.
 This port does not provide Bridge recipes, data pipelines,
 PEFT training, or a unified end-to-end training entrypoint.
+
+## Apertus
+
+Apertus uses `HybridModel` with one attention position and one dense MLP position
+per HF block. It uses the standard Hybrid builder, per-head Q/K RMSNorm, llama3
+RoPE, and a stateful eager PyTorch xIELU activation. The activation parameters and
+buffers retain the checkpoint dtype; scalar parameter gradients are summed across TP.
+
+```python
+bridge = AutoBridge.from_hf_pretrained("/models/apertus-1.0")
+config = bridge.get_model_config()
+
+# Composite Apertus 1.5 requires an explicit language-model selection.
+bridge = AutoBridge.from_hf_pretrained("/models/apertus-1.5", text_only=True)
+config = bridge.get_model_config()
+```
+
+The 1.5 text projection selects the language weights and LM head without loading
+the vision or audio tokenizers. It exports a native `Apertus1p5TextForCausalLM`
+checkpoint. Full multimodal training and media generation are outside this path.
+Input embeddings retain every source row, including token IDs above the pruned
+output vocabulary. The builder pads input and output matrices independently;
+output padding is excluded from logits and removed during HF export. The source
+padding token retains its embedding value but contributes no lookup gradient,
+matching HF even when the input and output weights are shared.
+
+Layer counts and custom `|` pipeline boundaries use Hybrid positions. Equal
+pipeline partitions are derived when boundaries are omitted. VPP is not supported
+by this builder. Conversion rejects attention biases, non-xIELU activations, and
+RoPE variants other than default or llama3 with Core's supported frequency shape.
+Use CPU or CUDA initialization for Apertus; meta initialization is rejected because
+the standard builder currently loads HF weights before materializing meta tensors.
+
+The Apertus tests compare native HF and Megatron forward outputs, loss, all parameter
+gradients, strict HF exports, and distributed checkpoint reloads. BF16 runs by default.
+To include IEEE FP32 comparisons, set `NVIDIA_TF32_OVERRIDE=0` before launching the
+distributed pytest runner for `tests/unit_tests/bridge/test_apertus.py`.
 
 ## Tests
 
