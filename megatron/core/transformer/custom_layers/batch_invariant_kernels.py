@@ -6,7 +6,6 @@
 import contextlib
 import importlib
 import importlib.util
-import inspect
 import logging
 import warnings
 from collections import namedtuple
@@ -206,8 +205,17 @@ def get_compute_units():
     return NUM_SMS
 
 
-def matmul_persistent(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | None = None):
-    """Persistent matmul kernel used by batch-invariant GEMM."""
+def matmul_persistent(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+):
+    """Persistent matmul kernel used by batch-invariant GEMM.
+
+    With ``out`` (a 2-D [M, N] tensor of ``a``'s dtype, any strides), the result is written
+    there, e.g. straight into a symmetric-memory buffer; the bits do not depend on it.
+    """
     # Check constraints.
     assert a.shape[1] == b.shape[0], "Incompatible dimensions"
     assert a.dtype == b.dtype, "Incompatible dtypes"
@@ -219,8 +227,11 @@ def matmul_persistent(a: torch.Tensor, b: torch.Tensor, bias: torch.Tensor | Non
     M, K = a.shape
     K, N = b.shape
     dtype = a.dtype
-    # Allocates output.
-    c = torch.empty((M, N), device=a.device, dtype=dtype)
+    if out is None:
+        c = torch.empty((M, N), device=a.device, dtype=dtype)
+    else:
+        assert out.shape == (M, N) and out.dtype == dtype, "out must be [M, N] of a's dtype"
+        c = out
 
     # 1D launch kernel where each block gets its own program.
     def grid(META):
@@ -534,6 +545,12 @@ def mm_batch_invariant(a, b):
     return matmul_persistent(a, b)
 
 
+def mm_out_batch_invariant(a, b, *, out):
+    """Batch-invariant replacement for `aten::mm.out`: same bits as `mm_batch_invariant`,
+    written into ``out`` (so `torch.matmul(..., out=buffer)` needs no extra copy)."""
+    return matmul_persistent(a, b, out=out)
+
+
 def addmm_batch_invariant(bias, a, b):
     """Batch-invariant replacement for `aten::addmm` (the "triton" backend)."""
     return matmul_persistent(a, b, bias=bias)
@@ -575,25 +592,6 @@ def get_batch_invariant_attention_block_size() -> AttentionBlockSize:
 _batch_invariant_MODE = False
 _batch_invariant_LIB = None
 _TE_GENERAL_GEMM_ORIG = None
-# The signature of the captured general_gemm, which the replacement binds its calls to.
-_TE_GENERAL_GEMM_SIGNATURE: Optional[inspect.Signature] = None
-# The general_gemm parameters the replacement reads.
-_TE_GENERAL_GEMM_PARAMETERS = (
-    "A",
-    "B",
-    "out_dtype",
-    "alpha",
-    "beta",
-    "accumulate",
-    "layout",
-    "out",
-    "bias",
-    "grad",
-    "ub",
-    "ub_type",
-    "extra_output",
-    "bulk_overlap",
-)
 _TE_RMSNORM_ORIG_FWD = None
 _MEG_TE_GENERAL_GEMM_ORIG = None
 _TE_RMSNORM_FUNC_ORIGS: Dict[str, Any] = {}
@@ -631,24 +629,14 @@ def _te_patch_for_batch_invariant(skip_gemm: bool = False, skip_rmsnorm: bool = 
             bit-class is held constant by the 64-multiple alignment
             discipline instead of kernel substitution.
     """
-    global _TE_GENERAL_GEMM_ORIG, _TE_GENERAL_GEMM_SIGNATURE
-    global _TE_RMSNORM_ORIG_FWD, _MEG_TE_GENERAL_GEMM_ORIG
+    global _TE_GENERAL_GEMM_ORIG, _TE_RMSNORM_ORIG_FWD, _MEG_TE_GENERAL_GEMM_ORIG
     import transformer_engine.pytorch as te
     import transformer_engine.pytorch.cpp_extensions as te_cpp
 
     if not skip_gemm:
-        # Patch general_gemm once, after checking that it takes every argument the
-        # replacement reads.
+        # Patch general_gemm once
         if _TE_GENERAL_GEMM_ORIG is None and hasattr(te_cpp, "general_gemm"):
-            signature = inspect.signature(te_cpp.general_gemm)
-            missing = [p for p in _TE_GENERAL_GEMM_PARAMETERS if p not in signature.parameters]
-            if missing:
-                raise RuntimeError(
-                    f"Transformer Engine's general_gemm has no parameters {missing}, which "
-                    "the batch-invariant GEMM reads."
-                )
             _TE_GENERAL_GEMM_ORIG = te_cpp.general_gemm
-            _TE_GENERAL_GEMM_SIGNATURE = signature
             te_cpp.general_gemm = _te_general_gemm_patched
 
         # Also patch the symbol imported inside TE's module.linear
@@ -754,13 +742,11 @@ def _te_patch_for_batch_invariant(skip_gemm: bool = False, skip_rmsnorm: bool = 
 
 def _te_unpatch_for_batch_invariant():
     """Restore original Transformer Engine functions if they were patched."""
-    global _TE_GENERAL_GEMM_ORIG, _TE_GENERAL_GEMM_SIGNATURE
-    global _TE_RMSNORM_ORIG_FWD, _MEG_TE_GENERAL_GEMM_ORIG
+    global _TE_GENERAL_GEMM_ORIG, _TE_RMSNORM_ORIG_FWD, _MEG_TE_GENERAL_GEMM_ORIG
     te_cpp = _import_module_if_available("transformer_engine.pytorch.cpp_extensions")
     te = _import_module_if_available("transformer_engine.pytorch")
     if te_cpp is None or te is None:
         _TE_GENERAL_GEMM_ORIG = None
-        _TE_GENERAL_GEMM_SIGNATURE = None
         _TE_RMSNORM_ORIG_FWD = None
         _MEG_TE_GENERAL_GEMM_ORIG = None
         return
@@ -768,7 +754,6 @@ def _te_unpatch_for_batch_invariant():
     if _TE_GENERAL_GEMM_ORIG is not None and hasattr(te_cpp, "general_gemm"):
         te_cpp.general_gemm = _TE_GENERAL_GEMM_ORIG
         _TE_GENERAL_GEMM_ORIG = None
-        _TE_GENERAL_GEMM_SIGNATURE = None
 
     rms_cls = getattr(te, "RMSNorm", None)
     if rms_cls is None:
@@ -836,6 +821,21 @@ def _te_unpatch_for_batch_invariant():
         _TE_GEMM_FUNC_ORIGS.pop(key, None)
 
 
+def _extract_te_gemm_args(args: tuple, kwargs: Dict[str, Any]):
+    """Utility to parse TE general_gemm flexible signature.
+
+    Returns (A, B, out_dtype, layout, out, bias, grad).
+    """
+    A = args[0] if len(args) > 0 else kwargs.get("A")
+    B = args[1] if len(args) > 1 else kwargs.get("B")
+    out_dtype = kwargs.get("out_dtype")
+    layout = kwargs.get("layout", "TN")
+    out = kwargs.get("out")
+    bias = kwargs.get("bias")
+    grad = kwargs.get("grad", False)
+    return A, B, out_dtype, layout, out, bias, grad
+
+
 def _is_supported_dtype_for_bik(t: torch.dtype) -> bool:
     return t in {torch.float16, torch.bfloat16, torch.float32}
 
@@ -860,21 +860,25 @@ class BatchInvariantTEGemmFn(torch.autograd.Function):
         assert isinstance(layout, str) and len(layout) == 2, f"Unsupported layout: {layout}"
         transa = layout[0].upper() == "T"
         transb = layout[1].upper() == "T"
-        # TE flattens both operands to 2D before applying the layout's transposes, and its
-        # output keeps B's leading dims, or B's last dim when B is transposed
-        # (getGemmOutputShape).
-        ctx.a_shape, ctx.b_shape = A.shape, B.shape
-        leading_shape = B.shape[-1:] if transb else B.shape[:-1]
-        A, B = A.reshape(-1, A.shape[-1]), B.reshape(-1, B.shape[-1])
 
-        opA = A.transpose(0, 1) if transa else A  # [K, O] or [I, O]
+        # TE flattens the outer dims of both operands before applying the layout's transposes,
+        # and its output keeps B's leading dims unless B is transposed.
+        if A.dim() < 2 or B.dim() < 2:
+            raise ValueError(
+                f"TE GEMM operands must have at least two dimensions: {A.shape}, {B.shape}"
+            )
+        A_2d = A.reshape(-1, A.shape[-1]) if A.dim() > 2 else A
+        B_2d = B.reshape(-1, B.shape[-1]) if B.dim() > 2 else B
+
+        opA = A_2d.transpose(0, 1) if transa else A_2d  # [K, O] or [I, O]
         # Triton's persistent GEMM consumes the operand strides directly. A
         # contiguous copy here materializes large TE projection weights on
         # every forward, including each CUDA-graph replay. Non-transposed
         # layouts retain their existing behavior.
         if not transa:
             opA = opA.contiguous()
-        opB_2d = B.transpose(0, 1).contiguous() if transb else B.contiguous()  # [N, K]
+        opB_2d = B_2d.transpose(0, 1).contiguous() if transb else B_2d.contiguous()  # [N, K]
+        leading_shape = opB_2d.shape[:-1] if transb else B.shape[:-1]
 
         # Perform GEMM: (N_total, K) @ (K, O) -> (N_total, O)
         base_2d = mm_batch_invariant(opB_2d, opA)
@@ -909,9 +913,11 @@ class BatchInvariantTEGemmFn(torch.autograd.Function):
         transb = ctx.transb
         leading_shape = ctx.leading_shape
 
-        # Reconstruct opA/opB for gradients
-        opA = A.transpose(0, 1).contiguous() if transa else A  # [K, O]
-        opB = B.transpose(0, 1).contiguous() if transb else B  # [..., K]
+        # Reconstruct opA/opB for gradients, flattening outer dims first as in forward
+        A_2d = A.reshape(-1, A.shape[-1]) if A.dim() > 2 else A
+        B_2d = B.reshape(-1, B.shape[-1]) if B.dim() > 2 else B
+        opA = A_2d.transpose(0, 1).contiguous() if transa else A_2d  # [K, O]
+        opB = B_2d.transpose(0, 1).contiguous() if transb else B_2d  # [N, K]
 
         # Flatten grad_output to 2D to mirror forward flatten
         if grad_output.dim() >= 2 and isinstance(leading_shape, tuple) and len(leading_shape) > 0:
@@ -926,23 +932,21 @@ class BatchInvariantTEGemmFn(torch.autograd.Function):
         d_opB_2d = grad_out_2d.matmul(opA.transpose(0, 1).contiguous())
         d_opA = opB.reshape(-1, opB.shape[-1]).transpose(0, 1).contiguous().matmul(grad_out_2d)
 
-        # Reshape d_opB back to original opB shape
-        d_opB = (
-            d_opB_2d.reshape(*leading_shape, d_opB_2d.shape[-1])
-            if grad_output.dim() >= 2
-            else d_opB_2d
-        )
-
-        # Map back to dA, dB based on trans flags
+        # Map back to dA, dB based on trans flags, then restore the operands' outer dims
         if transa:
             dA = d_opA.transpose(0, 1).contiguous()
         else:
             dA = d_opA
 
         if transb:
-            dB = d_opB.transpose(0, 1).contiguous()
+            dB = d_opB_2d.transpose(0, 1).contiguous()
         else:
-            dB = d_opB
+            dB = d_opB_2d
+
+        if A.dim() > 2:
+            dA = dA.reshape(A.shape)
+        if B.dim() > 2:
+            dB = dB.reshape(B.shape)
 
         # Bias grad along last dimension of Y, if bias was added in forward
         if ctx.bias_present:
@@ -950,7 +954,7 @@ class BatchInvariantTEGemmFn(torch.autograd.Function):
         else:
             dbias = None
 
-        return dA.reshape(ctx.a_shape), dB.reshape(ctx.b_shape), dbias, None, None
+        return dA, dB, dbias, None, None
 
 
 def _te_apply_normalization_patched(
@@ -1016,26 +1020,25 @@ def _te_apply_normalization_patched(
         ln_out.copy_(out_fp32)
     else:
         ln_out = out_fp32.to(output_dtype)
-    return ln_out, None, rsigma.squeeze(-1)
+    # TE's rmsnorm backward requires a 1-D [rows] rsigma, whatever the input's rank.
+    return ln_out, None, rsigma.reshape(-1)
 
 
 def _te_general_gemm_patched(*args, **kwargs) -> List[torch.Tensor]:
-    """Batch-invariant replacement for TE general_gemm.
-
-    Computes ``alpha * op(A) @ op(B) + bias + beta * out`` like TE, with the product from
-    the batch-invariant GEMM in the operands' dtype. ``accumulate`` adds into ``out``
-    instead of overwriting it, for example a weight gradient into an fp32 ``main_grad``.
-    The product widens to fp32 only at that add, so it keeps the bits of a call that does
-    not accumulate. Userbuffers overlap is not supported. Returns (gemm_out, bias_grad,
-    gelu_input, extra_output) like TE.
     """
-    if _TE_GENERAL_GEMM_SIGNATURE is None:
+    Batch-invariant replacement for TE general_gemm.
+    Returns a list of tensors to match TE's API: (gemm_out, bias_grad, gelu_input, extra_output)
+    """
+    global _TE_GENERAL_GEMM_ORIG
+    # If original not captured, do nothing
+    if _TE_GENERAL_GEMM_ORIG is None:
         raise RuntimeError("TE general_gemm original not captured; patching order issue")
-    call = _TE_GENERAL_GEMM_SIGNATURE.bind(*args, **kwargs)
-    call.apply_defaults()
-    p = call.arguments
-    A, B, out_dtype, layout = p["A"], p["B"], p["out_dtype"], p["layout"]
-    out, bias, grad, accumulate = p["out"], p["bias"], p["grad"], p["accumulate"]
+
+    A, B, out_dtype, layout, out, bias, grad = _extract_te_gemm_args(args, kwargs)
+    extra_output = kwargs.get("extra_output", None)
+    ub = kwargs.get("ub", None)
+    ub_type = kwargs.get("ub_type", None)
+    bulk_overlap = kwargs.get("bulk_overlap", False)
 
     # Guardrails: validate inputs
     if A is None or B is None:
@@ -1044,61 +1047,23 @@ def _te_general_gemm_patched(*args, **kwargs) -> List[torch.Tensor]:
         raise RuntimeError("Batch-invariant GEMM requires CUDA tensors.")
     if not _is_supported_dtype_for_bik(A.dtype) or not _is_supported_dtype_for_bik(B.dtype):
         raise RuntimeError(f"Unsupported dtype for batch-invariant GEMM: {A.dtype}, {B.dtype}")
+
     # Disallow GEMM-comm overlap in batch-invariant mode
-    extra_output = p["extra_output"]
-    if (
-        extra_output is not None
-        or p["ub"] is not None
-        or p["ub_type"] is not None
-        or p["bulk_overlap"]
-    ):
+    if extra_output is not None or ub is not None or ub_type is not None or bulk_overlap:
         raise RuntimeError(
             "Batch-invariant GEMM does not support Userbuffers/overlap "
             "(extra_output/ub/ub_type/bulk_overlap)."
         )
-    # As in TE: a None alpha is 1, and beta is 1 when None and accumulating, else 0.
-    alpha = 1.0 if p["alpha"] is None else float(p["alpha"])
-    beta = p["beta"]
-    if accumulate:
-        if out is None:
-            raise ValueError("Accumulating GEMM requires an out tensor.")
-        beta = 1.0 if beta is None else float(beta)
-    elif beta not in (None, 0.0):
-        raise ValueError("beta must be zero unless the GEMM accumulates into out.")
 
-    epilogue_bias = bias if not grad else None
-    if alpha == 1.0 and not accumulate:
-        # Compute via autograd-aware function matching TE's layout semantics
-        result = BatchInvariantTEGemmFn.apply(A, B, epilogue_bias, out_dtype, layout)
-    else:
-        # The product of a call without alpha or accumulate, in the operands' dtype.
-        product = BatchInvariantTEGemmFn.apply(A, B, None, None, layout)
-        if accumulate and (
-            out.dtype == torch.float32
-            or (
-                out.dtype == product.dtype
-                and alpha == 1.0
-                and beta == 1.0
-                and epilogue_bias is None
-            )
-        ):
-            # In place, with no fp32 temporaries: into fp32 out (a weight gradient into
-            # main_grad), or a plain sum into out of the product's dtype (a bf16 main_grad).
-            # add_ computes that sum in fp32 and rounds it once, as the branch below does.
-            if beta != 1.0:
-                out.mul_(beta)
-            out.add_(product, alpha=alpha)
-            if epilogue_bias is not None:
-                out.add_(epilogue_bias)
-            result = out
-        else:
-            # Combined in fp32 and rounded once.
-            result = alpha * product.float()
-            if epilogue_bias is not None:
-                result = result + epilogue_bias.float()
-            if accumulate:
-                result = result + beta * out.float()
-            result = result.to(out.dtype if out is not None else (out_dtype or product.dtype))
+    if grad and layout.upper() == "NT":
+        # Weight gradients reduce over tokens rather than the forward's K axis.
+        # Keep TE's native backward, including FP32 main_grad and accumulation;
+        # the replacement below rounds to the input dtype and overwrites out.
+        # Native GEMMs retain the workspace pin installed by this mode.
+        return _TE_GENERAL_GEMM_ORIG(*args, **kwargs)
+
+    # Compute via autograd-aware function matching TE's layout semantics
+    result = BatchInvariantTEGemmFn.apply(A, B, bias if not grad else None, out_dtype, layout)
 
     bias_grad = None
     if grad and bias is not None:
@@ -1107,8 +1072,7 @@ def _te_general_gemm_patched(*args, **kwargs) -> List[torch.Tensor]:
         bias_grad = B_flat.sum(dim=0)  # Sum over batch/sequence, keeping output dim
 
     if out is not None:
-        if result is not out:
-            out.copy_(result)
+        out.copy_(result)
         # TE expects (gemm_out, bias_grad, gelu_input, extra_output)
         return (out, bias_grad, None, extra_output)
     return (result, bias_grad, None, extra_output)
@@ -1389,6 +1353,7 @@ def enable_batch_invariant_mode(backend: str = "te_native", collective: str = "o
     _enable_te_native_workspace_starvation()
     if backend != "te_native":
         _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, dispatch_key)
+        _batch_invariant_LIB.impl("aten::mm.out", mm_out_batch_invariant, dispatch_key)
         _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, dispatch_key)
     _batch_invariant_LIB.impl("aten::_log_softmax", _log_softmax_batch_invariant, dispatch_key)
     _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, dispatch_key)
