@@ -210,6 +210,7 @@ def _torch_saver_swap_inference_model(*, to_cpu: bool) -> None:
             print_rank_0(f"torch_memory_saver: paused  {tag}, after:  {device_memory_summary()}")
     else:
         if _INFERENCE_MODEL_IS_PAUSED:
+            torch.cuda.empty_cache()
             print_rank_0(f"torch_memory_saver: resuming {tag}, before: {device_memory_summary()}")
             torch_memory_saver.resume(tag)
             _INFERENCE_MODEL_IS_PAUSED = False
@@ -237,6 +238,8 @@ def _maybe_prefetch_separate_inference_model_weights(model_core, *, to_cpu: bool
 
     # UVM-based path (when UVM level is 1)
     device = -1 if to_cpu else int(torch.cuda.current_device())
+    if not to_cpu:
+        torch.cuda.empty_cache()
     # Note: include_buffers=False because buffers created with explicit device= in register_buffer()
     # are not allocated via the UVM mempool and will fail UVM operations. Only parameters are UVM-allocated.
     advise_managed_module_parameters_preferred_location(model_core, device=device, include_buffers=False)
@@ -3316,6 +3319,8 @@ def megatron_rl_inference_mode(
 
         if cuda_graph_impl != "none" and not cfg.rl.rl_training_cuda_graphs:
             toggle_cuda_graphs(lang_module, cuda_graph_impl)
+
+        torch.cuda.empty_cache()
 
         inference_interface = get_inference_interface(args, loop, model)
         inference_interface.set_generation_epoch(train_state.iteration)
