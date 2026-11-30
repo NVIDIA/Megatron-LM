@@ -104,14 +104,16 @@ class TestGDPBatchInvariantRecurrence(unittest.TestCase):
             xs = inputs(8, 513)
             initial = torch.randn(8, 24, 128, 64, device="cuda") * 0.1
             expected, cache = prefill(*xs, block_size=c, initial_state=initial)
+            xs[0].requires_grad_()
             actual, state = train(*xs, block_size=c, initial_state=initial)
-            exact(self, actual, expected)
-            exact(self, state, cache.state)
+            self.assertTrue(actual.requires_grad)
+            exact(self, actual.detach(), expected)
+            exact(self, state.detach(), cache.state)
             alone, alone_state = train(
                 *(x[:1].contiguous() for x in xs), block_size=c, initial_state=initial[:1]
             )
-            exact(self, alone, expected[:1])
-            exact(self, alone_state, cache.state[:1])
+            exact(self, alone.detach(), expected[:1])
+            exact(self, alone_state.detach(), cache.state[:1])
 
     def test_boundaries_and_single_update(self):
         for c in (16, 32):
@@ -187,7 +189,6 @@ class TestGDPBatchInvariantRecurrence(unittest.TestCase):
                 torch.arange(b, device="cuda", dtype=torch.int32),
                 scale=d**-0.5,
                 tape=True,
-                prepared=True,
             )
         ox = tuple(x.detach().float().requires_grad_() for x in xs)
         si = initial.detach().clone().requires_grad_()
@@ -285,11 +286,13 @@ class TestGDPBatchInvariantRecurrence(unittest.TestCase):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             output = append_packed(*xs, cache, cu, slots)
-        for offsets, active in (([0, 5, 5, 32], [2, -1, 0]), ([0, 11, 19, 32], [2, -1, 0])):
+        for offsets, active in (([0, 5, 5, 32], [2, -1, 0]), ([0, 11, 19, 27], [2, -1, 0])):
             cache.reset(torch.arange(3, device="cuda"))
+            output.fill_(float("nan"))
             cu.copy_(torch.tensor(offsets, device="cuda", dtype=torch.int32))
             graph.replay()
             torch.cuda.synchronize()
+            assert not output[:, offsets[-1] :].count_nonzero()
             for i, slot in enumerate(active):
                 a, b = offsets[i : i + 2]
                 if a == b:

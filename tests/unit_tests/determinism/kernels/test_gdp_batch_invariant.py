@@ -145,9 +145,7 @@ def test_convolution_replay_and_gradients():
     with torch.no_grad():
         decoded = torch.cat(
             [
-                causal_conv(
-                    x[:, j : j + 1].contiguous(), w, bias, initial_state=history, update_state=True
-                )
+                causal_conv(x[:, j : j + 1].contiguous(), w, bias, state=history)
                 for j in range(x.shape[1])
             ],
             1,
@@ -164,6 +162,15 @@ def test_prefill_writes_allocator_storage(block_size):
         2, GDPCache.storage_size(4, 128, 64, block_size), device="cuda", dtype=torch.float32
     )
     cache = GDPCache.from_storage(storage, 4, 128, 64, block_size)
+    too_small = GDPCache.from_storage(storage[:1], 4, 128, 64, block_size)
+    with pytest.raises(ValueError, match="exceed cache capacity"):
+        prefill(
+            *xs,
+            cache=too_small,
+            initial_state=torch.ones_like(too_small.state),
+            block_size=block_size,
+        )
+    assert not storage.count_nonzero()
     actual, returned = prefill(*xs, cache=cache, block_size=block_size)
     assert returned is cache
     exact(actual, expected)

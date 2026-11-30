@@ -188,7 +188,12 @@ def test_packed_training_and_serving(canonical_mixer):
     x = torch.randn(23, 1, 64, device='cuda', dtype=torch.bfloat16, requires_grad=True)
     cu = torch.tensor([0, 5, 23], device='cuda', dtype=torch.int32)
     params = PackedSeqParams(
-        qkv_format='thd', cu_seqlens_q=cu, cu_seqlens_kv=cu, max_seqlen_q=18, max_seqlen_kv=18
+        qkv_format='thd',
+        cu_seqlens_q=cu,
+        cu_seqlens_kv=cu,
+        max_seqlen_q=18,
+        max_seqlen_kv=18,
+        total_tokens=23,
     )
     mixer.train()
     expected = mixer(x, packed_seq_params=params)[0]
@@ -203,7 +208,11 @@ def test_packed_training_and_serving(canonical_mixer):
         context = SimpleNamespace(
             mamba_slot_allocator=None,
             mamba_metadata=SimpleNamespace(
-                cu_seqlens=cu, batch_indices_prefill=slots, intermediate_ssm_out=None
+                cu_seqlens=cu,
+                batch_indices_prefill=slots,
+                intermediate_ssm_out=None,
+                conv_seq_idx=params.seq_idx[0],
+                conv_seq_start=cu[params.seq_idx[0].long()],
             ),
         )
         projected = mixer.in_proj(x.detach())[0]

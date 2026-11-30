@@ -52,21 +52,21 @@ def _cache(mixer, storage):
 
 
 def _causal_conv(
-    x, weight, bias=None, *, initial_state=None, slots=None, cu_seqlens=None, update_state=False
+    x, weight, bias=None, *, state=None, slots=None, cu_seqlens=None, prefill_metadata=None
 ):
     """Adapt the existing training and serving convolutions to the BF16 GDP contract."""
     assert weight.dtype == torch.bfloat16 and (
         bias is None or bias.dtype == torch.bfloat16
     ), "Batch-invariant GDP requires BF16 convolution weights and bias"
     assert x.dtype == torch.bfloat16, "Batch-invariant GDP requires BF16 convolution inputs"
-    weight = weight.reshape(x.shape[-1], 4)
+    weight = weight.reshape(x.shape[-1], weight.shape[-1])
     requires_grad = torch.is_grad_enabled() and any(
         value.requires_grad for value in (x, weight, bias) if value is not None
     )
-    if requires_grad and (initial_state is not None or slots is not None or update_state):
+    if requires_grad and (state is not None or slots is not None):
         raise ValueError("Convolution cache and slot mapping are inference-only")
-    if initial_state is None:
-        if update_state or slots is not None:
+    if state is None:
+        if slots is not None or prefill_metadata is not None:
             raise ValueError("Convolution slot mapping and updates require a cache")
         from causal_conv1d import causal_conv1d_fn
 
@@ -82,27 +82,25 @@ def _causal_conv(
         return causal_conv1d_fn(
             x.transpose(1, 2), weight, bias, activation="silu", seq_idx=seq_idx
         ).transpose(1, 2)
-    assert initial_state.dtype == x.dtype, "GDP convolution history must use the input dtype"
-    state = initial_state if update_state else initial_state.clone()
-    if cu_seqlens is None:
+    assert state.dtype == x.dtype, "GDP convolution history must use the input dtype"
+    if prefill_metadata is None:
         return causal_conv1d_update(x, state, weight, bias, "silu", slots, batch_invariant=True)
-    if slots is None:
-        slots = torch.arange(cu_seqlens.numel() - 1, device=x.device, dtype=torch.int32)
-    previous = state[slots.long()]
-    rows = torch.arange(x.shape[1], device=x.device)
-    seq = torch.bucketize(rows, cu_seqlens[1:], right=True).clamp_max(slots.numel() - 1)
+    slots = prefill_metadata.batch_indices_prefill
+    cu = prefill_metadata.cu_seqlens
+    previous = state[slots]
     output = causal_conv1d_varlen_fn(
         x[0].contiguous(),
         weight,
         bias,
-        cu_seqlens,
+        cu,
         initial_states=previous[:, :, 1:],
-        precomputed_seq_idx=seq.to(torch.int32),
-        precomputed_seq_start=cu_seqlens[seq],
+        precomputed_seq_idx=prefill_metadata.conv_seq_idx,
+        precomputed_seq_start=prefill_metadata.conv_seq_start,
     )
-    updated = causal_conv1d_varlen_carry_states(x[0], cu_seqlens, previous)
+    updated = causal_conv1d_varlen_carry_states(x[0], cu, previous)
     tensor_masked_update(state, slots, updated)
-    return output.masked_fill((slots[seq] < 0)[:, None], 0).unsqueeze(0)
+    # The packed recurrence reads only live tokens and skips inactive slots.
+    return output.unsqueeze(0)
 
 
 def _prepare(
@@ -113,7 +111,7 @@ def _prepare(
     cu=None,
     *,
     runtime_cp,
-    snapshot_metadata=None,
+    prefill_metadata=None,
     conv_snapshots=None,
 ):
     from fla.modules.l2norm import l2_norm
@@ -124,8 +122,8 @@ def _prepare(
         # so each four-token history is contained in this request's current slice.
         scatter_intermediate_conv(
             x,
-            snapshot_metadata.intermediate_abs_positions,
-            snapshot_metadata.intermediate_real_count,
+            prefill_metadata.intermediate_abs_positions,
+            prefill_metadata.intermediate_real_count,
             conv_snapshots,
             mixer.d_conv,
         )
@@ -133,10 +131,10 @@ def _prepare(
         x.contiguous(),
         runtime_cp.helper.get_conv1d_weight(),
         runtime_cp.helper.get_conv1d_bias(),
-        initial_state=conv_state,
+        state=conv_state,
         slots=slots,
         cu_seqlens=cu,
-        update_state=conv_state is not None,
+        prefill_metadata=prefill_metadata,
     )
     b, t, _ = x.shape
     r, h, groups, d, w = (
@@ -345,10 +343,8 @@ def packed_prefill(mixer, projected, conv_state, ssm_state, context):
         mixer,
         projected,
         conv_state=conv_state,
-        slots=slots,
-        cu=cu,
         runtime_cp=runtime_cp,
-        snapshot_metadata=metadata,
+        prefill_metadata=metadata,
         conv_snapshots=conv_snapshots,
     )
     core = append_packed(

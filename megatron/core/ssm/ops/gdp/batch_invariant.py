@@ -211,7 +211,6 @@ def _forward(
     SCALE: tl.constexpr,
     TAPE: tl.constexpr,
     PREPARED: tl.constexpr,
-    OUTPUTS: tl.constexpr,
     VARLEN: tl.constexpr,
     WIDE_OFFSETS: tl.constexpr,
     BV: tl.constexpr,
@@ -229,8 +228,9 @@ def _forward(
         count = N.to(offset_dtype)
     slot = tl.load(Slots + batch).to(tl.int64)
     if slot < 0:
-        for token in range(count):
-            tl.store(O + ((input_start + token) * H + head) * W + tl.arange(0, W), 0.0)
+        if not VARLEN:
+            for token in range(count):
+                tl.store(O + ((input_start + token) * H + head) * W + tl.arange(0, W), 0.0)
         return
     sh = head
     cs = tl.arange(0, C)
@@ -306,7 +306,6 @@ def _forward(
         decay = tl.exp(p)
         ratio = tl.exp(tl.where(cs[:, None] >= cs[None, :], p[:, None] - p[None, :], 0.0))
         if PREPARED:
-            ti = (batch * tl.cdiv(N * R, C) + block) * H + head
             factor = tl.load(TapeT + ti * C * C + cs[:, None] * C + cs[None, :])
         else:
             gram = tl.dot(keys, tl.trans(keys))
@@ -321,7 +320,7 @@ def _forward(
         ).to(tl.bfloat16)
         rhs = tl.where(new[:, None], fresh_rhs, rhs).to(tl.bfloat16)
         u = tl.dot(factor, rhs).to(tl.bfloat16)
-        if OUTPUTS:
+        if not PREPARED:
             qstate = tl.dot(query, sb)
             qk = tl.dot(query, tl.trans(keys))
             weights = tl.where(cs[:, None] >= cs[None, :], ratio * qk, 0.0).to(tl.bfloat16)
@@ -331,12 +330,8 @@ def _forward(
                 output,
                 (new & (r == R - 1))[:, None],
             )
-        if TAPE or PREPARED:
-            nb = tl.cdiv(N * R, C)
-            ti = (batch * nb + block) * H + head
+        if PREPARED:
             tl.store(TapeS + ti * D * W + ds[:, None] * W + vs[None, :], state)
-            if not PREPARED:
-                tl.store(TapeT + ti * C * C + cs[:, None] * C + cs[None, :], factor)
             if TAPE:
                 tl.store(TapeH + ti * C * W + cs[:, None] * W + vs[None, :], rhs)
             tl.store(TapeU + ti * C * W + cs[:, None] * W + vs[None, :], u)
@@ -642,11 +637,12 @@ def _run(
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
     requests = slots.numel() if cu_seqlens is not None else q.shape[0]
     b, t, h, d, w = _validate(q, k, v, g, beta, cache, slots, requests)
-    if cu_seqlens is not None and (prepared or tape):
+    prepared = prepared or tape
+    if cu_seqlens is not None and prepared:
         raise ValueError("Packed inference uses the incremental path")
     capture = snapshots is not None
     if capture:
-        if cu_seqlens is None or prepared or tape:
+        if cu_seqlens is None or prepared:
             raise ValueError("Prefix snapshots require packed incremental inference")
         _validate(q, k, v, g, beta, snapshots, slots, requests)
         if (
@@ -670,22 +666,25 @@ def _run(
         raise ValueError("Snapshot positions/count require an output cache")
     c = cache.keys.shape[2]
     nb = triton.cdiv(t * k.shape[2], c)
-    if tape or prepared:
+    if prepared:
         # Readout consumes BF16 state; only backward needs the FP32 boundary tape.
-        ts = torch.empty(
+        boundary_state = torch.empty(
             (b, nb, h, d, w), device=q.device, dtype=torch.float32 if tape else torch.bfloat16
         )
-        tt = torch.empty((b, nb, h, c, c), device=q.device, dtype=torch.bfloat16)
-        tu = torch.empty((b, nb, h, c, w), device=q.device, dtype=torch.bfloat16)
-        th = torch.empty_like(tu) if tape else q
-    else:
-        ts = tt = th = tu = q
-    prefix = torch.empty((b, nb, h, c), device=q.device, dtype=torch.float32) if prepared else q
-    if prepared:
+        factor = torch.empty((b, nb, h, c, c), device=q.device, dtype=torch.bfloat16)
+        updates = torch.empty((b, nb, h, c, w), device=q.device, dtype=torch.bfloat16)
+        rhs = torch.empty_like(updates) if tape else q
+        prefix = torch.empty((b, nb, h, c), device=q.device, dtype=torch.float32)
         _prepare[(nb, b * h)](
-            k, g, beta, tt, prefix, t, h, d, k.shape[2], c, num_warps=1, enable_fp_fusion=False
+            k, g, beta, factor, prefix, t, h, d, k.shape[2], c, num_warps=1, enable_fp_fusion=False
         )
-    out = torch.empty((b, t, h, w), device=q.device, dtype=q.dtype)
+    else:
+        # The incremental specialization elides all tape accesses.
+        boundary_state = factor = rhs = updates = prefix = q
+    # In a graph bucket, packed offsets cover only the live prefix. Inactive
+    # slots and rows after the last offset have no writer in the packed scan.
+    shape = (b, t, h, w)
+    out = q.new_zeros(shape) if cu_seqlens is not None else q.new_empty(shape)
     forward_tile = min(w, 16) if prepared and b * h < 128 else w
     _forward[(requests * h, triton.cdiv(w, forward_tile))](
         q,
@@ -696,10 +695,10 @@ def _run(
         slots,
         *cache.tensors(),
         out,
-        ts,
-        tt,
-        th,
-        tu,
+        boundary_state,
+        factor,
+        rhs,
+        updates,
         prefix,
         q if cu_seqlens is None else cu_seqlens,
         cache.tensors() if snapshots is None else snapshots.tensors(),
@@ -717,7 +716,6 @@ def _run(
         scale,
         tape,
         prepared,
-        not prepared,
         cu_seqlens is not None,
         t * k.shape[2] + c >= 2**31,
         forward_tile,
@@ -729,8 +727,8 @@ def _run(
             q,
             k,
             prefix,
-            ts,
-            tu,
+            boundary_state,
+            updates,
             out,
             t,
             h,
@@ -742,7 +740,7 @@ def _run(
             num_warps=4,
             enable_fp_fusion=False,
         )
-    return out, (ts, tt, th, tu, prefix)
+    return out, (boundary_state, factor, rhs, updates, prefix)
 
 
 def append(
@@ -793,8 +791,9 @@ def append_packed(
     """Append variable-length slices with device metadata, safe for CUDA graphs.
 
     Input batch is one and the token axis concatenates request slices. Caller
-    supplies int32 offsets [requests+1] partitioning [0,total_tokens] in order,
+    supplies int32 offsets [requests+1] partitioning the live token prefix in order,
     including zero-length slices, and unique active slot IDs (-1 is inactive).
+    Trailing padding rows produce zero output.
     Slot IDs and offset *values* are a scheduler contract; they are not copied to
     the CPU for validation. Every slice resumes its own partial-block cursor.
 
@@ -1158,7 +1157,7 @@ class _Train(torch.autograd.Function):
         cache = GDPCache.allocate(b, h, d, v.shape[-1], block_size=block_size, device=q.device)
         cache.state.copy_(initial)
         slots = torch.arange(b, device=q.device, dtype=torch.int32)
-        out, tape = _run(q, k, v, g, beta, cache, slots, scale=scale, tape=True, prepared=True)
+        out, tape = _run(q, k, v, g, beta, cache, slots, scale=scale, tape=True)
         ctx.save_for_backward(q, k, v, g, beta, *tape)
         ctx.block_size, ctx.scale = block_size, scale
         return out, cache.state
@@ -1166,7 +1165,7 @@ class _Train(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, do, dfinal):
-        q, k, v, g, beta, *tape = ctx.saved_tensors
+        q, k, v, g, beta, boundary_state, factor, rhs, updates, prefix = ctx.saved_tensors
         b, t, h, d = q.shape
         w = v.shape[-1]
         do = do.contiguous()
@@ -1174,16 +1173,16 @@ class _Train(torch.autograd.Function):
         grads = tuple(torch.empty_like(x) for x in (q, k, v, g, beta))
         dinitial = torch.empty((b, h, d, w), device=q.device, dtype=torch.float32)
         nb = triton.cdiv(t * k.shape[2], ctx.block_size)
-        dstate_tape = torch.empty_like(tape[0])
-        du = torch.empty_like(tape[3], dtype=torch.float32)
+        dstate_tape = torch.empty_like(boundary_state)
+        du = torch.empty_like(updates, dtype=torch.float32)
         large_tile = b * h >= 128 and w >= 64
         state_tile = min(w, 64 if large_tile else (16 if b * h < 128 else 32))
         _state_backward[(b * h, triton.cdiv(w, state_tile))](
             q,
             k,
-            tape[4],
+            prefix,
             beta,
-            tape[1],
+            factor,
             do,
             dfinal,
             dstate_tape,
@@ -1219,12 +1218,12 @@ class _Train(torch.autograd.Function):
             q,
             k,
             v,
-            tape[4],
+            prefix,
             beta,
-            tape[0],
-            tape[1],
-            tape[2],
-            tape[3],
+            boundary_state,
+            factor,
+            rhs,
+            updates,
             dstate_tape,
             do,
             du,
@@ -1248,9 +1247,9 @@ class _Train(torch.autograd.Function):
         )
         _factor_backward[(nb, b * h)](
             k,
-            tape[4],
+            prefix,
             beta,
-            tape[1],
+            factor,
             dt,
             dp,
             dr,
@@ -1346,6 +1345,8 @@ def prefill(
         )
     elif cache.keys.shape[2] != block_size:
         raise ValueError("Cache block size must match block_size")
+    if q.shape[0] > cache.state.shape[0]:
+        raise ValueError("Default slots exceed cache capacity")
     if initial_state is not None:
         if (
             initial_state.shape != cache.state.shape
