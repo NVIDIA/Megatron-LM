@@ -29,6 +29,7 @@ from typing import Any
 
 import torch
 import torch.distributed.checkpoint as dcp
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import _CHECKPOINT_PREFIX
 from torch.distributed.checkpoint.state_dict import (
     get_model_state_dict,
     get_optimizer_state_dict,
@@ -60,7 +61,7 @@ def named_checkpoint_parameters(model: torch.nn.Module) -> Iterator[tuple[str, D
     # Use the model's names so aliases of both parameters and modules appear in the checkpoint.
     for fqn, parameter in model.named_parameters(remove_duplicate=False):
         if parameter in checkpoint_parameters:
-            yield fqn, checkpoint_parameters[parameter]
+            yield fqn.replace(_CHECKPOINT_PREFIX, ""), checkpoint_parameters[parameter]
 
 
 def wrap_optimizer_state(state: dict[str, Any], parameter: DTensor) -> dict[str, Any]:

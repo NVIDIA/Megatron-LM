@@ -33,6 +33,7 @@ from typing import Any
 
 import torch
 from torch import nn
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import _CHECKPOINT_PREFIX
 from torch.distributed.checkpoint.metadata import (
     ChunkStorageMetadata,
     MetadataIndex,
@@ -111,7 +112,7 @@ def chunk_metadata_by_fqn(model: nn.Module) -> dict[str, ChunkStorageMetadata]:
     # Tied parameters share one nn.Parameter under several FQNs, and the state dict carries an
     # entry for each of them, so iterate without deduplicating.
     return {
-        fqn: metadata_by_parameter[parameter]
+        fqn.replace(_CHECKPOINT_PREFIX, ""): metadata_by_parameter[parameter]
         for fqn, parameter in model.named_parameters(remove_duplicate=False)
         if parameter in metadata_by_parameter
     }
