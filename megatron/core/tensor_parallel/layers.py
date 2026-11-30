@@ -362,6 +362,7 @@ class VocabParallelEmbedding(torch.nn.Module):
 
     Keyword Args:
         config: A megatron.core.ModelParallelConfig object
+        padding_idx: Global token ID whose embedding lookup contributes no weight gradient.
     """
 
     def __init__(
@@ -374,6 +375,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         config: ModelParallelConfig,
         tp_group: Optional[torch.distributed.ProcessGroup] = None,
         pg_collection: Optional[ProcessGroupCollection] = None,
+        padding_idx: int | None = None,
     ):
         super(VocabParallelEmbedding, self).__init__()
         # Keep the input dimensions.
@@ -392,6 +394,9 @@ class VocabParallelEmbedding(torch.nn.Module):
         self.num_embeddings_per_partition = self.vocab_end_index - self.vocab_start_index
         self.deterministic_mode = config.deterministic_mode
         self.config = config
+        if padding_idx is not None and not 0 <= padding_idx < num_embeddings:
+            raise ValueError("padding_idx must be within the input vocabulary.")
+        self.padding_idx = padding_idx
 
         self.use_inference_optimized_reduce_scatter = (
             getattr(config, 'transformer_impl', None) == 'inference_optimized'
@@ -435,6 +440,14 @@ class VocabParallelEmbedding(torch.nn.Module):
                 set_tensor_model_parallel_attributes(
                     tensor=self.weight, is_parallel=True, dim=0, stride=1
                 )
+
+        if (
+            config.perform_initialization
+            and padding_idx is not None
+            and self.vocab_start_index <= padding_idx < self.vocab_end_index
+        ):
+            with torch.no_grad():
+                self.weight[padding_idx - self.vocab_start_index].zero_()
 
         self.gtp_remat_size = 1
         gtp_remat_group = resolve_gtp_remat_group(pg_collection, is_expert=False)
@@ -500,6 +513,14 @@ class VocabParallelEmbedding(torch.nn.Module):
         else:
             # F.embedding currently has a non-deterministic backward function
             output_parallel = F.embedding(masked_input, weight)
+        if self.padding_idx is not None:
+            # Suppress only lookup gradients; tied output-head gradients still accumulate.
+            # Apply before TP communication so fused and deterministic lookup paths agree.
+            output_parallel = torch.where(
+                (input_ == self.padding_idx).unsqueeze(-1),
+                output_parallel.detach(),
+                output_parallel,
+            )
         # Mask the output embedding.
         if self.tp_group.size() > 1:
             output_parallel[input_mask, :] = 0.0

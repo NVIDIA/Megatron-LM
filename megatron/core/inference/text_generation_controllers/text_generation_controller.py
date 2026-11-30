@@ -320,7 +320,9 @@ class TextGenerationController(MTPControllerMixin):
         # wrapper keeps it under `language_model`.
         self._language_model = get_language_model(unwrap_model(self.inference_wrapped_model.model))
         # Use padded vocab size because tokenizer vocab size might pad to nearest power of 2.
-        self.vocab_size = self._language_model.vocab_size
+        self.vocab_size = getattr(
+            self._language_model, "output_vocab_size", self._language_model.vocab_size
+        )
 
         if getattr(self.inference_wrapped_model.inference_context, "enable_mtp_kv_cache", False):
             language_model = self._language_model

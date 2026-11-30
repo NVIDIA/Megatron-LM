@@ -153,6 +153,9 @@ class MLPSubmodules:
     Builder for an activation function module; only used if config.use_te_activation_func is True.
     """
 
+    activation_module: Callable[..., torch.nn.Module] | None = None
+    """Build a stateful, non-gated activation with ``config=`` independently of TE selection."""
+
 
 class MLP(MegatronModule):
     """
@@ -252,7 +255,17 @@ class MLP(MegatronModule):
             name=(name + ".linear_fc1") if name is not None else None,
         )
 
-        if self.config.use_te_activation_func and not (submodules.activation_func is None):
+        if submodules.activation_module is not None:
+            if (
+                config.use_te_activation_func
+                or config.bias_activation_fusion
+                or config.gated_linear_unit
+            ):
+                raise ValueError(
+                    "activation_module requires an unfused, non-gated MLP without TE activation."
+                )
+            self.activation_func = submodules.activation_module(config=self.config)
+        elif self.config.use_te_activation_func and not (submodules.activation_func is None):
             self.activation_func = apply_module(submodules.activation_func(config=self.config))
         else:
             self.activation_func = self.config.activation_func
@@ -415,7 +428,7 @@ class MLP(MegatronModule):
         singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)
         for name, module in self._modules.items():
             sub_sd = sharded_state_dict_default(
-                module, f"{prefix}{name}.", sharded_offsets, metadata
+                module, f"{prefix}{name}.", sharded_offsets, metadata, tp_group=self.tp_group
             )
             if self.config.gated_linear_unit and name == "linear_fc1":
                 for k, v in sub_sd.items():

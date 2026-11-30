@@ -160,6 +160,13 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         seq_len_interpolation_factor (Optional[float], optional): scale of linearly
             interpolating RoPE for longer sequences. The value must be a float larger than 1.0.
              Defaults to None.
+        rope_scaling (bool, optional): Apply Llama 3 frequency scaling to RoPE.
+        rope_scaling_factor (float, optional): Llama 3 frequency scaling factor. Defaults to 8.
+        output_vocab_size (int, optional): Physical output head width, including padding.
+            Defaults to the input vocabulary width.
+        unpadded_output_vocab_size (int, optional): Logical output vocabulary width. When set,
+            padded output logits are masked before loss or sampling.
+        embedding_padding_idx (int, optional): Token whose lookup contributes no embedding gradient.
         pg_collection (ProcessGroupCollection, optional): Model communication process groups.
         vp_stage (Optional[int], optional): Virtual pipeline stage index. Defaults to None.
         hybrid_layer_config_list (Sequence[HybridLayerEntry], optional): First-class
@@ -192,6 +199,11 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         pg_collection: Optional[ProcessGroupCollection] = None,
         vp_stage: Optional[int] = None,
         hybrid_layer_config_list: Optional[Sequence[HybridLayerEntry]] = None,
+        rope_scaling: bool = False,
+        rope_scaling_factor: float = 8.0,
+        output_vocab_size: int | None = None,
+        unpadded_output_vocab_size: int | None = None,
+        embedding_padding_idx: int | None = None,
     ) -> None:
         if vocab_size is None or max_sequence_length is None:
             raise ValueError("vocab_size and max_sequence_length must be provided.")
@@ -234,6 +246,17 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
 
         self.hybrid_stack_spec: ModuleSpec = hybrid_stack_spec
         self.vocab_size = vocab_size
+        self.output_vocab_size = vocab_size if output_vocab_size is None else output_vocab_size
+        self.unpadded_output_vocab_size = unpadded_output_vocab_size
+        if self.output_vocab_size < 1:
+            raise ValueError("output_vocab_size must be positive.")
+        if (
+            unpadded_output_vocab_size is not None
+            and not 1 <= unpadded_output_vocab_size <= self.output_vocab_size
+        ):
+            raise ValueError("unpadded_output_vocab_size must fit the output vocabulary.")
+        if share_embeddings_and_output_weights and self.output_vocab_size != vocab_size:
+            raise ValueError("Tied embeddings require equal input and output vocabulary sizes.")
         self.max_sequence_length = max_sequence_length
         self.hybrid_layer_pattern = hybrid_layer_pattern
         self.hybrid_layer_config_list = hybrid_layer_config_list_snapshot
@@ -503,6 +526,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
 
         if self.pre_process or self.mtp_process:
             self.embedding = LanguageModelEmbedding(
+                padding_idx=embedding_padding_idx,
                 config=self.config,
                 vocab_size=self.vocab_size,
                 max_sequence_length=self.max_sequence_length,
@@ -524,6 +548,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 rotary_percent=rotary_percent,
                 seq_len_interpolation_factor=seq_len_interpolation_factor,
                 rotary_base=rotary_base,
+                rope_scaling=rope_scaling,
+                rope_scaling_factor=rope_scaling_factor,
                 use_cpu_initialization=self.config.use_cpu_initialization,
                 cp_group=self.pg_collection.cp,
             )
@@ -595,7 +621,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         if post_process or self.mtp_process:
             self.output_layer = tensor_parallel.ColumnParallelLinear(
                 config.hidden_size,
-                self.vocab_size,
+                self.output_vocab_size,
                 config=config,
                 init_method=(
                     config.embedding_init_method
@@ -619,6 +645,21 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             if hasattr(module, 'finish_init'):
                 quant_config = get_quant_config_or_none(name, self.config.quant_recipe)
                 module.finish_init(quant_config)
+
+    def _scale_logits(self, logits: Tensor) -> Tensor:
+        """Apply output scaling and exclude explicitly declared vocabulary padding.
+
+        Both gathered and TP-local projections retain their physical shapes so
+        training losses and inference buffers can use the same output head.
+        """
+        logits = super()._scale_logits(logits)
+        valid_size = self.unpadded_output_vocab_size
+        if valid_size is None or valid_size == self.output_vocab_size:
+            return logits
+        width = logits.shape[-1]
+        start = 0 if width == self.output_vocab_size else get_pg_rank(self.pg_collection.tp) * width
+        token_ids = torch.arange(start, start + width, device=logits.device)
+        return logits.masked_fill(token_ids >= valid_size, float("-inf"))
 
     def set_input_tensor(self, input_tensor: Tensor) -> None:
         """Sets input tensor to the model.
@@ -1016,7 +1057,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                     cp_group=self.pg_collection.cp,
                     tp_group=self.tp_group,
                     packed_seq_params=mtp_inputs.packed_seq_params,
-                    scale_logits_fn=self._scale_logits if self.config.use_mup else None,
+                    scale_logits_fn=self._scale_logits,
                     input_ids=mtp_inputs.input_ids,
                     mtp_input_mask=mtp_inputs.mtp_input_mask,
                     metric_avg_group=(
