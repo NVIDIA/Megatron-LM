@@ -10,6 +10,8 @@ try:
     import triton
     import triton.language as tl
 
+    from megatron.core.inference.triton_pdl import gdc_wait, pdl_kwargs
+
     HAVE_TRITON = True
 except ImportError:
     from unittest.mock import MagicMock
@@ -58,8 +60,11 @@ def causal_conv1d_update_kernel(
     HAS_INT_STATE: tl.constexpr,
     SILU_ACTIVATION: tl.constexpr,
     BATCH_INVARIANT: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Triton implementation of causal_conv1d_update (kernel)."""
+    if USE_PDL:
+        gdc_wait()
     batch_id = tl.program_id(0)
     channel_block_id = tl.program_id(1)
 
@@ -332,6 +337,7 @@ def causal_conv1d_update(
         HAS_INT_STATE=has_int_state,
         SILU_ACTIVATION=silu_activation == "silu",
         BATCH_INVARIANT=batch_invariant,
+        **pdl_kwargs(),
     )
 
     if is_2d:
