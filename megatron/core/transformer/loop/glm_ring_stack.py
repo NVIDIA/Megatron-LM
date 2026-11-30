@@ -8,7 +8,7 @@ from torch.utils.checkpoint import checkpoint
 
 from megatron.core.transformer.forward_replay import forward_statistics_round
 from megatron.core.transformer.loop import flops
-from megatron.core.transformer.loop.guards import validate_hybrid_loop_inputs
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads, validate_hybrid_loop_inputs
 from megatron.core.transformer.loop.hybrid_stack import LoopHybridStack
 from megatron.core.transformer.loop.ring_pp import (
     LoopRingCall,
@@ -69,8 +69,10 @@ class GLMRingStack(LoopHybridStack):
                 getattr(self.config, "loop_recompute_ring_gates", False),
             )
         if lap == self.config.loop_iterations + 1:
-            if getattr(self.config, "loop_ring_shifted_heads", False):
-                if len(self.layers) == 0:
+            if uses_split_mtp_heads(self.config):
+                # The normalized trunk decoder (with or without local coda layers)
+                # produces the MTP states. Only the terminal view projects them.
+                if self.post_process or self.loop_ring.round_end:
                     yield from self._shifted_head_work(tokens, sequence)
             elif self.loop_ring.round_end:
                 yield from flops.head_schedule_work(self, tokens, tokens * sequence, sequence)
@@ -121,10 +123,9 @@ class GLMRingStack(LoopHybridStack):
         if chunk.role != role:
             raise ValueError(f"GLM lap {lap} cannot run the physical {chunk.role} chunk")
         valid_mtp_role = not call.mtp_process or call.post_process
-        if getattr(self.config, "loop_ring_shifted_heads", False):
+        if uses_split_mtp_heads(self.config):
             owns_mtp = (
                 role == "coda"
-                and len(self.layers) == 0
                 and self.pg_collection.pp.rank() == self.config.pipeline_model_parallel_size - 2
             )
             valid_mtp_role = call.mtp_process == owns_mtp

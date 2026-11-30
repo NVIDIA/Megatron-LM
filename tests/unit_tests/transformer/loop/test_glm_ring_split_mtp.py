@@ -117,39 +117,43 @@ def test_split_heads_match_colocated_loss_and_gradients(objective):
         torch.testing.assert_close(actual, expected)
 
 
-def test_seven_stage_model_and_batch_ownership(monkeypatch):
+@pytest.mark.parametrize(("size", "flag"), [(4, "loop_ring_split_heads"), (7, "loop_ring_shifted_heads")])
+def test_model_and_batch_ownership(monkeypatch, size, flag):
     from megatron.core.transformer import multi_token_prediction as mtp
 
     monkeypatch.setattr(mtp, "get_pg_rank", lambda group: group.rank())
     monkeypatch.setattr(mtp, "get_pg_size", lambda group: group.size())
     config = SimpleNamespace(
-        loop_ring_shifted_heads=True,
+        **{flag: True},
         pipeline_model_parallel_layout=None,
-        pipeline_model_parallel_size=7,
+        pipeline_model_parallel_size=size,
         virtual_pipeline_model_parallel_size=3,
         mtp_num_layers=7,
     )
-    assert mtp.get_mtp_ranks([3, 7, 11, 15, 19, 23, 27], config) == [23]
-    for stage in range(7):
-        group = SimpleNamespace(rank=lambda: stage, size=lambda: 7)
+    ranks = [3 + 4 * stage for stage in range(size)]
+    assert mtp.get_mtp_ranks(ranks, config) == [ranks[-2]]
+    for stage in range(size):
+        group = SimpleNamespace(rank=lambda: stage, size=lambda: size)
         for chunk in range(3):
             query = dict(ignore_virtual=False, vp_stage=chunk, vp_size=3, pp_group=group)
-            assert mtp.mtp_on_this_rank(config, **query) == ((stage, chunk) == (5, 2))
+            assert mtp.mtp_on_this_rank(config, **query) == ((stage, chunk) == (size - 2, 2))
             assert mtp.get_mtp_num_layers_to_build(config, chunk, stage) == (
-                7 if (stage, chunk) == (5, 2) else 0
+                7 if (stage, chunk) == (size - 2, 2) else 0
             )
             assert mtp.mtp_on_this_rank(config, include_loss_stage=True, **query) == (
-                stage in (5, 6) and chunk == 2
+                stage >= size - 2 and chunk == 2
             )
 
 
-@pytest.mark.parametrize("physical_rank", [0, 4, 5, 6])
-def test_packed_scheduler_keeps_data_for_shifted_mtp(physical_rank, monkeypatch):
+@pytest.mark.parametrize(("size", "flag"), [(4, "loop_ring_split_heads"), (7, "loop_ring_shifted_heads")])
+@pytest.mark.parametrize("role", ["embedding", "interior", "mtp", "loss"])
+def test_packed_scheduler_keeps_data_for_split_mtp(size, flag, role, monkeypatch):
     from megatron.core.datasets import data_schedule
     from megatron.core.transformer import multi_token_prediction as mtp
 
     singleton = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
-    pipeline = SimpleNamespace(size=lambda: 7, rank=lambda: physical_rank)
+    physical_rank = {"embedding": 0, "interior": size - 3, "mtp": size - 2, "loss": size - 1}[role]
+    pipeline = SimpleNamespace(size=lambda: size, rank=lambda: physical_rank)
     monkeypatch.setattr(mtp, "get_pg_rank", lambda group: group.rank())
     monkeypatch.setattr(mtp, "get_pg_size", lambda group: group.size())
     # Run the production packing, stage-field pruning and VPP iterator builder.
@@ -175,7 +179,7 @@ def test_packed_scheduler_keeps_data_for_shifted_mtp(physical_rank, monkeypatch)
         original_seq_len=torch.tensor(8),
     )
     cfg = SimpleNamespace(
-        virtual_pipeline_model_parallel_size=3, mtp_num_layers=7, loop_ring_shifted_heads=True
+        virtual_pipeline_model_parallel_size=3, mtp_num_layers=7, **{flag: True}
     )
     scheduler = data_schedule.DefaultDynamicCPScheduler(16, 1, 1, None)
     iterators, num_microbatches, *_ = scheduler.run(
@@ -185,8 +189,8 @@ def test_packed_scheduler_keeps_data_for_shifted_mtp(physical_rank, monkeypatch)
     for vp, iterator in enumerate(iterators):
         packed = next(iterator.iterable)
         assert "cu_seqlens" in packed and int(packed["local_cp_size"]) == 1
-        expect_tokens = (physical_rank == 0 and vp == 0) or (physical_rank >= 5 and vp == 2)
-        expect_labels = physical_rank >= 5 and vp == 2
+        expect_tokens = (physical_rank == 0 and vp == 0) or (physical_rank >= size - 2 and vp == 2)
+        expect_labels = physical_rank >= size - 2 and vp == 2
         for key in ("tokens", "position_ids"):
             assert (key in packed) is expect_tokens
         for key in ("labels", "loss_mask"):

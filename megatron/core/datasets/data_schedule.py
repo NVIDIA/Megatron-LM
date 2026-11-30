@@ -26,6 +26,7 @@ from megatron.core.datasets.data_schedule_utils import (
 from megatron.core.full_cuda_graph import FULL_CUDA_GRAPH_STATIC_METADATA_KEY
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_thd_tail_padding_policy
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.multi_token_prediction import (
     mtp_on_this_rank as mtp_on_this_pipeline_rank,
 )
@@ -753,7 +754,7 @@ class DpBalancedScheduler(BasePackingScheduler):
             mtp_num_layers=getattr(config, 'mtp_num_layers', None),
             pp_group=pp_group,
             vp_size=vpp_size,
-            shifted_heads=getattr(config, 'loop_ring_shifted_heads', False),
+            shifted_heads=uses_split_mtp_heads(config),
             include_loss_stage=True,
         )
         mtp_on_this_pp = needs_mtp_data(ignore_virtual=True)

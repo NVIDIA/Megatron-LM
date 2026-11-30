@@ -1371,6 +1371,13 @@ class LoopRingChunk:
     role: Optional[str] = None
 
 
+def uses_split_mtp_heads(config: Any) -> bool:
+    """Both ring layouts place MTP on the penultimate rank and loss on the last."""
+    return getattr(config, "loop_ring_split_heads", False) or getattr(
+        config, "loop_ring_shifted_heads", False
+    )
+
+
 def ring_virtual_pipeline_size(config: Any) -> int:
     """k: the core slices per pipeline stage of a ring loop (the virtual pipeline size, 1
     without one)."""
@@ -1611,6 +1618,13 @@ def validate_ring_layout(
                 raise ValueError(
                     "Separate ring patterns must contain P prelude, P core and P coda chunks"
                 )
+            elif (
+                getattr(config, "loop_ring_split_heads", False)
+                and section == 2
+                and rank == config.pipeline_model_parallel_size - 1
+                and segment
+            ):
+                raise ValueError("The loss rank needs an empty final decoder chunk for split heads")
         else:
             chunk, broken = _ring_chunk(roles, offset, len(segment))
             violations += broken

@@ -9,13 +9,15 @@ import pytest
 from megatron.core.transformer.loop.shifted_heads_p2p import ShiftedHeadsCommunicator
 
 
-@pytest.mark.parametrize("stage", [0, 4, 5, 6])
+@pytest.mark.parametrize(
+    ("pp_size", "stage"), [(4, i) for i in range(4)] + [(7, i) for i in (0, 4, 5, 6)]
+)
 @pytest.mark.parametrize("microbatches", [8, 15, 32])
-def test_static_receive_shapes(stage, microbatches, monkeypatch):
+def test_static_receive_shapes(pp_size, stage, microbatches, monkeypatch):
     monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
     group = Mock()
     group.rank.return_value = stage
-    group.size.return_value = 7
+    group.size.return_value = pp_size
     config = SimpleNamespace(
         virtual_pipeline_model_parallel_size=4,
         microbatch_group_size_per_vp_stage=8,
@@ -23,14 +25,15 @@ def test_static_receive_shapes(stage, microbatches, monkeypatch):
     )
     with patch("torch.distributed.get_global_rank", side_effect=lambda _group, i: i):
         comm = ShiftedHeadsCommunicator(group, config, microbatches)
-    narrow, wide = (8192, 1, 6144), (65536, 1, 6144)
+    rows = 4096 if pp_size == 4 else 8192
+    narrow, wide = (rows, 1, 6144), (8 * rows, 1, 6144)
     # Warmup forward sends only and cooldown backward sends only must not consume
     # receive entries. Simultaneous receives may be at unrelated schedule offsets.
     expected_fwd, expected_bwd = [], []
     for offset in range(0, microbatches, 8):
         width = min(8, microbatches - offset)
-        expected_fwd.extend([narrow] * (3 * width) + [wide if stage == 6 else narrow] * width)
-        expected_bwd.extend([wide if stage == 5 else narrow] * width + [narrow] * (3 * width))
+        expected_fwd.extend([narrow] * (3 * width) + [wide if stage == pp_size - 1 else narrow] * width)
+        expected_bwd.extend([wide if stage == pp_size - 2 else narrow] * width + [narrow] * (3 * width))
     lead = 3
     for i in range(len(expected_fwd) + lead):
         recv_prev, recv_next = i < len(expected_fwd), i >= lead

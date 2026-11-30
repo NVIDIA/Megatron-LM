@@ -81,6 +81,7 @@ from torch import Tensor, nn
 
 from megatron.core.models.hybrid.hybrid_block import HybridStackCallRoles
 from megatron.core.transformer.loop.cross_loop_kv import CrossLoopPass
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.loop.ring_online import RingOnlineCommunicator, RingOnlineExit
 from megatron.core.utils import get_attr_wrapped_model, get_model_config
 
@@ -967,7 +968,7 @@ class LoopRingSchedule:
         ring_config.finalize_model_grads_func = (
             finalize if model_config.finalize_model_grads_func is not None else None
         )
-        if getattr(ring_config, "loop_ring_shifted_heads", False):
+        if uses_split_mtp_heads(ring_config):
             from megatron.core.transformer.loop.shifted_heads_p2p import ShiftedHeadsCommunicator
 
             communicator = ShiftedHeadsCommunicator(pp_group, ring_config, num_microbatches)

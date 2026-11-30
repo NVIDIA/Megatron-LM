@@ -283,6 +283,10 @@ class TransformerConfig(ModelParallelConfig):
     """Start the core on the last rank of the first sweep. The penultimate rank produces
     the trunk and draft hidden states, and the last rank computes their projections/loss."""
 
+    loop_ring_split_heads: bool = False
+    """Keep prelude/core ownership and gates on their ordinary stages. Run final decoder
+    normalization and MTP on the penultimate rank, then projections/loss on the last rank."""
+
     loop_recompute_ring_gates: bool = False
     """Checkpoint each GLM loop residual gate independently of the local layers."""
 
@@ -3367,7 +3371,9 @@ class TransformerConfig(ModelParallelConfig):
             )
         if self.loop_ring_separate_edges and self.loop_schedule != "ring":
             raise ValueError("loop_ring_separate_edges requires loop_schedule='ring'")
-        if self.loop_ring_shifted_heads and not (
+        if self.loop_ring_split_heads and self.loop_ring_shifted_heads:
+            raise ValueError("loop_ring_split_heads and loop_ring_shifted_heads are mutually exclusive")
+        if (self.loop_ring_split_heads or self.loop_ring_shifted_heads) and not (
             native_dsa_loop
             and self.loop_schedule == "ring"
             and self.loop_ring_separate_edges
@@ -3377,7 +3383,8 @@ class TransformerConfig(ModelParallelConfig):
             and (self.mtp_num_layers or 0) > 0
         ):
             raise ValueError(
-                "loop_ring_shifted_heads requires a fixed two-pass GLM DSA ring with "
+                f"{'loop_ring_split_heads' if self.loop_ring_split_heads else 'loop_ring_shifted_heads'} "
+                "requires a fixed two-pass GLM DSA ring with "
                 "separate edges, distinct input/MTP/loss ranks, and at least one MTP depth"
             )
         if native_dsa_loop:

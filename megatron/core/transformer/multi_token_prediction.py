@@ -50,6 +50,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_masking import
     indexer_loss_padding_mask_in_scope,
 )
 from megatron.core.transformer.hyper_connection import learned_output_contract
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.mtp_sequence_roll import (  # for backward compatibility; pylint: disable=unused-import
     ContiguousPackedCPRollContext,
@@ -1014,7 +1015,7 @@ def mtp_on_this_rank(
         _config = layout
         layout = _config.pipeline_model_parallel_layout
         mtp_num_layers = _config.mtp_num_layers
-        shifted_heads = getattr(_config, "loop_ring_shifted_heads", False)
+        shifted_heads = uses_split_mtp_heads(_config)
     if layout is None and mtp_num_layers is None:
         # No MTP layers anywhere, so the pipeline rank is not needed.
         return False
@@ -1066,7 +1067,7 @@ def get_mtp_ranks(pp_ranks: List[int], config: TransformerConfig) -> List[int]:
     if config.mtp_num_layers is None:
         return []
     if config.pipeline_model_parallel_layout is None:
-        return [pp_ranks[-2 if getattr(config, "loop_ring_shifted_heads", False) else -1]]
+        return [pp_ranks[-2 if uses_split_mtp_heads(config) else -1]]
     layout = config.pipeline_model_parallel_layout.layout
     for pp_rank in range(len(layout)):
         for vpp_rank in range(len(layout[pp_rank])):
@@ -1133,7 +1134,7 @@ def get_mtp_num_layers_to_build(
             assert vp_stage is not None, "vp_stage must be passed if virtual pipeline is enabled"
         is_last_vp_stage = vp_size in (None, 1) or vp_stage == vp_size - 1
         mtp_stage = config.pipeline_model_parallel_size - (
-            2 if getattr(config, "loop_ring_shifted_heads", False) else 1
+            2 if uses_split_mtp_heads(config) else 1
         )
         num_layers_to_build = (
             config.mtp_num_layers if pp_rank == mtp_stage and is_last_vp_stage else 0

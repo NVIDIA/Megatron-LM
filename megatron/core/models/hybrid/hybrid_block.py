@@ -59,6 +59,7 @@ from megatron.core.transformer.hyper_connection import (
     HyperConnectionModule,
     learned_output_contract,
 )
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.residual_recompute import (
     build_recompute_block_end_plan,
@@ -729,7 +730,7 @@ class HybridStack(MegatronModule):
         """``post_process`` of the current call (see ``call_pre_process``): the stream readouts
         and the final norm."""
         roles = self.call_roles
-        if roles is not None and getattr(self.config, "loop_ring_shifted_heads", False):
+        if roles is not None and uses_split_mtp_heads(self.config):
             return self.post_process and roles.mtp_process
         return self.post_process and (roles is None or roles.post_process)
 

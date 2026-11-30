@@ -33,6 +33,7 @@ from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
 from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
+from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.mtp_sequence_roll import (
@@ -524,7 +525,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 vp_stage=self.vp_stage,
                 pp_group=self.pg_collection.pp,
                 vp_size=self.config.virtual_pipeline_model_parallel_size,
-                shifted_heads=getattr(self.config, "loop_ring_shifted_heads", False),
+                shifted_heads=uses_split_mtp_heads(self.config),
             )
         )
         list_section_needs_standard_rope = not self._decoder_uses_mla or (
@@ -627,7 +628,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             vp_stage=self.vp_stage,
             post_process=(
                 self.mtp_process
-                if getattr(config, "loop_ring_shifted_heads", False)
+                if uses_split_mtp_heads(config)
                 else self.post_process
             ),
             dtype=config.params_dtype,
@@ -675,7 +676,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         # Output. LinearCrossEntropyModule is a ColumnParallelLinear that can also fuse the LM head
         # with the cross-entropy loss (`--cross-entropy-fusion-impl linear`), as in GPTModel.
         if post_process or (
-            self.mtp_process and not getattr(config, "loop_ring_shifted_heads", False)
+            self.mtp_process and not uses_split_mtp_heads(config)
         ):
             self.output_layer = LinearCrossEntropyModule(
                 config.hidden_size,
@@ -882,10 +883,12 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
         in_inference_mode = InferenceMode.is_active()
-        if getattr(self.config, "loop_ring_shifted_heads", False) and (
+        if uses_split_mtp_heads(self.config) and (
             in_inference_mode or inference_context is not None or not compute_mtp_loss
         ):
-            raise ValueError("The shifted ring requires a training or evaluation forward with MTP enabled")
+            raise ValueError(
+                "Rings with separate MTP and heads require a training or evaluation forward with MTP enabled"
+            )
         if self._has_custom_layers and (inference_context is not None or in_inference_mode):
             raise ValueError("Custom hybrid layers do not support inference contexts yet.")
 
@@ -896,7 +899,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         # given decoder_input through untouched).
         mtp_decoder_input = decoder_input
         received_mtp = None
-        if getattr(self.config, "loop_ring_shifted_heads", False) and self.call_post_process:
+        if uses_split_mtp_heads(self.config) and self.call_post_process:
             received_mtp = self._receive_mtp_heads(
                 input_ids=input_ids, position_ids=position_ids, labels=labels, loss_mask=loss_mask,
                 mtp_input_mask=mtp_input_mask, packed_seq_params=packed_seq_params, cp_batch=cp_batch,

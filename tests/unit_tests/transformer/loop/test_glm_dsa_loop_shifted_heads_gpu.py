@@ -1,9 +1,10 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Numerical parity between shifted PP7 with remote TV heads and the serial two-pass model."""
+"""Numerical parity between split-head GLM rings and the serial two-pass model."""
 
 import os
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from functools import partial
 
 import pytest
 import torch
@@ -31,12 +32,10 @@ from tests.unit_tests.transformer.loop.test_glm_dsa_loop_ring_pp_gpu import (
 )
 from tests.unit_tests.transformer.loop.test_loop_attn_res_dsv4_gpu import full_precision_gemms
 
-pytestmark = pytest.mark.skipif(
-    not CUDA or os.environ.get("WORLD_SIZE") != "7", reason="requires seven CUDA ranks"
-)
 DEPTHS = 7
 BATCH = 8
-CHUNKS = [6] + [4] * 18 + [0, 0]
+# Physical chunks are in VPP-major order. Each D- block has two sublayers.
+CHUNKS = {4: [6, 8, 8, 4, 8, 8, 8, 4, 8, 12, 4, 0], 7: [6] + [4] * 18 + [0, 0]}
 
 
 def config_for(stages):
@@ -60,7 +59,8 @@ def config_for(stages):
         options.update(
             loop_schedule="ring",
             loop_ring_separate_edges=True,
-            loop_ring_shifted_heads=True,
+            loop_ring_shifted_heads=stages == 7,
+            loop_ring_split_heads=stages == 4,
             pipeline_model_parallel_size=stages,
             virtual_pipeline_model_parallel_size=3,
             pipeline_dtype=torch.float32,
@@ -93,7 +93,7 @@ def parallel(stages):
 
 
 def build(config, stages):
-    chunks = ["D-" * n for n in CHUNKS]
+    chunks = ["D-" * n for n in (CHUNKS[stages] if stages > 1 else [78])]
     pattern = ("|" if stages > 1 else "").join(chunks) + "/DE" * DEPTHS
     models, offsets = [], []
     for view in range(3 if stages > 1 else 1):
@@ -117,7 +117,7 @@ def build(config, stages):
     return models, offsets
 
 
-def forward_step(data, wrapped):
+def forward_step(data, wrapped, *, packets=None):
     model = get_attr_wrapped_model(wrapped, "decoder", return_model_obj=True)
     batch = next(data) if model.pre_process or model.mtp_process or model.post_process else None
     idx, rows = batch if batch is not None else (None, None)
@@ -125,7 +125,30 @@ def forward_step(data, wrapped):
     pos = torch.arange(SEQUENCE, device="cuda")[None] if rows is not None else None
     labels = rows[:, 1:].contiguous() if rows is not None else None
     mask = torch.ones_like(labels, dtype=torch.float32) if labels is not None else None
-    output = wrapped(tokens, pos, None, labels=labels, loss_mask=mask)
+
+    # Observe the forwarded tensors before the pipeline frees their storage. Recording
+    # the actual receipt catches wrong shapes, draft order and microbatch attribution.
+    def capture_adjoint(grad):
+        packets["adjoint"].append((idx, grad.detach().cpu()))
+
+    with ExitStack() as hooks:
+        if packets is not None and model.mtp_process:
+
+            def capture_norm(_module, _args, value):
+                packets["norm"].append((idx, value.detach().cpu()))
+
+            def capture_drafts(_module, _args, value):
+                packets["drafts"].append((idx, value.detach().cpu()))
+                if not model.post_process:
+                    value.register_hook(capture_adjoint)
+
+            hooks.enter_context(model.decoder.final_norm.register_forward_hook(capture_norm))
+            hooks.enter_context(model.mtp.register_forward_hook(capture_drafts))
+        if packets is not None and model.post_process and not model.mtp_process:
+            received = model.decoder.input_tensor
+            packets["received"].append((idx, received.detach().cpu()))
+            received.register_hook(capture_adjoint)
+        output = wrapped(tokens, pos, None, labels=labels, loss_mask=mask)
 
     def loss(out):
         return out.sum(), mask.sum().int(), (idx, out.detach().cpu())
@@ -133,7 +156,7 @@ def forward_step(data, wrapped):
     return output, loss
 
 
-def step(models, rows, is_ring):
+def step(models, rows, is_ring, *, packets=None):
     cfg = models[0].config
     cfg.finalize_model_grads_func = finalize_model_grads
     ddp = DistributedDataParallelConfig(grad_reduce_in_fp32=True, overlap_grad_reduce=False)
@@ -150,7 +173,7 @@ def step(models, rows, is_ring):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(MTPLossLoggingHelper, "tracker", {})
         reports = schedule(
-            forward_step_func=forward_step,
+            forward_step_func=partial(forward_step, packets=packets),
             data_iterator=data if is_ring else data[0],
             model=wrapped,
             num_microbatches=len(rows),
@@ -169,34 +192,38 @@ def step(models, rows, is_ring):
     return reports or [], mtp
 
 
-def test_shifted_pp7_matches_serial_two_pass(full_precision_gemms):
+def match_serial(stages, *, check_packets=False):
     rows = torch.randint(VOCAB, (BATCH, SEQUENCE + 1), generator=torch.Generator().manual_seed(734))
-    # Each of the seven serial DP replicas sees the same eight examples, so its
-    # averaged gradient equals the single DP replica's gradient in the PP7 run.
+    # Identical inputs on the serial DP replicas make their averaged gradients
+    # the reference for a single DP replica running the same global batch in PP.
+    serial_packets = {"norm": [], "drafts": []} if check_packets else None
+    ring_packets = (
+        {"norm": [], "drafts": [], "received": [], "adjoint": []} if check_packets else None
+    )
     with parallel(1) as cfg:
         rows = rows.cuda()
         batches = [(i, rows[i : i + 1]) for i in range(BATCH)]
         reference = build(cfg, 1)[0][0]
         state = reference.state_dict()
-        target_lm, target_mtp = step([reference], batches, False)
+        target_lm, target_mtp = step([reference], batches, False, packets=serial_packets)
         gradients = {n: p.main_grad.clone() for n, p in reference.named_parameters()}
     target_lm = dict(target_lm)
     assert set(target_lm) == set(range(BATCH)) and target_mtp.min() > 0
 
-    with parallel(7) as cfg:
+    with parallel(stages) as cfg:
         rank = ps.get_pipeline_model_parallel_rank()
-        models, offsets = build(cfg, 7)
+        models, offsets = build(cfg, stages)
         for model, offset in zip(models, offsets):
             model.load_state_dict(
                 {n: state[_global_name(n, offset)] for n in model.state_dict()}, strict=True
             )
         assert [i for i, model in enumerate(models) if model.mtp_process] == (
-            [2] if rank == 5 else []
+            [2] if rank == stages - 2 else []
         )
         assert [i for i, model in enumerate(models) if model.post_process] == (
-            [2] if rank == 6 else []
+            [2] if rank == stages - 1 else []
         )
-        reports, mtp = step(models, batches, True)
+        reports, mtp = step(models, batches, True, packets=ring_packets)
         lm = [pair for group in _gather_objects(reports) for pair in group]
         names = [
             (_global_name(n, o), p.main_grad)
@@ -204,8 +231,38 @@ def test_shifted_pp7_matches_serial_two_pass(full_precision_gemms):
             for n, p in m.named_parameters()
         ]
         holders = Counter(n for group in _gather_objects([n for n, _ in names]) for n in group)
+        adjoints = _gather_objects(ring_packets["adjoint"]) if check_packets else None
         failures = []
         try:
+            if check_packets:
+                assert bool(reports) == (rank == stages - 1)
+                producer = rank == stages - 2
+                for name in ("norm", "drafts", "received"):
+                    active = producer if name != "received" else rank == stages - 1
+                    assert [i for i, _ in ring_packets[name]] == (
+                        list(range(BATCH)) if active else []
+                    )
+                # The MTP packet consists of the normalized trunk and seven drafts.
+                assert [i for i, _ in serial_packets["norm"]] == list(range(BATCH))
+                assert [i for i, _ in serial_packets["drafts"]] == list(range(BATCH))
+                for (_, norm), (_, packet) in zip(serial_packets["norm"], serial_packets["drafts"]):
+                    assert norm.shape == (SEQUENCE, 1, cfg.hidden_size)
+                    assert packet.shape == (SEQUENCE * (DEPTHS + 1), 1, cfg.hidden_size)
+                    torch.testing.assert_close(packet[:SEQUENCE], norm, rtol=0, atol=0)
+                sent, received = adjoints[-2:]
+                assert all(not records for records in adjoints[:-2])
+                for records in (sent, received):
+                    assert sorted(i for i, _ in records) == list(range(BATCH))
+                received_by_idx = dict(received)
+                for idx, grad in sent:
+                    assert grad.shape == (SEQUENCE * (DEPTHS + 1), 1, cfg.hidden_size)
+                    assert grad.view(DEPTHS + 1, -1).abs().amax(dim=1).min() > 0
+                    torch.testing.assert_close(grad, received_by_idx[idx], rtol=0, atol=0)
+                for name in ("norm", "drafts", "received"):
+                    records = ring_packets[name]
+                    targets = dict(serial_packets["drafts" if name == "received" else name])
+                    for idx, value in records:
+                        torch.testing.assert_close(value, targets[idx], rtol=1e-5, atol=1e-5)
             assert holders == Counter(
                 {n: 2 if n == "embedding.word_embeddings.weight" else 1 for n in gradients}
             )
@@ -220,3 +277,17 @@ def test_shifted_pp7_matches_serial_two_pass(full_precision_gemms):
         except AssertionError as exc:
             failures.append(f"rank {rank}: {exc}")
         assert not any(_gather_objects(failures)), _gather_objects(failures)
+
+
+@pytest.mark.skipif(
+    not CUDA or os.environ.get("WORLD_SIZE") != "7", reason="requires seven CUDA ranks"
+)
+def test_shifted_pp7_matches_serial_two_pass(full_precision_gemms):
+    match_serial(7)
+
+
+@pytest.mark.skipif(
+    not CUDA or os.environ.get("WORLD_SIZE") != "4", reason="requires four CUDA ranks"
+)
+def test_pp4_split_heads_matches_serial_two_pass(full_precision_gemms):
+    match_serial(4, check_packets=True)
