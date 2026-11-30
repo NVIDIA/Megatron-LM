@@ -977,6 +977,10 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
             return
         self._copy_main_params_to_model_params()
 
+    def _quantize_nvfp4_model_params_from_main_params(self) -> None:
+        """Quantize master shards into NVFP4 model params; only DistributedOptimizer has any."""
+        return
+
     def _unscale_main_grads_and_check_for_nan(self):
 
         # Collect main grads.
@@ -1070,6 +1074,9 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
             if self.config.reuse_grad_buf_for_mxfp8_param_ag and hasattr(
                 self, "_copy_main_params_to_param_buffer"
             ):
+                # NVFP4 params of a model that also stores MXFP8 weights do not reuse the
+                # grad buffer: quantize them now, as without the reuse. A no-op otherwise.
+                self._quantize_nvfp4_model_params_from_main_params()
                 # In the case of overlap_param_gather,
                 # copy is manually called in the training loop
                 if not self.config.overlap_param_gather:

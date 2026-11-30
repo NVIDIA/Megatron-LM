@@ -94,6 +94,16 @@ def _param_uses_quantized_storage(param: torch.nn.Parameter) -> bool:
     )
 
 
+def _param_uses_mxfp8_storage(param: torch.nn.Parameter) -> bool:
+    """Return whether the parameter is stored as MXFP8 (plain or grouped)."""
+    return is_mxfp8tensor(param) or is_grouped_mxfp8tensor(param)
+
+
+def _param_uses_nvfp4_storage(param: torch.nn.Parameter) -> bool:
+    """Return whether the parameter is stored as NVFP4 (plain or grouped)."""
+    return is_nvfp4tensor(param) or is_grouped_nvfp4tensor(param)
+
+
 class _ParamAndGradBucket:
     """
     Bucket to keep track of a subset of the model's parameters and gradients.
@@ -144,6 +154,10 @@ class _ParamAndGradBucket:
             global_start, global_end, _ = param_index_map[param]
             self.param_to_index[param] = (global_start - offset, global_end - offset)
         self.params_with_extra_main_grads = params_with_extra_main_grads
+        # NVFP4 parameters keep a packed parameter buffer of their own, so their bucket never
+        # reuses the gradient buffer for the parameter all-gather, even when MXFP8 buckets of
+        # the same model do.
+        self.has_nvfp4_params = any(_param_uses_nvfp4_storage(param) for param in params)
 
         # Layer-wise optimizer attributes for async param gather.
         self.layerwise_params_list = None
@@ -399,7 +413,15 @@ class _ParamAndGradBucketGroup:
                     param.data.copy_(gathered_param)
 
         if self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
+            nvfp4_params = []
             for bucket in self.buckets:
+                if bucket.has_nvfp4_params:
+                    # The all-gather wrote NVFP4 bytes straight into the parameters' packed
+                    # storage: there is nothing to cast and no shared buffer to zero.
+                    nvfp4_params.extend(
+                        param for param in bucket.params if _param_uses_quantized_storage(param)
+                    )
+                    continue
                 has_non_quantized_weight = False
                 quantized_params = []
                 param_slices = []
@@ -425,6 +447,8 @@ class _ParamAndGradBucketGroup:
                 # correspond to multiple param buffers. If we zero out the entire grad buffer,
                 # it would clear the data of those param buffers that have not yet completed AG.
                 bucket.param_data.zero_()
+            if len(nvfp4_params) > 0:
+                post_all_gather_processing(nvfp4_params)
             return
 
         quantized_params = []
@@ -907,13 +931,16 @@ def group_params_for_buffers(
 ) -> Dict['BufferKey', Tuple[List[torch.nn.Parameter], List[int]]]:
     """Group parameters by buffer identity for buffer allocation.
 
-    Each distinct buffer is identified by a BufferKey with three dimensions:
+    Each distinct buffer is identified by a BufferKey with these dimensions:
     - param_dtype: storage dtype (torch.uint8 for FP8/NVFP4 parameters, else param.dtype).
     - grad_dtype: gradient reduction dtype (torch.float if grad_reduce_in_fp32, else param.dtype).
     - is_expert_parallel: whether the parameter uses the expert topology (param.allreduce == False),
       which requires a separate buffer for the expert data-parallel group. This is true for experts
       when expert-parallelism > 1, expert-tensor-parallelism != tensor-parallelism, or expert-GTP
       != GTP.
+    - is_mxfp8: whether the parameter is stored as MXFP8. MXFP8 parameters share their
+      all-gather storage with the gradient buffer and NVFP4 parameters keep a packed parameter
+      buffer, so a model that stores some weights in each format gets one buffer per format.
 
     The param_indices track each parameter's position among same-dtype params (using
     the "fake" high-precision dtype for FP8/NVFP4 params), needed for loading non-native-fp8
@@ -944,8 +971,14 @@ def group_params_for_buffers(
             param, 'is_managed_by_layer_wise_optimizer', False
         )
 
+        is_mxfp8 = _param_uses_mxfp8_storage(param)
+
         key = BufferKey(
-            param_dtype, grad_dtype, is_expert_parallel, is_managed_by_layer_wise_optimizer
+            param_dtype,
+            grad_dtype,
+            is_expert_parallel,
+            is_managed_by_layer_wise_optimizer,
+            is_mxfp8,
         )
         param_list = key_to_params.get(key, [])
         param_list.append(param)
@@ -1135,9 +1168,7 @@ class _ParamAndGradBuffer:
         # The packed index map is derived from param_index_map by iterating through
         # the already-computed layout and halving numel for NVFP4 tensors.
         #
-        self.has_nvfp4_params = any(
-            is_nvfp4tensor(p) or is_grouped_nvfp4tensor(p) for p in self.params
-        )
+        self.has_nvfp4_params = any(_param_uses_nvfp4_storage(p) for p in self.params)
         self.nvfp4_packed_param_index_map = None
         self.nvfp4_packed_bucket_indices = None
         if self.has_nvfp4_params:
@@ -1168,8 +1199,13 @@ class _ParamAndGradBuffer:
         self.param_nccl_mem_pool: Optional["torch.cuda.MemPool"] = None
         self.nccl_grad_pool_is_separate: bool = self.nccl_ub and self.ddp_config.grad_buffer_offload
         uses_shared_param_grad_buffer = self.num_optimizer_shards is not None and any(
-            is_mxfp8tensor(p) or is_grouped_mxfp8tensor(p) for p in self.params
+            _param_uses_mxfp8_storage(p) for p in self.params
         )
+        # group_params_for_buffers gives each format its own buffer. A buffer holding both
+        # would need the shared MXFP8 storage and the packed NVFP4 layout at the same time.
+        assert not (
+            uses_shared_param_grad_buffer and self.has_nvfp4_params
+        ), "MXFP8 and NVFP4 parameters cannot share a parameter buffer."
         if self.ddp_config.grad_buffer_offload and uses_shared_param_grad_buffer:
             raise ValueError(
                 "Gradient-buffer offload is incompatible with MXFP8 parameters because "
@@ -1332,9 +1368,11 @@ class _ParamAndGradBuffer:
             # - param is not quantized: BF16/FP16/plain params still need persistent
             #   param_data even when quantized params use grad_data as temporary AG storage.
             #
-            # Skip only when both are true: AG reuses grad_data and the param is quantized.
-            # In that case AG writes into grad_data, then _post_param_sync copies the
-            # gathered values back into TE quantized storage.
+            # Skip only when both are true: AG reuses grad_data and the param is quantized
+            # in a format other than NVFP4. In that case AG writes into grad_data, then
+            # _post_param_sync copies the gathered values back into TE quantized storage.
+            # NVFP4 params never reuse grad_data: their packed bytes are gathered in place,
+            # so they are remapped even when MXFP8 params of the same model reuse it.
             #
             # Remap cases below:
             #   non-grouped TE NVFP4 tensor   -> remap packed rowwise bytes
@@ -1346,6 +1384,7 @@ class _ParamAndGradBuffer:
             if (
                 not self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
                 or not _param_uses_quantized_storage(param)
+                or _param_uses_nvfp4_storage(param)
             ):
                 if self.param_data is not None:
                     if not is_grouped_tensor(param):
@@ -1571,7 +1610,7 @@ class _ParamAndGradBuffer:
                 cur_bucket_id = bucket_id
 
             # NVFP4 tensors use half the numel in the packed param buffer.
-            if is_nvfp4tensor(param) or is_grouped_nvfp4tensor(param):
+            if _param_uses_nvfp4_storage(param):
                 assert (
                     param_numel % 2 == 0
                 ), f"NVFP4 requires even numel for packing, got {param_numel}"
@@ -1814,6 +1853,15 @@ class _ParamAndGradBuffer:
             self.grad_data_size = 0
 
 
+def _buffer_quantized_format(buffer: _ParamAndGradBuffer) -> str:
+    """Name the quantized storage format of an fp8 (uint8) buffer."""
+    if any(_param_uses_mxfp8_storage(param) for param in buffer.params):
+        return "mxfp8"
+    if any(_param_uses_nvfp4_storage(param) for param in buffer.params):
+        return "nvfp4"
+    return "fp8"
+
+
 def partition_buckets(
     buffers: List[_ParamAndGradBuffer],
     force_single_bucket_group: bool = False,
@@ -1842,7 +1890,9 @@ def partition_buckets(
     2. If force_single_bucket_group is False, when there is no fp8 buffer in the partition,
        let each bucket group have only one bucket.
     3. If force_single_bucket_group is False, when using fp8 params, merge all non-fp8 buckets
-       into the last fp8 bucket group.
+       into the last fp8 bucket group. A model that stores weights in both MXFP8 and NVFP4 has
+       one fp8 buffer per format; their buckets are taken in buffer order and the non-fp8
+       buckets join the last bucket of the last one.
        - Since the non-fp8 parameters (typically the biases of various layers) are relatively
          small, they are likely to be grouped into a single non-fp8 bucket.
        - The fp8 buckets start from the end of the model, i.e., the first bucket corresponds to
@@ -1924,18 +1974,21 @@ def _group_buckets(
     if force_single_bucket_group:
         return [new_group([bucket for buffer in buffers for bucket in buffer.buckets])]
 
-    # At most one fp8 (uint8) buffer is allowed; Cases 2 and 3 below branch on
-    # whether one is present. Non-uint8 dtypes can legitimately appear in
-    # multiple buffers, so the uniqueness check is restricted to uint8.
+    # Cases 2 and 3 below branch on whether an fp8 (uint8) buffer is present. There is one
+    # per quantized storage format: MXFP8 and NVFP4 parameters never share a buffer (see
+    # group_params_for_buffers), so a model storing weights in both formats has two.
     fp8_buffers = [buffer for buffer in buffers if buffer.param_dtype == torch.uint8]
-    assert len(fp8_buffers) <= 1
+    assert len(fp8_buffers) == len(
+        {_buffer_quantized_format(buffer) for buffer in fp8_buffers}
+    ), "At most one fp8 (uint8) buffer is allowed per quantized storage format."
 
     # Case 2: When there is no fp8 buffer, let each bucket group have only one bucket.
     if not fp8_buffers:
         return [new_group([bucket]) for buffer in buffers for bucket in buffer.buckets]
 
     # Case 3: When using fp8 params, merge all non-fp8 buckets into the last fp8 bucket group.
-    fp8_buckets = fp8_buffers[0].buckets
+    # One fp8 buffer per quantized storage format (MXFP8 and NVFP4 can both be present).
+    fp8_buckets = [bucket for fp8_buffer in fp8_buffers for bucket in fp8_buffer.buckets]
     non_fp8_buckets = [
         bucket
         for buffer in buffers

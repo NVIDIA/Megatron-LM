@@ -57,12 +57,17 @@ class BufferKey:
         is_managed_by_layer_wise_optimizer: Whether :class:`LayerWiseDistributedOptimizer`
             assigns each parameter in this buffer to one owner rank. Its sibling
             :class:`DistributedOptimizer` uses a separate buffer with a byte-level layout.
+        is_mxfp8: Whether the buffer holds MXFP8 parameters. Their parameter all-gather
+            shares storage with the gradient buffer, while NVFP4 parameters keep a packed
+            parameter buffer of their own, so the two formats cannot share a buffer even
+            though both report ``torch.uint8`` as ``param_dtype``.
     """
 
     param_dtype: torch.dtype
     grad_dtype: torch.dtype
     is_expert_parallel: bool
     is_managed_by_layer_wise_optimizer: bool = False
+    is_mxfp8: bool = False
 
 
 @dataclass

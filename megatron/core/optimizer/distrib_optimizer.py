@@ -3265,10 +3265,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 self.data_parallel_group,
             )
         elif self.ddp_config.fp4_param_gather:
-            # Quantize FP32 master shards back to NVFP4 model params (rowwise only)
-            quantize_nvfp4_param_shard(
-                *self._get_nvfp4_params_and_shard_fp32_from_nvfp4(), self.data_parallel_group
-            )
+            self._quantize_nvfp4_model_params_from_main_params()
         else:
             pass
 
@@ -3303,6 +3300,20 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         copy_group_params(self.shard_fp32_from_float16_groups, self.model_float16_groups)
         copy_group_params(self.shard_fp32_groups, self.model_fp32_groups)
 
+    def _quantize_nvfp4_model_params_from_main_params(self) -> None:
+        """Quantize this rank's FP32 master shards into the NVFP4 model params (rowwise only).
+
+        NVFP4 model params live in their own packed param buffer, so this is their whole
+        staging step, with or without ``reuse_grad_buf_for_mxfp8_param_ag``: that flag only
+        changes how the MXFP8 and high-precision params of the same model are staged (see
+        :meth:`_copy_main_params_to_param_buffer`).
+        """
+        if not self.ddp_config.fp4_param_gather:
+            return
+        quantize_nvfp4_param_shard(
+            *self._get_nvfp4_params_and_shard_fp32_from_nvfp4(), self.data_parallel_group
+        )
+
     @torch.no_grad()
     def prepare_model_params_for_param_sync(self) -> None:
         """Stage FP32 master shards into DDP param buffers before explicit param sync."""
@@ -3321,7 +3332,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             return
         if self.config.reuse_grad_buf_for_mxfp8_param_ag:
             # MXFP8 reuses the grad buffer for the param all-gather; the quantization
-            # happens after the all-gather, in _post_param_sync.
+            # happens after the all-gather, in _post_param_sync. NVFP4 params of the same
+            # model are quantized here, before the all-gather, into their own param buffer.
+            self._quantize_nvfp4_model_params_from_main_params()
             self._copy_main_params_to_param_buffer()
         else:
             self._copy_main_params_to_model_params()
@@ -3340,10 +3353,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
     def _copy_main_params_to_param_buffer(self):
         """
-        This function is only used for MXFP8 params.
+        This function is only used with ``reuse_grad_buf_for_mxfp8_param_ag``.
         Copy FP32 main params directly to param buffer for param all-gather since
         param buffer is not mapped to model params for MXFP8 case.
 
+        NVFP4 params are skipped: their param buffer holds packed NVFP4 bytes, not a
+        high-precision copy, and does not share storage with the grad buffer. They are
+        staged by :meth:`_quantize_nvfp4_model_params_from_main_params` instead.
         """
         if self.ddp_config.use_megatron_fsdp:
             raise NotImplementedError(
@@ -3353,6 +3369,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.shard_fp32_from_float16_groups, self.model_float16_groups
         ):
             for shard_main_param, model_param in zip(shard_main_group, model_group):
+                if is_nvfp4tensor(model_param) or self._is_grouped_nvfp4_param(model_param):
+                    continue
+
                 # Get position in param buffer
                 param_range_map = self._get_model_param_range_map(model_param)
                 world_range = param_range_map["gbuf_world_in_bucket"]

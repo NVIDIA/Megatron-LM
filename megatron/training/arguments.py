@@ -1069,19 +1069,21 @@ def validate_args(args, defaults={}):
 
     # MXFP8 params cannot be mapped into DDP's param buffer (TE has no replace_raw_data for
     # MXFP8Tensor), so their all-gather always goes through the grad buffer; FSDP keeps its own
-    # buffers. The flag is therefore derived rather than chosen.
-    if args.reuse_grad_buf_for_mxfp8_param_ag:
+    # buffers. The flag is therefore derived rather than chosen, except next to NVFP4 params:
+    # whether a --te-precision-config-file recipe stores some weights as MXFP8 (fp8_param) is
+    # not known here, so --fp4-param-gather runs still opt in with the flag.
+    mixed_nvfp4_opt_in = args.reuse_grad_buf_for_mxfp8_param_ag and args.fp4_param_gather
+    if args.reuse_grad_buf_for_mxfp8_param_ag and not mixed_nvfp4_opt_in:
         warn_rank_0(
-            '--reuse-grad-buf-for-mxfp8-param-ag is deprecated and ignored: the grad buffer is '
-            'reused for the MXFP8 parameter all-gather whenever --fp8-param-gather is set.',
+            '--reuse-grad-buf-for-mxfp8-param-ag is deprecated and ignored without '
+            '--fp4-param-gather: the grad buffer is reused for the MXFP8 parameter all-gather '
+            'whenever --fp8-param-gather is set.',
             args.rank,
         )
     args.reuse_grad_buf_for_mxfp8_param_ag = (
-        args.fp8 is not None
-        and args.fp8_recipe == 'mxfp8'
-        and args.fp8_param_gather
-        and not (args.use_megatron_fsdp or args.use_torch_fsdp2)
-    )
+        (args.fp8 is not None and args.fp8_recipe == 'mxfp8' and args.fp8_param_gather)
+        or mixed_nvfp4_opt_in
+    ) and not (args.use_megatron_fsdp or args.use_torch_fsdp2)
     if args.reuse_grad_buf_for_mxfp8_param_ag and args.overlap_param_gather_with_optimizer_step:
         raise ValueError(
             "--overlap-param-gather-with-optimizer-step is incompatible with "
@@ -2935,8 +2937,11 @@ def _add_mixed_precision_args(parser):
                        'requested dtype differs from the input dtype, Transformer Engine '
                        'general_gemm is used. By default, logits use the output-layer input dtype.')
     group.add_argument('--reuse-grad-buf-for-mxfp8-param-ag', action='store_true',
-                       help='Deprecated and ignored: the grad buffer is reused for the MXFP8 '
-                       'parameter all-gather whenever --fp8-param-gather is set.')
+                       help='Deprecated and ignored without --fp4-param-gather: the grad '
+                       'buffer is reused for the MXFP8 parameter all-gather whenever '
+                       '--fp8-param-gather is set. With --fp4-param-gather, pass it when a '
+                       '--te-precision-config-file recipe stores some weights as MXFP8 '
+                       '(fp8_param: true).')
     group.add_argument('--mamba-training-ssm-states-dtype', type=str,
                        choices=['fp32', 'bf16'], default=None,
                        help='Dtype of the materialized inter-chunk SSM states in Mamba training')

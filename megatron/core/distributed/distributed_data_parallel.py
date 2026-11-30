@@ -113,9 +113,12 @@ class DistributedDataParallel(_BaseDataParallel):
     ) -> None:
         """Validate resolved buffer policy and model settings before wrapper setup."""
         if ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
-            assert (
-                ddp_config.fp8_param_gather
-            ), "Reuse grad buffer only when keeping params in MXFP8."
+            # With fp4_param_gather the MXFP8 params come from per-module recipes that set
+            # fp8_param; the NVFP4 params of the same model keep their own param buffer.
+            assert ddp_config.fp8_param_gather or ddp_config.fp4_param_gather, (
+                "Reuse grad buffer only when keeping params in MXFP8, alone "
+                "(fp8_param_gather) or next to NVFP4 params (fp4_param_gather)."
+            )
             if ddp_config.grad_buffer_offload:
                 raise ValueError(
                     "Gradient-buffer offload is incompatible with "
@@ -132,6 +135,29 @@ class DistributedDataParallel(_BaseDataParallel):
                     "MoonEP with MXFP8 requires reuse_grad_buf_for_mxfp8_param_ag=True, which "
                     "the training CLI sets for --fp8-recipe mxfp8 with --fp8-param-gather."
                 )
+
+    @staticmethod
+    def _validate_buffer_storage_formats(
+        ddp_config: DistributedDataParallelConfig, buffer_keys
+    ) -> None:
+        """Reject MXFP8 params next to NVFP4 params unless the grad buffer is reused.
+
+        With fp4_param_gather the distributed optimizer quantizes only the NVFP4 params from
+        their masters. MXFP8 params of the same model (per-module recipes that set fp8_param)
+        are refreshed by the grad-buffer reuse path alone; without it they would never change.
+        """
+        if (
+            ddp_config.fp4_param_gather
+            and ddp_config.use_distributed_optimizer
+            and not ddp_config.use_megatron_fsdp
+            and not ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+            and any(buffer_key.is_mxfp8 for buffer_key in buffer_keys)
+        ):
+            raise ValueError(
+                "MXFP8 parameters next to NVFP4 parameters (fp4_param_gather with a per-module "
+                "recipe that sets fp8_param) require reuse_grad_buf_for_mxfp8_param_ag=True "
+                "(--reuse-grad-buf-for-mxfp8-param-ag)."
+            )
 
     def __init__(
         self,
@@ -224,8 +250,9 @@ class DistributedDataParallel(_BaseDataParallel):
             param_to_name[param] = name
             all_params.append(param)
 
-        # Group parameters by (param_dtype, grad_dtype, is_expert_parallel).
+        # Group parameters by (param_dtype, grad_dtype, is_expert_parallel, ...).
         buffer_groups = group_params_for_buffers(all_params, self.ddp_config.grad_reduce_in_fp32)
+        self._validate_buffer_storage_formats(self.ddp_config, buffer_groups)
 
         # Auto-compute layouts when using distributed optimizer but no layout was provided.
         # This maintains backward compatibility for callers that create DDP directly

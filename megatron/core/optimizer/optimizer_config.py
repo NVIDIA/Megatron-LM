@@ -242,8 +242,10 @@ class OptimizerConfig:
 
     reuse_grad_buf_for_mxfp8_param_ag: bool = False
     """Enable MXFP8 grad-buffer staging. The training CLI sets this for the MXFP8 recipe
-    with ``--fp8-param-gather`` outside FSDP. Compact LayerWise also borrows gradient
-    storage when ``overlap_param_gather`` is enabled."""
+    with ``--fp8-param-gather`` outside FSDP, and with ``--fp4-param-gather`` when
+    ``--reuse-grad-buf-for-mxfp8-param-ag`` is passed because a per-module recipe stores some
+    weights as MXFP8. Compact LayerWise also borrows gradient storage when
+    ``overlap_param_gather`` is enabled."""
 
     params_dtype: torch.dtype = torch.float32
     """dtype used when intializing the weights. Defaults to torch.float32."""

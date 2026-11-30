@@ -106,9 +106,11 @@ class DistributedDataParallelConfig:
        perform the param all-gather in fp4."""
 
     reuse_grad_buf_for_mxfp8_param_ag: bool = False
-    """Stage MXFP8 parameter all-gathers in gradient storage. Enable only for the MXFP8
-    recipe with ``fp8_param_gather``. Compact LayerWise also receives into gradient storage
-    whenever ``overlap_param_gather`` is enabled, even if this field is False."""
+    """Stage MXFP8 parameter all-gathers in gradient storage. Enable for the MXFP8 recipe with
+    ``fp8_param_gather``, or with ``fp4_param_gather`` when a per-module recipe stores some
+    weights as MXFP8 (``fp8_param``); NVFP4 params keep their own buffer. Compact LayerWise
+    also receives into gradient storage whenever ``overlap_param_gather`` is enabled, even
+    if this field is False."""
 
     use_megatron_fsdp: bool = False
     """If true, use the FSDP code path for DDP."""

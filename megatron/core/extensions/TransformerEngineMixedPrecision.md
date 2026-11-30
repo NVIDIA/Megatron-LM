@@ -40,6 +40,16 @@ recipe is not modified. Explicit `fp8_param: false` or
 and other backends retain their existing storage defaults. The inference exception
 does not depend on gradient mode or `model.eval()`.
 
+With the distributed optimizer and `--fp4-param-gather`, a recipe that stores its
+weights as MXFP8 (`fp8_param: true`) also needs `--reuse-grad-buf-for-mxfp8-param-ag`.
+The MXFP8 weights then get a parameter buffer of their own: their data-parallel
+all-gather moves BF16 values through the gradient buffer and each rank quantizes
+them afterwards, as in a pure MXFP8 run, while the NVFP4 weights keep their packed
+parameter buffer and are quantized by the optimizer. Without the flag nothing would
+refresh the MXFP8 weights from the optimizer's master weights, so this combination
+is rejected at startup. An optimizer checkpoint written before a recipe changed its
+storage format does not match the new buffer layout.
+
 The validation precision configurations rely on self.training. They have not
 yet been verified compatible with cuda-graphs and/or activation recompute.
 
@@ -88,6 +98,18 @@ control, including BF16 boundary layers. To request the same storage inheritance
 for training, add `inherit_model_init_context: true` to the MXFP8 recipe. Otherwise
 training keeps BF16 parameter storage while using MXFP8 compute. Use an explicit
 `fp8_param` or `fp4_param` when the recipe should override the enclosing policy.
+
+This recipe stores its weights as MXFP8 in an NVFP4 run, so they are all-gathered
+(and, with GTP, materialized) in MXFP8 instead of BF16; see the limitation above for
+the flag it requires.
+```
+configs:
+  mxfp8_stored:
+    transformer_engine_config_type: "TEQuantizationParams"
+    training_recipe:
+      fp8_quantization_recipe: "mxfp8"
+      fp8_param: true
+```
 
 Recipes are selected by matchers. Currently implemented are glob style
 expressions.
