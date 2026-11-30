@@ -206,7 +206,15 @@ class FsdpModule:
             if module._early_grad_staging:
                 group = get_containing_parameter_group(parameter)
                 assert group is not None
-                group.stage_gradient(index, module.context.inner_reduction_stream)
+                if group.requires_inner_reduction:
+                    current_stream = module.context.current_stream()
+                    reduction_stream = module.context.inner_reduction_stream
+                    if group.partial_grad is None:
+                        with torch.cuda.stream(reduction_stream):
+                            group.partial_grad = group.allocate_partial_grad_buffer()
+                    current_stream.wait_stream(reduction_stream)
+                    group.copy_gradient_to_partial_buffer(index, group.partial_grad)
+                    reduction_stream.wait_stream(current_stream)
             if module._trainable_parameter_countdown.decrement():
                 post_accumulate_grad_hook(module)
 
@@ -506,7 +514,14 @@ class FsdpModule:
         """
         current_stream = self.context.current_stream()
         inner_reduction_stream = self.context.inner_reduction_stream
-        partial_grad = group.prepare_partial_grad_buffer(inner_reduction_stream)
+        partial_grad = group.partial_grad
+        if partial_grad is None:
+            with torch.cuda.stream(inner_reduction_stream):
+                partial_grad = group.allocate_partial_grad_buffer()
+            current_stream.wait_stream(inner_reduction_stream)
+            group.copy_gradients_to_partial_buffer(partial_grad)
+        else:
+            group.partial_grad = None
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients(partial_grad)

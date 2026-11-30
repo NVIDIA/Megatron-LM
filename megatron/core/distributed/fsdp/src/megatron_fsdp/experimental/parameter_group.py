@@ -108,6 +108,8 @@ class FsdpParameterGroup:
     # view; the remaining model_weight slices must be all-gathered before compute.
     _model_weight_is_stale: bool
     main_grad: DBuffer | None
+    # Temporary unreduced gradients, populated by the module's parameter hooks.
+    partial_grad: DBuffer | None
     # Optimizer-layout view into main_grad storage, avoiding a second allocation.
     # This is None exactly when main_grad is None.
     pre_optimizer_main_grad: DBuffer | None
@@ -170,10 +172,7 @@ class FsdpParameterGroup:
         )
         self._owning_module = ref(owning_module)
         self._unshard_events = {}
-        self._partial_grad: DBuffer | None = None
-        self._partial_grad_ready: torch.cuda.Event | None = None
-        self._grad_copy_events: dict[int, torch.cuda.Event] = {}
-        self._staged_grad_indices: set[int] = set()
+        self.partial_grad = None
         self.mesh = mesh
         self.grad_scale = grad_scale
         self.shard_layout = shard_layout
@@ -651,48 +650,6 @@ class FsdpParameterGroup:
         """Pack full local gradients on compute into the reduce-scatter input buffer."""
         for index in range(len(self.fsdp_parameters)):
             self.copy_gradient_to_partial_buffer(index, partial_grad)
-
-    def stage_gradient(self, index: int, reduction_stream: torch.cuda.Stream) -> None:
-        """Copy and release one ready gradient into this group's reduction buffer."""
-        if not self.requires_inner_reduction:
-            return
-        if index in self._staged_grad_indices:
-            raise RuntimeError(
-                "A parameter produced multiple gradient callbacks in one reduction window. "
-                "Declare grad_accumulation_count to preserve local accumulation."
-            )
-        if self._partial_grad is None:
-            with torch.cuda.stream(reduction_stream):
-                self._partial_grad = self.allocate_partial_grad_buffer()
-                self._partial_grad_ready = reduction_stream.record_event()
-
-        current_stream = torch.cuda.current_stream(self.main_weight.device)
-        assert self._partial_grad_ready is not None
-        current_stream.wait_event(self._partial_grad_ready)
-        self.copy_gradient_to_partial_buffer(index, self._partial_grad)
-        if current_stream.cuda_stream not in self._grad_copy_events:
-            self._grad_copy_events[current_stream.cuda_stream] = torch.cuda.Event()
-        self._grad_copy_events[current_stream.cuda_stream].record(current_stream)
-        self._staged_grad_indices.add(index)
-
-    def prepare_partial_grad_buffer(self, reduction_stream: torch.cuda.Stream) -> DBuffer:
-        """Finish staged copies, or pack at module end, and hand off the reduction buffer."""
-        if self._partial_grad is None:
-            with torch.cuda.stream(reduction_stream):
-                partial_grad = self.allocate_partial_grad_buffer()
-            torch.cuda.current_stream(self.main_weight.device).wait_stream(reduction_stream)
-            self.copy_gradients_to_partial_buffer(partial_grad)
-        else:
-            if len(self._staged_grad_indices) != len(self.fsdp_parameters):
-                raise RuntimeError("Cannot reduce a partially staged parameter group.")
-            for event in self._grad_copy_events.values():
-                reduction_stream.wait_event(event)
-            partial_grad = self._partial_grad
-            self._partial_grad = None
-            self._partial_grad_ready = None
-            self._grad_copy_events.clear()
-            self._staged_grad_indices.clear()
-        return partial_grad
 
     def accumulate_local_gradients(self) -> None:
         """Accumulate on compute, retaining source gradients for caller cleanup.

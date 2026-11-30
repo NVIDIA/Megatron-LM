@@ -83,6 +83,13 @@ def test_staging_preserves_bf16_gradients_and_updates(
             fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
     # Exercise the original reduction path as the reference, on the same code/math/layout.
     original._early_grad_staging = False
+
+    def assert_gradient_released(parameter):
+        assert parameter.grad is None
+
+    for parameter in staged._trainable_fsdp_parameters():
+        parameter.unsharded.register_post_accumulate_grad_hook(assert_gradient_released)
+
     expected_parameters = {parameter.unsharded for parameter in staged._trainable_fsdp_parameters()}
     copied_parameters = set()
     copy_streams = set()
@@ -182,10 +189,19 @@ def test_explicit_callback_count_retains_module_end_packing(distributed_setup, m
         )
     assert not model._early_grad_staging
 
-    def forbid_early_staging(*args):
-        raise AssertionError("Explicit callback counts must retain module-end packing.")
+    copied = set()
+    copy_gradient = FsdpParameterGroup.copy_gradient_to_partial_buffer
 
-    monkeypatch.setattr(FsdpParameterGroup, "stage_gradient", forbid_early_staging)
+    def copy_after_all_gradients(group, index, partial_grad):
+        if not copied:
+            assert all(parameter.unsharded.grad is not None for parameter in group.fsdp_parameters)
+        copied.add(index)
+        return copy_gradient(group, index, partial_grad)
+
+    monkeypatch.setattr(
+        FsdpParameterGroup, "copy_gradient_to_partial_buffer", copy_after_all_gradients
+    )
     model(torch.randn(4, 8, device=setup.device, dtype=torch.bfloat16)).float().sum().backward()
     model.context.finish_grad_sync()
+    assert copied == set(range(len(model.parameter_groups[0].fsdp_parameters)))
     assert all(parameter.grad is not None for parameter in model.parameters())
