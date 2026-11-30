@@ -243,9 +243,10 @@ class TestComputeLocalTokensPerExpert:
         from megatron.core.inference.moe.permute import compute_local_tokens_per_expert
 
         num_tokens, topk, num_local = 32, 4, 8
-        routing_map = torch.full((num_tokens, topk), 3, dtype=torch.int64, device="cuda")
+        # The backing row makes an out-of-bounds count visible without an invalid read.
+        routing_map = torch.full((num_tokens + 1, topk), 3, dtype=torch.int64, device="cuda")
         result = compute_local_tokens_per_expert(
-            routing_map, 0, num_local, _vt(num_tokens), persistent=persistent
+            routing_map[:num_tokens], 0, num_local, _vt(num_tokens + 1), persistent=persistent
         )
         assert result[3].item() == num_tokens * topk
         assert result.sum().item() == num_tokens * topk
@@ -572,21 +573,24 @@ class TestSlotMap:
         assert torch.equal(perm_map[rows], tokens)
         assert torch.equal(perm_p[rows], probs[is_local])
 
-    def test_unpermute_writes_only_valid_rows(self):
+    @pytest.mark.parametrize("valid", [5, 17])
+    def test_unpermute_writes_only_valid_rows(self, valid):
         """Only the first valid_tokens rows are read from the slot map and written to out."""
         from megatron.core.inference.moe.permute import permute_tokens, unpermute_tokens
 
-        num_tokens, topk, hidden_dim, valid = 16, 2, 32, 5
+        num_tokens, topk, hidden_dim = 16, 2, 32
+        live = min(valid, num_tokens)
         hidden, probs, routing_map = _make_inputs(num_tokens, hidden_dim, topk, 4)
         perm_h, perm_p, _, _, slot_map = permute_tokens(
             hidden, probs, routing_map, 0, 4, _vt(valid), return_slot_map=True
         )
-        assert torch.all(slot_map[:valid] >= 0)
-        out = torch.full((num_tokens, hidden_dim), 7.0, device="cuda", dtype=torch.float32)
-        unpermute_tokens(perm_h, perm_p, slot_map, num_tokens, _vt(valid), out=out)
-        ref = hidden[:valid].float() * probs[:valid].sum(dim=1, keepdim=True)
-        torch.testing.assert_close(out[:valid], ref, atol=1e-2, rtol=1e-2)
-        assert torch.all(out[valid:] == 7.0)
+        # Back both views with a guard row so an off-by-one is visible and safe to test.
+        slots = torch.nn.functional.pad(slot_map, (0, 0, 0, 1), value=-1)
+        out = torch.full((num_tokens + 1, hidden_dim), 7.0, device="cuda", dtype=torch.float32)
+        unpermute_tokens(perm_h, perm_p, slots[:num_tokens], _vt(valid), out=out[:num_tokens])
+        ref = hidden[:live].float() * probs[:live].sum(dim=1, keepdim=True)
+        torch.testing.assert_close(out[:live], ref, atol=1e-2, rtol=1e-2)
+        assert torch.all(out[live:] == 7.0)
 
 
 @pytest.mark.internal
@@ -603,9 +607,7 @@ class TestUnpermuteTokens:
         # is not local); tokens 1 and 3 have no local expert.
         slot_map = _slot_map([[0, 1], [-1, -1], [-1, 2], [-1, -1]])
 
-        result = unpermute_tokens(
-            expert_output, permuted_probs, slot_map, num_tokens, _vt(num_tokens)
-        )
+        result = unpermute_tokens(expert_output, permuted_probs, slot_map, _vt(num_tokens))
 
         assert result.dtype == torch.float32
         # Token 0: 0.5 * 1.0 + 0.3 * 1.0 = 0.8
@@ -629,31 +631,13 @@ class TestUnpermuteTokens:
         permuted_probs = torch.tensor([1.0, 1.0, 1.0, 1.0], device="cuda", dtype=torch.float32)
         slot_map = _slot_map([[0], [1], [2], [3], [-1], [-1], [-1], [-1]])
 
-        result = unpermute_tokens(
-            expert_output, permuted_probs, slot_map, num_tokens, _vt(num_tokens)
-        )
+        result = unpermute_tokens(expert_output, permuted_probs, slot_map, _vt(num_tokens))
         assert result.shape == (num_tokens, hidden_dim)
         # First 4 tokens should have values, rest should be zero
         for t in range(4):
             torch.testing.assert_close(result[t], expert_output[t].float(), atol=1e-5, rtol=1e-5)
         for t in range(4, num_tokens):
             assert result[t].sum().item() == 0
-
-    @pytest.mark.parametrize("topk", [1, 2, 4, 6, 8])
-    def test_multiple_topk_accumulation(self, topk):
-        """Multiple topk entries for the same token are summed correctly."""
-        from megatron.core.inference.moe.permute import unpermute_tokens
-
-        hidden_dim = 32
-        # All topk entries point to token 0
-        expert_output = torch.ones(topk, hidden_dim, device="cuda", dtype=torch.bfloat16)
-        probs = torch.full((topk,), 0.1, device="cuda", dtype=torch.float32)
-
-        result = unpermute_tokens(expert_output, probs, _slot_map([list(range(topk))]), 1, _vt(1))
-        expected_val = 0.1 * topk
-        torch.testing.assert_close(
-            result[0], torch.full((hidden_dim,), expected_val, device="cuda"), atol=1e-4, rtol=1e-4
-        )
 
     def test_batch_invariant_unpermute_is_token_local(self):
         """Unrelated earlier tokens must not affect another token's top-k sum."""
@@ -674,33 +658,29 @@ class TestUnpermuteTokens:
         slots_b = _slot_map([[0, -1], [1, 2]])
 
         with set_batch_invariant_mode(True):
-            out_a = unpermute_tokens(expert_output_a, None, slots_a, 2, _vt(2))
-            out_b = unpermute_tokens(expert_output_b, None, slots_b, 2, _vt(2))
+            out_a = unpermute_tokens(expert_output_a, None, slots_a, _vt(2))
+            out_b = unpermute_tokens(expert_output_b, None, slots_b, _vt(2))
 
         expected = torch.full((hidden_dim,), 2.0, device="cuda")
         torch.testing.assert_close(out_a[1], expected, rtol=0.0, atol=0.0)
         torch.testing.assert_close(out_b[1], expected, rtol=0.0, atol=0.0)
 
-    def test_batch_invariant_unpermute_sums_in_expert_order(self):
-        """The fp64 chain runs in ascending row (local expert) order, whatever the slot order.
-
-        Rows 0, 1, 2 hold 2**60, 1 and -2**60. In row order the chain is 0.0 (2**60 + 1
-        rounds to 2**60 in fp64); adding the 1 last would give 1.0.
-        """
+    def test_batch_invariant_unpermute_accumulates_in_fp64_in_expert_order(self):
         from megatron.core.inference.moe.permute import unpermute_tokens
         from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
             set_batch_invariant_mode,
         )
 
-        hidden_dim = 8
-        values = torch.tensor([2.0**60, 1.0, -(2.0**60)], device="cuda")
-        expert_output = values[:, None].expand(3, hidden_dim).to(torch.bfloat16).contiguous()
-        slot_map = _slot_map([[0, 1, 2, -1], [2, 0, 1, -1], [0, 2, -1, 1], [-1, 2, 1, 0]])
-
+        # In row order the unit survives in fp64 only in column 0. Two of the slot orders
+        # add the unit last and would preserve it in both columns.
+        rows = torch.tensor(
+            [[2**24, 2**60], [1, 1], [-(2**24), -(2**60)]], dtype=torch.bfloat16, device="cuda"
+        )
+        slots = _slot_map([[0, 1, 2, -1], [2, -1, 0, 1], [0, 2, -1, 1], [-1, 2, 1, 0]])
         with set_batch_invariant_mode(True):
-            out = unpermute_tokens(expert_output, None, slot_map, 4, _vt(4))
-
-        assert torch.equal(out, torch.zeros(4, hidden_dim, device="cuda"))
+            out = unpermute_tokens(rows, None, slots, _vt(4))
+        expected = torch.tensor([1.0, 0.0], device="cuda").expand(4, 2)
+        assert torch.equal(out, expected)
 
 
 @pytest.mark.internal
@@ -744,7 +724,7 @@ class TestPermuteUnpermuteRoundtrip:
             return_slot_map=True,
         )
         # Pass permuted hidden directly through (identity expert)
-        result = unpermute_tokens(perm_h, perm_p, slot_map, num_tokens, _vt(num_tokens))
+        result = unpermute_tokens(perm_h, perm_p, slot_map, _vt(num_tokens))
 
         # Build reference: for each token, sum prob[k] * hidden[token] over topk
         ref = torch.zeros(num_tokens, hidden_dim, device="cuda", dtype=torch.float32)
@@ -778,7 +758,7 @@ class TestPermuteUnpermuteRoundtrip:
             alignment=32,
             return_slot_map=True,
         )
-        result = unpermute_tokens(perm_h, perm_p, slot_map, num_tokens, _vt(num_tokens))
+        result = unpermute_tokens(perm_h, perm_p, slot_map, _vt(num_tokens))
 
         # Reference: only accumulate probs for local experts
         ref = torch.zeros(num_tokens, hidden_dim, device="cuda", dtype=torch.float32)

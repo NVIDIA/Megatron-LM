@@ -252,45 +252,6 @@ def test_training_unpermute_backward(monkeypatch):
 
 
 @needs_cuda
-def test_inference_unpermute_same_bits_at_every_ep(monkeypatch):
-    from megatron.core.inference.moe.permute import unpermute_tokens
-    from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
-        set_batch_invariant_mode,
-    )
-
-    experts, topk, hidden, tokens = 64, 6, 512, 80
-    idx, vals = _case(tokens, experts, topk, hidden, seed=4)
-    valid = torch.tensor([tokens - 3], dtype=torch.int32, device="cuda")
-    rows, inverse_map = _training_inputs(idx, vals)
-    train = _unpermute(rows.float(), inverse_map, experts, 2, monkeypatch, True)
-
-    def rank_out(ep, rank, leaves):
-        inv, (t, k) = _rank_inverse_map(idx, rank, experts // ep)
-        y = vals[t, k].to(torch.bfloat16).contiguous()
-        with set_batch_invariant_mode(True):
-            if leaves is None:  # flag off: the dense map doubles as a slot map, one per expert
-                return unpermute_tokens(y, None, inv, tokens, valid)
-            return unpermute_tokens(
-                y,
-                None,
-                None,
-                tokens,
-                valid,
-                batch_invariant_inverse_map=inv,
-                ep_invariant_leaves=leaves,
-            )
-
-    ref = rank_out(1, 0, eic.num_leaf_blocks(experts))
-    n = valid.item()
-    assert torch.equal(_bits(ref[:n]), _bits(train[:n]))  # engine == learner
-    for ep in (2, 4, 8):
-        parts = [rank_out(ep, r, eic.num_leaf_blocks(experts) // ep)[:n] for r in range(ep)]
-        assert torch.equal(_bits(_pairwise_tree_sum(parts)), _bits(ref[:n])), ep
-    # Flag off: unchanged (fp64 sum rounded to the fp32 rank partial).
-    assert rank_out(1, 0, None).dtype == torch.float32
-
-
-@needs_cuda
 def test_topk_layout_matches_dense_kernel():
     """vLLM's rows (one per top-k slot, slots in top-k order) give the dense kernel's rank
     partials bit for bit at every EP; slots on other ranks and padded tokens are ignored."""

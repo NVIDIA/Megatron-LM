@@ -85,7 +85,7 @@ class TestBatchInvariantUnpermuteLiveTokens:
         out = torch.full((num_tokens, hidden), 7.0, device="cuda", dtype=torch.float32)
         valid_t = torch.tensor([valid], device="cuda", dtype=torch.int32)
         with set_batch_invariant_mode(True):
-            unpermute_tokens(expert_out, None, slot_map, num_tokens, valid_t, out=out)
+            unpermute_tokens(expert_out, None, slot_map, valid_t, out=out)
         # Reference: fp64 sum in ascending row (= local expert) order, rounded once to fp32.
         ref = torch.zeros(valid, hidden, device="cuda", dtype=torch.float64)
         ordered = pos.sort(dim=1).values

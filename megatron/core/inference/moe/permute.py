@@ -18,7 +18,6 @@ from megatron.core.inference.quantization.mxfp8_quantize import (
     MXFP8_SCALE_COL_BLOCK,
     MXFP8_SCALE_ROW_BLOCK,
 )
-from megatron.core.transformer.moe.ep_invariant_combine import tree_combine_forward
 from megatron.core.utils import null_decorator
 
 from . import batch_invariant
@@ -56,6 +55,7 @@ def _count_local_tokens_kernel(
     routing_map_ptr,  # [max_tokens, topk] flattened expert assignments
     tokens_per_expert_ptr,  # [num_local_experts] output counters (zeroed by caller)
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
+    max_tokens,  # routing-map height
     topk,  # number of expert choices per token
     local_expert_start,  # first global expert index owned by this rank
     num_local_experts: tl.constexpr,  # number of experts on this rank
@@ -71,7 +71,7 @@ def _count_local_tokens_kernel(
     pairs are actually processed — required for CUDA graph compatibility.
     """
     pid = tl.program_id(0)
-    valid_tokens = tl.load(valid_tokens_ptr)
+    valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), max_tokens)
     valid_pairs = valid_tokens * topk
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < valid_pairs
@@ -86,6 +86,7 @@ def _count_local_tokens_kernel_persistent(
     routing_map_ptr,  # [max_tokens, topk] flattened expert assignments
     tokens_per_expert_ptr,  # [num_local_experts] output counters (zeroed by caller)
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
+    max_tokens,  # routing-map height
     topk,  # number of expert choices per token
     local_expert_start,  # first global expert index owned by this rank
     num_local_experts: tl.constexpr,  # number of experts on this rank
@@ -98,7 +99,7 @@ def _count_local_tokens_kernel_persistent(
     chunks, with total work determined device-side from valid_tokens.
     """
     pid = tl.program_id(0)
-    valid_tokens = tl.load(valid_tokens_ptr)
+    valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), max_tokens)
     valid_pairs = valid_tokens * topk
 
     total_blocks = tl.cdiv(valid_pairs, BLOCK_SIZE)
@@ -138,8 +139,7 @@ def compute_local_tokens_per_expert(
         pre_initialized_output_buffer: Optional contiguous int32 output buffer, already zeroed on
             the current stream. The caller must zero it before every invocation or graph replay.
     """
-    max_pairs = routing_map.numel()
-    topk = routing_map.shape[1]
+    max_tokens, topk = routing_map.shape
     if pre_initialized_output_buffer is None:
         tokens_per_expert = torch.zeros(
             num_local_experts, dtype=torch.int32, device=routing_map.device
@@ -159,6 +159,7 @@ def compute_local_tokens_per_expert(
             routing_map,
             tokens_per_expert,
             valid_tokens,
+            max_tokens,
             topk,
             local_expert_start,
             num_local_experts,
@@ -166,10 +167,11 @@ def compute_local_tokens_per_expert(
             BLOCK_SIZE=BLOCK,
         )
     else:
-        _count_local_tokens_kernel[(_ceil_div(max_pairs, BLOCK),)](
+        _count_local_tokens_kernel[(_ceil_div(routing_map.numel(), BLOCK),)](
             routing_map,
             tokens_per_expert,
             valid_tokens,
+            max_tokens,
             topk,
             local_expert_start,
             num_local_experts,
@@ -285,7 +287,7 @@ def _permute_tokens_kernel(
     counters_ptr,  # [num_local_experts] exclusive offsets, atomically incremented
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
     hidden_dim,  # hidden dimension
-    max_pairs,  # max_tokens * topk (fixed for CG)
+    max_tokens,  # input buffer height (fixed for CG)
     topk: tl.constexpr,  # number of expert choices per token
     local_expert_start,  # first global expert index on this rank
     num_local_experts: tl.constexpr,  # number of experts on this rank
@@ -303,11 +305,11 @@ def _permute_tokens_kernel(
     not local.
     """
     pid = tl.program_id(0)
-    valid_tokens = tl.load(valid_tokens_ptr)
+    valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), max_tokens)
     valid_pairs = valid_tokens * topk
     if pid >= valid_pairs:
         return
-    for pair in tl.range(pid, tl.minimum(valid_pairs, max_pairs), NUM_BLOCKS):
+    for pair in tl.range(pid, valid_pairs, NUM_BLOCKS):
         tok = pair // topk
         if tok < valid_tokens:
             k = pair % topk
@@ -476,7 +478,7 @@ def permute_tokens(
         exclusive_expert_offsets,
         valid_tokens,
         hidden_dim,
-        max_pairs,
+        max_tokens,
         topk,
         local_expert_start,
         num_local_experts,
@@ -512,6 +514,7 @@ def _unpermute_tokens_kernel(
     output_ptr,  # [max_tokens, hidden_dim] output buffer
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens
     hidden_dim,  # hidden dimension
+    num_tokens,  # slot-map height and output capacity
     n_col_tiles,  # cdiv(hidden_dim, BLOCK_H)
     topk: tl.constexpr,
     TOPK_POW2: tl.constexpr,  # next power of two >= topk
@@ -536,7 +539,7 @@ def _unpermute_tokens_kernel(
       contributions next to a large one. Rows are added in increasing local expert id:
       the permuted buffer is expert-grouped, so that is a token's rows in ascending order.
     """
-    valid_tokens = tl.load(valid_tokens_ptr)
+    valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), num_tokens)
     num_tiles = tl.cdiv(valid_tokens, BLOCK_T) * n_col_tiles
     for tile in tl.range(tl.program_id(0), num_tiles, NUM_PROGRAMS):
         toks = (tile // n_col_tiles) * BLOCK_T + tl.arange(0, BLOCK_T)
@@ -585,12 +588,9 @@ def _unpermute_tokens_kernel(
 def unpermute_tokens(
     expert_output: torch.Tensor,
     permuted_probs: Optional[torch.Tensor],
-    slot_map: Optional[torch.Tensor],
-    num_tokens: int,
+    slot_map: torch.Tensor,
     valid_tokens: torch.Tensor,
     out: Optional[torch.Tensor] = None,
-    batch_invariant_inverse_map: Optional[torch.Tensor] = None,
-    ep_invariant_leaves: Optional[int] = None,
 ) -> torch.Tensor:
     """Unpermute expert outputs back to original token order.
 
@@ -606,37 +606,14 @@ def unpermute_tokens(
             batch-invariant mode, which applies them before FC2.
         slot_map: [num_tokens, topk] int32 permuted row of each (token, slot), -1 when the
             slot's expert is not local (from ``permute_tokens(..., return_slot_map=True)``).
-            None with ``ep_invariant_leaves``, which reads the inverse map instead.
-        num_tokens: max token count (output buffer height); always fixed for CG.
         valid_tokens: scalar int32 CUDA tensor = number of valid input tokens.
-            Rows [0, valid_tokens) are written; rows beyond are never touched.
+            Writes up to the slot-map height and leaves rows past the live count untouched.
         out: optional pre-allocated [num_tokens, hidden_dim] fp32 output buffer.
             Pass a symmetric memory tensor to write directly into it, avoiding
             a separate copy before RSV. If None, a local buffer is allocated.
-        batch_invariant_inverse_map: [num_tokens, num_local_experts] permuted row of each
-            (token, local expert), -1 if none; required with ``ep_invariant_leaves``.
-        ep_invariant_leaves: batch-invariant mode only (``moe_ep_invariant_combine``):
-            sum each token over this rank's subtree of the EP-invariant combine tree,
-            which has this many leaves over the local experts (``ep_invariant_combine``),
-            to an fp32 rank partial. At EP 1 that is the final row; at larger EP the
-            reduce-scatter finishes the tree. The tree is keyed by expert id, so it reads
-            the inverse map rather than the slot map.
     """
     hidden_dim = expert_output.shape[1]
     batch_invariant_mode = batch_invariant.enabled()
-
-    if ep_invariant_leaves is not None:
-        assert batch_invariant_mode, "moe_ep_invariant_combine requires batch-invariant mode"
-        assert (
-            batch_invariant_inverse_map is not None
-        ), "moe_ep_invariant_combine requires the inverse map"
-        return tree_combine_forward(
-            expert_output,
-            batch_invariant_inverse_map,
-            ep_invariant_leaves,
-            valid_tokens=valid_tokens,
-            out=out,
-        )
 
     if batch_invariant_mode:
         assert permuted_probs is None, "batch-invariant mode applies the probs before FC2"
@@ -644,11 +621,8 @@ def unpermute_tokens(
         assert (
             permuted_probs is not None and permuted_probs.dtype == torch.float32
         ), "permuted_probs must be fp32"
-    assert (
-        slot_map is not None and slot_map.dim() == 2 and slot_map.shape[0] == num_tokens
-    ), "unpermute_tokens needs the [num_tokens, topk] slot map from the permute"
     assert slot_map.is_contiguous() and slot_map.dtype == torch.int32
-    topk = slot_map.shape[1]
+    num_tokens, topk = slot_map.shape
     if out is None:
         out = torch.empty(num_tokens, hidden_dim, dtype=torch.float32, device=expert_output.device)
     token_tile = _BI_TOKEN_TILE if batch_invariant_mode else _TOKEN_TILE
@@ -664,6 +638,7 @@ def unpermute_tokens(
         out,
         valid_tokens,
         hidden_dim,
+        num_tokens,
         n_col_tiles,
         topk=topk,
         TOPK_POW2=triton.next_power_of_2(topk),
@@ -690,7 +665,7 @@ def _permute_quantize_mxfp8_kernel(
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
     K,
     n_col_blocks,
-    max_pairs,  # max_tokens * topk (fixed for CG)
+    max_tokens,  # input buffer height (fixed for CG)
     topk: tl.constexpr,
     local_expert_start,
     num_local_experts: tl.constexpr,
@@ -709,12 +684,12 @@ def _permute_quantize_mxfp8_kernel(
     recorded as in _permute_tokens_kernel.
     """
     pid = tl.program_id(0)
-    valid_tokens = tl.load(valid_tokens_ptr)
+    valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), max_tokens)
     valid_pairs = valid_tokens * topk
     if pid >= valid_pairs:
         return
 
-    for pair in tl.range(pid, tl.minimum(valid_pairs, max_pairs), NUM_BLOCKS):
+    for pair in tl.range(pid, valid_pairs, NUM_BLOCKS):
         tok = pair // topk
         if tok < valid_tokens:
             k = pair % topk
@@ -890,7 +865,7 @@ def permute_and_quantize_mxfp8(
         valid_tokens,
         K,
         n_col_blocks,
-        max_pairs,
+        max_tokens,
         topk,
         local_expert_start,
         num_local_experts,
