@@ -88,8 +88,6 @@ class BridgeHybridModelConfig(ModelConfigOverrideMixin, HybridModelConfig, Model
     """Scale factor for llama3 RoPE when enabled."""
     output_vocab_size: int | None = None
     """Logical output width; None preserves the input width and existing padding behavior."""
-    embedding_padding_idx: int | None = None
-    """Input token whose embedding lookup contributes no weight gradient."""
 
     hf_model_text_only: bool = False
     """Whether the source HF checkpoint was projected to its language model."""

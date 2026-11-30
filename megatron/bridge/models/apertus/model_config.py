@@ -37,6 +37,9 @@ def apertus_hybrid_stack_spec() -> ModuleSpec:
 class ApertusModelConfig(BridgeHybridModelConfig):
     """Apertus config with one attention/MLP pair per HF decoder block."""
 
+    pad_token_id: int | None = 3
+    """HF export metadata; sequence padding follows the standard Megatron data path."""
+
     def finalize(self) -> None:
         """Validate the dense pattern and derive equal pipeline segments when omitted."""
         pattern = self.hybrid_layer_pattern or ""

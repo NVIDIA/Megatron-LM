@@ -183,33 +183,6 @@ class TestTensorParallelLayers:
         )
         assert module.weight.grad_added_to_main_grad
 
-    @pytest.mark.parametrize("deterministic,fused", [(True, False), (False, False), (False, True)])
-    def test_embedding_padding_lookup_gradient_replays(self, deterministic, fused):
-        """Padding lookup gradients stay zero in every embedding backward path."""
-        seeded()
-        config = _config(deterministic_mode=deterministic, gradient_accumulation_fusion=fused)
-        module = VocabParallelEmbedding(
-            32, 16, init_method=init_method_normal(0.02), config=config, padding_idx=3
-        ).cuda()
-        # Imported padding values are meaningful outputs even though lookup grads are zero.
-        with torch.no_grad():
-            module.weight[3].fill_(0.25)
-        if fused:
-            module.weight.main_grad = torch.zeros_like(module.weight, dtype=torch.float32)
-            module.weight.grad_added_to_main_grad = False
-        ids = torch.tensor([[3, 1, 3, 7, 1, 3]], device="cuda")
-        with deterministic_algorithms(deterministic):
-            assert_module_replays_bit_exact(module, (ids,), replays=3)
-        module.zero_grad()
-        if fused:
-            module.weight.main_grad.zero_()
-        output = module(ids)
-        torch.testing.assert_close(output[0, 0], module.weight[3])
-        output.sum().backward()
-        gradient = module.weight.main_grad if fused else module.weight.grad
-        assert torch.count_nonzero(gradient[3]) == 0
-        assert torch.count_nonzero(gradient[1]) == 16
-
     def test_accumulate_embedding_wgrad_replays(self):
         seeded()
         ids = torch.randint(0, 64, (1, 4096), device="cuda") * 100

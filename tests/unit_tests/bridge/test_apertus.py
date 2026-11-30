@@ -2,6 +2,7 @@
 """Apertus conversion, stateful activation and text-only checkpoint coverage."""
 
 import os
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -17,7 +18,6 @@ from megatron.bridge.models.apertus.model_config import ApertusModelConfig
 from megatron.bridge.models.apertus.modeling.mlp import ApertusMLP
 from megatron.bridge.models.apertus.modeling.xielu import XIELU, xielu
 from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
-from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -33,7 +33,7 @@ def _hf_config(**kwargs):
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
-        vocab_size=37,
+        vocab_size=40,
         max_position_embeddings=65536,
         dtype="float32",
     )
@@ -41,12 +41,12 @@ def _hf_config(**kwargs):
     return ApertusConfig(**values)
 
 
-def _save_tokenizer(path):
+def _save_tokenizer(path, vocab_size=40):
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from transformers import PreTrainedTokenizerFast
 
-    tokenizer = Tokenizer(WordLevel({str(i): i for i in range(37)}, unk_token="0"))
+    tokenizer = Tokenizer(WordLevel({str(i): i for i in range(vocab_size)}, unk_token="0"))
     PreTrainedTokenizerFast(
         tokenizer_object=tokenizer, unk_token="0", bos_token="1", eos_token="2", pad_token="3"
     ).save_pretrained(path)
@@ -136,13 +136,11 @@ def test_xielu_meta_materialization():
 @pytest.mark.skipif(
     int(os.environ.get("WORLD_SIZE", "1")) < 2, reason="Requires a multi-rank launch"
 )
-def test_xielu_tp_gradient_sum_and_padded_loss(tmp_path):
+def test_xielu_tp_gradient_sum_and_checkpoint(tmp_path):
     from megatron.core import dist_checkpointing
     from megatron.core.distributed.finalize_model_grads import (
         _allreduce_non_tensor_model_parallel_grads,
     )
-    from megatron.core.ops.loss.cross_entropy import vocab_parallel_cross_entropy
-    from megatron.core.process_groups_config import ProcessGroupCollection
 
     if not torch.distributed.is_initialized():
         torch.distributed.init_process_group(backend="gloo")
@@ -165,46 +163,6 @@ def test_xielu_tp_gradient_sum_and_padded_loss(tmp_path):
             torch.testing.assert_close(
                 parameter.grad, dict(reference.named_parameters())[name].grad
             )
-
-        model = HybridModel.__new__(HybridModel)
-        torch.nn.Module.__init__(model)
-        model.config = SimpleNamespace(use_mup=False)
-        model.pg_collection = ProcessGroupCollection(tp=group)
-        model.output_vocab_size = 4 * size
-        model.unpadded_output_vocab_size = 4 * size - 1
-        full = torch.linspace(-2, 2, 8 * size).reshape(2, 4 * size)
-        shard = full.chunk(size, dim=-1)[rank].clone().requires_grad_()
-        labels = torch.tensor([0, 4 * size - 2])
-        loss = vocab_parallel_cross_entropy(model._scale_logits(shard), labels, tp_group=group)
-        expected = torch.nn.functional.cross_entropy(full[:, :-1], labels, reduction="none")
-        torch.testing.assert_close(loss, expected)
-        loss.sum().backward()
-        if rank == size - 1:
-            assert torch.count_nonzero(shard.grad[:, -1]) == 0
-
-        from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
-
-        pad = 4 * size - 1
-        embedding = VocabParallelEmbedding(
-            4 * size,
-            8,
-            init_method=torch.nn.init.normal_,
-            config=config,
-            tp_group=group,
-            padding_idx=pad,
-        )
-        weights = torch.arange(32 * size, dtype=torch.float32).reshape(4 * size, 8) / 100
-        with torch.no_grad():
-            embedding.weight.copy_(weights.chunk(size)[rank])
-        weights.requires_grad_()
-        ids = torch.tensor([[pad, 0, pad, 4 * size - 2]])
-        actual = embedding(ids)
-        expected = torch.nn.functional.embedding(ids, weights, padding_idx=pad)
-        torch.testing.assert_close(actual, expected)
-        # A shared head may still update the padding row through a different use of the weight.
-        (actual.sum() + embedding.weight.sum()).backward()
-        (expected.sum() + weights.sum()).backward()
-        torch.testing.assert_close(embedding.weight.grad, weights.grad.chunk(size)[rank])
 
         dp_groups = [torch.distributed.new_group([r], backend="gloo") for r in range(size)]
         dp_group = dp_groups[rank]
@@ -281,8 +239,9 @@ def test_mlp_stateful_activation_recompute_and_gradients():
     assert "activation_func.beta" in mlp.state_dict()
 
 
-def test_config_round_trip_and_hybrid_mapping():
-    bridge = AutoBridge.from_hf_config(_hf_config())
+@pytest.mark.parametrize("pad_token_id", [None, 3, 7])
+def test_config_round_trip_and_hybrid_mapping(pad_token_id):
+    bridge = AutoBridge.from_hf_config(_hf_config(pad_token_id=pad_token_id))
     config = bridge.get_model_config()
     config.finalize()
     restored = ApertusModelConfig.from_dict(config.as_dict())
@@ -291,7 +250,8 @@ def test_config_round_trip_and_hybrid_mapping():
     exported = ApertusBridge.megatron_to_hf_config(restored)
     assert exported["num_hidden_layers"] == 2
     assert exported["hidden_act"] == "xielu"
-    assert exported["vocab_size"] == 37
+    assert exported["vocab_size"] == 40
+    assert exported["pad_token_id"] == pad_token_id
     assert exported["rope_scaling"]["rope_type"] == "llama3"
     registry = bridge._model_bridge.mapping_registry()
     assert (
@@ -348,7 +308,9 @@ def _check_megatron_round_trip(bridge, source, destination, backend):
     source.set_attn_implementation("eager")
     ids = torch.tensor([[1, 36, 4, 3]], device="cuda")
     positions = torch.arange(ids.shape[1], device="cuda").unsqueeze(0)
-    labels = torch.tensor([[2, 3, 4, 5]], device="cuda")
+    labels = torch.tensor([[2, 6, 4, 0]], device="cuda")
+    # Trailing sequence padding contributes no training loss.
+    loss_mask = torch.tensor([[1, 1, 1, 0]], device="cuda")
     reference = source(ids).logits
     actual = model(ids, positions, None, runtime_gather_output=True)
     width = reference.shape[-1]
@@ -356,16 +318,32 @@ def _check_megatron_round_trip(bridge, source, destination, backend):
     torch.testing.assert_close(
         actual[..., :width], reference, rtol=2e-2 if bf16 else 2e-4, atol=2e-3 if bf16 else 2e-5
     )
-    assert torch.isneginf(actual[..., width:]).all()
+    assert actual.shape == reference.shape
     expected_loss = torch.nn.functional.cross_entropy(
-        reference.float().flatten(0, 1), labels.flatten()
-    )
-    loss = model(ids, positions, None, labels=labels).mean()
+        reference.float().flatten(0, 1), labels.flatten(), reduction="none"
+    ).reshape_as(labels)
+    expected_loss = (expected_loss * loss_mask).sum() / loss_mask.sum()
+    loss = (model(ids, positions, None, labels=labels) * loss_mask).sum() / loss_mask.sum()
     torch.testing.assert_close(
         loss, expected_loss, rtol=2e-3 if bf16 else 2e-5, atol=2e-4 if bf16 else 2e-6
     )
     loss.backward()
     expected_loss.backward()
+    if bf16:
+        # Small scalar gradients can cancel across tokens. Check both BF16 paths
+        # against FP32 with identical quantized weights, keeping the same error bounds.
+        fp32_source = deepcopy(source).float()
+        fp32_source.zero_grad()
+        fp32_logits = fp32_source(ids).logits
+        fp32_loss = torch.nn.functional.cross_entropy(
+            fp32_logits.flatten(0, 1), labels.flatten(), reduction="none"
+        ).reshape_as(labels)
+        ((fp32_loss * loss_mask).sum() / loss_mask.sum()).backward()
+        scalar_gradients = {
+            name: parameter.grad.cpu()
+            for name, parameter in fp32_source.named_parameters()
+            if parameter.numel() == 1
+        }
 
     # Reuse the conversion transforms to compare every parameter gradient in HF layout.
     saved = [(parameter, parameter.data) for parameter in model.parameters()]
@@ -382,6 +360,11 @@ def _check_megatron_round_trip(bridge, source, destination, backend):
         if bf16:
             # Fused TE and HF RMSNorm round at different points in BF16. Check the whole
             # gradient and its largest error without magnifying near-zero entries.
+            if parameter.numel() == 1:
+                fp32_grad = scalar_gradients[name]
+                hf_error = (expected_grad.float() - fp32_grad).abs().max()
+                assert hf_error <= 0.02 * fp32_grad.abs().max() + 2e-5, name
+                expected_grad = fp32_grad
             difference = gradients[name].float() - expected_grad.float()
             relative_l2 = difference.norm() / expected_grad.float().norm().clamp_min(1e-7)
             relative_max = difference.abs().max() / expected_grad.float().abs().max().clamp_min(
@@ -402,10 +385,6 @@ def _check_megatron_round_trip(bridge, source, destination, backend):
                 msg=lambda error: f"{name}: {error}",
             )
     assert torch.count_nonzero(model.embedding.word_embeddings.weight.grad[3]) == 0
-    assert (
-        torch.count_nonzero(model.embedding.word_embeddings.weight.grad[config.vocab_size :]) == 0
-    )
-    assert torch.count_nonzero(model.output_layer.weight.grad[width:]) == 0
 
     # Exercise strict Bridge export and load using a freshly generated native HF config.
     bridge.save_hf_pretrained(models, destination, show_progress=False, strict=True)
@@ -468,23 +447,6 @@ def test_apertus_megatron_weight_round_trip(
     )
 
 
-def test_padded_logits_preserve_loss_and_zero_padding_gradients():
-    model = HybridModel.__new__(HybridModel)
-    torch.nn.Module.__init__(model)
-    model.config = SimpleNamespace(use_mup=False)
-    model.output_vocab_size = 8
-    model.unpadded_output_vocab_size = 5
-    logits = torch.randn(3, 8, requires_grad=True)
-    masked = model._scale_logits(logits)
-    labels = torch.tensor([0, 2, 4])
-    expected = torch.nn.functional.cross_entropy(logits[:, :5], labels)
-    actual = torch.nn.functional.cross_entropy(masked, labels)
-    torch.testing.assert_close(actual, expected)
-    actual.backward()
-    assert torch.count_nonzero(logits.grad[:, 5:]) == 0
-    assert torch.isneginf(masked[:, 5:]).all()
-
-
 @pytest.mark.parametrize(
     "dtype,backend",
     [
@@ -507,7 +469,7 @@ def test_apertus15_text_projection_native_export(
             for k, v in _hf_config().to_dict().items()
             if k not in ("model_type", "architectures")
         },
-        output_vocab_size=23,
+        output_vocab_size=24,
     )
     text_config.dtype = dtype
     source = Apertus1p5TextForCausalLM(text_config).to(dtype=dtype).eval()
@@ -545,7 +507,7 @@ def test_apertus15_text_projection_native_export(
     config = bridge.get_model_config()
     config.finalize()
     assert config.hf_model_text_only
-    assert config.vocab_size == 37 and config.output_vocab_size == 23
+    assert config.vocab_size == 40 and config.output_vocab_size == 24
     view = bridge.hf_pretrained.state
     assert set(view) == set(source.state_dict())
     for name, tensor in source.state_dict().items():
@@ -567,3 +529,63 @@ def test_apertus15_text_projection_native_export(
     source.cpu().set_attn_implementation("eager")
     reloaded.set_attn_implementation("eager")
     torch.testing.assert_close(source(ids).logits, reloaded(ids).logits, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("family", ["apertus", "apertus1p5"])
+def test_unaligned_vocab_conversion_and_standard_loss(gpu_checkpoint_dir, family):
+    """Conversion pads both matrices; Core loss includes ordinary alignment rows."""
+    if family == "apertus1p5":
+        pytest.importorskip("transformers.models.apertus1p5")
+        from transformers import Apertus1p5TextConfig, Apertus1p5TextForCausalLM
+
+        hf_config = Apertus1p5TextConfig(
+            **{
+                k: v
+                for k, v in _hf_config(vocab_size=37).to_dict().items()
+                if k not in ("model_type", "architectures")
+            },
+            output_vocab_size=23,
+        )
+        source = Apertus1p5TextForCausalLM(hf_config).eval()
+        output_width = 23
+    else:
+        source = ApertusForCausalLM(_hf_config(vocab_size=37)).eval()
+        output_width = 37
+    path = gpu_checkpoint_dir
+    if torch.distributed.get_rank() == 0:
+        source.save_pretrained(path)
+        _save_tokenizer(path, vocab_size=37)
+    torch.distributed.barrier()
+    bridge = AutoBridge.from_hf_pretrained(path)
+    config = bridge.get_model_config()
+    config.init_model_with_meta_device = False
+    config.use_cpu_initialization = False
+    config.make_vocab_size_divisible_by = 8
+    config.attention_backend = AttnBackend.local
+    config.gradient_accumulation_fusion = False
+    models = bridge.get_model(
+        config, wrap_with_ddp=False, mixed_precision_wrapper=None, device="cuda"
+    )
+    model = models[0].eval()
+    assert model.embedding.word_embeddings.weight.shape[0] == 40
+    assert model.output_layer.weight.shape[0] == (24 if family == "apertus1p5" else 40)
+    assert torch.count_nonzero(model.embedding.word_embeddings.weight[37:]) == 0
+    assert torch.count_nonzero(model.output_layer.weight[output_width:]) == 0
+    exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+    assert set(exported) == set(source.state_dict())
+    for name, value in source.state_dict().items():
+        torch.testing.assert_close(exported[name], value, rtol=0, atol=0, msg=name)
+    from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
+
+    model_parallel_cuda_manual_seed(123)
+    ids = torch.tensor([[1, 36, 4, 5]], device="cuda")
+    positions = torch.arange(ids.shape[1], device="cuda").unsqueeze(0)
+    labels = torch.tensor([[2, 6, 4, 5]], device="cuda")
+    logits = model(ids, positions, None, runtime_gather_output=True)
+    assert torch.isfinite(logits).all()
+    expected = torch.nn.functional.cross_entropy(logits.float().flatten(0, 1), labels.flatten())
+    loss = model(ids, positions, None, labels=labels).mean()
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    assert torch.count_nonzero(model.embedding.word_embeddings.weight.grad[37:]) == 0
+    assert torch.count_nonzero(model.output_layer.weight.grad[output_width:]) > 0

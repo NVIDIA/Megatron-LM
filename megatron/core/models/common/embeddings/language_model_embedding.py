@@ -26,7 +26,6 @@ class LanguageModelEmbedding(MegatronModule):
         scatter_to_sequence_parallel (bool): Set to False to disable scatter of embedding
             across sequence parallel region. Defaults to True.
         pg_collection (ProcessGroupCollection, optional): Process groups used by the embedding.
-        padding_idx (int, optional): Input token whose lookup contributes no embedding gradient.
     """
 
     def __init__(
@@ -39,7 +38,6 @@ class LanguageModelEmbedding(MegatronModule):
         scatter_to_sequence_parallel: bool = True,
         tp_group: Optional[torch.distributed.ProcessGroup] = None,
         pg_collection: Optional[ProcessGroupCollection] = None,
-        padding_idx: int | None = None,
     ):
         super().__init__(config=config)
 
@@ -66,7 +64,6 @@ class LanguageModelEmbedding(MegatronModule):
             config=self.config,
             tp_group=self.tp_group,
             pg_collection=pg_collection,
-            padding_idx=padding_idx,
         )
         # Distinguish the input table from an untied output layer. The optimizer uses this
         # marker for input-embedding-specific post-update transforms.

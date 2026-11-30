@@ -66,7 +66,7 @@ class ApertusBridge(MegatronModelBridge):
             rope_scaling_factor=rope.get("factor", 8.0),
             output_vocab_size=getattr(hf_config, "output_vocab_size", None) or hf_config.vocab_size,
             should_pad_vocab=True,
-            embedding_padding_idx=hf_config.pad_token_id,
+            pad_token_id=hf_config.pad_token_id,
         )
         return kwargs
 
@@ -75,7 +75,7 @@ class ApertusBridge(MegatronModelBridge):
         """Restore HF block coordinates and the source head width."""
         result = super().megatron_to_hf_config(model_config)
         result["num_hidden_layers"] = model_config.num_layers // 2
-        result["pad_token_id"] = model_config.embedding_padding_idx
+        result["pad_token_id"] = model_config.pad_token_id
         result["rope_scaling"] = (
             {"rope_type": "llama3", "factor": model_config.rope_scaling_factor, **cls._LLAMA3_SHAPE}
             if model_config.rope_scaling

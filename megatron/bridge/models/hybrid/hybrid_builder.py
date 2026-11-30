@@ -181,9 +181,6 @@ class BridgeHybridModelBuilder(HybridModelBuilder):
         assert (
             model_config.vocab_size is not None
         ), "vocab_size must be configured before calling build_model()"
-        padding_idx = model_config.embedding_padding_idx
-        if padding_idx is not None and not 0 <= padding_idx < model_config.vocab_size:
-            raise ValueError("embedding_padding_idx must be within the logical input vocabulary.")
         if model_config.should_pad_vocab:
             padded_vocab_size = calculate_padded_vocab_size(
                 model_config.vocab_size,
@@ -222,8 +219,6 @@ class BridgeHybridModelBuilder(HybridModelBuilder):
             ),
             vocab_size=padded_vocab_size,
             output_vocab_size=output_vocab_size,
-            unpadded_output_vocab_size=model_config.output_vocab_size,
-            embedding_padding_idx=model_config.embedding_padding_idx,
             max_sequence_length=model_config.seq_length,
             hybrid_layer_pattern=model_config.hybrid_layer_pattern,
             fp16_lm_cross_entropy=model_config.fp16_lm_cross_entropy,

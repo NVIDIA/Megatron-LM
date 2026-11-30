@@ -151,9 +151,11 @@ the vision or audio tokenizers. It exports a native `Apertus1p5TextForCausalLM`
 checkpoint. Full multimodal training and media generation are outside this path.
 Input embeddings retain every source row, including token IDs above the pruned
 output vocabulary. The builder pads input and output matrices independently;
-output padding is excluded from logits and removed during HF export. The source
-padding token retains its embedding value but contributes no lookup gradient,
-matching HF even when the input and output weights are shared.
+HF export removes the alignment rows. Training uses the standard Megatron
+vocabulary-parallel loss over the padded output width and normal dataset padding
+masks. HF numerical comparisons use aligned vocabulary widths and masked trailing
+sequence padding. Unlike HF, an unmasked PAD-token lookup can update its embedding
+row; the HF padding token ID is retained only as export metadata.
 
 Layer counts and custom `|` pipeline boundaries use Hybrid positions. Equal
 pipeline partitions are derived when boundaries are omitted. VPP is not supported
