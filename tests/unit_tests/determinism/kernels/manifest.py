@@ -537,8 +537,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="moe_shared_experts",
         sources=("megatron/core/transformer/moe/shared_experts.py",),
+        tests=(K + "test_moe_kernels.py",),
         kind="te-wrapper",
-        exempt_reason="Composes TE linears and the registered activation fusions; no kernel of its own.",
+        notes="FusedSharedExpertMLP's grouped TE ops replay on the unfused scaled-GLU route and on "
+        "TE's fused grouped MLP (test_fused_shared_expert_replays, Blackwell). The dense "
+        "SharedExpertMLP composes TE linears and the registered activation fusions.",
     ),
     KernelEntry(
         name="moe_paged_stash",
