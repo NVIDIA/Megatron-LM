@@ -1,5 +1,4 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Portions adapted from NVIDIA-NeMo/RL under Apache-2.0.
 from __future__ import annotations
 
 import functools
