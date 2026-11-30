@@ -19,7 +19,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard_context,
     fully_shard_optimizer,
 )
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     FsdpParameterGroup,
 )
@@ -87,15 +86,17 @@ def test_staging_preserves_bf16_gradients_and_updates(
     expected_parameters = {parameter.unsharded for parameter in staged._trainable_fsdp_parameters()}
     copied_parameters = set()
     copy_streams = set()
-    stage_gradient = FsdpModule._stage_gradient
+    copy_gradient = FsdpParameterGroup.copy_gradient_to_partial_buffer
     reduce_gradients = FsdpParameterGroup.reduce_inner_gradients
 
-    def observe_stage(module, parameter):
-        if module is staged:
+    def observe_copy(group, index, partial_grad):
+        is_staged = any(group is candidate for candidate in staged.parameter_groups)
+        parameter = group.fsdp_parameters[index].unsharded
+        if is_staged:
             assert parameter.grad is not None
             assert parameter.grad.dtype == torch.bfloat16
-        stage_gradient(module, parameter)
-        if module is staged:
+        copy_gradient(group, index, partial_grad)
+        if is_staged:
             assert parameter.grad is None
             copied_parameters.add(parameter)
             copy_streams.add(torch.cuda.current_stream().cuda_stream)
@@ -108,7 +109,7 @@ def test_staging_preserves_bf16_gradients_and_updates(
             copied_parameters.clear()
         return reduce_gradients(group, partial_grad, **kwargs)
 
-    monkeypatch.setattr(FsdpModule, "_stage_gradient", observe_stage)
+    monkeypatch.setattr(FsdpParameterGroup, "copy_gradient_to_partial_buffer", observe_copy)
     monkeypatch.setattr(FsdpParameterGroup, "reduce_inner_gradients", observe_reduce)
     optimizers = [
         torch.optim.SGD(model.parameters(), lr=0.03, momentum=0.9) for model in (original, staged)
@@ -135,7 +136,6 @@ def test_staging_preserves_bf16_gradients_and_updates(
                 assert reference.grad is not None and actual.grad is not None
                 assert actual.grad.dtype == torch.bfloat16
                 torch.testing.assert_close(reference.grad, actual.grad, rtol=0, atol=0)
-            assert not staged._gradient_staging
             assert not copied_parameters
         for optimizer in optimizers:
             optimizer.step()
@@ -185,8 +185,7 @@ def test_explicit_callback_count_retains_module_end_packing(distributed_setup, m
     def forbid_early_staging(*args):
         raise AssertionError("Explicit callback counts must retain module-end packing.")
 
-    monkeypatch.setattr(FsdpModule, "_stage_gradient", forbid_early_staging)
+    monkeypatch.setattr(FsdpParameterGroup, "stage_gradient", forbid_early_staging)
     model(torch.randn(4, 8, device=setup.device, dtype=torch.bfloat16)).float().sum().backward()
     model.context.finish_grad_sync()
     assert all(parameter.grad is not None for parameter in model.parameters())
-    assert not model._gradient_staging
