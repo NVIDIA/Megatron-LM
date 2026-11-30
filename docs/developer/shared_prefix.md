@@ -59,6 +59,10 @@ The producer is the code that builds the pack.
 - A head row is stored once, so a loss term on it counts once, not once per sequence that
   reads it. Mask the head rows out of the loss or weight them. A training forward with MTP
   requires `loss_mask` for this reason. The mask is 0 on every target of a head row.
+- With `global_aux_loss`, give every rank of a step a shared-prefix pack, or give every rank
+  a padding mask. This loss reduces over the data-parallel ranks. A flat pack without a
+  padding mask takes its rows times the ranks as the token count. A shared-prefix pack
+  takes the tokens of the ranks.
 
 ## The plan
 
@@ -82,6 +86,7 @@ fields. An inconsistent pack raises `ValueError`. The plan is cached on the pack
 | RoPE | The positions of a segment start at its `seq_prefix_len`. `apply_rotary_pos_emb` takes them as `start_positions`, unfused or fused. The fused path needs Transformer Engine 2.10 or later. |
 | Context parallelism | Segments are sharded as sequences are, in the zigzag layout. Attention runs head-parallel. An all-to-all gives each rank every token for its share of the heads. The gathered call runs. A second all-to-all returns the output. |
 | MTP | It runs on the pack as on any pack: inputs and labels roll inside each segment. `check_shared_prefix_mtp` checks the halo and the model settings in `GPTModel`, `HybridModel` and `MultiTokenPredictionLayer`. |
+| MoE router | Routing is per row and does not change. Every statistic that sums over tokens weights a row by the number of segments that read it. These are the load-balancing losses, the z-loss, the token counts of the expert bias, and their logged values. A pad row weighs 0. A flat pack counts its pad rows unless the caller passes a padding mask. |
 
 ## What is refused
 
@@ -96,7 +101,7 @@ does not fit raises `ValueError`.
 | Mamba | Every shared-prefix batch. |
 | Gated delta product | Every shared-prefix batch. |
 | Whole model | A halo below the MTP depth plus one. Hidden dropout in the model config or in a layer of the stack. MTP hidden-state mixing (`mtp_hsm`). `batch_invariant_mode`. A CUDA graph capture or warm-up pass that holds a shared-prefix pack. An inference context. An MTP loss with gradients and without `loss_mask`. |
-| MoE router | Every shared-prefix batch. |
+| MoE router | Sinkhorn and quantile-balancing routing. `moe_expert_capacity_factor`. `moe_expert_rank_capacity_factor`. `moe_input_jitter_eps`. `moe_router_force_load_balancing`. `moe_router_force_biased`. `mlp_chunks_for_training` above 1. `tokens_per_sample` on the pack. The contiguous context-parallel layout above context-parallel size 1. A CUDA graph capture or warm-up pass. |
 | Consumers that do not handle the fields | `GatedDeltaNet`, `GatedDeltaNet2` and `KimiDeltaAttention`. Multi-latent attention and `AbsorbedMLASelfAttention`. `DSAttention` and the packed DSv4 and CSA attention. A custom hybrid layer that does not set `supports_shared_prefix`. A transformer layer under Transformer Engine CUDA graphs, at every replay. An MoE layer with partial CUDA graphs (`moe_router`, `moe_preprocess`). The LLaVA truncation of a pack. |
 
 ## Limits
@@ -114,4 +119,4 @@ does not fit raises `ValueError`.
 - A shared-prefix pack and its flat pack sum in a different order. Their results agree to
   rounding, not bit for bit.
 - No test runs a model with pipeline parallelism above 1, dynamic context parallelism
-  (`local_cp_size`) or fine-grained activation offloading.
+  (`local_cp_size`), fine-grained activation offloading or the HybridEP dispatcher.
