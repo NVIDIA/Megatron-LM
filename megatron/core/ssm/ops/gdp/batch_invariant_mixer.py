@@ -2,7 +2,7 @@
 
 """Canonical GDP mixer integration shared by training and serving."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -193,6 +193,18 @@ class GDPPackedTrainingPlan:
     valid: torch.Tensor | None
     restore: torch.Tensor | None
     source_values: torch.Tensor
+
+    def bind_graph_input(self, params):
+        """Carry the recorded layout through ArgMetadata and onto capture-owned offsets."""
+        source = get_cu_seqlens(params)
+        # The graph manager first maps tensors to metadata, then to static buffers.
+        # Bucket indices and the replay guard's offset snapshot are immutable and
+        # can be shared by every layer capturing this layout.
+        params._gdp_packed_plan = (
+            replace(self, source=source, version=source._version)
+            if isinstance(source, torch.Tensor)
+            else self
+        )
 
 
 def _packed_plan(params, total):

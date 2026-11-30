@@ -234,6 +234,45 @@ def test_packed_training_and_serving(canonical_mixer):
         exact(decoded, separate_next)
 
 
+def test_packed_training_local_graph(canonical_mixer, monkeypatch):
+    from dataclasses import replace
+
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from megatron.core.ssm.ops.gdp import batch_invariant as gdp
+    from megatron.core.tensor_parallel.random import initialize_rng_tracker
+    from megatron.core.transformer.cuda_graphs import (
+        CudaGraphManager,
+        create_cudagraphs,
+        delete_cuda_graphs,
+    )
+
+    # Exercise block checkpointing inside both the forward and backward graphs.
+    monkeypatch.setattr(gdp, "_BOUNDARY_TAPE_BYTES", 1)
+    mixer = canonical_mixer.train().requires_grad_(False)
+    initialize_rng_tracker(use_te_rng_tracker=True, force_reset=True)
+    model_parallel_cuda_manual_seed(123)
+    config = replace(mixer.config, cuda_graph_impl="local", inference_cuda_graph_scope=None)
+    CudaGraphManager(config, base_module=mixer, function_name="forward", num_warmup_steps=0)
+    cu = torch.tensor([0, 5, 74], device="cuda", dtype=torch.int32)
+    params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, max_seqlen_q=69)
+    x = torch.randn(74, 1, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn_like(x)
+    try:
+        mixer(x, packed_seq_params=params)[0].backward(dy)
+        create_cudagraphs()
+        replay_x = torch.randn_like(x, requires_grad=True)
+        # Equal offsets in a different input buffer, as in the next microbatch.
+        replay_params = replace(params, cu_seqlens_q=cu.clone())
+        expected = mixer.forward(replay_x, packed_seq_params=replay_params, eager=True)[0]
+        (expected_grad,) = torch.autograd.grad(expected, replay_x, dy)
+        actual = mixer(replay_x, packed_seq_params=replay_params)[0]
+        actual.backward(dy)
+        exact(actual, expected)
+        exact(replay_x.grad, expected_grad)
+    finally:
+        delete_cuda_graphs()
+
+
 def build_hybrid(canonical_mixer, pattern):
     from dataclasses import replace
 

@@ -53,9 +53,8 @@ class PackedSeqParams:
         cu_seqlens_q_padded[-1] == max_seqlen then this additional sequence index will not be
         included.
         """
-        # Derived GDP indices belong to this batch object, not its serialized
-        # dataclass fields. CUDA graph tree mapping must rebuild them for its
-        # own offset buffers rather than copying a plan from another batch.
+        # Ordinary copies start with a fresh plan. Local graph capture explicitly
+        # binds the recorded fixed layout to its own offset buffer.
         self._gdp_packed_plan: "GDPPackedTrainingPlan | None" = None
         if self.local_cp_size is not None:
             resolve_cp_group(None, self)

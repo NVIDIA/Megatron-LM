@@ -402,9 +402,11 @@ def alloc_tensor_from_graph_mempool(meta: ArgMetadata):
     return out
 
 
-def tree_map(func, tree):
-    """
-    Wrapper around pytorch's tree_map, but also recurses into dataclasses.
+def tree_map(func, tree, *, keep_packed_layout=False):
+    """Map tensor leaves and dataclass fields.
+
+    Set keep_packed_layout only when recording inputs and resolving those recorded
+    inputs to capture buffers. Other mappings may change the sequence boundaries.
     """
 
     def wrapper(arg):
@@ -424,6 +426,11 @@ def tree_map(func, tree):
             for name, value in changes.items():
                 if torch.is_tensor(value) and getattr(mapped_arg, name) is not value:
                     object.__setattr__(mapped_arg, name, value)
+
+            if keep_packed_layout and isinstance(arg, PackedSeqParams):
+                plan = arg._gdp_packed_plan
+                if plan is not None:
+                    plan.bind_graph_input(mapped_arg)
 
             return mapped_arg
 
@@ -1459,8 +1466,12 @@ class _CudaGraphRunner(torch.nn.Module):
                     metadata.fwd_cudagraph_buffer = buf
                     fwd_buffer_reuse_ref_count += 1
 
-            self.fwd_graph_input_args = tree_map(_resolve_input_buffer, args)
-            self.fwd_graph_input_kwargs = tree_map(_resolve_input_buffer, kwargs)
+            self.fwd_graph_input_args = tree_map(
+                _resolve_input_buffer, args, keep_packed_layout=True
+            )
+            self.fwd_graph_input_kwargs = tree_map(
+                _resolve_input_buffer, kwargs, keep_packed_layout=True
+            )
         else:
             self.fwd_graph_input_args, self.fwd_graph_input_kwargs = args, kwargs
 
@@ -1857,8 +1868,8 @@ class _CudaGraphRunner(torch.nn.Module):
                     return arg
                 return ArgMetadata(arg, keep_values=id(arg) in warmup_value_ids)
 
-            m_args = tree_map(_replace_with_meta, args)
-            m_kwargs = tree_map(_replace_with_meta, kwargs)
+            m_args = tree_map(_replace_with_meta, args, keep_packed_layout=True)
+            m_kwargs = tree_map(_replace_with_meta, kwargs, keep_packed_layout=True)
             m_out = tree_map(_replace_with_meta, out)
             _CudagraphGlobalRecord.record_fwd_graph(self, m_args, m_kwargs, m_out)
 
