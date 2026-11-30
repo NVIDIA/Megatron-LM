@@ -1050,6 +1050,19 @@ _CUDA_GRAPH_VARIANT_SCENARIOS = (
         atol=0.0,
         parity="exact",
     ),
+    # Current and block scaling replay through the runner's own recipe.
+    *(
+        _variant(
+            "fp8-transformer-engine",
+            f"fp8-transformer-engine-{recipe}",
+            f"precision:fp8-{recipe}",
+            config={"fp8_recipe": recipe},
+            signals=("fixed-history-logits",),
+            atol=0.0,
+            parity="exact",
+        )
+        for recipe in ("tensorwise", "blockwise")
+    ),
 )
 
 
@@ -1138,6 +1151,11 @@ def _check_scenario_prerequisite(scenario):
         available, reason = check_fp8_support()
         if not available:
             pytest.skip(reason)
+        if (
+            scenario.config.get("fp8_recipe") == "blockwise"
+            and torch.cuda.get_device_capability()[0] != 9
+        ):
+            pytest.skip("FP8 blockwise scaling is supported only on Hopper")
     elif scenario.prerequisite == "torch-memory-saver":
         pytest.importorskip("torch_memory_saver")
     elif scenario.prerequisite == "mxfp8":
@@ -2579,6 +2597,7 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
             # A block graph outputs the controller's logits buffer; layer graphs never do.
             block_scope = context.inference_cuda_graph_scope == InferenceCudaGraphScope.block
             assert (controller._all_logits_cuda.data_ptr() in graph_output_pointers) == block_scope
+            assert controller._all_logits_cuda.data_ptr() not in graph_output_pointers
         if "graph-decode-config" in signals:
             assert not context.use_cuda_graphs_for_non_decode_steps
             assert context.config.cuda_graph_sizing_distribution == (
