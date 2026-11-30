@@ -88,6 +88,10 @@ fields. An inconsistent pack raises `ValueError`. The plan is cached on the pack
 | Context parallelism | Segments are sharded as sequences are, in the zigzag layout. Attention runs head-parallel. An all-to-all gives each rank every token for its share of the heads. The gathered call runs. A second all-to-all returns the output. |
 | MTP | It runs on the pack as on any pack: inputs and labels roll inside each segment. `check_shared_prefix_mtp` checks the halo and the model settings in `GPTModel`, `HybridModel` and `MultiTokenPredictionLayer`. |
 
+In the backward of attention, a head row gets one key gradient and one value gradient from
+every segment that reads it. Attention sums them in fp32 and casts the sum once to the dtype of
+the keys and values. A sum that runs in bf16 drops its small terms: 512 terms of 1 give 256.
+
 ## What is refused
 
 A consumer or a setting without support raises `NotImplementedError`. A pack or an input that

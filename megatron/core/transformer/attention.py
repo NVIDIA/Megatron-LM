@@ -291,6 +291,32 @@ class CrossAttentionSubmodules:
     linear_proj: LinearProjBuilder
 
 
+class _GatherRows(torch.autograd.Function):
+    """``tensor.index_select(0, index)`` for an index that repeats rows.
+
+    The backward adds one gradient per repeat into a row. The backward of ``index_select`` adds
+    them in the dtype of the tensor, and a bf16 running sum drops the small terms: 512 terms of
+    1 give 256. This backward adds them in fp32 and rounds once.
+    """
+
+    @staticmethod
+    def forward(ctx, tensor: Tensor, index: Tensor) -> Tensor:
+        """Gather the rows ``index`` of ``tensor``."""
+        ctx.save_for_backward(index)
+        ctx.num_rows = tensor.shape[0]
+        return tensor.index_select(0, index)
+
+    @staticmethod
+    def backward(ctx, grad: Tensor) -> tuple[Tensor, None]:
+        """Sum the gradients of the gathered rows into the rows they were read from."""
+        (index,) = ctx.saved_tensors
+        # bf16 and fp16 become fp32. fp32 and fp64 stay, and then no copy is made.
+        wide = torch.promote_types(grad.dtype, torch.float32)
+        total = grad.new_zeros((ctx.num_rows,) + grad.shape[1:], dtype=wide)
+        total.index_add_(0, index, grad.to(wide))
+        return total.to(grad.dtype), None
+
+
 class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
     """Attention layer abstract class.
 
@@ -1972,8 +1998,8 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             )
         out = apply_module(self.core_attention)(
             query.index_select(0, plan.q_index),
-            key.index_select(0, plan.kv_index),
-            value.index_select(0, plan.kv_index),
+            _GatherRows.apply(key, plan.kv_index),
+            _GatherRows.apply(value, plan.kv_index),
             None,
             attn_mask_type=AttnMaskType.padding_causal_bottom_right,
             attention_bias=None,

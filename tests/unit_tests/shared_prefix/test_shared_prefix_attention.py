@@ -6,6 +6,7 @@ A parity case builds a tiny model and runs both packs on the same weights; the l
 loss, the MTP loss and the gradient of every parameter must agree (shared_prefix_test_utils).
 """
 
+import contextlib
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -25,6 +26,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.shared_prefix import get_shared_prefix_plan
 from megatron.core.transformer.attention import (
     Attention,
     CrossAttention,
@@ -128,6 +130,82 @@ def test_parity_with_config(monkeypatch, overrides, gathered_calls):
     monkeypatch.setattr(Attention, "_shared_prefix_core_attention", counted)
     assert_parity(f"fp32-attn_gqa-{overrides}", "attn_gqa", "two_prompts", "fp32", **overrides)
     assert len(calls) == gathered_calls
+
+
+@contextlib.contextmanager
+def deterministic_algorithms(enabled: bool):
+    """Set torch's deterministic algorithms for one block, then restore the setting.
+
+    Defined here because importing the helper of the determinism kernel tests would pin their
+    process-wide settings for every test of this folder.
+    """
+    before = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(enabled, warn_only=True)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(before, warn_only=warn_only)
+
+
+class _KeepsKeysAndValues(torch.nn.Module):
+    """Stands in for core attention: keeps the gathered keys and values, returns the queries."""
+
+    def forward(self, query, key, value, attention_mask, **kwargs):
+        self.key, self.value = key, value
+        return query.flatten(1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the CUDA index kernels are the subject")
+@pytest.mark.parametrize("deterministic", [False, True], ids=["default", "deterministic"])
+def test_key_value_gradient_of_512_readers(deterministic):
+    """512 segments read the keys and values of one head. The gradient of a head row is the sum
+    of what its readers send. In bf16 it must be that sum rounded once.
+
+    Keys: every reader sends 1, so a head row gets 512, which bf16 holds exactly. Added one by
+    one in bf16 the sum stops at 256, because 256 + 1 rounds back to 256. Values: random
+    gradients of one sign, against their fp64 sum. One bf16 rounding gives a norm-wise error
+    near 1.3e-3, and a bf16 running sum gives near 2.5e-2. Both index kernels of torch run: the
+    atomic adds of the default mode, and the sorted kernel of its deterministic algorithms,
+    which adds in the dtype of the tensor when a row has more than 32 elements.
+    """
+    readers, head, reused, own, halo = 512, 8, 6, 2, 1
+    on = device()
+    lengths = [head] + [own] * (readers - 1)
+    cu_seqlens = torch.tensor([0] + lengths, device=on).cumsum(0).int()
+    pack = PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_kv=cu_seqlens,
+        max_seqlen_q=reused + own,
+        max_seqlen_kv=reused + own,
+        seq_prefix=torch.tensor([-1] + [0] * (readers - 1), dtype=torch.int32, device=on),
+        seq_prefix_len=torch.tensor([0] + [reused] * (readers - 1), dtype=torch.int32, device=on),
+        seq_prefix_halo=halo,
+    )
+    plan = get_shared_prefix_plan(pack, device=on)
+    counts = torch.bincount(plan.kv_index, minlength=plan.num_rows)
+    assert counts[:reused].tolist() == [readers] * reused and int(counts[reused:].max()) == 1
+
+    core = _KeepsKeysAndValues()
+    layer = SimpleNamespace(pg_collection=SimpleNamespace(cp=None), core_attention=core)
+    shape = (plan.num_rows, 2, 64)  # 128 elements per row
+    torch.manual_seed(0)
+    query = torch.randn(shape, dtype=torch.bfloat16, device=on)
+    key = torch.randn(shape, dtype=torch.bfloat16, device=on, requires_grad=True)
+    value = torch.randn(shape, dtype=torch.bfloat16, device=on, requires_grad=True)
+    with deterministic_algorithms(deterministic):
+        Attention._shared_prefix_core_attention(layer, query, key, value, pack)
+        sent = ((torch.rand(core.value.shape, device=on) + 0.5) * 3e-5).to(torch.bfloat16)
+        torch.autograd.backward([core.key, core.value], [torch.ones_like(core.key), sent])
+
+    expected = counts.to(torch.bfloat16)[:, None, None].expand(shape)
+    got = sorted(set(key.grad[:reused].flatten().tolist()))
+    assert torch.equal(key.grad, expected), f"the key rows of the head got {got}, not {readers}"
+    exact = torch.zeros(shape, dtype=torch.float64, device=on)
+    exact.index_add_(0, plan.kv_index, sent.double())
+    error = float((value.grad.double() - exact).norm() / exact.norm())
+    assert error < 4e-3, f"the value gradient differs from the fp64 sum by {error:.2e}"
 
 
 @requires_gathered_call
