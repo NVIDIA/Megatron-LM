@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU numerical coverage of native local/residual reshard planning."""
+"""CPU numerical coverage of native local and cross-rank reshard planning."""
 
 from copy import deepcopy
 from dataclasses import replace
@@ -61,7 +61,7 @@ def materialize(source):
 
 @pytest.mark.parametrize("source_tp,target_tp", [(1, 2), (1, 4), (2, 4), (4, 2), (4, 1)])
 @pytest.mark.parametrize("dim", [0, 1])
-def test_native_residual_plans_and_local_views_cover_exact_full_tensor(source_tp, target_tp, dim):
+def test_native_cross_rank_plans_and_local_views_cover_exact_full_tensor(source_tp, target_tp, dim):
     world = 4
     full = torch.arange(128, dtype=torch.float32).reshape(16, 8)
     sources, targets, src_meta, dst_meta = [], [], [], []
@@ -94,7 +94,7 @@ def test_native_residual_plans_and_local_views_cover_exact_full_tensor(source_tp
         plan_local_sources({"weight": sources[r]}, src_meta, [dst_meta[r]], learner_rank=r)
         for r in range(world)
     ]
-    rosters = [([src_meta[r]], list(classified[r].residual)) for r in range(world)]
+    rosters = [([src_meta[r]], list(classified[r].cross_rank_destinations)) for r in range(world)]
     dst_roster, src_roster = index_metadata_rosters(rosters)
     plans = [build_plan_from_rosters(dst_roster, src_roster, r) for r in range(world)]
     # A rank can send, receive, do both, or sit idle. Send and receive IDs
@@ -112,7 +112,7 @@ def test_native_residual_plans_and_local_views_cover_exact_full_tensor(source_tp
     assert sends == receives
     assert all(plan.total_tasks == len(sends) for plan in plans)
     for rank, plan in enumerate(plans):
-        assert bool(plan.recv_ops) == bool(classified[rank].residual)
+        assert bool(plan.recv_ops) == bool(classified[rank].cross_rank_destinations)
     for publication in range(2):
         if publication:
             for source in sources:
@@ -143,7 +143,7 @@ def test_native_residual_plans_and_local_views_cover_exact_full_tensor(source_tp
             assert view.storage_offset() == expected.storage_offset()
             assert view.stride() == expected.stride()
     if source_tp > target_tp:
-        assert all(item.residual for item in classified)
+        assert all(item.cross_rank_destinations for item in classified)
     if source_tp == 2 and target_tp == 4:
         assert [bool(item.local_sources) for item in classified] == [True, False, False, True]
 
@@ -165,8 +165,8 @@ def test_packed_local_fragments_and_remote_parameter_partition():
     torch.testing.assert_close(
         materialize(result.local_sources["head.packed"]), packed, rtol=0, atol=0
     )
-    assert [item.name for item in result.residual] == ["head.remote"]
-    assert result.residual[0] is not destination[1]
+    assert [item.name for item in result.cross_rank_destinations] == ["head.remote"]
+    assert result.cross_rank_destinations[0] is not destination[1]
 
 
 def test_cp_replicas_ep_and_pp_global_names_choose_actual_local_owner():
@@ -197,7 +197,7 @@ def test_cp_replicas_ep_and_pp_global_names_choose_actual_local_owner():
     destination.expert_parallel_group_ranks = [3, 2]
     local = tensor.clone().add_(10)
     result = plan_local_sources({canonical: local}, sources, [destination], learner_rank=2)
-    assert not result.residual
+    assert not result.cross_rank_destinations
     assert result.local_sources[destination.name].data_ptr() == local.data_ptr()
 
 
@@ -230,7 +230,7 @@ def test_rank_remap_preserves_order_names_and_input():
         {"shape": (0,)},
     ],
 )
-def test_malformed_metadata_never_becomes_residual(change):
+def test_planner_rejects_malformed_metadata(change):
     value = torch.zeros(4)
     source = meta("weight", value, 0, [0])
     target = replace(source, **change)
@@ -263,7 +263,7 @@ def test_mixed_dtype_refit_preserves_live_inference_weight(monkeypatch, remote):
     fingerprint, handles = plan.export_destinations(model, None)
     buffers = coresident.open_refit_handles(handles)
     if remote:
-        assert plan.residual[0].dtype == buffers["weight"].dtype == torch.float32
+        assert plan.cross_rank_destinations[0].dtype == buffers["weight"].dtype == torch.float32
     else:
         assert not buffers
         assert not coresident.bind_shared(inputs, model.named_parameters(), {id(model.weight)})[
@@ -320,7 +320,7 @@ def test_native_executor_receives_imported_views_without_copy(monkeypatch):
     assert backing.tolist() == [0, 1, 5, 6, 4, 5]
 
 
-def test_residual_batches_agree_on_all_ranks_including_idle_ranks():
+def test_cross_rank_batches_agree_on_all_ranks_including_idle_ranks():
     tensor = torch.zeros(4, 4)
     sources = [meta(name, tensor, 0, [0], is_tp=False) for name in ("a", "b")]
     # Only rank 2 needs these two private weights. Ranks 1 and 3 are idle.
@@ -366,12 +366,14 @@ def test_tied_output_head_reuses_native_embedding_alias(local_owner, source_name
         {source_name: tensor} if local_owner else {}, [source], [target], learner_rank=0
     )
     if local_owner:
-        assert not result.residual
+        assert not result.cross_rank_destinations
         assert result.local_sources[target.name].data_ptr() == tensor.data_ptr()
     else:
         assert not result.local_sources
-        assert result.residual[0].name == target.name
-        dst, src = index_metadata_rosters([([], list(result.residual)), ([source], [])])
+        assert result.cross_rank_destinations[0].name == target.name
+        dst, src = index_metadata_rosters(
+            [([], list(result.cross_rank_destinations)), ([source], [])]
+        )
         plans = [build_plan_from_rosters(dst, src, rank) for rank in range(2)]
         receive = plans[0].recv_ops[0]
         send = plans[1].send_ops[0]

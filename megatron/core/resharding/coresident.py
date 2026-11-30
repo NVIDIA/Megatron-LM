@@ -65,11 +65,16 @@ RefitSource = torch.Tensor | RefitSlices
 
 @dataclass(frozen=True)
 class LocalSourcePlan:
-    """Engine-local names mapped to local views or residual destination metadata."""
+    """Identify which learner weights can supply each shard on this engine rank.
+
+    A local source covers the entire destination using the paired learner's storage.
+    If any piece must arrive from another rank, the whole destination shard goes in
+    cross_rank_destinations, in the dtype used for transport.
+    """
 
     local_sources: dict[str, RefitSource]
-    residual: tuple["ParameterMetadata", ...]
-    # Only remote tensors needing a cast have a separate transport buffer.
+    cross_rank_destinations: tuple["ParameterMetadata", ...]
+    # A cross-rank dtype mismatch needs a learner-dtype receive buffer before the final cast.
     cast_destination_dtypes: dict[str, torch.dtype] = field(default_factory=dict)
     _cast_receives: dict[str, torch.Tensor] = field(
         default_factory=dict, init=False, repr=False, compare=False
@@ -78,7 +83,9 @@ class LocalSourcePlan:
     def current_tensors(self, core: torch.nn.Module) -> dict[str, torch.Tensor]:
         """Resolve live engine tensors because inference may repack weights after binding."""
         tensors = dict(named_refit_tensors(core))
-        if tensors.keys() != self.local_sources.keys() | {item.name for item in self.residual}:
+        if tensors.keys() != self.local_sources.keys() | {
+            item.name for item in self.cross_rank_destinations
+        }:
             raise RuntimeError("co-resident inference tensor names changed after planning")
         return tensors
 
@@ -100,7 +107,7 @@ class LocalSourcePlan:
         """Export new receive handles only when destination storage has changed."""
         tensors = self.current_tensors(core)
         targets = {}
-        for metadata in self.residual:
+        for metadata in self.cross_rank_destinations:
             name = metadata.name
             tensor = tensors[name]
             if (
@@ -135,7 +142,7 @@ def _validate_metadata(metadata: "ParameterMetadata") -> str:
     if metadata.dtype not in _REFIT_DTYPES or metadata.element_size != metadata.dtype.itemsize:
         raise ValueError(f"Unsupported dtype or element size for {metadata.name}")
     if metadata.is_gtp or metadata.gtp_pad_length or metadata.gtp_remat_group_ranks:
-        raise ValueError("Co-resident residual refit does not support GTP weights")
+        raise ValueError("Co-resident refit does not support GTP weights")
     if any(type(extent) is not int or extent <= 0 for extent in metadata.shape):
         raise ValueError(f"Invalid shape for {metadata.name}: {metadata.shape}")
     if type(metadata.partition_stride) is not int or metadata.partition_stride < 1:
@@ -179,7 +186,7 @@ def remap_metadata(
     The engine and learner number their ranks independently. For example, engine
     ranks [0, 1] may share GPUs with learner ranks [2, 3]. The refit planner
     needs learner ranks on both sides to identify same-GPU shards and route
-    residual transfers through the learner process group. Translate each group
+    cross-rank transfers through the learner process group. Translate each group
     in order so its members keep their original shard coordinates.
     """
     world = set(range(len(engine_to_learner)))
@@ -215,7 +222,7 @@ def plan_local_sources(
     *,
     learner_rank: int,
 ) -> LocalSourcePlan:
-    """Prove complete native coverage, then separate local views from residual copies.
+    """Prove complete native coverage, then identify local sources and cross-rank destinations.
 
     Source tensors are keyed by resolved name on the paired learner GPU.
     Destination metadata must already be remapped into learner-world ranks.
@@ -247,7 +254,7 @@ def plan_local_sources(
         ):
             raise ValueError(f"Unsupported tensor storage or stale local metadata for {name}")
     mapped: dict[str, RefitSource] = {}
-    residual = []
+    cross_rank_destinations = []
     cast_destination_dtypes = {}
     names, resolved_names = set(), set()
     for destination in dst_metadata:
@@ -286,12 +293,12 @@ def plan_local_sources(
                     or destination.data_parallel_group_ranks is None
                 )
             ):
-                raise ValueError(f"Residual replica transfer needs DP groups for {resolved}")
-            residual.append(deepcopy(transport_destination))
+                raise ValueError(f"Cross-rank replica transfer needs DP groups for {resolved}")
+            cross_rank_destinations.append(deepcopy(transport_destination))
             if destination.dtype != source_dtype:
                 cast_destination_dtypes[destination.name] = destination.dtype
             continue
-        source = src[_validate_metadata(selected)]
+        source = src[selected.resolved_name]
         parts = tuple(
             (source[source_slice], target_slice) for _, source_slice, target_slice in operations
         )
@@ -302,7 +309,7 @@ def plan_local_sources(
             mapped[destination.name] = parts[0][0]
         else:
             mapped[destination.name] = RefitSlices(tuple(destination.shape), parts)
-    return LocalSourcePlan(mapped, tuple(residual), cast_destination_dtypes)
+    return LocalSourcePlan(mapped, tuple(cross_rank_destinations), cast_destination_dtypes)
 
 
 def export_refit_handles(named: Iterable[tuple[str, torch.Tensor]]) -> dict[str, tuple]:
@@ -468,7 +475,7 @@ def _enqueue_refit_copies(src, named_dst):
     return {"bytes": float(copied), "bytes_shared": float(shared)}
 
 
-class ResidualRefit:
+class CrossRankRefit:
     """Transfer private destination shards through the colocated learner process group.
 
     Use refit_metadata(group=group) for source ranks and shard coordinates.
@@ -476,14 +483,16 @@ class ResidualRefit:
     destination storage and keeps it alive until outstanding copies finish.
     """
 
-    def __init__(self, source_metadata, residual_metadata, group, *, execution_batch_bytes=None):
+    def __init__(
+        self, source_metadata, cross_rank_destinations, group, *, execution_batch_bytes=None
+    ):
         self.group = group
         self.receive_tensors = None
         self.fingerprint = None
         world = torch.distributed.get_world_size(group)
         rank = torch.distributed.get_rank(group)
         rosters = [([], []) for _ in range(world)]
-        for side, records in enumerate((source_metadata, residual_metadata)):
+        for side, records in enumerate((source_metadata, cross_rank_destinations)):
             for record in records:
                 metadata = ParameterMetadata(**record)
                 if not 0 <= metadata.owner_rank < world:
@@ -501,8 +510,8 @@ class ResidualRefit:
         """Participate on every source rank, including ranks without an inference process."""
         receive_tensors = {}
         if fingerprint is None:
-            if self.receive_metadata != {}:
-                raise ValueError("Missing inference buffers for planned residual receives")
+            if self.receive_metadata:
+                raise ValueError("Missing inference buffers for planned cross-rank receives")
         elif handles is not None:
             tensors = open_refit_handles(handles)
             receive_metadata = self.receive_metadata
@@ -525,12 +534,13 @@ class ResidualRefit:
                 )
             self.receive_tensors = tensors
             self.fingerprint = fingerprint
-        if fingerprint is not None:
-            if self.receive_tensors is None or fingerprint != self.fingerprint:
-                raise RuntimeError(
-                    "co-resident receive storage changed without replacement IPC handles"
-                )
+            receive_tensors = tensors
+        elif fingerprint == self.fingerprint and self.receive_tensors is not None:
             receive_tensors = self.receive_tensors
+        else:
+            raise RuntimeError(
+                "co-resident receive storage changed without replacement IPC handles"
+            )
         execution._execute_reshard_plan_with_tensors(
             self.plan, get_refit_tensor_dict(model), receive_tensors, self.service, group=self.group
         )
@@ -561,6 +571,6 @@ def bind_inference_weights(
     stats: dict[str, float] = {"tensors_bound": 0, "tensors": len(local_tensors)}
     if share:
         stats = bind_shared(plan.local_sources, local_tensors, {id(p) for p in core.parameters()})
-    stats["residual_tensors"] = len(plan.residual)
-    stats["tensors"] += len(plan.residual)
+    stats["cross_rank_tensors"] = len(plan.cross_rank_destinations)
+    stats["tensors"] += len(plan.cross_rank_destinations)
     return plan, stats
