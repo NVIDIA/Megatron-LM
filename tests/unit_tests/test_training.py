@@ -563,7 +563,9 @@ class TestPackedSampleAccounting:
 
         # Isolate the two globals while exercising the real calculator and args APIs.
         monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
-        monkeypatch.setattr(num_microbatches_calculator, "_GLOBAL_NUM_MICROBATCHES_CALCULATOR", None)
+        monkeypatch.setattr(
+            num_microbatches_calculator, "_GLOBAL_NUM_MICROBATCHES_CALCULATOR", None
+        )
         set_args(SimpleNamespace(seq_length=1))
 
     @pytest.mark.parametrize("schedule,expected_iters", [(None, 4), ("0:8 32:16", 6)])
@@ -626,10 +628,7 @@ class TestPackedSampleAccounting:
         # 4 * 8 + 3 * 16 = 80. The short remainder is still counted.
         assert train.train_iters == 7
         init_num_microbatches_calculator(
-            rank=0,
-            global_batch_size=16,
-            micro_batch_size=2,
-            data_parallel_size=1,
+            rank=0, global_batch_size=16, micro_batch_size=2, data_parallel_size=1
         )
 
     def test_sample_schedule_count_leaves_an_existing_calculator(self, sample_schedule_state):
