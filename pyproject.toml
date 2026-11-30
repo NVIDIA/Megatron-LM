@@ -13,6 +13,8 @@ include = [
     "megatron.core.*",
     "megatron.training",
     "megatron.training.*",
+    "megatron.bridge",
+    "megatron.bridge.*",
 ]
 
 [tool.setuptools.package-data]
@@ -71,6 +73,17 @@ Download = "https://github.com/NVIDIA/Megatron-LM/releases"
 Homepage = "https://github.com/NVIDIA/Megatron-LM"
 
 [project.optional-dependencies]
+bridge = [
+    "accelerate",
+    "einops",
+    "omegaconf>=2.3.0",
+    "pydantic>=2,<2.14",
+    "pyyaml>=6.0.2",
+    "rich",
+    "safetensors>=0.4.5",
+    "transformers>=5.21.1,<5.24",
+]
+
 training = [
     "flask-restful",
     "sentencepiece",
@@ -106,9 +119,11 @@ dev = [
     "megatron-energon[av_decode]~=7.0",
     "av",
     "Pillow>=13.0.0",
-    "flashinfer-python>=0.7.2,<0.8.0",
-    "flash-attn-4[cu13]==4.0.0b27",
+    "flashinfer-python>=0.7.6,<0.8.0",
+    "flash-attn-4[cu13]==4.0.0b33",
     "nvidia-cudnn-frontend[cutedsl]==1.33.0",
+    # Optional Liger backends; its Triton dependency only ships Linux wheels.
+    "liger-kernel==0.8.5; sys_platform == 'linux'",
     "wget",
     "onnxscript",
     "fastapi~=0.50",                                    # Forcing a little bit more recent version of fastapi to be compatible with pydantic 2.0
@@ -132,24 +147,32 @@ inference = [
     "orjson",
     "pyzmq",
     "quart",
-    "flashinfer-python>=0.7.2,<0.8.0",
+    # The DSA kernels (flashinfer.sdsa, flashinfer.token_sparse) need >=0.7.5.post1; the floor matches the
+    # 0.7.6 pin below so every platform resolves a single flashinfer-python version.
+    "flashinfer-python>=0.7.6,<0.8.0",
     # flashinfer-jit-cache ships pre-compiled CUTLASS MoE kernels and must match
     # flashinfer-python exactly; bump both together. The wheels are CUDA-major
     # specific and only published on flashinfer.ai (cu130 to match the dev image).
     # The pin must also satisfy the dev group's flashinfer-python range.
-    "flashinfer-python==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache==0.7.2.post1; sys_platform == 'linux'",
+    "flashinfer-python==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache==0.7.6; sys_platform == 'linux'",
     # flashinfer-jit-cache is split into per-arch packages that also live only on
     # flashinfer.ai. uv only applies [tool.uv.sources] to direct dependencies, so
     # each one is listed here (same pin) and routed to the flashinfer index below.
-    "flashinfer-jit-cache-sm80==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm89==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm90a==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm100a==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm103a==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm110a==0.7.2.post1; sys_platform == 'linux' and platform_machine == 'aarch64'",
-    "flashinfer-jit-cache-sm120f==0.7.2.post1; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm121a==0.7.2.post1; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm80==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm89==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm90a==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm100a==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm103a==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm110a==0.7.6; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm120f==0.7.6; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm121a==0.7.6; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "tilelang>=0.1.12; sys_platform == 'linux'",
+]
+
+nvshmem = [
+    "nvshmem4py-cu13>=0.4.1; sys_platform == 'linux'",
+    "cupy-cuda13x>=14.2.0; sys_platform == 'linux'",
 ]
 
 otel = [
@@ -240,6 +263,8 @@ override-dependencies = [
     "filelock>=4.2.1",  # CVE-2026-112940; multi-storage-client 0.51 caps filelock below 4
     "tilelang==0.1.13",
     "apache-tvm-ffi==0.1.12",
+    # Match the existing dev Dockerfile runtime; PyPI Torch otherwise selects 3.4.5.
+    "nvidia-nvshmem-cu13==3.7.1",
     # TorchX 0.7.0 caps urllib3 below 1.27; require the fix for GHSA-38jv-5279-wg99.
     "urllib3>=2.6.3",
 ]
@@ -277,16 +302,16 @@ requires-dist = ["torch", "packaging", "ninja"]
 # Keep this in sync with the flashinfer-jit-cache pin in the inference extra.
 [[tool.uv.dependency-metadata]]
 name = "flashinfer-jit-cache"
-version = "0.7.2.post1+cu130"
+version = "0.7.6+cu130"
 requires-dist = [
-    "flashinfer-jit-cache-sm80==0.7.2.post1",
-    "flashinfer-jit-cache-sm89==0.7.2.post1",
-    "flashinfer-jit-cache-sm90a==0.7.2.post1",
-    "flashinfer-jit-cache-sm100a==0.7.2.post1",
-    "flashinfer-jit-cache-sm103a==0.7.2.post1",
-    "flashinfer-jit-cache-sm110a==0.7.2.post1; platform_machine == 'aarch64'",
-    "flashinfer-jit-cache-sm120f==0.7.2.post1",
-    "flashinfer-jit-cache-sm121a==0.7.2.post1; platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm80==0.7.6",
+    "flashinfer-jit-cache-sm89==0.7.6",
+    "flashinfer-jit-cache-sm90a==0.7.6",
+    "flashinfer-jit-cache-sm100a==0.7.6",
+    "flashinfer-jit-cache-sm103a==0.7.6",
+    "flashinfer-jit-cache-sm110a==0.7.6; platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm120f==0.7.6",
+    "flashinfer-jit-cache-sm121a==0.7.6; platform_machine == 'aarch64'",
 ]
 
 [tool.uv.sources]

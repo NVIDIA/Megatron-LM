@@ -57,9 +57,15 @@ from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     uses_gtp_symm_pool,
 )
 from megatron.core.tensor_parallel.gtp_wgrad_accumulation import WgradAccumulationWindow
-from megatron.core.utils import ensure_params_ready, log_single_rank, resolve_gtp_pad_for_alignment
+from megatron.core.utils import (
+    ensure_params_ready,
+    is_te_min_version,
+    log_single_rank,
+    resolve_gtp_pad_for_alignment,
+)
 
 logger = logging.getLogger(__name__)
+_CAPTURE_STREAM_DISPATCH_LOGGED = False
 
 _GTP_TE_MIN_VERSION = Version("2.19.0.dev0")
 
@@ -557,7 +563,8 @@ def get_ag_stream(chain_id: str = GTPChain.GRAPHED.value, group=None) -> torch.c
     """Return the GTP all-gather stream for (chain_id, group). See _stream_key."""
     key = _stream_key(chain_id, group)
     if key not in _AG_STREAMS:
-        _AG_STREAMS[key] = torch.cuda.Stream()
+        # Preserve communication priority when collectives dispatch directly on this stream.
+        _AG_STREAMS[key] = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1])
     return _AG_STREAMS[key]
 
 
@@ -565,7 +572,8 @@ def get_rs_stream(chain_id: str = GTPChain.GRAPHED.value, group=None) -> torch.c
     """Return the GTP reduce-scatter stream for (chain_id, group). See _stream_key."""
     key = _stream_key(chain_id, group)
     if key not in _RS_STREAMS:
-        _RS_STREAMS[key] = torch.cuda.Stream()
+        # Preserve communication priority when collectives dispatch directly on this stream.
+        _RS_STREAMS[key] = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1])
     return _RS_STREAMS[key]
 
 
@@ -653,6 +661,19 @@ def update_gtp_config(**kwargs):
         if not hasattr(GTP_CONFIG, key):
             raise ValueError(f"Unknown GTP config option: {key}")
         setattr(GTP_CONFIG, key, value)
+
+
+def should_dispatch_on_gtp_stream() -> bool:
+    """Return whether full-iteration capture requires direct dispatch on GTP streams."""
+    global _CAPTURE_STREAM_DISPATCH_LOGGED
+    dispatch_on_gtp_stream = _FULL_ITERATION and torch.cuda.is_current_stream_capturing()
+    if dispatch_on_gtp_stream and not _CAPTURE_STREAM_DISPATCH_LOGGED:
+        logger.info(
+            "GTP full-iteration CUDA graph capture detected: enabling direct collective "
+            "dispatch on GTP communication streams."
+        )
+        _CAPTURE_STREAM_DISPATCH_LOGGED = True
+    return dispatch_on_gtp_stream
 
 
 def tag_gtp_params_with_names(model):
@@ -1113,12 +1134,12 @@ def is_gtp_param(param) -> bool:
 
 
 def dequantize_gtp_native_fp8(param):
-    """Dequantize a native-FP8 GTP param to a plain BF16 tensor (used at the checkpoint boundary).
-
-    TE's ``tex.dequantize`` dispatches on the *exact* FP8 class and rejects our dynamic
-    ``GTP_<Fp8TensorClass>`` subclass, so restore the base FP8 class for the call and reclass after.
-    """
+    """Dequantize a native-FP8 GTP shard, retaining compatibility with older TE dispatch."""
     from megatron.core.fp8_utils import dequantize_fp8_tensor
+
+    # TE #3393 enables subclass dispatch in 2.20; prerelease builds may lack the fix.
+    if is_te_min_version("2.20"):
+        return dequantize_fp8_tensor(param)
 
     sub_cls = type(param)
     base_cls = sub_cls.__mro__[1]  # _gtp_native_fp8_subclass builds type("GTP_X", (base_cls,), ...)
@@ -1131,13 +1152,15 @@ def dequantize_gtp_native_fp8(param):
 
 @contextmanager
 def gtp_native_fp8_load_context(module):
-    """Restore the base FP8 class on native-FP8 GTP params under ``module`` for a load copy.
+    """Allow checkpoint copies into native-FP8 GTP shards on older TE.
 
-    ``load_state_dict`` does ``param.copy_(bf16)`` -> TE ``convert_and_update_tensor``, whose
-    ``IsMXFP8Tensor`` C++ check rejects our dynamic subclass (the load-side twin of
-    :func:`dequantize_gtp_native_fp8`). Presenting the base class lets TE re-quantize into the FP8
-    storage; instance attrs live in ``__dict__`` and survive the swap, so the GTP surface persists.
+    TE >= 2.20 accepts GTP subclasses directly. Earlier versions temporarily need
+    the base FP8 class, as in :func:`dequantize_gtp_native_fp8`.
     """
+    if is_te_min_version("2.20"):
+        yield
+        return
+
     from megatron.core.fp8_utils import is_float8tensor
 
     swapped = []
@@ -1800,12 +1823,14 @@ class GTPShardedParam(torch.nn.Parameter):
             ag_ctx = nullcontext()
 
         with ag_ctx:
+            # Keep prefetch scheduling, buffer ownership and stream placement asynchronous.
+            # On qualified backends, the sync collective API enqueues on this GTP stream.
             if len(gather_weights) > 1:
                 nvtx_range_push(f"{nvtx_label}.batched_gtp_ag")
                 results, handle = grouped_gather_along_first_dim(
                     gather_weights,
                     gtp_remat_group,
-                    async_op=async_op,
+                    async_op=async_op and not should_dispatch_on_gtp_stream(),
                     quantizers=quantizers,
                     output_tensors=out_buffers,
                 )
@@ -1816,7 +1841,7 @@ class GTPShardedParam(torch.nn.Parameter):
                     gather_weights[0],
                     gtp_remat_group,
                     quantizer=quantizers[0],
-                    async_op=async_op,
+                    async_op=async_op and not should_dispatch_on_gtp_stream(),
                     output_tensor=out_buffers[0] if out_buffers is not None else None,
                 )
                 nvtx_range_pop(f"{nvtx_label}.gtp_ag")
@@ -2504,6 +2529,17 @@ class GTPShardedParam(torch.nn.Parameter):
             rs_ctx = nullcontext()
 
         with rs_ctx:
+            # Deferred FP32 sums still need their asynchronous Work lifecycle. Ordinary RS
+            # can dispatch directly while preserving the existing asynchronous finalization.
+            dispatch_on_gtp_stream = (
+                async_op and not fp32_accumulation and should_dispatch_on_gtp_stream()
+            )
+            if dispatch_on_gtp_stream:
+                # Padding may create temporary input tensors. Without a Work handle to
+                # keep them alive, record their RS-stream use so the allocator cannot
+                # reuse their memory before reduce-scatter finishes.
+                for tensor in wgrads:
+                    tensor.record_stream(rs_stream)
             if fp32_accumulation:
                 nvtx_range_push(f"{nvtx_label}.gtp_rs_fp32accum")
                 outputs, sum_handles = [], []
@@ -2542,7 +2578,10 @@ class GTPShardedParam(torch.nn.Parameter):
             if len(wgrads) == 1:
                 nvtx_range_push(f"{nvtx_label}.gtp_rs")
                 out, handle = reduce_scatter_along_first_dim(
-                    wgrads[0], self.group, async_op=async_op, output=out_buffers[0]
+                    wgrads[0],
+                    self.group,
+                    async_op=async_op and not dispatch_on_gtp_stream,
+                    output=out_buffers[0],
                 )
                 nvtx_range_pop(f"{nvtx_label}.gtp_rs")
                 return [out], handle, release_bufs
@@ -2552,7 +2591,9 @@ class GTPShardedParam(torch.nn.Parameter):
             # reduce_scatter_tensor uses fast-path coalescing. Adding device coalescing
             # can replace its Work handle with an outer Work, retaining input tensors
             # after the returned handle is waited on.
-            with torch.distributed._coalescing_manager(group=self.group, async_ops=async_op) as cm:
+            with torch.distributed._coalescing_manager(
+                group=self.group, async_ops=async_op and not dispatch_on_gtp_stream
+            ) as cm:
                 for out_buffer, tensor in zip(out_buffers, wgrads):
                     out, _ = reduce_scatter_along_first_dim(tensor, self.group, output=out_buffer)
                     outputs.append(out)
