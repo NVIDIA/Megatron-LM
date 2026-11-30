@@ -10,6 +10,7 @@ These checks run on the CPU.
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -114,3 +115,37 @@ def test_large_launch_passes_a_bucket_without_large_tests(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "nothing to run" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("ranks", "reports", "passes"),
+    [
+        (1, ["<testcase name='a'/>"], True),
+        (2, ["<testcase name='a'/>", "<testcase name='a'/>"], True),
+        (1, ["<testcase name='a'><skipped/></testcase>"], False),
+        (1, ["<testcase name='a'><failure/></testcase>"], False),
+        (1, [""], False),
+        (2, ["<testcase name='a'/>"], False),
+    ],
+    ids=["ran", "two-ranks", "skipped", "failed", "no-test", "missing-rank"],
+)
+def test_large_case_must_run_on_every_rank_without_a_skip(tmp_path, ranks, reports, passes):
+    """A large case passes only if each of its ranks reports a test and none was skipped."""
+    runner = (ROOT / "tests/unit_tests/run_ci_test.sh").read_text()
+    start = runner.index("\nlarge_case_ran() {\n")
+    function = runner[start : runner.index("\nPY\n}\n", start) + len("\nPY\n}\n")]
+    for rank, cases in enumerate(reports):
+        (tmp_path / f"rank-{rank}.xml").write_text(
+            f"<testsuites><testsuite>{cases}</testsuite></testsuites>"
+        )
+    result = subprocess.run(
+        ["bash", "-e", "-u", "-o", "pipefail"],
+        # The runner calls "uv run --no-sync python"; call this interpreter instead.
+        input='uv() { shift 3; "$PYTHON" "$@"; }\n'
+        + function
+        + f'\nlarge_case_ran "{tmp_path}" {ranks}\n',
+        env={"PATH": os.environ["PATH"], "PYTHON": sys.executable},
+        text=True,
+        capture_output=True,
+    )
+    assert (result.returncode == 0) == passes, result.stderr

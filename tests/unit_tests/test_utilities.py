@@ -2,6 +2,7 @@
 import gc
 import os
 from argparse import Namespace
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import Literal
 
@@ -14,6 +15,7 @@ from megatron.core.inference import utils as inference_utils
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.tensor_parallel import random as tp_random
 from megatron.core.transformer import cuda_graphs, multi_token_prediction
+from megatron.core.utils import is_te_min_version
 from megatron.training.argument_utils import (
     gpt_config_from_args,
     hybrid_config_from_args,
@@ -76,6 +78,9 @@ def reset_cuda_graph_global_state():
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         cuda_graphs.delete_cuda_graphs()
+    # The first CudaGraphManager switches to the capture stream; clear it so the next test's
+    # first manager does so again (the previous capture returned to the default stream).
+    cuda_graphs.CudaGraphManager.global_capture_stream = None
 
 
 def _snapshot_torch_settings():
@@ -187,6 +192,11 @@ def reset_transient_process_state():
     inference_utils._moe_metadata_sync_initialized = False
 
 
+def te_reads_legacy_grouped_env() -> bool:
+    """TE before 2.21 selects single grouped parameters and CuTeDSL fusion through env vars."""
+    return not is_te_min_version("2.21.0")
+
+
 def is_nccl_ep_available():
     """NCCL EP built into TE, with the ``ep_bootstrap`` signature mcore actually calls.
 
@@ -270,6 +280,15 @@ class Utils:
     local_rank = int(os.environ.get('LOCAL_RANK', '0'))
     inited = False
     store = None
+    # Default for initialize_model_parallel's create_gloo_process_groups. A package whose
+    # tests never use Gloo groups can turn it off in its conftest.py: each group costs a
+    # TCP rendezvous to create and a blocking teardown to destroy.
+    create_gloo_process_groups = True
+    # Whether destroy_model_parallel also destroys the NCCL groups model-parallel init created.
+    # parallel_state drops its references but torch keeps every group registered until
+    # destroy_process_group(), which then spends ~27 ms on each: 14-35 s at the end of a
+    # multi-rank test process. Destroying a test's groups when it tears down costs less.
+    destroy_nccl_process_groups = False
 
     @staticmethod
     def initialize_distributed():
@@ -306,6 +325,27 @@ class Utils:
         Utils.inited = True
 
     @staticmethod
+    @contextmanager
+    def interleaved_group(size):
+        """Yield this rank's TP group, interleaving its members across WORLD."""
+        if size <= 0 or Utils.world_size % size:
+            raise ValueError(f"group size {size} must be a positive divisor of {Utils.world_size}")
+        Utils.initialize_distributed()
+        stride = Utils.world_size // size
+        group = None
+        for offset in range(stride):
+            ranks = list(range(offset, Utils.world_size, stride))
+            candidate = torch.distributed.new_group(ranks)
+            if Utils.rank in ranks:
+                group = candidate
+        assert group is not None, "rank must belong to an interleaved group"
+        try:
+            yield group
+        finally:
+            torch.distributed.barrier()
+            torch.distributed.destroy_process_group(group)
+
+    @staticmethod
     def set_world_size(world_size=None, rank=None):
         Utils.world_size = torch.cuda.device_count() if world_size is None else world_size
         if (
@@ -335,6 +375,10 @@ class Utils:
         except Exception:
             Utils.inited = False
             return
+        if Utils.destroy_nccl_process_groups:
+            for group in ps._global_process_group_list or ():
+                if group is not None and torch.distributed.get_backend(group) == "nccl":
+                    torch.distributed.destroy_process_group(group)
         ps.destroy_model_parallel()
         Utils.inited = False
         torch.cuda.memory.empty_cache()
@@ -359,13 +403,15 @@ class Utils:
             torch.distributed.barrier()
         ps.destroy_model_parallel()
         Utils.initialize_distributed()
-        ps.initialize_model_parallel(
+        kwargs.setdefault("create_gloo_process_groups", Utils.create_gloo_process_groups)
+        ag_groups = ps.initialize_model_parallel(
             tensor_model_parallel_size,
             pipeline_model_parallel_size,
             virtual_pipeline_model_parallel_size,
             **kwargs,
         )
         Utils.inited = True
+        return ag_groups
 
     @staticmethod
     def pretrain_config_from_global_args(args: Namespace, model_class: Literal["gpt", "hybrid"]):
