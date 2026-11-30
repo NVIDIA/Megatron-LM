@@ -541,10 +541,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
             K + "test_moe_kernels.py",
             K + "test_inference_kernels.py",
+            "tests/unit_tests/transformer/moe/test_paged_stash_scheduling.py",
         ),
         kind="te-wrapper",
         notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert. "
-        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial.",
+        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial. "
+        "Paged stash: byte-exact FP8 activation and scale restores during recording and "
+        "CUDA graph replay with speculative host offload.",
     ),
     KernelEntry(
         name="moe_fused_a2a",
