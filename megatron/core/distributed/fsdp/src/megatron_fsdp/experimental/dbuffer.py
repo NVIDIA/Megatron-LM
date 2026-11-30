@@ -216,14 +216,11 @@ class DBuffer:
 
         Peers are the ranks of this rank's ``mesh_axis`` process group, in group-rank order.
         """
-        placements = tuple(placements)
-        chunks = []
-        for peer in dist.get_process_group_ranks(self.mesh.get_group(mesh_axis)):
-            peer_range = self.layout.get_rank_range(self.mesh, placements, peer)
-            chunks.append(
-                buffer.local_buffer.narrow(0, peer_range.start - buffer.offset, peer_range.numel)
-            )
-        return chunks
+        peer_ranges = _peer_ranges(self.layout, self.mesh, tuple(placements), mesh_axis)
+        return [
+            buffer.local_buffer.narrow(0, peer_range.start - buffer.offset, peer_range.numel)
+            for peer_range in peer_ranges
+        ]
 
     def _get_owned_range(self, tensor_index: int) -> _OwnedRange | None:
         """Return this buffer's owned range for logical tensor ``tensor_index``."""
@@ -545,14 +542,14 @@ class DBuffer:
                     output_tensor=view.local_buffer, input_tensor=inp.local_buffer, group=group
                 )
             else:
-                # Uneven all_gather uses grouped NCCL broadcasts, which cannot use
-                # symmetric-memory kernels: https://github.com/pytorch/pytorch/issues/198344.
+                # Unequal shards go through a padded staging buffer, which is not
+                # registered symmetric memory.
                 if out.is_symmetric_memory:
                     raise NotImplementedError(
                         "Symmetric-memory allgather() requires equal shard sizes."
                     )
                 chunks = self._peer_chunks(view, input_placements, axis)
-                dist.all_gather(chunks, inp.local_buffer, group=group)
+                _uneven_all_gather(chunks, inp.local_buffer, group)
             inp = view
         return out
 
@@ -590,8 +587,8 @@ class DBuffer:
         reduce_op = _get_reduce_op(partial_placement)
         group = self.mesh.get_group(axis)
         if self.is_symmetric_memory:
-            # Uneven reduce_scatter uses grouped NCCL reduces, which cannot use
-            # symmetric-memory kernels: https://github.com/pytorch/pytorch/issues/198344.
+            # Unequal shards go through a padded staging buffer, which is not
+            # registered symmetric memory.
             if not self.layout.has_equal_shard_sizes:
                 raise NotImplementedError(
                     "Symmetric-memory reduce_scatter() requires equal shard sizes."
@@ -609,7 +606,7 @@ class DBuffer:
             )
         else:
             chunks = self._peer_chunks(self, placements, axis)
-            dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
+            _uneven_reduce_scatter(out.local_buffer, chunks, reduce_op, group)
 
         if self.is_symmetric_memory and partial_placement.reduce_op == "avg":
             out.local_buffer.div_(self.mesh.size(axis))
@@ -655,3 +652,81 @@ class DBuffer:
             shape=tensor_shape,
             stride=local_tensor.stride(),
         )
+
+
+# (id(layout), id(mesh), placement types and reprs, mesh_axis) -> (layout, mesh, peer ranges).
+# The entry keeps layout and mesh alive, so their ids cannot be reused by other objects.
+_PEER_RANGES: dict[tuple, tuple[GlobalLayout, DeviceMesh, tuple[Range, ...]]] = {}
+
+
+def _peer_ranges(
+    layout: GlobalLayout, mesh: DeviceMesh, placements: tuple[Placement, ...], mesh_axis: int
+) -> tuple[Range, ...]:
+    """Global ranges of every peer on ``mesh_axis``, in group-rank order.
+
+    Layouts and meshes are fixed for a buffer's lifetime, while every unequal collective
+    needs all peer ranges; each lookup scans the mesh, so compute them once. DBuffer
+    placements define ``__eq__`` without ``__hash__``, so the key uses their type and repr.
+    """
+    key = (
+        id(layout),
+        id(mesh),
+        tuple((type(placement).__name__, repr(placement)) for placement in placements),
+        mesh_axis,
+    )
+    cached = _PEER_RANGES.get(key)
+    if cached is None:
+        ranges = tuple(
+            layout.get_rank_range(mesh, placements, peer)
+            for peer in dist.get_process_group_ranks(mesh.get_group(mesh_axis))
+        )
+        cached = _PEER_RANGES[key] = (layout, mesh, ranges)
+    return cached[2]
+
+
+def _uneven_all_gather(
+    chunks: list[torch.Tensor], local_buffer: torch.Tensor, group: dist.ProcessGroup
+) -> None:
+    """All-gather unequal shards into ``chunks`` with one equal-size all-gather.
+
+    PyTorch implements a list all-gather with unequal sizes as one NCCL broadcast per
+    peer. Unpadded shards differ by at most a row or block, so padding every shard to
+    the largest one in a staging buffer costs little and keeps a single all-gather.
+    """
+    width = max(chunk.numel() for chunk in chunks)
+    if width == 0:
+        return
+    send = local_buffer.new_empty(width)
+    send[: local_buffer.numel()].copy_(local_buffer)
+    staging = local_buffer.new_empty(width * len(chunks))
+    dist.all_gather_into_tensor(staging, send, group=group)
+    rows = staging.view(len(chunks), width)
+    pairs = [
+        (chunk, rows[peer, : chunk.numel()]) for peer, chunk in enumerate(chunks) if chunk.numel()
+    ]
+    torch._foreach_copy_([chunk for chunk, _ in pairs], [row for _, row in pairs])
+
+
+def _uneven_reduce_scatter(
+    output: torch.Tensor,
+    chunks: list[torch.Tensor],
+    op: dist.ReduceOp,
+    group: dist.ProcessGroup,
+) -> None:
+    """Reduce-scatter unequal ``chunks`` into ``output`` with one equal-size reduce-scatter.
+
+    The list form runs one NCCL reduce per peer. Each chunk is copied into a row of a
+    staging buffer padded to the largest chunk; padding is reduced and discarded.
+    """
+    width = max(chunk.numel() for chunk in chunks)
+    if width == 0:
+        return
+    staging = output.new_empty(width * len(chunks))
+    rows = staging.view(len(chunks), width)
+    pairs = [
+        (rows[peer, : chunk.numel()], chunk) for peer, chunk in enumerate(chunks) if chunk.numel()
+    ]
+    torch._foreach_copy_([row for row, _ in pairs], [chunk for _, chunk in pairs])
+    received = output.new_empty(width)
+    dist.reduce_scatter_tensor(received, staging, op=op, group=group)
+    output.copy_(received[: output.numel()])
