@@ -809,8 +809,8 @@ async def test_failed_requests_are_reported(path, replies, expected_by_path):
 class TextDetokenizer:
     """Stands in for the incremental detokenizer, which only accepts HF fast tokenizers."""
 
-    def __init__(self, tokenizer, prompt_tokens):
-        del prompt_tokens
+    def __init__(self, tokenizer, prompt_tokens, *, remove_eos=True):
+        del prompt_tokens, remove_eos
         self._tokenizer = tokenizer
         self.text = ""
 
@@ -822,6 +822,9 @@ class TextDetokenizer:
     @property
     def text_length(self):
         return len(self.text)
+
+    def finish(self):
+        return ""
 
 
 def build_streaming_app(path, client, monkeypatch, **config):
@@ -954,6 +957,10 @@ async def test_streaming_partial_admission_failure_aborts_admitted_work(path, mo
     assert response.status_code == 500
     assert await response.get_data(as_text=True) == "Error submitting request: zmq send failed"
     assert client.aborted == [1, 2]
+
+
+@pytest.mark.asyncio
+@PATHS
 async def test_non_object_json_body_is_rejected_before_submission(path, monkeypatch):
     """A JSON array is not a request object; reject it instead of failing with a 500."""
     client = ReplyingClient()
@@ -964,6 +971,10 @@ async def test_non_object_json_body_is_rejected_before_submission(path, monkeypa
     assert response.status_code == 400
     assert "Invalid or missing JSON body" in (await response.get_data(as_text=True))
     assert client.prompt_tokens == []
+
+
+@pytest.mark.asyncio
+@PATHS
 async def test_streaming_usage_counts_cached_tokens_per_prompt(path, monkeypatch):
     """Completions sum cached tokens over their prompts; chat choices share one prompt."""
     client = ReplyingClient(
