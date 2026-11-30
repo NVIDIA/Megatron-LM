@@ -984,6 +984,72 @@ class TestTEWrappers:
             assert module.weight0 is parameter
             assert torch.equal(module.weight0, expected)
 
+    @pytest.mark.parametrize(
+        "backend,precision,rejected",
+        [
+            ("triton", "fp8", True),
+            ("triton", "fp8-eval", True),
+            ("triton", "bf16", False),
+            ("te_native", "fp8", False),
+        ],
+        ids=["triton-fp8", "triton-fp8-eval", "triton-bf16", "te-native-fp8"],
+    )
+    @pytest.mark.parametrize("layer", ["linear", "layernorm-linear"])
+    def test_batch_invariant_triton_rejects_per_module_fp8(
+        self, backend, precision, rejected, layer
+    ):
+        """The triton batch-invariant backend replaces TE's dense GEMM with a BF16 kernel, so a
+        dense TE linear that quant_recipe makes FP8 fails when it is built, not at its first
+        GEMM. A module that trains in BF16 but evaluates in FP8 (fp8-eval) fails the same way."""
+        fp8_recipe = {"fp8_quantization_recipe": "mxfp8", "override_nonquantized_autocast": True}
+        params = {
+            "transformer_engine_config_type": "TEQuantizationParams",
+            "training_recipe": fp8_recipe if precision == "fp8" else {},
+        }
+        if precision == "fp8-eval":
+            params["evaluation_recipe"] = fp8_recipe
+        recipe = RecipeConfig.from_config_dict(
+            {
+                "configs": {"fc1": params},
+                "matchers": {
+                    "fc1": {
+                        "config": "fc1",
+                        "type": "glob",
+                        "pattern": "*linear_fc1",
+                        "enabled": True,
+                    }
+                },
+            }
+        )
+        config = _config(
+            batch_invariant_mode=True,
+            batch_invariant_backend=backend,
+            attention_backend=AttnBackend.flash,
+            flash_attention_version=3,
+            normalization="RMSNorm",
+            quant_recipe=recipe,
+        )
+        layer_cls = TEColumnParallelLinear if layer == "linear" else TELayerNormColumnParallelLinear
+
+        def build():
+            return layer_cls(
+                128,
+                256,
+                config=config,
+                init_method=init_method_normal(0.02),
+                gather_output=False,
+                bias=False,
+                skip_bias_add=False,
+                is_expert=False,
+                name="decoder.layers.0.mlp.linear_fc1",
+            )
+
+        if rejected:
+            with pytest.raises(ValueError, match="batch_invariant_backend='triton'"):
+                build()
+        else:
+            build()
+
     @pytest.mark.parametrize("return_argmax", [False, True])
     def test_te_fused_cross_entropy_replays(self, return_argmax):
         seeded()

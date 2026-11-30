@@ -155,6 +155,70 @@ def _random_splits(total, num_parts):
     return lens
 
 
+@pytest.mark.parametrize("transformer_impl", ["transformer_engine", "inference_optimized"])
+def test_triton_backend_rejects_fp8_te_gemms(transformer_impl):
+    """The triton backend's dense GEMM takes no quantized operands, so TransformerConfig rejects
+    FP8 for TE layers. Inference-optimized layers run their own GEMMs in inference, so their FP8
+    is accepted. (TE layers reject a per-module quant_recipe precision when they resolve it.)"""
+
+    def build():
+        TransformerConfig(
+            num_layers=1,
+            hidden_size=64,
+            num_attention_heads=4,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            attention_backend=AttnBackend.flash,
+            flash_attention_version=_BIK_FA_VERSION,
+            attention_dropout=0.0,
+            batch_invariant_mode=True,
+            batch_invariant_backend="triton",
+            transformer_impl=transformer_impl,
+            add_bias_linear=transformer_impl != "inference_optimized",
+            normalization="RMSNorm",
+            fp8="hybrid",
+            fp8_recipe="mxfp8",
+        )
+
+    if transformer_impl == "transformer_engine":
+        with pytest.raises(AssertionError, match="batch_invariant_backend='triton'"):
+            build()
+    else:
+        build()
+
+
+@pytest.mark.parametrize("num_layers", [2, 3], ids=["all-bf16", "one-quantized-layer"])
+def test_triton_backend_follows_the_bf16_layer_policy(num_layers):
+    """A global FP8 recipe whose first/last-layer BF16 policy keeps every layer BF16 runs no
+    quantized TE GEMM, so triton accepts it; one layer outside the policy is rejected."""
+
+    def build():
+        TransformerConfig(
+            num_layers=num_layers,
+            hidden_size=64,
+            num_attention_heads=4,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            attention_backend=AttnBackend.flash,
+            flash_attention_version=_BIK_FA_VERSION,
+            attention_dropout=0.0,
+            batch_invariant_mode=True,
+            batch_invariant_backend="triton",
+            normalization="RMSNorm",
+            fp8="hybrid",
+            fp8_recipe="mxfp8",
+            first_last_layers_bf16=True,
+            num_layers_at_start_in_bf16=1,
+            num_layers_at_end_in_bf16=1,
+        )
+
+    if num_layers == 2:
+        build()
+    else:
+        with pytest.raises(AssertionError, match="batch_invariant_backend='triton'"):
+            build()
+
+
 # ============================================================================
 # Randomized Batch Invariant Tests
 # ============================================================================

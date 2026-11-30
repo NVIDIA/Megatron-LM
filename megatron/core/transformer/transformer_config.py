@@ -5179,6 +5179,31 @@ class TransformerConfig(ModelParallelConfig):
                 "Batch invariant mode does not support NVFP4: tensor-global "
                 "activation scaling depends on neighboring batch rows."
             )
+            # The triton backend replaces TE's dense GEMM with a kernel that takes no quantized
+            # operands. Inference-optimized layers run their own GEMMs in inference, and TE
+            # layers check per-module quant_recipe precisions when they resolve them.
+            if (
+                self.transformer_impl == "transformer_engine"
+                and self.batch_invariant_backend == "triton"
+            ):
+                # A global FP8/FP4 recipe quantizes some TE dense GEMM unless the first/last-layer
+                # BF16 policy covers every decoder layer, and no module outside that policy
+                # quantizes: the MTP layers and the MXFP8 LM head take the global context.
+                bf16_layers = (
+                    self.num_layers_at_start_in_bf16 + self.num_layers_at_end_in_bf16
+                    if self.first_last_layers_bf16
+                    else 0
+                )
+                quantizes_te_gemm = bool(self.fp8 or self.fp4) and (
+                    bf16_layers < self.num_layers
+                    or bool(self.mtp_num_layers)
+                    or self.fp8_output_proj
+                )
+                assert not quantizes_te_gemm, (
+                    "batch_invariant_backend='triton' runs TE's dense GEMMs on a BF16 "
+                    "batch-invariant kernel and does not support FP8/FP4; use "
+                    "batch_invariant_backend='te_native'."
+                )
             assert (
                 self.attention_backend == AttnBackend.flash
             ), "Batch invariant mode only supports FlashAttention (--attention-backend flash)"
