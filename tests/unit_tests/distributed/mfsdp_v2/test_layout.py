@@ -38,7 +38,7 @@ def test_layout_aligns_fragment_offsets_to_rows():
 def test_uneven_layout_packs_without_padding_and_snaps_to_row_boundaries():
     """The uneven builder stores exactly the data and rounds the even split to a row edge."""
     shapes = [torch.Size((2, 6)), torch.Size((4, 4)), torch.Size((1, 2))]
-    layout = layout_builder.build_for_row_atomic_unpadding(shapes, dp_size=2)
+    layout = layout_builder.build_for_row_atomic_unpadding(shapes, dp_size=2, tensor_alignment=1)
 
     assert layout.tensor_shapes == tuple(shapes)
     assert layout.tensor_to_offset == (0, 12, 28)
@@ -51,13 +51,42 @@ def test_uneven_layout_packs_without_padding_and_snaps_to_row_boundaries():
 def test_uneven_layout_keeps_blocks_whole():
     """Block boundaries, not row boundaries, are the snapping unit for BlockAtomic."""
     shapes = [torch.Size((4, 3)), torch.Size((6, 2))]
-    layout = layout_builder.build_for_row_atomic_unpadding(shapes, dp_size=4, block_size=2)
+    layout = layout_builder.build_for_row_atomic_unpadding(
+        shapes, dp_size=4, block_size=2, tensor_alignment=1
+    )
 
     assert layout.size == 24
     # Even splits 6, 12, 18: P0 blocks are 6 elements, P1 blocks are 4 elements starting at 12,
     # so 18 is equidistant from 16 and 20 and rounds down.
     assert layout.rank_to_offset == (0, 6, 12, 16)
     assert [layout.rank_size(rank) for rank in range(4)] == [6, 6, 4, 8]
+
+
+def test_uneven_layout_aligns_tensor_offsets():
+    """Every tensor starts at a multiple of the alignment, so views stay kernel-aligned.
+
+    1-element gains followed by a matrix would otherwise put the matrix at element 3. Rank
+    boundaries may fall in an alignment gap, and still never split a row.
+    """
+    shapes = [torch.Size((1,)), torch.Size((1,)), torch.Size((1,)), torch.Size((24, 96))]
+    layout = layout_builder.build_for_row_atomic_unpadding(shapes, dp_size=4)
+
+    alignment = layout_builder.UNPADDED_TENSOR_ALIGNMENT
+    assert layout.tensor_to_offset == (0, alignment, 2 * alignment, 3 * alignment)
+    assert layout.size == 3 * alignment + 24 * 96
+    layout.validate_for_row_atomic()
+    for start in layout.rank_to_offset[1:]:
+        assert start <= 3 * alignment or (start - 3 * alignment) % 96 == 0
+
+    # MXFP8 tensors already end on 1024-element multiples, so their offsets do not move.
+    mxfp8 = [torch.Size((64, 32)), torch.Size((32, 64))]
+    assert layout_builder.build_for_row_atomic_unpadding(
+        mxfp8, dp_size=2, block_size=32
+    ) == layout_builder.build_for_row_atomic_unpadding(
+        mxfp8, dp_size=2, block_size=32, tensor_alignment=1
+    )
+    with pytest.raises(ValueError, match="Tensor alignment must be positive"):
+        layout_builder.build_for_row_atomic_unpadding(shapes, dp_size=2, tensor_alignment=0)
 
 
 def test_uneven_layout_leaves_ranks_empty_when_boundaries_are_scarce():

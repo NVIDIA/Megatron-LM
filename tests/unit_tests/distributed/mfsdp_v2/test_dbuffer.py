@@ -31,11 +31,13 @@ def _row_atomic_layout(tensors, mesh, shard_layout, *, block_size=1):
 
 
 def _assert_layout_matches_shard_layout(layout, tensors, shard_layout) -> None:
-    """Padded layouts have equal segments; unpadded ones store exactly the data."""
+    """Padded layouts have equal segments; unpadded ones store the data at aligned offsets."""
     if shard_layout is ShardLayout.PADDED:
         assert layout.has_equal_shard_sizes
     else:
-        assert layout.size == sum(tensor.numel() for tensor in tensors)
+        alignment = layout_builder.UNPADDED_TENSOR_ALIGNMENT
+        assert all(offset % alignment == 0 for offset in layout.tensor_to_offset)
+        assert layout.size == layout.tensor_to_offset[-1] + tensors[-1].numel()
 
 
 def _same_tensors_on_all_ranks(device: torch.device) -> list[torch.Tensor]:
