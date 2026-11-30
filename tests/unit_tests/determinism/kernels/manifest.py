@@ -126,6 +126,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="wide_residual_shortcut_moe",
         sources=(
             "megatron/core/fusions/wide_residual_shortcut/api.py",
+            "megatron/core/fusions/wide_residual_shortcut/configs.py",
             "megatron/core/fusions/wide_residual_shortcut/forward_kernel.py",
             "megatron/core/fusions/wide_residual_shortcut/backward_kernel.py",
             "megatron/core/fusions/wide_residual_shortcut/replay_kernel.py",

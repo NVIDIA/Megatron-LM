@@ -462,9 +462,9 @@ class HybridStack(MegatronModule):
                 )
                 for layer in self.layers
             ]
+        self._residual_stream_atomic_layer_pairs = self._shortcut_layer_pairs()
         if config.moe_shortcut_wide_residual_norm_fusion and self.uses_wide_residual_stream:
             link_residual_seams(self, prefix=name or "")
-        self._residual_stream_atomic_layer_pairs = self._shortcut_layer_pairs()
         self._execution_layer_config_list = [
             self.layer_config_list[layer_index] for layer_index in self._execution_layer_indices
         ]
@@ -753,6 +753,7 @@ class HybridStack(MegatronModule):
         mhc_layer_managers, mhc_block_ends = self._build_mhc_recompute_layer_plan(use_mhc_recompute)
         use_residual_stream_recompute = (
             self.uses_wide_residual_stream
+            and not self.config.moe_shortcut_wide_residual_norm_fusion
             and wide_residual_recompute_enabled(self.config, self.training)
         )
         residual_stream_recompute_plan = (

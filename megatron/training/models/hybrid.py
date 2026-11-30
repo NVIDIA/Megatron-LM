@@ -145,41 +145,45 @@ def _check_modelopt_spec_supported(use_wide_residual: bool) -> None:
 
 
 def resolve_hybrid_stack_spec(model_config: HybridModelConfig) -> ModuleSpec:
-    """Return the configured stack spec, or the default one for the transformer config."""
-    config = model_config.transformer
-    spec = model_config.hybrid_stack_spec
-    use_wide_residual = config.wide_residual is not None
-    if spec is None:
-        modelopt = model_config.transformations is not None or model_config.restore_modelopt_state
-        if config.rmsnorm_impl != "te" and modelopt:
-            raise ValueError("rmsnorm_impl='liger' is not supported by ModelOpt Hybrid specs.")
-        if model_config.transformations is not None:
-            _check_modelopt_spec_supported(use_wide_residual)
-            options = model_config.transformations
-            return get_hybrid_stack_modelopt_spec(
-                remap_te_layernorm=not options.default_te_spec,
-                use_default_te_spec=options.default_te_spec,
-                moe_grouped_gemm=options.moe_grouped_gemm,
-            )
-        if config.transformer_impl == "inference_optimized":
-            spec = (
-                wide_residual_hybrid_inference_stack_spec
-                if use_wide_residual
-                else hybrid_inference_stack_spec
-            )
-        elif model_config.restore_modelopt_state:
-            # Bridge loads without Megatron-LM's checkpoint key aliases.
-            _check_modelopt_spec_supported(use_wide_residual)
-            return get_hybrid_stack_modelopt_spec(
-                local_core_attention=False, remap_te_layernorm=False
-            )
-        else:
-            spec = (
-                wide_residual_hybrid_stack_spec if use_wide_residual else default_hybrid_stack_spec
-            )
-    if use_wide_residual and config.moe_shortcut_wide_residual_norm_fusion:
-        spec = shortcut_fusion_stack_spec(spec)
-    return with_norm_backend(spec, config.rmsnorm_impl)
+    """Return the configured stack spec, or the default one for the transformer config.
+
+    ``rmsnorm_impl`` chooses the norm backend of the returned spec (``with_norm_backend``).
+    """
+    norm_backend = model_config.transformer.rmsnorm_impl
+    use_wide_residual = model_config.transformer.wide_residual is not None
+
+    def configure_spec(spec: ModuleSpec) -> ModuleSpec:
+        if use_wide_residual and model_config.transformer.moe_shortcut_wide_residual_norm_fusion:
+            spec = shortcut_fusion_stack_spec(spec)
+        return with_norm_backend(spec, norm_backend)
+
+    if model_config.hybrid_stack_spec is not None:
+        return configure_spec(model_config.hybrid_stack_spec)
+    modelopt = model_config.transformations is not None or model_config.restore_modelopt_state
+    if norm_backend != "te" and modelopt:
+        raise ValueError("rmsnorm_impl='liger' is not supported by ModelOpt Hybrid specs.")
+    if model_config.transformations is not None:
+        _check_modelopt_spec_supported(use_wide_residual)
+        options = model_config.transformations
+        return get_hybrid_stack_modelopt_spec(
+            remap_te_layernorm=not options.default_te_spec,
+            use_default_te_spec=options.default_te_spec,
+            moe_grouped_gemm=options.moe_grouped_gemm,
+        )
+    if model_config.transformer.transformer_impl == "inference_optimized":
+        return configure_spec(
+            wide_residual_hybrid_inference_stack_spec
+            if use_wide_residual
+            else hybrid_inference_stack_spec
+        )
+    if model_config.restore_modelopt_state:
+        # Megatron-Bridge compatibility only; Megatron-LM uses model_config.transformations above.
+        # Keeps the unfused norm keys: Bridge loads without Megatron-LM's checkpoint key aliases.
+        _check_modelopt_spec_supported(use_wide_residual)
+        return get_hybrid_stack_modelopt_spec(local_core_attention=False, remap_te_layernorm=False)
+    return configure_spec(
+        wide_residual_hybrid_stack_spec if use_wide_residual else default_hybrid_stack_spec
+    )
 
 
 class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):

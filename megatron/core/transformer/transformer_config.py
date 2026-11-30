@@ -61,7 +61,7 @@ def _validate_shortcut_fusion_config(config, *, mxfp8_handoff=False):
     """Reject features the fused residual seam kernels do not implement."""
     if not config.moe_shortcut_wide_residual_norm_fusion:
         return
-    wr, interval = config.wide_residual, config.residual_stream_recompute_num_layers
+    wr = config.wide_residual
     # Under MXFP8 each fused read hands reader zero to its consumer Linear directly as MXFP8.
     mxfp8 = mxfp8_handoff or (bool(config.fp8) and config.fp8_recipe == "mxfp8")
     # A shortcut block hands its MoE read to the shared expert's first Linear alone; a standalone
@@ -70,7 +70,6 @@ def _validate_shortcut_fusion_config(config, *, mxfp8_handoff=False):
     recompute = set(config.recompute_modules or ()) & {
         "layernorm",
         "shortcut_pre_mlp_layernorm",
-        "residual_stream",
     }
     unsupported = {
         "wide_residual=None": wr is None,
@@ -92,18 +91,12 @@ def _validate_shortcut_fusion_config(config, *, mxfp8_handoff=False):
         "moe_shortcut_post_norm": config.moe_shortcut_post_norm,
         "moe_shared_expert_overlap": config.moe_shared_expert_overlap,
         "full recompute": config.recompute_granularity not in (None, "selective"),
-        # The fused seams own these norms and replay residuals themselves.
+        # The fused seams own these norms.
         f"{sorted(recompute)} recompute": bool(recompute),
-        "residual_stream_recompute_num_layers < 1": interval is not None
-        and (isinstance(interval, bool) or not isinstance(interval, int) or interval < 1),
         # Seams pass unwritten writes between layers; graphs must capture whole blocks/stacks.
         "per-layer CUDA graphs (cuda_graph_modules)": (
             config.cuda_graph_impl != "none"
             and bool(normalize_cuda_graph_modules(config.cuda_graph_modules)[0])
-        ),
-        # The Python replay manager runs outside graph capture.
-        "checkpoint replay with CUDA graphs": (
-            (interval or 1) > 1 and config.cuda_graph_impl != "none"
         ),
         "cpu_offloading": config.cpu_offloading,
         "fine-grained offloading other than fused_group_mlp": (
@@ -825,8 +818,8 @@ class TransformerConfig(ModelParallelConfig):
             enable_mhc_connections=True. Cannot be used with "mlp".
     "shortcut_pre_mlp_layernorm": recompute the shortcut router's input normalization.
             Requires moe_shortcut_connection=True and selective recomputation.
-    "residual_stream": replay wide-residual reads, connected norms, and writes via
-            CheckpointWithoutOutput + CheckpointWithoutOutputManager.
+    "residual_stream": replay wide-residual reads, connected norms, and writes. Fused
+            seams use their own replay kernels.
     "dsa_simple_routing": recompute the simplified DSA routing top-k in the backward pass
             instead of saving the forward indices, trading backward compute for roughly
             O(batch * seq_len * dsa_indexer_topk) of index storage. Applies only to the
@@ -1602,8 +1595,7 @@ class TransformerConfig(ModelParallelConfig):
     """Fuse each wide-residual write with the next layer's read and RMSNorm in one GB300 kernel
     (megatron/core/fusions/wide_residual_shortcut); HybridModel splits those norms out of their
     projections. With or without moe_shortcut_connection: a standalone MoE layer takes its fused
-    read whole, in BF16. residual_stream_recompute_num_layers=N > 1 replays residuals
-    bit-exactly."""
+    read whole, in BF16."""
 
     wide_residual: Optional[WideResidualConfig] = None
     """Optional streamwise wide-residual architecture configuration.
@@ -1618,9 +1610,7 @@ class TransformerConfig(ModelParallelConfig):
     ``None`` places all local layers in one block. This setting requires selective
     recomputation with ``"residual_stream"`` in ``recompute_modules``.
 
-    With ``moe_shortcut_wide_residual_norm_fusion`` the fused seams replay residuals
-    themselves instead: N is the number of seams per replay interval, ``None`` or 1 disables
-    replay, and ``"residual_stream"`` must not be in ``recompute_modules`` (it is rejected).
+    With shortcut fusion, the fused seams replay writes within the same local layer blocks.
     """
 
     ####################
@@ -3541,10 +3531,7 @@ class TransformerConfig(ModelParallelConfig):
                     "'residual_stream' recomputation requires cuda_graph_impl='none' because "
                     "its Python checkpoint manager remains outside CUDA graph capture."
                 )
-        elif (
-            self.residual_stream_recompute_num_layers is not None
-            and not self.moe_shortcut_wide_residual_norm_fusion
-        ):
+        elif self.residual_stream_recompute_num_layers is not None:
             raise ValueError(
                 "residual_stream_recompute_num_layers requires selective recomputation with "
                 "'residual_stream' in recompute_modules."

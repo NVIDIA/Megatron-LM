@@ -259,10 +259,10 @@ def fused_seam(
     ``(residual, *readers)``.
 
     ``reads``/``gammas`` hold each reader's read logits and RMSNorm weight. ``outputs`` gives
-    each reader's format (default BF16): "mxfp8" emits it directly from FP32 as rowwise MXFP8, or
-    a tuple of two consumers' formats (e.g. ("bf16", "mxfp8"), "both" for short) returns one
-    output per consumer in that order. A true entry in ``compact_scales_for_tp`` selects all-gather
-    order for that reader's forward scales and replayed column scales. Consumer gradients
+    each reader's format (default BF16). "mxfp8" emits rowwise MXFP8 directly from FP32.
+    Only the last reader may specify two formats (e.g. ("bf16", "mxfp8"), "both" for short),
+    returning one output per consumer in that order. A true entry in ``compact_scales_for_tp``
+    selects all-gather order for that reader's forward and replayed column scales. Consumer gradients
     are summed by the backward kernel. With gradients the write records into ``interval`` (a
     ReplayInterval), and each MXFP8 reader's ``columns`` entry is a ColumnSlot that the interval's
     replay fills with its columnwise operand, for its consumers' weight-gradient GEMMs; the
@@ -280,6 +280,8 @@ def fused_seam(
     slots = (None,) * len(reads) if columns is None else tuple(columns)
     if len(uses) != len(reads) or len(slots) != len(reads):
         raise ValueError("a seam takes one output format and column slot per reader")
+    if len(uses) == 2 and len(uses[0]) == 2:
+        raise ValueError("only the last seam reader may have two consumers")
     options = (
         num_streams,
         interval,

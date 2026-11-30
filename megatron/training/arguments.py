@@ -481,7 +481,7 @@ def validate_args(args, defaults={}):
         * args.context_parallel_size
     )
 
-    from megatron.training.config import InferenceSetupConfig, RLConfig
+    from megatron.training.config import InferenceSetupConfig, LoggerConfig, RLConfig
 
     rl_cfg = _default_config_from_args(RLConfig, args)
     _default_config_from_args(InferenceSetupConfig, args).validate()
@@ -910,15 +910,7 @@ def validate_args(args, defaults={}):
         "parameters sharded. Use DDP or --use-distributed-optimizer instead."
     )
     if args.moe_shortcut_wide_residual_norm_fusion:
-        # With fused residual seams a layer returns its unwritten input residual (the next layer's
-        # seam applies its write), so the per-layer residual metrics cannot be observed.
-        residual_metrics = {"layer-residual-accumulator-l2", "layer-residual-contribution-l2"}
-        requested = {spec.strip().rpartition(":")[0] for spec in getattr(args, "tensor_metrics", ())}
-        assert not requested & residual_metrics, (
-            f"--moe-shortcut-wide-residual-norm-fusion does not support the tensor metrics "
-            f"{sorted(requested & residual_metrics)}: a fused layer's output is its unwritten "
-            "input residual."
-        )
+        _default_config_from_args(LoggerConfig, args).validate_shortcut_fusion_metrics()
 
     if args.use_torch_fsdp2:
         assert is_torch_min_version("2.4.0"), \
