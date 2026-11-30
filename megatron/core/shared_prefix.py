@@ -55,6 +55,22 @@ def check_hidden_dropout(packed_seq_params: PackedSeqParams | None, stack: torch
         raise NotImplementedError("shared-prefix batches do not support hidden dropout")
 
 
+def check_shared_prefix_rows(
+    plan: SharedPrefixPlan, rows: int, consumer: str = "attention"
+) -> None:
+    """Refuse a tensor that does not hold exactly the rows of the padded layout. `rows` counts
+    the rows of all context-parallel ranks. `consumer` names the caller in the message.
+
+    Fused RoPE takes the rows from the segment boundaries and does not compare them with the
+    tensor. Past the last row of the tensor it can read and write out of bounds. A row after
+    the last boundary is written neither in its output nor in its gradient."""
+    if plan.num_rows != rows:
+        raise ValueError(
+            f"the shared-prefix layout spans {plan.num_rows} rows but {consumer} received "
+            f"{rows} tokens; the last slot must end at the last token"
+        )
+
+
 def get_shared_prefix_plan(
     packed_seq_params: PackedSeqParams, device: torch.device | str | None = None
 ) -> SharedPrefixPlan:

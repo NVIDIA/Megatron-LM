@@ -17,7 +17,11 @@ from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.utils import invoke_custom_layer
 from megatron.core.packed_seq_params import PackedSeqParams, require_flat
-from megatron.core.shared_prefix import capturing_cuda_graph, get_shared_prefix_plan
+from megatron.core.shared_prefix import (
+    capturing_cuda_graph,
+    check_shared_prefix_rows,
+    get_shared_prefix_plan,
+)
 from megatron.core.transformer import cuda_graphs
 from megatron.core.transformer.attention import Attention
 from megatron.core.transformer.enums import AttnMaskType, CudaGraphModule
@@ -296,15 +300,24 @@ def test_core_attention_refuses_unless_checked():
         )
 
 
-def test_gathered_call_refuses_a_layout_beyond_its_tokens():
+@pytest.mark.parametrize("rows", [18, 40])
+def test_gathered_call_refuses_rows_that_differ_from_the_layout(rows):
     """Without total_tokens the plan cannot tell that the pack counts the rows of all
-    context-parallel ranks and attention got the rows of one."""
+    context-parallel ranks and attention got the rows of one. A tensor with rows after the last
+    slot is refused too. A layer without RoPE gets the check here."""
     layer = SimpleNamespace(pg_collection=SimpleNamespace(cp=None))
-    tokens = torch.zeros(18, 2, 4)
-    with pytest.raises(ValueError, match="spans 36 rows but attention received 18 tokens"):
+    tokens = torch.zeros(rows, 2, 4)
+    with pytest.raises(ValueError, match=f"spans 36 rows but attention received {rows} tokens"):
         Attention._shared_prefix_core_attention(
             layer, tokens, tokens, tokens, _pack(total_tokens=None)
         )
+
+
+def test_row_check_names_its_consumer():
+    """A consumer other than attention reports the rows under its own name."""
+    plan = get_shared_prefix_plan(_pack(total_tokens=None))
+    with pytest.raises(ValueError, match="spans 36 rows but the mixer received 18 tokens"):
+        check_shared_prefix_rows(plan, 18, consumer="the mixer")
 
 
 @pytest.mark.parametrize("stack_type", [TransformerBlock, HybridStack])

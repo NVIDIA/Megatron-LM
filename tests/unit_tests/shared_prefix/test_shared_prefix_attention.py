@@ -6,21 +6,47 @@ A parity case builds a tiny model and runs both packs on the same weights; the l
 loss, the MTP loss and the gradient of every parameter must agree (shared_prefix_test_utils).
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from megatron.core.extensions.transformer_engine import (
+    TEColumnParallelLinear,
+    TEDotProductAttention,
+    TERowParallelLinear,
+)
+from megatron.core.models.common.embeddings import rope_utils
 from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_emb
-from megatron.core.transformer.attention import Attention
+from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_layer_with_transformer_engine_submodules,
+)
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.attention import (
+    Attention,
+    CrossAttention,
+    CrossAttentionSubmodules,
+    SelfAttention,
+)
+from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.shared_prefix.shared_prefix_test_utils import (
+    NO_MAMBA_GRADS_TOLERANCE,
+    NO_MAMBA_LOGITS_TOLERANCE,
+    Pack,
     assert_parity,
     build_batch,
     build_model,
+    compare_runs,
     cp_partition_rows,
+    device,
     model_parallel,
     requires_gathered_call,
     run_pack,
+    unit_loss_scales,
 )
 from tests.unit_tests.test_utilities import Utils
 
@@ -102,6 +128,142 @@ def test_parity_with_config(monkeypatch, overrides, gathered_calls):
     monkeypatch.setattr(Attention, "_shared_prefix_core_attention", counted)
     assert_parity(f"fp32-attn_gqa-{overrides}", "attn_gqa", "two_prompts", "fp32", **overrides)
     assert len(calls) == gathered_calls
+
+
+@requires_gathered_call
+@pytest.mark.parametrize(
+    "fused_rope, key_value_fields",
+    [
+        # Query slots and no key-value slots: the keys would rotate with the stored lengths.
+        (True, dict(cu_seqlens_kv_padded=None)),
+        (False, dict(cu_seqlens_kv=None, cu_seqlens_kv_padded=None)),
+    ],
+    ids=["fused_rope-no_key_value_slots", "unfused_rope-no_key_value_boundaries"],
+)
+def test_keys_rotate_with_the_query_boundaries(monkeypatch, fused_rope, key_value_fields):
+    """The gathered call reads each key at the row of its query, so RoPE rotates the keys with
+    the boundaries of the queries. A pack with padded slots gives the same logits and gradients
+    with other key-value boundaries, through the forward and the backward of the model."""
+    with model_parallel(), unit_loss_scales():
+        handle = build_model("gpt_attn", apply_rope_fusion=fused_rope)
+        _, _, shared_pack = build_batch("padded_slots", handle.vocab_size, handle.halo)
+        assert shared_pack.padded
+        as_built = run_pack(handle, shared_pack)
+        build = Pack.packed_seq_params
+        monkeypatch.setattr(
+            Pack,
+            "packed_seq_params",
+            lambda self, on, cp_size=1: replace(build(self, on, cp_size), **key_value_fields),
+        )
+        changed = run_pack(handle, shared_pack)
+        diff = compare_runs(changed, as_built)
+    assert diff["logits_max_rel"] < NO_MAMBA_LOGITS_TOLERANCE, diff["logits_max_rel"]
+    assert diff["grad_max_rel"] < NO_MAMBA_GRADS_TOLERANCE, diff["grad_worst"]
+
+
+def _layer_with_recorded_fused_rope(monkeypatch, attention_class, submodules) -> tuple:
+    """One bf16 attention layer with fused RoPE, its rotary table, and the rows and the
+    boundaries of every call of the fused kernel. A recorder stands in for the kernel: a call
+    that is not refused must not address rows out of bounds in the test process."""
+    kernel_calls = []
+
+    def record(t, cu_seqlens, *args, **kwargs):
+        kernel_calls.append((t.shape[0], cu_seqlens.tolist()))
+        return t
+
+    monkeypatch.setattr(rope_utils, "fused_apply_rotary_pos_emb_thd", record)
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=64,
+        num_attention_heads=2,
+        kv_channels=32,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        add_bias_linear=False,
+        apply_rope_fusion=True,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        use_cpu_initialization=True,
+    )
+    layer = attention_class(
+        config,
+        submodules,
+        layer_number=1,
+        attn_mask_type=AttnMaskType.causal,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"]),
+    ).to(device())
+    rotary = RotaryEmbedding(kv_channels=32, rotary_percent=1.0, cp_group=layer.pg_collection.cp)(
+        6, packed_seq=True
+    )
+    return layer, rotary, kernel_calls
+
+
+def _two_segments(key_value_boundaries: tuple = (0, 4, 8)) -> PackedSeqParams:
+    """Two segments of 4 rows. The second continues 2 tokens of the first."""
+
+    def int32(values):
+        return torch.tensor(values, dtype=torch.int32, device=device())
+
+    return PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=int32([0, 4, 8]),
+        cu_seqlens_kv=int32(key_value_boundaries),
+        max_seqlen_q=6,
+        max_seqlen_kv=6,
+        seq_prefix=int32([-1, 0]),
+        seq_prefix_len=int32([0, 2]),
+        seq_prefix_halo=1,
+    )
+
+
+@requires_gathered_call
+@pytest.mark.parametrize("rows", [6, 10], ids=["layout_past_the_rows", "rows_past_the_layout"])
+def test_attention_checks_the_rows_before_fused_rope(monkeypatch, rows):
+    """Fused RoPE takes the rows from the segment boundaries and does not compare them with the
+    tensor. With boundaries [0, 4, 8] it can write rows 6 and 7 of a six-row tensor. It would
+    leave rows 8 and 9 of a ten-row tensor unwritten, in the output and in the gradient. The
+    attention forward refuses both tensors before the kernel runs, so there is no backward. The
+    pack sets no total_tokens, so the plan cannot tell."""
+    with model_parallel():
+        layer, rotary, kernel_calls = _layer_with_recorded_fused_rope(
+            monkeypatch,
+            SelfAttention,
+            get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
+        )
+        hidden = torch.randn(rows, 1, 64, device=device(), dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match=f"spans 8 rows but attention received {rows} tokens"):
+            layer(hidden, None, rotary_pos_emb=rotary, packed_seq_params=_two_segments())
+    assert kernel_calls == []
+
+
+@requires_gathered_call
+def test_cross_attention_keys_keep_their_boundaries(monkeypatch):
+    """The keys of cross attention come from key_value_states and have rows of their own. Cross
+    attention is refused after RoPE. Until then the keys rotate with the key-value boundaries of
+    the pack: the query boundaries end past the last row of a shorter key tensor."""
+    with model_parallel():
+        layer, rotary, kernel_calls = _layer_with_recorded_fused_rope(
+            monkeypatch,
+            CrossAttention,
+            CrossAttentionSubmodules(
+                linear_q=TEColumnParallelLinear,
+                linear_kv=TEColumnParallelLinear,
+                core_attention=TEDotProductAttention,
+                linear_proj=TERowParallelLinear,
+            ),
+        )
+        hidden = torch.randn(8, 1, 64, device=device(), dtype=torch.bfloat16)
+        key_value_states = torch.randn(4, 1, 64, device=device(), dtype=torch.bfloat16)
+        with pytest.raises(NotImplementedError, match="cross attention"):
+            layer(
+                hidden,
+                None,
+                key_value_states=key_value_states,
+                rotary_pos_emb=rotary,
+                packed_seq_params=_two_segments(key_value_boundaries=(0, 2, 4)),
+            )
+    # The query call and the key call, each with its rows and its boundaries.
+    assert kernel_calls == [(8, [0, 4, 8]), (4, [0, 2, 4])]
 
 
 @requires_gathered_call

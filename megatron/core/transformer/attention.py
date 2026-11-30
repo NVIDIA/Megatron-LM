@@ -28,7 +28,11 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
-from megatron.core.shared_prefix import capturing_cuda_graph, get_shared_prefix_plan
+from megatron.core.shared_prefix import (
+    capturing_cuda_graph,
+    check_shared_prefix_rows,
+    get_shared_prefix_plan,
+)
 from megatron.core.ssm.mamba_context_parallel import (
     _all_to_all_cp2hp,
     _all_to_all_hp2cp,
@@ -1663,7 +1667,16 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 )
                 if packed_seq_params.seq_prefix is not None:
                     plan = get_shared_prefix_plan(packed_seq_params, device=query.device)
+                    # Before RoPE: the fused kernel takes the rows from the boundaries, unchecked.
+                    cp_size = runtime_cp_group.size() if runtime_cp_group is not None else 1
+                    check_shared_prefix_rows(plan, query.shape[0] * cp_size)
                     rope_start_positions = plan.start_positions
+                    # The gather reads each key at the row of its query, so both rotations take
+                    # the query boundaries. The key-value boundaries of the pack are not read.
+                    # Cross attention is refused after RoPE. Its keys have rows of their own
+                    # and keep their boundaries until then.
+                    if self.attention_type == "self":
+                        cu_seqlens_kv = cu_seqlens_q
                     table = q_pos_emb if q_pos_emb is not None else k_pos_emb
                     # Fused RoPE reads the table for the pad rows of a slot too, unchecked;
                     # unfused RoPE clamps them into the table.
@@ -1938,11 +1951,8 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             return query.new_zeros((query.shape[0], query.shape[1] * query.shape[2]))
         cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
         cp_size = cp_group.size() if cp_group is not None else 1
-        if plan.num_rows > query.shape[0] * cp_size:
-            raise ValueError(
-                f"the shared-prefix layout spans {plan.num_rows} rows but attention received "
-                f"{query.shape[0] * cp_size} tokens"
-            )
+        # A layer without RoPE and a direct call get the check here.
+        check_shared_prefix_rows(plan, query.shape[0] * cp_size)
         if cp_size > 1:
             if key.shape[1] % cp_size != 0:
                 # Fewer key-value heads than ranks: repeat each so every rank gets its group's.

@@ -51,6 +51,11 @@ The producer is the code that builds the pack.
 - A dependent segment names an independent segment of the same pack. It cannot name another
   dependent segment.
 - `cu_seqlens_q` holds the stored lengths. `cu_seqlens_q_padded`, when set, holds the slots.
+- The last slot ends at the last row of the pack, counted over all context-parallel ranks.
+  Without `cu_seqlens_q_padded` the last stored segment ends there. Trailing padding stays
+  inside the last slot or goes into a last independent segment.
+- Keys and values are stored in the rows of the queries. RoPE rotates the keys with the
+  boundaries of the queries. `cu_seqlens_kv` and `cu_seqlens_kv_padded` are not read.
 - The larger of `max_seqlen_q` and `max_seqlen_kv` is at least `seq_prefix_len` plus the slot
   length, for every segment. The rotary table is sized from it.
 - `total_tokens`, when set, counts the tokens of all context-parallel ranks.
@@ -90,7 +95,7 @@ does not fit raises `ValueError`.
 
 | Where | Refused |
 | --- | --- |
-| Attention | An attention mask or bias. A mask type that is not causal. Cross attention. A core attention module that does not set `supports_shared_prefix`, such as `DotProductAttention`. Attention dropout. Sliding-window attention. FP8 attention. `qk_clip` and `log_max_attention_logit`. Logit softcapping. Multimodal RoPE. Core-attention variants with extra inputs. An attention class with a forward of its own that calls `_run_core_attention` or `_checkpointed_attention_forward`. |
+| Attention | An attention mask or bias. A mask type that is not causal. Cross attention. A core attention module that does not set `supports_shared_prefix`, such as `DotProductAttention`. Attention dropout. Sliding-window attention. FP8 attention. `qk_clip` and `log_max_attention_logit`. Logit softcapping. Multimodal RoPE. Core-attention variants with extra inputs. An attention class with a forward of its own that calls `_run_core_attention` or `_checkpointed_attention_forward`. A tensor whose row count differs from the rows of the layout, before RoPE runs. |
 | RoPE | A rotary table shorter than the positions that are read: `num_positions` with fused RoPE, the largest `seq_prefix_len` plus stored length without it. A frequency table with one row per packed token. |
 | Context parallelism | `attention_cp_layout="contiguous"`, at every context-parallel size. Above size 1: `linear_cp_layout="contiguous"`; a size that does not divide the attention heads per tensor-parallel rank; key-value heads per rank that neither divide the size nor are divisible by it; a `softmax_type` other than `vanilla`. |
 | Mamba | Every shared-prefix batch. |
