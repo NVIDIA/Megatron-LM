@@ -84,7 +84,7 @@ def test_disagg_refit_reads_migrated_rl_config(monkeypatch):
         patch.object(rl_utils, "prepare_swap_model_weights") as prepare,
         patch.object(rl_utils, "swap_model_weights") as swap,
     ):
-        assert rl_utils.refit_inference_model(model, inference_model, args) == 2
+        assert rl_utils.refit_inference_model(model, inference_model, args, None) == 2
     pools.assert_called_once_with(args.inference_shards, args.world_size)
     prepare.assert_called_once_with(
         src_model=model,
@@ -233,7 +233,7 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
         lambda core, *, to_cpu: calls.append(("prefetch", core, to_cpu)),
     )
     monkeypatch.setattr(
-        rl_utils, "refit_inference_model", lambda m, im, a: calls.append(("refit", m, im, a))
+        rl_utils, "refit_inference_model", lambda m, im, a, o: calls.append(("refit", m, im, a, o))
     )
 
     def evaluate(*args, **kwargs):
@@ -257,7 +257,7 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
         assert calls == [
             ("unwrap", "inf"),
             ("prefetch", inf_core, False),
-            ("refit", ["train"], ["inf"], "args"),
+            ("refit", ["train"], ["inf"], "args", "optimizer"),
             ("eval", (["inf"], "optimizer", 3), eval_kwargs),
         ]
     else:

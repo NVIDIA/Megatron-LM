@@ -160,10 +160,25 @@ def inference_model_alloc_context():
     return nullcontext()
 
 
-def refit_inference_model(model, inference_model, args) -> int:
+def refit_inference_model(model, inference_model, args, optimizer) -> int:
     """Copy training weights and return the number of destination pools."""
 
     rl_config = get_run_config().rl
+    if optimizer is not None:
+        # An optimizer step leaves the overlapped parameter all-gathers to the pre-hooks of
+        # the next training forward. The refit reads the model before one runs:
+        # without the gathers it copies the shards this rank does not own from before the step.
+        overlapped_chunks = [
+            model_chunk
+            for model_chunk in model
+            if isinstance(model_chunk, DistributedDataParallel)
+            and model_chunk.ddp_config.overlap_param_gather
+        ]
+        if overlapped_chunks:
+            with torch.no_grad():
+                optimizer.prepare_model_params_for_param_sync()
+                for model_chunk in overlapped_chunks:
+                    model_chunk.start_param_sync(force_sync=True)
     num_dst_pools, dst_pool_index = disagg_refit_pools(args.inference_shards, args.world_size)
     prepare_swap_model_weights(
         src_model=model,
@@ -861,7 +876,7 @@ def colocated_inference(
         with nvtx_range("rl/prefetch-weights-to-gpu", time=True):
             inf_core = unwrap_model(inference_model[0])
             _maybe_prefetch_separate_inference_model_weights(inf_core, to_cpu=False)
-        num_dst_pools = refit_inference_model(model, inference_model, args)
+        num_dst_pools = refit_inference_model(model, inference_model, args, optimizer)
         if cfg.rl.rl_verify_model_weights_swap and num_dst_pools == 1:
             verify_model_weights_swap(
                 train_model=model,
@@ -3134,7 +3149,7 @@ def evaluate_rollouts(
         # Swap the training weights onto the inference model first.
         inf_core = unwrap_model(inference_model[0])
         _maybe_prefetch_separate_inference_model_weights(inf_core, to_cpu=False)
-        refit_inference_model(model, inference_model, get_args())
+        refit_inference_model(model, inference_model, get_args(), optimizer)
         eval_model, training_model = inference_model, model
     evaluate_and_print_results_rl(
         eval_model,
