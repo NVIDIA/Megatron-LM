@@ -181,6 +181,38 @@ def test_triton_backend_rejects_fp8_te_gemms(transformer_impl):
         build()
 
 
+@pytest.mark.parametrize("num_layers", [2, 3], ids=["all-bf16", "one-quantized-layer"])
+def test_triton_backend_follows_the_bf16_layer_policy(num_layers):
+    """A global FP8 recipe whose first/last-layer BF16 policy keeps every layer BF16 runs no
+    quantized TE GEMM, so triton accepts it; one layer outside the policy is rejected."""
+
+    def build():
+        TransformerConfig(
+            num_layers=num_layers,
+            hidden_size=64,
+            num_attention_heads=4,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            attention_backend=AttnBackend.flash,
+            flash_attention_version=_BIK_FA_VERSION,
+            attention_dropout=0.0,
+            batch_invariant_mode=True,
+            batch_invariant_backend="triton",
+            normalization="RMSNorm",
+            fp8="hybrid",
+            fp8_recipe="mxfp8",
+            first_last_layers_bf16=True,
+            num_layers_at_start_in_bf16=1,
+            num_layers_at_end_in_bf16=1,
+        )
+
+    if num_layers == 2:
+        build()
+    else:
+        with pytest.raises(AssertionError, match="batch_invariant_backend='triton'"):
+            build()
+
+
 # ============================================================================
 # Randomized Batch Invariant Tests
 # ============================================================================

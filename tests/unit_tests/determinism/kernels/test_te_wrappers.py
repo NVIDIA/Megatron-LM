@@ -986,8 +986,13 @@ class TestTEWrappers:
 
     @pytest.mark.parametrize(
         "backend,precision,rejected",
-        [("triton", "fp8", True), ("triton", "bf16", False), ("te_native", "fp8", False)],
-        ids=["triton-fp8", "triton-bf16", "te-native-fp8"],
+        [
+            ("triton", "fp8", True),
+            ("triton", "fp8-eval", True),
+            ("triton", "bf16", False),
+            ("te_native", "fp8", False),
+        ],
+        ids=["triton-fp8", "triton-fp8-eval", "triton-bf16", "te-native-fp8"],
     )
     @pytest.mark.parametrize("layer", ["linear", "layernorm-linear"])
     def test_batch_invariant_triton_rejects_per_module_fp8(
@@ -995,20 +1000,17 @@ class TestTEWrappers:
     ):
         """The triton batch-invariant backend replaces TE's dense GEMM with a BF16 kernel, so a
         dense TE linear that quant_recipe makes FP8 fails when it is built, not at its first
-        GEMM."""
-        training_recipe = (
-            {"fp8_quantization_recipe": "mxfp8", "override_nonquantized_autocast": True}
-            if precision == "fp8"
-            else {}
-        )
+        GEMM. A module that trains in BF16 but evaluates in FP8 (fp8-eval) fails the same way."""
+        fp8_recipe = {"fp8_quantization_recipe": "mxfp8", "override_nonquantized_autocast": True}
+        params = {
+            "transformer_engine_config_type": "TEQuantizationParams",
+            "training_recipe": fp8_recipe if precision == "fp8" else {},
+        }
+        if precision == "fp8-eval":
+            params["evaluation_recipe"] = fp8_recipe
         recipe = RecipeConfig.from_config_dict(
             {
-                "configs": {
-                    "fc1": {
-                        "transformer_engine_config_type": "TEQuantizationParams",
-                        "training_recipe": training_recipe,
-                    }
-                },
+                "configs": {"fc1": params},
                 "matchers": {
                     "fc1": {
                         "config": "fc1",
