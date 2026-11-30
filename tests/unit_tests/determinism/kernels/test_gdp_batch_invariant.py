@@ -371,7 +371,7 @@ def test_bucketed_packed_training_replays_and_graph(block_size):
     params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, max_seqlen_q=65)
     xs = tuple(x.requires_grad_() for x in inputs(1, 97, heads=4))
     plan = _packed_plan(params, 97)
-    assert sum(index.numel() for index, _ in plan.buckets) < 2 * 97
+    assert sum(batch * width for batch, width in plan.buckets) < 2 * 97
 
     def forward(*args):
         return _packed_train(args, _packed_plan(params, 97), block_size)
@@ -414,3 +414,22 @@ def test_bucketed_packed_training_replays_and_graph(block_size):
     assert _packed_plan(params, 97) is plan
     cu[1] = 4
     assert _packed_plan(params, 97) is not plan
+
+
+def test_uniform_packed_training_uses_dense_views():
+    """Equal-length sequences need neither input gathers nor output restoration."""
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from megatron.core.ssm.ops.gdp.batch_invariant_mixer import _packed_plan, _packed_train
+
+    cu = torch.tensor([0, 17, 17, 34], device="cuda", dtype=torch.int32)
+    params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu)
+    plan = _packed_plan(params, 34)
+    assert plan.gather is plan.valid is plan.restore is None
+    xs = tuple(x.requires_grad_() for x in inputs(1, 34, heads=4))
+    actual = _packed_train(xs, plan, 16)
+    dense = tuple(x.view(2, 17, *x.shape[2:]) for x in xs)
+    expected = train(*dense, block_size=16)[0].reshape_as(actual)
+    exact(actual, expected)
+    dy = torch.randn_like(actual)
+    for a, e in zip(torch.autograd.grad(actual, xs, dy), torch.autograd.grad(expected, xs, dy)):
+        exact(a, e)

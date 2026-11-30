@@ -114,8 +114,10 @@ class GDPPackedTrainingPlan:
     version: int | None
     total: int
     cu: torch.Tensor
-    buckets: tuple[tuple[torch.Tensor, torch.Tensor], ...]
-    restore: torch.Tensor
+    buckets: tuple[tuple[int, int], ...]
+    gather: torch.Tensor | None
+    valid: torch.Tensor | None
+    restore: torch.Tensor | None
     source_values: torch.Tensor
 
 
@@ -162,39 +164,54 @@ def _packed_plan(params, total):
         length = end - start
         if length:
             groups.setdefault((length - 1).bit_length(), []).append((seq, start, length))
-    buckets, row_bases, base = [], [0] * (len(bounds) - 1), 0
-    for sequences in groups.values():
-        width = max(length for _, _, length in sequences)
-        starts = torch.tensor([start for _, start, _ in sequences], device=source.device)
-        lengths = torch.tensor([length for _, _, length in sequences], device=source.device)
-        columns = torch.arange(width, device=source.device)
-        index = starts[:, None] + columns[None, :]
-        buckets.append((index.clamp_max(total - 1), columns[None, :] < lengths[:, None]))
-        for row, (seq, _, _) in enumerate(sequences):
-            row_bases[seq] = base + row * width
-        base += len(sequences) * width
-    rows = torch.arange(total, device=source.device)
-    seq = torch.bucketize(rows, cu[1:], right=True)
-    restore = torch.tensor(row_bases, device=source.device)[seq] + rows - cu[seq]
+    buckets = tuple(
+        (len(sequences), max(length for _, _, length in sequences)) for sequences in groups.values()
+    )
+    gather = valid = restore = None
+    if len(buckets) != 1 or buckets[0][0] * buckets[0][1] != total:
+        indices, masks, row_bases, base = [], [], [0] * (len(bounds) - 1), 0
+        for (batch, width), sequences in zip(buckets, groups.values()):
+            starts = torch.tensor([start for _, start, _ in sequences], device=source.device)
+            lengths = torch.tensor([length for _, _, length in sequences], device=source.device)
+            columns = torch.arange(width, device=source.device)
+            index = starts[:, None] + columns[None, :]
+            indices.append(index.clamp_max(total - 1).flatten())
+            masks.append((columns[None, :] < lengths[:, None]).flatten())
+            for row, (seq, _, _) in enumerate(sequences):
+                row_bases[seq] = base + row * width
+            base += batch * width
+        gather, valid = torch.cat(indices), torch.cat(masks)
+        rows = torch.arange(total, device=source.device)
+        seq = torch.bucketize(rows, cu[1:], right=True)
+        restore = torch.tensor(row_bases, device=source.device)[seq] + rows - cu[seq]
     plan = GDPPackedTrainingPlan(
-        source, version, total, cu, tuple(buckets), restore, source.clone()
+        source, version, total, cu, buckets, gather, valid, restore, source.clone()
     )
     params._gdp_packed_plan = plan if version is not None else None
     return plan
 
 
 def _packed_train(xs, plan, block_size):
-    """Run the unchanged recurrence per length bucket, then restore token order."""
+    """Gather once, run existing recurrence on bucket views, and restore token order."""
+    if plan.gather is None:
+        # Uniform packs already have the recurrence's dense layout. Views avoid
+        # both data movement and scatter-based indexing gradients in this case.
+        batch, width = plan.buckets[0]
+        dense = tuple(x.reshape(batch, width, *x.shape[2:]) for x in xs)
+        output, _ = train(*dense, block_size=block_size)
+        return output.reshape(1, plan.total, *output.shape[2:])
+    counts = [batch * width for batch, width in plan.buckets]
+    split_inputs = []
+    for x in xs:
+        value = x.flatten(0, 1).index_select(0, plan.gather)
+        mask = plan.valid.reshape(-1, *([1] * (value.ndim - 1)))
+        split_inputs.append(value.masked_fill(~mask, 0).split(counts))
     outputs = []
-    for index, valid in plan.buckets:
-        padded = []
-        for x in xs:
-            value = x[0, index]
-            mask = valid.reshape(*valid.shape, *([1] * (value.ndim - 2)))
-            padded.append(value.masked_fill(~mask, 0).contiguous())
-        output, _ = train(*padded, block_size=block_size)
+    for (batch, width), bucket_inputs in zip(plan.buckets, zip(*split_inputs)):
+        dense = tuple(x.view(batch, width, *x.shape[1:]) for x in bucket_inputs)
+        output, _ = train(*dense, block_size=block_size)
         outputs.append(output.flatten(0, 1))
-    return torch.cat(outputs, dim=0)[plan.restore].unsqueeze(0)
+    return torch.cat(outputs).index_select(0, plan.restore).unsqueeze(0)
 
 
 def chunk_forward(
