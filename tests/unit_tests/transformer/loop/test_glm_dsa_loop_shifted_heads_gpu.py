@@ -370,10 +370,7 @@ def test_pp4_async_mtp_matches_serial_two_pass(full_precision_gemms):
     match_serial(4, check_packets=True, split_depth=3)
 
 
-@pytest.mark.skipif(
-    not CUDA or os.environ.get("WORLD_SIZE") != "4", reason="requires four CUDA ranks"
-)
-def test_pp4_core_6868_matches_serial_two_pass(full_precision_gemms, monkeypatch):
+def check_split_core(monkeypatch, widths, core_sources):
     from megatron.core.transformer.forward_replay import in_forward_replay
     from megatron.core.transformer.loop.cross_loop_kv import CrossLoopPass
     from megatron.core.transformer.loop.ring_selector_p2p import SelectorLink
@@ -382,15 +379,13 @@ def test_pp4_core_6868_matches_serial_two_pass(full_precision_gemms, monkeypatch
     publish, consume, read = SelectorLink.publish, SelectorLink.consume, CrossLoopPass.read
 
     def record_send(link, *args, **kwargs):
-        if link.ends.role == "core":
-            assert not in_forward_replay()
-            sends[link.ends.outgoing] += 1
+        assert not in_forward_replay()
+        sends[link.ends.role, link.ends.outgoing] += 1
         return publish(link, *args, **kwargs)
 
     def record_receive(link):
-        if link.ends.role == "core":
-            assert not in_forward_replay()
-            receives[link.ends.incoming] += 1
+        assert not in_forward_replay()
+        receives[link.ends.role, link.ends.incoming] += 1
         return consume(link)
 
     def record_read(scope, module, name):
@@ -406,9 +401,29 @@ def test_pp4_core_6868_matches_serial_two_pass(full_precision_gemms, monkeypatch
     monkeypatch.setattr(SelectorLink, "publish", record_send)
     monkeypatch.setattr(SelectorLink, "consume", record_receive)
     monkeypatch.setattr(CrossLoopPass, "read", record_read)
-    match_serial(4, check_packets=True, split_depth=3, core_counts=(6, 8, 6, 8))
+    match_serial(4, check_packets=True, split_depth=3, core_counts=widths)
     rank = int(os.environ["RANK"])
-    assert sends == ({31: BATCH}, {39: BATCH}, {}, {})[rank]
-    assert receives == ({}, {31: BATCH}, {39: BATCH}, {})[rank]
-    boundaries = (27, 33, 41, 47, 55)
-    assert bank_reads == {layer: BATCH for layer in range(*boundaries[rank:rank + 2])}
+    # Each entry is an adjacent rank pair. On the last edge the coda message
+    # carries the MTP selector, which has no ordinary coda producer ordinal.
+    edges = [{("coda", 63): BATCH}, {("coda", 71): BATCH}, {("coda", None): BATCH}]
+    for edge, source in zip(edges, core_sources, strict=True):
+        if source is not None:
+            edge["core", source] = BATCH
+    assert sends == (edges[rank] if rank < 3 else {})
+    assert receives == (edges[rank - 1] if rank else {})
+    first = 27 + sum(widths[:rank])
+    assert bank_reads == {layer: BATCH for layer in range(first, first + widths[rank])}
+
+
+@pytest.mark.skipif(
+    not CUDA or os.environ.get("WORLD_SIZE") != "4", reason="requires four CUDA ranks"
+)
+def test_pp4_core_6868_matches_serial_two_pass(full_precision_gemms, monkeypatch):
+    check_split_core(monkeypatch, (6, 8, 6, 8), (31, 39, None))
+
+
+@pytest.mark.skipif(
+    not CUDA or os.environ.get("WORLD_SIZE") != "4", reason="requires four CUDA ranks"
+)
+def test_pp4_core_7777_matches_serial_two_pass(full_precision_gemms, monkeypatch):
+    check_split_core(monkeypatch, (7, 7, 7, 7), (31, 39, 47))

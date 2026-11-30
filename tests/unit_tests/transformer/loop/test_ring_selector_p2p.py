@@ -25,17 +25,24 @@ def test_coda_group_ownership():
         selector_edges(config, 110, 2, "coda")
 
 
-def test_core_6868_group_ownership():
+@pytest.mark.parametrize(
+    ("widths", "expected"),
+    [
+        ((6, 8, 6, 8), [(None, 31), (31, 39), (39, None), (None, None)]),
+        ((7, 7, 7, 7), [(None, 31), (31, 39), (39, 47), (47, None)]),
+    ],
+)
+def test_core_group_ownership(widths, expected):
     config = SimpleNamespace(
         num_layers=156, loop_prelude_sublayers=52, loop_coda_sublayers=48,
         dsa_indexer_topk_freq=4,
     )
     offset = 52
     edges = []
-    for blocks in (6, 8, 6, 8):
+    for blocks in widths:
         edges.append(selector_edges(config, offset, blocks * 2, "core"))
         offset += blocks * 2
-    assert edges == [(None, 31), (31, 39), (39, None), (None, None)]
+    assert edges == expected
 
 
 def test_async_selector_requests(monkeypatch):
