@@ -10,6 +10,12 @@ from megatron.core.optimizer import _get_megatron_optimizer_based_on_param_group
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer import MixedPrecisionOptimizer, copy_optimizer_param_metadata
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
+from megatron.core.optimizer.param_norm_constraints import (
+    EmbeddingMinNorm,
+    EmbeddingMinNormRecipe,
+    ParamNormConstraint,
+    collect_param_norm_constraints,
+)
 from megatron.training.arguments import _add_regularization_args
 
 
@@ -201,6 +207,37 @@ def test_embedding_min_norm_excludes_complete_gtp_padding_rows(monkeypatch):
 
     expected = torch.tensor([[2.0, 0.0], [2.0, 0.0], [0.1, 0.2]], dtype=torch.float32)
     torch.testing.assert_close(embedding.main_param.view_as(expected), expected)
+
+
+def test_embedding_recipe_selects_trainable_input_and_tied_copy():
+    model = torch.nn.ModuleList([torch.nn.Embedding(2, 3) for _ in range(4)])
+    for table in model[:3]:
+        table.weight.is_word_embedding_parameter = True
+    model[1].weight.shared = True
+    model[2].weight.requires_grad_(False)
+    selected = EmbeddingMinNormRecipe(0.75)(model)
+    assert [c.parameter for c in selected] == [model[0].weight, model[1].weight]
+    assert all(c.vector_axis == "rows" for c in selected)
+
+
+@pytest.mark.parametrize("output_axis", ["rows", "columns"])
+def test_shared_weight_declarations_must_agree_on_vector_axis(output_axis):
+    """Collection merges equal declarations of a shared weight and rejects others before binding."""
+    embedding = torch.nn.Embedding(2, 3)
+    output = torch.nn.Linear(3, 2, bias=False)
+    output.weight = embedding.weight
+    rule = EmbeddingMinNorm(1.0)
+
+    def recipe(chunk):
+        axis = "rows" if chunk is embedding else output_axis
+        return [ParamNormConstraint(chunk.weight, rule, vector_axis=axis)]
+
+    if output_axis == "columns":
+        with pytest.raises(ValueError, match=r"Conflicting norm constraints for chunk1\.weight"):
+            collect_param_norm_constraints([embedding, output], recipe)
+    else:
+        (constraint,) = collect_param_norm_constraints([embedding, output], recipe)
+        assert constraint.parameter is embedding.weight
 
 
 def test_embedding_min_norm_disabled_is_noop(monkeypatch):
