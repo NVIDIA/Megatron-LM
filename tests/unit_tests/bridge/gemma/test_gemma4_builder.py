@@ -40,8 +40,8 @@ from megatron.bridge.models.gemma.gemma4_config import (
 )
 from megatron.bridge.models.gemma.modeling_gemma4 import Gemma4OutputLayer
 from megatron.bridge.models.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
-from megatron.bridge.models.gpt.gpt_builder import GPTModelBuilder
 from megatron.core.activations import fast_gelu
+from megatron.training.models.gpt import GPTModelBuilder
 
 pytestmark = pytest.mark.unit
 

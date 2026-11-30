@@ -35,9 +35,7 @@ from megatron.bridge.models.gemma.modeling_gemma4 import (
     Gemma4DenseSelfAttention,
     Gemma4DenseTransformerLayer,
     Gemma4DotProductAttention,
-    Gemma4MoEExperts,
     Gemma4MoELayer,
-    Gemma4MoERouter,
     Gemma4OutputLayer,
     Gemma4RMSNorm,
     Gemma4RotaryEmbedding,
@@ -72,10 +70,7 @@ from tests.unit_tests.test_utilities import Utils, clear_nvte_env_vars
 def _config(**kwargs):
     defaults = {
         "hidden_size": 4,
-        "num_experts": 3,
-        "top_k_experts": 2,
         "layernorm_epsilon": 1e-6,
-        "moe_intermediate_size": 3,
         "window_size": (511, 0),
         "window_attn_skip_freq": ["sliding_attention", "full_attention"],
         "kv_channels": 8,
@@ -140,32 +135,6 @@ class TestGemma4RMSNorm:
         assert norm.weight.sequence_parallel is True
 
 
-class TestGemma4MoE:
-    def test_router_returns_normalized_topk_weights(self):
-        router = Gemma4MoERouter(_config(hidden_size=4, num_experts=3, top_k_experts=2))
-        with torch.no_grad():
-            router.proj.weight.zero_()
-            router.per_expert_scale.fill_(1.0)
-        hidden_states = torch.ones(5, 4)
-
-        router_probs, top_k_weights, top_k_index = router(hidden_states)
-
-        assert router_probs.shape == (5, 3)
-        assert top_k_weights.shape == (5, 2)
-        assert top_k_index.shape == (5, 2)
-        torch.testing.assert_close(top_k_weights.sum(dim=-1), torch.ones(5))
-
-    def test_experts_return_hidden_shape(self):
-        experts = Gemma4MoEExperts(_config(hidden_size=4, num_experts=2, moe_intermediate_size=3))
-        hidden_states = torch.ones(2, 4)
-        top_k_index = torch.tensor([[0], [1]])
-        top_k_weights = torch.ones(2, 1)
-
-        out = experts(hidden_states, top_k_index, top_k_weights)
-
-        assert out.shape == hidden_states.shape
-
-
 class TestGemma4LayerSpec:
     @pytest.mark.parametrize(
         ("skip_freq", "layer_number", "expected"),
@@ -225,7 +194,6 @@ class TestGemma4LayerSpec:
             num_kv_shared_layers=2,
             use_double_wide_mlp=True,
             per_layer_embed_dim=0,
-            enable_moe_block=False,
         )
 
         Gemma4DenseTransformerLayer(config, get_gemma4_layer_spec().submodules, layer_number=2)
@@ -260,11 +228,8 @@ class TestGemma4LayerSpec:
 
 @pytest.mark.unit
 class TestGemma4DenseLayerSequenceParallel:
-    @pytest.mark.parametrize("enable_moe_block", [False, True])
     @pytest.mark.parametrize("sequence_parallel", [True, False])
-    def test_replicated_parameters_follow_sequence_parallel(
-        self, monkeypatch, enable_moe_block, sequence_parallel
-    ):
+    def test_replicated_parameters_follow_sequence_parallel(self, monkeypatch, sequence_parallel):
         """MCore sums a replicated parameter's gradient across TP ranks only when it is marked ``sequence_parallel``."""
 
         def fake_layer_init(self, config, submodules, layer_number=1, **kwargs):
@@ -281,7 +246,6 @@ class TestGemma4DenseLayerSequenceParallel:
             ffn_hidden_size=6,
             num_layers=2,
             per_layer_embed_dim=3,
-            enable_moe_block=enable_moe_block,
             sequence_parallel=sequence_parallel,
         )
 
@@ -290,13 +254,12 @@ class TestGemma4DenseLayerSequenceParallel:
         )
 
         # With MCore's TransformerLayer.__init__ stubbed out, only the parameters Gemma 4 adds itself remain: the
-        # norms, the per-layer-embedding projections and the local MoE block, all replicated on every TP rank.
+        # norms and the per-layer-embedding projections, all replicated on every TP rank.
         marks = {
             name: getattr(param, "sequence_parallel", None)
             for name, param in layer.named_parameters()
         }
         assert {"per_layer_input_gate.weight", "per_layer_projection.weight"} <= marks.keys()
-        assert ("moe_experts.gate_up_proj" in marks) is enable_moe_block
         assert marks == dict.fromkeys(marks, sequence_parallel)
 
 
@@ -1570,7 +1533,7 @@ class TestGemma4DenseTransformerLayerForward:
         assert calls["rotary_pos_emb"] is rotary_full
         torch.testing.assert_close(out, torch.full_like(hidden_states, 8.0))
 
-    def test_forward_mlp_combines_dense_and_moe_tuple_output(self):
+    def test_forward_mlp_norms_tuple_output_and_keeps_bias(self):
         layer = self._make_layer(fp32_residual_connection=True)
         hidden_states = torch.ones(2, 1, 4, dtype=torch.bfloat16)
         residual = torch.full_like(hidden_states, 3.0)
@@ -1580,20 +1543,6 @@ class TestGemma4DenseTransformerLayerForward:
         object.__setattr__(
             layer, "mlp", lambda hidden, padding_mask=None: (torch.full_like(hidden, 5.0), mlp_bias)
         )
-        object.__setattr__(layer, "post_feedforward_layernorm_1", lambda x: x.float() + 10.0)
-        object.__setattr__(layer, "pre_feedforward_layernorm_2", lambda x: x + 1.0)
-
-        def moe_router(hidden_flat):
-            assert hidden_flat.shape == (2, 4)
-            return None, torch.ones(2, 1), torch.zeros(2, 1, dtype=torch.long)
-
-        object.__setattr__(layer, "moe_router", moe_router)
-        object.__setattr__(
-            layer,
-            "moe_experts",
-            lambda hidden, top_k_index, top_k_weights: torch.full_like(hidden, 7.0),
-        )
-        object.__setattr__(layer, "post_feedforward_layernorm_2", lambda x: x + 20.0)
         object.__setattr__(layer, "post_mlp_layernorm", lambda x: x + 100.0)
 
         def mlp_bda(training, bias_dropout_fusion):
@@ -1602,7 +1551,9 @@ class TestGemma4DenseTransformerLayerForward:
 
             def apply(mlp_output_with_bias, residual_arg, hidden_dropout):
                 assert hidden_dropout == 0.0
+                assert residual_arg.dtype == torch.float32
                 mlp_out, bias = mlp_output_with_bias
+                assert bias is mlp_bias
                 return mlp_out + bias.float() + residual_arg
 
             return apply
@@ -1611,15 +1562,14 @@ class TestGemma4DenseTransformerLayerForward:
 
         out = Gemma4DenseTransformerLayer._forward_mlp(layer, hidden_states, padding_mask="mask")
 
-        torch.testing.assert_close(out, torch.full((2, 1, 4), 145.25))
+        torch.testing.assert_close(out, torch.full((2, 1, 4), 108.25))
 
-    def test_forward_mlp_without_moe_uses_tensor_paths(self):
+    def test_forward_mlp_uses_tensor_paths(self):
         layer = self._make_layer(fp32_residual_connection=False)
         hidden_states = torch.ones(2, 1, 4)
 
         object.__setattr__(layer, "_forward_pre_mlp_layernorm", lambda x: x + 1.0)
         object.__setattr__(layer, "mlp", lambda hidden, padding_mask=None: hidden + 2.0)
-        object.__setattr__(layer, "moe_router", None)
         object.__setattr__(layer, "post_mlp_layernorm", lambda x: x + 3.0)
         object.__setattr__(
             layer, "mlp_bda", lambda training, fusion: lambda out, residual, dropout: out + residual

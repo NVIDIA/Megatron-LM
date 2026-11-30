@@ -172,95 +172,6 @@ def _gemma4_dense_ffn_hidden_size(config: TransformerConfig, layer_number: int) 
 
 
 # ---------------------------------------------------------------------------
-# Dense local MoE router/experts (local non-TE impl, Step 5 of Dense spec)
-# ---------------------------------------------------------------------------
-
-
-class Gemma4MoERouter(nn.Module):
-    """Token router for Gemma-4 Dense MoE block.
-
-    Mirrors HF ``Gemma4TextRouter``:
-      - Scaleless RMSNorm → multiply by learnable per-dim scale × 1/√hidden_size
-      - Linear projection → softmax → top-k selection
-      - Normalize top-k weights; apply per-expert learned scale
-    """
-
-    def __init__(self, config: TransformerConfig):
-        super().__init__()
-        hidden_size = config.hidden_size
-        num_experts = getattr(config, "num_experts", 1)
-        eps = getattr(config, "layernorm_epsilon", 1e-6)
-        top_k = getattr(config, "top_k_experts", 1)
-
-        self.hidden_size = hidden_size
-        self.scalar_root_size = hidden_size**-0.5
-        self.top_k = top_k
-
-        self.norm = Gemma4RMSNorm(config, hidden_size, eps=eps, with_scale=False)
-        self.scale = nn.Parameter(torch.ones(hidden_size))
-        self.proj = nn.Linear(hidden_size, num_experts, bias=False)
-        self.per_expert_scale = nn.Parameter(torch.ones(num_experts))
-        # Replicated on every TP rank and applied to the sequence-parallel shard of the hidden states.
-        _mark_sequence_parallel_parameter(self.scale, config)
-        _mark_sequence_parallel_parameter(self.proj.weight, config)
-        _mark_sequence_parallel_parameter(self.per_expert_scale, config)
-
-    def forward(self, hidden_states: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
-        h = self.norm(hidden_states)
-        h = h * self.scale * self.scalar_root_size
-        expert_scores = self.proj(h)
-        router_probs = F.softmax(expert_scores.float(), dim=-1).to(h.dtype)
-        top_k_weights, top_k_index = torch.topk(router_probs, k=self.top_k, dim=-1)
-        top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
-        top_k_weights = top_k_weights * self.per_expert_scale[top_k_index]
-        return router_probs, top_k_weights, top_k_index
-
-
-class Gemma4MoEExperts(nn.Module):
-    """Sparse expert collection for Gemma-4 Dense MoE block.
-
-    Mirrors HF ``Gemma4TextExperts``.
-    """
-
-    def __init__(self, config: TransformerConfig):
-        super().__init__()
-        num_experts = getattr(config, "num_experts", 1)
-        hidden_size = config.hidden_size
-        moe_intermediate_size = getattr(config, "moe_intermediate_size", hidden_size)
-
-        self.num_experts = num_experts
-        self.gate_up_proj = nn.Parameter(
-            torch.empty(num_experts, 2 * moe_intermediate_size, hidden_size)
-        )
-        self.down_proj = nn.Parameter(torch.empty(num_experts, hidden_size, moe_intermediate_size))
-        nn.init.normal_(self.gate_up_proj, std=0.02)
-        nn.init.normal_(self.down_proj, std=0.02)
-        # Every TP rank runs all experts on its own sequence-parallel shard of the tokens.
-        _mark_sequence_parallel_parameter(self.gate_up_proj, config)
-        _mark_sequence_parallel_parameter(self.down_proj, config)
-
-    def forward(self, hidden_states: Tensor, top_k_index: Tensor, top_k_weights: Tensor) -> Tensor:
-        final = torch.zeros_like(hidden_states)
-        with torch.no_grad():
-            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts)
-            expert_mask = expert_mask.permute(2, 1, 0)  # [E, K, tokens]
-            expert_hit = (expert_mask.sum(dim=(-1, -2)) > 0).nonzero()
-
-        for idx in expert_hit:
-            e = idx[0]
-            if e >= self.num_experts:
-                continue
-            top_k_pos, token_idx = torch.where(expert_mask[e])
-            cur = hidden_states[token_idx]
-            gate, up = F.linear(cur, self.gate_up_proj[e]).chunk(2, dim=-1)
-            cur_out = F.gelu(gate, approximate="tanh") * up
-            cur_out = F.linear(cur_out, self.down_proj[e])
-            cur_out = cur_out * top_k_weights[token_idx, top_k_pos, None]
-            final.index_add_(0, token_idx, cur_out.to(final.dtype))
-        return final
-
-
-# ---------------------------------------------------------------------------
 # Dense TransformerLayer submodules dataclass
 # ---------------------------------------------------------------------------
 
@@ -620,7 +531,7 @@ class Gemma4DotProductAttention(DotProductAttention):
 
 
 # ---------------------------------------------------------------------------
-# Gemma4DenseTransformerLayer: 4-norm + dual-RoPE + PLE + optional local MoE
+# Gemma4DenseTransformerLayer: 4-norm + dual-RoPE + PLE
 # ---------------------------------------------------------------------------
 
 
@@ -632,7 +543,6 @@ class Gemma4DenseTransformerLayer(TransformerLayer):
     * post_mlp_layernorm: applied to MLP output before residual add.
     * Dual RoPE: selects sliding or full-attention embedding per layer.
     * PLE: per-layer embedding residual block after attention + MLP.
-    * Optional local MoE block (Step 5, enabled by enable_moe_block=True).
     """
 
     def __init__(
@@ -688,26 +598,6 @@ class Gemma4DenseTransformerLayer(TransformerLayer):
             self.per_layer_input_gate = None
             self.per_layer_projection = None
             self.post_per_layer_input_norm = None
-
-        _enable_moe = getattr(config, "enable_moe_block", False)
-        if _enable_moe:
-            self.moe_router = Gemma4MoERouter(config)
-            self.moe_experts = Gemma4MoEExperts(config)
-            self.post_feedforward_layernorm_1 = Gemma4RMSNorm(
-                config, config.hidden_size, eps=config.layernorm_epsilon
-            )
-            self.post_feedforward_layernorm_2 = Gemma4RMSNorm(
-                config, config.hidden_size, eps=config.layernorm_epsilon
-            )
-            self.pre_feedforward_layernorm_2 = Gemma4RMSNorm(
-                config, config.hidden_size, eps=config.layernorm_epsilon
-            )
-        else:
-            self.moe_router = None
-            self.moe_experts = None
-            self.post_feedforward_layernorm_1 = None
-            self.post_feedforward_layernorm_2 = None
-            self.pre_feedforward_layernorm_2 = None
 
     def forward(self, *args, **kwargs):
         per_layer_input = kwargs.pop("per_layer_input", None)
@@ -805,28 +695,6 @@ class Gemma4DenseTransformerLayer(TransformerLayer):
             residual = residual.float()
 
         mlp_output_with_bias = self.mlp(pre_mlp_layernorm_output, padding_mask=padding_mask)
-
-        if self.moe_router is not None:
-            mlp_out = (
-                mlp_output_with_bias[0]
-                if isinstance(mlp_output_with_bias, tuple)
-                else mlp_output_with_bias
-            )
-            dense_out = self.post_feedforward_layernorm_1(mlp_out)
-
-            orig_shape = residual.shape
-            hidden_flat = residual.reshape(-1, orig_shape[-1])
-            _, top_k_weights, top_k_index = self.moe_router(hidden_flat)
-            expert_in = self.pre_feedforward_layernorm_2(hidden_flat)
-            expert_out = self.moe_experts(expert_in, top_k_index, top_k_weights)
-            expert_out = expert_out.reshape(orig_shape)
-            expert_out = self.post_feedforward_layernorm_2(expert_out)
-
-            combined = dense_out + expert_out
-            if isinstance(mlp_output_with_bias, tuple):
-                mlp_output_with_bias = (combined, mlp_output_with_bias[1])
-            else:
-                mlp_output_with_bias = combined
 
         if isinstance(mlp_output_with_bias, tuple):
             mlp_out, mlp_bias = mlp_output_with_bias[0], mlp_output_with_bias[1]

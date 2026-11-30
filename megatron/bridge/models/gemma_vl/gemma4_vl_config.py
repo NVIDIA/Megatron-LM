@@ -36,7 +36,6 @@ from megatron.bridge.models.gemma.gemma4_config import (
     Gemma4TransformerConfig,
 )
 from megatron.bridge.models.transformer_config import TransformerConfig
-from megatron.bridge.utils.hf_config import serialize_hf_config
 
 
 @dataclass
@@ -73,10 +72,12 @@ class _Gemma4VLModelFields:
     freeze_vision_projection: bool = False
 
     def as_dict(self) -> dict[str, Any]:
-        """Serialize the config, writing the Hugging Face sub-configs from their stored fields.
+        """Serialize the config, leaving the Hugging Face sub-configs as config objects.
 
         Megatron Core serializes nested dataclasses field by field, which fails for
         ``Gemma4TextConfig``: its per-layer attributes raise when read for the whole model.
+        The YAML writer stores Hugging Face configs through their ``to_dict()`` and
+        ``from_dict()`` instead.
         """
         transformer = self.transformer
         hf_configs = {name: getattr(transformer, name) for name in _HF_CONFIG_FIELDS}
@@ -87,8 +88,7 @@ class _Gemma4VLModelFields:
         finally:
             for name, value in hf_configs.items():
                 setattr(transformer, name, value)
-        for name, value in hf_configs.items():
-            data["transformer"][name] = serialize_hf_config(value)
+        data["transformer"].update(hf_configs)
         return data
 
 

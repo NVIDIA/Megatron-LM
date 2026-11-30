@@ -38,12 +38,12 @@ from megatron.bridge.models.gemma.modeling_gemma4 import (
     wire_gemma4_kv_sharing,
 )
 from megatron.bridge.models.gemma.modules import Gemma3LanguageModelEmbedding, extend_instance
-from megatron.bridge.models.gpt.gpt_builder import GPTModelBuilder
 from megatron.bridge.models.logit_dtype import logit_dtype_kwarg
 from megatron.bridge.models.transformer_config import TransformerConfig
 from megatron.core.models.gpt import GPTModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import ModuleSpec
+from megatron.training.models.gpt import GPTModelBuilder
 from megatron.training.models.gpt import GPTModelConfig as MCoreGPTModelConfig
 
 # The legacy dense provider hides these while MCore builds the GPT model; the builder does the same.
