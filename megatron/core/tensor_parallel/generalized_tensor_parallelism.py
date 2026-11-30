@@ -1447,14 +1447,14 @@ class _PrefetchPlan:
         return position
 
 
-# Per direction (True = forward), set at the fence: the next eager consume is the iteration's
-# first in that direction and issues every planned list's cold start.
-_COLD_START_DUE: Dict[bool, bool] = {True: False, False: False}
+# Per pass ("fwd" / "bwd"), set at the fence: the next eager consume is the iteration's first in
+# that pass and issues every planned list's cold start.
+_COLD_START_DUE: Dict[str, bool] = {"fwd": False, "bwd": False}
 
 
 def _issue_cold_starts(fwd: bool, consumer, nvtx_label=None) -> None:
     """Issue every planned list's first gather in this direction, in recording order."""
-    _COLD_START_DUE[fwd] = False
+    _COLD_START_DUE["fwd" if fwd else "bwd"] = False
     starts = []
     for chain in GTPShardedParam._chain_state.values():
         plan = chain["fwd" if fwd else "bwd"]
@@ -1479,7 +1479,7 @@ def _end_gather_iteration() -> None:
                 else:
                     plan.consumes = []
             plan.cursor = 0
-    _COLD_START_DUE[True] = _COLD_START_DUE[False] = True
+    _COLD_START_DUE["fwd"] = _COLD_START_DUE["bwd"] = True
 
 
 class GTPShardedParam(torch.nn.Parameter):
@@ -2101,7 +2101,7 @@ class GTPShardedParam(torch.nn.Parameter):
         """Issue the all-gathers the plan assigns to this consume, and at the direction's first
         consume of the iteration every planned list's cold start.
         """
-        if _COLD_START_DUE[fwd]:
+        if _COLD_START_DUE["fwd" if fwd else "bwd"]:
             _issue_cold_starts(fwd, self, nvtx_label)
         for target in plan.prefetches.get(position, ()):
             plan.consumes[target]._prefetch_unless_resident(fwd, self, nvtx_label)
