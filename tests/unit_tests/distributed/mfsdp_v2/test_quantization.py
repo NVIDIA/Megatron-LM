@@ -41,16 +41,15 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.quantized_dbu
 
 def build_mesh(device_type, world_size, inner_dp_size=None):
     """Build a 1-D DP mesh when inner_dp_size is None, otherwise a named 2-D mesh."""
-    mesh_shape = (world_size,)
-    mesh_dim_names = None
-    if inner_dp_size is not None:
-        if world_size < 2 * inner_dp_size or world_size % inner_dp_size != 0:
-            pytest.skip(
-                "Requires at least two outer ranks and world size divisible by inner DP size."
-            )
-        mesh_shape = (world_size // inner_dp_size, inner_dp_size)
-        mesh_dim_names = ("dp_outer", "dp_inner")
-    return init_device_mesh(device_type, mesh_shape, mesh_dim_names=mesh_dim_names)
+    if inner_dp_size is None:
+        return init_device_mesh(device_type, (world_size,))
+    if world_size < 2 * inner_dp_size or world_size % inner_dp_size != 0:
+        pytest.skip("Requires at least two outer ranks and world size divisible by inner DP size.")
+    return init_device_mesh(
+        device_type,
+        (world_size // inner_dp_size, inner_dp_size),
+        mesh_dim_names=("dp_outer", "dp_inner"),
+    )
 
 
 def _make_mlp(device):
