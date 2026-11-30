@@ -36,7 +36,7 @@ class FlashInferDSAMetadata(MetadataBase):
         query_heads: int,
         index_topk: int,
         decode_tokens: int = 1,
-    ):
+    ) -> None:
         super().__init__()
         plan_lib.check_plan_rows(max_tokens)
         self.block_size_tokens = block_size_tokens
