@@ -517,15 +517,6 @@ class LoggerConfig:
     otel_service_name: str | None = None
     """Override OTEL_SERVICE_NAME for this training run."""
 
-    otel_span_groups: str | None = None
-    """Comma-separated span-group spec controlling which OTel instrumentation boundaries are active.
-    Accepts preset keywords ("default", "per_step", "full", "all") or individual group names
-    ("job", "checkpoint", "evaluate", "model_init", "load_checkpoint", "step",
-    "forward_backward", "optimizer", "microbatch"), or a mix.
-    Defaults to "default" (coarse job/checkpoint/evaluate spans only).
-    Equivalent to MEGATRON_OTEL_SPAN_GROUPS env var.
-    """
-
     def validate(self) -> None:
         """Check logging requirements shared by CLI and native configurations."""
         if self.log_memory_interval is not None:

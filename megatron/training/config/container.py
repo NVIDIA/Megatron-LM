@@ -1186,6 +1186,9 @@ class InferenceConfigContainer(ConfigContainerBase):
     ``InferenceSetupConfig.to_inference_config(model, ...)`` to build the runtime
     ``megatron.core.inference.config.InferenceConfig`` consumed by the engine."""
 
+    input_sequence_length: int | None = None
+    """Requested inference input width, independent of the model position capacity."""
+
     dist: DistributedInitConfig = field(default_factory=DistributedInitConfig)
     rng: RNGConfig = field(default_factory=RNGConfig)
     tokenizer: TokenizerConfig = field(default_factory=TokenizerConfig)
