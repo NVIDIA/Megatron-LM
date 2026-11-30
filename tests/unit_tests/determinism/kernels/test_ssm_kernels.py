@@ -163,54 +163,117 @@ def test_gdp_gating_replays(clamp_value):
         Utils.destroy_model_parallel()
 
 
-def test_mamba_chunk_scan_combined_varlen_replays():
+def test_mamba_chunk_scan_combined_varlen_replays(monkeypatch):
+    from megatron.core.ssm.ops.mamba2 import ssd_combined
     from megatron.core.ssm.ops.mamba2.ssd_combined import mamba_chunk_scan_combined_varlen
 
     seeded()
-    seqlen, nheads, headdim, ngroups, dstate, chunk = 4096, 32, 64, 1, 128, 256
-    nchunks = seqlen // chunk
+    nheads, headdim, ngroups, dstate, chunk = 16, 64, 8, 128, 128
+    sequence_lengths = (511, 1025, 2049, 511)
+    seqlen = sum(sequence_lengths)
+    chunk_offsets = [0]
+    seq_ids = []
+    last_chunk_indices = []
+    for seq_id, seq_len in enumerate(sequence_lengths):
+        for start in range(0, seq_len, chunk):
+            chunk_offsets.append(chunk_offsets[-1] + min(chunk, seq_len - start))
+            seq_ids.append(seq_id)
+        last_chunk_indices.append(len(seq_ids) - 1)
     x = torch.randn(seqlen, nheads, headdim, device="cuda", dtype=torch.bfloat16)
     dt = torch.rand(seqlen, nheads, device="cuda") * 0.1
     A = -torch.rand(nheads, device="cuda") - 1.0
     B = torch.randn(seqlen, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
     C = torch.randn(seqlen, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
-    D = torch.randn(nheads, device="cuda")
+    D = torch.randn(nheads, headdim, device="cuda")
+    z = torch.randn_like(x)
     dt_bias = torch.rand(nheads, device="cuda")
-    cu_chunk_seqlens = torch.arange(0, seqlen + 1, chunk, dtype=torch.int32, device="cuda")
-    # Two sequences of eight chunks each.
-    last_chunk_indices = torch.tensor(
-        [nchunks // 2 - 1, nchunks - 1], dtype=torch.int64, device="cuda"
+    cu_chunk_seqlens = torch.tensor(chunk_offsets, dtype=torch.int32, device="cuda")
+    last_chunk_indices = torch.tensor(last_chunk_indices, dtype=torch.int64, device="cuda")
+    seq_idx = torch.tensor(seq_ids, dtype=torch.int32, device="cuda")
+    initial_states = torch.randn(
+        len(sequence_lengths), nheads, headdim, dstate, device="cuda", dtype=torch.bfloat16
     )
-    seq_idx = torch.repeat_interleave(
-        torch.arange(2, dtype=torch.int32, device="cuda"), nchunks // 2
-    )
-    out = torch.empty_like(x)
 
-    def fn(x, dt, A, B, C, D, dt_bias, out):
-        states = mamba_chunk_scan_combined_varlen(
-            x,
-            dt,
-            A,
-            B,
-            C,
-            chunk,
-            cu_chunk_seqlens,
-            last_chunk_indices,
-            seq_idx,
-            out,
-            D=D,
-            dt_bias=dt_bias,
-            dt_softplus=True,
+    def run(fuse_cb):
+        out = torch.full_like(x, float("nan"))
+
+        def fn(x, dt, A, B, C, D, z, dt_bias, initial_states, out):
+            states = mamba_chunk_scan_combined_varlen(
+                x,
+                dt,
+                A,
+                B,
+                C,
+                chunk,
+                cu_chunk_seqlens,
+                last_chunk_indices,
+                seq_idx,
+                out,
+                D=D,
+                z=z,
+                dt_bias=dt_bias,
+                initial_states=initial_states,
+                dt_softplus=True,
+                return_raw_states=True,
+                state_dtype=torch.bfloat16,
+                fuse_cb=fuse_cb,
+            )
+            return out, *states
+
+        inputs = (x, dt, A, B, C, D, z, dt_bias, initial_states, out)
+        result = fn(*inputs)
+        assert all(torch.isfinite(value).all() for value in result)
+        assert_replays_bit_exact(
+            fn,
+            inputs,
+            replays=4,
+            backward=False,
+            what=f"mamba_chunk_scan_combined_varlen (fuse_cb={fuse_cb})",
         )
-        return out, states
+        return result
 
-    assert_replays_bit_exact(
-        fn,
-        (x, dt, A, B, C, D, dt_bias, out),
-        replays=4,
-        backward=False,
-        what="mamba_chunk_scan_combined_varlen",
+    materialized = run(False)
+    fused = run(True)
+    bmm_calls = 0
+    materialized_bmm = ssd_combined._bmm_chunk_fwd
+
+    def count_materialized_bmm(*args, **kwargs):
+        nonlocal bmm_calls
+        bmm_calls += 1
+        return materialized_bmm(*args, **kwargs)
+
+    monkeypatch.setattr(ssd_combined, "_bmm_chunk_fwd", count_materialized_bmm)
+    automatic = run(None)
+    assert bmm_calls == 0, "the measured low-sharing shape should select fused CB"
+    for result in (fused, automatic):
+        for actual, expected in zip(result, materialized, strict=True):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    fallback_heads, fallback_groups, fallback_tokens = 16, 4, 256
+    fallback_x = torch.randn(fallback_tokens, fallback_heads, headdim, device="cuda", dtype=x.dtype)
+    fallback_dt = torch.rand(fallback_tokens, fallback_heads, device="cuda") * 0.1
+    fallback_A = -torch.rand(fallback_heads, device="cuda") - 1.0
+    fallback_B = torch.randn(fallback_tokens, fallback_groups, dstate, device="cuda", dtype=x.dtype)
+    fallback_C = torch.randn_like(fallback_B)
+    fallback_out = torch.full_like(fallback_x, float("nan"))
+    fallback_cu_seqlens = torch.tensor([0, 128, 256], dtype=torch.int32, device="cuda")
+    fallback_last_chunks = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
+    fallback_seq_idx = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    fallback_result = mamba_chunk_scan_combined_varlen(
+        fallback_x,
+        fallback_dt,
+        fallback_A,
+        fallback_B,
+        fallback_C,
+        128,
+        fallback_cu_seqlens,
+        fallback_last_chunks,
+        fallback_seq_idx,
+        fallback_out,
+        dt_softplus=True,
     )
+    assert bmm_calls == 1, "larger head sharing should retain the materialized CB path"
+    assert fallback_out.isfinite().all() and fallback_result.isfinite().all()
 
 
 @pytest.mark.launch_on_gb200
