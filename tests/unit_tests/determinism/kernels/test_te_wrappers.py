@@ -22,19 +22,21 @@ import pytest
 import torch
 
 import megatron.core.extensions.transformer_engine as te_ext
+import megatron.core.transformer.custom_layers.batch_invariant_kernels as bik
 from megatron.core import parallel_state
 from megatron.core.enums import Fp8Recipe
 from megatron.core.extensions.transformer_engine import HAVE_TE, TEFusedMLP, mark_grouped_tensor
-from megatron.core.fp8_utils import get_fp8_context, is_mxfp8tensor
+from megatron.core.fp8_utils import get_fp8_context, is_mxfp8tensor, prepare_model_for_fp8_inference
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.quant_config import RecipeConfig
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+    BatchInvariantTEGemmFn,
     set_batch_invariant_mode,
     te_supports_batch_invariant_grouped_gemm,
 )
-from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     _compute_index_scores,
     _dsa_index_share_carrier_scope,
@@ -44,12 +46,15 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
 )
 from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import init_method_normal
+from megatron.core.utils import init_method_normal, is_te_min_version
 from tests.unit_tests.determinism.kernels.harness import (
     assert_module_replays_bit_exact,
     assert_replays_bit_exact,
     bytes_equal,
     seeded,
+)
+from tests.unit_tests.determinism.kernels.softmax_offset import (
+    assert_softmax_offset_clipping_replays,
 )
 from tests.unit_tests.test_utilities import Utils, clear_nvte_env_vars
 
@@ -73,6 +78,69 @@ if HAVE_TE:
 
 HIDDEN, FFN, TOKENS = 2048, 8192, 8192
 _IS_BLACKWELL = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+
+
+@pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
+def test_te_gemm_batched_operands_match_flattened_replay(layout):
+    """TE flattens sequence and batch before its NT weight-gradient transpose."""
+    seeded()
+    tokens, batch, inputs, outputs = 4, 3, 96, 64
+    if layout == "TN":
+        a_shape, b_shape = (outputs, inputs), (tokens, batch, inputs)
+    elif layout == "NN":
+        a_shape, b_shape = (inputs, outputs), (tokens, batch, inputs)
+    else:
+        a_shape, b_shape = (tokens, batch, inputs), (tokens, batch, outputs)
+    a = torch.randn(a_shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    b = torch.randn(b_shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    flat_a = a.detach().reshape(-1, a.shape[-1]).requires_grad_()
+    flat_b = b.detach().reshape(-1, b.shape[-1]).requires_grad_()
+
+    def gemm(a, b):
+        return BatchInvariantTEGemmFn.apply(a, b, None, a.dtype, layout)
+
+    with set_batch_invariant_mode(True, backend="triton"):
+        actual = gemm(a, b)
+        expected = gemm(flat_a, flat_b)
+        assert bytes_equal(actual.reshape_as(expected), expected)
+        gradient = torch.randn_like(actual)
+        actual_grads = torch.autograd.grad(actual, (a, b), gradient)
+        expected_grads = torch.autograd.grad(
+            expected, (flat_a, flat_b), gradient.reshape_as(expected)
+        )
+        for got, want in zip(actual_grads, expected_grads):
+            assert bytes_equal(got.reshape_as(want), want)
+        assert_replays_bit_exact(
+            gemm,
+            (a.detach().requires_grad_(), b.detach().requires_grad_()),
+            replays=3,
+            what=f"TE GEMM {layout} with sequence/batch operands",
+        )
+
+
+def test_te_wgrad_preserves_fp32_main_grad_accumulation():
+    """Two NT backward GEMMs must preserve TE's FP32 accumulator semantics."""
+    from transformer_engine.pytorch import cpp_extensions as te_cpp
+
+    seeded()
+    native_gemm = te_cpp.general_gemm
+    actual = torch.full((64, 96), 0.75, device="cuda", dtype=torch.float32)
+    expected = actual.clone()
+    with set_batch_invariant_mode(True, backend="triton"):
+        for _ in range(2):
+            x = torch.randn(4, 3, 96, device="cuda", dtype=torch.bfloat16)
+            dy = torch.randn(4, 3, 64, device="cuda", dtype=torch.bfloat16)
+            options = dict(layout="NT", out_dtype=torch.float32, grad=True, accumulate=True)
+            native_gemm(x, dy, out=expected, **options)
+            te_cpp.general_gemm(x, dy, out=actual, **options)
+            assert bytes_equal(actual, expected)
+
+
+def test_learnable_softmax_offset_clipping_replays():
+    """Every TE-attention head shard contributes to repeatable TP norm/clipping."""
+    if not is_te_min_version("2.8.0"):
+        pytest.skip("learnable softmax requires Transformer Engine >= 2.8")
+    assert_softmax_offset_clipping_replays(TEDotProductAttention)
 
 
 @pytest.fixture
@@ -635,6 +703,71 @@ class TestTEWrappers:
             contention=True,
             what=f"TELayerNormColumnParallelLinear[{normalization}]",
         )
+
+    @pytest.mark.parametrize("fused_norm", [False, True], ids=["linear", "layernorm-linear"])
+    def test_batch_invariant_linear_3d_input_replays(self, monkeypatch, fused_norm):
+        """The GEMM and RMSNorm replacements replay a 3-D input and match its flattened rows."""
+        seeded()
+        layer_cls = TELayerNormColumnParallelLinear if fused_norm else TEColumnParallelLinear
+        module = layer_cls(
+            HIDDEN,
+            3 * HIDDEN,
+            config=_config(normalization="RMSNorm"),
+            init_method=init_method_normal(0.02),
+            gather_output=False,
+            bias=True,
+            skip_bias_add=False,
+            is_expert=False,
+        ).cuda()
+        # 2000 rows leave a partial row tile in the persistent GEMM.
+        x = torch.randn(1000, 2, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        grad_output = torch.randn(1000, 2, 3 * HIDDEN, device="cuda", dtype=torch.bfloat16)
+
+        # Count TE's calls into the replacements, so a replay of native TE cannot pass for one.
+        calls = {"_te_general_gemm_patched": 0, "_te_apply_normalization_patched": 0}
+
+        def counted(name):
+            replacement = getattr(bik, name)
+
+            def wrapper(*args, **kwargs):
+                calls[name] += 1
+                return replacement(*args, **kwargs)
+
+            return wrapper
+
+        for name in calls:
+            monkeypatch.setattr(bik, name, counted(name))
+
+        replays = 3
+        with set_batch_invariant_mode(True, backend="triton"):
+            outputs, grads = assert_module_replays_bit_exact(
+                module,
+                (x,),
+                grad_output=grad_output,
+                replays=replays,
+                contention=True,
+                what=f"batch-invariant {layer_cls.__name__}[3-D]",
+            )
+            # The same rows as a 2-D input: the operands' rank must not change a bit.
+            module.zero_grad(set_to_none=True)
+            x_flat = x.detach().reshape(-1, HIDDEN).requires_grad_(True)
+            out_flat, _ = module(x_flat)
+            out_flat.backward(grad_output.reshape(-1, 3 * HIDDEN))
+
+        passes = replays + 1
+        assert calls["_te_general_gemm_patched"] >= 3 * passes  # forward, dgrad and wgrad
+        if fused_norm:
+            assert calls["_te_apply_normalization_patched"] >= passes
+        else:
+            assert calls["_te_apply_normalization_patched"] == 0
+
+        names = ("weight", "bias", "layer_norm_weight") if fused_norm else ("weight", "bias")
+        assert set(grads) == {"in[0]"} | {f"chunk0.{name}" for name in names}
+        assert outputs["out[0]"].shape == (1000, 2, 3 * HIDDEN)
+        assert bytes_equal(out_flat.detach(), outputs["out[0]"].reshape(out_flat.shape))
+        assert bytes_equal(x_flat.grad, grads["in[0]"].reshape(x_flat.shape))
+        for name in names:
+            assert bytes_equal(getattr(module, name).grad, grads[f"chunk0.{name}"]), name
 
     @pytest.mark.parametrize("normalization", ["LayerNorm", "RMSNorm"])
     def test_te_norm_replays(self, normalization):
@@ -1239,3 +1372,81 @@ def test_te_fused_topk_dense_indices_replays(indices_dtype):
     assert_replays_bit_exact(
         fn, (logits,), replays=3, what=f"TE fused topk dense indices[{indices_dtype}]"
     )
+
+
+@pytest.mark.parametrize(
+    "tp,shards,sequence_parallel,mxfp8",
+    [
+        (2, 4, True, False),
+        (4, None, False, False),
+        (4, None, True, False),
+        pytest.param(4, None, False, True, marks=pytest.mark.launch_on_gb200),
+        pytest.param(4, None, True, True, marks=pytest.mark.launch_on_gb200),
+    ],
+    ids=["tp2-4shards-sp", "tp4-ordered", "tp4-ordered-sp", "tp4-mxfp8", "tp4-mxfp8-sp"],
+)
+def test_te_row_parallel_linear_batch_invariant_replays(tp, shards, sequence_parallel, mxfp8):
+    """Batch-invariant row-parallel forward: ordered TP reduction (TP >= 3) and fixed shards.
+
+    With several shards per rank the forward computes the shard partials itself and the
+    backward is the stock row-parallel one; both must replay bit-exactly. MXFP8 with one
+    partial per rank keeps TE quantization and autograd before the ordered reduction.
+    """
+    if Utils.world_size < tp or Utils.world_size % tp != 0:
+        pytest.skip(f"needs a multiple of {tp} GPUs")
+    if mxfp8:
+        from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+
+        available, reason = FP8GlobalStateManager.is_mxfp8_available()
+        if not available:
+            pytest.skip(reason)
+    Utils.initialize_model_parallel(tp, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        seeded()
+        config = _config(
+            fp8="e4m3" if mxfp8 else None,
+            fp8_recipe=Fp8Recipe.mxfp8,
+            tensor_model_parallel_size=tp,
+            sequence_parallel=sequence_parallel,
+            batch_invariant_mode=True,
+            batch_invariant_backend="te_native",
+            batch_invariant_peer_tp_size=shards,
+            add_bias_linear=False,
+            attention_backend=AttnBackend.flash,
+            flash_attention_version=4 if _IS_BLACKWELL else 3,
+        )
+        module = TERowParallelLinear(
+            FFN,
+            HIDDEN,
+            config=config,
+            init_method=init_method_normal(0.02),
+            bias=False,
+            input_is_parallel=True,
+            skip_bias_add=False,
+            is_expert=False,
+        ).cuda()
+        x = torch.randn(
+            TOKENS // 2, 2, FFN // tp, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        with set_batch_invariant_mode(True, backend="te_native"), get_fp8_context(config):
+            assert_module_replays_bit_exact(
+                module,
+                (x,),
+                replays=3,
+                contention=True,
+                what=f"TERowParallelLinear batch-invariant tp={tp} shards={shards} mxfp8={mxfp8}",
+            )
+            if mxfp8:
+                module.eval()
+                prepare_model_for_fp8_inference(module)
+                with torch.no_grad():
+                    assert_replays_bit_exact(
+                        lambda inputs: module(inputs)[0],
+                        (x[:12].detach().contiguous(),),
+                        replays=3,
+                        contention=True,
+                        what="MXFP8 padded inference before ordered TP reduction",
+                    )
+    finally:
+        Utils.destroy_model_parallel()
