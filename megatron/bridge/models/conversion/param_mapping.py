@@ -1328,7 +1328,16 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
 
     def hf_to_megatron(self, hf_weights: torch.Tensor, megatron_module: nn.Module) -> torch.Tensor:
         """Split weight along dim 0 and distribute to TP ranks."""
-        if self.tp_size == 1:
+        vocab_params = (
+            "embedding.word_embeddings.weight",
+            "output_layer.weight",
+            "output_layer.bias",
+        )
+        is_vocab = any(
+            self.megatron_param == name or self.megatron_param.endswith("." + name)
+            for name in vocab_params
+        )
+        if self.tp_size == 1 and not is_vocab:
             return hf_weights
 
         # Some parameters are named with global expert number, e.g. experts.weight15,
@@ -1364,18 +1373,18 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
             if actual_dim0_size != expect_dim0_size:
                 # Only vocabulary tensors may be zero-padded, including under a wrapper
                 # prefix such as a VLM's ``language_model.``.
-                vocab_params = (
-                    "embedding.word_embeddings.weight",
-                    "output_layer.weight",
-                    "output_layer.bias",
-                )
-                assert any(
-                    self.megatron_param == name or self.megatron_param.endswith("." + name)
-                    for name in vocab_params
-                ), f"{hf_weights.shape=} {target_param.shape=} {self.tp_size=} {self.megatron_param=} {self.hf_param=}"
+                if not is_vocab or actual_dim0_size > expect_dim0_size:
+                    raise ValueError(
+                        f"Cannot import {self.hf_param} with shape {tuple(hf_weights.shape)} "
+                        f"into {self.megatron_param} with {expect_dim0_size} rows. "
+                        "Only vocabulary padding is supported; source rows cannot be discarded."
+                    )
                 hf_weights = _pad_right_dim0(
                     hf_weights, pad_size=expect_dim0_size - actual_dim0_size
                 )
+
+            if self.tp_size == 1:
+                return hf_weights
 
             # For bias (1D), we still split along dim 0
             # For weight (2D), we split along dim 0 (output dimension)

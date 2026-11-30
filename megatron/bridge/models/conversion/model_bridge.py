@@ -1423,6 +1423,12 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             visited_config_ids.add(id(candidate))
 
             candidate_vocab_size = getattr(candidate, "vocab_size", None)
+            if task.global_param_name.removesuffix("_scale_inv").endswith(
+                ("output_layer.weight", "output_layer.bias")
+            ):
+                candidate_vocab_size = (
+                    getattr(candidate, "output_vocab_size", None) or candidate_vocab_size
+                )
             if isinstance(candidate_vocab_size, int) and candidate_vocab_size > 0:
                 vocab_size = candidate_vocab_size
                 break

@@ -25,3 +25,24 @@ def test_cache_only_reused_weights_and_preserve_original_values(
     assert set(source._small_tensor_cache) == {"weight"}
     second["weight"].zero_()
     torch.testing.assert_close(source.load_tensors(["weight"])["weight"], expected)
+
+
+def test_composed_prefix_selection_is_strict_and_rejects_collisions(tmp_path):
+    save_file(
+        {
+            "decoder.weight": torch.ones(2),
+            "head.weight": torch.zeros(2),
+            "media.weight": torch.ones(5),
+        },
+        tmp_path / "model.safetensors",
+    )
+    source = SafeTensorsStateSource(
+        tmp_path, key_prefix_map={"decoder.": "model.", "head.": "lm_head."}
+    )
+    assert set(source.keys()) == {"model.weight", "lm_head.weight"}
+    torch.testing.assert_close(source.load_tensors(["model.weight"])["model.weight"], torch.ones(2))
+    with pytest.raises(KeyError):
+        source.load_tensors(["media.weight"])
+    colliding = SafeTensorsStateSource(tmp_path, key_prefix_map={"decoder.": "", "head.": ""})
+    with pytest.raises(ValueError, match="collide"):
+        list(colliding.keys())
