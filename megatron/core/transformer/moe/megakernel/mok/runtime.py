@@ -56,13 +56,16 @@ def _gate_up_main_grad_arguments(main_grads, main_grad_storage_tables, intermedi
 
 
 # CuTe MoK plans by layer configuration: a plan owns its symmetric workspace, and every layer of one
-# configuration shares it. A plan outgrown by a larger token count is retired, not freed.
+# configuration shares it. Keep the actual EP group alive until explicit cleanup, so a new
+# group cannot inherit its plans through a reused Python id. Outgrown plans remain retired.
 _CUTEMOK_PLANS: dict = {}
-_RETIRED_CUTEMOK_PLANS: list = []
+_RETIRED_CUTEMOK_PLANS: dict = {}
 
 
 def _cutemok_plan(module: "MoKMegakernel", api, x: torch.Tensor):
     """Return the CuTe MoK plan of ``module``'s configuration for ``x.shape[0]`` tokens per rank."""
+    if module.ep_group not in torch.distributed.distributed_c10d._world.pg_map:
+        raise RuntimeError("CuTe MoK requires a live EP process group")
     main_grad = getattr(module.routed_fc1_parameters[0], "main_grad", None)
     variant = dict(
         hidden_size=module.hidden_size,
@@ -79,7 +82,7 @@ def _cutemok_plan(module: "MoKMegakernel", api, x: torch.Tensor):
         routed_precision="mxfp8" if module.use_mxfp8_weights else "bf16",
         native_columnwise=module.use_mxfp8_weights,
     )
-    key = (id(module.ep_group), x.device, repr(module.mok_config), tuple(sorted(variant.items())))
+    key = (module.ep_group, x.device, repr(module.mok_config), tuple(sorted(variant.items())))
     tokens = x.shape[0]
     cached = _CUTEMOK_PLANS.get(key)
     if cached is not None and cached[0] >= tokens:
@@ -89,7 +92,7 @@ def _cutemok_plan(module: "MoKMegakernel", api, x: torch.Tensor):
             "CuTe MoK prepares its plan outside CUDA graph capture; run an eager step first"
         )
     if cached is not None:
-        _RETIRED_CUTEMOK_PLANS.append(cached[1])
+        _RETIRED_CUTEMOK_PLANS.setdefault(module.ep_group, []).append(cached[1])
     plan = api.cutemok_prepare(
         module.mok_config, module.ep_group, device=x.device, max_tokens_per_rank=tokens, **variant
     )
@@ -97,11 +100,28 @@ def _cutemok_plan(module: "MoKMegakernel", api, x: torch.Tensor):
     return plan
 
 
-def clear_cutemok_plans() -> None:
-    """Drop the cached CuTe MoK plans once the calls using them have finished (on every rank)."""
-    torch.cuda.synchronize()
-    _CUTEMOK_PLANS.clear()
-    _RETIRED_CUTEMOK_PLANS.clear()
+def clear_cutemok_plans(ep_group: torch.distributed.ProcessGroup | None = None) -> None:
+    """Collectively release plans for one EP group, or all cached groups when omitted.
+
+    Call on every participating rank, in the same group order, before destroying the group.
+    All backwards using these plans must have finished, and graphs referencing them must have
+    been destroyed. Device synchronization and the group barrier drain already submitted work;
+    they cannot make a future backward or graph replay safe. An empty cache is a no-op.
+    """
+    keys = [key for key in _CUTEMOK_PLANS if ep_group is None or key[0] is ep_group]
+    groups = dict.fromkeys(key[0] for key in keys)
+    if not groups:
+        return
+    if any(group not in torch.distributed.distributed_c10d._world.pg_map for group in groups):
+        raise RuntimeError("Clear CuTe MoK plans before destroying their EP process group")
+    for device in dict.fromkeys(key[1] for key in keys):
+        torch.cuda.synchronize(device)
+    for group in groups:
+        torch.distributed.barrier(group=group)
+    for key in keys:
+        del _CUTEMOK_PLANS[key]
+    for group in groups:
+        _RETIRED_CUTEMOK_PLANS.pop(group, None)
 
 
 class _MoKWeightArguments(NamedTuple):

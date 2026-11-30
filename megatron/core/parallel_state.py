@@ -3061,7 +3061,15 @@ def get_all_ranks():
 
 
 def destroy_model_parallel():
-    """Set the groups to none."""
+    """Release parallel resources after backward completion and CUDA graph destruction."""
+    global _EXPERT_MODEL_PARALLEL_GROUP
+    if _EXPERT_MODEL_PARALLEL_GROUP is not None:
+        from megatron.core.transformer.moe.megakernel.mok.runtime import clear_cutemok_plans
+
+        # Symmetric workspaces must be released collectively while the owning EP group is live.
+        # Independent groups passed explicitly to other models are left to their owners.
+        clear_cutemok_plans(_EXPERT_MODEL_PARALLEL_GROUP)
+
     # MoonEP's symmetric-memory windows must be released while their expert process group
     # is still alive. Idempotent and a no-op when virtual experts were never initialized.
     try:
@@ -3194,7 +3202,6 @@ def destroy_model_parallel():
     global _EXPERT_GTP_WEIGHT_REMAT_GLOBAL_RANKS
     _EXPERT_GTP_WEIGHT_REMAT_GLOBAL_RANKS = None
 
-    global _EXPERT_MODEL_PARALLEL_GROUP
     _EXPERT_MODEL_PARALLEL_GROUP = None
 
     global _MPU_EXPERT_MODEL_PARALLEL_WORLD_SIZE

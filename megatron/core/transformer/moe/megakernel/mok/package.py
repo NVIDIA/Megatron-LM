@@ -38,7 +38,13 @@ def mok_modules() -> tuple[ModuleType, ModuleType]:
 
 
 def clear_mok_caches() -> None:
-    """Drop the cached CuTe MoK plans and, if the mok package is loaded, its workspaces."""
+    """Collectively clear caches after backwards finish and graphs are destroyed.
+
+    All ranks using the cached EP groups must participate before destroying those groups.
+    Includes the standalone mok
+    workspaces if that package was loaded; call ``runtime.clear_cutemok_plans(ep_group)``
+    to release only CuTe MoK resources for one explicitly managed group.
+    """
     from megatron.core.transformer.moe.megakernel.mok.runtime import clear_cutemok_plans
 
     clear_cutemok_plans()
