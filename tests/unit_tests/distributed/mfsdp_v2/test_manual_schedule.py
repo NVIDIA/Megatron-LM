@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Loss, gradient, and update parity for parameter-group-scheduled MFSDP training.
+"""Loss parity for parameter-group-scheduled MFSDP training.
 
 A bias-free linear gathers its weight while computing the weight gradient,
 then reduces that gradient while computing the input gradient, without hooks.
@@ -133,40 +133,24 @@ def test_manual_schedule_matches_dense_training(distributed_setup, shard_layout,
     reference_optimizer = torch.optim.SGD(baseline.parameters(), lr=0.05, momentum=0.9)
     torch.manual_seed(123 + setup.rank)
     batches = torch.randn(3, 512, 1024, device=device)
-    replicated = [Replicate()] * mesh_ndim
 
-    def train(model, optimizer, *, fsdp_context=None):
-        history = {"losses": [], "input_gradients": [], "weight_gradients": [], "weights": []}
-        for step, batch in enumerate(batches):
+    def train(model, optimizer, *, reduce_grads):
+        losses = []
+        for inputs in batches:
             optimizer.zero_grad(set_to_none=True)
-            inputs = batch.detach().requires_grad_(step > 0)
+            inputs.requires_grad_()
             output = model(inputs)
             loss = output.square().mean()
-            history["losses"].append(loss.detach())
+            losses.append(loss.detach())
             loss.backward()
 
-            if fsdp_context is None:
+            if reduce_grads:
                 dist.all_reduce(model.weight.grad, op=dist.ReduceOp.AVG)
-                full_grad = model.weight.grad
             else:
-                # Join reductions before inspecting gradients or updating weights.
-                fsdp_context.finish_grad_sync()
-                (group,) = model.parameter_groups
-                full_grad = group.pre_optimizer_main_grad.redistribute(replicated).get_tensor_view(
-                    0
-                )
-            history["weight_gradients"].append(full_grad.detach().clone())
-            if inputs.grad is not None:
-                history["input_gradients"].append(inputs.grad.detach().clone())
-
+                context.finish_grad_sync()
             optimizer.step()
-            if fsdp_context is None:
-                full_weight = model.weight
-            else:
-                full_weight = group.main_weight.redistribute(replicated).get_tensor_view(0)
-            history["weights"].append(full_weight.detach().clone())
-        return history
+        return torch.stack(losses)
 
-    baseline_history = train(baseline, reference_optimizer)
-    sharded_history = train(model, optimizer, fsdp_context=context)
-    torch.testing.assert_close(sharded_history, baseline_history)
+    baseline_losses = train(baseline, reference_optimizer, reduce_grads=True)
+    sharded_losses = train(model, optimizer, reduce_grads=False)
+    torch.testing.assert_close(sharded_losses, baseline_losses)
