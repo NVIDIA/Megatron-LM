@@ -79,7 +79,7 @@ class KVBlockAllocator:
         # Times each block has returned to the free pool. Work deferred on behalf of a block's
         # owner (e.g. the context's queued page zeroing) records the generation and is dropped
         # once it changes, so it can never act on the block's next owner.
-        self.block_generation = torch.zeros((self.pool_size,), dtype=torch.int64, device='cpu')
+        self.block_generation = torch.zeros((self.pool_size,), dtype=torch.int64, device="cpu")
 
         # MoE routing-replay storage.
         self.routing_replay = MoERoutingReplayCache(

@@ -1253,7 +1253,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         blocks it acquires and does not queue them. Queue each acquisition once.
         """
         if len(block_ids) > 0:
-            block_ids = torch.as_tensor(block_ids, device='cpu').to(torch.int64, copy=True)
+            block_ids = torch.as_tensor(block_ids, device="cpu").to(torch.int64, copy=True)
             generations = self.kv_block_allocator.block_generation[block_ids]
             self._pending_kv_pages.append((block_ids, generations))
 
@@ -1832,7 +1832,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # memory. One slot per block bounds a step's ids.
         self._pending_kv_pages: List[Tuple[Tensor, Tensor]] = []
         self._kv_page_ids_cpu = torch.empty(
-            self.kv_block_allocator.pool_size, dtype=torch.int64, device='cpu', pin_memory=True
+            self.kv_block_allocator.pool_size, dtype=torch.int64, device="cpu", pin_memory=True
         )
         self._kv_page_ids_gpu = torch.empty(
             self.kv_block_allocator.pool_size, dtype=torch.int64, device=torch.cuda.current_device()

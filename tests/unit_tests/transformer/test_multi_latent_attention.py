@@ -2407,7 +2407,7 @@ class TestDynamicMLAUnwrittenLatentRows:
 
     max_sequence_length = 8448
 
-    @pytest.fixture(scope='function', autouse=True)
+    @pytest.fixture(scope="function", autouse=True)
     def setup_and_teardown(self, monkeypatch):
         import megatron.core.transformer.attention as attention_module
 
