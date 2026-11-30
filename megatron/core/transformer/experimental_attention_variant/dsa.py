@@ -33,7 +33,7 @@ from megatron.core.transformer.experimental_attention_variant import (
     dsa_layout,
     dsa_masking,
 )
-from megatron.core.transformer.module import MegatronModule, accepts_flops_config, mark_keep_in_fp32
+from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.core.transformer.utils import (
@@ -2165,6 +2165,83 @@ def _validate_dsa_kpool_config(config: TransformerConfig) -> None:
         )
 
 
+def dsa_indexer_flops(
+    config: MLATransformerConfig,
+    *,
+    total_real_tokens_in_batch: float,
+    seqlen_squared_sum_in_batch: float,
+    include_backward: bool = False,
+) -> float:
+    """Estimate one indexer execution, optionally including its loss-dependent backward.
+
+    Detached inputs require no projection dgrad. With loss enabled, projections
+    cost fwd + wgrad and scoring costs dense fwd plus dense or sparse dq/dk.
+    Do not apply the ordinary x3 multiplier when include_backward is true.
+    """
+    total_tokens = total_real_tokens_in_batch
+    seqlen_squared_sum = seqlen_squared_sum_in_batch
+    dsa_indexer_loss_enabled = (config.dsa_indexer_loss_coeff or 0) > 0
+    hidden_size = config.hidden_size
+    q_lora_rank = config.q_lora_rank
+    n_heads = config.dsa_indexer_n_heads
+    head_dim = config.dsa_indexer_head_dim
+    dsa_indexer_use_sparse_loss = config.dsa_indexer_use_sparse_loss
+    dsa_indexer_topk = config.dsa_indexer_topk
+    dsa_indexer_kpool = config.dsa_indexer_kpool
+    if dsa_indexer_kpool > 1:
+        if dsa_indexer_loss_enabled:
+            raise ValueError("KPool FLOPs require indexer loss to be disabled, as in DSAttention.")
+        if (
+            dsa_indexer_topk is None
+            or dsa_indexer_topk <= 0
+            or dsa_indexer_topk % dsa_indexer_kpool
+        ):
+            raise ValueError("KPool FLOPs require a positive top-k divisible by the pool size.")
+    if q_lora_rank is None:
+        # Mirrors DSAIndexer's own fallback when the model has no q lora rank.
+        q_lora_rank = hidden_size
+    index_dim = n_heads * head_dim
+    token_linear = (
+        q_lora_rank * index_dim  # wq_b
+        + hidden_size * head_dim  # wk
+        + hidden_size * n_heads  # weights_proj
+    )
+    # Scoring each query against every past token under a causal mask (/2).
+    core = index_dim / 2
+    fma_expansion_factor = 2
+    core_expansion: float
+    if not (include_backward and dsa_indexer_loss_enabled):
+        token_expansion, core_expansion = 1, 1
+    else:
+        # Projections: fwd + wgrad (input is detached, no dgrad).
+        token_expansion = 2
+        # Scoring: dense fwd + dq + dk, where dq/dk cover only the top-k pairs
+        # under the sparse KL loss (see docstring).
+        sparse_core_scale = (
+            _dsa_sparse_core_scale(total_tokens, seqlen_squared_sum, dsa_indexer_topk)
+            if dsa_indexer_use_sparse_loss
+            else 1.0
+        )
+        core_expansion = 1 + 2 * sparse_core_scale
+    token_linear = token_expansion * fma_expansion_factor * token_linear
+    core = core_expansion * fma_expansion_factor * core
+    if dsa_indexer_kpool > 1:
+        indexer_scale = compression_scale = 0.0
+        if total_tokens > 0 and seqlen_squared_sum > 0:
+            mean_seqlen = seqlen_squared_sum / total_tokens
+            length = math.floor(mean_seqlen)
+            fraction = mean_seqlen - length
+            pool_size = dsa_indexer_kpool
+            pools, next_pools = length // pool_size, (length + 1) // pool_size
+            dense_pairs = length * (length + 1) / 2 + fraction * (length + 1)
+            indexer_scale = _dsa_kpool_pairs(mean_seqlen, pool_size) / dense_pairs
+            compression_scale = pool_size * (pools + fraction * (next_pools - pools)) / mean_seqlen
+        # Gate on every token; one FMA per key component in complete pools.
+        token_linear += 2 * head_dim * (hidden_size + compression_scale)
+        core *= indexer_scale
+    return total_tokens * token_linear + seqlen_squared_sum * core
+
+
 class DSAIndexer(MegatronModule):
     """
     DSA Lightning Indexer for DeepSeek Sparse Attention.
@@ -2176,7 +2253,6 @@ class DSAIndexer(MegatronModule):
         https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/main/inference/model.py#L431-L480
     """
 
-    @accepts_flops_config
     def estimate_flops(
         self,
         *,
@@ -2184,79 +2260,13 @@ class DSAIndexer(MegatronModule):
         seqlen_squared_sum_in_batch: float,
         include_backward: bool = False,
     ) -> float:
-        """Estimate one indexer execution, optionally including its loss-dependent backward.
-
-        Detached inputs require no projection dgrad. With loss enabled, projections
-        cost fwd + wgrad and scoring costs dense fwd plus dense or sparse dq/dk.
-        Do not apply the ordinary x3 multiplier when include_backward is true.
-        """
-        config = self.config
-        total_tokens = total_real_tokens_in_batch
-        seqlen_squared_sum = seqlen_squared_sum_in_batch
-        dsa_indexer_loss_enabled = (config.dsa_indexer_loss_coeff or 0) > 0
-        hidden_size = config.hidden_size
-        q_lora_rank = config.q_lora_rank
-        n_heads = config.dsa_indexer_n_heads
-        head_dim = config.dsa_indexer_head_dim
-        dsa_indexer_use_sparse_loss = config.dsa_indexer_use_sparse_loss
-        dsa_indexer_topk = config.dsa_indexer_topk
-        dsa_indexer_kpool = config.dsa_indexer_kpool
-        if dsa_indexer_kpool > 1:
-            if dsa_indexer_loss_enabled:
-                raise ValueError(
-                    "KPool FLOPs require indexer loss to be disabled, as in DSAttention."
-                )
-            if (
-                dsa_indexer_topk is None
-                or dsa_indexer_topk <= 0
-                or dsa_indexer_topk % dsa_indexer_kpool
-            ):
-                raise ValueError("KPool FLOPs require a positive top-k divisible by the pool size.")
-        if q_lora_rank is None:
-            # Mirrors DSAIndexer's own fallback when the model has no q lora rank.
-            q_lora_rank = hidden_size
-        index_dim = n_heads * head_dim
-        token_linear = (
-            q_lora_rank * index_dim  # wq_b
-            + hidden_size * head_dim  # wk
-            + hidden_size * n_heads  # weights_proj
+        """Estimate one indexer execution, optionally including its loss-dependent backward."""
+        return dsa_indexer_flops(
+            self.config,
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+            include_backward=include_backward,
         )
-        # Scoring each query against every past token under a causal mask (/2).
-        core = index_dim / 2
-        fma_expansion_factor = 2
-        core_expansion: float
-        if not (include_backward and dsa_indexer_loss_enabled):
-            token_expansion, core_expansion = 1, 1
-        else:
-            # Projections: fwd + wgrad (input is detached, no dgrad).
-            token_expansion = 2
-            # Scoring: dense fwd + dq + dk, where dq/dk cover only the top-k pairs
-            # under the sparse KL loss (see docstring).
-            sparse_core_scale = (
-                _dsa_sparse_core_scale(total_tokens, seqlen_squared_sum, dsa_indexer_topk)
-                if dsa_indexer_use_sparse_loss
-                else 1.0
-            )
-            core_expansion = 1 + 2 * sparse_core_scale
-        token_linear = token_expansion * fma_expansion_factor * token_linear
-        core = core_expansion * fma_expansion_factor * core
-        if dsa_indexer_kpool > 1:
-            indexer_scale = compression_scale = 0.0
-            if total_tokens > 0 and seqlen_squared_sum > 0:
-                mean_seqlen = seqlen_squared_sum / total_tokens
-                length = math.floor(mean_seqlen)
-                fraction = mean_seqlen - length
-                pool_size = dsa_indexer_kpool
-                pools, next_pools = length // pool_size, (length + 1) // pool_size
-                dense_pairs = length * (length + 1) / 2 + fraction * (length + 1)
-                indexer_scale = _dsa_kpool_pairs(mean_seqlen, pool_size) / dense_pairs
-                compression_scale = (
-                    pool_size * (pools + fraction * (next_pools - pools)) / mean_seqlen
-                )
-            # Gate on every token; one FMA per key component in complete pools.
-            token_linear += 2 * head_dim * (hidden_size + compression_scale)
-            core *= indexer_scale
-        return total_tokens * token_linear + seqlen_squared_sum * core
 
     def _projection_quantization_context(self, *, is_init: bool = False):
         """Use the enclosing quantization context only when explicitly enabled."""
@@ -2900,7 +2910,6 @@ class DSAttention(MegatronModule):
         https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/main/inference/model.py#L491-L597
     """
 
-    @accepts_flops_config
     def estimate_flops(
         self, *, include_backward: bool = False, absorbed_mla: bool = True, **batch_stats: float
     ) -> float:

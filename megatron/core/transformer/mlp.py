@@ -26,7 +26,7 @@ from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl, weighted_bias_swiglu_impl
 from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.module import MegatronModule, accepts_flops_config
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
     cat_with_oom_fallback,
@@ -154,6 +154,22 @@ class MLPSubmodules:
     """
 
 
+def _mlp_projection_flops(
+    total_real_tokens_in_batch: float, fc1_dims: tuple[int, int], fc2_dims: tuple[int, int]
+) -> float:
+    """Count both dense MLP projections using their global input and output widths."""
+    fc1_in, fc1_out = fc1_dims
+    fc2_in, fc2_out = fc2_dims
+    return 2 * total_real_tokens_in_batch * (fc1_in * fc1_out + fc2_in * fc2_out)
+
+
+def mlp_flops(config: TransformerConfig, tokens: float) -> float:
+    """Estimate a standard hidden-to-FFN-to-hidden MLP from its configuration."""
+    hidden, ffn = config.hidden_size, not_none(config.ffn_hidden_size)
+    fc1_width = 2 * ffn if config.gated_linear_unit else ffn
+    return _mlp_projection_flops(tokens, (hidden, fc1_width), (ffn, hidden))
+
+
 class MLP(MegatronModule):
     """
     MLP will take the input with h hidden state, project it to 4*h
@@ -171,7 +187,6 @@ class MLP(MegatronModule):
      s: sequence length
     """
 
-    @accepts_flops_config
     def estimate_flops(
         self,
         *,
@@ -180,15 +195,7 @@ class MLP(MegatronModule):
         include_backward: bool = False,
     ) -> float:
         """Estimate projection FLOPs for a dense MLP."""
-        if hasattr(self, "_fc1_dims"):
-            fc1_in, fc1_out = self._fc1_dims
-            fc2_in, fc2_out = self._fc2_dims
-        else:
-            # Config-only callers describe a standard hidden -> FFN -> hidden MLP.
-            fc1_in = fc2_out = self.config.hidden_size
-            fc2_in = self.config.ffn_hidden_size
-            fc1_out = fc2_in * (2 if self.config.gated_linear_unit else 1)
-        forward = 2 * total_real_tokens_in_batch * (fc1_in * fc1_out + fc2_in * fc2_out)
+        forward = _mlp_projection_flops(total_real_tokens_in_batch, self._fc1_dims, self._fc2_dims)
         return (3 if include_backward else 1) * forward
 
     def __init__(

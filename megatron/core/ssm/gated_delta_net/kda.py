@@ -25,6 +25,7 @@ from megatron.core.ssm.gated_delta_net.common import (
     a2a_hp_to_cp,
     build_cp_context,
     causal_conv1d,
+    conv_and_recurrence_macs_per_token,
     get_parameter_local_cp,
 )
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
@@ -84,7 +85,7 @@ class KimiDeltaAttention(_GDNBase):
             gate_macs = 2 * head_dim * (hidden + channels)
         else:
             gate_macs = 2 * hidden * channels
-        delta_macs = self._conv_and_recurrence_macs_per_token(
+        delta_macs = conv_and_recurrence_macs_per_token(
             config.linear_conv_kernel_dim, 3 * channels, head_dim, channels
         )
         forward = 2 * total_real_tokens_in_batch * (projection_macs + gate_macs + delta_macs)

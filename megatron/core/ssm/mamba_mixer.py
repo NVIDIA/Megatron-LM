@@ -40,11 +40,7 @@ from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.transformer import TransformerConfig
-from megatron.core.transformer.module import (
-    MegatronModule,
-    TwoStageAttentionLayer,
-    accepts_flops_config,
-)
+from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
@@ -169,6 +165,28 @@ class MambaMixerSubmodules:
     out_proj: Union[ModuleSpec, type] = None
 
 
+def _mamba_mixer_flops(
+    config: TransformerConfig, tokens: float, *, hidden: int, inner: int, heads: int
+) -> float:
+    """Estimate projection and scan FLOPs using the existing SSD approximation."""
+    return (
+        2
+        * tokens
+        * hidden
+        * (2 * inner + 2 * config.mamba_num_groups * config.mamba_state_dim + heads)
+        + 7 * tokens * inner * config.mamba_state_dim  # Approximate scan cost.
+        + 2 * tokens * inner * hidden
+    )
+
+
+def mamba_mixer_flops(config: TransformerConfig, tokens: float) -> float:
+    """Estimate a standard Mamba mixer from its configured dimensions."""
+    hidden = config.hidden_size
+    head_dim = config.mamba_head_dim
+    heads = config.mamba_num_heads or (2 * hidden // head_dim)
+    return _mamba_mixer_flops(config, tokens, hidden=hidden, inner=heads * head_dim, heads=heads)
+
+
 class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLayer):
     """
     Args:
@@ -200,7 +218,6 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             parallel.
     """
 
-    @accepts_flops_config
     def estimate_flops(
         self,
         *,
@@ -209,21 +226,12 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         include_backward: bool = False,
     ) -> float:
         """Estimate projection and scan FLOPs using the existing SSD approximation."""
-        config = self.config
-        tokens = total_real_tokens_in_batch
-        if isinstance(self, MambaMixer):
-            hidden, inner, heads = self.d_model, self.d_inner, self.nheads
-        else:
-            hidden = config.hidden_size
-            heads = config.mamba_num_heads or (2 * hidden // config.mamba_head_dim)
-            inner = heads * config.mamba_head_dim
-        forward = (
-            2
-            * tokens
-            * hidden
-            * (2 * inner + 2 * config.mamba_num_groups * config.mamba_state_dim + heads)
-            + 7 * tokens * inner * config.mamba_state_dim  # Approximate scan cost.
-            + 2 * tokens * inner * hidden
+        forward = _mamba_mixer_flops(
+            self.config,
+            total_real_tokens_in_batch,
+            hidden=self.d_model,
+            inner=self.d_inner,
+            heads=self.nheads,
         )
         return (3 if include_backward else 1) * forward
 
