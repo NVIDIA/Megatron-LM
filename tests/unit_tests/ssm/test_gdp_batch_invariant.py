@@ -116,14 +116,24 @@ def test_training_static_decode(canonical_mixer):
         exact(expected[:, 1:2], alone)
 
 
-@pytest.mark.parametrize("layout", ["shared_offsets", "copied_offsets", "explicit_bound", "gaps"])
+@pytest.mark.parametrize(
+    "layout", ["shared_offsets", "copied_offsets", "trailing_padding", "gaps", "uneven"]
+)
 def test_packed_training_workspace_bound(canonical_mixer, monkeypatch, layout):
     """Padding metadata must not expand every sequence to the whole pack length."""
     from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.ssm.ops.gdp import batch_invariant_mixer
 
     mixer = canonical_mixer.train()
-    if layout == "gaps":
+    if layout == "uneven":
+        logical = torch.tensor([0, 8, 16, 24, 152], device="cuda", dtype=torch.int32)
+        physical = logical
+        total, logical_max, physical_max = 152, 128, 128
+    elif layout == "trailing_padding":
+        logical = torch.tensor([0, 16, 32], device="cuda", dtype=torch.int32)
+        physical = logical
+        total, logical_max, physical_max = 128, 16, 96
+    elif layout == "gaps":
         logical = torch.tensor([0, 5, 23], device="cuda", dtype=torch.int32)
         physical = torch.tensor([0, 8, 32], device="cuda", dtype=torch.int32)
         total, logical_max, physical_max = 32, 18, 24
@@ -140,17 +150,14 @@ def test_packed_training_workspace_bound(canonical_mixer, monkeypatch, layout):
         cu_seqlens_kv_padded=physical,
         max_seqlen_q=logical_max,
         max_seqlen_kv=logical_max,
-        max_seqlen_q_padded=physical_max if layout == "explicit_bound" else None,
-    )
-    reference_params = PackedSeqParams(
-        qkv_format="thd",
-        cu_seqlens_q=physical,
-        cu_seqlens_kv=physical,
-        max_seqlen_q=physical_max,
-        max_seqlen_kv=physical_max,
     )
     reference_input = x.detach().clone().requires_grad_()
-    expected = mixer(reference_input, packed_seq_params=reference_params)[0]
+    bounds = physical.tolist()
+    if bounds[-1] < total:
+        bounds.append(total)
+    expected = torch.cat(
+        [mixer(reference_input[start:end])[0] for start, end in zip(bounds, bounds[1:])]
+    )
     original_train = batch_invariant_mixer.train
     shapes = []
 
@@ -160,7 +167,10 @@ def test_packed_training_workspace_bound(canonical_mixer, monkeypatch, layout):
 
     monkeypatch.setattr(batch_invariant_mixer, "train", record_workspace)
     actual = mixer(x, packed_seq_params=params)[0]
-    assert shapes and shapes[0][1] == physical_max
+    assert shapes and max(shape[1] for shape in shapes) == physical_max
+    assert sum(shape[0] * shape[1] for shape in shapes) < 2 * total
+    plan = params._gdp_packed_plan
+    assert batch_invariant_mixer._packed_plan(params, total) is plan
     exact(actual, expected)
     upstream = torch.randn_like(actual)
     actual_gradient = torch.autograd.grad(actual, x, upstream)[0]

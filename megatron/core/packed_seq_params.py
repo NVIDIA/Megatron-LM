@@ -1,9 +1,13 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
+
+if TYPE_CHECKING:
+    from megatron.core.ssm.ops.gdp.batch_invariant_mixer import GDPPackedTrainingPlan
 
 
 @dataclass
@@ -35,13 +39,6 @@ class PackedSeqParams:
     tokens_per_sample: int = None
     pad_between_seqs: bool = None
     cp_scatter_cache: object = None
-    max_seqlen_q_padded: int | None = None
-    """Optional host bound on physical sequence lengths, including padding.
-
-    GDP uses this to size its packed training workspace without a device-to-host
-    synchronization when padded offsets differ from logical offsets. Include any
-    trailing padding sequence in the bound, and keep it fixed during graph replay.
-    """
 
     def __post_init__(self):
         """Pre-compute seq_idx for Mamba mixer CUDA graph compatibility.
@@ -56,6 +53,10 @@ class PackedSeqParams:
         cu_seqlens_q_padded[-1] == max_seqlen then this additional sequence index will not be
         included.
         """
+        # Derived GDP indices belong to this batch object, not its serialized
+        # dataclass fields. CUDA graph tree mapping must rebuild them for its
+        # own offset buffers rather than copying a plan from another batch.
+        self._gdp_packed_plan: "GDPPackedTrainingPlan | None" = None
         if self.local_cp_size is not None:
             resolve_cp_group(None, self)
         cu_seqlens = (

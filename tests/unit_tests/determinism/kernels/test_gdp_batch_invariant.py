@@ -358,3 +358,59 @@ def test_no_grad_and_initial_state_only_gradient():
     no_inputs_require_grad, state = train(*detached, initial_state=initial.detach(), block_size=32)
     exact(no_inputs_require_grad, expected)
     exact(state, expected_state)
+
+
+@pytest.mark.parametrize("block_size", [16, 32])
+def test_bucketed_packed_training_replays_and_graph(block_size):
+    """Length buckets preserve per-sequence arithmetic, gradients, and graph replay."""
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from megatron.core.ssm.ops.gdp.batch_invariant_mixer import _packed_plan, _packed_train
+    from megatron.core.transformer.cuda_graphs import tree_map
+
+    cu = torch.tensor([0, 5, 5, 14, 79], device="cuda", dtype=torch.int32)
+    params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, max_seqlen_q=65)
+    xs = tuple(x.requires_grad_() for x in inputs(1, 97, heads=4))
+    plan = _packed_plan(params, 97)
+    assert sum(index.numel() for index, _ in plan.buckets) < 2 * 97
+
+    def forward(*args):
+        return _packed_train(args, _packed_plan(params, 97), block_size)
+
+    actual = forward(*xs)
+    expected = torch.cat(
+        [
+            train(*(x[:, start:end].contiguous() for x in xs), block_size=block_size)[0]
+            for start, end in [(0, 5), (5, 14), (14, 79), (79, 97)]
+        ],
+        dim=1,
+    )
+    exact(actual, expected)
+    dy = torch.randn_like(actual)
+    actual_grads = torch.autograd.grad(actual, xs, dy)
+    for a, e in zip(actual_grads, torch.autograd.grad(expected, xs, dy)):
+        torch.testing.assert_close(a, e, rtol=0.02, atol=0.02)
+    assert_replays_bit_exact(forward, xs, contention=True, what="bucketed packed GDP")
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    capture_stream = torch.cuda.Stream()
+    capture_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(capture_stream):
+        graph_xs = tuple(x.detach().clone().requires_grad_() for x in xs)
+        warmup = forward(*graph_xs)
+        torch.autograd.grad(warmup, graph_xs, dy)
+        del warmup
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph, stream=capture_stream):
+        captured = forward(*graph_xs)
+        captured_grads = torch.autograd.grad(captured, graph_xs, dy)
+    graph.replay()
+    torch.cuda.synchronize()
+    exact(captured, actual)
+    for a, e in zip(captured_grads, actual_grads):
+        exact(a, e)
+    mapped = tree_map(lambda x: x.clone() if torch.is_tensor(x) else x, params)
+    assert mapped._gdp_packed_plan is None
+    assert _packed_plan(mapped, 97).source is mapped.cu_seqlens_q
+    assert _packed_plan(params, 97) is plan
+    cu[1] = 4
+    assert _packed_plan(params, 97) is not plan

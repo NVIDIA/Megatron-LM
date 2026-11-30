@@ -2,6 +2,8 @@
 
 """Canonical GDP mixer integration shared by training and serving."""
 
+from dataclasses import dataclass
+
 import torch
 
 from megatron.core.ssm.ops.common.intermediate_extraction import scatter_intermediate_conv
@@ -99,25 +101,100 @@ def _prepare(
     )
 
 
-def _packed_train(xs, cu, max_length, block_size):
-    """Pad prepared sequences for the batched differentiable recurrence, then unpack."""
-    total = xs[0].shape[1]
-    torch._assert_async(
-        ((cu[1:] - cu[:-1]) <= max_length).all(),
-        'Packed GDP max_seqlen must cover padded sequence lengths',
-    )
-    index = cu[:-1, None].long() + torch.arange(max_length, device=cu.device)[None, :]
-    valid = index < cu[1:, None]
-    padded = []
-    for x in xs:
-        value = x[0, index.clamp_max(total - 1)]
-        mask = valid.reshape(*valid.shape, *([1] * (value.ndim - 2)))
-        padded.append(value.masked_fill(~mask, 0).contiguous())
-    output, _ = train(*padded, block_size=block_size)
-    rows = torch.arange(total, device=cu.device)
+@dataclass
+class GDPPackedTrainingPlan:
+    """Fixed-layout length buckets shared by the GDP layers of one microbatch.
+
+    Each bucket pads sequences by less than 2x. Preparation synchronizes offsets
+    once; later layers reuse the device indices. Warm up before CUDA capture.
+    Graph replay requires unchanged offsets, checked on device during capture.
+    """
+
+    source: torch.Tensor
+    version: int | None
+    total: int
+    cu: torch.Tensor
+    buckets: tuple[tuple[torch.Tensor, torch.Tensor], ...]
+    restore: torch.Tensor
+    source_values: torch.Tensor
+
+
+def _packed_plan(params, total):
+    source = get_cu_seqlens(params)
+    # Inference tensors have no version counter and cannot safely cache a plan.
+    try:
+        version = source._version
+    except RuntimeError:
+        version = None
+    plan = params._gdp_packed_plan
+    capturing = source.is_cuda and torch.cuda.is_current_stream_capturing()
+    if (
+        plan is not None
+        and version is not None
+        and plan.source is source
+        and plan.version == version
+        and plan.total == total
+    ):
+        if capturing:
+            torch._assert_async(
+                (source == plan.source_values).all(),
+                "Packed GDP graph replay requires fixed offsets; warm up and recapture",
+            )
+        return plan
+    if capturing:
+        raise ValueError("Warm up packed GDP with fixed offsets before CUDA graph capture")
+    if source.ndim != 1 or source.dtype not in (torch.int32, torch.int64) or total < 1:
+        raise ValueError("Packed GDP requires integer offsets and a nonempty token stream")
+    bounds = source.tolist()
+    if (
+        not bounds
+        or bounds[0] != 0
+        or bounds[-1] > total
+        or any(end < start for start, end in zip(bounds, bounds[1:]))
+    ):
+        raise ValueError("Packed GDP offsets must partition the input in order")
+    cu = source.to(dtype=torch.int32).contiguous()
+    if bounds[-1] < total:
+        bounds.append(total)
+        cu = torch.cat([cu, cu.new_tensor([total])])
+    groups = {}
+    for seq, (start, end) in enumerate(zip(bounds, bounds[1:])):
+        length = end - start
+        if length:
+            groups.setdefault((length - 1).bit_length(), []).append((seq, start, length))
+    buckets, row_bases, base = [], [0] * (len(bounds) - 1), 0
+    for sequences in groups.values():
+        width = max(length for _, _, length in sequences)
+        starts = torch.tensor([start for _, start, _ in sequences], device=source.device)
+        lengths = torch.tensor([length for _, _, length in sequences], device=source.device)
+        columns = torch.arange(width, device=source.device)
+        index = starts[:, None] + columns[None, :]
+        buckets.append((index.clamp_max(total - 1), columns[None, :] < lengths[:, None]))
+        for row, (seq, _, _) in enumerate(sequences):
+            row_bases[seq] = base + row * width
+        base += len(sequences) * width
+    rows = torch.arange(total, device=source.device)
     seq = torch.bucketize(rows, cu[1:], right=True)
-    local = rows - cu[seq]
-    return output[seq, local].unsqueeze(0)
+    restore = torch.tensor(row_bases, device=source.device)[seq] + rows - cu[seq]
+    plan = GDPPackedTrainingPlan(
+        source, version, total, cu, tuple(buckets), restore, source.clone()
+    )
+    params._gdp_packed_plan = plan if version is not None else None
+    return plan
+
+
+def _packed_train(xs, plan, block_size):
+    """Run the unchanged recurrence per length bucket, then restore token order."""
+    outputs = []
+    for index, valid in plan.buckets:
+        padded = []
+        for x in xs:
+            value = x[0, index]
+            mask = valid.reshape(*valid.shape, *([1] * (value.ndim - 2)))
+            padded.append(value.masked_fill(~mask, 0).contiguous())
+        output, _ = train(*padded, block_size=block_size)
+        outputs.append(output.flatten(0, 1))
+    return torch.cat(outputs, dim=0)[plan.restore].unsqueeze(0)
 
 
 def chunk_forward(
@@ -133,13 +210,12 @@ def chunk_forward(
     # describe this complete sequence, not the rank-local hidden-state shard.
     sequence_length = projection.shape[0]
     cu = None
+    plan = None
     if packed_seq_params is not None:
         if hidden_states.shape[1] != 1 or ssm_state is not None:
             raise ValueError('Packed training requires B=1 and no inference state')
-        cu = get_cu_seqlens(packed_seq_params).to(dtype=torch.int32).contiguous()
-        # The trailing padded rows are a distinct sequence, including an empty
-        # sentinel when the original offsets already cover the complete input.
-        cu = torch.cat([cu, cu.new_tensor([sequence_length])])
+        plan = _packed_plan(packed_seq_params, sequence_length)
+        cu = plan.cu
     z, xs = _prepare(mixer, projection, conv_state=conv_state, cu=cu, runtime_cp=runtime_cp)
     if ssm_state is not None:
         core, _ = prefill(
@@ -148,24 +224,7 @@ def chunk_forward(
             block_size=mixer.config.gdp_batch_invariant_block_size,
         )
     elif cu is not None:
-        max_length = packed_seq_params.max_seqlen_q_padded
-        if max_length is None and (
-            packed_seq_params.cu_seqlens_q_padded is None
-            or packed_seq_params.cu_seqlens_q_padded is packed_seq_params.cu_seqlens_q
-        ):
-            # NeMo RL supplies identical physical/logical offsets and already
-            # includes alignment padding in max_seqlen_q. Keep that fast path.
-            max_length = packed_seq_params.max_seqlen_q
-        if max_length is None:
-            if torch.cuda.is_current_stream_capturing():
-                raise ValueError(
-                    'Packed GDP graph capture requires max_seqlen_q_padded when '
-                    'padded offsets differ from logical offsets'
-                )
-            # Separate padded offsets need their physical bound, which can be
-            # larger than max_seqlen_q. Never substitute the whole pack length.
-            max_length = int((cu[1:] - cu[:-1]).max().item())
-        core = _packed_train(xs, cu, max_length, mixer.config.gdp_batch_invariant_block_size)
+        core = _packed_train(xs, plan, mixer.config.gdp_batch_invariant_block_size)
     else:
         core, _ = train(*xs, block_size=mixer.config.gdp_batch_invariant_block_size)
     return mixer._postprocess(core, z, packed_seq_params=packed_seq_params, runtime_cp=runtime_cp)
