@@ -862,16 +862,19 @@ _TEXT_TOY_CONFIG = dict(
     },
     final_logit_softcapping=30.0,
     hidden_activation="gelu_pytorch_tanh",
+    dtype="bfloat16",
 )
 _TEXT_TOY_VARIANTS = {
-    # Dense with per-layer embeddings and KV sharing, like the E2B/E4B checkpoints.
+    # Dense with per-layer embeddings, like the E2B/E4B checkpoints. No KV sharing: Transformers
+    # saves KV-shared layers without their K/V projections and k_norm, while the released E2B/E4B
+    # checkpoints store them; the real-checkpoint checks cover KV sharing.
     "dense": dict(
         num_hidden_layers=4,
         layer_types=["sliding_attention", "full_attention"] * 2,
         enable_moe_block=False,
         hidden_size_per_layer_input=8,
         vocab_size_per_layer_input=512,
-        num_kv_shared_layers=2,
+        num_kv_shared_layers=0,
     ),
     # MoE, like the 26B-A4B checkpoint.
     "moe": dict(

@@ -1668,6 +1668,10 @@ class TestGemma4SharedKVTraining:
 
     @pytest.fixture
     def cpu_model_parallel(self, monkeypatch, tmp_path):
+        if torch.distributed.is_initialized():
+            # The test builds on CPU in its own single-rank gloo group, which a launched
+            # distributed run (such as Megatron-LM's unit-test CI) has already replaced.
+            pytest.skip("Needs its own single-rank CPU process group.")
         # The local dense layer spec runs on CPU once RoPE, the sliding-window mask, the dropout RNG fork and the
         # final norm stop assuming CUDA, and MCore's torch.compile'd activations run eagerly.
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)

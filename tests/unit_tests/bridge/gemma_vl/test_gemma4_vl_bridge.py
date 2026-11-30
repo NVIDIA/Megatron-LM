@@ -1156,10 +1156,12 @@ def _vl_toy_config(enable_moe_block: bool) -> dict:
         "layer_types": ["sliding_attention", "full_attention"],
         "final_logit_softcapping": 30.0,
         "hidden_activation": "gelu_pytorch_tanh",
+        "dtype": "bfloat16",
     }
     if enable_moe_block:
         text_config.update(moe_intermediate_size=64, num_experts=4, top_k_experts=2)
     return {
+        "dtype": "bfloat16",
         "bos_token_id": 2,
         "eos_token_id": 1,
         "pad_token_id": 0,
