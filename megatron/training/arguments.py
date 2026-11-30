@@ -1751,6 +1751,7 @@ def validate_args(args, defaults={}):
         train_iters=args.train_iters,
         train_samples=args.train_samples,
         skip_train=args.skip_train,
+        load_optim=not args.no_load_optim,
         save_interval=args.save_interval,
         exit_interval=args.exit_interval,
         separate_inference_model=rl_cfg.uses_separate_inference_model(

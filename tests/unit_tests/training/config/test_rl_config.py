@@ -181,6 +181,7 @@ RUN = dict(
     train_iters=10,
     train_samples=None,
     skip_train=False,
+    load_optim=True,
     save_interval=None,
     exit_interval=None,
     separate_inference_model=False,
@@ -210,6 +211,7 @@ SKIPS = dict(rl_rollout_only=True, rl_skip_optimizer=True, rl_skip_trainer_logpr
         (dict(rl_offload_optimizer_during_inference=True, **SKIPS), dict(), "nothing to offload"),
         (dict(rl_skip_optimizer=True), dict(), "--rl-skip-optimizer requires --rl-rollout-only"),
         (dict(rl_skip_trainer_logprobs=True), dict(), "--rl-skip-trainer-logprobs requires"),
+        (dict(rl_rollout_only=True), dict(load_optim=False), "add --rl-skip-optimizer"),
         (dict(rl_rollout_only=True), dict(train_iters=None), "needs --train-iters"),
         (dict(rl_rollout_only=True), dict(train_iters=0), "needs --train-iters"),
         (dict(), dict(skip_train=True), "--rl-rollout-only collects"),
@@ -289,7 +291,7 @@ def test_validate_run_at_every_call_site():
     # eval-only (--skip-train with no horizon, including the --train-iters 0 spelling).
     rollout_only = RLConfig(perform_rl_step=True, rl_rollout_only=True, **GRPO_4x3)
     rollout_only.validate_run(**RUN)
-    RLConfig(perform_rl_step=True, **SKIPS, **GRPO_4x3).validate_run(**RUN)
+    RLConfig(perform_rl_step=True, **SKIPS, **GRPO_4x3).validate_run(**{**RUN, "load_optim": False})
     rollout_only.validate_run(**{**RUN, "train_iters": None, "train_samples": 120})
     # Offloading the optimizer needs one: accepted while it stays resident, rejected above when
     # --rl-skip-optimizer leaves it out.
@@ -368,6 +370,10 @@ def test_validate_run_at_every_call_site():
         container(model=TransformerModelConfig(), rl_training_cuda_graphs=True).validate()
     with pytest.raises(ValueError, match="must be 1"):
         container(rl_use_sequence_packing=True).validate()
+    stateless = container(rl_rollout_only=True)
+    stateless.train.train_iters, stateless.checkpoint.load_optim = 10, False
+    with pytest.raises(ValueError, match="add --rl-skip-optimizer"):
+        stateless.validate()
 
     # Through validate_args: CLI runs still fail at parse time.
     dp = int(os.environ.get("WORLD_SIZE", "1"))
@@ -407,6 +413,12 @@ def test_validate_run_at_every_call_site():
             pytest.raises(ValueError, match="--rl-rollout-only collects"),
         ):
             validate_args(parse_args())
+    # The retired spelling of that variant is rejected instead of building an optimizer.
+    with (
+        patch("sys.argv", argv + ["--rl-rollout-only", "--no-load-optim"]),
+        pytest.raises(ValueError, match="add --rl-skip-optimizer"),
+    ):
+        validate_args(parse_args())
     with patch("sys.argv", argv + ["--" + name.replace("_", "-") for name in SKIPS]):
         args = validate_args(parse_args())
     # The options reach the launch arguments; with no optimizer there is no state to load.

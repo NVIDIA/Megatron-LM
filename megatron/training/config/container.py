@@ -714,6 +714,7 @@ class PretrainConfigContainer(ConfigContainerBase):
             train_iters=self.train.train_iters,
             train_samples=self.train.train_samples,
             skip_train=self.validation.skip_train,
+            load_optim=self.checkpoint.load_optim,
             save_interval=self.checkpoint.save_interval,
             exit_interval=self.train.exit_interval,
             # The rollout deployment (inference shards, model CP) is not a pretrain section;

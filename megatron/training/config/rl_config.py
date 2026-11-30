@@ -292,6 +292,7 @@ class RLConfig:
         train_iters: int | None,
         train_samples: int | None,
         skip_train: bool,
+        load_optim: bool,
         save_interval: int | None,
         exit_interval: int | None,
         separate_inference_model: bool | None,
@@ -356,6 +357,14 @@ class RLConfig:
             raise ValueError(
                 "--rl-skip-trainer-logprobs requires --rl-rollout-only: a GRPO update needs the "
                 "trainer's old-policy and reference log-probs."
+            )
+        if self.rl_rollout_only and not (load_optim or self.rl_skip_optimizer):
+            # This spelling used to leave the optimizer out; building one instead would change a
+            # launch's meaning silently.
+            raise ValueError(
+                "--rl-rollout-only --no-load-optim: add --rl-skip-optimizer to build no optimizer; "
+                "to keep one, drop --no-load-optim (--finetune starts it without the checkpoint's "
+                "state). --moe-use-upcycling enables --no-load-optim."
             )
         if self.rl_offload_optimizer_during_inference and (skip_train or self.rl_skip_optimizer):
             raise ValueError(
