@@ -88,6 +88,7 @@ def device() -> torch.device:
 MODEL_SPECS = {
     "attn": dict(unit="*-", gqa=False, moe=False, mtp=0, gpt=False),
     "attn_gqa": dict(unit="*-", gqa=True, moe=False, mtp=0, gpt=False),
+    "attn_mtp1": dict(unit="*-", gqa=False, moe=False, mtp=1, gpt=False),
     "gpt_attn": dict(unit="*-", gqa=False, moe=False, mtp=0, gpt=True),
     "gpt_mtp1": dict(unit="*-", gqa=True, moe=False, mtp=1, gpt=True),
     "gpt_mtp2": dict(unit="*-", gqa=True, moe=False, mtp=2, gpt=True),
@@ -150,11 +151,19 @@ def clear_attention_env() -> None:
 
 
 def build_model(
-    name: str, size: str = "tiny", *, dtype: torch.dtype = torch.float32, **overrides
+    name: str,
+    size: str = "tiny",
+    *,
+    dtype: torch.dtype = torch.float32,
+    edit_specs=None,
+    **overrides,
 ) -> ModelHandle:
     """Build one model of MODEL_SPECS on the current TP/CP groups: seeded, dropout 0, training
-    mode. ``dtype`` is the parameter dtype and ``overrides`` are TransformerConfig fields."""
+    mode. ``dtype`` is the parameter dtype and ``overrides`` are TransformerConfig fields.
+    ``edit_specs(layer_spec, mtp_layer_spec)`` changes the two layer specs of a GPTModel."""
     spec = MODEL_SPECS[name]
+    if edit_specs is not None and not spec["gpt"]:
+        raise ValueError("edit_specs applies to GPTModel specs only")
     dims = SIZES[size]
     unit = spec["unit"]
     if dims["layers"] % len(unit):
@@ -219,6 +228,9 @@ def build_model(
     transformer_config = TransformerConfig(**config)
     if spec["gpt"]:
         layer_spec = get_gpt_layer_with_transformer_engine_spec()
+        mtp_layer_spec = get_gpt_layer_with_transformer_engine_spec()
+        if edit_specs is not None:
+            edit_specs(layer_spec, mtp_layer_spec)
         model = GPTModel(
             config=transformer_config,
             transformer_layer_spec=layer_spec,
@@ -227,7 +239,9 @@ def build_model(
             position_embedding_type="rope",
             share_embeddings_and_output_weights=False,
             mtp_block_spec=(
-                get_gpt_mtp_block_spec(transformer_config, layer_spec, use_transformer_engine=True)
+                get_gpt_mtp_block_spec(
+                    transformer_config, mtp_layer_spec, use_transformer_engine=True
+                )
                 if spec["mtp"]
                 else None
             ),
