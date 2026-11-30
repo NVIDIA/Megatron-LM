@@ -8,36 +8,10 @@ import torch
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
 from megatron.core.inference.sampling.flashinfer_sampling import FlashInferSampling
 from megatron.core.inference.sampling.torch_sampling import TorchSampling
-
-
-def _oracle_scores(logits, temperature, top_k, top_p, *, compose_filters):
-    """Independently compute raw and filtered distributions for one row."""
-    raw = torch.log_softmax(logits.float(), dim=-1)
-    scaled = logits.float() / max(float(temperature), 1.0e-6)
-    probabilities = torch.softmax(scaled, dim=-1)
-
-    if top_k > 0:
-        # Keep the full cutoff tie set. The non-tie matrix below therefore agrees
-        # with exact-k kernels without relying on either production implementation.
-        cutoff = torch.topk(probabilities, int(top_k)).values[-1]
-        probabilities = probabilities.masked_fill(probabilities < cutoff, 0.0)
-        probabilities /= probabilities.sum()
-
-    if 0.0 < top_p < 1.0:
-        if top_k > 0 and not compose_filters:
-            raise AssertionError("the Torch backend rejects simultaneous top-k and top-p")
-        values, indices = torch.sort(probabilities, descending=True, stable=True)
-        # Nucleus support includes the token that crosses p: a token is retained
-        # exactly when the mass before it is below the threshold.
-        keep_sorted = values.cumsum(0) - values < float(top_p)
-        keep = torch.zeros_like(keep_sorted).scatter(0, indices, keep_sorted)
-        probabilities = probabilities.masked_fill(~keep, 0.0)
-        probabilities /= probabilities.sum()
-
-    processed = torch.full_like(probabilities, float("-inf"))
-    support = probabilities > 0
-    processed[support] = probabilities[support].log()
-    return raw, processed
+from tests.unit_tests.inference.sampling.sampling_reference import (
+    reference_log_probs,
+    reference_probs,
+)
 
 
 def _make_context(parameters):
@@ -83,9 +57,10 @@ def _make_sampler(backend, vocab_size, seed=17):
     ],
 )
 def test_known_logits_match_independent_filter_and_score_oracle(backend, dtype):
-    """Heterogeneous rows must agree with an independent analytic distribution."""
+    """Heterogeneous rows must agree with the shared fp64 sampling reference."""
     parameters = [(1.0, 0, 0.0), (0.0, 1, 0.0), (0.75, 3, 0.0), (1.25, 0, 0.72), (0.5, 0, 0.0)]
     if backend == "flashinfer":
+        # The Torch backend rejects top-k together with top-p; FlashInfer composes them.
         parameters.append((0.9, 4, 0.83))
     logits = torch.tensor(
         [
@@ -103,16 +78,17 @@ def test_known_logits_match_independent_filter_and_score_oracle(backend, dtype):
     sampler = _make_sampler(backend, logits.shape[1])
 
     actual_scores = sampler.log_probs_kernel(logits, context)
-    expected_raw = []
-    expected_processed = []
-    for row, (temperature, top_k, top_p) in zip(logits, parameters):
-        raw, processed = _oracle_scores(
-            row.cpu(), temperature, top_k, top_p, compose_filters=backend == "flashinfer"
+    expected_raw = torch.log_softmax(logits.double(), dim=-1).float()
+    expected_processed = (
+        torch.stack(
+            [
+                reference_log_probs(row, *row_parameters)
+                for row, row_parameters in zip(logits, parameters)
+            ]
         )
-        expected_raw.append(raw)
-        expected_processed.append(processed)
-    expected_raw = torch.stack(expected_raw).cuda()
-    expected_processed = torch.stack(expected_processed).cuda()
+        .float()
+        .cuda()
+    )
 
     raw_context = SimpleNamespace(config=SimpleNamespace(logprobs_mode="raw_logprobs"))
     actual_raw = DynamicInferenceContext._processed_log_probs(
@@ -162,13 +138,11 @@ def test_stochastic_top_p_matches_analytic_distribution(backend):
     context = _make_context(parameters)
     sampler = _make_sampler(backend, row.numel(), seed=982451653)
     logits = row.cuda().repeat(draws, 1)
-    _, expected_scores = _oracle_scores(row, 1.0, 0, 0.8, compose_filters=True)
+    expected = reference_probs(row, 1.0, 0, 0.8).float().cuda()
 
     sampled = sampler.sample_kernel(logits, draws, context, no_top_k=True, no_top_p=False)
     observed = torch.bincount(sampled, minlength=row.numel()).float() / draws
-    expected = expected_scores.exp().cuda()
-
-    excluded = ~torch.isfinite(expected_scores).cuda()
+    excluded = expected == 0
     assert torch.equal(observed[excluded], torch.zeros(2, device="cuda"))
     torch.testing.assert_close(observed, expected, rtol=0, atol=0.02)
 
