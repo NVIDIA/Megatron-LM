@@ -2,6 +2,7 @@
 
 """Exercise evaluate's global token reduction without a GPU or distributed backend."""
 
+from itertools import islice
 from types import SimpleNamespace
 from unittest import mock
 
@@ -9,6 +10,7 @@ import pytest
 import torch
 
 from megatron.training import training as training_mod
+from megatron.training.recurrence import recurrence_forward_kwargs
 from megatron.training.state import TrainState
 
 
@@ -108,3 +110,80 @@ def test_evaluate_weights_valid_tokens_across_batches_ranks_and_iterations(
     assert not exited
     model.eval.assert_called_once()
     model.train.assert_called_once()
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_evaluate_loop_sweep_replays_batches_and_counts_samples_once(
+    monkeypatch, run_config, scheduled
+):
+    run_config.validation.eval_n_loops = [1, 4]
+    run_config.validation.eval_iters = 2
+    run_config.validation.eval_global_batch_size = 2
+    run_config.validation.eval_micro_batch_size = 1
+    policy = SimpleNamespace(
+        transformer=run_config.model.transformer,
+        hybrid_layer_pattern=":*-:",
+        n_loops_distribution="1:1,3:1",
+        resample_loops_per_microbatch=True,
+        inference_n_loops=2,
+    )
+    run_config.model = policy
+    monkeypatch.setattr("megatron.training.config.container.safe_get_world_size", lambda: 1)
+    groups = SimpleNamespace(pp=object(), dp_cp=object())
+    train_state = TrainState()
+    config = SimpleNamespace(sequence_packing_scheduler="dp_balanced" if scheduled else None)
+    model = torch.nn.Module()
+    batches = [{"sample": sample} for sample in (2, 4, 6, 8, 10)]
+    data_iterator = iter(batches)
+    traces = []
+    tensor = torch.tensor
+
+    def forward_step(iterator, model):
+        depth = recurrence_forward_kwargs(policy, training=model.training)["n_loops"]
+        sample = next(iterator).pop("sample")  # Stock batch preparation mutates dicts, too.
+        traces.append((depth, sample))
+        return {"lm loss": tensor([sample * depth, 1.0])}
+
+    def forward_backward(forward_step_func, data_iterator, model, num_microbatches, **kwargs):
+        return [forward_step_func(data_iterator, model[0]) for _ in range(num_microbatches)]
+
+    def cpu_tensor(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return tensor(*args, **kwargs)
+
+    with (
+        mock.patch.object(training_mod, "get_args", return_value=SimpleNamespace()),
+        mock.patch.object(training_mod, "get_train_state", return_value=train_state),
+        mock.patch.object(training_mod, "get_timers", return_value=mock.MagicMock()),
+        mock.patch.object(training_mod, "get_rerun_state_machine", return_value=mock.Mock()),
+        mock.patch.object(training_mod, "get_forward_backward_func", return_value=forward_backward),
+        mock.patch.object(training_mod, "get_attr_wrapped_model", return_value=groups),
+        mock.patch.object(training_mod, "is_pp_last_stage", return_value=True),
+        mock.patch.object(training_mod, "has_nvidia_modelopt", False),
+        mock.patch.object(training_mod, "ft_integration"),
+        mock.patch.object(training_mod, "_otel_managed_span", return_value=mock.MagicMock()),
+        mock.patch.object(
+            training_mod,
+            "wrap_data_iterator",
+            side_effect=lambda iterator, config, count, **kwargs: (
+                islice(iterator, count),
+                count,
+                0,
+                0,
+            ),
+        ) as pack,
+        mock.patch.object(torch, "tensor", side_effect=cpu_tensor),
+        mock.patch.object(torch.distributed, "all_reduce"),
+    ):
+        losses, _, exited = training_mod.evaluate(
+            forward_step, data_iterator, [model], None, config
+        )
+
+    assert not exited
+    assert traces == [(1, 2), (1, 4), (4, 2), (4, 4), (1, 6), (1, 8), (4, 6), (4, 8)]
+    assert losses == {"lm loss [loops=1]": tensor(5.0), "lm loss [loops=4]": tensor(20.0)}
+    assert train_state.consumed_valid_samples == 4
+    assert next(data_iterator) == {"sample": 10}
+    assert pack.call_count == (2 if scheduled else 0)
+    assert model.training
+    assert recurrence_forward_kwargs(policy, training=False) == {"n_loops": 2}

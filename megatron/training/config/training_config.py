@@ -137,6 +137,11 @@ class ValidationConfig:
     during training.
     """
 
+    eval_n_loops: list[int] | None = None
+    """Evaluate a recurrent HybridModel at these depths on the same batches, e.g., 1 2 4.
+    Reports metrics separately by depth. If unset, uses the single evaluation depth.
+    """
+
     start_eval_at_iter: int | None = None
     """If set, evaluation will only start after this iteration number. Useful for skipping
     evaluation during early training iterations when the model is not yet meaningful.

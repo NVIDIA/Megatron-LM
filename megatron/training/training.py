@@ -14,6 +14,7 @@ import dataclasses
 import functools
 import gc
 import inspect
+import itertools
 import logging
 import math
 import os
@@ -175,6 +176,7 @@ from megatron.training.logging.packed_sequence_stats import (
     update_packed_sequence_stats,
 )
 from megatron.training.models import ModelConfig, T5ModelConfig
+from megatron.training.recurrence import evaluation_loop_count, validate_evaluation_loop_counts
 from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
 
 # Local.
@@ -5425,6 +5427,21 @@ def train(
 
 
 @_otel_trace_fn('evaluate', 'megatron.evaluate')
+def _evaluation_depth_iterators(data_iterator, loop_counts):
+    """Replay the current global batch at each requested depth."""
+    if loop_counts is None:
+        yield None, data_iterator
+    elif data_iterator is None or len(loop_counts) == 1:
+        for depth in loop_counts:
+            yield depth, data_iterator
+    else:
+        # The stock schedule consumes one global batch per call, so tee only
+        # retains the current batch. Batch preparation rewrites dictionary
+        # entries (e.g., moving tensors to CUDA); isolate those writes.
+        for depth, iterator in zip(loop_counts, itertools.tee(data_iterator, len(loop_counts))):
+            yield depth, map(copy.copy, iterator)
+
+
 def evaluate(
     forward_step_func,
     data_iterator,
@@ -5439,10 +5456,12 @@ def evaluate(
     callback_manager: CallbackManager | None = None,
     is_test: bool = False,
 ):
-    """Evaluation."""
+    """Evaluate each global batch at the configured loop depths, or once by default."""
     callback_manager = normalize_callbacks(callback_manager)
     args = get_args()
     cfg = get_run_config()
+    loop_counts = getattr(cfg.validation, "eval_n_loops", None)
+    validate_evaluation_loop_counts(loop_counts, getattr(cfg.model, "hybrid_layer_pattern", None))
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
     train_state = get_train_state()
@@ -5552,20 +5571,26 @@ def evaluate(
 
             callback_manager.trigger(step_start_event)
 
+            losses_by_depth = []
             with _otel_managed_span('evaluate', 'megatron.evaluate.step',
                                     **{'megatron.eval_iteration': iteration}):
-                loss_dicts = forward_backward_func(
-                    forward_step_func=forward_step_func,
-                    data_iterator=packed_data_iterator,
-                    model=model,
-                    num_microbatches=scheduled_eval_num_microbatches,
-                    seq_length=sequence_length,
-                    micro_batch_size=eval_micro_batch_size,
-                    forward_only=True,
-                    adjust_tensor_shapes_fn=adjust_tensor_shapes_fn,
-                    pg_collection=pg_collection,
-                    p2p_communicator=p2p_communicator,
-                )
+                for depth, depth_iterator in _evaluation_depth_iterators(
+                    packed_data_iterator, loop_counts
+                ):
+                    with evaluation_loop_count(depth) if depth is not None else nullcontext():
+                        loss_dicts = forward_backward_func(
+                            forward_step_func=forward_step_func,
+                            data_iterator=depth_iterator,
+                            model=model,
+                            num_microbatches=scheduled_eval_num_microbatches,
+                            seq_length=sequence_length,
+                            micro_batch_size=eval_micro_batch_size,
+                            forward_only=True,
+                            adjust_tensor_shapes_fn=adjust_tensor_shapes_fn,
+                            pg_collection=pg_collection,
+                            p2p_communicator=p2p_communicator,
+                        )
+                    losses_by_depth.append((depth, loss_dicts))
 
             callback_manager.trigger(step_end_event)
 
@@ -5576,25 +5601,30 @@ def evaluate(
             if cfg.train.empty_unused_memory_level >= 1:
                 torch.cuda.empty_cache()
 
-            if is_pp_last_stage(eval_pgc.pp) and loss_dicts:
-                # Reduce across processes.
-                for key in loss_dicts[0].keys():
-                    if key not in total_loss_dict:
-                        total_loss_dict[key] = torch.tensor([0.0, 0.0], dtype=torch.float, device='cuda')
-                    val = [x[key].view(-1) for x in loss_dicts]
+            if is_pp_last_stage(eval_pgc.pp):
+                for depth, loss_dicts in losses_by_depth:
+                    if not loss_dicts:
+                        continue
+                    for key in loss_dicts[0]:
+                        metric = key if depth is None else f"{key} [loops={depth}]"
+                        if metric not in total_loss_dict:
+                            total_loss_dict[metric] = torch.tensor(
+                                [0.0, 0.0], dtype=torch.float, device='cuda'
+                            )
+                        val = [x[key].view(-1) for x in loss_dicts]
 
-                    if val[0].numel() == 2:
-                        # Preserve loss sums and valid-token counts across microbatches,
-                        # DP/CP ranks, and iterations. SFT masks can make counts unequal.
-                        val = torch.vstack(val).sum(dim=0)
-                        torch.distributed.all_reduce(val, group=eval_dp_cp_group)
-                        total_loss_dict[key] += val
-                    elif val[0].numel() == 1:
-                        val = torch.cat(val).sum()
-                        total_loss_dict[key][0] += val
-                        total_loss_dict[key][1] += len(loss_dicts)
-                    else:
-                        raise ValueError(f"Invalid value shape: {val[0].shape} for key {key}")
+                        if val[0].numel() == 2:
+                            # Preserve loss sums and valid-token counts across microbatches,
+                            # DP/CP ranks, and iterations. SFT masks can make counts unequal.
+                            val = torch.vstack(val).sum(dim=0)
+                            torch.distributed.all_reduce(val, group=eval_dp_cp_group)
+                            total_loss_dict[metric] += val
+                        elif val[0].numel() == 1:
+                            val = torch.cat(val).sum()
+                            total_loss_dict[metric][0] += val
+                            total_loss_dict[metric][1] += len(loss_dicts)
+                        else:
+                            raise ValueError(f"Invalid value shape: {val[0].shape} for key {metric}")
 
             train_state.consumed_valid_samples += eval_batch_size
 

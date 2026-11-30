@@ -810,6 +810,11 @@ def validate_args(args, defaults={}):
         validate_loop_count(inference_n_loops, "inference_n_loops")
         if not parse_hybrid_pattern(args.hybrid_layer_pattern).recurrent_layer_ranges:
             raise ValueError("--inference-n-loops requires ':' boundaries in --hybrid-layer-pattern")
+    eval_n_loops = getattr(args, "eval_n_loops", None)
+    if eval_n_loops is not None:
+        from megatron.training.recurrence import validate_evaluation_loop_counts
+
+        validate_evaluation_loop_counts(eval_n_loops, args.hybrid_layer_pattern)
     if getattr(args, "resample_loops_per_microbatch", False) and not parse_hybrid_pattern(
         args.hybrid_layer_pattern
     ).recurrent_layer_ranges:
@@ -3568,9 +3573,8 @@ def _add_experimental_args(parser):
                        help="Draw a loop count for each training microbatch instead of each "
                        "optimizer step. All ranks still use the same count for that microbatch.")
     group.add_argument("--inference-n-loops", type=int, default=None,
-                       help="Loop count for whenever the model is in eval mode (e.g., inference "
-                       "and evaluation). Defaults to the largest training-distribution count from "
-                       "`--n-loops-distribution` when omitted.")
+                       help="Single loop count for inference and evaluation without --eval-n-loops. "
+                       "Defaults to the largest count in --n-loops-distribution.")
     group.add_argument("--loop-conditioning-dim", type=int, default=256,
                        help="Even conditioning/embedding width for a loop-conditioned spec.")
     group.add_argument("--loop-conditioning-rank", type=int, default=256,
