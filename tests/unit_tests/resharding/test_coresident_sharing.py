@@ -353,9 +353,9 @@ def _tp_ipc_consume(from_learner: Queue, to_learner: Queue) -> dict[str, int | b
     }
 
 
-def _tp_ipc_engine(device: int, from_learner: Queue, to_learner: Queue, results: Queue) -> None:
+def _tp_ipc_engine(from_learner: Queue, to_learner: Queue, results: Queue) -> None:
     try:
-        torch.cuda.set_device(device)
+        torch.cuda.set_device(0)
         report = _tp_ipc_consume(from_learner, to_learner)
         # The consumer frame and its aliasing Parameters must die before producer exit.
         torch.cuda.synchronize()
@@ -374,7 +374,7 @@ def test_tp_ipc_shards_two_processes_two_publications(monkeypatch) -> None:
     context = torch.multiprocessing.get_context("spawn")
     to_engine, to_learner, results = (context.Queue() for _ in range(3))
     learner = context.Process(target=_tp_ipc_learner, args=(device, to_engine, to_learner, results))
-    engine = context.Process(target=_tp_ipc_engine, args=(device, to_engine, to_learner, results))
+    engine = context.Process(target=_tp_ipc_engine, args=(to_engine, to_learner, results))
     processes = (learner, engine)
     try:
         learner.start()
