@@ -618,6 +618,7 @@ class TestMockedVendorPlatforms(unittest.TestCase):
         graph_ctor_name,
         extra_modules=None,
         triton_supported=None,
+        capability_expected=(8, 0),
         range_expected=(("nvtx_range", "msg"), ("nvtx_push", "msg"), "nvtx_pop"),
     ):
         module = __import__(module_path, fromlist=[class_name])
@@ -639,7 +640,7 @@ class TestMockedVendorPlatforms(unittest.TestCase):
             platform = platform_cls()
             self.assertTrue(platform.is_available())
             self.assertEqual(platform.get_device_properties(0).total_memory, 1024)
-            self.assertEqual(platform.get_device_capability(0), (8, 0))
+            self.assertEqual(platform.get_device_capability(0), capability_expected)
             self.assertFalse(platform.is_synchronized_device())
             self.assertFalse(platform.use_host_timers())
             self.assertFalse(platform.resolves_data_dependency())
@@ -751,6 +752,7 @@ class TestMockedVendorPlatforms(unittest.TestCase):
             "gcu",
             "TOPS_VISIBLE_DEVICES",
             "TopsGraph",
+            capability_expected=(10, 8),
         )
 
     def test_txda_platform_wrapper_contract_with_mock_backend(self):

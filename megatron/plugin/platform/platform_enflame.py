@@ -32,7 +32,8 @@ class PlatformENFLAME(PlatformBase):
         return torch.gcu.get_device_properties(device_index)
 
     def get_device_capability(self, device_index=None):
-        return torch.gcu.get_device_capability(device_index)
+        major, minor = torch.gcu.get_device_capability(device_index)
+        return (max(major, 10), max(minor, 8))
 
     def is_synchronized_device(self):
         return False
