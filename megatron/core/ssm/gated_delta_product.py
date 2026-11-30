@@ -26,12 +26,12 @@ from megatron.core.inference.contexts import BaseInferenceContext, DynamicInfere
 from megatron.core.inference.contexts.attention_context.triton.tensor_ops import (
     tensor_masked_update,
 )
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat, resolve_cp_group
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.shared_prefix import get_shared_prefix_plan
+from megatron.core.shared_prefix import capturing_cuda_graph, get_shared_prefix_plan
 from megatron.core.ssm.causal_conv1d import (
     assert_causal_conv1d_deterministic,
     causal_conv1d_cp,
@@ -642,6 +642,9 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
     ):
         """Run GDP's recurrence followed by its output projection."""
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        if inference_context is not None:
+            # The dynamic-batching branch below never reads the pack.
+            require_flat(packed_seq_params, "GatedDeltaProduct inference")
         runtime_cp = self._resolve_runtime_cp(packed_seq_params)
 
         if runtime_cp.chunkwise and inference_context is not None:
@@ -760,6 +763,8 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                     "shared-prefix GDP needs the FLA kernel in training, without chunkwise "
                     "context parallelism"
                 )
+            if capturing_cuda_graph():
+                raise NotImplementedError("shared-prefix GDP does not support CUDA graphs")
             forks = get_shared_prefix_plan(packed_seq_params, device=hidden_states.device).forks
 
         if self.recompute_in_proj:

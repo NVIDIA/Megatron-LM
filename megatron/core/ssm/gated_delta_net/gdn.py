@@ -381,6 +381,8 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
         if inference_context is not None:
+            # The dynamic-batching branch below never reads the pack.
+            require_flat(packed_seq_params, "GatedDeltaNet inference")
             if inference_context.is_dynamic_batching():
                 if self.gdn_backend != "fla":
                     raise ValueError(
