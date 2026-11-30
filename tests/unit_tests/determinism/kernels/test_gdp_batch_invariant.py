@@ -481,6 +481,34 @@ def test_large_batch_head_grid_forward_and_backward():
             exact(grad[sl], ref)
 
 
+@pytest.mark.parametrize("block_size", [16, 32])
+def test_segmented_training_preserves_state_and_gradients(monkeypatch, block_size):
+    from megatron.core.ssm.ops.gdp import batch_invariant as gdp
+
+    xs = tuple(x.requires_grad_() for x in inputs(2, 113, heads=2))
+    initial = torch.randn(2, 2, 128, 64, device="cuda", requires_grad=True)
+    with torch.no_grad():
+        full_output, full_cache = prefill(
+            *xs, initial_state=initial.detach(), block_size=block_size
+        )
+    expected = train(*xs, initial_state=initial, block_size=block_size)
+    dy = tuple(torch.randn_like(y) for y in expected)
+    grads = torch.autograd.grad(expected, (*xs, initial), dy)
+    monkeypatch.setattr(gdp, "_BOUNDARY_TAPE_BYTES", 1)
+    actual = train(*xs, initial_state=initial, block_size=block_size)
+    for out, ref in zip(actual, expected):
+        exact(out, ref)
+    for grad, ref in zip(torch.autograd.grad(actual, (*xs, initial), dy), grads):
+        exact(grad, ref)
+    with torch.no_grad():
+        segmented_output, cache = prefill(
+            *xs, initial_state=initial.detach(), block_size=block_size
+        )
+    exact(segmented_output, full_output)
+    for field, reference in zip(cache.tensors(), full_cache.tensors()):
+        exact(field, reference)
+
+
 def test_uniform_packed_training_uses_dense_views():
     """Equal-length sequences need neither input gathers nor output restoration."""
     from megatron.core.packed_seq_params import PackedSeqParams

@@ -28,6 +28,7 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from torch.utils.checkpoint import checkpoint
 
 
 @triton.jit
@@ -1270,6 +1271,30 @@ class _Train(torch.autograd.Function):
         return *grads, dinitial, None, None
 
 
+# Target size for one segment of boundary states. Backward needs a matching FP32 adjoint.
+_BOUNDARY_TAPE_BYTES = 512 * 1024**2
+
+
+def _segment_length(q, k, v, block_size, *, state_bytes):
+    if k.ndim != 5 or v.ndim != 5:
+        raise ValueError("k/v shapes must be [B,T,R,H,D/V]")
+    b, _, h, d = q.shape
+    r = k.shape[2]
+    if block_size not in (16, 32) or min(b, h, d, r, v.shape[-1]) < 1:
+        raise ValueError("Invalid GDP block size or input dimensions")
+    blocks_per_segment = _BOUNDARY_TAPE_BYTES // (b * h * d * v.shape[-1] * state_bytes)
+    # Split only where both a token and an update block end. The FP32 boundary
+    # state then contains everything the next segment needs, including for R=3.
+    common = math.gcd(block_size, r)
+    return max(1, blocks_per_segment // (r // common)) * (block_size // common)
+
+
+def _split_inputs(xs, segment_tokens):
+    if any(x.shape[:2] != xs[0].shape[:2] or not x.is_contiguous() for x in xs):
+        raise ValueError("GDP inputs must be contiguous and share batch and sequence dimensions")
+    return zip(*(x.split(segment_tokens, dim=1) for x in xs))
+
+
 def train(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1286,9 +1311,10 @@ def train(
     The returned state is at the last complete update block, not a materialized
     state after a partial tail. It is useful for loss/gradient diagnostics; use
     the full GDPCache to resume inference. Backward differentiates the rounded
-    factorization with straight-through cast derivatives (first-order only).
+    factorization with straight-through cast derivatives (first-order only). Long sequences
+    checkpoint complete blocks to bound the boundary-state workspace.
     """
-    b, _, h, d = q.shape
+    b, t, h, d = q.shape
     if initial_state is None:
         initial_state = torch.zeros((b, h, d, v.shape[-1]), device=q.device, dtype=torch.float32)
     if (
@@ -1312,9 +1338,33 @@ def train(
             scale=scale,
         )
         return out, cache.state
-    return _Train.apply(
-        q, k, v, g, beta, initial_state, block_size, d**-0.5 if scale is None else scale
-    )
+    scale = d**-0.5 if scale is None else scale
+    segment_tokens = _segment_length(q, k, v, block_size, state_bytes=4)
+    if t <= segment_tokens:
+        return _Train.apply(q, k, v, g, beta, initial_state, block_size, scale)
+
+    def segment(q, k, v, g, beta, state):
+        return _Train.apply(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            g.contiguous(),
+            beta.contiguous(),
+            state,
+            block_size,
+            scale,
+        )
+
+    state = initial_state
+    outputs = []
+    for parts in _split_inputs((q, k, v, g, beta), segment_tokens):
+        # Save the segment inputs and its starting state. Regenerate the local tape
+        # only while differentiating this segment, using the same rounded operations.
+        out, state = checkpoint(
+            segment, *parts, state, use_reentrant=False, preserve_rng_state=False
+        )
+        outputs.append(out)
+    return torch.cat(outputs, dim=1), state
 
 
 def prefill(
@@ -1357,15 +1407,16 @@ def prefill(
             raise ValueError("initial_state must be FP32 [B,H,K,V]")
         active_state.copy_(initial_state)
     slots = torch.arange(q.shape[0], device=q.device, dtype=torch.int32)
-    output, _ = _run(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        cache,
-        slots,
-        scale=q.shape[-1] ** -0.5 if scale is None else scale,
-        prepared=True,
-    )
-    return output, cache
+    xs = (q, k, v, g, beta)
+    scale = q.shape[-1] ** -0.5 if scale is None else scale
+    segment_tokens = _segment_length(q, k, v, block_size, state_bytes=2)
+    if q.shape[1] <= segment_tokens:
+        return _run(*xs, cache, slots, scale=scale, prepared=True)[0], cache
+
+    # A prepared scan may restart from the same cache at each complete block.
+    # Bound its BF16 readout workspace during static prefill and no-grad recompute.
+    outputs = []
+    for parts in _split_inputs(xs, segment_tokens):
+        dense = tuple(x.contiguous() for x in parts)
+        outputs.append(_run(*dense, cache, slots, scale=scale, prepared=True)[0])
+    return torch.cat(outputs, dim=1), cache
