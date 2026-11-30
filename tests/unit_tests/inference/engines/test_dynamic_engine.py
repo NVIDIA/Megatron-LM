@@ -47,6 +47,7 @@ from megatron.core.inference.contexts.dynamic_context import (
     RequestOverflowError,
     TokenOverflowError,
 )
+from megatron.core.inference.contexts.mtp_metadata import MTPForwardMode
 from megatron.core.inference.engines import DynamicInferenceEngine
 from megatron.core.inference.engines.dynamic import coordinator as dynamic_engine_coordinator
 from megatron.core.inference.engines.dynamic import multimodal as dynamic_engine_multimodal
@@ -81,7 +82,7 @@ from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
     TextGenerationController,
 )
-from megatron.core.inference.utils import InferenceMode
+from megatron.core.inference.utils import DeferredFullGC, InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_local_spec,
     get_gpt_layer_with_inference_spec,
@@ -1426,12 +1427,16 @@ class DynamicEngineTestConfig:
     # relevant to the test. The tests only check if the required
     # context attributes are set correctly.
     suspend_resume_interval: Optional[int] = None
+    # Build the engine SUSPENDED; _run_test resumes it before adding requests.
+    start_suspended: bool = False
     kv_cache_management_mode: str = "persist"
     static_kv_memory_pointers: bool = True
     track_generated_token_events: bool = False
     track_paused_request_events: bool = False
     num_speculative_tokens: int = 0
     mtp_num_layers: Optional[int] = None
+    mamba_replay_ssm: bool = False
+    mamba_replay_buffer_len: int = 16
     # A repeated (rather than per-depth) MTP head is one of the gates on
     # DynamicInferenceContext.enable_mtp_kv_cache; set it to exercise the MTP draft KV cache.
     mtp_use_repeated_layer: bool = False
@@ -1633,11 +1638,14 @@ class DynamicInferenceEngineTestBase:
                 track_generated_token_events=test_config.track_generated_token_events,
                 track_paused_request_events=test_config.track_paused_request_events,
                 num_speculative_tokens=test_config.num_speculative_tokens,
+                mamba_replay_ssm=test_config.mamba_replay_ssm,
+                mamba_replay_buffer_len=test_config.mamba_replay_buffer_len,
                 sampling_backend=test_config.sampling_backend,
                 offset_sampling_seed_by_dp_rank=test_config.offset_sampling_seed_by_dp_rank,
                 async_sched_mode=test_config.async_sched_mode,
                 logprobs_mode=test_config.logprobs_mode,
                 gc_mode=test_config.gc_mode,
+                start_suspended=test_config.start_suspended,
             ),
         )
 
@@ -1960,6 +1968,22 @@ class DynamicInferenceEngineTestBase:
         # Test environment.
         test_config = DynamicEngineTestConfig(**test_config_kwargs)
         env = cls._build_test_env(test_config)
+        if test_config.start_suspended:
+            # Nothing weight-dependent may have run yet: the first resume() captures and enters
+            # gc_mode. The events match a pause() then suspend(), so pause/stop return before it.
+            engine = env.engine
+            assert engine.state == EngineState.SUSPENDED
+            assert engine.capture_stats is None
+            assert not engine.context.is_tensor_state_allocated
+            assert not DeferredFullGC.is_active()
+            assert not InferenceMode.is_active()
+            assert not engine._state_events[EngineState.RUNNING].is_set()
+            assert engine._state_events[EngineState.PAUSED].is_set()
+            assert engine._state_events[EngineState.SUSPENDED].is_set()
+            engine.resume()
+            assert engine.state == EngineState.RUNNING
+            assert InferenceMode.is_active()
+            assert DeferredFullGC.is_active() == (test_config.gc_mode != "default")
 
         # Add requests to engine.
         env.mem_usage["start"] = torch.cuda.memory_stats()
@@ -2414,56 +2438,110 @@ def test_resume_resalts_requests_admitted_before_the_weight_epoch_bump():
         assert request.precomputed_block_hashes == hashes(None)
 
 
-def test_collect_gc_while_idle_freezes_only_after_a_drained_step():
-    """The coordinator loop idles before the first request; that idle is not the first drain."""
+def test_first_resume_reencodes_media_queued_before_the_weights():
+    """Media queued on a start_suspended engine is encoded before the weights are in place.
+
+    The first resume() must re-encode it and restore the context entry the deferred capture
+    cleared, even when stale embeddings are allowed; later cycles honor that flag again.
+    """
+    stale, fresh = torch.zeros(2, 1, 4), torch.ones(2, 1, 4)
+    request = DynamicVLMInferenceRequest(
+        request_id=7,
+        prompt_tokens=torch.tensor([10, 99, 99, 20]),
+        sampling_params=SamplingParams(num_tokens_to_generate=2, termination_id=0),
+        media_cache_key="media",
+        num_img_embeddings_per_tile=2,
+        imgs=torch.ones(1, 3, 4, 4),
+        num_tiles=torch.tensor([1]),
+        decoder_seq_length=0,
+        image_embeddings=stale,
+        image_token_mask=torch.tensor([-1, 0, 1, -1]),
+    )
+    context_media = {7: stale}
+    encoder = mock.Mock(return_value=fresh)
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
-    engine.gc_mode = "freeze_overlap"
-    engine._in_custom_gc_mode = True
-    engine._gc_freeze_pending = True
-    engine._gc_mode_entry_step = 3
-    engine.context = types.SimpleNamespace(step_count=3)
-    engine.controller = types.SimpleNamespace(_overlap_gc=False, _trigger_gc_now=mock.Mock())
-    engine._freeze_gc_after_first_request_drain = mock.Mock()
+    engine.context = types.SimpleNamespace(
+        chunked_prefill_request_id=-1,
+        kv_cache_management_mode=KVCacheManagementMode.PERSIST,
+        static_kv_memory_pointers=True,
+        deallocate_inference_state_buffers=mock.Mock(),
+        reinitialize_inference_state_buffers=mock.Mock(),
+        add_vlm_request_data=lambda request_id, image_embeddings, image_token_mask: (
+            context_media.__setitem__(request_id, image_embeddings)
+        ),
+    )
+    engine.controller = types.SimpleNamespace(
+        inference_wrapped_model=types.SimpleNamespace(_forward_vision_encoder=encoder)
+    )
+    engine.requests = {
+        7: types.SimpleNamespace(record=DynamicInferenceRequestRecord.from_request(request))
+    }
+    engine.waiting_request_ids = deque([7])
+    engine.resume_request_ids = []
+    engine.state = EngineState.SUSPENDED
+    engine._deferred_cuda_graph_capture = True
+    # Capturing resets the context, which drops its media entries.
+    engine.create_cuda_graphs = mock.Mock(side_effect=context_media.clear)
+    engine.unified_memory_level = 0
+    engine.use_coordinator = False
+    engine.allow_stale_multimodal_embeddings = True
+    engine.vision_embedding_cache_max_bytes = 1 << 20
+    engine._vision_embedding_cache = OrderedDict(media=_make_vision_cache_entry(stale))
+    engine._vision_embedding_cache_bytes = 0
+    engine._add_request = mock.Mock()
+    engine._notify_cond_for_new_request = mock.Mock(return_value=None)
+    engine._loop = types.SimpleNamespace(call_soon_threadsafe=mock.Mock())
 
-    engine._collect_gc_while_idle(drained=True)
-    engine._freeze_gc_after_first_request_drain.assert_not_called()
+    with (
+        mock.patch.object(DynamicInferenceEngine, "suspend_resume_ctx", return_value=nullcontext()),
+        mock.patch.object(InferenceMode, "unset_active"),
+        mock.patch.object(InferenceMode, "set_active"),
+        mock.patch.object(torch.cuda, "synchronize"),
+    ):
+        engine.resume()
+        assert request.image_embeddings is fresh
+        assert context_media[7] is fresh
+        assert engine._vision_embedding_cache["media"].embedding is fresh
 
-    engine.context.step_count = 4
-    engine._collect_gc_while_idle(drained=False)
-    engine._freeze_gc_after_first_request_drain.assert_not_called()
-    engine._collect_gc_while_idle(drained=True)
-    engine._freeze_gc_after_first_request_drain.assert_called_once_with()
+        engine.suspend()
+        engine.resume()
 
-    # Once the first-drain freeze has switched to overlap mode, idle time collects due garbage,
-    # paused or not.
-    engine._gc_freeze_pending = False
-    engine.controller._overlap_gc = True
-    engine._collect_gc_while_idle(drained=False)
-    engine._collect_gc_while_idle(drained=True)
-    assert engine.controller._trigger_gc_now.call_count == 2
+    encoder.assert_called_once()
+    assert request.image_embeddings is fresh
 
 
-def test_shutdown_exits_custom_gc_mode_once():
-    """A stopped engine restores process-wide GC even if it was never suspended."""
+def test_gc_mode_defers_full_collections_until_idle_or_shutdown():
+    """`defer_full` stops automatic full collections while the engine serves; a due one runs
+    when the engine idles, and a stopped engine restores them even if it was never suspended."""
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine._staging_tasks = set()
     engine.requests = {}
     engine.zmq_context = types.SimpleNamespace(closed=True)
     engine._state_events = {EngineState.STOPPED: asyncio.Event()}
-    engine.gc_mode = "freeze"
-    engine._in_custom_gc_mode = True
-    engine._gc_freeze_pending = True
-    engine.controller = types.SimpleNamespace(_overlap_gc=False)
+    engine.gc_mode = "defer_full"
+    thresholds = gc.get_threshold()
+    try:
+        engine._enter_custom_gc_mode()
+        assert gc.get_threshold() == (*thresholds[:2], DeferredFullGC.DEFERRED_THRESHOLD)
 
-    with mock.patch.object(gc, "unfreeze") as unfreeze, mock.patch.object(gc, "collect"):
-        asyncio.run(engine.shutdown())
-        assert engine.state == EngineState.STOPPED
-        assert not engine._in_custom_gc_mode
-        assert not engine._gc_freeze_pending
-        unfreeze.assert_called_once_with()
-        # Suspend already exited the mode: shutdown must not unfreeze again.
-        engine._exit_custom_gc_mode()
-        unfreeze.assert_called_once_with()
+        with mock.patch.object(gc, "collect", return_value=0) as collect:
+            # One is due once more middle collections have run than the replaced threshold.
+            with mock.patch.object(gc, "get_count", return_value=(0, 0, thresholds[2])):
+                engine._collect_gc_while_idle()
+            collect.assert_not_called()
+            with mock.patch.object(gc, "get_count", return_value=(0, 0, thresholds[2] + 1)):
+                engine._collect_gc_while_idle()
+            collect.assert_called_once_with()
+
+            asyncio.run(engine.shutdown())
+            assert engine.state == EngineState.STOPPED
+            assert gc.get_threshold() == thresholds
+            assert collect.call_count == 2
+            # The mode is exited once: a later exit, as shutdown after a suspend, does nothing.
+            engine._exit_custom_gc_mode()
+            assert collect.call_count == 2
+    finally:
+        DeferredFullGC.unset_active()
 
 
 def test_add_request_defaults_sampling_params():
@@ -4387,6 +4465,41 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
                     f"result ({request.generated_tokens}) != "
                     f"expected ({expected_generated_tokens})."
                 )
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize("kv_cache_management_mode", ["persist", "recompute"])
+    @torch.inference_mode()
+    def test_start_suspended(self, kv_cache_management_mode: str) -> None:
+        """The first resume() captures and enters gc_mode; later cycles follow the normal rule."""
+        try:
+            env = self._run_test(
+                num_tokens_to_generate=16,
+                num_cuda_graphs=1,
+                force_build_cuda_graphs=True,
+                context_max_requests=128,
+                use_cuda_graphs_for_non_decode_steps=False,
+                kv_cache_management_mode=kv_cache_management_mode,
+                static_kv_memory_pointers=(kv_cache_management_mode == "persist"),
+                start_suspended=True,
+                gc_mode="defer_full",
+            )
+            first_capture = env.engine.capture_stats
+            assert first_capture is not None
+            for request in env.requests:
+                assert request.status == Status.COMPLETED
+
+            # Later cycles follow the normal rule: PERSIST keeps the graphs, RECOMPUTE recaptures.
+            env.engine.suspend()
+            assert not DeferredFullGC.is_active()
+            env.engine.resume()
+            assert DeferredFullGC.is_active()
+            kept = env.engine.capture_stats is first_capture
+            assert kept == (kv_cache_management_mode == "persist")
+        finally:
+            DeferredFullGC.unset_active()
 
     @pytest.mark.internal
     @pytest.mark.skipif(
@@ -6835,73 +6948,43 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
     @pytest.mark.skipif(
         not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
     )
-    @pytest.mark.parametrize("gc_mode", ["freeze", "freeze_overlap"])
     @torch.inference_mode()
-    def test_gc_mode_releases_frozen_garbage_on_suspend(self, gc_mode):
-        """Frozen cyclic garbage, including its CUDA memory, is released by suspend.
-
-        Scheduled collection starts only when the engine first drains after setup or resume.
-        """
-        was_enabled = gc.isenabled()
-        overlap = gc_mode == "freeze_overlap"
-        # Collections move immortal objects into the generation that gc.freeze() uses.
-        gc.unfreeze()
-        gc.collect()
-        immortal_count = gc.get_freeze_count()
+    def test_gc_mode_releases_deferred_garbage_on_suspend(self):
+        """Full collections stay off while the engine serves; cyclic garbage that outlived the
+        young generations, including its CUDA memory, is released by suspend."""
+        thresholds = gc.get_threshold()
+        deferred = (*thresholds[:2], DeferredFullGC.DEFERRED_THRESHOLD)
         try:
-            env = self._build_test_env(DynamicEngineTestConfig(gc_mode=gc_mode))
+            env = self._build_test_env(DynamicEngineTestConfig(gc_mode="defer_full"))
             engine = env.engine
-            assert gc.get_freeze_count() > immortal_count
-            assert engine._gc_freeze_pending
-            assert not engine.controller._overlap_gc
-            assert gc.isenabled() is was_enabled
+            assert gc.get_threshold() == deferred
 
-            # A CUDA tensor in a reference cycle that is alive when the heap is frozen.
+            for request in env.requests:
+                engine._add_request(request)
+            while engine.has_unfinished_requests():
+                self._run_step(env)
+            assert all(request.status == Status.COMPLETED for request in env.requests)
+            assert gc.get_threshold() == deferred
+
+            # A CUDA tensor in a reference cycle that a young collection has promoted: only a
+            # full collection reclaims it.
             cycle = [torch.ones(1 << 20, device="cuda")]
             cycle_bytes = cycle[0].untyped_storage().nbytes()
             cycle_tensor = weakref.ref(cycle[0])
             cycle.append(cycle)
-            engine._collect_and_freeze_gc()
+            gc.collect(1)
             del cycle
-            gc.collect()
-            assert cycle_tensor() is not None
 
-            half = len(env.requests) // 2
-            for request in env.requests[:half]:
-                engine._add_request(request)
-            while engine.has_unfinished_requests():
-                self._run_step(env)
-            assert not engine._gc_freeze_pending
-            assert engine.controller._overlap_gc is overlap
-            assert gc.isenabled() is (was_enabled and not overlap)
-
-            with mock.patch.object(
-                engine.controller, "_trigger_gc_now", wraps=engine.controller._trigger_gc_now
-            ) as trigger_gc_now:
-                for request in env.requests[half:]:
-                    engine._add_request(request)
-                while engine.has_unfinished_requests():
-                    self._run_step(env)
-            assert all(request.status == Status.COMPLETED for request in env.requests)
-            assert trigger_gc_now.called is overlap
-
-            gc.collect()
             allocated = torch.cuda.memory_allocated()
             engine.suspend()
-            # Earlier engines kept alive by pending event-loop callbacks may be released too.
             assert cycle_tensor() is None
             assert allocated - torch.cuda.memory_allocated() >= cycle_bytes
-            assert gc.get_freeze_count() == immortal_count
-            assert gc.isenabled() is was_enabled
-            assert not engine.controller._overlap_gc
+            assert gc.get_threshold() == thresholds
 
             engine.resume()
-            assert gc.get_freeze_count() > immortal_count
-            assert not engine.controller._overlap_gc
-            assert engine._gc_freeze_pending
+            assert gc.get_threshold() == deferred
         finally:
-            gc.unfreeze()
-            (gc.enable if was_enabled else gc.disable)()
+            DeferredFullGC.unset_active()
 
     @pytest.mark.skipif(
         not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
@@ -7914,6 +7997,122 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         assert (
             len(finished_req.generated_tokens) == 6
         ), f"Expected 6 tokens, got {len(finished_req.generated_tokens)}. Double counting occurred."
+
+    @pytest.mark.internal
+    @torch.inference_mode()
+    def test_speculative_commit_pass_follows_async_compaction(self):
+        """Each draft-KV commit row comes from its own request after async compaction.
+
+        Three requests decode with two speculative tokens, every draft accepted, under async
+        scheduling with the MTP draft KV cache. The first finishes after one decode step, so
+        overlap resolution moves the third into its row while the next forward is in flight.
+        That forward's hidden states and input tokens keep the old row order. Every row of the
+        following commit pass must still pair a request's own hidden state at the position it
+        writes with that request's next token.
+        """
+        vocab = DynamicEngineTestConfig.vocab_size
+        test_config = DynamicEngineTestConfig(
+            num_requests=0,
+            max_prompt_length=26,
+            num_tokens_to_generate=16,
+            context_max_requests=4,
+            num_speculative_tokens=2,
+            mtp_use_repeated_layer=True,
+            async_sched_mode=AsyncScheduleMode.ASYNC,
+        )
+        env = self._build_test_env(test_config)
+        engine, context = env.engine, env.engine.context
+        assert context.enable_mtp_kv_cache
+        model = engine.controller.inference_wrapped_model.model
+        hidden_size = model.config.hidden_size
+
+        def successor(tokens, positions):
+            # Never the termination ID (vocab - 1).
+            return 1 + (tokens * 7 + positions * 13 + 5) % (vocab - 3)
+
+        def forward(input_ids, position_ids, *args, **kwargs):
+            # Greedy successor of each (token, position); each hidden row records both.
+            tokens, positions = input_ids[0].long(), position_ids[0].long()
+            logits = torch.zeros(
+                1, tokens.numel(), vocab, device=tokens.device, dtype=torch.bfloat16
+            )
+            logits[0].scatter_(1, successor(tokens, positions)[:, None], 100.0)
+            hidden = torch.zeros(
+                tokens.numel(), 1, hidden_size, device=tokens.device, dtype=torch.bfloat16
+            )
+            hidden[:, 0, 0] = tokens
+            hidden[:, 0, 1] = positions % 256
+            hidden[:, 0, 2] = positions // 256
+            context.mtp_decoder_hidden_states = hidden
+            if test_config.materialize_only_last_token_logits:
+                logits = context.last_token_logits(logits).unsqueeze(0)
+            return logits
+
+        def draft(hidden_states, next_token_ids, position_ids, *args, **kwargs):
+            # The head drafts the main model's successor, so every draft is accepted.
+            drafts = successor(next_token_ids[0].long(), position_ids[0].long())
+            logits = torch.zeros(drafts.numel(), 1, vocab, device=drafts.device)
+            logits[:, 0].scatter_(1, drafts[:, None], 100.0)
+            return hidden_states, logits
+
+        commit_rows = []
+
+        def commit_forward(hidden_states, next_token_ids, *args, inference_context, **kwargs):
+            if inference_context.mtp_metadata.forward_mode is MTPForwardMode.COMMIT:
+                total = inference_context.active_token_count
+                encoded = hidden_states[:total, 0, :3].float().round().long()
+                commit_rows.append(
+                    (
+                        inference_context.gpu_view.token_to_pos_ids[:total].long().cpu(),
+                        encoded[:, 1].cpu() + 256 * encoded[:, 2].cpu(),
+                        encoded[:, 0].cpu(),
+                        next_token_ids[0, :total].long().cpu(),
+                    )
+                )
+            return hidden_states
+
+        compactions = []
+        compact = engine.controller._compact_async_sched_forward
+
+        def record_compaction(survivor_idxs):
+            compactions.append(survivor_idxs.cpu().tolist())
+            return compact(survivor_idxs)
+
+        model.forward = forward
+        model.compute_mtp_single_step = draft
+        model.mtp.layers[0].forward_single_position = commit_forward
+        engine.controller._compact_async_sched_forward = record_compaction
+
+        # Each prompt continues the successor chain, so a request's whole sequence is known.
+        streams = {}
+        for request_id, (seed, prompt_length, limit) in enumerate(
+            [(11, 10, 4), (23, 18, 16), (37, 26, 16)]
+        ):
+            sequence = [seed]
+            while len(sequence) < prompt_length + limit:
+                sequence.append(int(successor(sequence[-1], len(sequence) - 1)))
+            streams[request_id] = sequence[prompt_length:]
+            engine.add_request(
+                request_id,
+                sequence[:prompt_length],
+                SamplingParams(num_tokens_to_generate=limit, termination_id=vocab - 1, top_k=1),
+            )
+
+        finished = {}
+        while engine.has_unfinished_requests():
+            for request in engine.step_modern()["finished_requests"]:
+                finished[request.request_id] = list(request.generated_tokens)
+
+        assert finished == streams
+        # Request 0 finished first and request 2 moved into its row.
+        assert [2, 1] in compactions, compactions
+        assert commit_rows, "the commit pass never ran"
+        for written, read, token, next_token in commit_rows:
+            assert torch.equal(read, written), (read.tolist(), written.tolist())
+            assert torch.equal(next_token, successor(token, read)), (
+                token.tolist(),
+                next_token.tolist(),
+            )
 
     @pytest.mark.internal
     @pytest.mark.skipif(
@@ -9419,8 +9618,9 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         ["all_accepted", "all_rejected", "partial"],
         ids=["accept_all", "reject_all", "partial_reject"],
     )
+    @pytest.mark.parametrize("mamba_replay_ssm", [False, True], ids=["baseline", "replay"])
     @torch.inference_mode()
-    def test_speculative_decoding_mamba_hybrid(self, rejection_mode):
+    def test_speculative_decoding_mamba_hybrid(self, rejection_mode, mamba_replay_ssm):
         """Test speculative decoding with a Mamba hybrid model.
 
         Exercises the intermediate Mamba state commit/rewind path with
@@ -9447,6 +9647,9 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
             max_prompt_length=4,
             num_tokens_to_generate=num_tokens_to_generate,
             num_speculative_tokens=2,
+            mamba_replay_ssm=mamba_replay_ssm,
+            # Small buffer so multiple flush cycles happen within 8 generated tokens.
+            mamba_replay_buffer_len=4,
             materialize_only_last_token_logits=False,
             model_provider="hybrid",
         )
