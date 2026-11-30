@@ -3,6 +3,7 @@
 """Utilities for transformer layers."""
 
 import gc
+import importlib.metadata
 import logging
 import os
 from operator import itemgetter
@@ -36,6 +37,14 @@ _TE_FA4_WINDOW_FIXED_VERSION = "2.21.0"
 _FA4_LITERAL_WINDOW_VERSION = "4.0.0b30"
 
 
+def _installed_fa4_version() -> Optional[str]:
+    """The installed flash-attn-4's version, read as attention.HAVE_FA4 reads it, or None."""
+    try:
+        return importlib.metadata.version("flash-attn-4")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 def check_te_flash_attention_4_window(
     config: 'TransformerConfig', attn_mask_type: AttnMaskType, layer_number: int
 ) -> None:
@@ -65,9 +74,7 @@ def check_te_flash_attention_4_window(
         return
     if get_te_version() >= PkgVersion(_TE_FA4_WINDOW_FIXED_VERSION):
         return
-    from megatron.core.transformer import attention
-
-    fa4_version = attention._FA4_VERSION  # The flash-attn-4 that `flash_attn.cute` imports.
+    fa4_version = _installed_fa4_version()
     if fa4_version is None or PkgVersion(fa4_version) < PkgVersion(_FA4_LITERAL_WINDOW_VERSION):
         return
     raise RuntimeError(
@@ -76,11 +83,11 @@ def check_te_flash_attention_4_window(
         "FlashAttention-4 -1 for an unbounded window, which flash-attn-4 "
         f"{_FA4_LITERAL_WINDOW_VERSION} and later read as a literal offset, so causal attention "
         f"on its FlashAttention-4 backend would return zeros (layer {layer_number}, "
-        f"{attn_mask_type.name} mask). Install flash-attn-4 "
-        f">={attention._MIN_FA4_VERSION},<{_FA4_LITERAL_WINDOW_VERSION} (as Megatron's lock does) "
-        f"or Transformer Engine >= {_TE_FA4_WINDOW_FIXED_VERSION}, or choose an attention backend "
-        "that keeps Transformer Engine off FlashAttention-4 (attention_backend fused or unfused, "
-        "or another flash_attention_version)."
+        f"{attn_mask_type.name} mask). Install Transformer Engine >= "
+        f"{_TE_FA4_WINDOW_FIXED_VERSION} (as Megatron's lock does) or flash-attn-4 "
+        f"<{_FA4_LITERAL_WINDOW_VERSION}, or choose an attention backend that keeps Transformer "
+        "Engine off FlashAttention-4 (attention_backend fused or unfused, or another "
+        "flash_attention_version)."
     )
 
 

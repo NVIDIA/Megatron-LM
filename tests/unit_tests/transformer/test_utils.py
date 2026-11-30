@@ -77,14 +77,12 @@ def test_set_attention_backend_rejects_process_wide_conflicts(isolated_nvte_atte
 
 @contextmanager
 def _te_flash_attention_4_pairing(te_version="2.20.2+44f31bbe", fa4_version="4.0.0b37"):
-    """An SM100 GPU with the given Transformer Engine and imported flash-attn-4 versions."""
-    import megatron.core.transformer.attention as attention_module
-
+    """An SM100 GPU with the given Transformer Engine and installed flash-attn-4 versions."""
     with (
         patch("torch.cuda.is_available", return_value=True),
         patch("torch.cuda.get_device_capability", return_value=(10, 0)),
         patch.object(transformer_utils, "get_te_version", return_value=Version(te_version)),
-        patch.object(attention_module, "_FA4_VERSION", fa4_version),
+        patch.object(transformer_utils, "_installed_fa4_version", return_value=fa4_version),
     ):
         yield
 
@@ -96,7 +94,7 @@ def _te_flash_attention_4_pairing(te_version="2.20.2+44f31bbe", fa4_version="4.0
         ("2.20.2+44f31bbe", "4.0.0b37", AttnBackend.flash, None, True),
         ("2.20.2+44f31bbe", "4.0.0b30", AttnBackend.auto, None, True),
         ("2.20.2+44f31bbe", "4.0.0b37", AttnBackend.flash, 4, True),
-        # The FA4 releases the lock allows, a fixed TE, and backends that keep TE off FA4.
+        # An FA4 before 4.0.0b30, a fixed TE, and backends that keep TE off FA4.
         ("2.20.2+44f31bbe", "4.0.0b29", AttnBackend.flash, 4, False),
         ("2.21.0", "4.0.0b37", AttnBackend.flash, 4, False),
         ("2.20.2+44f31bbe", "4.0.0b37", AttnBackend.fused, None, False),
