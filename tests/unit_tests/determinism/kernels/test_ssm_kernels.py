@@ -5,7 +5,8 @@ gated-delta-net code paths.
 
 The Mamba training mixer is covered by ``correctness/test_ssm_conv1d.py``; this module drives
 the kernels Megatron ships itself: the Mamba2 varlen chunked scan (``ssd_*`` kernels behind
-``mamba_chunk_scan_combined_varlen``), the decode-time ``selective_state_update`` and
+``mamba_chunk_scan_combined_varlen``), the cuDNN Mamba-2 training op behind
+``mamba_kernel_backend='cudnn'``, the decode-time ``selective_state_update`` and
 ``causal_conv1d_update``, the ReplaySSM speculative-decode kernels, the varlen causal conv,
 the Gated Delta Product varlen chunk scan
 (``gdp/*`` kernels) and its decode kernels -- single-token and speculative, where a step
@@ -24,6 +25,10 @@ import torch
 
 from megatron.core.ssm import mamba_mixer as mamba_mixer_module
 from megatron.core.ssm.ops.common import determinism as ssm_determinism
+from megatron.core.ssm.ops.mamba2.cudnn_ssd import (
+    cudnn_mamba2_unsupported_reason,
+    cudnn_mamba_split_conv1d_scan_combined,
+)
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.tuning import autotune_configs, choice_log
 from megatron.core.tuning import policy as tuning_policy
@@ -205,6 +210,69 @@ def test_mamba_chunk_scan_combined_varlen_replays():
         replays=4,
         backward=False,
         what="mamba_chunk_scan_combined_varlen",
+    )
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "batch-invariant"])
+@pytest.mark.parametrize("packed", [False, True], ids=["batched", "packed"])
+def test_cudnn_mamba_split_conv1d_scan_combined_replays(monkeypatch, packed, batch_invariant):
+    """The ``mamba_kernel_backend='cudnn'`` training op: conv, cuDNN scan and their backward.
+
+    The dt_bias, A and D gradients reduce over every token, and the conv weight and bias
+    gradients over ``batch * ceil(seqlen / 128)`` blocks, so the shapes put many blocks on each.
+    """
+    reason = cudnn_mamba2_unsupported_reason(64, 128)
+    if reason is not None:
+        pytest.skip(reason)
+    monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
+    seeded()
+    batch, seqlen = (1, 8192) if packed else (2, 4096)
+    nheads, headdim, ngroups, dstate, d_conv = 32, 64, 4, 128, 4
+    d_inner = nheads * headdim
+    conv_dim = d_inner + 2 * ngroups * dstate
+    zxBCdt = torch.randn(
+        batch, seqlen, d_inner + conv_dim + nheads, device="cuda", dtype=torch.bfloat16
+    )
+    conv1d_weight = (0.5 * torch.randn(conv_dim, d_conv, device="cuda")).to(torch.bfloat16)
+    conv1d_bias = (0.1 * torch.randn(conv_dim, device="cuda")).to(torch.bfloat16)
+    dt_bias = torch.rand(nheads, device="cuda") - 4.0
+    A = -torch.rand(nheads, device="cuda") - 1.0
+    D = torch.randn(nheads, device="cuda").to(torch.bfloat16)
+    for t in (zxBCdt, conv1d_weight, conv1d_bias, dt_bias, A, D):
+        t.requires_grad_(True)
+    if packed:
+        cu_seqlens = torch.tensor([0, 1000, 3000, 6500, seqlen], dtype=torch.int32, device="cuda")
+        seq_idx = torch.repeat_interleave(
+            torch.arange(4, dtype=torch.int32, device="cuda"), cu_seqlens.diff()
+        ).unsqueeze(0)
+    else:
+        cu_seqlens = torch.arange(0, (batch + 1) * seqlen, seqlen, dtype=torch.int32, device="cuda")
+        seq_idx = None
+    dy = torch.randn(batch, seqlen, d_inner, device="cuda", dtype=torch.bfloat16)
+
+    def fn(zxBCdt, conv1d_weight, conv1d_bias, dt_bias, A, D):
+        return cudnn_mamba_split_conv1d_scan_combined(
+            zxBCdt,
+            conv1d_weight,
+            conv1d_bias,
+            dt_bias,
+            A,
+            D,
+            cu_seqlens,
+            headdim,
+            ngroups,
+            seq_idx=seq_idx,
+            batch_invariant=batch_invariant,
+        )
+
+    assert_replays_bit_exact(
+        fn,
+        (zxBCdt, conv1d_weight, conv1d_bias, dt_bias, A, D),
+        replays=4,
+        grad_outputs={"out": dy},
+        contention=True,
+        what=f"cudnn_mamba_split_conv1d_scan_combined ({'packed' if packed else 'batched'})",
     )
 
 
@@ -657,6 +725,52 @@ def test_chunk_gated_delta_product_varlen_replays(M):
     fn, args = _gdp_case(M)
     assert_replays_bit_exact(
         fn, args, replays=4, backward=False, what=f"chunk_gated_delta_product_varlen (M={M})"
+    )
+
+
+def test_gdp_shared_prefix_states_replays():
+    """A shared-prefix pack hands each prefix head's end state to the sequences that continue it.
+
+    Two forks on one head gather its rows twice and every dependent of a fork gathers the same
+    state, so both gathers accumulate duplicates in backward. A sum per sequence stands in for
+    the FLA kernel, whose own replays differ.
+    """
+    from megatron.core.ssm.gated_delta_product import _shared_prefix_states
+
+    seeded()
+    M, H, K, V = 2, 4, 32, 32
+    head, dependent, dependents = 1024, 32, 64
+    T = 2 * head + dependents * dependent
+    q = torch.randn(1, T, H, K, device="cuda", requires_grad=True)
+    k = torch.randn(1, T * M, H, K, device="cuda", requires_grad=True)
+    v = torch.randn(1, T * M, H, V, device="cuda", requires_grad=True)
+    g = (-torch.rand(1, T, H, device="cuda") * 0.1).requires_grad_(True)
+    beta = torch.rand(1, T * M, H, device="cuda", requires_grad=True)
+    cu_seqlens = torch.tensor(
+        [0, head, *range(2 * head, T + 1, dependent)], dtype=torch.int32, device="cuda"
+    )
+    rows = torch.arange(2 * head, T, device="cuda").unflatten(0, (dependents, dependent))
+    # (first row of the head, head tokens reused, rows of the dependents)
+    forks = ((0, 1000, rows[:32]), (0, 500, rows[32:48]), (head, 700, rows[48:]))
+
+    def end_states(q, k, v, g, beta, num_householder, cu_seqlens, **_):
+        states = []
+        for first, last in cu_seqlens.unfold(0, 2, 1).tolist():
+            steps = slice(first * num_householder, last * num_householder)
+            state = torch.einsum("thk,thv->hkv", k[0, steps] * beta[0, steps, :, None], v[0, steps])
+            decayed = q[0, first:last] * g[0, first:last, :, None].exp()
+            states.append(state + decayed.sum(0)[..., None])
+        return None, torch.stack(states)
+
+    assert_replays_bit_exact(
+        lambda q, k, v, g, beta: _shared_prefix_states(
+            end_states, q, k, v, g, beta, cu_seqlens, forks
+        ),
+        (q, k, v, g, beta),
+        replays=3,
+        grad_outputs={"out": torch.randn(cu_seqlens.numel() - 1, H, K, V, device="cuda")},
+        contention=True,
+        what="GDP shared-prefix states",
     )
 
 

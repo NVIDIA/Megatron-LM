@@ -15,7 +15,8 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm import causal_conv1d as causal_conv1d_module
 from megatron.core.ssm.causal_conv1d import assert_causal_conv1d_deterministic
-from megatron.core.ssm.mamba_mixer import MambaMixer
+from megatron.core.ssm.mamba_mixer import CudnnMambaSplitConv1dScan, MambaMixer
+from megatron.core.ssm.ops.mamba2.cudnn_ssd import cudnn_mamba2_unsupported_reason
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from tests.unit_tests.determinism.configs import hybrid_base
@@ -77,12 +78,16 @@ def _conv_backward(x, weight, bias, grad):
     return torch.autograd.grad(out, (x, weight, bias), grad_outputs=grad)
 
 
-def _build_mixer(deterministic_mode=True):
+def _build_mixer(deterministic_mode=True, **config_overrides):
     """A bare MambaMixer on the suite's shared hybrid config."""
     Utils.initialize_model_parallel()
     model_parallel_cuda_manual_seed(123)
     config = TransformerConfig(
-        **(hybrid_base() | {"num_layers": 1, "deterministic_mode": deterministic_mode})
+        **(
+            hybrid_base()
+            | {"num_layers": 1, "deterministic_mode": deterministic_mode}
+            | config_overrides
+        )
     )
     mixer = MambaMixer(
         config,
@@ -171,16 +176,28 @@ class TestMambaMixerDeterminism:
     @requires_deterministic_conv1d
     @pytest.mark.parametrize("batch_first", [True, False], ids=["batch_first", "sequence_first"])
     @pytest.mark.parametrize("packed_layout", ["none", "unpadded", "padded"])
-    def test_mixer_replays_bit_exactly(self, monkeypatch, packed_layout, batch_first):
+    @pytest.mark.parametrize(
+        "backend", ["triton", pytest.param("cudnn", marks=pytest.mark.launch_on_gb200)]
+    )
+    def test_mixer_replays_bit_exactly(self, monkeypatch, backend, packed_layout, batch_first):
         """Two runs of one mixer agree bitwise under the deterministic conv reduction.
 
-        ``MAMBA_DETERMINISTIC`` pins the SSD scan, whose nondeterminism would otherwise reach
-        the conv weight gradient, so a failure points at the convolution. Both training
-        layouts are replayed; sequence-first still runs under sequence or context parallelism.
+        ``MAMBA_DETERMINISTIC`` pins the Triton SSD scan, whose nondeterminism would otherwise
+        reach the conv weight gradient, so a failure points at the convolution. The cuDNN
+        backend (``mamba_kernel_backend='cudnn'``) replaces that scan and has no such switch.
+        Both training layouts are replayed; sequence-first still runs under sequence or context
+        parallelism.
         """
+        if backend == "cudnn":
+            reason = cudnn_mamba2_unsupported_reason(64, 128)
+            if reason is not None:
+                pytest.skip(reason)
         monkeypatch.setenv("MAMBA_DETERMINISTIC", "1")
         monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
-        mixer = _build_mixer()
+        mixer = _build_mixer(mamba_kernel_backend=backend)
+        assert isinstance(mixer.split_conv1d_scan, CudnnMambaSplitConv1dScan) == (
+            backend == "cudnn"
+        )
         # This config passes the batch-first gate, so only sequence-first needs pinning.
         assert mixer._use_batch_first_ssm(inference_mode=False)
         if not batch_first:
@@ -239,6 +256,55 @@ class TestMambaMixerDeterminism:
             out_explicit, grads_explicit = fwd_bwd()
             assert torch.isfinite(out_a).all()
             assert_bit_exact(out_a, grads_a, out_explicit, grads_explicit)
+
+    @requires_deterministic_conv1d
+    def test_shared_prefix_pack_replays_bit_exactly(self, monkeypatch):
+        """Two runs of one mixer on a shared-prefix pack agree bitwise.
+
+        The dependents of a head redo their first conv outputs in one channel-first call, whose
+        weight gradient reduces over one block per dependent, 56 here, and they read the head's
+        state through gathers and an ``index_add``. The scan is the unfused one, pinned by
+        ``MAMBA_DETERMINISTIC`` like the fused one above. torch's deterministic algorithms are
+        on, as under ``--deterministic-mode``.
+        """
+        monkeypatch.setenv("MAMBA_DETERMINISTIC", "1")
+        monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
+        mixer = _build_mixer()
+        # As BitExactRunner sets it; the autouse fixture restores it.
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        dependents = (_SEQ_LEN - 128) // 16
+
+        def int32(values):
+            return torch.tensor(values, device="cuda", dtype=torch.int32)
+
+        bounds = int32([0, *range(128, _SEQ_LEN + 1, 16)])
+        packed_seq_params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=bounds,
+            cu_seqlens_kv=bounds,
+            total_tokens=_SEQ_LEN,
+            seq_prefix=int32([-1] + [0] * dependents),
+            seq_prefix_len=int32([0] + [100] * dependents),
+            seq_prefix_halo=1,
+        )
+        torch.manual_seed(7)
+        hidden_states = torch.randn(_SEQ_LEN, 1, mixer.config.hidden_size, device="cuda")
+        grad = torch.randn(_SEQ_LEN, 1, mixer.config.hidden_size, device="cuda")
+
+        def fwd_bwd():
+            output, _ = mixer(hidden_states, packed_seq_params=packed_seq_params)
+            output.backward(grad)
+            return output.detach().clone(), collect_grads([mixer])
+
+        state = capture_rng_state()
+        out_a, grads_a = fwd_bwd()
+        torch.cuda.synchronize()
+        restore_rng_state(state)
+        zero_grads(mixer)
+        out_b, grads_b = fwd_bwd()
+
+        assert torch.isfinite(out_a).all()
+        assert_bit_exact(out_a, grads_a, out_b, grads_b)
 
     @pytest.mark.skipif(not HAVE_CAUSAL_CONV1D, reason="causal_conv1d is not installed")
     def test_deterministic_mode_requires_a_deterministic_conv(self, monkeypatch):

@@ -27,7 +27,7 @@ from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope, LayerType
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
@@ -56,7 +56,6 @@ from megatron.core.utils import (
 )
 
 if TYPE_CHECKING:
-    from megatron.core.datasets.shared_prefix.layout import SharedPrefixPack
     from megatron.core.inference.contexts import BaseInferenceContext
 
 logger = logging.getLogger(__name__)
@@ -779,7 +778,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
         *,
         inference_params: Optional[Any] = None,
-        shared_prefix_forest: Optional[SharedPrefixPack] = None,
     ):
         """
         Perform a forward pass through the attention layer and the layernorms before and after
@@ -806,10 +804,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 MoE layers use them later in ``_forward_mlp``.
             residual_stream_recompute_context (ResidualStreamRecomputeContext, optional):
                 Call-local ordered replay state for configured residual connections.
-            shared_prefix_forest (SharedPrefixPack, optional): The pack stored in
-                ``hidden_states``. A pack is several trees, and a tree is one prompt with its
-                completions. It is passed to self-attention, which then runs the
-                shared-prefix forest attention, only when set.
 
         Returns:
             Tuple[Tensor, Tensor]: A tuple containing:
@@ -833,10 +827,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             # operation in attention's out_proj (linear_proj)
             self._set_proj_residual(residual)
 
-        # Only SelfAttention accepts a forest; other attention modules never see the keyword.
-        attention_kwargs = {}
-        if shared_prefix_forest is not None:
-            attention_kwargs["shared_prefix_forest"] = shared_prefix_forest
         nvtx_range_push(suffix="self_attention")
         with _otel_managed_span('layer', 'megatron.layer.self_attention'):
             attention_output_with_bias = self.self_attention(
@@ -850,7 +840,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 attention_bias=attention_bias,
                 packed_seq_params=packed_seq_params,
                 sequence_len_offset=sequence_len_offset,
-                **attention_kwargs,
             )
         nvtx_range_pop(suffix="self_attention")
 
@@ -1206,12 +1195,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         This method calls the core computation of a transformer layer, including
         self-attention, cross-attention (if applicable), and feed-forward operations.
-
-        Besides the ``_forward_attention`` arguments, it accepts the keyword-only
-        ``shared_prefix_token_multiplicities`` (one logical token count per flattened
-        sequence-first row), which it routes to the MoE MLP only.
         """
-        shared_prefix_token_multiplicities = kwargs.pop("shared_prefix_token_multiplicities", None)
         with _otel_managed_span(
             'layer', 'megatron.layer.forward', **{'megatron.layer_number': self.layer_number}
         ):
@@ -1230,10 +1214,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     )
                 if kwargs.get("input_ids", None) is not None:
                     mlp_kwargs["input_ids"] = kwargs["input_ids"]
-                if shared_prefix_token_multiplicities is not None:
-                    mlp_kwargs["shared_prefix_token_multiplicities"] = (
-                        shared_prefix_token_multiplicities
-                    )
                 output = self._forward_mlp(
                     hidden_states, kwargs.get("inference_context", None), **mlp_kwargs
                 )
@@ -1432,8 +1412,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         packed_seq_params=None,
         input_ids: Optional[Tensor] = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
-        *,
-        shared_prefix_token_multiplicities: Optional[Tensor] = None,
     ) -> Tensor | list[Tensor | None]:
         """
         Perform a forward pass through the feed-forward layer.
@@ -1452,9 +1430,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 Required by hash-routed MoE layers.
             residual_stream_recompute_context: Call-local ordered replay state for the
                 configured MLP residual connection.
-            shared_prefix_token_multiplicities (Tensor, optional): Logical token count per
-                flattened sequence-first row, forwarded to the MoE layer for expert-bias counts.
-                Rejected for a dense MLP.
         Returns:
             output (Tensor): Transformed hidden states of shape [s, b, h].
         """
@@ -1480,7 +1455,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             inference_context,
             input_ids=input_ids,
             packed_seq_params=packed_seq_params,
-            shared_prefix_token_multiplicities=shared_prefix_token_multiplicities,
         )
 
         if moe_unflatten_mbs is not None:
@@ -1514,8 +1488,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         inference_context: BaseInferenceContext | None,
         input_ids: Optional[Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
-        *,
-        shared_prefix_token_multiplicities: Optional[Tensor] = None,
     ):
         """Execute the MLP submodule with the appropriate variant.
 
@@ -1551,16 +1523,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             moe_kwargs["input_ids"] = input_ids
         if self.is_moe_layer:
             moe_kwargs["packed_seq_params"] = packed_seq_params
-        if shared_prefix_token_multiplicities is not None:
-            if not self.is_moe_layer:
-                raise ValueError("shared_prefix_token_multiplicities requires an MoE MLP")
-            if packed_seq_params is not None:
-                # The multiplicities index the caller's flattened rows; packed sequences may be
-                # un-flattened and reordered before the MoE layer.
-                raise ValueError(
-                    "shared_prefix_token_multiplicities cannot be combined with packed_seq_params"
-                )
-            moe_kwargs["shared_prefix_token_multiplicities"] = shared_prefix_token_multiplicities
 
         if self.recompute_mlp:
             mlp_output_with_bias = precision_aware_checkpoint(
@@ -1582,7 +1544,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     if should_chunk_mlp_for_prefill
                     else self.config.mlp_chunks_for_training
                 ),
-                shared_prefix_token_multiplicities=shared_prefix_token_multiplicities,
             )
         else:
             if using_fused_tp_inference_kernel:
@@ -1603,8 +1564,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         input_ids: Optional[Tensor],
         packed_seq_params: Optional[PackedSeqParams],
         num_chunks: int,
-        *,
-        shared_prefix_token_multiplicities: Optional[Tensor] = None,
     ) -> tuple[Tensor, Tensor | None]:
         """Run the MLP over ``num_chunks`` sequence chunks of ``hidden_states`` ([s, b, h]).
 
@@ -1612,9 +1571,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         the same number of calls whatever its local sequence length. The input is therefore
         always split into exactly ``num_chunks`` non-empty chunks: a sequence shorter than that
         is padded with masked dummy tokens, whose outputs are dropped. With routing replay, each
-        chunk replays its own tokens' indices (see ``ChunkedRouterReplay``). Shared-prefix
-        token multiplicities (one per flattened sequence-first row) are split the same way; the
-        dummy tokens count zero logical tokens.
+        chunk replays its own tokens' indices (see ``ChunkedRouterReplay``).
 
         Returns:
             ``mlp_output_with_bias``: tuple of (mlp_output, mlp_bias).
@@ -1645,10 +1602,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             padding_mask = torch.nn.functional.pad(padding_mask, (0, pad), value=True)
             if input_ids is not None:
                 input_ids = torch.nn.functional.pad(input_ids, (0, pad))
-            if shared_prefix_token_multiplicities is not None:
-                shared_prefix_token_multiplicities = torch.nn.functional.pad(
-                    shared_prefix_token_multiplicities.reshape(-1), (0, pad * batch_size)
-                )
 
         # tensor_split, unlike chunk, always returns exactly num_chunks pieces.
         chunks = hidden_states.tensor_split(num_chunks, dim=0)
@@ -1662,14 +1615,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             if self.is_moe_layer and input_ids is not None
             else (None,) * num_chunks
         )
-        # Sequence chunks own contiguous ranges of the flattened sequence-first rows.
-        multiplicity_chunks = (
-            shared_prefix_token_multiplicities.reshape(-1).split(
-                [chunk.shape[0] * batch_size for chunk in chunks]
-            )
-            if shared_prefix_token_multiplicities is not None
-            else (None,) * num_chunks
-        )
         replay = ChunkedRouterReplay(
             getattr(router, "router_replay", None),
             [chunk.shape[0] * batch_size for chunk in chunks],
@@ -1680,8 +1625,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         # Compute outputs for each chunk, preserving sequence-aligned MoE metadata.
         outputs = []
-        for i, (chunk, padding_mask_chunk, input_id_chunk, multiplicity_chunk) in enumerate(
-            zip(chunks, padding_mask_chunks, input_id_chunks, multiplicity_chunks)
+        for i, (chunk, padding_mask_chunk, input_id_chunk) in enumerate(
+            zip(chunks, padding_mask_chunks, input_id_chunks)
         ):
             chunk_moe_kwargs = {}
             if input_id_chunk is not None:
@@ -1691,8 +1636,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             replay_topk_idx = replay.chunk_indices(i)
             if replay_topk_idx is not None:
                 chunk_moe_kwargs["replay_topk_idx"] = replay_topk_idx
-            if multiplicity_chunk is not None:
-                chunk_moe_kwargs["shared_prefix_token_multiplicities"] = multiplicity_chunk
             outputs.append(
                 apply_module(self.mlp)(chunk, padding_mask=padding_mask_chunk, **chunk_moe_kwargs)
             )
@@ -2177,8 +2120,6 @@ class MoETransformerLayer(TransformerLayer):
         padding_mask=None,
         packed_seq_params=None,
         input_ids=None,
-        *,
-        shared_prefix_token_multiplicities=None,
     ):
         """
         Orchestrates the MLP forward pass, handling partial CUDA graph execution logic.
@@ -2220,11 +2161,8 @@ class MoETransformerLayer(TransformerLayer):
             )
 
         if self.use_partial_cudagraphs:
-            if shared_prefix_token_multiplicities is not None:
-                raise ValueError(
-                    "shared_prefix_token_multiplicities is not supported with partial MoE "
-                    "CUDA graphs"
-                )
+            # The router graph gets no pack: its statistics would count every stored row once.
+            require_flat(packed_seq_params, "MoE partial CUDA graphs (moe_router, moe_preprocess)")
             hidden_states, padding_mask, input_ids, moe_unflatten_mbs = (
                 self._maybe_unflatten_for_moe(
                     hidden_states, padding_mask, input_ids, packed_seq_params
@@ -2254,7 +2192,6 @@ class MoETransformerLayer(TransformerLayer):
                 padding_mask=padding_mask,
                 packed_seq_params=packed_seq_params,
                 input_ids=input_ids,
-                shared_prefix_token_multiplicities=shared_prefix_token_multiplicities,
             )
 
 

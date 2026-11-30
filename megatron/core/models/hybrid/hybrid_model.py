@@ -10,7 +10,6 @@ from torch import Tensor
 from megatron.core import tensor_parallel
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
 from megatron.core.context_parallel import ContextParallelBatch
-from megatron.core.datasets.shared_prefix.layout import SharedPrefixPack, SharedPrefixTree
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
@@ -19,7 +18,7 @@ from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import Yar
 from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.models.hybrid import HybridLayerEntry
 from megatron.core.models.hybrid.layers import utils as layer_utils
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
@@ -33,6 +32,7 @@ from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
+    check_shared_prefix_mtp,
     mtp_on_this_rank,
     process_mtp_loss,
 )
@@ -202,8 +202,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             from megatron.core.models.hybrid.hybrid_layer_specs import (
                 hybrid_stack_spec as default_hybrid_stack_spec,
             )
+            from megatron.core.models.hybrid.hybrid_layer_specs import with_norm_backend
 
-            hybrid_stack_spec = default_hybrid_stack_spec
+            hybrid_stack_spec = with_norm_backend(default_hybrid_stack_spec, config.rmsnorm_impl)
         # Snapshot the container immediately. If the root config is also used as a layer entry,
         # detach it before applying model-level normalization so that entry remains caller-owned.
         hybrid_layer_config_list_snapshot = (
@@ -214,6 +215,12 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         ):
             config = type(config).from_config(config)
         super().__init__(config=config, pg_collection=pg_collection)
+        if self.config.cross_entropy_mxfp8_grad:
+            # Only GPTModel builds the MXFP8 LM head that takes an MXFP8 logits gradient.
+            raise ValueError(
+                "cross_entropy_mxfp8_grad requires GPTModel's MXFP8 LM head; "
+                "HybridModel builds a BF16 LM head."
+            )
 
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)
@@ -712,8 +719,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         padding_mask: Optional[Tensor] = None,
         compute_mtp_loss: bool = True,
         cp_batch: ContextParallelBatch | None = None,
-        shared_prefix_layout: Optional[SharedPrefixTree | SharedPrefixPack] = None,
-        shared_prefix_exclude_sequence_padding_from_expert_bias: Optional[bool] = None,
         output_processor: Optional[Callable[..., Any]] = None,
         output_processor_context: Optional[Any] = None,
     ) -> Any:
@@ -728,18 +733,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 objective. Disabling it skips the MTP branch while leaving its parameters
                 loaded. This does not control speculative decoding. On post-process stages,
                 ``labels`` still determine whether the model returns loss or logits.
-                With ``shared_prefix_layout``, MTP runs only in training mode.
                 Defaults to True.
             cp_batch: Input tensors and packed metadata keyed by CP layout.
-            shared_prefix_layout (SharedPrefixTree | SharedPrefixPack, optional):
-                Runs this forward on a shared-prefix sequence instead of dense rows. See
-                ``megatron.core.models.hybrid.shared_prefix`` for the input layout, the
-                returned logits and the supported configurations. Defaults to None, which
-                leaves the normal path unchanged.
-            shared_prefix_exclude_sequence_padding_from_expert_bias (bool, optional): Expert-bias
-                padding convention of a shared-prefix forward; see
-                ``resolve_exclude_sequence_padding_from_expert_bias`` in that module. Requires
-                ``shared_prefix_layout``. Defaults to None.
             output_processor (Callable, optional): Caller-provided post-decoder hook. When set,
                 it receives the decoder output and output-layer/loss helpers, and its return
                 value is returned directly. The default output projection, logits/loss
@@ -750,37 +745,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         # If decoder_input is provided (not None), then input_ids and position_ids are ignored.
         # Otherwise, apply embedding layer on input_ids and position_ids to get decoder_input.
 
-        # Validate a shared-prefix request before any preprocessing or partial forward runs.
-        shared_prefix_physical_len = None
-        if shared_prefix_layout is not None:
-            # Imported here: the adapter loads the Mamba modules and requires einops, which
-            # models that never pass a layout must not need.
-            from megatron.core.models.hybrid import shared_prefix
-
-            shared_prefix_physical_len = shared_prefix.validate_hybrid_model_shared_prefix(
-                self,
-                shared_prefix_layout,
-                input_ids=input_ids,
-                decoder_input=decoder_input,
-                attention_mask=attention_mask,
-                labels=labels,
-                loss_mask=loss_mask,
-                mtp_input_mask=mtp_input_mask,
-                packed_seq_params=packed_seq_params,
-                padding_mask=padding_mask,
-                cp_batch=cp_batch,
-                inference_context=inference_context,
-                inference_params=inference_params,
-                output_processor=output_processor,
-                compute_mtp_loss=compute_mtp_loss,
-                runtime_gather_output=runtime_gather_output,
-            )
-        elif shared_prefix_exclude_sequence_padding_from_expert_bias is not None:
-            raise ValueError(
-                "shared_prefix_exclude_sequence_padding_from_expert_bias requires "
-                "shared_prefix_layout"
-            )
-
         if self.config.fine_grained_activation_offloading:
             self.preprocess_for_fine_grained_offloading()
 
@@ -788,6 +752,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             self.preprocess_for_paged_stash()
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        check_shared_prefix_mtp(packed_seq_params, self.config)
+        if inference_context is not None:
+            require_flat(packed_seq_params, "inference")
 
         in_inference_mode = InferenceMode.is_active()
         if self._has_custom_layers and (inference_context is not None or in_inference_mode):
@@ -870,11 +837,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             )
 
         rotary_pos_emb = None
-        if shared_prefix_layout is not None and self.position_embedding_type == 'rope':
-            rotary_pos_emb = shared_prefix.hybrid_shared_prefix_rotary_pos_emb(
-                self, shared_prefix_layout, shared_prefix_physical_len
-            )
-        elif self.position_embedding_type == 'rope' and hasattr(self, 'rotary_pos_emb'):
+        if self.position_embedding_type == 'rope' and hasattr(self, 'rotary_pos_emb'):
             rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
                 inference_context, self.decoder, decoder_input, self.config, packed_seq_params
             )
@@ -945,31 +908,18 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             else nullcontext()
         )
         with backbone_context:
-            if shared_prefix_layout is not None:
-                decoder_output = shared_prefix.forward_hybrid_stack_shared_prefix(
-                    self.decoder,
-                    decoder_input,
-                    shared_prefix_layout,
-                    rotary_pos_emb=rotary_pos_emb,
-                    position_embedding_type=self.position_embedding_type,
-                    exclude_sequence_padding_from_expert_bias=(
-                        shared_prefix_exclude_sequence_padding_from_expert_bias
-                    ),
-                    validated_physical_len=shared_prefix_physical_len,
-                )
-            else:
-                decoder_output = self.decoder(
-                    hidden_states=decoder_input,
-                    attention_mask=attention_mask,
-                    inference_context=inference_context,
-                    rotary_pos_emb=decoder_rotary_pos_emb,
-                    packed_seq_params=packed_seq_params,
-                    padding_mask=padding_mask,
-                    padding_mask_by_layout=padding_mask_by_layout,
-                    packed_seq_params_by_layout=packed_seq_params_by_layout,
-                    cp_layout_plan=cp_layout_plan,
-                    input_ids=hash_input_ids,
-                )
+            decoder_output = self.decoder(
+                hidden_states=decoder_input,
+                attention_mask=attention_mask,
+                inference_context=inference_context,
+                rotary_pos_emb=decoder_rotary_pos_emb,
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
+                padding_mask_by_layout=padding_mask_by_layout,
+                packed_seq_params_by_layout=packed_seq_params_by_layout,
+                cp_layout_plan=cp_layout_plan,
+                input_ids=hash_input_ids,
+            )
         if isinstance(decoder_output, tuple):
             hidden_states, mhc_multistream = decoder_output
         else:
@@ -993,22 +943,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         mtp_forward_ran = (
             self.mtp_process and not (in_inference_mode or is_spec_decode) and compute_mtp_loss
         )
-        if shared_prefix_layout is not None:
-            # Shared-prefix MTP attaches its own loss and is training-only: an eval-mode
-            # shared-prefix forward skips it, as compute_mtp_loss=False would.
-            if mtp_forward_ran and self.training:
-                hidden_states = shared_prefix.forward_hybrid_mtp_shared_prefix(
-                    self,
-                    hidden_states=hidden_states,
-                    input_ids=input_ids,
-                    loss_mask=loss_mask,
-                    layout=shared_prefix_layout,
-                    output_weight=output_weight,
-                    exclude_sequence_padding_from_expert_bias=(
-                        shared_prefix_exclude_sequence_padding_from_expert_bias
-                    ),
-                )
-            mtp_forward_ran = False
         mtp_hidden_states = hidden_states
         mtp_inputs = None
         if mtp_forward_ran:

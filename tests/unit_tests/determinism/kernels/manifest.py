@@ -122,20 +122,6 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="triton",
         notes="Alias-safe output/gradient reconstruction, SBHD B>1 and THD/CP positions.",
     ),
-    # Shared-prefix composed attention.
-    KernelEntry(
-        name="shared_prefix_composed_attention",
-        sources=("megatron/core/ops/attention/shared_prefix.py",),
-        tests=(K + "test_shared_prefix_attention.py",),
-        kind="external-lib",
-        notes="Native FlashAttention varlen forward and private backward (called by keyword, "
-        "flash-attn >= 2.7.0), eager online-softmax merge and FP32 K/V index_add_ "
-        "accumulation. Exact output/gradient replay needs only "
-        "torch.use_deterministic_algorithms(True): the backward passes "
-        "deterministic=torch.are_deterministic_algorithms_enabled() to FlashAttention. Forest "
-        "errors vs FP64 are bounded by 2x the dense-branch FlashAttention error. CP1/2/4 tests "
-        "use real NCCL all-to-all, including replicated GQA KV heads.",
-    ),
     # ---------------------------------------------------------------- fused elementwise (jit_fuser / torch.compile)
     KernelEntry(
         name="fused_bias_swiglu",
@@ -143,6 +129,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_fused_activations.py", R + 'test_activation_replay.py'),
         kind="torch.compile",
         notes="Elementwise; weighted variants reduce the per-token weight grad over ffn (Inductor tree reduction).",
+    ),
+    KernelEntry(
+        name="fused_swiglu_triton",
+        sources=("megatron/core/fusions/fused_swiglu_triton.py",),
+        tests=(K + "test_fused_activations.py",),
+        kind="triton",
+        notes="Bias-free plain, clamped and router-weighted SwiGLU behind bias_swiglu_impl and "
+        "weighted_bias_swiglu_impl; one row per program or several short rows per program. The "
+        "weighted d_w is a per-row tl.sum over a fixed tile order; no atomics.",
     ),
     KernelEntry(
         name="fused_bias_geglu",
@@ -197,21 +192,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="attention_kernels_and_dispatch",
         sources=("megatron/core/transformer/attention.py",),
-        tests=(
-            K + "test_fused_activations.py",
-            K + "test_runtime_cp_attention.py",
-            K + "test_shared_prefix_attention.py",
-        ),
+        tests=(K + "test_fused_activations.py", K + "test_runtime_cp_attention.py"),
         kind="dispatch",
         notes="Attention._apply_output_gate is replayed in test_fused_activations.py. "
         "Packed SelfAttention dispatch through RoPE and TE attention is replayed with runtime "
         "CP1/CP2/CP4, including input/parameter gradients and CP-state restoration, in "
         "test_runtime_cp_attention.py. The dynamic-inference flash_decode_and_prefill "
         "dispatch (FA2 prefill/decode) is replayed there with a config-driven softmax_scale. "
-        "The shared-prefix branch (a shared_prefix_forest argument selects the forest kernel "
-        "in megatron/core/ops/attention/shared_prefix.py instead of core attention) is "
-        "replayed through a real SelfAttention at CP1/CP2 in test_shared_prefix_attention.py, "
-        "which asserts that the forest kernel runs on every forward.",
+        "A shared-prefix pack is replayed there at CP1 and CP2 under torch deterministic "
+        "algorithms: the backward of its key/value gather is an index_add over repeated rows.",
     ),
     KernelEntry(
         name="fused_vocab_parallel_cross_entropy",
@@ -225,7 +214,27 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/extensions/transformer_engine.py",),
         tests=(K + "test_te_wrappers.py",),
         kind="external-lib",
-        notes="Replays TE's overwrite_input path when supported.",
+        notes="Replays TE's overwrite_input path when supported, and the MXFP8 gradient "
+        "output (cross_entropy_mxfp8_grad) when TE supports grad_quantizer.",
+    ),
+    KernelEntry(
+        name="liger_cross_entropy",
+        sources=("megatron/core/ops/loss/liger_cross_entropy.py",),
+        tests=(K + "test_liger_loss.py",),
+        kind="external-lib",
+        notes="Vocab-parallel loss and logits gradients replayed "
+        "under contention with explicit TP groups.",
+    ),
+    KernelEntry(
+        name="te_batched_linear_matrix_parameter",
+        sources=(
+            "megatron/core/extensions/te_batched_linear.py",
+            "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
+        ),
+        tests=(K + "test_te_batched_linear.py",),
+        kind="external-lib",
+        notes="TE batched GEMM with a 2D optimizer owner; BF16/MXFP8 and fused main-grad replay. "
+        "Also replays the batched-GEMM fallback used when TE lacks BatchedLinear.",
     ),
     KernelEntry(
         name="jit_fuser",
@@ -305,12 +314,20 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="streamwise_residual_ops",
         sources=("megatron/core/transformer/streamwise_residual_ops.py",),
-        tests=(K + "test_streamwise_residual_ops.py",),
+        tests=(K + "test_streamwise_residual_ops.py", K + "test_inference_triton_pdl.py"),
         kind="triton",
         notes="Fused streamwise read/write with fixed-order controller-gradient reductions; "
         "replay covers identity carry and learned retention.",
     ),
     # ---------------------------------------------------------------- apex CUDA extensions and local TP layers
+    KernelEntry(
+        name="liger_rmsnorm",
+        sources=("megatron/core/ops/norm/liger_norm.py",),
+        tests=(K + "test_liger_norm.py",),
+        kind="external-lib",
+        notes="RMSNorm outputs, input and weight gradients replayed under contention, "
+        "with and without zero-centered gamma and deterministic algorithms.",
+    ),
     KernelEntry(
         name="fused_layer_norm",
         sources=("megatron/core/ops/norm/fused_layer_norm.py",),
@@ -353,13 +370,38 @@ KERNELS: Tuple[KernelEntry, ...] = (
             C + "test_transformer_layer.py",
             C + "test_gpt_model.py",
             K + "test_csa_packed_kernels.py",
+            K + "test_ordered_reduce_kernels.py",
         ),
         kind="external-lib",
-        notes="NCCL floating-point reductions pinned by NCCL_ALGO=Ring; covered by the TP/EP/FSDP cells of the model-level suite.",
+        notes="NCCL floating-point reductions pinned by NCCL_ALGO=Ring; covered by the TP/EP/FSDP cells of the model-level suite. "
+        "Under batch-invariant mode at TP >= 3 explicitly opted-in TP forward reductions use ordered_reduce (replayed in test_ordered_reduce_kernels.py).",
+    ),
+    KernelEntry(
+        name="tensor_parallel_ordered_reduce",
+        sources=("megatron/core/ops/collectives/ordered_reduce.py",),
+        tests=(K + "test_ordered_reduce_kernels.py",),
+        kind="triton",
+        notes="Fixed-order rank/shard folds, direct-buffer symmetric-memory pulls, and NCCL "
+        "all-to-all fallbacks. Replay coverage includes one and several partials per rank.",
+    ),
+    KernelEntry(
+        name="ordered_row_linear",
+        sources=("megatron/core/ops/linear/ordered.py",),
+        tests=(K + "test_ordered_reduce_kernels.py",),
+        kind="external-lib",
+        notes="Torch and TE row-parallel GEMMs with operation-owned symmetric scratch and "
+        "ordinary TP backward; replayed through shard and TE module paths.",
+    ),
+    KernelEntry(
+        name="batch_invariant_vocab_sum",
+        sources=("megatron/core/ops/loss/vocab_sum.py",),
+        tests=(K + "test_ordered_reduce_kernels.py",),
+        kind="triton",
+        notes="Fixed-order vocabulary-shard row sums followed by ordered collective folding.",
     ),
     KernelEntry(
         name="tensor_parallel_random_share_storage",
-        sources=("megatron/core/tensor_parallel/random.py",),
+        sources=("megatron/core/activation_policy/recompute/checkpointing.py",),
         kind="cuda-ext",
         exempt_reason="load_inline extension aliases tensor storage on the host; no GPU compute.",
     ),
@@ -376,7 +418,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         kind="te-wrapper",
         notes="TE Linear / LayerNormLinear / Norm / GroupedLinear / DotProductAttention / fused RoPE replayed standalone; "
-        "FP8/FP4 recipes in the model-level suite. Runtime CP binding and restoration are "
+        "MXFP8 ordered row reductions with BF16 master weights replay through TE autograd; "
+        "other FP8/FP4 recipes are in the model-level suite. Runtime CP binding and restoration are "
         "replayed through packed SelfAttention in test_runtime_cp_attention.py. "
         "QB-capable TE routing replays probabilities, gradients, and atomic histograms.",
     ),
@@ -448,6 +491,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         kind="torch.compile",
         notes="MoonEP compact IDs, scores and gradients replay for fused, unfused, hash and QB routing. "
+        "Global-batch QB also compares histograms and the compact-output compatibility fallback. "
         "Fused aux_loss, seq_aux_loss and global_aux_loss replay their logged scalar, "
         "input and router-weight gradients with fused TopK routing, and compare to the unfused reference.",
     ),
@@ -477,9 +521,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
             K + "test_moe_kernels.py",
+            K + "test_inference_kernels.py",
         ),
         kind="te-wrapper",
-        notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert.",
+        notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert. "
+        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial.",
     ),
     KernelEntry(
         name="moe_fused_a2a",
@@ -533,7 +579,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="inference_routing_mask_kernel",
         sources=("megatron/core/transformer/moe/inference_routing_mask_kernel.py",),
-        tests=(K + "test_inference_kernels.py",),
+        tests=(K + "test_inference_kernels.py", K + "test_inference_triton_pdl.py"),
         kind="triton",
         training_path=False,
     ),
@@ -569,7 +615,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(C + "test_ssm_conv1d.py",),
         kind="external-lib",
         notes="Dao-AILab causal_conv1d; channel-last backward reduces dweight/dbias with "
-        "atomicAdd unless CAUSAL_CONV1D_DETERMINISTIC (>=1.6.0) picks the workspace path.",
+        "atomicAdd unless CAUSAL_CONV1D_DETERMINISTIC (>=1.6.0) picks the workspace path. The "
+        "channel-first redo of the first outputs of shared-prefix dependents replays through "
+        "the mixer.",
     ),
     KernelEntry(
         name="ssm_mamba2_varlen_kernels",
@@ -607,6 +655,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "caches and cursors compared.",
     ),
     KernelEntry(
+        name="ssm_mamba2_cudnn",
+        sources=("megatron/core/ssm/ops/mamba2/cudnn_ssd.py",),
+        tests=(K + "test_ssm_kernels.py", C + "test_ssm_conv1d.py"),
+        kind="external-lib",
+        notes="mamba_kernel_backend='cudnn': the cuDNN frontend's CuTe DSL Mamba-2 forward "
+        "(torch.ops.cudnn.mamba2_fwd) and backward (cudnn.pygraph mamba2_bwd) around the "
+        "causal_conv1d channel-last conv, replayed forward and backward, batched and packed, "
+        "with and without batch_invariant. Needs SM100-SM103/SM107 and "
+        "nvidia-cudnn-frontend[cutedsl]: the cuDNN cases are marked launch_on_gb200 and skip "
+        "on H100.",
+    ),
+    KernelEntry(
         name="ssm_common_kernels",
         sources=(
             "megatron/core/ssm/ops/common/causal_conv1d_triton.py",
@@ -614,7 +674,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/ssm/ops/common/intermediate_extraction.py",
             "megatron/core/ssm/ops/common/determinism.py",
         ),
-        tests=(K + "test_ssm_kernels.py",),
+        tests=(K + "test_ssm_kernels.py", K + "test_inference_triton_pdl.py"),
         kind="triton",
         notes="determinism.py provides ordered workspaces and re-exports the shared tuning "
         "policy; SSM replay checks that runtime pinning covers the module-level autotuners, "
@@ -636,7 +696,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/ssm/ops/gdp/wy_fast.py",
             "megatron/core/ssm/context_parallel/gdp.py",
         ),
-        tests=(K + "test_ssm_kernels.py",),
+        tests=(K + "test_ssm_kernels.py", K + "test_inference_triton_pdl.py"),
         kind="triton",
         notes="Gated Delta Product varlen chunk scan (drives cumsum/l2norm/kkt/solve_tril/wy_fast/chunk_h/chunk_o), "
         "fused recurrent decode, and the decode- and prefill-prepare kernels. The decode kernels are "
@@ -756,22 +816,31 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/inference/contexts/attention_context/triton/tensor_ops.py",
             "megatron/core/inference/contexts/fused_kv_append_kernel.py",
         ),
-        tests=(K + "test_inference_kernels.py",),
+        tests=(K + "test_inference_kernels.py", K + "test_inference_triton_pdl.py"),
         kind="triton",
         training_path=False,
     ),
     KernelEntry(
         name="inference_zero_padding_rows",
         sources=("megatron/core/inference/contexts/zero_padding_rows_kernel.py",),
-        tests=(K + "test_inference_kernels.py",),
+        tests=(K + "test_inference_kernels.py", K + "test_inference_triton_pdl.py"),
         kind="triton",
         training_path=False,
+    ),
+    KernelEntry(
+        name="inference_triton_pdl",
+        sources=("megatron/core/inference/triton_pdl.py",),
+        kind="triton",
+        training_path=False,
+        exempt_reason="Launch helper only (griddepcontrol.wait and the PDL launch option of the "
+        "registered inference Triton kernels); its no-op fallback is never compiled.",
     ),
     KernelEntry(
         name="sigmoid_topk_router",
         sources=("megatron/core/inference/moe/sigmoid_topk.py",),
         tests=(
             K + "test_inference_kernels.py",
+            K + "test_inference_triton_pdl.py",
             "tests/unit_tests/transformer/moe/test_moe_batch_invariant_router.py",
         ),
         kind="triton",
@@ -793,6 +862,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/inference/test_ep_invariant_ordered_rsv.py",
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
             K + "test_inference_kernels.py",
+            K + "test_inference_triton_pdl.py",
             "tests/unit_tests/transformer/moe/test_moe_batch_invariant.py",
         ),
         kind="triton",
@@ -863,6 +933,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         training_path=False,
         exempt_reason="Byte copy for refit; needs NVSHMEM and a multi-GPU RL environment.",
     ),
+    KernelEntry(
+        name="nccl_m2n_expert_refit",
+        sources=("megatron/core/resharding/copy_services/nccl_m2n_copy_service.py",),
+        tests=(
+            K + "test_refit_expert_staging.py",
+            "tests/unit_tests/resharding/test_nccl_m2n_copy_service.py",
+        ),
+        kind="external-lib",
+        training_path=False,
+        notes="Expert stack views, staging, and foreach writeback replay bit-exactly under "
+        "contention. Native M2N/MXFP8 parity runs in the dedicated GB200 integration bucket.",
+    ),
     # ---------------------------------------------------------------- external-library dispatch sites
     # Modules that choose between / call external GPU kernels. Covered by the replay tests of
     # the kernels they call (and by module-level tests where they exist); ``notes`` say which.
@@ -873,24 +955,19 @@ KERNELS: Tuple[KernelEntry, ...] = (
             C + "test_ssm_conv1d.py",
             K + "test_ssm_kernels.py",
             "tests/unit_tests/inference/engines/test_batch_invariant_mamba_prefix_caching.py",
-            K + "test_shared_prefix_mamba_kernels.py",
-            "tests/unit_tests/shared_prefix/ssm/test_shared_prefix_mamba_module_call.py",
             R + 'test_ssm_replay.py',
         ),
         kind="dispatch",
         notes="Selects the pip causal_conv1d / mamba_ssm kernels (causal_conv1d_fn, "
         "mamba_chunk_scan_combined, mamba_split_conv1d_scan_combined, causal_conv1d_update_cuda) or "
         "the Megatron forks (ops/common, ops/mamba2: varlen scan, causal_conv1d_update, "
-        "selective_state_update, ReplaySSM spec decode). Module-level replay: "
+        "selective_state_update, ReplaySSM spec decode), or the cuDNN Mamba-2 training op "
+        "(ops/mamba2/cudnn_ssd.py). Module-level replay, on both training backends: "
         "test_ssm_conv1d.py::TestMambaMixerDeterminism; "
         "kernels replayed piecewise in test_ssm_kernels.py. Runtime helper projections, "
-        "convolution and CP collectives are replayed in runtime/test_ssm_replay.py. The "
-        "shared-prefix branch (the "
-        "shared_prefix_call argument that forward_mamba_layer_shared_prefix passes through "
-        "MambaLayer.forward) hands the mixer half to mamba_shared_prefix; its ragged and packed "
-        "scans are replayed through a real MambaMixer in test_shared_prefix_mamba_kernels.py, and "
-        "test_shared_prefix_mamba_module_call.py checks that the branch runs through the layer "
-        "and mixer module calls.",
+        "convolution and CP collectives are replayed in runtime/test_ssm_replay.py. A "
+        "shared-prefix pack replays through the mixer in TestMambaMixerDeterminism under torch "
+        "deterministic algorithms.",
     ),
     KernelEntry(
         name="ssm_runtime_cp_collectives",
@@ -902,67 +979,6 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="dispatch",
         notes="Runtime CP1/2/4/1 helper views replay the actual head-exchange collectives, "
         "parameter-sliced convolution and backward without mutating the build-time helper.",
-    ),
-    # Shared-prefix Mamba: the ragged state-fork forest, the chunk-aligned packed recurrence
-    # and the NRL_SP_MAMBA_IMPL dispatch that selects them.
-    KernelEntry(
-        name="ssm_mamba_ragged_forest",
-        sources=(
-            "megatron/core/ssm/shared_prefix/mamba_ragged.py",
-            "megatron/core/ssm/shared_prefix/mamba_ragged_scan.py",
-        ),
-        tests=(
-            K + "test_shared_prefix_mamba_kernels.py",
-            "tests/unit_tests/shared_prefix/ssm/test_shared_prefix_mamba_backends.py",
-            "tests/unit_tests/shared_prefix/ssm/test_shared_prefix_mamba_numerics.py",
-        ),
-        kind="triton",
-        notes="_RaggedGather forward/backward (one owner per input element, fixed-order FP32 "
-        "sibling sum, no atomics), channel-last causal_conv1d_fn with seq_idx, and the forest "
-        "state-passing kernels around the private mamba_ssm SSD kernels, whose ddt/dD/ddA "
-        "atomics need MAMBA_DETERMINISTIC=1 (negative control without it). Replayed kernel by "
-        "kernel (star and forest, D per head and per head-dim, save_intermediates on/off "
-        "bitwise equal) and through a real MambaMixer's parameters. "
-        "test_shared_prefix_mamba_backends.py checks int32 and int64 offsets bitwise, the "
-        "gather backward against index_add_ and compile reuse across lengths; "
-        "test_shared_prefix_mamba_numerics.py compares the layer with dense rows and checks "
-        "eval == train forward bitwise.",
-    ),
-    KernelEntry(
-        name="ssm_mamba_sequence_packing",
-        sources=("megatron/core/ssm/shared_prefix/mamba_sequence_packing.py",),
-        tests=(
-            K + "test_shared_prefix_mamba_kernels.py",
-            "tests/unit_tests/shared_prefix/ssm/test_shared_prefix_mamba_numerics.py",
-        ),
-        kind="dispatch",
-        notes="Pads every sequence to a scan-chunk boundary and calls causal_conv1d_fn and "
-        "mamba_chunk_scan_combined with seq_idx; scan_mamba_packed_recurrence is replayed "
-        "through a real MambaMixer's parameters in test_shared_prefix_mamba_kernels.py, and "
-        "the packed_recurrence backend is compared with dense rows in "
-        "test_shared_prefix_mamba_numerics.py.",
-    ),
-    KernelEntry(
-        name="ssm_mamba_shared_prefix_dispatch",
-        sources=("megatron/core/ssm/shared_prefix/mamba_shared_prefix.py",),
-        tests=(
-            K + "test_shared_prefix_mamba_kernels.py",
-            "tests/unit_tests/shared_prefix/ssm/test_shared_prefix_mamba_backends.py",
-            "tests/unit_tests/shared_prefix/ssm/test_shared_prefix_mamba_numerics.py",
-            "tests/unit_tests/shared_prefix/ssm/test_shared_prefix_mamba_module_call.py",
-        ),
-        kind="dispatch",
-        notes="forward_mamba_layer_shared_prefix routes every Mamba layer through "
-        "NRL_SP_MAMBA_IMPL: the default ragged forest (mamba_ragged), the packed recurrence "
-        "(mamba_sequence_packing), the opt-in state_fork/replay_prefix helpers, which call "
-        "causal_conv1d_fn and mamba_chunk_scan_combined directly, or the packed_fused "
-        "diagnostic oracle. The ragged and packed scans are replayed in "
-        "test_shared_prefix_mamba_kernels.py. test_shared_prefix_mamba_backends.py covers the "
-        "selector and dispatch; test_shared_prefix_mamba_numerics.py compares the four "
-        "differentiable backends (not packed_fused) with dense rows and checks eval == train "
-        "bitwise; test_shared_prefix_mamba_module_call.py checks that the layer runs through "
-        "MambaLayer.__call__ and MambaMixer.__call__. The state_fork/replay_prefix helpers have "
-        "no bit-exact backward replay.",
     ),
     KernelEntry(
         name="ssm_gated_delta_product",
@@ -976,14 +992,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "where causal_conv1d_update and the fused recurrence take several draft tokens per step and "
         "fill the conv / SSM rollback snapshot buffers; both are replayed there with the snapshots "
         "as outputs. Runtime chunkwise full-head gating and headwise helper convolution/collectives "
-        "are replayed in runtime/test_ssm_replay.py.",
+        "are replayed in runtime/test_ssm_replay.py. The hand-off of prefix-head end states to "
+        "shared-prefix dependents is replayed in test_ssm_kernels.py with a stand-in for the "
+        "FLA kernel.",
     ),
     KernelEntry(
         name="rope_dispatch",
         sources=("megatron/core/models/common/embeddings/rope_utils.py",),
         tests=(K + "test_te_wrappers.py", R + 'test_mla_replay.py', R + 'test_indexer_replay.py'),
         kind="dispatch",
-        notes="apply_rotary_pos_emb selects TE fused RoPE (replayed in test_te_wrappers.py), "
+        notes="apply_rotary_pos_emb selects TE fused RoPE (replayed in test_te_wrappers.py, also "
+        "with the start positions of a shared-prefix pack), "
         "flash-attn apply_rotary_emb (not in the CI container) or the unfused torch path.",
     ),
     KernelEntry(
@@ -1021,12 +1040,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/fp4_utils.py",
             "megatron/core/distributed/fsdp/src/megatron_fsdp/mixed_precision.py",
         ),
-        tests=(C + "test_fp8_determinism.py", K + "test_optimizer_kernels.py"),
+        tests=(
+            C + "test_fp8_determinism.py",
+            K + "test_optimizer_kernels.py",
+            K + "test_ordered_reduce_kernels.py",
+            K + "test_te_wrappers.py",
+        ),
         kind="dispatch",
         notes="TE cast_master_weights_to_fp8 / cast_to_fp8 (covered at model level by "
         "test_fp8_determinism.py), NVFP4 quantize_master_weights (needs TE>=2.7 + Blackwell, "
         "uncovered) and the apex multi_tensor_scale used by Megatron-FSDP mixed precision "
-        "(kernel replayed in test_optimizer_kernels.py).",
+        "(kernel replayed in test_optimizer_kernels.py). TP forward ordered-reduction dispatch "
+        "is replayed by test_ordered_reduce_kernels.py and the quantized TE row-linear tests.",
     ),
     KernelEntry(
         name="inference_mxfp8_quantization",
@@ -1099,6 +1124,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="TE gather_along_first_dim / reduce_scatter_along_first_dim of weights and "
         "wgrads in generalized tensor parallelism; multi-rank NCCL collectives pinned by "
         "NCCL_ALGO=Ring under --deterministic-mode, not exercised by the determinism model tests.",
+    ),
+    KernelEntry(
+        name="gtp_fp8_checkpoint_casts",
+        sources=("megatron/core/tensor_parallel/generalized_tensor_parallelism.py",),
+        tests=("tests/unit_tests/generalized_tensor_parallel/test_gtp_dcp.py",),
+        kind="dispatch",
+        notes="Native-FP8 checkpoint copy/dequantization, with legacy TE class compatibility.",
     ),
     KernelEntry(
         name="te_thd_partitioned_indices",
@@ -1207,13 +1239,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/dsa_gqa_inference.py",
             "megatron/core/transformer/experimental_attention_variant/dsa_gqa_inference_kernels.py",
         ),
+        tests=(K + "test_inference_kernels.py",),
         kind="triton",
         training_path=False,
-        exempt_reason="FlashInfer GVR2 top-k can vary tied indices and output ordering. "
-        "Native DSA decode does not support deterministic mode and rejects it before top-k "
-        "execution; this path has no bit-exact replay guarantee.",
-        notes="Paged Triton prefill and Gluon/Triton decode have exact top-k and training/decode "
-        "numerical parity coverage in "
+        notes="Deterministic mode routes decode rows, like prefill rows, through Triton scores "
+        "and FlashInfer's deterministic ragged top-k; the replay covers decode, prefill and mixed steps with tied scores, "
+        "windowed score buffers, eager and CUDA-graph replay. Native decode's FlashInfer GVR2 "
+        "top-k can vary tied indices, so it runs only outside deterministic mode and rejects "
+        "direct calls in it. Paged Triton prefill and Gluon/Triton decode have exact top-k and "
+        "training/decode numerical parity coverage in "
         "tests/unit_tests/transformer/experimental_attention_variant/test_dsa_gqa_inference.py, "
         "including empty/ragged requests, causal masks, and graph page-table refresh.",
     ),

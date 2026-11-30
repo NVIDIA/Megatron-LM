@@ -11,7 +11,6 @@ import torch
 from torch import Tensor
 
 from megatron.core import tensor_parallel
-from megatron.core.datasets.shared_prefix.layout import SharedPrefixPack
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
@@ -20,15 +19,21 @@ from megatron.core.models.common.embeddings.rope_utils import (
     apply_rotary_pos_emb,
     apply_rotary_pos_emb_with_cos_sin,
 )
-from megatron.core.ops.attention.shared_prefix import flash_composed_forest_attention_cp
 from megatron.core.ops.norm.torch_norm import L2Norm, LayerNormBuilder
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat, resolve_cp_group
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
+)
+from megatron.core.shared_prefix import capturing_cuda_graph, get_shared_prefix_plan
+from megatron.core.ssm.mamba_context_parallel import (
+    _all_to_all_cp2hp,
+    _all_to_all_hp2cp,
+    _redo_attention_load_balancing,
+    _undo_attention_load_balancing,
 )
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.identity_op import IdentityOp
@@ -544,9 +549,15 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         attn_mask_type=None,
         attention_bias=None,
         packed_seq_params=None,
+        shared_prefix_checked=False,
         **extra_kwargs,
     ):
         """Run the configured core attention module."""
+        if packed_seq_params is not None and packed_seq_params.seq_prefix is not None:
+            if not shared_prefix_checked:
+                # A forward of its own skipped the checks and the rotary start positions.
+                require_flat(packed_seq_params, type(self).__name__)
+            return self._shared_prefix_core_attention(query, key, value, packed_seq_params)
         return apply_module(self.core_attention)(
             query,
             key,
@@ -1427,7 +1438,6 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         *,
         inference_params: Optional[BaseInferenceContext] = None,
         packed_sequence_cp_metadata=None,
-        shared_prefix_forest: Optional[SharedPrefixPack] = None,
     ) -> Tensor:
         """
         Run the QKV input projection and core attention, stopping before linear_proj.
@@ -1448,11 +1458,6 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             packed_seq_params (Optional[PackedSeqparams]): Parameters used for THD format.
             sequence_len_offset (Optional[int]): Sequence length offset used for
                 inference CUDA graphs.
-            shared_prefix_forest (Optional[SharedPrefixPack]): The pack stored in this single
-                packed sequence. A pack is several trees, and a tree is one prompt with its
-                completions. When set, the exact shared-prefix forest
-                attention replaces core attention; the caller first checks the layer with
-                ``shared_prefix_attention.validate_shared_prefix_attention``.
 
         Return:
             Tensor consumed by the attention output projection.
@@ -1470,6 +1475,17 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         )
         if no_rope:
             rotary_pos_emb = None
+
+        if (
+            self.config.attention_cp_layout == "contiguous"
+            and runtime_cp_group is not None
+            and runtime_cp_group.size() > 1
+            and any(
+                value is not None
+                for value in (rotary_pos_emb, rotary_pos_cos, rotary_pos_sin, rotary_pos_cos_sin)
+            )
+        ):
+            raise ValueError("Contiguous attention CP does not yet support rotary embeddings.")
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
@@ -1628,6 +1644,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         ):
             q_pos_emb, k_pos_emb = rotary_pos_emb
 
+            rope_start_positions = None
             if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
                 if packed_seq_params.cu_seqlens_q_padded is not None:
                     cu_seqlens_q = packed_seq_params.cu_seqlens_q_padded
@@ -1644,6 +1661,20 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     if rope_max_seqlen_q is not None and rope_max_seqlen_kv is not None
                     else None
                 )
+                if packed_seq_params.seq_prefix is not None:
+                    plan = get_shared_prefix_plan(packed_seq_params, device=query.device)
+                    rope_start_positions = plan.start_positions
+                    table = q_pos_emb if q_pos_emb is not None else k_pos_emb
+                    # Fused RoPE reads the table for the pad rows of a slot too, unchecked;
+                    # unfused RoPE clamps them into the table.
+                    reach = (
+                        plan.num_positions if self.config.apply_rope_fusion else plan.max_seqlen_kv
+                    )
+                    if table is not None and reach > table.shape[0]:
+                        raise ValueError(
+                            f"the rotary table covers {table.shape[0]} positions but a "
+                            f"shared-prefix segment reaches position {reach - 1}"
+                        )
             else:
                 cu_seqlens_q = cu_seqlens_kv = None
                 rope_freqs_max_seqlen = None
@@ -1660,6 +1691,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                             mscale=self._yarn_concentration_factor,
                             cp_group=runtime_cp_group,
                             max_seqlen=rope_freqs_max_seqlen,
+                            start_positions=rope_start_positions,
                         )
                     else:
                         query = inference_context.apply_rotary_emb_query(
@@ -1679,6 +1711,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                         mscale=self._yarn_concentration_factor,
                         cp_group=runtime_cp_group,
                         max_seqlen=rope_freqs_max_seqlen,
+                        start_positions=rope_start_positions,
                     )
             else:
                 query, key, value = apply_fused_qkv_rotary_pos_emb(
@@ -1733,38 +1766,19 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         core_attn_manager = off_interface(
             self.offload_core_attention and self.training, query, "core_attn"
         )
-        if shared_prefix_forest is not None:
-            if inference_context is not None or packed_seq_params is not None:
-                raise NotImplementedError(
-                    "shared-prefix forest attention only supports static, unpacked training"
-                )
-            if attention_mask is not None or attention_bias is not None:
-                raise ValueError(
-                    'shared-prefix forest attention owns its tree mask and does not accept a '
-                    'mask/bias'
-                )
-            if query.dtype not in (torch.float16, torch.bfloat16):
-                raise TypeError("shared-prefix forest attention requires fp16 or bf16 Q/K/V")
-            if torch.cuda.is_current_stream_capturing():
-                raise NotImplementedError(
-                    "shared-prefix forest attention cannot be captured in a CUDA graph: its "
-                    "pass plan is built on the host for every forest"
-                )
-
-            softmax_scale = self.get_softmax_scale(query)
-            with core_attn_manager as query:
-                core_attn_out = flash_composed_forest_attention_cp(
-                    query,
-                    key,
-                    value,
-                    shared_prefix_forest.forest,
-                    cp_group=self.pg_collection.cp,
-                    scale=softmax_scale,
-                )
-            core_attn_out = core_attn_manager.group_offload(
-                core_attn_out, forced_released_tensors=[query, key, value]
+        if packed_seq_params is not None and packed_seq_params.seq_prefix is not None:
+            self._check_shared_prefix_call(
+                inference_context,
+                attention_mask,
+                attention_bias,
+                attn_mask_type,
+                core_attention_extra_kwargs,
+                runtime_cp_group,
             )
-        elif self.checkpoint_core_attention and self.training:
+            # No extra inputs are left. This one tells _run_core_attention that the checks
+            # passed and that the rotary start positions are applied.
+            core_attention_extra_kwargs = {"shared_prefix_checked": True}
+        if self.checkpoint_core_attention and self.training:
             # Upstream _checkpointed_attention_forward now threads tensor-valued
             # core-attention kwargs (e.g. DSA's x/qr) through the checkpoint, so the
             # variant no longer has to opt out of checkpointing.
@@ -1782,7 +1796,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             if inference_context is None or inference_context.is_static_batching():
                 # Static batching attention kernel.
                 with core_attn_manager as query:
-                    core_attn_out = apply_module(self.core_attention)(
+                    core_attn_out = self._run_core_attention(
                         query,
                         key,
                         value,
@@ -1851,6 +1865,122 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             nvtx_range_pop(suffix="output_gate")
 
         return core_attn_out
+
+    def _check_shared_prefix_call(
+        self,
+        inference_context,
+        attention_mask,
+        attention_bias,
+        attn_mask_type,
+        core_attention_extra_kwargs,
+        runtime_cp_group,
+    ) -> None:
+        """Refuse a shared-prefix batch this layer cannot run exactly."""
+        if attention_mask is not None or attention_bias is not None:
+            raise ValueError("shared-prefix attention takes no attention mask or bias")
+        if attn_mask_type not in (AttnMaskType.causal, AttnMaskType.padding_causal):
+            raise ValueError(f"shared-prefix attention is causal; got {attn_mask_type}")
+        config = self.config
+        cp_size = runtime_cp_group.size() if runtime_cp_group is not None else 1
+        heads = self.num_attention_heads_per_partition
+        kv_heads = self.num_query_groups_per_partition
+        unsupported = [
+            reason
+            for hit, reason in (
+                (
+                    not getattr(self.core_attention, "supports_shared_prefix", False),
+                    f"core attention {type(self.core_attention).__name__}",
+                ),
+                (self.attention_type != "self", "cross attention"),
+                (config.attention_dropout > 0, "attention dropout"),
+                (config.window_size is not None, "sliding-window attention"),
+                (
+                    config.fp8_dot_product_attention or config.fp8_multi_head_attention,
+                    "FP8 attention",
+                ),
+                (config.qk_clip or config.log_max_attention_logit, "qk-clip statistics"),
+                (config.attn_logit_softcapping is not None, "logit softcapping"),
+                (getattr(config, "mrope_section", None) is not None, "multimodal RoPE"),
+                (config.attention_cp_layout != "zigzag", "the contiguous context-parallel layout"),
+                # The head exchange gives each rank whole heads and one key-value group's heads.
+                (
+                    heads % cp_size != 0 or (kv_heads % cp_size != 0 and cp_size % kv_heads != 0),
+                    f"context-parallel size {cp_size} with {heads} heads over {kv_heads} "
+                    "key-value heads per tensor-parallel rank",
+                ),
+                # TE sizes the softmax offset for the head count before the exchange.
+                (
+                    cp_size > 1 and config.softmax_type != "vanilla",
+                    f"{config.softmax_type} softmax under context parallelism",
+                ),
+                (capturing_cuda_graph(), "CUDA graphs"),
+                (inference_context is not None, "inference"),
+                (bool(core_attention_extra_kwargs), "core-attention variants with extra inputs"),
+            )
+            if hit
+        ]
+        if unsupported:
+            raise NotImplementedError(
+                "shared-prefix attention does not support " + ", ".join(unsupported)
+            )
+
+    def _shared_prefix_core_attention(
+        self, query: Tensor, key: Tensor, value: Tensor, packed_seq_params: PackedSeqParams
+    ) -> Tensor:
+        """Gather each segment's keys and values behind the head of its prefix, run one
+        bottom-right causal thd call over the real rows, and scatter the output back.
+
+        Under context parallelism a rank holds part of every segment; the call runs head-parallel:
+        an all-to-all gives each rank every token for its share of the heads.
+        """
+        plan = get_shared_prefix_plan(packed_seq_params, device=query.device)
+        if plan.num_real_tokens == 0:
+            return query.new_zeros((query.shape[0], query.shape[1] * query.shape[2]))
+        cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
+        cp_size = cp_group.size() if cp_group is not None else 1
+        if plan.num_rows > query.shape[0] * cp_size:
+            raise ValueError(
+                f"the shared-prefix layout spans {plan.num_rows} rows but attention received "
+                f"{query.shape[0] * cp_size} tokens"
+            )
+        if cp_size > 1:
+            if key.shape[1] % cp_size != 0:
+                # Fewer key-value heads than ranks: repeat each so every rank gets its group's.
+                repeats = cp_size // key.shape[1]
+                key, value = key.repeat_interleave(repeats, 1), value.repeat_interleave(repeats, 1)
+
+            def to_head_parallel(tensor: Tensor) -> Tensor:
+                """[tokens / cp, heads, dim] -> [tokens, heads / cp, dim], in unsharded order."""
+                flat = _all_to_all_cp2hp(tensor.reshape(tensor.shape[0], 1, -1), cp_group)
+                flat = _undo_attention_load_balancing(flat, cp_size, packed_seq_params)
+                return flat.reshape(flat.shape[0], -1, tensor.shape[-1])
+
+            query, key, value = (
+                to_head_parallel(query),
+                to_head_parallel(key),
+                to_head_parallel(value),
+            )
+        out = apply_module(self.core_attention)(
+            query.index_select(0, plan.q_index),
+            key.index_select(0, plan.kv_index),
+            value.index_select(0, plan.kv_index),
+            None,
+            attn_mask_type=AttnMaskType.padding_causal_bottom_right,
+            attention_bias=None,
+            packed_seq_params=PackedSeqParams(
+                qkv_format="thd",
+                cu_seqlens_q=plan.cu_seqlens_q,
+                cu_seqlens_kv=plan.cu_seqlens_kv,
+                max_seqlen_q=plan.max_seqlen_q,
+                max_seqlen_kv=plan.max_seqlen_kv,
+                pad_between_seqs=False,
+            ),
+        )
+        out = out.new_zeros((query.shape[0],) + out.shape[1:]).index_copy(0, plan.q_index, out)
+        if cp_size > 1:
+            out = _redo_attention_load_balancing(out.unsqueeze(1), cp_size, packed_seq_params)
+            out = _all_to_all_hp2cp(out, cp_group).squeeze(1)
+        return out
 
     def forward_post_core_attn(self, core_attn_out: Tensor) -> tuple[Tensor, Tensor | None]:
         """Apply the attention output projection to a core-attention result."""
