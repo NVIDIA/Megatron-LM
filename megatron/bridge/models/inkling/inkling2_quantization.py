@@ -32,14 +32,10 @@ from collections.abc import Mapping
 
 import torch
 
+from megatron.bridge.models.conversion.quantization_utils import _FP4_E2M1_TABLE_VALUES
+
 NVFP4_BLOCK = 16
 MXFP8_BLOCK = 32
-_E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-
-
-def _e2m1_table(device: torch.device) -> torch.Tensor:
-    magnitudes = torch.tensor(_E2M1_MAGNITUDES, dtype=torch.float32, device=device)
-    return torch.cat((magnitudes, -magnitudes))
 
 
 def dequantize_nvfp4(
@@ -58,7 +54,7 @@ def dequantize_nvfp4(
     """
     if packed.dtype != torch.uint8 or scale.dtype != torch.float8_e4m3fn:
         raise ValueError(f"Unexpected NVFP4 dtypes: values {packed.dtype}, scales {scale.dtype}")
-    table = _e2m1_table(packed.device)
+    table = torch.tensor(_FP4_E2M1_TABLE_VALUES, dtype=torch.float32, device=packed.device)
     codes = torch.stack((packed & 0x0F, packed >> 4), dim=-1).flatten(-2).long()
     values = table[codes]
     blocks = scale.float().repeat_interleave(NVFP4_BLOCK, dim=-1)
@@ -85,7 +81,8 @@ def quantize_nvfp4_like(
     ratio = torch.where(
         blocks != 0, weight / torch.where(blocks != 0, blocks, 1.0), torch.zeros_like(weight)
     )
-    magnitudes = torch.tensor(_E2M1_MAGNITUDES, dtype=torch.float32, device=weight.device)
+    # The non-negative half of the E2M1 code table: codes 0-7 in increasing magnitude.
+    magnitudes = torch.tensor(_FP4_E2M1_TABLE_VALUES[:8], dtype=torch.float32, device=weight.device)
     midpoints = (magnitudes[1:] + magnitudes[:-1]) / 2
     # bucketize maps a value equal to midpoints[j] to the lower code j. Round half to even,
     # as cvt.rn does: an odd lower code on an exact midpoint moves up to the even code.

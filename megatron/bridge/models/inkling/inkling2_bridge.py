@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from safetensors import safe_open
 from transformers import PretrainedConfig
 
@@ -203,6 +204,9 @@ class Inkling2Bridge(MegatronModelBridge):
                 or text.swa_num_attention_heads != text.num_attention_heads
                 or text.swa_num_key_value_heads != text.num_key_value_heads
             ),
+            # Megatron Core's SiTU-GLU soft-caps the up projection only together with the gate.
+            "mlp_up_softcap without mlp_gate_softcap": bool(text.mlp_up_softcap)
+            and not text.mlp_gate_softcap,
         }
         if any(unsupported.values()):
             raise ValueError(
@@ -231,8 +235,12 @@ class Inkling2Bridge(MegatronModelBridge):
             moe_token_dispatcher_type="alltoall",
             moe_permute_fusion=True,
             expert_tensor_parallel_size=1,
-            use_te_activation_func=True,
-            bias_activation_fusion=False,
+            # The experts' softcapped SwiGLU is Megatron Core's SiTU-GLU, run by the fused weighted kernel.
+            activation_func=F.silu,
+            activation_func_tanh_clamp_scale=text.mlp_gate_softcap or None,
+            activation_func_tanh_clamp_scale_linear=text.mlp_up_softcap or None,
+            use_te_activation_func=False,
+            bias_activation_fusion=True,
             bias_dropout_fusion=False,
             hidden_dropout=0.0,
             attention_dropout=0.0,
@@ -255,8 +263,6 @@ class Inkling2Bridge(MegatronModelBridge):
             inkling2_sconv_kernel_size=text.sconv_kernel_size,
             inkling2_attn_res_block_size=text.n_layers_per_attn_res_block,
             inkling2_attn_res_normalize_values=text.attn_res_normalize_values,
-            inkling2_mlp_gate_softcap=text.mlp_gate_softcap,
-            inkling2_mlp_up_softcap=text.mlp_up_softcap,
             inkling2_final_logit_softcap=text.final_logit_softcapping,
             inkling2_unpadded_vocab_size=text.unpadded_vocab_size,
             vision_config=vision_config,
@@ -314,8 +320,8 @@ class Inkling2Bridge(MegatronModelBridge):
             "num_experts_per_tok": transformer.moe_router_topk,
             "n_shared_experts": 0,
             "intermediate_size": transformer.moe_ffn_hidden_size,
-            "mlp_gate_softcap": transformer.inkling2_mlp_gate_softcap,
-            "mlp_up_softcap": transformer.inkling2_mlp_up_softcap,
+            "mlp_gate_softcap": transformer.activation_func_tanh_clamp_scale or 0.0,
+            "mlp_up_softcap": transformer.activation_func_tanh_clamp_scale_linear or 0.0,
             "route_scale": transformer.moe_router_topk_scaling_factor,
             "use_gate_bias": transformer.moe_router_enable_expert_bias,
             # Transformers' own Inkling2 config (v5.23.0) holds two of these fields under other names and derives a

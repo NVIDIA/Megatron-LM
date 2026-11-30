@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch.nn.functional as F
 from safetensors.torch import save_file
 from transformers import AutoConfig, PretrainedConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
@@ -164,7 +165,13 @@ def test_model_config_mapping(bridge, hf_config):
     assert t.moe_router_topk_scaling_factor == 8.0 and t.moe_router_bias_update_rate == 0.0
     assert t.inkling2_local_layers == (0, 1, 2, 3, 4, 6)
     assert t.inkling2_value_norm and t.inkling2_attn_res_normalize_values
-    assert (t.inkling2_mlp_gate_softcap, t.inkling2_mlp_up_softcap) == (4.0, 25.0)
+    # The experts' softcapped SwiGLU is Megatron Core's SiTU-GLU, through its fused kernel.
+    assert t.activation_func is F.silu and t.gated_linear_unit
+    assert (t.activation_func_tanh_clamp_scale, t.activation_func_tanh_clamp_scale_linear) == (
+        4.0,
+        25.0,
+    )
+    assert t.bias_activation_fusion and not t.use_te_activation_func
     assert t.inkling2_final_logit_softcap == 30.0 and t.inkling2_unpadded_vocab_size == 500
     assert t.params_dtype == torch.bfloat16
     # Layers have different AttnRes query and norm parameters, so each layer gets its own checkpoint keys.
@@ -181,7 +188,13 @@ def test_model_config_mapping(bridge, hf_config):
 
 @pytest.mark.parametrize(
     "field, value",
-    [("n_shared_experts", 2), ("pre_norm_pre_affine", True), ("swa_num_attention_heads", 8)],
+    [
+        ("n_shared_experts", 2),
+        ("pre_norm_pre_affine", True),
+        ("swa_num_attention_heads", 8),
+        # An up-projection softcap without a gate softcap, which SiTU-GLU cannot express.
+        ("mlp_gate_softcap", 0.0),
+    ],
 )
 def test_unsupported_configurations_are_rejected(field, value):
     text = dict(TEXT, **{field: value})
@@ -190,6 +203,20 @@ def test_unsupported_configurations_are_rejected(field, value):
     bridge.hf_config = config
     with pytest.raises(ValueError, match="Unsupported Inkling2 configuration"):
         bridge.hf_config_to_model_config(config)
+
+
+@pytest.mark.parametrize("gate, up", [(4.0, 0.0), (0.0, 0.0)])
+def test_zero_softcaps_turn_the_clamps_off(gate, up):
+    text = dict(TEXT, mlp_gate_softcap=gate, mlp_up_softcap=up)
+    config = Inkling2Config.from_dict(dict(text_config=text, vision_config=dict(VISION)))
+    bridge = Inkling2Bridge()
+    bridge.hf_config = config
+    model_config = bridge.hf_config_to_model_config(config)
+    t = model_config.transformer
+    assert t.activation_func_tanh_clamp_scale == (gate or None)
+    assert t.activation_func_tanh_clamp_scale_linear is None
+    exported = Inkling2Bridge.megatron_to_hf_config(model_config)["text_config"]
+    assert (exported["mlp_gate_softcap"], exported["mlp_up_softcap"]) == (gate, up)
 
 
 def test_imported_config_defaults_to_no_expert_tensor_parallelism(bridge, hf_config):

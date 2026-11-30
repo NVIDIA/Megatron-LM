@@ -28,6 +28,7 @@ from megatron.bridge.models.inkling.modeling_inkling2 import ops
 from megatron.bridge.models.inkling.modeling_inkling2.attention import (
     _eager_relative_sink_attention,
 )
+from megatron.core.fusions.fused_bias_swiglu import situ_glu
 
 pytestmark = pytest.mark.unit
 
@@ -146,9 +147,10 @@ class TestPointwiseOps:
         tau = ops.length_scaling_tau(torch.tensor([0, 8190, 8191, 16383]), 8192, 0.1)
         torch.testing.assert_close(tau, torch.tensor([1.0, 1.0, 1.0, 1.0 + 0.1 * math.log(2.0)]))
 
-    def test_situ_uses_raw_gate_in_sigmoid(self):
+    def test_expert_activation_uses_the_raw_gate_in_the_sigmoid(self):
+        # The experts run Megatron Core's SiTU-GLU with the release's softcaps (gate 4, up 25).
         gate, up = torch.tensor([10.0]), torch.tensor([50.0])
-        out = ops.situ_and_mul(torch.cat((gate, up)), 4.0, 25.0)
+        out = situ_glu(torch.cat((gate, up)), 4.0, 25.0)
         expected = 4.0 * math.tanh(10.0 / 4.0) * torch.sigmoid(gate) * 25.0 * math.tanh(50.0 / 25.0)
         torch.testing.assert_close(out, expected)
 
@@ -217,7 +219,6 @@ class TestCompiledOps:
             "_l2_clip": lambda c: ops.l2_clip(
                 torch.randn(5, 1, 2, 4) * 3, 2.0, scale=torch.ones(2, 4), compiled=c
             ),
-            "_situ_and_mul": lambda c: ops.situ_and_mul(torch.randn(6, 16), 4.0, 25.0, compiled=c),
         }
         for case in cases.values():
             torch.manual_seed(5)
@@ -231,13 +232,7 @@ class TestCompiledOps:
         assert all(
             kwargs["recompile_limit"] == ops._RECOMPILE_LIMIT for kwargs in compiled.values()
         )
-        # The routed token count of the expert activation changes with every batch; sequence shapes do not.
-        assert compiled["_situ_and_mul"]["dynamic"] is None
-        assert all(
-            kwargs["dynamic"] is False
-            for name, kwargs in compiled.items()
-            if name != "_situ_and_mul"
-        )
+        assert all(kwargs["dynamic"] is False for kwargs in compiled.values())
 
     def test_each_operator_compiles_once(self, compile_calls, restore_dynamo_limits):
         x = torch.randn(4, 1, 8)
@@ -247,7 +242,6 @@ class TestCompiledOps:
 
     def test_eager_operators_do_not_compile(self, compile_calls):
         ops.residual_add(torch.ones(2), torch.ones(2))
-        ops.situ_and_mul(torch.ones(1, 4), 4.0, 25.0)
         assert compile_calls == []
 
     def test_context_parallel_short_conv_stays_eager(self, compile_calls):

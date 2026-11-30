@@ -41,7 +41,6 @@ from megatron.bridge.models.inkling.modeling_inkling2.ops import (
     attn_res_mix,
     document_positions,
     residual_add,
-    situ_and_mul,
     static_short_conv,
 )
 from megatron.bridge.models.kimi.kimi_k3_pipeline import bank_num_rows
@@ -53,20 +52,6 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.transformer_layer import TransformerLayer
-
-
-class Inkling2SiTU(nn.Module):
-    """Softcapped SwiGLU expert activation, installed through MCore's custom-activation path."""
-
-    def __init__(self, config) -> None:
-        super().__init__()
-        self.gate_softcap = config.inkling2_mlp_gate_softcap
-        self.up_softcap = config.inkling2_mlp_up_softcap
-        self.compiled = config.inkling2_compile_ops
-
-    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        """Apply the activation to a fused ``[gate, up]`` projection."""
-        return situ_and_mul(inputs, self.gate_softcap, self.up_softcap, compiled=self.compiled)
 
 
 def num_attn_res_blocks_before(block_index: int, block_size: int) -> int:

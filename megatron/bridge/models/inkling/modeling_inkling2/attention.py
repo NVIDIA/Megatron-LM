@@ -54,6 +54,7 @@ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TERowParallelLinear
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.ssm.packed_seq_helpers import get_cu_seqlens
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
 from megatron.core.tensor_parallel.mappings import (
     copy_to_tensor_model_parallel_region,
@@ -150,8 +151,7 @@ def packed_cu_seqlens(packed_seq_params: PackedSeqParams | None) -> torch.Tensor
         raise ValueError(
             f"Inkling2 supports packed sequences only in THD format, got {packed_seq_params.qkv_format}"
         )
-    padded = getattr(packed_seq_params, "cu_seqlens_q_padded", None)
-    return padded if padded is not None else packed_seq_params.cu_seqlens_q
+    return get_cu_seqlens(packed_seq_params)
 
 
 def _block_mask(seq_len: int, window: int | None, docs: torch.Tensor, cache_key: tuple):

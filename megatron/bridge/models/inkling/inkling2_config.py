@@ -62,14 +62,12 @@ class Inkling2TransformerConfig(TransformerConfig):
     """Number of decoder blocks whose outputs form one AttnRes block."""
 
     inkling2_attn_res_normalize_values: bool = False
-    inkling2_mlp_gate_softcap: float = 0.0
-    inkling2_mlp_up_softcap: float = 0.0
     inkling2_final_logit_softcap: float | None = None
     inkling2_unpadded_vocab_size: int | None = None
     """Logits at and above this token ID are masked out of the softmax."""
 
     inkling2_compile_ops: bool = False
-    """Run the AttnRes mixtures, short convolutions, L2 clips, SiTU activations, and residual additions through
+    """Run the AttnRes mixtures, short convolutions, L2 clips, and residual additions through
     ``torch.compile`` as fused kernels. Dynamo compiles a graph for every new call signature, so this suits training
     at fixed sequence shapes; leave it off for inference over changing sequence lengths."""
 
@@ -146,82 +144,3 @@ class Inkling2ModelConfig(BridgeHybridModelConfig):
                 "Inkling2 requires an alternating attention/MoE Hybrid pattern ('*E' per block)."
             )
         super().finalize()
-
-    def _get_num_floating_point_operations_with_runtime_stats(
-        self,
-        *,
-        batch_size: int,
-        seqlen_sum: int | None,
-        seqlen_squared_sum: int | None,
-        cross_seqlen_sum: int | None = None,
-        cross_seqlen_product_sum: int | None = None,
-    ) -> float:
-        """Return the forward and backward FLOPs of one global batch of text.
-
-        Counts the matrix multiplications with the conventions of the standard GPT
-        estimate: the query, key, value, relative-query, gate, sink, and output
-        projections; the dynamic-convolution projections of full-attention layers;
-        the relative logits; causal attention over the full context or the sliding
-        window; the router and the routed experts; and the output layer.
-        Normalization, short convolutions, and the AttnRes mixtures are elementwise
-        or per-source reductions and, like norms in the standard estimate, are not
-        counted; neither is the image encoder.
-
-        Args:
-            batch_size: Number of sequences in the global batch.
-            seqlen_sum: Total tokens in the global batch, or ``None`` for full-length sequences.
-            seqlen_squared_sum: Sum of squared subsequence lengths, or ``None`` for full-length sequences.
-            cross_seqlen_sum: Unused; Inkling2 has no cross-attention.
-            cross_seqlen_product_sum: Unused; Inkling2 has no cross-attention.
-
-        Returns:
-            Floating-point operations of one training step.
-        """
-        del cross_seqlen_sum, cross_seqlen_product_sum
-        if seqlen_sum is None and seqlen_squared_sum is None:
-            seqlen_sum = batch_size * self.seq_length
-            seqlen_squared_sum = batch_size * self.seq_length**2
-        elif seqlen_sum is None or seqlen_squared_sum is None:
-            raise ValueError("Inkling2 FLOPs need both sequence-length sums or neither.")
-        if seqlen_sum == 0:
-            return 0.0
-
-        t = self.transformer
-        hidden = t.hidden_size
-        heads = t.num_attention_heads
-        kv_heads = t.num_query_groups or heads
-        head_dim = t.kv_channels or hidden // heads
-        query_width = heads * head_dim
-        kv_width = kv_heads * head_dim
-        num_blocks = t.num_layers // 2
-        num_local = len(t.inkling2_local_layers)
-        num_full = num_blocks - num_local
-        window = t.inkling2_sliding_window
-
-        # Average attended keys per token. Subsequence lengths enter through their
-        # length-weighted mean, which is exact when the subsequences are equally long.
-        mean_length = seqlen_squared_sum / seqlen_sum
-        full_context = mean_length / 2
-        if window < mean_length:
-            local_context = window - window * (window - 1) / (2 * mean_length)
-        else:
-            local_context = full_context
-
-        projections = hidden * (2 * query_width + 2 * kv_width + heads * t.inkling2_rel_dim + heads)
-        projections += query_width * hidden
-        relative_logits = (
-            heads * t.inkling2_rel_dim * (num_local * window + num_full * t.inkling2_rel_extent)
-        )
-        dynamic_convolution = num_full * 2 * hidden * kv_heads * t.inkling2_sconv_kernel_size
-        core_attention = 2 * query_width * (num_full * full_context + num_local * local_context)
-        attention = (
-            num_blocks * projections + relative_logits + dynamic_convolution + core_attention
-        )
-
-        # The SiTU experts have gate, up, and down projections.
-        experts = num_blocks * (
-            hidden * t.num_moe_experts + 3 * hidden * t.moe_ffn_hidden_size * t.moe_router_topk
-        )
-        logits = hidden * self.vocab_size
-        # Two FLOPs per multiply-accumulate; the backward pass costs twice the forward.
-        return 3 * 2 * seqlen_sum * (attention + experts + logits)

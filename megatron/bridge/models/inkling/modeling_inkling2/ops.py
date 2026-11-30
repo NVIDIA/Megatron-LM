@@ -335,30 +335,6 @@ def length_scaling_tau(positions: torch.Tensor, n_floor: float, alpha: float) ->
     return 1.0 + alpha * torch.log(torch.clamp((positions + 1).float() / n_floor, min=1.0))
 
 
-def situ_and_mul(
-    inputs: torch.Tensor, gate_softcap: float, up_softcap: float, *, compiled: bool = False
-) -> torch.Tensor:
-    """Softcapped SwiGLU over concatenated ``[gate, up]`` halves.
-
-    The sigmoid uses the raw gate, while the multiplier and the up projection are
-    tanh soft-capped: ``cap_g(g) * sigmoid(g) * cap_u(u)``. A zero cap disables it.
-    With ``compiled``, the token count, which changes with every batch's routing,
-    becomes a dynamic dimension after its first change.
-    """
-    activation = _compiled(_situ_and_mul, dynamic=None) if compiled else _situ_and_mul
-    return activation(inputs, gate_softcap, up_softcap)
-
-
-def _situ_and_mul(inputs: torch.Tensor, gate_softcap: float, up_softcap: float) -> torch.Tensor:
-    gate, up = torch.chunk(inputs.float(), 2, dim=-1)
-    sigmoid = torch.sigmoid(gate)
-    if gate_softcap > 0:
-        gate = gate_softcap * torch.tanh(gate / gate_softcap)
-    if up_softcap > 0:
-        up = up_softcap * torch.tanh(up / up_softcap)
-    return (gate * sigmoid * up).to(inputs.dtype)
-
-
 def document_positions(
     seq_len: int, batch: int, device: torch.device, cu_seqlens: torch.Tensor | None = None
 ) -> torch.Tensor:

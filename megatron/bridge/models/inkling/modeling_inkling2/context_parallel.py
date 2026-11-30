@@ -34,6 +34,10 @@ import torch
 
 from megatron.bridge.models.inkling.modeling_inkling2.ops import document_ids, document_positions
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
+from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
+    build_packed_allgather_cp_local_positions,
+    build_zigzag_cp_local_positions,
+)
 
 
 def context_parallel_token_indices(
@@ -45,7 +49,8 @@ def context_parallel_token_indices(
     ``2 * cp_size`` equal chunks and rank ``r`` holds chunks ``r`` and
     ``2 * cp_size - 1 - r``. With packed documents, every segment between
     consecutive physical boundaries is split the same way, segment by segment, as
-    Transformer Engine's ``thd_get_partitioned_indices`` does.
+    Transformer Engine's ``thd_get_partitioned_indices`` does. The indices come
+    from Megatron Core's zigzag CP position helpers.
 
     Args:
         total_tokens: Sequence length before the split.
@@ -58,33 +63,37 @@ def context_parallel_token_indices(
     """
     chunks = 2 * cp_size
     if cu_seqlens is None:
-        starts = torch.zeros(1, dtype=torch.int64, device=device)
-        lengths = torch.full((1,), total_tokens, dtype=torch.int64, device=device)
+        bounds = None
+        lengths = torch.tensor([total_tokens])
     else:
         bounds = cu_seqlens.flatten().to(device=device, dtype=torch.int64)
         if int(bounds[0]) != 0 or int(bounds[-1]) != total_tokens:
             raise ValueError(
                 f"Packed boundaries must run from 0 to {total_tokens}, got {bounds.tolist()}"
             )
-        starts, lengths = bounds[:-1], bounds[1:] - bounds[:-1]
-        # Static-shape metadata repeats the last boundary; those segments are empty.
-        starts, lengths = starts[lengths > 0], lengths[lengths > 0]
+        # Static-shape metadata repeats the last boundary; the empty segments that leaves hold no tokens.
+        lengths = bounds[1:] - bounds[:-1]
     if bool((lengths % chunks).any()):
         raise ValueError(
             f"Context parallelism needs every sequence length divisible by 2 * CP = {chunks}"
         )
-    chunk = lengths // chunks
-    chunk_lengths = chunk.repeat_interleave(2)
-    run_starts = torch.repeat_interleave(
-        torch.cumsum(chunk_lengths, 0) - chunk_lengths, chunk_lengths
-    )
-    offsets = torch.arange(int(chunk_lengths.sum()), device=device) - run_starts
-    ranks = []
-    for rank in range(cp_size):
-        chunk_starts = torch.stack(
-            (starts + rank * chunk, starts + (chunks - 1 - rank) * chunk), dim=1
-        ).flatten()
-        ranks.append(torch.repeat_interleave(chunk_starts, chunk_lengths) + offsets)
+    if bounds is None:
+        ranks = [
+            build_zigzag_cp_local_positions(total_tokens, cp_size, rank, device)
+            for rank in range(cp_size)
+        ]
+    else:
+        ranks = [
+            build_packed_allgather_cp_local_positions(
+                bounds,
+                cp_size,
+                rank,
+                device,
+                output_size=total_tokens // cp_size,
+                cu_seqlens_cover_output=True,
+            )
+            for rank in range(cp_size)
+        ]
     return torch.stack(ranks)
 
 

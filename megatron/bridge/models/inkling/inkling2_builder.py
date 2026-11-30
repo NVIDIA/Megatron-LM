@@ -22,7 +22,7 @@ from megatron.bridge.models.inkling.modeling_inkling2.model import Inkling2Model
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.training.models.hybrid import HybridModelBuilder
-from megatron.training.vocab_utils import calculate_padded_vocab_size
+from megatron.training.vocab_utils import model_vocab_size
 
 
 class Inkling2ModelBuilder(HybridModelBuilder):
@@ -42,15 +42,12 @@ class Inkling2ModelBuilder(HybridModelBuilder):
         if vp_stage is not None:
             raise ValueError("Inkling2 does not support virtual pipeline stages yet.")
         config.finalize()
-        if config.vocab_size is None:
-            raise ValueError("vocab_size must be set before building Inkling2.")
-        vocab_size = config.vocab_size
-        if config.should_pad_vocab:
-            vocab_size = calculate_padded_vocab_size(
-                vocab_size,
-                config.make_vocab_size_divisible_by,
-                config.transformer.tensor_model_parallel_size,
-            )
+        vocab_size = model_vocab_size(
+            config.vocab_size,
+            should_pad_vocab=config.should_pad_vocab,
+            make_vocab_size_divisible_by=config.make_vocab_size_divisible_by,
+            tensor_model_parallel_size=config.transformer.tensor_model_parallel_size,
+        )
         return Inkling2Model(
             config,
             vocab_size=vocab_size,
