@@ -809,14 +809,12 @@ def validate_args(args, defaults={}):
         validate_loop_count(inference_n_loops, "inference_n_loops")
         if not parse_hybrid_pattern(args.hybrid_layer_pattern).recurrent_layer_ranges:
             raise ValueError("--inference-n-loops requires ':' boundaries in --hybrid-layer-pattern")
-    if getattr(args, "independent_dp_loop_counts", False):
-        from megatron.training.recurrence import validate_independent_dp_loop_counts
-
-        if not parse_hybrid_pattern(args.hybrid_layer_pattern).recurrent_layer_ranges:
-            raise ValueError(
-                "--independent-dp-loop-counts requires ':' boundaries in --hybrid-layer-pattern"
-            )
-        validate_independent_dp_loop_counts(args)
+    if getattr(args, "resample_loops_per_microbatch", False) and not parse_hybrid_pattern(
+        args.hybrid_layer_pattern
+    ).recurrent_layer_ranges:
+        raise ValueError(
+            "--resample-loops-per-microbatch requires ':' boundaries in --hybrid-layer-pattern"
+        )
     if args.hybrid_layer_pattern and ":" in args.hybrid_layer_pattern:
         # Parse even without MTP or a loop policy so malformed boundaries fail during validation.
         parse_hybrid_pattern(args.hybrid_layer_pattern)
@@ -3554,10 +3552,9 @@ def _add_experimental_args(parser):
                        "sum to one. Defaults to one loop. Evaluation defaults to the largest "
                        "count; --inference-n-loops can override it. Independent of checkpoint "
                        "weights.")
-    group.add_argument("--independent-dp-loop-counts", action="store_true",
-                       help="Sample loop counts independently by data-parallel replica, while "
-                       "sharing the count across model-parallel ranks and accumulation "
-                       "microbatches. Requires EP=1 and compatible router settings.")
+    group.add_argument("--resample-loops-per-microbatch", action="store_true",
+                       help="Draw a loop count for each training microbatch instead of each "
+                       "optimizer step. All ranks still use the same count for that microbatch.")
     group.add_argument("--inference-n-loops", type=int, default=None,
                        help="Loop count for whenever the model is in eval mode (e.g., inference "
                        "and evaluation). Defaults to the largest training-distribution count from "

@@ -49,17 +49,18 @@ optimizer step reuse that depth, and every region on a rank uses it. Restarts
 and retries with the same step and policy reproduce the count without sampler
 state.
 
-`--independent-dp-loop-counts` allows different data-parallel replicas to draw
-different training depths. It adds the data-parallel rank to the seed input,
-using Python's stable string-seed hashing. Model-parallel peers within a replica
-still draw the same depth. Neither mode communicates the sampled depth or
-modifies global RNG state. Independent mode requires EP=1, matching dense and
-expert TP sizes, and no MoE `global_aux_loss`, since those collectives could
-otherwise span replicas executing different numbers of passes.
+Use `--resample-loops-per-microbatch` to draw a loop count for each training
+microbatch. The seed combines the optimizer step and the schedule's zero-based
+microbatch index. All model- and data-parallel ranks still use the same count
+for that microbatch. Draws can repeat the same count. Neither mode communicates
+the sampled count or changes global RNG state.
+
+The retired per-data-parallel-rank policy is preserved on the local branch
+`elastic-latent-recurrence-independent-dp` at `cffe0d0fe5`.
 
 `--inference-n-loops` sets the fixed depth that the caller forwards during
 evaluation. If omitted, the caller uses the largest training-distribution count.
-Evaluation never samples and is unaffected by independent DP sampling. To select
+Evaluation never samples and is unaffected by per-microbatch sampling. To select
 a fixed depth when calling Core directly, pass it on the forward:
 
 ```python
@@ -68,9 +69,8 @@ with torch.no_grad():
     logits = model(input_ids, position_ids, attention_mask, n_loops=2)
 ```
 
-Use the same depth on all model-parallel participants and throughout one
-replica's accumulation microbatches. Cached decoding remains unsupported as of
-yet.
+Use the same depth on all participating ranks for a microbatch. Cached decoding
+remains unsupported.
 
 ## State and gradients
 
@@ -120,7 +120,7 @@ setting for each run, or omit it to use the largest training loop count.
 ## Initial scope
 
 The implementation supports multiple recurrent regions of different lengths with
-one loop count per replica, eager execution, full backpropagation, and Megatron
+one loop count per microbatch, eager execution, full backpropagation, and Megatron
 DDP. Separate per-region loop counts or distributions (including pipe-delimited
 distribution syntax) are not exposed yet. Parsing stores physical ranges
 separately from layer configs, and execution uses indices rather than replicated
@@ -169,6 +169,6 @@ recurrent model across changing loop counts and sequence lengths to expose stale
 state. These checks cover FP32 and BF16, attention/MLP and GDN/MLP bodies, and
 multiple recurrent regions.
 
-Other single-/multi-region tests verify one shared count across accumulation
-microbatches and regions, with each body finishing its loops before the next
-starts.
+Other single-/multi-region tests verify shared depths across regions and, by
+default, across accumulation microbatches. Each body finishes its loops before
+the next starts.

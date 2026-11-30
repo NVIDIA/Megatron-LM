@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from megatron.core.models.hybrid.recurrence import validate_loop_count
-from megatron.core.process_groups_config import ProcessGroupCollection
 
 
 @dataclass(frozen=True)
@@ -54,32 +53,31 @@ class LoopDistribution:
             ) from error
         return cls(counts, probabilities)
 
-    def sample(self, training: bool, step: int | None = None, *, dp_rank: int | None = None) -> int:
-        """Choose a depth locally; only stochastic training uses a step or DP rank."""
+    def sample(
+        self, training: bool, step: int | None = None, *, microbatch: int | None = None
+    ) -> int:
+        """Sample a depth from the logical step and optional microbatch index."""
         if not training:
             return max(self.counts)
         if len(self.counts) == 1:
             return self.counts[0]
         if isinstance(step, bool) or not isinstance(step, int) or step < 0:
             raise ValueError("Stochastic hybrid recurrence requires a non-negative integer step")
-        # Python hashes the string seed reproducibly. Keep the original integer
-        # seed for shared sampling and separate the rank and step domains.
-        seed = step if dp_rank is None else f"hybrid-loop-depth:{step}:{dp_rank}"
+        if microbatch is not None and (
+            isinstance(microbatch, bool) or not isinstance(microbatch, int) or microbatch < 0
+        ):
+            raise ValueError(
+                "Stochastic hybrid recurrence requires a non-negative microbatch index"
+            )
+        # Python hashes string seeds reproducibly; preserve the default step-only stream.
+        seed = step if microbatch is None else f"hybrid-loop-microbatch:{step}:{microbatch}"
         return random.Random(seed).choices(self.counts, weights=self.probabilities, k=1)[0]
 
 
 def recurrence_forward_kwargs(
-    config,
-    *,
-    training: bool,
-    step: int | None = None,
-    pg_collection: ProcessGroupCollection | None = None,
+    config, *, training: bool, step: int | None = None, microbatch: int | None = None
 ) -> dict[str, int]:
-    """Translate the run's loop policy into an explicit forward-call depth.
-
-    The caller owns the policy, iteration and process groups. Every model-parallel
-    participant in a replica must pass that replica's same data-parallel rank.
-    """
+    """Select an explicit depth using the same logical step and microbatch on every rank."""
     if ":" not in (getattr(config, "hybrid_layer_pattern", None) or ""):
         return {}
     policy = LoopDistribution.from_string(getattr(config, "n_loops_distribution", None))
@@ -87,28 +85,19 @@ def recurrence_forward_kwargs(
     if not training and inference_count is not None:
         validate_loop_count(inference_count, "inference_n_loops")
         return {"n_loops": inference_count}
-    dp_rank = None
-    if training and len(policy.counts) > 1 and getattr(config, "independent_dp_loop_counts", False):
-        if pg_collection is None or getattr(pg_collection, "dp", None) is None:
-            raise ValueError("Independent loop counts require the model's data-parallel group")
-        validate_independent_dp_loop_counts(config, pg_collection)
-        dp_rank = pg_collection.dp.rank()
-    return {"n_loops": policy.sample(training, step, dp_rank=dp_rank)}
-
-
-def validate_independent_dp_loop_counts(
-    config, pg_collection: ProcessGroupCollection | None = None
-) -> None:
-    """Reject MoE collectives that could span replicas taking different depths."""
-    ep_group = getattr(pg_collection, "ep", None)
-    tp_size = getattr(config, "tensor_model_parallel_size", 1)
-    etp_size = getattr(config, "expert_tensor_parallel_size", None) or tp_size
     if (
-        getattr(config, "expert_model_parallel_size", 1) > 1
-        or (ep_group is not None and ep_group.size() > 1)
-        or etp_size != tp_size
+        training
+        and len(policy.counts) > 1
+        and getattr(config, "resample_loops_per_microbatch", False)
     ):
-        raise ValueError("Independent loop counts require EP=1 and matching expert/dense TP sizes")
-    load_balancing = getattr(config, "moe_router_load_balancing_type", ()) or ()
-    if "global_aux_loss" in load_balancing:
-        raise ValueError("Independent loop counts do not support MoE global_aux_loss")
+        if microbatch is None:
+            from megatron.core.pipeline_parallel.schedules import get_current_forward_microbatch
+
+            microbatch = get_current_forward_microbatch()
+        if microbatch is None:
+            raise ValueError(
+                "--resample-loops-per-microbatch requires a scheduled microbatch index"
+            )
+    else:
+        microbatch = None
+    return {"n_loops": policy.sample(training, step, microbatch=microbatch)}

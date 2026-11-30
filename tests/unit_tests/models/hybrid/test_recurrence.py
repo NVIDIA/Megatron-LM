@@ -147,6 +147,7 @@ def test_cli_policy_stays_with_training_caller(
             pattern,
             "--n-loops-distribution",
             distribution,
+            "--resample-loops-per-microbatch",
             "--hidden-size",
             "128",
             "--num-attention-heads",
@@ -166,6 +167,7 @@ def test_cli_policy_stays_with_training_caller(
     assert args.num_layers == len(pattern.replace(":", ""))
     model_config = hybrid_config_from_args(args)
     assert model_config.n_loops_distribution == distribution
+    assert model_config.resample_loops_per_microbatch
     assert model_config.inference_n_loops == inference_n_loops
     model_config.vocab_size = 32
     monkeypatch.setattr("megatron.training.models.hybrid.HybridModel", lambda **kwargs: kwargs)
@@ -269,60 +271,44 @@ def test_sampling_is_stateless_and_does_not_communicate(monkeypatch):
         random.setstate(python_state)
 
 
-@pytest.mark.parametrize("independent", [False, True])
-def test_loop_policy_shares_depth_within_each_dp_replica(monkeypatch, independent):
+@pytest.mark.parametrize("resample", [False, True])
+def test_loop_policy_replays_logical_microbatches_without_communication(monkeypatch, resample):
     config = SimpleNamespace(
         hybrid_layer_pattern=":*-:",
         n_loops_distribution="1:1,3:1",
-        independent_dp_loop_counts=independent,
+        resample_loops_per_microbatch=resample,
     )
 
     def forbidden(*args, **kwargs):
-        pytest.fail("Sampling must not communicate")
+        pytest.fail("Sampling must not use a rank or communicate")
 
     for name in ("broadcast", "all_reduce", "all_gather", "get_rank"):
         monkeypatch.setattr(torch.distributed, name, forbidden)
 
-    def trace(dp_rank):
-        pg_collection = SimpleNamespace(dp=SimpleNamespace(rank=lambda: dp_rank))
-        return [
-            recurrence_forward_kwargs(
-                config, training=True, step=step, pg_collection=pg_collection
-            )["n_loops"]
-            for step in range(32)
+    def depth(step, microbatch):
+        return recurrence_forward_kwargs(config, training=True, step=step, microbatch=microbatch)[
+            "n_loops"
         ]
 
-    replica_zero = trace(0)
-    replica_one = trace(1)
-    assert replica_zero == trace(0)  # TP peers and retries see the same replica ID.
-    assert replica_one == trace(1)
-    assert (replica_zero != replica_one) is independent
-    assert set(replica_zero) == set(replica_one) == {1, 3}
+    forward = tuple(depth(0, index) for index in range(4))
+    assert forward == ((1, 3, 3, 1) if resample else (3, 3, 3, 3))
+    assert tuple(depth(0, index) for index in reversed(range(4))) == forward[::-1]
+    assert depth(1, 0) == (3 if resample else 1)
     assert recurrence_forward_kwargs(config, training=False) == {"n_loops": 3}
 
 
-@pytest.mark.parametrize(
-    "overrides, error",
-    [
-        ({"expert_model_parallel_size": 2}, "EP=1"),
-        ({"expert_tensor_parallel_size": 2}, "matching expert/dense TP"),
-        ({"moe_router_load_balancing_type": ["aux_loss", "global_aux_loss"]}, "global_aux_loss"),
-    ],
-)
-def test_independent_loop_counts_reject_cross_replica_moe_collectives(overrides, error):
+def test_microbatch_sampling_requires_a_logical_index_only_for_stochastic_training():
     config = SimpleNamespace(
-        hybrid_layer_pattern=":E:",
+        hybrid_layer_pattern=":*-:",
         n_loops_distribution="1:1,3:1",
-        independent_dp_loop_counts=True,
-        **overrides,
+        resample_loops_per_microbatch=True,
     )
-    with pytest.raises(ValueError, match=error):
-        recurrence_forward_kwargs(
-            config,
-            training=True,
-            step=0,
-            pg_collection=SimpleNamespace(dp=SimpleNamespace(rank=lambda: 0)),
-        )
+    with pytest.raises(ValueError, match="requires a scheduled microbatch index"):
+        recurrence_forward_kwargs(config, training=True, step=0)
+    with pytest.raises(ValueError, match="non-negative microbatch index"):
+        recurrence_forward_kwargs(config, training=True, step=0, microbatch=-1)
+    config.n_loops_distribution = "3:1"
+    assert recurrence_forward_kwargs(config, training=True) == {"n_loops": 3}
 
 
 @pytest.mark.parametrize("step", [None, -1, True, 1.5, "1"])
@@ -343,12 +329,18 @@ def test_step_sampling_respects_distribution():
 
 
 @pytest.mark.parametrize("pattern", ["-*--", "-:*-:-", "-:*:-*:-"])
-def test_pretrain_supplies_depth_to_all_microbatches(monkeypatch, pattern):
+@pytest.mark.parametrize("resample", [False, True])
+def test_pretrain_supplies_depth_to_all_microbatches(monkeypatch, pattern, resample):
     import pretrain_hybrid
+    from megatron.core.pipeline_parallel import schedules
 
     train_state = TrainState(iteration=0)
     model = Mock(pg_collection=object(), vp_stage=None, training=True)
-    config = SimpleNamespace(hybrid_layer_pattern=pattern, n_loops_distribution="1:1,3:1")
+    config = SimpleNamespace(
+        hybrid_layer_pattern=pattern,
+        n_loops_distribution="1:1,3:1",
+        resample_loops_per_microbatch=resample,
+    )
     monkeypatch.setattr(pretrain_hybrid, "get_run_config", lambda: SimpleNamespace(model=config))
     monkeypatch.setattr(pretrain_hybrid, "get_train_state", lambda: train_state)
     monkeypatch.setattr(pretrain_hybrid, "get_timers", lambda: Mock())
@@ -360,12 +352,30 @@ def test_pretrain_supplies_depth_to_all_microbatches(monkeypatch, pattern):
     stimer = MagicMock()
     stimer.return_value = stimer
     monkeypatch.setattr(pretrain_hybrid, "stimer", stimer)
-    pretrain_hybrid.forward_step(None, model)
-    pretrain_hybrid.forward_step(None, model)
+    monkeypatch.setattr(schedules, "forward_step_calc_loss", lambda *args: (None, None))
+    monkeypatch.setattr(schedules, "set_te_cuda_graph_current_microbatch", lambda *args: None)
+
+    def forward(microbatch):
+        schedules.forward_step(
+            pretrain_hybrid.forward_step,
+            None,
+            model,
+            2,
+            None,
+            [],
+            SimpleNamespace(timers=None, enable_autocast=False),
+            1,
+            current_microbatch=microbatch,
+        )
+        assert schedules.get_current_forward_microbatch() is None
+
+    forward(0)
+    forward(1)
     train_state.iteration += 1
-    pretrain_hybrid.forward_step(None, model)
+    forward(0)
     if ":" in pattern:
-        assert [call.kwargs["n_loops"] for call in model.call_args_list] == [3, 3, 1]
+        expected = [1, 3, 3] if resample else [3, 3, 1]
+        assert [call.kwargs["n_loops"] for call in model.call_args_list] == expected
     else:
         assert all("n_loops" not in call.kwargs for call in model.call_args_list)
 

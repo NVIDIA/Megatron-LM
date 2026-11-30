@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import contextlib
+from contextvars import ContextVar
 from functools import partial
 from itertools import chain
 from typing import Callable, Dict, Iterator, List, Optional, Union
@@ -49,6 +50,13 @@ except ImportError:
 
 # Types
 Shape = Union[List[int], torch.Size]
+
+_FORWARD_MICROBATCH: ContextVar[int | None] = ContextVar("forward_microbatch", default=None)
+
+
+def get_current_forward_microbatch() -> int | None:
+    """Return the logical microbatch index inside the scheduled forward callback."""
+    return _FORWARD_MICROBATCH.get()
 
 
 def get_forward_backward_func(
@@ -524,12 +532,16 @@ def forward_step(
     else:
         context_manager = contextlib.nullcontext()
     with context_manager:
-        if checkpoint_activations_microbatch is None:
-            output_tensor, loss_func = forward_step_func(data_iterator, model)
-        else:
-            output_tensor, loss_func = forward_step_func(
-                data_iterator, model, checkpoint_activations_microbatch
-            )
+        token = _FORWARD_MICROBATCH.set(current_microbatch)
+        try:
+            if checkpoint_activations_microbatch is None:
+                output_tensor, loss_func = forward_step_func(data_iterator, model)
+            else:
+                output_tensor, loss_func = forward_step_func(
+                    data_iterator, model, checkpoint_activations_microbatch
+                )
+        finally:
+            _FORWARD_MICROBATCH.reset(token)
     output_tensor, num_tokens = forward_step_calc_loss(
         model,
         output_tensor,

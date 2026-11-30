@@ -372,7 +372,6 @@ def forward_step(data_iterator, model: HybridModel):
         get_run_config().model,
         training=model.training,
         step=train_state.iteration if train_state is not None else None,
-        pg_collection=pg_collection,
     )
 
     with stimer:

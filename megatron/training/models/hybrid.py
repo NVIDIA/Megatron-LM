@@ -62,8 +62,8 @@ class HybridModelConfig(ModelConfig):
     hybrid_layer_pattern: str | None = None
     n_loops_distribution: str | None = None
     """Caller-side loop-count policy for all colon-delimited recurrent decoder regions."""
-    independent_dp_loop_counts: bool = False
-    """Allow the training caller to sample independently across data-parallel replicas."""
+    resample_loops_per_microbatch: bool = False
+    """Draw a loop count per training microbatch rather than per optimizer step."""
     inference_n_loops: int | None = None
     """Loop count for inference and evaluation. None uses the largest training loop count."""
     seq_length: int = 8192
