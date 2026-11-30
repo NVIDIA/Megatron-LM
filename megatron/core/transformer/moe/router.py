@@ -1457,7 +1457,8 @@ class TopKRouter(Router):
                 elif padding_mask is not None:
                     observed_logits = observed_logits[~padding_mask]
                 tp_shard_dim = 0 if self.config.sequence_parallel else None
-                batch_dim = 0 if observed_logits.dim() == 2 else 1
+                # The observed rows are flat when token weights or a padding mask selected them.
+                batch_dim = 0 if token_weights is not None or padding_mask is not None else 1
                 if observe_logits:
                     observe_tensor(
                         self,
