@@ -32,6 +32,7 @@ from megatron.core.shared_prefix import (
     capturing_cuda_graph,
     check_shared_prefix_rows,
     get_shared_prefix_plan,
+    held_dropout,
 )
 from megatron.core.ssm.mamba_context_parallel import (
     _all_to_all_cp2hp,
@@ -1932,6 +1933,13 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 ),
                 (self.attention_type != "self", "cross attention"),
                 (config.attention_dropout > 0, "attention dropout"),
+                # The core attention module draws with the dropout it holds. A layer spec can
+                # pass one that the config does not show.
+                (
+                    config.attention_dropout <= 0
+                    and held_dropout(self.core_attention, "attention_dropout") > 0,
+                    "attention dropout of the core attention module",
+                ),
                 (config.window_size is not None, "sliding-window attention"),
                 (
                     config.fp8_dot_product_attention or config.fp8_multi_head_attention,

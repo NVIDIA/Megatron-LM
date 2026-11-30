@@ -3,6 +3,7 @@
 """The plan of a shared-prefix packed batch, derived from the ``seq_prefix`` fields of
 ``PackedSeqParams``. What a producer sets is stated in docs/developer/shared_prefix.md."""
 
+import numbers
 from dataclasses import dataclass
 
 import torch
@@ -44,6 +45,16 @@ def capturing_cuda_graph() -> bool:
         # A capture of the whole iteration sets neither flag.
         or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
     )
+
+
+def held_dropout(module: object, name: str) -> float:
+    """The dropout probability `module` holds under `name`: a real number, a NumPy scalar
+    included, or the `p` of a torch.nn.Dropout. A layer spec can pass a module a probability
+    that the config does not show. A module without the attribute, or with another kind of
+    value, counts as 0."""
+    value = getattr(module, name, 0.0)
+    value = getattr(value, "p", value)
+    return float(value) if isinstance(value, numbers.Real) else 0.0
 
 
 def check_hidden_dropout(packed_seq_params: PackedSeqParams | None, stack: torch.nn.Module) -> None:

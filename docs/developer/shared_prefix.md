@@ -118,6 +118,7 @@ does not fit raises `ValueError`.
 | Whole model | A halo below the MTP depth plus one. Hidden dropout in the model config or in a layer of the stack. MTP hidden-state mixing (`mtp_hsm`). `batch_invariant_mode`. A CUDA graph capture or warm-up pass that holds a shared-prefix pack. An inference context. An MTP loss with gradients and without `loss_mask`. |
 | MoE router | Every shared-prefix batch. |
 | Consumers that do not handle the fields | `GatedDeltaNet`, `GatedDeltaNet2` and `KimiDeltaAttention`. Multi-latent attention and `AbsorbedMLASelfAttention`. `DSAttention` and the packed DSv4 and CSA attention. A custom hybrid layer that does not set `supports_shared_prefix`. A transformer layer under Transformer Engine CUDA graphs, at every replay. An MoE layer with partial CUDA graphs (`moe_router`, `moe_preprocess`). The LLaVA truncation of a pack. |
+| Dropout that a module holds | Attention dropout that a layer spec passes to the core attention module while the config has none. Hidden dropout set on a layer of the MTP block. Hidden dropout set on a layer of the model, at the entry of the schedule plan (`GPTModel.build_schedule_plan`). No test runs a shared-prefix pack through a schedule plan. |
 
 ## Limits
 

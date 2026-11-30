@@ -26,7 +26,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.shared_prefix import get_shared_prefix_plan
+from megatron.core.shared_prefix import get_shared_prefix_plan, held_dropout
 from megatron.core.transformer.attention import (
     Attention,
     CrossAttention,
@@ -34,6 +34,7 @@ from megatron.core.transformer.attention import (
     SelfAttention,
 )
 from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.shared_prefix.shared_prefix_test_utils import (
     NO_MAMBA_GRADS_TOLERANCE,
@@ -415,4 +416,42 @@ def test_model_refuses(model_name, batch_name, overrides, change, error, message
         for name, value in change.items():
             setattr(shared_pack, name, value)
         with pytest.raises(error, match=message):
+            run_pack(handle, shared_pack, backward=False)
+
+
+def _core_attention_dropout(layer_spec, mtp_layer_spec):
+    attention = layer_spec.submodules.self_attention.submodules
+    attention.core_attention = ModuleSpec(
+        module=attention.core_attention, params=dict(attention_dropout=0.1)
+    )
+
+
+def _mtp_layer_dropout(layer_spec, mtp_layer_spec):
+    mtp_layer_spec.params = dict(hidden_dropout=0.1)
+
+
+@requires_gathered_call
+@pytest.mark.parametrize(
+    "edit_specs, holder, name, message",
+    [
+        (
+            _core_attention_dropout,
+            "decoder.layers.0.self_attention.core_attention",
+            "attention_dropout",
+            "attention dropout of the core attention module",
+        ),
+        (_mtp_layer_dropout, "mtp.layers.0.mtp_model_layer", "hidden_dropout", "hidden dropout"),
+    ],
+    ids=["core_attention", "mtp_layer"],
+)
+def test_model_refuses_dropout_of_a_spec(edit_specs, holder, name, message):
+    """A layer spec can pass a dropout to its module while the config says zero: to the core
+    attention of the decoder, and to the MTP layers, which are outside the decoder stack."""
+    with model_parallel():
+        handle = build_model("gpt_mtp2", edit_specs=edit_specs)
+        config = handle.model.config
+        assert config.attention_dropout == 0 and config.hidden_dropout == 0
+        assert held_dropout(handle.model.get_submodule(holder), name) == 0.1
+        _, _, shared_pack = build_batch("two_prompts", handle.vocab_size, handle.halo)
+        with pytest.raises(NotImplementedError, match=message):
             run_pack(handle, shared_pack, backward=False)

@@ -34,7 +34,7 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
-from megatron.core.shared_prefix import capturing_cuda_graph
+from megatron.core.shared_prefix import capturing_cuda_graph, check_hidden_dropout
 from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.tensor_parallel import (
     gather_from_sequence_parallel_region,
@@ -2966,6 +2966,9 @@ class MultiTokenPredictionBlock(MegatronModule):
         Returns:
             (Tensor): The mtp loss tensor of shape [b, s].
         """
+        # The MTP layers of a GPTModel are outside its decoder stack, and the spec of one can
+        # pass a hidden dropout of its own.
+        check_hidden_dropout(packed_seq_params, self)
         cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
         # get hidden states from previous mtp stages
         offset = get_mtp_layer_offset(self.config, self.vp_stage, pp_rank=self.pp_rank)

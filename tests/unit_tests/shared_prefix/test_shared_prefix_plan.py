@@ -10,6 +10,7 @@ import dataclasses
 import pickle
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -27,6 +28,7 @@ from megatron.core.transformer import cuda_graphs
 from megatron.core.transformer.attention import Attention
 from megatron.core.transformer.enums import AttnMaskType, CudaGraphModule
 from megatron.core.transformer.multi_token_prediction import (
+    MultiTokenPredictionBlock,
     check_shared_prefix_mtp,
     process_mtp_loss,
 )
@@ -369,6 +371,12 @@ def test_model_entry_refuses(entry, config, arguments, message):
         entry(model, None, None, None, packed_seq_params=_pack(), **arguments)
 
 
+def _core_attention(attention_dropout) -> SimpleNamespace:
+    """A core attention module that holds a dropout of its own: Transformer Engine stores a
+    number, DotProductAttention a torch.nn.Dropout."""
+    return SimpleNamespace(supports_shared_prefix=True, attention_dropout=attention_dropout)
+
+
 def _attention(**changes) -> SimpleNamespace:
     """What _check_shared_prefix_call reads of an attention layer that passes it."""
     config = dict(
@@ -422,6 +430,33 @@ def _attention(**changes) -> SimpleNamespace:
         ({}, dict(extra_kwargs=dict(x=None)), NotImplementedError, "extra inputs"),
         ({}, dict(attention_mask=torch.ones(1)), ValueError, "no attention mask or bias"),
         ({}, dict(attn_mask_type=AttnMaskType.no_mask), ValueError, "attention is causal"),
+        # The spec of the core attention module passed a dropout; the config says zero. The
+        # module holds it as a number, as a NumPy scalar or as a torch.nn.Dropout.
+        (
+            dict(core_attention=_core_attention(0.1)),
+            {},
+            NotImplementedError,
+            "attention dropout of the core attention module",
+        ),
+        (
+            dict(core_attention=_core_attention(np.float32(0.1))),
+            {},
+            NotImplementedError,
+            "attention dropout of the core attention module",
+        ),
+        (
+            dict(core_attention=_core_attention(torch.nn.Dropout(0.1))),
+            {},
+            NotImplementedError,
+            "attention dropout of the core attention module",
+        ),
+        # The config has a dropout and the spec passed zero: still refused.
+        (
+            dict(attention_dropout=0.1, core_attention=_core_attention(0.0)),
+            {},
+            NotImplementedError,
+            "attention dropout",
+        ),
     ],
 )
 def test_attention_check_refuses(monkeypatch, layer, call, error, message):
@@ -442,6 +477,8 @@ def test_attention_check_refuses(monkeypatch, layer, call, error, message):
 
     # The stand-in passes, also at context-parallel size 2.
     check({}, dict(cp_size=2))
+    # So does a core attention module that holds no number under the name.
+    check(dict(core_attention=_core_attention(None)), {})
     with pytest.raises(error, match=message):
         check(layer, call)
 
@@ -476,13 +513,26 @@ def test_row_check_names_its_consumer():
         check_shared_prefix_rows(plan, 18, consumer="the mixer")
 
 
-@pytest.mark.parametrize("stack_type", [TransformerBlock, HybridStack])
-def test_stack_refuses_hidden_dropout_of_a_layer(stack_type):
+@pytest.mark.parametrize(
+    "entry, arguments",
+    [
+        (TransformerBlock.forward, (None, None)),
+        (HybridStack.forward, (None, None)),
+        # The MTP layers of a GPTModel are outside its decoder stack.
+        (MultiTokenPredictionBlock.forward, (None, None, None, None)),
+        # The schedule plan runs the layers of the model without the forward of their stacks.
+        (GPTModel.build_schedule_plan, (None, None, None)),
+    ],
+    ids=["TransformerBlock", "HybridStack", "MultiTokenPredictionBlock", "schedule_plan"],
+)
+def test_stack_refuses_hidden_dropout_of_a_layer(entry, arguments):
     """A layer can have a dropout of its own, which the model check does not see."""
     stack = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
     stack[1].hidden_dropout = 0.1
+    # The entry of the schedule plan runs the model check on the config first.
+    stack.config = _model_config()
     with pytest.raises(NotImplementedError, match="hidden dropout"):
-        stack_type.forward(stack, None, None, packed_seq_params=_pack())
+        entry(stack, *arguments, packed_seq_params=_pack())
 
 
 def test_moe_partial_cuda_graphs_refuse():
