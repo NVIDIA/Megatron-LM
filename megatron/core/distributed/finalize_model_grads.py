@@ -727,10 +727,14 @@ def finalize_model_grads(
     # Fence the current stream against all GTP backward grad work before the DP gradient sync.
     if config.gtp_weight_remat_size > 1 or config.expert_gtp_weight_remat_size > 1:
         from megatron.core.tensor_parallel.gtp_api import (
+            check_gtp_wgrads_finite,
             wait_for_gtp_grad_reduction_on_current_stream,
         )
 
         wait_for_gtp_grad_reduction_on_current_stream()
+        # After the fence has joined every GTP stream, including CUDA-graph runner replay
+        # streams, so graphed layers' records are visible; before the DP collective below.
+        check_gtp_wgrads_finite(model)
 
     # All-reduce / reduce-scatter across DP replicas.
     if config.timers is not None:
