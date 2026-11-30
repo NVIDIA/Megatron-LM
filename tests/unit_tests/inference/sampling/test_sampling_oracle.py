@@ -6,31 +6,50 @@ import pytest
 import torch
 
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
+from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.inference.sampling.flashinfer_sampling import FlashInferSampling
 from megatron.core.inference.sampling.torch_sampling import TorchSampling
+from megatron.core.inference.sampling_params import SamplingParams
 from tests.unit_tests.inference.sampling.sampling_reference import (
     reference_log_probs,
     reference_probs,
 )
 
+_SAMPLING_COLUMNS = ("temperature", "top_k", "top_p", "is_greedy")
+
+
+def _sampling_row(temperature, top_k, top_p):
+    """The sampling metadata a dynamic context tracks for a request with these parameters.
+
+    A greedy request (temperature 0 or top_k=1) carries the greedy flag and neutral filters.
+    """
+    params = SamplingParams(temperature=temperature, top_k=top_k, top_p=top_p)
+    params.termination_id = 0
+    request = DynamicInferenceRequest(
+        request_id=0, prompt="", prompt_tokens=torch.tensor([1]), sampling_params=params
+    )
+    names = [name for name, _ in request.get_metadata_types()]
+    return dict(zip(names, request.tracked_metadata))
+
 
 def _make_context(parameters):
-    temperature = torch.tensor([row[0] for row in parameters], dtype=torch.float32)
-    top_k = torch.tensor([row[1] for row in parameters], dtype=torch.int32)
-    top_p = torch.tensor([row[2] for row in parameters], dtype=torch.float32)
+    """Stand-in dynamic context for (temperature, top_k, top_p) rows: the sampling metadata the
+    real context tracks for them, its GPU view, and the real filter flags."""
+    dtypes = dict(DynamicInferenceRequest.get_metadata_types())
+    rows = {row: _sampling_row(*row) for row in set(parameters)}
+    metadata = {
+        name: torch.tensor([rows[row][name] for row in parameters], dtype=dtypes[name])
+        for name in _SAMPLING_COLUMNS
+    }
+    gpu_view = {name: value.cuda() for name, value in metadata.items()}
+    gpu_view["is_greedy"] = gpu_view["is_greedy"].to(torch.int32)
+    metadata["seed"] = torch.full((len(parameters),), -1, dtype=torch.int64)
     context = SimpleNamespace(
         total_request_count=len(parameters),
         paused_request_count=0,
         config=SimpleNamespace(num_speculative_tokens=0),
-        active_request_metadata={
-            "temperature": temperature,
-            "top_k": top_k,
-            "top_p": top_p,
-            "seed": torch.full((len(parameters),), -1, dtype=torch.int64),
-        },
-        gpu_view=SimpleNamespace(
-            temperature=temperature.cuda(), top_k=top_k.cuda(), top_p=top_p.cuda()
-        ),
+        active_request_metadata=metadata,
+        gpu_view=SimpleNamespace(**gpu_view),
     )
     context.active_sampling_filter_flags = lambda count=None: (
         DynamicInferenceContext.active_sampling_filter_flags(context, count)

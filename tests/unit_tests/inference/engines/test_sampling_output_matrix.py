@@ -270,7 +270,9 @@ class TestSamplingOutputMatrix(RequestLifecyclePairwiseBase):
         ]
         expected_survivor_metadata = {
             "temperature": (1.0, 1.0),
-            "top_k": (1, 2),
+            # Request 0 is greedy (top_k=1): SamplingParams sets is_greedy and drops its top-k.
+            "top_k": (0, 2),
+            "is_greedy": (True, False),
             # SamplingParams canonicalizes the disabled public value 1.0 to 0.0.
             "top_p": (0.0, 0.0),
             "termination_id": (-1, -1),
