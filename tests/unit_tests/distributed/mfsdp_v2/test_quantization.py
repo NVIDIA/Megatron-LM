@@ -39,9 +39,8 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.quantized_dbu
 )
 
 
-def build_mesh(distributed_setup, inner_dp_size=None):
+def build_mesh(device_type, world_size, inner_dp_size=None):
     """Build a 1-D DP mesh when inner_dp_size is None, otherwise a named 2-D mesh."""
-    world_size = distributed_setup.world_size
     mesh_shape = (world_size,)
     mesh_dim_names = None
     if inner_dp_size is not None:
@@ -51,9 +50,7 @@ def build_mesh(distributed_setup, inner_dp_size=None):
             )
         mesh_shape = (world_size // inner_dp_size, inner_dp_size)
         mesh_dim_names = ("dp_outer", "dp_inner")
-    return init_device_mesh(
-        distributed_setup.device.type, mesh_shape, mesh_dim_names=mesh_dim_names
-    )
+    return init_device_mesh(device_type, mesh_shape, mesh_dim_names=mesh_dim_names)
 
 
 def _make_mlp(device):
@@ -220,7 +217,7 @@ def test_mxfp8_mlp_training_matches_reference(
     world_size = distributed_setup.world_size
     if world_size < 2:
         pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
-    mesh = build_mesh(distributed_setup, inner_dp_size)
+    mesh = build_mesh(distributed_setup.device.type, world_size, inner_dp_size)
     device = distributed_setup.device
     recipe = MXFP8BlockScaling()
     with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
