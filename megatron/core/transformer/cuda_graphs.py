@@ -268,8 +268,9 @@ def no_gc_during_capture(freeze: bool = False):
     captures always did: that makes them faster before PyTorch 2.9, but it also keeps the
     collection PyTorch 2.8 runs before a capture from freeing unreachable tensors left by warmup.
     gc.unfreeze() thaws every frozen object, so a guard inside one that froze the heap leaves the
-    freeze to it. A freeze from other code cannot be told apart: since Python 3.12, immortal
-    objects share the frozen generation, so gc.get_freeze_count() is never zero. Set
+    freeze to it. A freeze from other code is not detected: on Python 3.12, which Megatron still
+    supports, collections move immortal objects into the frozen generation, so gc.get_freeze_count()
+    is nonzero even when nothing was frozen (from 3.13 it is zero then). Set
     CUDA_GRAPH_CAPTURE_FREEZE_GC=0 to keep such a freeze through captures before PyTorch 2.9.
     """
     global _CAPTURE_FROZE_HEAP
