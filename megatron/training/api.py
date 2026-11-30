@@ -27,6 +27,8 @@ def pretrain(
     model providers use ``megatron.training.training.pretrain`` directly.
     Config-only checkpoint save/resume currently supports ``torch_dist``;
     legacy CLI MoE upcycling is not supported by this entrypoint.
+    Online/offline distillation requires a custom forward step; the built-in
+    LLM and VLM steps support ordinary language-model loss only.
 
     Args:
         config: Native MLM configuration, finalized by framework startup.
@@ -42,6 +44,18 @@ def pretrain(
         raise ValueError("Config-driven pretraining requires config.data.dataset")
     if config.checkpoint.ckpt_format != "torch_dist":
         raise ValueError("Config-only pretraining currently supports torch_dist checkpoints")
+    if config.distillation is not None or config.offline_distillation is not None:
+        from megatron.training.forward_steps.llm_step import forward_step as llm_step
+        from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
+
+        step = forward_step_func
+        while isinstance(step, partial):
+            step = step.func
+        if step is llm_step or step is vlm_step:
+            raise ValueError(
+                "The built-in LLM/VLM forward steps do not support online or offline "
+                "distillation. Supply a custom distillation-aware forward step."
+            )
     config.validate()
     set_run_config(config)
     provider = partial(build_gpt_datasets, data_config=config.data)
