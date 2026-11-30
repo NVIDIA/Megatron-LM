@@ -1388,6 +1388,19 @@ class PagedStashRunner:
         """Record rank-consistent TE capture completion and its runtime schedule size."""
         self._te_graph_capture_finished = True
         self._te_graph_runtime_num_microbatches = num_microbatches
+        # The capture ran the MoE layers on sample inputs, and their dispatch can exceed the
+        # budget (identical sample tokens all pick the same experts). That is not an overflow of
+        # a training step: left in place, it would end the job at the first graphed step.
+        self._clear_overflow_accounting()
+
+    def _clear_overflow_accounting(self) -> None:
+        """Clear the over-budget and paged-stash overflow state accumulated so far."""
+        for mlp in self.moe_layers:
+            mlp.token_dispatcher.reset_over_budget()
+        if self.stash_manager.overflow is not None:
+            self.stash_manager.overflow.zero_()
+        if self.stash_manager.host_spill is not None:
+            self.stash_manager.host_spill.zero_()
 
     def set_te_graph_recapture(self, reset, capture) -> None:
         """Give the runner the two callables capacity overflow recovery needs.

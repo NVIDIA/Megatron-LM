@@ -620,3 +620,22 @@ def test_overflow_recovery_without_a_limit(monkeypatch):
         step()
     assert runner._overflow_recoveries == 12
     assert config.moe_expert_rank_capacity_factor == 1.5
+
+
+def test_te_graph_capture_does_not_leave_an_overflow_behind():
+    """The capture runs the MoE layers on sample inputs; what that leaves in the overflow
+    accounting must not be read as an overflow of the first graphed training step."""
+    dispatcher = SimpleNamespace(reset_over_budget=Mock())
+    runner = PagedStashRunner.__new__(PagedStashRunner)
+    runner.moe_layers = [SimpleNamespace(token_dispatcher=dispatcher)]
+    runner.stash_manager = SimpleNamespace(
+        overflow=torch.ones(1, dtype=torch.int32), host_spill=torch.ones(1, dtype=torch.int32)
+    )
+
+    runner.mark_te_graph_captured(num_microbatches=4)
+
+    dispatcher.reset_over_budget.assert_called_once_with()
+    assert runner.stash_manager.overflow.item() == 0
+    assert runner.stash_manager.host_spill.item() == 0
+    assert runner._te_graph_capture_finished
+    assert runner._te_graph_runtime_num_microbatches == 4

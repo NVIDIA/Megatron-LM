@@ -256,6 +256,8 @@ def test_te_whole_moe_graph_overflow_fails_instead_of_dynamic_fallback(cuda_grap
     )
     runner._te_graph_capture_finished = False
     runner._te_graph_reset = None
+    runner.moe_layers = []
+    runner.stash_manager = SimpleNamespace(overflow=None, host_spill=None)
 
     # Warmup runs eagerly, so overflow can still use the dynamic fallback.
     runner._raise_if_te_whole_moe_graph_overflow(
@@ -295,6 +297,8 @@ def test_te_whole_moe_paged_stash_requires_fixed_runtime_microbatch_count(cuda_g
     )
     runner._te_graph_runtime_num_microbatches = None
     runner._te_graph_capture_finished = False
+    runner.moe_layers = []
+    runner.stash_manager = SimpleNamespace(overflow=None, host_spill=None)
 
     runner._validate_te_whole_moe_graph_runtime(training=True, num_microbatches=2)
     assert runner._te_graph_runtime_num_microbatches is None
