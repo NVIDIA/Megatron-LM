@@ -294,19 +294,16 @@ class FsdpMuon(Muon):
     def _compute_momentum_inputs(
         self, fsdp_group: FsdpParameterGroup, tensor_to_optimizer_group_index: dict[int, int]
     ) -> DBuffer:
-        """Apply local weight decay, update momentum, and build inputs for orthogonalization.
-
-        Tensors sharing an optimizer group are updated together with foreach kernels, a few
-        launches per group instead of a few per tensor.
-        """
+        """Apply local weight decay, update momentum, and build inputs for orthogonalization."""
         buffer: DBuffer = fsdp_group.main_weight
         momentum_inputs: DBuffer = DBuffer(
             buffer.mesh, buffer.placements, buffer.layout, buffer.dtype, buffer.device
         )
-        by_optimizer_group: dict[int, list[int]] = {}
+        # Batch tensors by optimizer group to reduce GPU kernel-launch overhead.
+        tensor_indices_by_optimizer_group: dict[int, list[int]] = {}
         for i, group_index in tensor_to_optimizer_group_index.items():
-            by_optimizer_group.setdefault(group_index, []).append(i)
-        for group_index, indices in by_optimizer_group.items():
+            tensor_indices_by_optimizer_group.setdefault(group_index, []).append(i)
+        for group_index, indices in tensor_indices_by_optimizer_group.items():
             group: dict[str, Any] = self.param_groups[group_index]
             weights: list[torch.Tensor] = []
             momenta: list[torch.Tensor] = []
