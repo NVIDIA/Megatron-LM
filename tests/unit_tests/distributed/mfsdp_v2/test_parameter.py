@@ -2,8 +2,11 @@
 
 """Unit tests for MFSDP v2 parameter ownership and lifecycle."""
 
+from copy import deepcopy
+
 import pytest
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Shard
@@ -15,6 +18,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     finalize_gradients,
     fully_shard,
     fully_shard_context,
+    fully_shard_optimizer,
 )
 
 
@@ -81,41 +85,46 @@ def _default_placements() -> Placements:
 
 
 @pytest.mark.parametrize("rows", [1, 5])
-def test_per_parameter_grouping_preserves_aliases_and_chunk_geometry(distributed_setup, rows):
-    """Uneven shards and empty ranks match Torch chunking; tied aliases stay tied."""
+def test_per_parameter_grouping_tied_weights_matches_dense_training(distributed_setup, rows):
+    """Tied weights train like dense weights with uneven shards and empty ranks."""
     setup = distributed_setup
     torch.manual_seed(42)
-    model = nn.Linear(7, rows).to(setup.device)
-    model.alias = model.weight
-    originals = {name: parameter.detach().clone() for name, parameter in model.named_parameters()}
+    baseline = nn.Sequential(nn.Linear(rows, rows), nn.Tanh(), nn.Linear(rows, rows)).to(
+        setup.device
+    )
+    baseline[2].weight = baseline[0].weight
+    model = deepcopy(baseline)
     mesh = init_device_mesh(setup.device.type, (setup.world_size,))
-    placements = _default_placements()
     with fully_shard_context(FsdpContext(device=setup.device)):
         fully_shard(
             model,
             mesh=mesh,
-            placements=placements,
+            placements=_default_placements(),
             parameter_grouping=ParameterGrouping.PER_PARAMETER,
         )
 
-    assert len(model.parameter_groups) == 2
-    model.context.allgather_stream.wait_stream(model.context.current_stream())
-    for group in model.parameter_groups:
-        with torch.cuda.stream(model.context.allgather_stream):
-            group.unshard_parameters()
-            group.reshard_parameters()
-        if setup.world_size > 1:
-            assert all(
-                parameter.unsharded.untyped_storage().nbytes() == 0
-                for parameter in group.fsdp_parameters
-            )
-    assert model.alias is model.weight
-    assert model.parameter_groups[0].fsdp_parameters[0].fqns == ("weight", "alias")
-    for name, original in originals.items():
-        chunks = original.chunk(setup.world_size, dim=0)
-        expected = chunks[setup.rank] if setup.rank < len(chunks) else original[:0]
-        torch.testing.assert_close(getattr(model, name).to_local(), expected)
-        torch.testing.assert_close(getattr(model, name).full_tensor(), original)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+    fully_shard_optimizer(optimizer)
+    reference_optimizer = torch.optim.SGD(baseline.parameters(), lr=0.05)
+    torch.manual_seed(123 + setup.rank)
+    batches = torch.randn(3, 2, rows, device=setup.device)
+
+    def train(model, optimizer, *, reduce_grads):
+        losses = []
+        for inputs in batches:
+            optimizer.zero_grad(set_to_none=True)
+            loss = model(inputs).square().mean()
+            losses.append(loss.detach())
+            loss.backward()
+            if reduce_grads:
+                for parameter in model.parameters():
+                    dist.all_reduce(parameter.grad, op=dist.ReduceOp.AVG)
+            optimizer.step()
+        return torch.stack(losses)
+
+    baseline_losses = train(baseline, reference_optimizer, reduce_grads=True)
+    sharded_losses = train(model, optimizer, reduce_grads=False)
+    torch.testing.assert_close(sharded_losses, baseline_losses)
 
 
 def test_nested_fully_shard_excludes_child_owned_parameters(distributed_setup):

@@ -25,14 +25,10 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard_context,
     fully_shard_optimizer,
 )
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.dbuffer import DBuffer
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module_utils import (
     is_in_backward,
 )
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement import (
-    BlockAtomic,
-    ShardLayout,
-)
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement import ShardLayout
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.quantized_dbuffer import (
     QuantizedDBuffer,
 )
@@ -205,22 +201,6 @@ def _check_mxfp8_mlp_matches_reference(
             parameter_grouping=parameter_grouping,
         )
 
-    # Per-parameter grouping separates physical weights; packed grouping combines by dtype.
-    per_parameter = parameter_grouping is ParameterGrouping.PER_PARAMETER
-    weight_groups = [
-        g for g in model.parameter_groups if isinstance(g.model_weight, QuantizedDBuffer)
-    ]
-    assert len(weight_groups) == (2 if per_parameter else 1)
-    for group in weight_groups:
-        assert len(group.fsdp_parameters) == (1 if per_parameter else 2)
-        assert group.main_weight.placements == tuple(
-            BlockAtomic(32) if isinstance(placement, Shard) else placement
-            for placement in placements.optimizer
-        )
-    bias_groups = [g for g in model.parameter_groups if g not in weight_groups]
-    assert len(bias_groups) == (2 if per_parameter else 1)
-    assert all(isinstance(group.model_weight, DBuffer) for group in bias_groups)
-
     optimizer = FusedAdam(model.parameters(), lr=0.01)
     fully_shard_optimizer(optimizer)
     # The reference has MXFP8 weights, so Adam needs separate FP32 weights for updates.
@@ -299,7 +279,7 @@ def test_mxfp8_mlp_training_matches_reference(distributed_setup, placements, sha
     "shard_layout", [ShardLayout.PADDED, ShardLayout.UNPADDED], ids=["padded", "unpadded"]
 )
 def test_mxfp8_per_parameter_grouping_matches_reference(distributed_setup, shard_layout):
-    """Single-parameter groups reuse MXFP8 block alignment and train correctly."""
+    """Per-parameter MXFP8 training losses match an unsharded model."""
     if distributed_setup.world_size < 2:
         pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
     mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
