@@ -48,6 +48,7 @@ from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.ops.virtual_expert_triton import VirtualExpertPlannerWorkspace
 from megatron.core.transformer.moe.router import InferenceTopKRouter, TopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
+from megatron.core.transformer.moe.shared_experts import FusedSharedExpertMLP
 from megatron.core.transformer.moe.token_dispatcher import (
     _NCCLEPManager,
     _VirtualExpertHybridEPManager,
@@ -1607,6 +1608,89 @@ class TestMoEModules:
                     ), f"TEGroupedMLP[offload, op_fuser={op_fuser}] replay {i}: {name} differs"
         finally:
             PipelineOffloadManager.reset_instance()
+
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.skipif(not HAVE_TE, reason="the fused shared expert needs Transformer Engine")
+    @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
+    def test_fused_shared_expert_replays(self, monkeypatch, fused):
+        """Replay FusedSharedExpertMLP's grouped TE ops on either route TE's op fuser takes.
+
+        Unfused, TE runs GroupedLinear, the scaled GLU (with one unit scale per row) and
+        GroupedLinear in turn; fused, its fused grouped MLP, which ignores the scales. Output,
+        input gradient and weight gradients must replay bit-exactly, and the route must be the
+        one asked for. The ops run only under an MXFP8 or NVFP4 recipe, so on Blackwell.
+        """
+        from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+        from transformer_engine.pytorch.ops.fused.grouped_mlp import GroupedMLP_CuTeGEMMGLU
+
+        from megatron.core.extensions.transformer_engine import (
+            TEColumnParallelLinear,
+            TERowParallelLinear,
+        )
+        from megatron.core.transformer.mlp import MLPSubmodules
+
+        available, reason = FP8GlobalStateManager.is_mxfp8_available()
+        if not available:
+            pytest.skip(reason)
+        if fused and not GroupedMLP_CuTeGEMMGLU.is_supported():
+            pytest.skip(
+                "TE's fused grouped MLP is not available: TE registers it at import, when "
+                "NVTE_CUTEDSL_FUSED_GROUPED_MLP=1 is set"
+            )
+        if not fused:
+            # TE's op fuser then runs GroupedLinear, the scaled GLU and GroupedLinear in turn.
+            monkeypatch.setattr(
+                GroupedMLP_CuTeGEMMGLU, "is_supported", classmethod(lambda cls: False)
+            )
+        self._init()
+        seeded()
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=128,
+            num_attention_heads=4,
+            num_moe_experts=4,
+            moe_router_topk=2,
+            moe_shared_expert_intermediate_size=256,
+            activation_func=F.silu,
+            gated_linear_unit=True,
+            bias_activation_fusion=False,
+            add_bias_linear=False,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            fp8="e4m3",
+            fp8_recipe="mxfp8",
+            use_grouped_gemm_for_shared_expert=True,
+            moe_shared_expert_glu_interleave_size=32,
+        )
+        submodules = MLPSubmodules(
+            linear_fc1=TEColumnParallelLinear, linear_fc2=TERowParallelLinear
+        )
+        with get_fp8_context(config, is_init=True):
+            shared_expert = FusedSharedExpertMLP(
+                config,
+                submodules,
+                gate=False,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            ).cuda()
+        # 256 tokens, the fused ops' alignment.
+        hidden_states = (
+            torch.randn(256, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16) * 4
+        ).requires_grad_()
+        assert_module_replays_bit_exact(
+            _InQuantizationContext(shared_expert, config),
+            (hidden_states,),
+            grad_output=torch.randn_like(hidden_states),
+            replays=3,
+            contention=True,
+            what=f"FusedSharedExpertMLP[{'fused' if fused else 'unfused'}]",
+        )
+        (sequential,) = shared_expert._fused_grouped_swiglu_ops
+        ran_fused = any(
+            isinstance(op, GroupedMLP_CuTeGEMMGLU)
+            for fuser in sequential._module_groups
+            for op, _ in fuser._forward_ops
+        )
+        assert ran_fused is fused
 
     @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
