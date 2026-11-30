@@ -772,9 +772,31 @@ jobs:
           export SKIP_DOCS=false
           bash tools/autoformat.sh
 
-  cicd-wait-in-queue:
+  # `/ci <sha>` gate, independent of the `test` queue below.
+  # Skipped: pre-flight or linting did not succeed, or the queue's skip set
+  #   (CI workload, deployment, merge group, docs-only).
+  # Waits: any run on `pull-request/*` (push or `workflow_dispatch`) binds the
+  #   protected `public-ci` environment until `/ci <sha>` approves it.
+  # No environment: every other ref (e.g. `workflow_dispatch` on a release
+  #   branch) passes at once, so downstream `success()` sees no skipped ancestor.
+  cicd-wait-for-ci-command:
     runs-on: ubuntu-latest
     needs: [pre-flight, linting]
+    permissions: {}
+    environment: ${{ startsWith(github.ref, 'refs/heads/pull-request/') && 'public-ci' || '' }}
+    if: |
+      !(needs.pre-flight.outputs.is_ci_workload == 'true'
+      || needs.pre-flight.outputs.is_deployment_workflow == 'true'
+      || needs.pre-flight.outputs.is_merge_group == 'true'
+      || needs.pre-flight.outputs.docs_only == 'true')
+    steps:
+      - name: Passed CI command gate
+        run: |
+          echo "Passed CI command gate"
+
+  cicd-wait-in-queue:
+    runs-on: ubuntu-latest
+    needs: [pre-flight, linting, cicd-wait-for-ci-command]
     environment: "test"
     if: |
       !(needs.pre-flight.outputs.is_ci_workload == 'true'

@@ -18,7 +18,7 @@ draft.
    Click **Ready for review** when you want engineering feedback.
 2. If you're a team member, work on your draft and request Autobot approval in a PR comment.
    Use `/review-approve` for a findings-only follow-up or `/review-approve reset=true` for a full review. For a fork,
-   a maintainer may need to run `/ok to test` for the latest commit first.
+   a maintainer may need to run `/ci` for the latest commit first.
    Address the findings and request another review. Once Autobot approves the current commit,
    click **Ready for review**. To use the exemption, apply `skip-bot-approval` before clicking.
    Without approval or the label, automation will return a member's PR to draft.

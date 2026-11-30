@@ -44,13 +44,17 @@ For PR-label or trigger questions, lead with the exact values:
 
 The main workflow is `.github/workflows/cicd-main.yml`. It triggers on pushes
 to branches matching `pull-request/[0-9]+` and `deploy-release/*`, on merge
-groups, and on manual dispatch.
+groups, and on manual dispatch. On `pull-request/*` pushes, costly jobs wait at
+`cicd-wait-for-ci-command` until `/ci <full-sha>` on the PR approves the
+protected `public-ci` environment, then at `cicd-wait-in-queue` for the `test`
+concurrency queue.
 
 ```text
 is-not-external-contributor
   └─ pre-flight
        └─ configure          # determines scope, container tag, n_repeat
             ├─ linting
+            │    └─ cicd-wait-for-ci-command → cicd-wait-in-queue  # `/ci <sha>` gate, then `test` queue; costly jobs wait on both
             ├─ cicd-container-build
             │    ├─ cicd-parse-unit-tests → cicd-unit-tests-latest
             │    ├─ cicd-parse-integration-tests-h100 → cicd-integration-tests-latest-h100
