@@ -1814,6 +1814,8 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 attn_mask_type,
                 core_attention_extra_kwargs,
                 runtime_cp_group,
+                query,
+                key,
             )
             # No extra inputs are left. This one tells _run_core_attention that the checks
             # passed and that the rotary start positions are applied.
@@ -1914,6 +1916,8 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         attn_mask_type,
         core_attention_extra_kwargs,
         runtime_cp_group,
+        query: Tensor,
+        key: Tensor,
     ) -> None:
         """Refuse a shared-prefix batch this layer cannot run exactly."""
         if attention_mask is not None or attention_bias is not None:
@@ -1922,8 +1926,11 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             raise ValueError(f"shared-prefix attention is causal; got {attn_mask_type}")
         config = self.config
         cp_size = runtime_cp_group.size() if runtime_cp_group is not None else 1
-        heads = self.num_attention_heads_per_partition
-        kv_heads = self.num_query_groups_per_partition
+        # The head counts of this rank's tensors. With fewer key-value heads than tensor-parallel
+        # ranks, a rank keeps a slice of its group's query heads: fewer than
+        # num_attention_heads_per_partition.
+        heads = query.shape[-2]
+        kv_heads = key.shape[-2]
         unsupported = [
             reason
             for hit, reason in (

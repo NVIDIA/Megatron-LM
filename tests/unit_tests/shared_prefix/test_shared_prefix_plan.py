@@ -390,12 +390,7 @@ def _attention(**changes) -> SimpleNamespace:
         attention_cp_layout="zigzag",
         softmax_type="vanilla",
     )
-    layer = dict(
-        core_attention=SimpleNamespace(supports_shared_prefix=True),
-        attention_type="self",
-        num_attention_heads_per_partition=8,
-        num_query_groups_per_partition=2,
-    )
+    layer = dict(core_attention=SimpleNamespace(supports_shared_prefix=True), attention_type="self")
     for name, value in changes.items():
         (layer if name in layer else config)[name] = value
     return SimpleNamespace(config=SimpleNamespace(**config), **layer)
@@ -414,8 +409,8 @@ def _attention(**changes) -> SimpleNamespace:
         (dict(mrope_section=[2, 2]), {}, NotImplementedError, "multimodal RoPE"),
         (dict(attention_cp_layout="contiguous"), {}, NotImplementedError, "contiguous"),
         (
-            dict(num_attention_heads_per_partition=3),
-            dict(cp_size=2),
+            {},
+            dict(cp_size=2, heads=3),
             NotImplementedError,
             "size 2 with 3 heads over 2 key-value heads",
         ),
@@ -457,6 +452,13 @@ def _attention(**changes) -> SimpleNamespace:
             NotImplementedError,
             "attention dropout",
         ),
+        # 8 heads over 1 key-value group at tensor-parallel size 4: a rank holds 2 query heads.
+        (
+            {},
+            dict(cp_size=4, heads=2, kv_heads=1),
+            NotImplementedError,
+            "size 4 with 2 heads over 1 key-value heads",
+        ),
     ],
 )
 def test_attention_check_refuses(monkeypatch, layer, call, error, message):
@@ -473,6 +475,9 @@ def test_attention_check_refuses(monkeypatch, layer, call, error, message):
             call.get("attn_mask_type", AttnMaskType.causal),
             call.get("extra_kwargs", {}),
             SimpleNamespace(size=lambda: cp_size),
+            # Query and key of this rank: [tokens, heads, head dim].
+            torch.zeros(1, call.get("heads", 8), 4),
+            torch.zeros(1, call.get("kv_heads", 2), 4),
         )
 
     # The stand-in passes, also at context-parallel size 2.

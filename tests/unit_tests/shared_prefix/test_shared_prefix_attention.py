@@ -365,6 +365,34 @@ def test_parity_tensor_parallel_with_sequence_parallel(model_name):
 
 
 @requires_gathered_call
+def test_parity_fewer_kv_groups_than_tensor_parallel_ranks():
+    """Tensor parallel size 2 over one key-value group, context parallel size 2. A rank holds 4
+    of the 8 query heads and the one key-value head. The head exchange gives each rank 2 whole
+    query heads."""
+    if Utils.world_size % 4:
+        pytest.skip("needs a world size divisible by 4")
+    assert_parity(
+        "tp2cp2-one-kv-group", "attn", "cp_padded", "autocast", tp=2, cp=2, num_query_groups=1
+    )
+
+
+@requires_gathered_call
+def test_refuses_split_heads_under_context_parallel():
+    """Tensor parallel size 2 over one key-value group leaves a rank 1 of the 2 query heads,
+    and context parallel size 2 cannot give each rank a whole head. Attention refuses the pack
+    on the head count of the query tensor, before the head exchange."""
+    if Utils.world_size % 4:
+        pytest.skip("needs a world size divisible by 4")
+    with model_parallel(tp=2, cp=2):
+        handle = build_model("attn", num_attention_heads=2, num_query_groups=1, kv_channels=64)
+        _, _, shared_pack = build_batch("cp_padded", handle.vocab_size, handle.halo)
+        with pytest.raises(
+            NotImplementedError, match="context-parallel size 2 with 1 heads over 1 key-value heads"
+        ):
+            run_pack(handle, shared_pack, backward=False, autocast_dtype=torch.bfloat16)
+
+
+@requires_gathered_call
 @pytest.mark.parametrize(
     "model_name, batch_name, overrides, change, error, message",
     [
