@@ -222,6 +222,22 @@ RUN = dict(
             dict(),
             "requires a separate inference model",
         ),
+        (dict(rl_sequence_packing_share_prefixes=True), dict(), "needs --rl-use-sequence-packing"),
+        # A graph replays the layout of the bin it was captured on.
+        (
+            dict(
+                rl_sequence_packing_share_prefixes=True,
+                rl_use_sequence_packing=True,
+                rl_training_cuda_graphs=True,
+            ),
+            dict(),
+            "does not support CUDA graphs",
+        ),
+        (
+            dict(rl_sequence_packing_share_prefixes=True, rl_use_sequence_packing=True),
+            dict(cuda_graph_impl="full_iteration"),
+            "does not support CUDA graphs",
+        ),
     ],
 )
 def test_validate_run_rejects_runs_inconsistent_with_the_section(rl_kwargs, run_overrides, match):
@@ -274,6 +290,13 @@ def test_validate_run_at_every_call_site():
     cfg.validate_run(**{**RUN, "save_interval": 4, "exit_interval": 2})
     cfg.validate_run(**{**RUN, "cuda_graph_impl": None})
     RLConfig(rl_use_sequence_packing=True).validate_run(**{**RUN, "micro_batch_size": 4})
+    # Shared prefixes pass with local CUDA graphs that the training forward does not use.
+    RLConfig(
+        perform_rl_step=True,
+        rl_use_sequence_packing=True,
+        rl_sequence_packing_share_prefixes=True,
+        **GRPO_4x3,
+    ).validate_run(**RUN)
     # The weight-offload rule needs the deployment: it passes with a separate model and is skipped
     # when the caller cannot see the inference shards.
     offload_weights = RLConfig(
