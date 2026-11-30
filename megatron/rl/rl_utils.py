@@ -3358,7 +3358,7 @@ def megatron_rl_inference_mode(
         logger.debug(f"[{dist.get_rank()}] Entered inference mode")
         yield inference_interface
 
-        with nvtx_range("rl/suspend-engine", time=True):
+        with nvtx_range("rl/suspend-engine", time=dist.get_rank() == 0):
             loop.run_until_complete(inference_interface.suspend())
 
         if cuda_graph_impl != "none" and not cfg.rl.rl_training_cuda_graphs:
