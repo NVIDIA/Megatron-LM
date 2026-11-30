@@ -1,9 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 from __future__ import annotations
 
+import logging
 import math
 import os
-import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NoReturn, Optional, Union
 
@@ -152,6 +152,8 @@ else:
 if TYPE_CHECKING:
     from megatron.core.inference.contexts import BaseInferenceContext
     from megatron.core.packed_seq_params import PackedSeqParams
+
+logger = logging.getLogger(__name__)
 
 
 class _QuantizeKVForFusedAttn(torch.autograd.Function):
@@ -324,23 +326,23 @@ def _quantizes_grad_output_to_mxfp8_e4m3(projection: torch.nn.Module) -> bool:
 # TE's query RoPE + MXFP8 kernel and the key/value kernel writing attention's scale layout use
 # 32-bit offsets: they reject a BF16 key/value up-projection output [s, b, h, 256] of 2 GiB or more.
 _FUSED_MLA_QKV_ROPE_QUANT_MAX_KV_BYTES = 2**31
-_warned_fused_mla_qkv_rope_quant_size = False
+_logged_fused_mla_qkv_rope_quant_size = False
 
 
 def _fits_fused_mla_qkv_rope_quant_kernels(kv: torch.Tensor) -> bool:
     """Whether TE's fused query (and attention-layout key/value) RoPE + MXFP8 kernels accept the
-    key/value up-projection output ``kv`` [s, b, h, 256]; warns once when it is too large."""
-    global _warned_fused_mla_qkv_rope_quant_size
+    key/value up-projection output ``kv`` [s, b, h, 256]; logs once when it is too large."""
+    global _logged_fused_mla_qkv_rope_quant_size
     if kv.shape[2] % 2 != 0:
         return False
     if kv.numel() * kv.element_size() < _FUSED_MLA_QKV_ROPE_QUANT_MAX_KV_BYTES:
         return True
-    if not _warned_fused_mla_qkv_rope_quant_size:
-        _warned_fused_mla_qkv_rope_quant_size = True
-        warnings.warn(
-            f"use_fused_mla_qkv_rope_quant: the key/value up-projection output {tuple(kv.shape)} "
-            "is at or above the 2 GiB limit of the fused MLA query RoPE + MXFP8 kernel; running "
-            "the use_fused_mla_kv_rope_quant path."
+    if not _logged_fused_mla_qkv_rope_quant_size:
+        _logged_fused_mla_qkv_rope_quant_size = True
+        logger.info(
+            f"use_fused_mla_kv_rope_quant: the key/value up-projection output {tuple(kv.shape)} "
+            "is at or above the 2 GiB limit of the fused MLA query RoPE + MXFP8 kernel; the "
+            "query is RoPE'd and quantized separately."
         )
     return False
 
@@ -492,40 +494,23 @@ class MultiLatentAttention(Attention):
             and self.config.qk_pos_emb_head_dim == 64
             and self.config.v_head_dim == 128
         )
-        # On top of the key/value kernel: the query RoPE and quantization in one TE kernel, and
-        # both kernels writing the scales in attention's layout (no separate scale permute and
-        # swizzle).
+        # When TE has it, use_fused_mla_kv_rope_quant also runs the query RoPE and quantization in
+        # one TE kernel, with both kernels writing the scales in attention's layout (no separate
+        # scale permute and swizzle). Same bits; an older TE keeps the key/value-only path.
         self._use_fused_qkv_rope_quant = (
             self._use_fused_kv_rope_quant
-            and getattr(self.config, "use_fused_mla_qkv_rope_quant", False)
             and fused_mla_q_rope_mxfp8 is not None
             and self.config.qk_head_dim + self.config.qk_pos_emb_head_dim == 192
         )
-        # On top of that: the RoPE backward kernels write the up-projections' gradients already
-        # quantized to MXFP8, for the projections' backward to use as is.
+        # On top of that, when TE has them: the RoPE backward kernels write the up-projections'
+        # gradients already quantized to MXFP8, for the projections' backward to use as is. Same
+        # bits.
         self._use_fused_up_proj_grad_quant = (
             self._use_fused_qkv_rope_quant
-            and getattr(self.config, "use_fused_mla_up_proj_grad_quant", False)
             and fused_mla_q_rope_backward_mxfp8 is not None
+            and fused_mla_kv_split_backward_mxfp8 is not None
             and fused_mla_rope_kv_split_emb_grad is not None
         )
-        # These options need TE kernels that older TE releases lack; say so instead of silently
-        # running the unfused path.
-        missing_te_kernels = [
-            option
-            for option, kernel in (
-                ("use_fused_mla_qkv_rope_quant", fused_mla_q_rope_mxfp8),
-                ("use_fused_mla_up_proj_grad_quant", fused_mla_q_rope_backward_mxfp8),
-            )
-            if getattr(self.config, option, False) and kernel is None
-        ]
-        if missing_te_kernels:
-            warnings.warn(
-                f"{', '.join(missing_te_kernels)} requested, but the installed Transformer Engine "
-                "does not provide the fused MLA query RoPE + MXFP8 kernels "
-                "(fused_mla_q_rope_mxfp8, fused_mla_q_rope_backward_mxfp8); running the "
-                "unfused path."
-            )
 
         mscale = _yarn_get_mscale(self.config.rotary_scaling_factor, self.config.mscale_all_dim)
         self.softmax_scale = (

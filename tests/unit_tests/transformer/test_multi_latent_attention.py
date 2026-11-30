@@ -1,6 +1,7 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
 import contextlib
+import logging
 import os
 import warnings
 from inspect import signature
@@ -2197,8 +2198,26 @@ def _fused_kv_rope_quant_config(**overrides):
     return MLATransformerConfig(**kwargs)
 
 
-class TestFusedMLARoPEQuantMissingTEKernels:
-    """Without the TE query RoPE + MXFP8 kernels the options fall back with a warning."""
+# The TE kernels of the fused query path and of the fused up-projection gradients.
+_FUSED_Q_ROPE_TE_KERNELS = ("fused_mla_q_rope_mxfp8",)
+_FUSED_UP_PROJ_GRAD_TE_KERNELS = (
+    "fused_mla_q_rope_backward_mxfp8",
+    "fused_mla_kv_split_backward_mxfp8",
+)
+
+
+@contextlib.contextmanager
+def _without_te_kernels(names):
+    """As with a Transformer Engine that lacks the kernels ``names``."""
+    with contextlib.ExitStack() as stack:
+        for name in names:
+            stack.enter_context(mock.patch.object(mla_module, name, None))
+        yield
+
+
+class TestFusedMLARoPEQuantSelection:
+    """use_fused_mla_kv_rope_quant selects the fastest fused path that Transformer Engine
+    provides, and otherwise keeps a slower fused path without a warning."""
 
     @pytest.fixture(scope='function', autouse=True)
     def setup_and_teardown(self):
@@ -2207,62 +2226,56 @@ class TestFusedMLARoPEQuantMissingTEKernels:
         yield
         Utils.destroy_model_parallel()
 
-    def test_warns_and_falls_back(self, monkeypatch):
-        monkeypatch.setattr(mla_module, "fused_mla_q_rope_mxfp8", None)
-        monkeypatch.setattr(mla_module, "fused_mla_q_rope_backward_mxfp8", None)
-        config = _fused_kv_rope_quant_config(
-            use_fused_mla_qkv_rope_quant=True, use_fused_mla_up_proj_grad_quant=True
-        )
-        with pytest.warns(UserWarning, match="use_fused_mla_up_proj_grad_quant requested"):
+    @pytest.mark.parametrize("te_kernels", ["kv", "kv_q", "kv_q_up_proj_grad"])
+    @pytest.mark.parametrize("kv_rope_quant", [False, True])
+    def test_selection(self, monkeypatch, kv_rope_quant, te_kernels):
+        if mla_module._FusedMLARoPEKVSplit is None:
+            pytest.skip("The Triton MLA RoPE kernels are unavailable")
+        # Only the presence of the TE kernels matters here: none of them is called.
+        present = ["fused_mla_kv_rope_mxfp8", "mxfp8_quantize_only", "mxfp8_transpose_swizzle"]
+        missing = []
+        for group, names in (
+            ("_q", _FUSED_Q_ROPE_TE_KERNELS),
+            ("_up_proj_grad", _FUSED_UP_PROJ_GRAD_TE_KERNELS),
+        ):
+            (present if group in te_kernels else missing).extend(names)
+        for name in present:
+            if getattr(mla_module, name) is None:
+                monkeypatch.setattr(mla_module, name, mock.Mock())
+        for name in missing:
+            monkeypatch.setattr(mla_module, name, None)
+        config = _fused_kv_rope_quant_config(use_fused_mla_kv_rope_quant=kv_rope_quant)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             module = MLASelfAttention(
                 config,
                 get_mla_self_attn_submodules(),
                 layer_number=1,
                 attn_mask_type=AttnMaskType.causal,
             )
-        assert not module._use_fused_qkv_rope_quant
-        assert not module._use_fused_up_proj_grad_quant
-
-    def test_no_warning_when_options_off(self, monkeypatch):
-        monkeypatch.setattr(mla_module, "fused_mla_q_rope_mxfp8", None)
-        monkeypatch.setattr(mla_module, "fused_mla_q_rope_backward_mxfp8", None)
-        config = _fused_kv_rope_quant_config()
-        with warnings.catch_warnings():
-            warnings.filterwarnings("error", message=".*fused MLA query RoPE")
-            MLASelfAttention(
-                config,
-                get_mla_self_attn_submodules(),
-                layer_number=1,
-                attn_mask_type=AttnMaskType.causal,
-            )
-
-
-def test_fused_up_proj_grad_quant_config_requires_qkv_rope_quant():
-    with pytest.raises(ValueError, match="use_fused_mla_up_proj_grad_quant"):
-        _fused_kv_rope_quant_config(use_fused_mla_up_proj_grad_quant=True)
-
-
-def test_fused_qkv_rope_quant_config_requires_kv_rope_quant():
-    with pytest.raises(ValueError, match="use_fused_mla_qkv_rope_quant"):
-        _fused_kv_rope_quant_config(
-            use_fused_mla_kv_rope_quant=False, use_fused_mla_qkv_rope_quant=True
+        assert module._use_fused_kv_rope_quant == kv_rope_quant
+        assert module._use_fused_qkv_rope_quant == (kv_rope_quant and "_q" in te_kernels)
+        assert module._use_fused_up_proj_grad_quant == (
+            kv_rope_quant and "_up_proj_grad" in te_kernels
         )
+        assert not [w for w in caught if "rope" in str(w.message).lower()]
 
 
-def test_fused_qkv_rope_quant_kv_size_limit(monkeypatch):
+def test_fused_qkv_rope_quant_kv_size_limit(monkeypatch, caplog):
     """TE's query RoPE + MXFP8 kernel rejects a BF16 key/value up-projection output of 2 GiB or
-    more; such shapes are not selected for it, with one warning."""
-    monkeypatch.setattr(mla_module, "_warned_fused_mla_qkv_rope_quant_size", False)
+    more; such shapes are not selected for it, and this is logged once."""
+    monkeypatch.setattr(mla_module, "_logged_fused_mla_qkv_rope_quant_size", False)
     # 8192 tokens, batch size 4, 128 heads: exactly 2 GiB.
     at_limit = torch.empty(8192, 4, 128, 256, dtype=torch.bfloat16, device="meta")
     below_limit = torch.empty(8191, 4, 128, 256, dtype=torch.bfloat16, device="meta")
-    assert mla_module._fits_fused_mla_qkv_rope_quant_kernels(below_limit)
-    with pytest.warns(UserWarning, match="2 GiB limit"):
+    with caplog.at_level(logging.INFO, logger=mla_module.__name__):
+        assert mla_module._fits_fused_mla_qkv_rope_quant_kernels(below_limit)
+        assert not caplog.records
         assert not mla_module._fits_fused_mla_qkv_rope_quant_kernels(at_limit)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
         assert not mla_module._fits_fused_mla_qkv_rope_quant_kernels(at_limit)
         assert mla_module._fits_fused_mla_qkv_rope_quant_kernels(below_limit)
+    assert [r.levelno for r in caplog.records] == [logging.INFO]
+    assert "2 GiB limit" in caplog.records[0].getMessage()
 
 
 def test_up_proj_grad_quant_not_used_in_te_debug_iterations():
@@ -2495,8 +2508,9 @@ def _run_mla_fwd_bwd(attention, config, hidden_states, grad_output, spies=()):
     reason="The fused MLA RoPE + MXFP8 kernels require SM100+",
 )
 class TestFusedMLAQKVRoPEQuant:
-    """use_fused_mla_qkv_rope_quant feeds attention the same MXFP8 q/k/v, and gives the same
-    gradients, as use_fused_mla_kv_rope_quant and as the unfused path."""
+    """The fused query kernel path of use_fused_mla_kv_rope_quant feeds attention the same MXFP8
+    q/k/v, and gives the same gradients, as the key/value-only path (Transformer Engine without
+    the query kernel) and as the unfused path."""
 
     @pytest.fixture(scope='function', autouse=True)
     def setup_and_teardown(self):
@@ -2522,20 +2536,22 @@ class TestFusedMLAQKVRoPEQuant:
                 if variant == "fused_mla"
                 else (MLASelfAttention, get_mla_self_attn_submodules())
             )
-            options = [(False, False), (True, False), (True, True)]  # (kv_rope, qkv_rope)
+            # (use_fused_mla_kv_rope_quant, TE kernels made unavailable): unfused, key/value-only
+            # and fused query paths. The fused up-projection gradients are tested below.
+            options = [
+                (False, ()),
+                (True, _FUSED_Q_ROPE_TE_KERNELS + _FUSED_UP_PROJ_GRAD_TE_KERNELS),
+                (True, _FUSED_UP_PROJ_GRAD_TE_KERNELS),
+            ]
             modules, configs = [], []
-            for kv_rope, qkv_rope in options:
-                config = _fused_kv_rope_quant_config(
-                    use_fused_mla_kv_rope_quant=kv_rope, use_fused_mla_qkv_rope_quant=qkv_rope
-                )
+            for kv_rope, missing_te_kernels in options:
+                config = _fused_kv_rope_quant_config(use_fused_mla_kv_rope_quant=kv_rope)
                 configs.append(config)
-                modules.append(
-                    attention_cls(
+                with _without_te_kernels(missing_te_kernels):
+                    module = attention_cls(
                         config, submodules, layer_number=1, attn_mask_type=AttnMaskType.causal
                     )
-                    .cuda()
-                    .bfloat16()
-                )
+                modules.append(module.cuda().bfloat16())
             for module in modules[1:]:
                 module.load_state_dict(modules[0].state_dict())
             assert [m._use_fused_qkv_rope_quant for m in modules] == [False, False, True]
@@ -2560,11 +2576,10 @@ class TestFusedMLAQKVRoPEQuant:
                 assert torch.equal(grad, ref_grads[name]), name
 
     def test_fp32_rope_tables_use_kv_rope_quant_path(self):
-        """The kernels take BF16 cos / sin; other tables keep the use_fused_mla_kv_rope_quant
-        path."""
+        """The kernels take BF16 cos / sin; other tables keep the key/value-only path."""
         if mla_module.fused_mla_q_rope_mxfp8 is None:
             pytest.skip("Transformer Engine lacks fused_mla_q_rope_mxfp8")
-        config = _fused_kv_rope_quant_config(use_fused_mla_qkv_rope_quant=True)
+        config = _fused_kv_rope_quant_config()
         attention = (
             MLASelfAttention(
                 config,
@@ -2598,12 +2613,12 @@ class TestFusedMLAQKVRoPEQuant:
         assert calls == [0, 1]
 
     @pytest.mark.parametrize("over_limit", [False, True])
-    def test_kv_size_limit_uses_kv_rope_quant_path(self, monkeypatch, over_limit):
+    def test_kv_size_limit_uses_kv_rope_quant_path(self, monkeypatch, caplog, over_limit):
         """At or above the query kernel's key/value size limit (lowered here to the test shape)
-        the module keeps the use_fused_mla_kv_rope_quant path."""
+        the module keeps the key/value-only path, and logs it once."""
         if mla_module.fused_mla_q_rope_mxfp8 is None:
             pytest.skip("Transformer Engine lacks fused_mla_q_rope_mxfp8")
-        config = _fused_kv_rope_quant_config(use_fused_mla_qkv_rope_quant=True)
+        config = _fused_kv_rope_quant_config()
         attention = (
             MLASelfAttention(
                 config,
@@ -2618,15 +2633,14 @@ class TestFusedMLAQKVRoPEQuant:
         kv_bytes = s * b * attention.num_attention_heads_per_partition * 256 * 2
         limit = kv_bytes if over_limit else kv_bytes + 1
         monkeypatch.setattr(mla_module, "_FUSED_MLA_QKV_ROPE_QUANT_MAX_KV_BYTES", limit)
-        monkeypatch.setattr(mla_module, "_warned_fused_mla_qkv_rope_quant_size", False)
+        monkeypatch.setattr(mla_module, "_logged_fused_mla_qkv_rope_quant_size", False)
         hidden_states = torch.randn(s, b, 512, dtype=torch.bfloat16, device="cuda")
         with (
             mock.patch.dict(
                 os.environ, {"NVTE_FUSED_ATTN": "1", "NVTE_FLASH_ATTN": "0"}, clear=False
             ),
-            warnings.catch_warnings(record=True) as caught,
+            caplog.at_level(logging.INFO, logger=mla_module.__name__),
         ):
-            warnings.simplefilter("always")
             _, _, _, calls = _run_mla_fwd_bwd(
                 attention,
                 config,
@@ -2634,8 +2648,8 @@ class TestFusedMLAQKVRoPEQuant:
                 torch.randn_like(hidden_states),
                 ("fused_mla_q_rope_mxfp8", "fused_mla_kv_rope_mxfp8", "mxfp8_transpose_swizzle"),
             )
-        warned = any("2 GiB limit" in str(w.message) for w in caught)
-        assert warned == over_limit
+        logged = [r for r in caplog.records if "2 GiB limit" in r.getMessage()]
+        assert len(logged) == (1 if over_limit else 0)
         assert calls == ([0, 1, 1] if over_limit else [1, 1, 0])
 
     def test_cuda_graph_replay(self):
@@ -2711,9 +2725,10 @@ class TestFusedMLAQKVRoPEQuant:
     reason="The fused MLA RoPE + MXFP8 kernels require SM100+",
 )
 class TestFusedMLAUpProjGradQuant:
-    """use_fused_mla_up_proj_grad_quant gives the up-projections the MXFP8 grad_output they would
-    have quantized: same outputs and gradients as use_fused_mla_qkv_rope_quant and the unfused
-    path."""
+    """The fused up-projection gradient path of use_fused_mla_kv_rope_quant gives the
+    up-projections the MXFP8 grad_output they would have quantized: same outputs and gradients as
+    the fused query path (Transformer Engine without the MXFP8 RoPE backward kernels) and the
+    unfused path."""
 
     @pytest.fixture(scope='function', autouse=True)
     def setup_and_teardown(self):
@@ -2742,24 +2757,18 @@ class TestFusedMLAUpProjGradQuant:
                 if variant == "fused_mla"
                 else (MLASelfAttention, get_mla_self_attn_submodules())
             )
-            # (kv_rope, qkv_rope, up_proj_grad)
-            options = [(False, False, False), (True, True, False), (True, True, True)]
+            # (use_fused_mla_kv_rope_quant, TE kernels made unavailable): unfused, fused query
+            # and fused up-projection gradient paths.
+            options = [(False, ()), (True, _FUSED_UP_PROJ_GRAD_TE_KERNELS), (True, ())]
             modules, configs = [], []
-            for kv_rope, qkv_rope, grad_quant in options:
-                config = _fused_kv_rope_quant_config(
-                    fp8=fp8,
-                    use_fused_mla_kv_rope_quant=kv_rope,
-                    use_fused_mla_qkv_rope_quant=qkv_rope,
-                    use_fused_mla_up_proj_grad_quant=grad_quant,
-                )
+            for kv_rope, missing_te_kernels in options:
+                config = _fused_kv_rope_quant_config(fp8=fp8, use_fused_mla_kv_rope_quant=kv_rope)
                 configs.append(config)
-                modules.append(
-                    attention_cls(
+                with _without_te_kernels(missing_te_kernels):
+                    module = attention_cls(
                         config, submodules, layer_number=1, attn_mask_type=AttnMaskType.causal
                     )
-                    .cuda()
-                    .bfloat16()
-                )
+                modules.append(module.cuda().bfloat16())
             for module in modules[1:]:
                 module.load_state_dict(modules[0].state_dict())
             assert [m._use_fused_up_proj_grad_quant for m in modules] == [False, False, True]

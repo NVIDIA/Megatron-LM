@@ -471,7 +471,8 @@ def test_fused_mla_rope_kv_split_replays_fwd_bwd(layout, heads):
 @pytest.mark.parametrize("heads", [32, 12])
 def test_fused_mla_rope_kv_split_emb_grad_replays(heads):
     """The k_pos_emb-gradient-only launch of the key/value split backward kernel
-    (STORE_D_KV=False), used with use_fused_mla_up_proj_grad_quant."""
+    (STORE_D_KV=False), used by the fused up-projection gradient path of
+    use_fused_mla_kv_rope_quant."""
     seeded()
     k_dim, v_dim, emb_dim = 128, 128, 64
     dtype = torch.bfloat16
