@@ -1699,8 +1699,11 @@ class InferenceGroupedMLP(TEGroupedMLP):
         )
         if refresh:
             weights = self._flashinfer_fused_finalize_weights
-            for name in ('fc1_data', 'fc1_scale', 'fc2_data', 'fc2_scale'):
-                getattr(weights, name).copy_(getattr(new_weights, name))
+            if weights.locality_domain_weights is None:
+                # With locality domains the full-width tensors have no storage; only the
+                # per-domain halves below hold data.
+                for name in ('fc1_data', 'fc1_scale', 'fc2_data', 'fc2_scale'):
+                    getattr(weights, name).copy_(getattr(new_weights, name))
             for current_shard, new_shard in zip(
                 weights.locality_domain_weights or [], new_weights.locality_domain_weights or []
             ):

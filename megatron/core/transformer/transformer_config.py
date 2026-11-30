@@ -2534,6 +2534,30 @@ class TransformerConfig(ModelParallelConfig):
                         "only MXFP8 (fp8_recipe='mxfp8') non-gated squared-ReLU experts "
                         "(optionally tanh-clamped) without bias or inference_moe_nvfp4_recipe."
                     )
+                expert_hidden = (
+                    self.moe_latent_size if self.moe_latent_size is not None else self.hidden_size
+                )
+                if expert_hidden % 128:
+                    raise ValueError(
+                        "inference_grouped_gemm_backend='flashinfer_fused_finalize' requires an "
+                        f"expert hidden size that is a multiple of 128; got {expert_hidden}."
+                    )
+                if self.moe_apply_probs_on_input:
+                    raise ValueError(
+                        "inference_grouped_gemm_backend='flashinfer_fused_finalize' applies the "
+                        "routing probabilities in the FC2 epilogue and does not support "
+                        "moe_apply_probs_on_input."
+                    )
+                if self.deterministic_mode:
+                    raise ValueError(
+                        "inference_grouped_gemm_backend='flashinfer_fused_finalize' adds the "
+                        "top-k expert outputs of a token with atomic adds and is not "
+                        "deterministic; it cannot be used with deterministic_mode=True."
+                    )
+                if self.activation_func_tanh_clamp_scale is not None and not math.isfinite(
+                    self.activation_func_tanh_clamp_scale
+                ):
+                    raise ValueError("FlashInfer ClampedRelu2 requires a finite clamp scale.")
             if (
                 self.inference_moe_locality_domains
                 and self.inference_grouped_gemm_backend
@@ -2543,6 +2567,18 @@ class TransformerConfig(ModelParallelConfig):
                     "inference_moe_locality_domains requires "
                     "inference_grouped_gemm_backend='flashinfer_fused_finalize'."
                 )
+            if self.inference_moe_locality_domains:
+                expert_ffn = (
+                    self.moe_ffn_hidden_size
+                    if self.moe_ffn_hidden_size is not None
+                    else self.ffn_hidden_size
+                ) // self.expert_tensor_parallel_size
+                # Each locality domain holds whole 128-row tiles of the per-rank intermediate.
+                if expert_ffn % 256:
+                    raise ValueError(
+                        "inference_moe_locality_domains requires a per-rank expert intermediate "
+                        f"size that is a multiple of 256; got {expert_ffn}."
+                    )
 
             if (
                 self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER

@@ -28,6 +28,7 @@ def _run_with_fake_kernels(monkeypatch, out, num_tokens=3, hidden=64):
     weights = SimpleNamespace(
         hidden_size=hidden,
         locality_domain_weights=None,
+        num_local_experts=2,
         fc1_data=torch.zeros(2, 1),
         fc1_scale=None,
         fc2_data=None,
