@@ -73,6 +73,7 @@ fields. An inconsistent pack raises `ValueError`. The plan is cached on the pack
 | `cu_seqlens_q`, `cu_seqlens_kv`, `max_seqlen_q`, `max_seqlen_kv` | The segment boundaries of the gathered attention call. |
 | `start_positions` | The first position of each segment: its `seq_prefix_len`. |
 | `num_rows`, `num_positions` | The rows the padded layout spans, and the positions the segments reach. |
+| `forks` | Per head: its first row, its length, and the rows of the dependent segments that continue it. |
 
 ## What each consumer does
 
@@ -81,6 +82,8 @@ fields. An inconsistent pack raises `ValueError`. The plan is cached on the pack
 | Attention | It makes one call to the existing Transformer Engine THD kernel. The queries are `q_index`. The keys and values are `kv_index`, so a segment sees its head and then its own rows. The mask type is `AttnMaskType.padding_causal_bottom_right`. The output is copied back to the rows of the pack. The call needs Transformer Engine 2.15 or later. |
 | RoPE | The positions of a segment start at its `seq_prefix_len`. `apply_rotary_pos_emb` takes them as `start_positions`, unfused or fused. The fused path needs Transformer Engine 2.10 or later. |
 | Context parallelism | Segments are sharded as sequences are, in the zigzag layout. Attention runs head-parallel. An all-to-all gives each rank every token for its share of the heads. The gathered call runs. A second all-to-all returns the output. |
+| Mamba | The stock convolution and scan kernels run, and every segment starts from an empty state. `causal_conv1d_shared_prefix` then recomputes the first `d_conv - 1` outputs of a dependent segment behind the last inputs of its head. `_shared_prefix_scan` adds the state at the end of the head to every row of the dependent segment, decayed over the tokens up to that row. |
+| Gated delta product | It applies the same convolution correction. `_shared_prefix_states` scans each head as a sequence of its own. The end state is the initial state of the dependent segments. |
 | MTP | It runs on the pack as on any pack: inputs and labels roll inside each segment. `check_shared_prefix_mtp` checks the halo and the model settings in `GPTModel`, `HybridModel` and `MultiTokenPredictionLayer`. |
 
 ## What is refused
@@ -93,8 +96,8 @@ does not fit raises `ValueError`.
 | Attention | An attention mask or bias. A mask type that is not causal. Cross attention. A core attention module that does not set `supports_shared_prefix`, such as `DotProductAttention`. Attention dropout. Sliding-window attention. FP8 attention. `qk_clip` and `log_max_attention_logit`. Logit softcapping. Multimodal RoPE. Core-attention variants with extra inputs. An attention class with a forward of its own that calls `_run_core_attention` or `_checkpointed_attention_forward`. |
 | RoPE | A rotary table shorter than the positions that are read: `num_positions` with fused RoPE, the largest `seq_prefix_len` plus stored length without it. A frequency table with one row per packed token. |
 | Context parallelism | `attention_cp_layout="contiguous"`, at every context-parallel size. Above size 1: `linear_cp_layout="contiguous"`; a size that does not divide the attention heads per tensor-parallel rank; key-value heads per rank that neither divide the size nor are divisible by it; a `softmax_type` other than `vanilla`. |
-| Mamba | Every shared-prefix batch. |
-| Gated delta product | Every shared-prefix batch. |
+| Mamba | The cuDNN backend, and any other scan module that does not set `supports_shared_prefix`. An inference context. A CUDA graph capture or warm-up pass. |
+| Gated delta product | Chunkwise context parallelism. The CuTeDSL kernel. A forward that carries a convolution state. An inference context. A CUDA graph capture or warm-up pass. |
 | Whole model | A halo below the MTP depth plus one. Hidden dropout in the model config or in a layer of the stack. MTP hidden-state mixing (`mtp_hsm`). `batch_invariant_mode`. A CUDA graph capture or warm-up pass that holds a shared-prefix pack. An inference context. An MTP loss with gradients and without `loss_mask`. |
 | MoE router | Every shared-prefix batch. |
 | Consumers that do not handle the fields | `GatedDeltaNet`, `GatedDeltaNet2` and `KimiDeltaAttention`. Multi-latent attention and `AbsorbedMLASelfAttention`. `DSAttention` and the packed DSv4 and CSA attention. A custom hybrid layer that does not set `supports_shared_prefix`. A transformer layer under Transformer Engine CUDA graphs, at every replay. An MoE layer with partial CUDA graphs (`moe_router`, `moe_preprocess`). The LLaVA truncation of a pack. |
