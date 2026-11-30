@@ -263,6 +263,23 @@ def is_nccl_ep_fp8_dispatch_available():
     return check_mxfp8_support()[0]
 
 
+def _reset_te_quantization_state():
+    """Drop Transformer Engine's global FP8/FP4 state before the process groups are destroyed.
+
+    TE keeps per-autocast amax buffers keyed by their reduction group across autocast regions. The
+    next autocast exit reduces them over those groups, which fails once the groups are destroyed.
+    """
+    try:
+        from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+    except ImportError:
+        try:
+            from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+        except ImportError:
+            return
+    if hasattr(FP8GlobalStateManager, "reset"):
+        FP8GlobalStateManager.reset()
+
+
 class Utils:
 
     world_size = int(os.environ.get('WORLD_SIZE', '1'))
@@ -338,7 +355,10 @@ class Utils:
         except Exception:
             Utils.inited = False
             return
-        ps.destroy_model_parallel()
+        # Free the communicators too: the suite runs many tests in one process, and groups that
+        # are only dropped keep their NCCL buffers until it exits (NCCL OOM on GB200).
+        _reset_te_quantization_state()
+        ps.destroy_model_parallel(release_process_groups=True)
         Utils.inited = False
         torch.cuda.memory.empty_cache()
 
@@ -360,7 +380,9 @@ class Utils:
             # by peer", and the ranks fall out of step.
             torch.cuda.synchronize()
             torch.distributed.barrier()
-        ps.destroy_model_parallel()
+        if torch.distributed.is_initialized():
+            _reset_te_quantization_state()
+        ps.destroy_model_parallel(release_process_groups=torch.distributed.is_initialized())
         Utils.initialize_distributed()
         ps.initialize_model_parallel(
             tensor_model_parallel_size,

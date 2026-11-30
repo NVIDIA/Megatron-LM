@@ -3060,8 +3060,44 @@ def get_all_ranks():
     return "_".join(map(lambda x: str(x or 0), ranks))
 
 
-def destroy_model_parallel():
-    """Set the groups to none."""
+def _tracked_process_groups():
+    """Return the groups that ``create_group`` made on this rank (None stands for the default)."""
+    return list(_global_process_group_list or [])
+
+
+def _release_process_groups(groups):
+    """Destroy the given process groups that are still registered with torch.distributed.
+
+    Setting the module globals to None does not free a group: torch.distributed keeps every group
+    in its registry, so its NCCL communicator and that communicator's GPU buffers stay allocated
+    until the process exits. A process that initializes model parallelism many times (a unit test
+    suite, an in-process restart) otherwise accumulates communicators until NCCL runs out of
+    device memory.
+    """
+    if not torch.distributed.is_initialized():
+        return
+    pg_map = torch.distributed.distributed_c10d._world.pg_map
+    world = torch.distributed.GroupMember.WORLD
+    for group in groups:
+        # None stands for the default group, which belongs to whoever called init_process_group.
+        if group is None or group is world or group not in pg_map:
+            continue
+        try:
+            torch.distributed.destroy_process_group(group)
+        except Exception:  # teardown must not fail on one group
+            logger.warning("Failed to destroy a process group during teardown", exc_info=True)
+
+
+def destroy_model_parallel(release_process_groups: bool = False):
+    """Set the groups to none.
+
+    Args:
+        release_process_groups (bool, default=False): also destroy the process groups that
+            ``create_group`` made on this rank, which frees their communicators. Use it when the
+            process will initialize model parallelism again. Every rank must pass the same value,
+            and no rank may still use a group of this initialization afterwards.
+    """
+    groups_to_release = _tracked_process_groups() if release_process_groups else []
     # MoonEP's symmetric-memory windows must be released while their expert process group
     # is still alive. Idempotent and a no-op when virtual experts were never initialized.
     try:
@@ -3269,3 +3305,6 @@ def destroy_model_parallel():
     _global_process_group_list = None
 
     SymmetricMemoryManager.destroy()
+
+    # Last, so that the finalizers above can still use the groups.
+    _release_process_groups(groups_to_release)
