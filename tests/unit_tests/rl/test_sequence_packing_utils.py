@@ -22,46 +22,6 @@ class MockTokenizer:
         return [str(tok) for tok in tokens]
 
 
-def test_get_actual_sequence_lengths():
-    pad_token = 42
-
-    sequences = torch.tensor(
-        [
-            [1, 2, 3, pad_token, pad_token],
-            [4, 5, 6, 7, 8],
-            [9, pad_token, pad_token, pad_token, pad_token],
-            [pad_token, pad_token, pad_token, pad_token, pad_token],
-        ]
-    )
-
-    lengths = sequence_packing_utils.get_actual_sequence_lengths(sequences, pad_token)
-
-    assert lengths == [3, 5, 1, 0]
-
-
-def test_get_actual_sequence_lengths_with_interior_padding():
-    pad_token = 42
-
-    sequences = torch.tensor(
-        [[1, pad_token, 3, pad_token, pad_token], [pad_token, 2, 3, 4, pad_token]]
-    )
-
-    lengths = sequence_packing_utils.get_actual_sequence_lengths(sequences, pad_token)
-
-    assert lengths == [3, 4]
-
-
-def test_get_actual_sequence_lengths_invalid_shape():
-    pad_token = 42
-    sequences_1d = torch.tensor([1, 2, 3])
-
-    try:
-        sequence_packing_utils.get_actual_sequence_lengths(sequences_1d, pad_token)
-        assert False, "Should have raised ValueError"
-    except ValueError as e:
-        assert "Expected 2D tensor" in str(e)
-
-
 def test_sequence_packing_basic():
     args = arguments.parse_args(ignore_unknown_args=True)
     setattr(args, 'seq_length', 16)
@@ -101,7 +61,7 @@ def test_sequence_packing_basic():
 
     sequences_tensor = torch.stack(sequences)
     packed_trajs, packed_position_ids, packed_loss_mask, packing_info = packer.pack_sequences(
-        sequences_tensor, generation_masks
+        sequences_tensor, generation_masks, seq_lengths=[4, 3, 5, 2]
     )
 
     assert packed_trajs is not None
@@ -142,11 +102,33 @@ def test_sequence_packing_with_generation_masks():
 
     padded_sequences_tensor = torch.stack(padded_sequences)
     packed_trajs, packed_position_ids, packed_loss_mask, packing_info = packer.pack_sequences(
-        padded_sequences_tensor, generation_masks
+        padded_sequences_tensor, generation_masks, seq_lengths=[len(seq) for seq in sequences]
     )
 
     assert packed_trajs.shape[0] == 1
     assert packed_trajs.shape[1] == bin_size
+
+
+def test_sequence_packing_with_explicit_lengths():
+    pad = 42
+    packer = sequence_packing_utils.SequencePacker(bin_size=8, pad_token=pad)
+    trajs = torch.tensor([[7, pad, pad, pad], [7, pad, pad, pad], [pad] * 4])
+    masks = torch.tensor([[True, False, False, False]] * 2 + [[False] * 4])
+
+    _, positions, loss_mask, info = packer.pack_sequences(trajs, masks, seq_lengths=[2, 3, 0])
+
+    assert info.seq_lengths == [2, 3, 0]
+    assert positions.tolist() == [[0, 1, 2, 0, 1, 0, 0, 0]]
+    assert loss_mask.tolist() == [[1, 0, 0, 1, 0, 0, 0, 0]]
+
+
+@pytest.mark.parametrize(
+    "lengths", [[1], [-1, 1], [1, 5]], ids=["row-count", "negative", "too-long"]
+)
+def test_sequence_packing_rejects_invalid_lengths(lengths):
+    packer = sequence_packing_utils.SequencePacker(bin_size=8, pad_token=42)
+    with pytest.raises(ValueError):
+        packer.pack_sequences(torch.ones(2, 4, dtype=torch.long), seq_lengths=lengths)
 
 
 def test_sequence_packing_empty_bins():
@@ -220,7 +202,7 @@ def test_sequence_packing_integration():
 
     sequences_tensor = torch.stack(sequences)
     packed_trajs, packed_position_ids, packed_loss_mask, packing_info = packer.pack_sequences(
-        sequences_tensor, generation_masks
+        sequences_tensor, generation_masks, seq_lengths=[4, 3, 5]
     )
 
     assert packed_trajs is not None
@@ -604,7 +586,7 @@ def test_sequence_packing_alignment_pipeline(
     )
 
     packed_trajs, packed_position_ids, packed_loss_mask, packing_info = packer.pack_sequences(
-        torch.stack([seq_a, seq_b])
+        torch.stack([seq_a, seq_b]), seq_lengths=[5, 7]
     )
 
     assert packed_trajs.shape == (1, bin_size)
@@ -652,7 +634,7 @@ def test_sequence_packing_aligned_fit_accounting():
     )
     # Three sequences of length 3 (footprint 4): only two fit per 8-token bin.
     sequences = torch.arange(1, 10).reshape(3, 3)
-    packed_trajs, _, _, packing_info = packer.pack_sequences(sequences)
+    packed_trajs, _, _, packing_info = packer.pack_sequences(sequences, seq_lengths=[3, 3, 3])
     assert packed_trajs.shape[0] == 2
     assert sorted(len(idxs) for idxs in packing_info.bin_seq_indices) == [1, 2]
 
@@ -670,7 +652,9 @@ def test_default_packed_seq_params_signature_matches_bin_params():
     packer = sequence_packing_utils.SequencePacker(
         bin_size=16, pad_token=tokenizer.pad, max_sequences_per_bin=4
     )
-    _, _, _, packing_info = packer.pack_sequences(torch.arange(1, 11).reshape(2, 5))
+    _, _, _, packing_info = packer.pack_sequences(
+        torch.arange(1, 11).reshape(2, 5), seq_lengths=[5, 5]
+    )
     bin_params = sequence_packing_utils.create_packed_seq_params_for_bin(
         packing_info=packing_info,
         bin_idx=0,
@@ -707,7 +691,9 @@ def test_create_packed_seq_params_rejects_invalid_bin(override, match):
     packer = sequence_packing_utils.SequencePacker(
         bin_size=16, pad_token=tokenizer.pad, max_sequences_per_bin=4
     )
-    _, _, _, packing_info = packer.pack_sequences(torch.arange(1, 11).reshape(2, 5))
+    _, _, _, packing_info = packer.pack_sequences(
+        torch.arange(1, 11).reshape(2, 5), seq_lengths=[5, 5]
+    )
     kwargs = dict(
         packing_info=packing_info,
         bin_idx=0,
