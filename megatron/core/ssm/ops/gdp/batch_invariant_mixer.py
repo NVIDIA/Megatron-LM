@@ -148,11 +148,23 @@ def chunk_forward(
             block_size=mixer.config.gdp_batch_invariant_block_size,
         )
     elif cu is not None:
-        max_length = packed_seq_params.max_seqlen_q
+        max_length = packed_seq_params.max_seqlen_q_padded
+        if max_length is None and (
+            packed_seq_params.cu_seqlens_q_padded is None
+            or packed_seq_params.cu_seqlens_q_padded is packed_seq_params.cu_seqlens_q
+        ):
+            # NeMo RL supplies identical physical/logical offsets and already
+            # includes alignment padding in max_seqlen_q. Keep that fast path.
+            max_length = packed_seq_params.max_seqlen_q
         if max_length is None:
-            max_length = sequence_length
-        if packed_seq_params.cu_seqlens_q_padded is not None:
-            max_length = sequence_length
+            if torch.cuda.is_current_stream_capturing():
+                raise ValueError(
+                    'Packed GDP graph capture requires max_seqlen_q_padded when '
+                    'padded offsets differ from logical offsets'
+                )
+            # Separate padded offsets need their physical bound, which can be
+            # larger than max_seqlen_q. Never substitute the whole pack length.
+            max_length = int((cu[1:] - cu[:-1]).max().item())
         core = _packed_train(xs, cu, max_length, mixer.config.gdp_batch_invariant_block_size)
     else:
         core, _ = train(*xs, block_size=mixer.config.gdp_batch_invariant_block_size)

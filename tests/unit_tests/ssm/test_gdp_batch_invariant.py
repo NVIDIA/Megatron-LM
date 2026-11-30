@@ -116,6 +116,58 @@ def test_training_static_decode(canonical_mixer):
         exact(expected[:, 1:2], alone)
 
 
+@pytest.mark.parametrize("layout", ["shared_offsets", "copied_offsets", "explicit_bound", "gaps"])
+def test_packed_training_workspace_bound(canonical_mixer, monkeypatch, layout):
+    """Padding metadata must not expand every sequence to the whole pack length."""
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from megatron.core.ssm.ops.gdp import batch_invariant_mixer
+
+    mixer = canonical_mixer.train()
+    if layout == "gaps":
+        logical = torch.tensor([0, 5, 23], device="cuda", dtype=torch.int32)
+        physical = torch.tensor([0, 8, 32], device="cuda", dtype=torch.int32)
+        total, logical_max, physical_max = 32, 18, 24
+    else:
+        logical = torch.arange(9, device="cuda", dtype=torch.int32) * 16
+        physical = logical if layout == "shared_offsets" else logical.clone()
+        total, logical_max, physical_max = 128, 16, 16
+    x = torch.randn(total, 1, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    params = PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=logical,
+        cu_seqlens_kv=logical,
+        cu_seqlens_q_padded=physical,
+        cu_seqlens_kv_padded=physical,
+        max_seqlen_q=logical_max,
+        max_seqlen_kv=logical_max,
+        max_seqlen_q_padded=physical_max if layout == "explicit_bound" else None,
+    )
+    reference_params = PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=physical,
+        cu_seqlens_kv=physical,
+        max_seqlen_q=physical_max,
+        max_seqlen_kv=physical_max,
+    )
+    reference_input = x.detach().clone().requires_grad_()
+    expected = mixer(reference_input, packed_seq_params=reference_params)[0]
+    original_train = batch_invariant_mixer.train
+    shapes = []
+
+    def record_workspace(*xs, **kwargs):
+        shapes.append(xs[0].shape)
+        return original_train(*xs, **kwargs)
+
+    monkeypatch.setattr(batch_invariant_mixer, "train", record_workspace)
+    actual = mixer(x, packed_seq_params=params)[0]
+    assert shapes and shapes[0][1] == physical_max
+    exact(actual, expected)
+    upstream = torch.randn_like(actual)
+    actual_gradient = torch.autograd.grad(actual, x, upstream)[0]
+    expected_gradient = torch.autograd.grad(expected, reference_input, upstream)[0]
+    exact(actual_gradient, expected_gradient)
+
+
 def test_packed_training_and_serving(canonical_mixer):
     from types import SimpleNamespace
 

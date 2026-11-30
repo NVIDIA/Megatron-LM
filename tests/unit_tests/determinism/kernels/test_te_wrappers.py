@@ -903,7 +903,9 @@ class TestTEWrappers:
 
         cp_group = parallel_state.get_context_parallel_group()
         assert cp_group.size() == 1
-        runtime_cp1 = PackedSeqParams(qkv_format="sbhd", cp_group=cp_group, local_cp_size=1)
+        runtime_cp1 = PackedSeqParams(
+            qkv_format="sbhd", cp_group=cp_group, local_cp_size=1, max_seqlen_q_padded=s
+        )
         assert module.cp_group is None
         reference = None
 
