@@ -87,44 +87,33 @@ class _RecomputedBlockWithOwnedProj(nn.Module):
 _ZERO3_PLACEMENTS = Placements(
     dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)]
 )
+_ZERO2_PLACEMENTS = Placements(
+    dp_axes=[0], parameter=[Replicate()], gradient=[Shard(0)], optimizer=[Shard(0)]
+)
+_NO_SHARD_PLACEMENTS = Placements(
+    dp_axes=[0], parameter=[Replicate()], gradient=[Partial("avg")], optimizer=[Replicate()]
+)
+
 # Sharded compute weights gather MXFP8 planes per phase; replicated ones need no gather.
 _MXFP8_PLACEMENTS = [
     pytest.param(_ZERO3_PLACEMENTS, id="zero3"),
-    pytest.param(
-        Placements(dp_axes=[0], parameter=[Replicate()], gradient=[Shard(0)], optimizer=[Shard(0)]),
-        id="zero2",
-    ),
-    pytest.param(
-        Placements(
-            dp_axes=[0], parameter=[Replicate()], gradient=[Partial("avg")], optimizer=[Replicate()]
-        ),
-        id="no_shard",
-    ),
+    pytest.param(_ZERO2_PLACEMENTS, id="zero2"),
+    pytest.param(_NO_SHARD_PLACEMENTS, id="no_shard"),
 ]
 
-# Compute weights replicated across DP-outer and sharded within DP-inner. HSDP also
-# replicates optimizer weights across DP-outer; HFSDP shards them, so each step
-# all-gathers updated compute weights across DP-outer before the per-phase unshard.
-_MXFP8_2D_PLACEMENTS = [
-    pytest.param(
-        Placements(
-            dp_axes=[0, 1],
-            parameter=[Replicate(), Shard(0)],
-            gradient=[Partial("avg"), Shard(0)],
-            optimizer=[Replicate(), Shard(0)],
-        ),
-        id="hsdp",
-    ),
-    pytest.param(
-        Placements(
-            dp_axes=[0, 1],
-            parameter=[Replicate(), Shard(0)],
-            gradient=[Partial("avg"), Shard(0)],
-            optimizer=[Shard(0), Shard(0)],
-        ),
-        id="hfsdp",
-    ),
-]
+# HSDP replicates optimizer weights across DP-outer; HFSDP shards them.
+_HSDP_PLACEMENTS = Placements(
+    dp_axes=[0, 1],
+    parameter=[Replicate(), Shard(0)],
+    gradient=[Partial("avg"), Shard(0)],
+    optimizer=[Replicate(), Shard(0)],
+)
+_HFSDP_PLACEMENTS = Placements(
+    dp_axes=[0, 1],
+    parameter=[Replicate(), Shard(0)],
+    gradient=[Partial("avg"), Shard(0)],
+    optimizer=[Shard(0), Shard(0)],
+)
 
 requires_mxfp8 = pytest.mark.skipif(
     torch.cuda.get_device_capability()[0] < 10,
@@ -274,29 +263,20 @@ def _check_mxfp8_mlp_matches_reference(
 @pytest.mark.parametrize(
     "placements, shard_layout, num_microbatches, inner_dp_size",
     [
-        pytest.param(
-            *case.values,
-            shard_layout,
-            1,
-            None,
-            id=f"{case.id}-{shard_layout.value}",
-            marks=case.marks,
-        )
-        for case in _MXFP8_PLACEMENTS
-        for shard_layout in (ShardLayout.PADDED, ShardLayout.UNPADDED)
-    ]
-    + [
-        pytest.param(
-            *case.values,
-            ShardLayout.PADDED,
-            num_microbatches,
-            inner_dp_size,
-            id=f"{case.id}-inner{inner_dp_size}-mb{num_microbatches}",
-            marks=case.marks,
-        )
-        for case in _MXFP8_2D_PLACEMENTS
-        for inner_dp_size in (1, 4)
-        for num_microbatches in (1, 3)
+        pytest.param(_ZERO3_PLACEMENTS, ShardLayout.PADDED, 1, None, id="zero3-padded"),
+        pytest.param(_ZERO3_PLACEMENTS, ShardLayout.UNPADDED, 1, None, id="zero3-unpadded"),
+        pytest.param(_ZERO2_PLACEMENTS, ShardLayout.PADDED, 1, None, id="zero2-padded"),
+        pytest.param(_ZERO2_PLACEMENTS, ShardLayout.UNPADDED, 1, None, id="zero2-unpadded"),
+        pytest.param(_NO_SHARD_PLACEMENTS, ShardLayout.PADDED, 1, None, id="no_shard-padded"),
+        pytest.param(_NO_SHARD_PLACEMENTS, ShardLayout.UNPADDED, 1, None, id="no_shard-unpadded"),
+        pytest.param(_HSDP_PLACEMENTS, ShardLayout.PADDED, 1, 1, id="hsdp-inner1-mb1"),
+        pytest.param(_HSDP_PLACEMENTS, ShardLayout.PADDED, 3, 1, id="hsdp-inner1-mb3"),
+        pytest.param(_HSDP_PLACEMENTS, ShardLayout.PADDED, 1, 4, id="hsdp-inner4-mb1"),
+        pytest.param(_HSDP_PLACEMENTS, ShardLayout.PADDED, 3, 4, id="hsdp-inner4-mb3"),
+        pytest.param(_HFSDP_PLACEMENTS, ShardLayout.PADDED, 1, 1, id="hfsdp-inner1-mb1"),
+        pytest.param(_HFSDP_PLACEMENTS, ShardLayout.PADDED, 3, 1, id="hfsdp-inner1-mb3"),
+        pytest.param(_HFSDP_PLACEMENTS, ShardLayout.PADDED, 1, 4, id="hfsdp-inner4-mb1"),
+        pytest.param(_HFSDP_PLACEMENTS, ShardLayout.PADDED, 3, 4, id="hfsdp-inner4-mb3"),
     ],
 )
 def test_mxfp8_mlp_training_matches_reference(
