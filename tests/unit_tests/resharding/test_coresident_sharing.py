@@ -20,6 +20,7 @@ import time
 import traceback
 from multiprocessing.queues import Queue
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -27,7 +28,8 @@ import torch
 from megatron.core.resharding import coresident
 from megatron.core.resharding.coresident import plan_local_sources
 from megatron.core.resharding.utils import ParameterMetadata
-from megatron.core.transformer.moe.experts import _contiguous_expert_stack
+from megatron.core.transformer.moe import experts as core
+from megatron.core.transformer.moe.experts import InferenceGroupedMLP, _contiguous_expert_stack
 
 
 def _local_sources(
@@ -417,8 +419,6 @@ def test_tp_ipc_shards_two_processes_two_publications(monkeypatch) -> None:
 @pytest.mark.parametrize("contiguous", [True, False])
 def test_bind_shared_expert_stacks_uses_native_megatron_buffers(contiguous):
     # Use the installed class so the test cannot invent an unavailable Core API.
-    from megatron.core.transformer.moe.experts import InferenceGroupedMLP
-
     experts = InferenceGroupedMLP.__new__(InferenceGroupedMLP)
     torch.nn.Module.__init__(experts)
     experts.num_local_experts = 2
@@ -443,10 +443,6 @@ def test_bind_shared_expert_stacks_uses_native_megatron_buffers(contiguous):
 
 
 def test_flashinfer_clamp_survives_native_shared_packing():
-    from unittest.mock import patch
-
-    from megatron.core.transformer.moe import experts as core
-
     m = core.InferenceGroupedMLP.__new__(core.InferenceGroupedMLP)
     torch.nn.Module.__init__(m)
     m.num_local_experts = 2

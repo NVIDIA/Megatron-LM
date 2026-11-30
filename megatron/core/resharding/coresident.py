@@ -16,14 +16,24 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections import defaultdict
 from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 
 import torch
+from torch.multiprocessing import reductions
 
-from megatron.core.resharding.utils import ParameterMetadata
+from megatron.core.resharding import execution, planner
+from megatron.core.resharding.copy_services.nccl_copy_service import NCCLCopyService
+from megatron.core.resharding.shard_planner import plan_sharded_transfer
+from megatron.core.resharding.utils import (
+    ParameterMetadata,
+    get_refit_tensor_dict,
+    named_refit_tensors,
+    select_src_metadata_balanced,
+)
 
 _FOREACH_COPY_MAX_BYTES = 512 * 1024
 _CAST_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
@@ -68,8 +78,6 @@ class LocalSourcePlan:
 
     def current_tensors(self, core: torch.nn.Module) -> dict[str, torch.Tensor]:
         """Resolve live engine tensors because inference may repack weights after binding."""
-        from megatron.core.resharding.utils import named_refit_tensors
-
         tensors = dict(named_refit_tensors(core))
         if tensors.keys() != self.local_sources.keys() | {item.name for item in self.residual}:
             raise RuntimeError("co-resident inference tensor names changed after planning")
@@ -77,8 +85,6 @@ class LocalSourcePlan:
 
     def refresh(self, core: torch.nn.Module) -> dict[str, float]:
         """Update private tensors and rebuild the destination module caches."""
-        from megatron.core.resharding.execution import refresh_module_caches
-
         tensors = self.current_tensors(core)
         sources = self.local_sources
         if self.cast_destination_dtypes:
@@ -87,7 +93,7 @@ class LocalSourcePlan:
             sources = sources | self._cast_receives
         stats = _enqueue_refit_copies(sources, ((name, tensors[name]) for name in sources))
         with torch.inference_mode():
-            refresh_module_caches(core)
+            execution.refresh_module_caches(core)
         torch.cuda.current_stream().synchronize()
         return stats
 
@@ -209,10 +215,6 @@ def plan_local_sources(
     Destination metadata must already be remapped into learner-world ranks.
     A destination needing any remote fragment remains wholly private.
     """
-    from megatron.core.resharding.planner import _find_source_metadata
-    from megatron.core.resharding.shard_planner import plan_sharded_transfer
-    from megatron.core.resharding.utils import select_src_metadata_balanced
-
     roster: dict[str, list[ParameterMetadata]] = defaultdict(list)
     local: dict[str, ParameterMetadata] = {}
     owner_names: set[tuple[int, str]] = set()
@@ -250,7 +252,7 @@ def plan_local_sources(
             raise ValueError("Duplicate destination metadata")
         names.add(destination.name)
         resolved_names.add(resolved)
-        candidates = _find_source_metadata(roster, resolved)
+        candidates = planner._find_source_metadata(roster, resolved)
         if not candidates:
             raise ValueError(f"No learner owns {destination.resolved_name}")
         source_dtypes = {item.dtype for item in candidates}
@@ -299,11 +301,9 @@ def plan_local_sources(
 
 def export_refit_handles(named: Iterable[tuple[str, torch.Tensor]]) -> dict[str, tuple]:
     """Learner side, once: picklable CUDA IPC handles of its local refit tensors, by name."""
-    from torch.multiprocessing.reductions import reduce_tensor
-
     handles = {}
     for name, tensor in named:
-        rebuild, args = reduce_tensor(tensor.detach())
+        rebuild, args = reductions.reduce_tensor(tensor.detach())
         if tensor.is_cuda:
             uuid = str(torch.cuda.get_device_properties(tensor.device).uuid)
             handles[name] = (_rebuild_paired_cuda_tensor, (uuid, *args))
@@ -315,19 +315,17 @@ def export_refit_handles(named: Iterable[tuple[str, torch.Tensor]]) -> dict[str,
 def _rebuild_paired_cuda_tensor(
     uuid, tensor_cls, size, stride, offset, storage_cls, dtype, _producer_device, *rest
 ):
-    from torch.multiprocessing.reductions import rebuild_cuda_tensor
-
     # PyTorch serializes the producer's process-local storage device ordinal.
     local = torch.cuda.current_device()
     if str(torch.cuda.get_device_properties(local).uuid) != uuid:
         raise ValueError("Co-resident CUDA IPC handle belongs to a different physical GPU")
-    return rebuild_cuda_tensor(tensor_cls, size, stride, offset, storage_cls, dtype, local, *rest)
+    return reductions.rebuild_cuda_tensor(
+        tensor_cls, size, stride, offset, storage_cls, dtype, local, *rest
+    )
 
 
 def storage_fingerprint(named: Iterable[tuple[str, torch.Tensor]]) -> str:
     """Identify exported tensor addresses and layouts without reading GPU memory."""
-    import hashlib
-
     h = hashlib.sha1()
     for name, t in named:
         h.update(
@@ -338,9 +336,7 @@ def storage_fingerprint(named: Iterable[tuple[str, torch.Tensor]]) -> str:
 
 def refit_metadata(core: torch.nn.Module, *, group=None) -> list[ParameterMetadata]:
     """Extract shard coordinates in the supplied refit group (default: the world)."""
-    from megatron.core.resharding.planner import _extract_module_metadata
-
-    records = _extract_module_metadata(
+    records = planner._extract_module_metadata(
         core,
         torch.distributed.get_rank(),
         getattr(getattr(core, "config", None), "num_moe_experts", None),
@@ -475,9 +471,6 @@ class ResidualRefit:
     """
 
     def __init__(self, source_metadata, residual_metadata, group, *, execution_batch_bytes=None):
-        from megatron.core.resharding.copy_services.nccl_copy_service import NCCLCopyService
-        from megatron.core.resharding.planner import build_plan_from_rosters, index_metadata_rosters
-
         self.group = group
         self.receive_tensors = None
         self.fingerprint = None
@@ -490,9 +483,9 @@ class ResidualRefit:
                 if not 0 <= metadata.owner_rank < world:
                     raise ValueError("co-resident metadata owner is outside the learner world")
                 rosters[metadata.owner_rank][side].append(metadata)
-        destinations, sources = index_metadata_rosters(rosters)
+        destinations, sources = planner.index_metadata_rosters(rosters)
         self.receive_metadata = {item.name: item for item in rosters[rank][1]}
-        self.plan = build_plan_from_rosters(
+        self.plan = planner.build_plan_from_rosters(
             destinations, sources, rank, execution_batch_bytes=execution_batch_bytes
         )
         self.service = NCCLCopyService(group=group)
@@ -500,9 +493,6 @@ class ResidualRefit:
     @torch.inference_mode()
     def execute(self, model: torch.nn.Module, *, fingerprint: str | None, handles: dict | None):
         """Participate on every source rank, including ranks without an inference process."""
-        from megatron.core.resharding.execution import _execute_reshard_plan_with_tensors
-        from megatron.core.resharding.utils import get_refit_tensor_dict
-
         receive_tensors = {}
         if fingerprint is None:
             if self.receive_metadata != {}:
@@ -535,7 +525,7 @@ class ResidualRefit:
                     "co-resident receive storage changed without replacement IPC handles"
                 )
             receive_tensors = self.receive_tensors
-        _execute_reshard_plan_with_tensors(
+        execution._execute_reshard_plan_with_tensors(
             self.plan, get_refit_tensor_dict(model), receive_tensors, self.service, group=self.group
         )
 
@@ -551,8 +541,6 @@ def bind_inference_weights(
     share: bool,
 ) -> tuple[LocalSourcePlan, dict[str, float]]:
     """Bind the local tensors before starting inference and identify private destinations."""
-    from megatron.core.resharding.utils import named_refit_tensors
-
     plan = plan_local_sources(
         open_refit_handles(local_handles),
         source_metadata,

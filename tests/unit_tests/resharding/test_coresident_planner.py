@@ -16,18 +16,23 @@
 
 from copy import deepcopy
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
+from torch.multiprocessing import reductions
 
+from megatron.core.resharding import coresident, execution, planner
 from megatron.core.resharding.coresident import (
     LocalSourcePlan,
     RefitSlices,
     plan_local_sources,
     remap_metadata,
 )
+from megatron.core.resharding.execution import _execute_reshard_plan_with_tensors
 from megatron.core.resharding.planner import build_plan_from_rosters, index_metadata_rosters
-from megatron.core.resharding.utils import ParameterMetadata
+from megatron.core.resharding.utils import ParameterMetadata, ReshardPlan
 
 
 def meta(name, tensor, rank, group, *, resolved=None, dim=0, stride=1, is_tp=True):
@@ -244,10 +249,6 @@ def test_incomplete_global_source_coverage_is_not_fallback():
 
 @pytest.mark.parametrize("remote", [False, True])
 def test_mixed_dtype_refit_preserves_live_inference_weight(monkeypatch, remote):
-    from types import SimpleNamespace
-
-    from megatron.core.resharding import coresident
-
     monkeypatch.setattr(
         torch.cuda, "current_stream", lambda: SimpleNamespace(synchronize=lambda: None)
     )
@@ -302,11 +303,6 @@ def test_refit_plan_resolves_replaced_engine_storage():
 
 
 def test_native_executor_receives_imported_views_without_copy(monkeypatch):
-    from types import SimpleNamespace
-
-    from megatron.core.resharding.execution import _execute_reshard_plan_with_tensors
-    from megatron.core.resharding.utils import ReshardPlan
-
     backing = torch.arange(6, dtype=torch.float32)
     views = {"decoder.weight": backing[2:4]}
 
@@ -436,8 +432,6 @@ def test_rank_remap_rejects_invalid_placement(mapping, world):
 
 
 def test_refit_subgroup_preserves_shard_order(monkeypatch):
-    from megatron.core.resharding import coresident, planner
-
     tensor = torch.ones(4)
     record = meta("w", tensor, 3, [3, 2])
     group = object()
@@ -451,10 +445,6 @@ def test_refit_subgroup_preserves_shard_order(monkeypatch):
 
 
 def test_integer_router_buffer_publication(monkeypatch):
-    from unittest.mock import Mock
-
-    from megatron.core.resharding import execution
-
     model = torch.nn.Module()
     source = torch.arange(8, dtype=torch.int32).reshape(4, 2)
     model.register_buffer("tid2eid", torch.zeros_like(source))
@@ -475,12 +465,6 @@ def test_integer_router_buffer_publication(monkeypatch):
 
 
 def test_ipc_rebuild_uses_consumers_ordinal(monkeypatch):
-    from types import SimpleNamespace
-
-    from torch.multiprocessing import reductions
-
-    from megatron.core.resharding import coresident
-
     source = SimpleNamespace(is_cuda=True, device=1, detach=lambda: None)
     monkeypatch.setattr(
         torch.cuda, "get_device_properties", lambda d: SimpleNamespace(uuid="shared")
