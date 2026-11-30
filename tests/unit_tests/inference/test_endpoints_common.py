@@ -953,3 +953,13 @@ async def test_streaming_partial_admission_failure_aborts_admitted_work(path, mo
     assert response.status_code == 500
     assert await response.get_data(as_text=True) == "Error submitting request: zmq send failed"
     assert client.aborted == [1, 2]
+async def test_non_object_json_body_is_rejected_before_submission(path, monkeypatch):
+    """A JSON array is not a request object; reject it instead of failing with a 500."""
+    client = ReplyingClient()
+    app = build_streaming_app(path, client, monkeypatch)
+
+    response = await app.test_client().post(path, json=["not", "an", "object"])
+
+    assert response.status_code == 400
+    assert "Invalid or missing JSON body" in (await response.get_data(as_text=True))
+    assert client.prompt_tokens == []
