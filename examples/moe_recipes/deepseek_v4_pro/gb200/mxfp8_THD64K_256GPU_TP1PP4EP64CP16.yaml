@@ -209,4 +209,4 @@ ARGS:
   num_workers: 0
   num_dataset_builder_threads: 1
   pipeline_p2p_fixed_shape: true
-  second_order_optimizer_grad_collective: all-reduce
+  layer_wise_param_layout: compact

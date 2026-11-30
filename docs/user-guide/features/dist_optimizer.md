@@ -62,25 +62,27 @@ The following figures show the sharding scheme and the main steps of the paramet
 
 ## Layer-Wise Distributed Optimizer
 
-Second-order optimizers such as Muon need each weight matrix whole. With `--optimizer muon --use-distributed-optimizer`, Megatron uses the layer-wise distributed optimizer: one data-parallel rank updates each Muon-managed matrix and then all-gathers it to the other ranks. A regular distributed optimizer next to it shards the remaining parameters (embeddings, output layer, biases, norms) as described above.
+Muon updates each weight matrix as a whole. With `--optimizer muon --use-distributed-optimizer`, one data-parallel rank updates each Muon-managed matrix and the layer-wise distributed optimizer gathers it to the other ranks. A sibling distributed optimizer shards the remaining parameters (embeddings, output layer, biases, norms) as described above.
 
-`--second-order-optimizer-grad-collective` selects how the gradients of these matrices are reduced across data-parallel ranks, and with it how the matrices are laid out:
+`--layer-wise-param-layout` selects the memory layout of the Muon-managed matrices.
 
-| `--second-order-optimizer-grad-collective` | Parameter gather | Buffers |
-| ------ | ------ | ------ |
-| `reduce-scatter` (default) | fixed-size all-gather from the parameter buffer | Each matrix lies whole inside one rank's shard; shards are padded to equal size. |
-| `all-reduce` | all-gather of whole matrices with uneven sizes | No padding; every rank chooses the same owner rank for each matrix. Twice the gradient traffic. |
+| Layout | Buffers | Gradient communication | Parameter gather |
+| --- | --- | --- | --- |
+| `padded` (default) | Equal-size shards with padding so each matrix fits in one shard | Reduce-scatter | Fixed-size all-gather |
+| `compact` | Whole matrices assigned to owners without shard padding | All-reduce (twice the gradient traffic) | Variable-size all-gather of the owners' matrices |
 
-Both store the same optimizer state, so a `torch_dist` checkpoint saved with one collective loads with the other. The other parameters always use reduce-scatter. The layer-wise optimizer supports `--ckpt-format torch_dist` only.
+Muon chunked optimizer-state offload requires the compact layout.
 
-With `--fp8-param-gather`, both collectives gather quantized parameters as BF16 values staged from the FP32 masters and requantize them on every rank. `reduce-scatter` stages them through the gradient buffer for its fixed-size all-gather and supports only MXFP8; use `all-reduce` for blockwise FP8 parameters.
+Both layouts store the same optimizer state, so a `torch_dist` checkpoint saved with one layout loads with the other. Parameters managed by the sibling distributed optimizer use reduce-scatter in both cases. The layer-wise optimizer supports `--ckpt-format torch_dist` only.
+
+For Muon-managed matrices, both layouts support plain MXFP8 parameter gather. The padded layout stages BF16 values from the FP32 masters through the gradient buffer for its fixed-size all-gather. The compact layout also supports blockwise FP8. Every rank requantizes the gathered BF16 values. Both layouts reject per-tensor FP8 and NVFP4 parameter gather because the scaling metadata would otherwise be stale on non-owner ranks.
 
 ### Migrating from the boolean layout flags
 
-`--second-order-optimizer-grad-collective` replaces the boolean `--use-layer-wise-param-layout` / `--no-use-layer-wise-param-layout` flags:
+`--layer-wise-param-layout` replaces the boolean `--use-layer-wise-param-layout` and `--no-use-layer-wise-param-layout` flags.
 
-- Runs on the compact layout pass `--second-order-optimizer-grad-collective all-reduce`. It has been the default since July 2026, and `--no-use-layer-wise-param-layout` has selected it since October 2026.
-- Runs on the padded layout, the default in June 2026 and selected by `--use-layer-wise-param-layout` since July 2026, get it from the new default, `reduce-scatter`.
+- Runs on the compact layout pass `--layer-wise-param-layout compact`. Compact was the dev default from July 2026 until this change, and `--no-use-layer-wise-param-layout` selected it starting in October 2026.
+- Runs on the padded layout, the default in June 2026 and selected by `--use-layer-wise-param-layout` since July 2026, get it from the new default, `padded`.
 
 The `torch_dist` checkpoints of both layouts load, optimizer state included.
 

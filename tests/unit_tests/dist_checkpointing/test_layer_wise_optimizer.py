@@ -29,7 +29,7 @@ from tests.unit_tests.dist_checkpointing import (
 from tests.unit_tests.dist_checkpointing.utils import initialize_quantized_gpt_model
 from tests.unit_tests.test_utilities import Utils
 
-GRAD_COLLECTIVES = ['reduce-scatter', 'all-reduce']
+PARAM_LAYOUTS = ['padded', 'compact']
 
 
 def check_equal(input_1, input_2, path="state_dict"):
@@ -171,7 +171,7 @@ class TestLayerWiseOptimizer:
             bf16=True,
             dist_opt=True,
             optimizer="dist_muon",
-            grad_collective='all-reduce',
+            param_layout='compact',
             fp8_param_gather=fp8_param_gather,
             initialize_fn=(
                 partial(initialize_quantized_gpt_model, recipe="blockwise")
@@ -255,7 +255,7 @@ class TestLayerWiseOptimizer:
                 bf16=True,
                 dist_opt=True,
                 optimizer='dist_muon',
-                grad_collective='all-reduce',
+                param_layout='compact',
                 chunked_optimizer_state_offload=source_offload,
                 optimizer_state_offload_chunk_size_mb=1,
             )
@@ -270,7 +270,7 @@ class TestLayerWiseOptimizer:
                 bf16=True,
                 dist_opt=True,
                 optimizer='dist_muon',
-                grad_collective='all-reduce',
+                param_layout='compact',
                 chunked_optimizer_state_offload=destination_offload,
                 optimizer_state_offload_chunk_size_mb=1,
                 initialize_optimizer_state=False,
@@ -307,8 +307,8 @@ class TestLayerWiseOptimizer:
             save(optimizer_B.sharded_state_dict(model_sharded_sd_B, metadata=metadata), ckpt_dir_B)
 
     @pytest.mark.parametrize(('tp', 'pp'), [(1, 1), (2, 2), (1, 4)])
-    @pytest.mark.parametrize('grad_collective', GRAD_COLLECTIVES)
-    def test_layer_wise_optimizer_save_load(self, tmp_path_dist_ckpt, tp, pp, grad_collective):
+    @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
+    def test_layer_wise_optimizer_save_load(self, tmp_path_dist_ckpt, tp, pp, param_layout):
         """Test save/load of LayerWiseDistributedOptimizer checkpoints."""
         bf16 = True
         Utils.initialize_model_parallel(tp, pp)
@@ -331,7 +331,7 @@ class TestLayerWiseOptimizer:
                     dist_opt=False,
                     initialize_fn=initialize_gpt_model,
                     optimizer='dist_muon',
-                    grad_collective=grad_collective,
+                    param_layout=param_layout,
                 )
 
                 # Save checkpoint A
@@ -349,7 +349,7 @@ class TestLayerWiseOptimizer:
                     dist_opt=False,
                     initialize_fn=initialize_gpt_model,
                     optimizer='dist_muon',
-                    grad_collective=grad_collective,
+                    param_layout=param_layout,
                 )
 
                 # Load checkpoint A into optimizer B
@@ -429,8 +429,8 @@ class TestLayerWiseOptimizer:
             optimizer_B.load_state_dict(state_dict)
 
     @pytest.mark.parametrize(('tp', 'pp', 'ep'), [(1, 1, 2), (2, 1, 4), (1, 2, 4)])
-    @pytest.mark.parametrize('grad_collective', GRAD_COLLECTIVES)
-    def test_layer_wise_optimizer_with_moe(self, tmp_path_dist_ckpt, tp, pp, ep, grad_collective):
+    @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
+    def test_layer_wise_optimizer_with_moe(self, tmp_path_dist_ckpt, tp, pp, ep, param_layout):
         """Test LayerWiseDistributedOptimizer with MoE models."""
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=tp,
@@ -449,7 +449,7 @@ class TestLayerWiseOptimizer:
                 bf16=True,
                 dist_opt=False,
                 optimizer='dist_muon',
-                grad_collective=grad_collective,
+                param_layout=param_layout,
             )
 
             # Test that optimizer handles expert parallel parameters
@@ -471,7 +471,7 @@ class TestLayerWiseOptimizer:
                 bf16=True,
                 dist_opt=False,
                 optimizer='dist_muon',
-                grad_collective=grad_collective,
+                param_layout=param_layout,
             )
 
             model_sharded_sd = model_new[0].sharded_state_dict()

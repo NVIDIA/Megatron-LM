@@ -197,4 +197,4 @@ ARGS:
   muon_momentum: 0.95
   muon_coefficient_type: deepseekv4
   muon_num_ns_steps: 10
-  second_order_optimizer_grad_collective: all-reduce
+  layer_wise_param_layout: compact

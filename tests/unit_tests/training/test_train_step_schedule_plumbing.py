@@ -11,6 +11,7 @@ import pytest
 
 from megatron.core.enums import ModelType
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.optimizer_config import OptimizerConfig
 from megatron.training import training as training_mod
 from megatron.training.models import ModelConfig
 from megatron.training.state import TrainState
@@ -561,19 +562,20 @@ def test_train_step_wraps_sequence_packing_after_rerun_check():
 
 
 @pytest.mark.parametrize("layer_wise", [True, False])
+@pytest.mark.parametrize("wrap_with_ddp", [True, False])
 @pytest.mark.parametrize(
     ("dsa_indexer_loss_coeff", "expect_tracker_init"), [(0.1, True), (None, False)]
 )
 def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
-    dsa_indexer_loss_coeff, expect_tracker_init, layer_wise
+    dsa_indexer_loss_coeff, expect_tracker_init, layer_wise, wrap_with_ddp
 ):
     """The config-container path must preserve Muon's layer-wise DDP routing flag.
 
-    The gradient collective is LayerWise-only: other optimizers must not receive it, so
-    builders written against the earlier ``build_distributed_models`` signature keep working.
+    Only LayerWise wrapping receives the layout keyword. Other optimizers can use
+    builders written against the earlier ``build_distributed_models`` signature.
     """
     args = SimpleNamespace(
-        skip_train=True,
+        skip_train=not wrap_with_ddp,
         freeze_all_layers=False,
         freeze_base_model_for_mtp=False,
         perform_rl_step=False,
@@ -589,6 +591,7 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
         fp16=False,
         ckpt_convert_format=None,
         dsa_indexer_loss_coeff=dsa_indexer_loss_coeff,
+        dump_param_to_param_group_map=None,
     )
     builder = mock.Mock()
     wrapped_model = mock.Mock()
@@ -600,21 +603,26 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
     model_config = mock.Mock(spec=ModelConfig)
     model_config.get_builder_cls.return_value = builder_cls
     model_config.transformer = mock.Mock(
-        freeze_base_model_for_mtp=False, gtp_weight_remat_size=1, expert_gtp_weight_remat_size=1
+        freeze_base_model_for_mtp=False,
+        gtp_weight_remat_size=1,
+        expert_gtp_weight_remat_size=1,
+        use_mup=False,
     )
     cfg = SimpleNamespace(
         model=model_config,
         profiling=mock.Mock(),
         ddp=SimpleNamespace(use_megatron_fsdp=False),
-        optimizer=SimpleNamespace(
-            overlap_param_gather_with_optimizer_step=False,
+        optimizer=OptimizerConfig(
+            optimizer="muon" if layer_wise else "adam",
             use_layer_wise_distributed_optimizer=layer_wise,
-            second_order_optimizer_grad_collective="all-reduce",
+            layer_wise_param_layout="compact" if layer_wise else "padded",
         ),
-        dist=SimpleNamespace(use_megatron_fsdp=False, use_torch_fsdp2=False),
+        dist=SimpleNamespace(
+            use_megatron_fsdp=False, use_torch_fsdp2=False, use_gloo_process_groups=True
+        ),
         rng=SimpleNamespace(data_parallel_random_init=False),
         rl=SimpleNamespace(perform_rl_step=False),
-        validation=SimpleNamespace(skip_train=True),
+        validation=SimpleNamespace(skip_train=not wrap_with_ddp),
         train=SimpleNamespace(micro_batch_size=1),
         # setup_model_and_optimizer reads the load policy from the checkpoint section (#8558).
         checkpoint=SimpleNamespace(
@@ -627,7 +635,10 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
 
     with (
         mock.patch.object(training_mod, "get_args", return_value=args),
-        mock.patch("megatron.post_training.checkpointing.get_args", return_value=args),
+        mock.patch.object(training_mod, "has_nvidia_modelopt", False),
+        mock.patch.object(training_mod, "get_megatron_optimizer") as make_optimizer,
+        mock.patch.object(training_mod, "get_optimizer_param_scheduler") as make_scheduler,
+        mock.patch.object(training_mod, "report_memory"),
         mock.patch.object(training_mod, "get_timers", return_value=mock.Mock()),
         mock.patch.object(training_mod, "get_one_logger", return_value=None),
         mock.patch.object(training_mod, "get_train_state", return_value=TrainState()),
@@ -643,8 +654,8 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
         )
 
     assert model == [wrapped_model]
-    assert optimizer is None
-    assert scheduler is None
+    assert optimizer is (make_optimizer.return_value if wrap_with_ddp else None)
+    assert scheduler is (make_scheduler.return_value if wrap_with_ddp else None)
     if expect_tracker_init:
         initialize_tracker.assert_called_once_with([unwrapped_model], pg_collection)
     else:
@@ -656,10 +667,10 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
         overlap_param_gather_with_optimizer_step=False,
         use_megatron_fsdp=False,
         use_torch_fsdp2=False,
-        wrap_with_ddp=False,
+        wrap_with_ddp=wrap_with_ddp,
         data_parallel_random_init=False,
         use_layer_wise_distributed_optimizer=layer_wise,
-        **({"second_order_optimizer_grad_collective": "all-reduce"} if layer_wise else {}),
+        **({"layer_wise_param_layout": "compact"} if layer_wise and wrap_with_ddp else {}),
     )
 
 

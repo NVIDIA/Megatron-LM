@@ -334,11 +334,11 @@ def test_legacy_checkpoint_gloo_requirement_follows_optimizer_kind(run_config, o
         assert run_config.optimizer.use_layer_wise_distributed_optimizer is False
 
 
-@pytest.mark.parametrize("collective", ["all-reduce", "reduce-scatter"])
-def test_layer_wise_memory_efficient_checkpoint_requires_gloo(run_config, collective):
+@pytest.mark.parametrize("param_layout", ["compact", "padded"])
+def test_layer_wise_memory_efficient_checkpoint_requires_gloo(run_config, param_layout):
     run_config.optimizer.optimizer = "muon"
     run_config.optimizer.use_layer_wise_distributed_optimizer = True
-    run_config.optimizer.second_order_optimizer_grad_collective = collective
+    run_config.optimizer.layer_wise_param_layout = param_layout
     run_config.checkpoint.dist_ckpt_optim_fully_reshardable = True
     run_config.checkpoint.distrib_optim_fully_reshardable_mem_efficient = True
     run_config.dist.use_gloo_process_groups = False
@@ -637,7 +637,7 @@ def test_the_cli_gloo_check_sees_the_rewritten_distributed_optimizer(monkeypatch
         "--dist-ckpt-optim-fully-reshardable",
         "--distrib-optim-fully-reshardable-mem-efficient",
     ]
-    with pytest.raises(AssertionError, match="requires -enable-gloo-process-groups"):
+    with pytest.raises(AssertionError, match="fully-reshardable-mem-efficient requires Gloo"):
         _validated(*argv)
 
 

@@ -21,7 +21,10 @@ from megatron.core.model_parallel_config import (
     _parse_pad_packed_seq_alignment,
     normalize_gtp_nccl_ub,
 )
-from megatron.core.optimizer.optimizer_config import resolve_layer_wise_distributed_optimizer
+from megatron.core.optimizer.optimizer_config import (
+    LAYER_WISE_PARAM_LAYOUTS,
+    resolve_layer_wise_distributed_optimizer,
+)
 from megatron.core.quantization.utils import (
     kitchen_quantization_recipe_config,
     load_quantization_recipe,
@@ -1970,7 +1973,8 @@ def validate_args(args, defaults={}):
         ):
             # The scalar DistributedOptimizer in both LayerWise layouts also gathers over Gloo.
             assert not args.distrib_optim_fully_reshardable_mem_efficient, (
-                '--distrib-optim-fully-reshardable-mem-efficient requires -enable-gloo-process-groups'
+                '--distrib-optim-fully-reshardable-mem-efficient requires Gloo process groups. '
+                'Drop --disable-gloo-process-groups.'
             )
 
     if args.fake_process_group:
@@ -2044,8 +2048,8 @@ def validate_args(args, defaults={}):
     if args.freeze_all_layers:
         if args.use_distributed_optimizer:
             warn_rank_0(
-                '--freeze-all-layers incompatible with use_distributed_optimizer. '
-                'Disabling use_distributed_optimizer.'
+                '--freeze-all-layers disables --use-distributed-optimizer. '
+                'For Muon, this also disables LayerWise when selected through that flag.'
             )
             args.use_distributed_optimizer = False
         if args.overlap_param_gather:
@@ -4189,19 +4193,15 @@ def _add_distributed_args(parser):
         help="Overlap outer-DP and inner-DP gradient reductions with Megatron-FSDP v2.",
     )
     group.add_argument(
-        '--second-order-optimizer-grad-collective',
+        '--layer-wise-param-layout',
         type=str,
-        default='reduce-scatter',
-        choices=['reduce-scatter', 'all-reduce'],
-        help='Data-parallel gradient collective for the parameters that a '
-        'second-order optimizer with --use-distributed-optimizer (e.g. Muon) '
-        'updates whole on one rank. reduce-scatter (default): those tensors '
-        'stay whole inside padded, equal-size shards. all-reduce: no padding, '
-        'twice the gradient traffic and an uneven all-gather of whole tensors; '
-        'needed for blockwise FP8 params and Muon chunked optimizer-state '
-        'offload. Other parameters always use reduce-scatter, and torch_dist '
-        'checkpoints load with either. The legacy layer-wise layout was '
-        'removed; see docs/user-guide/features/dist_optimizer.md.',
+        default='padded',
+        choices=LAYER_WISE_PARAM_LAYOUTS,
+        help='Layout of LayerWise-managed parameters. padded (default) uses equal-size shards '
+        'and reduce-scatters gradients. compact removes shard padding, all-reduces gradients '
+        'and gathers whole parameters from their owners. Blockwise FP8 parameter gather and '
+        'Muon chunked optimizer-state offload require compact. Both layouts load the same '
+        'torch_dist optimizer checkpoints.',
     )
     group.add_argument(
         '--use-nccl-ub',

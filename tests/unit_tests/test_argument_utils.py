@@ -90,21 +90,6 @@ def test_muon_syrk_cli_flag_reaches_optimizer_config_kwargs(enabled):
     assert config_kwargs["muon_use_syrk"] is enabled
 
 
-@pytest.mark.parametrize(
-    "flags, collective",
-    [
-        ([], "reduce-scatter"),
-        (["--second-order-optimizer-grad-collective", "reduce-scatter"], "reduce-scatter"),
-        (["--second-order-optimizer-grad-collective", "all-reduce"], "all-reduce"),
-    ],
-)
-def test_second_order_optimizer_grad_collective_cli_defaults_to_reduce_scatter(flags, collective):
-    parser = add_megatron_arguments(ArgumentParser())
-    args = parser.parse_args(flags)
-    kwargs = _default_config_from_args(OptimizerConfig, args, return_instance=False)
-    assert kwargs["second_order_optimizer_grad_collective"] == collective
-
-
 @pytest.mark.parametrize("count", [2, 3])
 def test_fsdp_buffer_count_cli_reaches_ddp_config(count):
     parser = add_megatron_arguments(ArgumentParser())
@@ -1760,6 +1745,16 @@ def test_optimizer_model_constraints_use_the_model_owner(native_model, valid, co
         cfg.validate()
 
 
+@pytest.mark.parametrize("layout", [None, "padded", "compact"])
+def test_layer_wise_param_layout_cli(monkeypatch, layout):
+    argv = ["train", "--optimizer", "muon", "--use-distributed-optimizer"]
+    if layout is not None:
+        argv.extend(["--layer-wise-param-layout", layout])
+    monkeypatch.setattr(sys, "argv", argv)
+    config = _default_config_from_args(OptimizerConfig, parse_args())
+    assert config.layer_wise_param_layout == (layout or "padded")
+
+
 @pytest.mark.parametrize("optimizer", ["adam", "sgd", "muon", "dist_muon"])
 def test_legacy_checkpoint_gloo_requirement_uses_effective_optimizer(monkeypatch, optimizer):
     args = _minimal_training_args(monkeypatch)
@@ -1771,13 +1766,24 @@ def test_legacy_checkpoint_gloo_requirement_uses_effective_optimizer(monkeypatch
         validate_args(args)
 
 
-@pytest.mark.parametrize("optimizer", ["adam", "muon", "dist_muon"])
-def test_mem_efficient_reshardable_checkpoint_gloo_requirement(monkeypatch, optimizer):
+@pytest.mark.parametrize(
+    ("optimizer", "distributed", "layer_wise"),
+    [
+        ("adam", True, False),
+        ("muon", True, False),
+        ("dist_muon", False, False),
+        ("muon", False, True),
+    ],
+)
+def test_mem_efficient_reshardable_checkpoint_gloo_requirement(
+    monkeypatch, optimizer, distributed, layer_wise
+):
     """Every optimizer that builds a DistributedOptimizer needs Gloo for the mem-efficient
     fully reshardable format, including the one both LayerWise layouts build for Muon."""
     args = _minimal_training_args(monkeypatch)
     args.optimizer = optimizer
-    args.use_distributed_optimizer = True
+    args.use_distributed_optimizer = distributed
+    args.use_layer_wise_distributed_optimizer = layer_wise
     args.use_gloo_process_groups = False
     args.ckpt_format = "torch_dist"
     args.dist_ckpt_optim_fully_reshardable = True

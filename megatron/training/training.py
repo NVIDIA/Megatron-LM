@@ -3901,7 +3901,7 @@ def wrap_model_chunks_with_ddp(
     ddp_config,
     *,
     use_layer_wise_distributed_optimizer=False,
-    second_order_optimizer_grad_collective="reduce-scatter",
+    layer_wise_param_layout="padded",
     DP=DDP,
     pg_collection=None,
     bucket_sizes=None,
@@ -3918,7 +3918,7 @@ def wrap_model_chunks_with_ddp(
     - ``use_layer_wise_distributed_optimizer=True`` forces
       ``ddp_config.use_distributed_optimizer=True`` and computes per-chunk layouts via
       :meth:`LayerWiseDistributedOptimizer.compute_full_param_layout` for
-      ``second_order_optimizer_grad_collective``.
+      ``layer_wise_param_layout``.
     - Non-layerwise with ``ddp_config.use_distributed_optimizer=True`` computes per-chunk
       byte-level layouts via :meth:`DistributedOptimizer.compute_full_param_layout`.
     - Otherwise no layouts are computed.
@@ -3933,8 +3933,8 @@ def wrap_model_chunks_with_ddp(
         ddp_config: :class:`DistributedDataParallelConfig`. Mutated in place when
             ``use_layer_wise_distributed_optimizer=True``.
         use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
-        second_order_optimizer_grad_collective: See
-            ``OptimizerConfig.second_order_optimizer_grad_collective``.
+        layer_wise_param_layout: See
+            ``OptimizerConfig.layer_wise_param_layout``.
         DP: The DDP class to construct (``DistributedDataParallel`` or an FSDP
             variant).
         pg_collection: Optional :class:`ProcessGroupCollection`. When provided,
@@ -3961,7 +3961,7 @@ def wrap_model_chunks_with_ddp(
             model_chunks,
             ddp_config,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
-            second_order_optimizer_grad_collective=second_order_optimizer_grad_collective,
+            layer_wise_param_layout=layer_wise_param_layout,
         )
         if compute_layout is not None:
             layout_pgs = (
@@ -4324,9 +4324,7 @@ def get_model(
                 config,
                 ddp_config,
                 use_layer_wise_distributed_optimizer=cfg.optimizer.use_layer_wise_distributed_optimizer,
-                second_order_optimizer_grad_collective=(
-                    cfg.optimizer.second_order_optimizer_grad_collective
-                ),
+                layer_wise_param_layout=cfg.optimizer.layer_wise_param_layout,
                 DP=DP,
                 pg_collection=pg_collection if ddp_config.use_megatron_fsdp else None,
                 bucket_sizes=per_chunk_bucket_sizes,
@@ -4439,12 +4437,9 @@ def setup_model_and_optimizer(
             )
 
             layer_wise_kwargs = {}
-            if cfg.optimizer.use_layer_wise_distributed_optimizer:
-                # Only LayerWise wrapping reads the collective. Builders written against the
-                # earlier signature keep working for every other optimizer.
-                layer_wise_kwargs["second_order_optimizer_grad_collective"] = (
-                    cfg.optimizer.second_order_optimizer_grad_collective
-                )
+            if wrap_with_ddp and cfg.optimizer.use_layer_wise_distributed_optimizer:
+                # Older builders do not accept the LayerWise-only layout keyword.
+                layer_wise_kwargs["layer_wise_param_layout"] = cfg.optimizer.layer_wise_param_layout
             return builder.build_distributed_models(
                 pg_collection=pg_collection,
                 ddp_config=cfg.ddp,
