@@ -58,10 +58,17 @@ the sampled count or changes global RNG state.
 The retired per-data-parallel-rank policy is preserved on the local branch
 `elastic-latent-recurrence-independent-dp` at `cffe0d0fe5`.
 
-`--inference-n-loops` sets the fixed depth that the caller forwards during
-evaluation. If omitted, the caller uses the largest training-distribution count.
-Evaluation never samples and is unaffected by per-microbatch sampling. To select
-a fixed depth when calling Core directly, pass it on the forward:
+`--inference-n-loops` sets the depth for single-depth evaluation. If omitted, the
+caller uses the largest training-distribution count. Evaluation never samples
+and is unaffected by per-microbatch sampling.
+
+Use `--eval-n-loops 1 2 4` to sweep specific depths during validation and test,
+including with `--skip-train`. Each depth runs on the same `--eval-iters` batches,
+with separate loss and perplexity metrics (e.g., `lm loss [loops=4]`). The sweep
+supersedes `--inference-n-loops` for these metrics, but does not change the
+training policy or the depth used by optional non-loss evaluation hooks.
+
+To select a fixed depth when calling Core directly, pass it on the forward:
 
 ```python
 model.eval()

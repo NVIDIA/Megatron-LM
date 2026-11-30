@@ -212,6 +212,47 @@ def test_cli_rejects_non_positive_inference_loop_counts(monkeypatch, value):
         validate_args(parse_args())
 
 
+@pytest.mark.parametrize(
+    "pattern, counts, error",
+    [
+        (":*-:", ["1", "2", "4"], None),
+        (":*-:", ["0", "2"], "positive integer"),
+        (":*-:", ["2", "2"], "must be distinct"),
+        ("*-", ["1", "2"], "requires ':' boundaries"),
+    ],
+)
+def test_cli_validates_evaluation_loop_counts(monkeypatch, pattern, counts, error):
+    from megatron.training.arguments import parse_args, validate_args
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "pretrain_hybrid.py",
+            f"--hybrid-layer-pattern={pattern}",
+            "--hidden-size",
+            "128",
+            "--num-attention-heads",
+            "4",
+            "--seq-length",
+            "4",
+            "--max-position-embeddings",
+            "4",
+            "--micro-batch-size",
+            "1",
+            "--eval-n-loops",
+            *counts,
+        ],
+    )
+    args = parse_args()
+    if error is None:
+        validate_args(args)
+        assert args.eval_n_loops == [1, 2, 4]
+    else:
+        with pytest.raises(ValueError, match=error):
+            validate_args(args)
+
+
 def test_recurrence_boundaries_do_not_shift_dsv4_layer_metadata():
     from megatron.training.models.deepseek_v4 import normalize_dsv4_hybrid_csa_compress_ratios
 

@@ -4,10 +4,39 @@
 
 import math
 import random
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
 
 from megatron.core.models.hybrid.recurrence import validate_loop_count
+
+_EVALUATION_LOOP_COUNT: ContextVar[int | None] = ContextVar("evaluation_loop_count", default=None)
+
+
+def validate_evaluation_loop_counts(counts: Sequence[int] | None, pattern: str | None) -> None:
+    """Validate the depth list and reject sweeps on architectures without recurrent regions."""
+    if counts is None:
+        return
+    if ":" not in (pattern or ""):
+        raise ValueError("--eval-n-loops requires ':' boundaries in --hybrid-layer-pattern")
+    if not counts:
+        raise ValueError("--eval-n-loops requires at least one loop count")
+    for count in counts:
+        validate_loop_count(count, "Each --eval-n-loops count")
+    if len(set(counts)) != len(counts):
+        raise ValueError("--eval-n-loops counts must be distinct")
+
+
+@contextmanager
+def evaluation_loop_count(count: int) -> Iterator[None]:
+    """Supply one depth to the evaluation forward caller without mutating its run config."""
+    token = _EVALUATION_LOOP_COUNT.set(count)
+    try:
+        yield
+    finally:
+        _EVALUATION_LOOP_COUNT.reset(token)
 
 
 @dataclass(frozen=True)
@@ -80,11 +109,15 @@ def recurrence_forward_kwargs(
     """Select an explicit depth using the same logical step and microbatch on every rank."""
     if ":" not in (getattr(config, "hybrid_layer_pattern", None) or ""):
         return {}
+    if not training:
+        eval_count = _EVALUATION_LOOP_COUNT.get()
+        if eval_count is not None:
+            return {"n_loops": eval_count}
+        inference_count = getattr(config, "inference_n_loops", None)
+        if inference_count is not None:
+            validate_loop_count(inference_count, "inference_n_loops")
+            return {"n_loops": inference_count}
     policy = LoopDistribution.from_string(getattr(config, "n_loops_distribution", None))
-    inference_count = getattr(config, "inference_n_loops", None)
-    if not training and inference_count is not None:
-        validate_loop_count(inference_count, "inference_n_loops")
-        return {"n_loops": inference_count}
     if (
         training
         and len(policy.counts) > 1
