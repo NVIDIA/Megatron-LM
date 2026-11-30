@@ -201,20 +201,9 @@ class FsdpModule:
                 return
             group = get_containing_parameter_group(parameter)
             assert group is not None
-            # Repeated contributions must accumulate before this parameter is copied.
-            if (
-                group.requires_inner_reduction
-                and module._trainable_parameter_countdown.initial_value
-                == module._num_trainable_parameters
-            ):
-                current_stream = module.context.current_stream()
-                reduction_stream = module.context.inner_reduction_stream
-                if group.partial_grad is None:
-                    with torch.cuda.stream(reduction_stream):
-                        group.partial_grad = group.allocate_partial_grad_buffer()
-                current_stream.wait_stream(reduction_stream)
+            if group.partial_grad is not None:
                 group.copy_gradient_to_partial_buffer(index, group.partial_grad)
-                reduction_stream.wait_stream(current_stream)
+                module.context.inner_reduction_stream.wait_stream(module.context.current_stream())
             if module._trainable_parameter_countdown.decrement():
                 post_accumulate_grad_hook(module)
 
@@ -449,6 +438,22 @@ class FsdpModule:
             # _reduce_gradient_groups.
 
         self.unshard(Phase.BACKWARD, prefetch=not context.is_recording_execution_order)
+
+        # Autograd carries this allocation wait to the unit's gradient producers.
+        # Repeated-contribution windows and delayed wgrads retain module-end packing.
+        if (
+            self._trainable_parameter_countdown.initial_value == self._num_trainable_parameters
+            and all(
+                not getattr(parameter.unsharded, "skip_backward_post_hook", False)
+                for parameter in self._trainable_fsdp_parameters()
+            )
+        ):
+            for group in self._parameter_groups:
+                if group.requires_grad and group.requires_inner_reduction:
+                    with torch.cuda.stream(context.inner_reduction_stream):
+                        if group.partial_grad is None:
+                            group.partial_grad = group.allocate_partial_grad_buffer()
+                    current_stream.wait_stream(context.inner_reduction_stream)
 
     def post_backward(self) -> None:
         """Finish this module's backward and release weights when safe."""
