@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # Portions adapted from NVIDIA-NeMo/RL under Apache-2.0.
-# https://github.com/NVIDIA-NeMo/RL/tree/34dd6b3b4f8f108554ec0c9312d83ba7e639da9d
 """Plan and publish tensor sharing between co-resident Megatron workers."""
 
 from __future__ import annotations
