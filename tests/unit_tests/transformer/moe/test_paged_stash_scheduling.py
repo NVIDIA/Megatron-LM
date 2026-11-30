@@ -11,12 +11,7 @@ from megatron.core.transformer.moe import paged_stash
 
 
 def _config(**kwargs):
-    return TransformerConfig(
-        num_layers=1,
-        hidden_size=128,
-        num_attention_heads=4,
-        **kwargs,
-    )
+    return TransformerConfig(num_layers=1, hidden_size=128, num_attention_heads=4, **kwargs)
 
 
 def test_paged_stash_scheduling_defaults():
@@ -104,7 +99,9 @@ def test_recording_retains_only_gpu_suffix(monkeypatch, offload_factor, columnwi
         pinned = state._pinned_offload_buffer
         if offload_factor:
             assert pinned.is_pinned() and pinned.shape == (prefix, width)
-            assert torch.equal(pinned.view(torch.uint8)[:prefix_rows], reference[:prefix_rows].cpu())
+            assert torch.equal(
+                pinned.view(torch.uint8)[:prefix_rows], reference[:prefix_rows].cpu()
+            )
             pinned_addresses.add(pinned.data_ptr())
         else:
             assert pinned is None
@@ -157,8 +154,7 @@ def test_recording_retains_only_gpu_suffix(monkeypatch, offload_factor, columnwi
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("offload_factor", [0.0, 0.5])
 @pytest.mark.parametrize(
-    "stash_first,limit,lookahead",
-    [(True, 0, 1), (False, 1, 1), (True, 0, 0), (False, 1, 2)],
+    "stash_first,limit,lookahead", [(True, 0, 1), (False, 1, 1), (True, 0, 0), (False, 1, 2)]
 )
 def test_paged_stash_round_trip_across_graph_replays(
     monkeypatch, offload_factor, stash_first, limit, lookahead

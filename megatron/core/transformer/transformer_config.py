@@ -1870,7 +1870,8 @@ class TransformerConfig(ModelParallelConfig):
 
     paged_stash_offload_factor: float = 0.0
     """When moe_paged_stash is True and > 0: offload this fraction of avg_num_tokens to pinned
-    memory; rest goes to GPU stash. 0.0 = all to stash. Must be <= moe_expert_rank_capacity_factor."""
+    memory; rest goes to GPU stash. 0.0 = all to stash.
+    Must be <= moe_expert_rank_capacity_factor."""
 
     paged_stash_stash_first: bool = True
     """Submit the current stash before prefetching the next restore when both are ready."""
