@@ -35,6 +35,7 @@ def exact(a, b):
 
 @pytest.fixture(params=[(1, 32), (3, 16), (3, 32)])
 def canonical_mixer(request, monkeypatch):
+    monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
     monkeypatch.setattr(tuning_policy, "_deterministic_override", True)
     Utils.initialize_model_parallel()
     model_parallel_cuda_manual_seed(123)
@@ -425,6 +426,7 @@ def test_sequence_parallel_training(monkeypatch, tp_size, num_householder, block
 
     if Utils.world_size < tp_size:
         pytest.skip(f"requires at least {tp_size} GPUs")
+    monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
     monkeypatch.setattr(tuning_policy, "_deterministic_override", True)
     Utils.initialize_model_parallel(tensor_model_parallel_size=tp_size)
     model_parallel_cuda_manual_seed(123)

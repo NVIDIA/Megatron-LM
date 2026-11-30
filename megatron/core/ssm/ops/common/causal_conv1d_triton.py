@@ -222,7 +222,11 @@ def causal_conv1d_update_kernel(
         elif WIDTH == 3:
             out_val += w0 * x_val_0 + w1 * x_val_1 + w2 * x_val_2
         elif WIDTH == 4:
-            out_val += w0 * x_val_0 + w1 * x_val_1 + w2 * x_val_2 + w3 * x_val_3
+            # Match training and varlen prefill: include bias before the taps.
+            out_val += w0 * x_val_0
+            out_val += w1 * x_val_1
+            out_val += w2 * x_val_2
+            out_val += w3 * x_val_3
 
         if SILU_ACTIVATION:
             out_val = out_val * tl.sigmoid(out_val)

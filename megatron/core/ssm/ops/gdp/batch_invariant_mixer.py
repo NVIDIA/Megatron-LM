@@ -6,6 +6,15 @@ from dataclasses import dataclass
 
 import torch
 
+from megatron.core.inference.contexts.attention_context.triton.tensor_ops import (
+    tensor_masked_update,
+)
+from megatron.core.ssm.causal_conv1d import assert_causal_conv1d_deterministic
+from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
+from megatron.core.ssm.ops.common.causal_conv1d_varlen import (
+    causal_conv1d_varlen_carry_states,
+    causal_conv1d_varlen_fn,
+)
 from megatron.core.ssm.ops.common.intermediate_extraction import scatter_intermediate_conv
 from megatron.core.ssm.ops.gdp.batch_invariant import (
     GDPCache,
@@ -14,7 +23,6 @@ from megatron.core.ssm.ops.gdp.batch_invariant import (
     prefill,
     train,
 )
-from megatron.core.ssm.ops.gdp.batch_invariant_conv import causal_conv
 from megatron.core.ssm.packed_seq_helpers import get_cu_seqlens
 
 
@@ -43,6 +51,60 @@ def _cache(mixer, storage):
     )
 
 
+def _causal_conv(
+    x, weight, bias=None, *, initial_state=None, slots=None, cu_seqlens=None, update_state=False
+):
+    """Adapt the existing training and serving convolutions to the BF16 GDP contract."""
+    assert weight.dtype == torch.bfloat16 and (
+        bias is None or bias.dtype == torch.bfloat16
+    ), "Batch-invariant GDP requires BF16 convolution weights and bias"
+    assert x.dtype == torch.bfloat16, "Batch-invariant GDP requires BF16 convolution inputs"
+    weight = weight.reshape(x.shape[-1], 4)
+    requires_grad = torch.is_grad_enabled() and any(
+        value.requires_grad for value in (x, weight, bias) if value is not None
+    )
+    if requires_grad and (initial_state is not None or slots is not None or update_state):
+        raise ValueError("Convolution cache and slot mapping are inference-only")
+    if initial_state is None:
+        if update_state or slots is not None:
+            raise ValueError("Convolution slot mapping and updates require a cache")
+        from causal_conv1d import causal_conv1d_fn
+
+        if requires_grad:
+            assert_causal_conv1d_deterministic(True)
+        # Use one CUDA forward/backward specialization for packed and dense
+        # inputs; its sequence-boundary branch also changes gradient rounding.
+        if cu_seqlens is None:
+            seq_idx = torch.zeros(x.shape[:2], device=x.device, dtype=torch.int32)
+        else:
+            rows = torch.arange(x.shape[1], device=x.device)
+            seq_idx = torch.bucketize(rows, cu_seqlens[1:], right=True).to(torch.int32)[None]
+        return causal_conv1d_fn(
+            x.transpose(1, 2), weight, bias, activation="silu", seq_idx=seq_idx
+        ).transpose(1, 2)
+    assert initial_state.dtype == x.dtype, "GDP convolution history must use the input dtype"
+    state = initial_state if update_state else initial_state.clone()
+    if cu_seqlens is None:
+        return causal_conv1d_update(x, state, weight, bias, "silu", slots)
+    if slots is None:
+        slots = torch.arange(cu_seqlens.numel() - 1, device=x.device, dtype=torch.int32)
+    previous = state[slots.long()]
+    rows = torch.arange(x.shape[1], device=x.device)
+    seq = torch.bucketize(rows, cu_seqlens[1:], right=True).clamp_max(slots.numel() - 1)
+    output = causal_conv1d_varlen_fn(
+        x[0].contiguous(),
+        weight,
+        bias,
+        cu_seqlens,
+        initial_states=previous[:, :, 1:],
+        precomputed_seq_idx=seq.to(torch.int32),
+        precomputed_seq_start=cu_seqlens[seq],
+    )
+    updated = causal_conv1d_varlen_carry_states(x[0], cu_seqlens, previous)
+    tensor_masked_update(state, slots, updated)
+    return output.masked_fill((slots[seq] < 0)[:, None], 0).unsqueeze(0)
+
+
 def _prepare(
     mixer,
     zvkqba,
@@ -67,7 +129,7 @@ def _prepare(
             conv_snapshots,
             mixer.d_conv,
         )
-    x = causal_conv(
+    x = _causal_conv(
         x.contiguous(),
         runtime_cp.helper.get_conv1d_weight(),
         runtime_cp.helper.get_conv1d_bias(),

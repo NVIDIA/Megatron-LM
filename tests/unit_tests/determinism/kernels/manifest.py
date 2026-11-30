@@ -578,7 +578,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/ssm/ops/common/intermediate_extraction.py",
             "megatron/core/ssm/ops/common/determinism.py",
         ),
-        tests=(K + "test_ssm_kernels.py",),
+        tests=(K + "test_ssm_kernels.py", K + "test_gdp_batch_invariant.py"),
         kind="triton",
         notes="determinism.py provides ordered workspaces and re-exports the shared tuning "
         "policy; SSM replay checks that runtime pinning covers the module-level autotuners, "
@@ -586,13 +586,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="ssm_gdp_batch_invariant",
-        sources=(
-            "megatron/core/ssm/ops/gdp/batch_invariant.py",
-            "megatron/core/ssm/ops/gdp/batch_invariant_conv.py",
-        ),
+        sources=("megatron/core/ssm/ops/gdp/batch_invariant.py",),
         tests=(K + "test_gdp_batch_invariant.py",),
         kind="triton",
-        notes="Shared canonical GDP and conv4 forward; deterministic differentiated recurrence.",
+        notes="Shared canonical GDP forward and deterministic differentiated recurrence.",
     ),
     KernelEntry(
         name="ssm_gdp_batch_invariant_mixer",

@@ -56,7 +56,7 @@ def _causal_conv1d_varlen_kernel(
 
     c_off = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)  # (BLOCK_C,)
     c_mask = c_off < conv_dim
-    t_off = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)  # (BLOCK_T,)
+    t_off = pid_t.to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)  # (BLOCK_T,)
     t_mask = t_off < total_tokens
 
     # Load bias: (BLOCK_C,) broadcast to (BLOCK_T, BLOCK_C)
@@ -316,13 +316,13 @@ def _causal_conv1d_carry_states_kernel(
     over `D_CONV`, so the index arithmetic lands in registers and needs no
     precomputed plan.
     """
-    pid_req = tl.program_id(0)
+    pid_req = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1)
 
     c_off = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
     c_mask = c_off < conv_dim
 
-    start = tl.load(cu_seqlens_ptr + pid_req).to(tl.int32)
+    start = tl.load(cu_seqlens_ptr + pid_req).to(tl.int64)
     length = tl.load(cu_seqlens_ptr + pid_req + 1).to(tl.int32) - start
 
     for j in tl.static_range(D_CONV):

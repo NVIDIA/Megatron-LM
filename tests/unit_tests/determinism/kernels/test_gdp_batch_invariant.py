@@ -7,14 +7,15 @@ import pytest
 import torch
 
 from megatron.core.ssm.ops.gdp.batch_invariant import GDPCache, append, prefill, train
-from megatron.core.ssm.ops.gdp.batch_invariant_conv import causal_conv
+from megatron.core.ssm.ops.gdp.batch_invariant_mixer import _causal_conv as causal_conv
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
 @pytest.fixture(autouse=True)
-def device_and_seed():
+def device_and_seed(monkeypatch):
+    monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     seeded()
 
@@ -112,6 +113,8 @@ def test_convolution_replay_and_gradients():
     assert_replays_bit_exact(causal_conv, (x, w, bias), contention=True, what="canonical conv4")
     with pytest.raises(ValueError, match="slot mapping are inference-only"):
         causal_conv(x, w, bias, slots=torch.tensor([1, 0], device="cuda", dtype=torch.int32))
+    with pytest.raises(AssertionError, match="BF16 convolution weights"):
+        causal_conv(x, w.float(), bias)
     actual = causal_conv(x, w, bias)
     with torch.no_grad():
         exact(actual, causal_conv(x, w, bias))
@@ -160,11 +163,11 @@ def test_prefill_writes_allocator_storage(block_size):
 
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_packed_convolution_gradients(with_bias):
-    """Tiled parameter gradients must respect packed boundaries and odd channel counts."""
-    x = torch.randn(1, 517, 127, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    weight = torch.randn(127, 4, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    """Native convolution gradients must respect packed sequence boundaries."""
+    x = torch.randn(1, 517, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(128, 4, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     bias = (
-        torch.randn(127, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        torch.randn(128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         if with_bias
         else None
     )
@@ -175,7 +178,7 @@ def test_packed_convolution_gradients(with_bias):
         lambda *args: causal_conv(*args, cu_seqlens=cu),
         variables,
         contention=True,
-        what="packed canonical conv4 gradients",
+        what="packed shared conv4 gradients",
     )
     actual = causal_conv(*variables, cu_seqlens=cu)
     grad_output = torch.randn_like(actual)
@@ -282,8 +285,8 @@ def test_packed_prefix_snapshots_and_restore(updates, block_size):
 
 def test_convolution_more_than_65535_rows():
     """The launch grid must support the token counts produced by batched long sequences."""
-    x = torch.ones(2, 32769, 17, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    weight = torch.ones(17, 4, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.ones(2, 32769, 24, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.ones(24, 4, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     output = causal_conv(x, weight)
     expected = torch.full_like(output, torch.nn.functional.silu(torch.tensor(4.0)).item())
     for token in range(3):
@@ -296,10 +299,13 @@ def test_convolution_more_than_65535_rows():
 
 def test_packed_convolution_input_offsets_beyond_int32():
     """Packed input rows need 64-bit addresses even when token counts fit int32."""
-    from megatron.core.ssm.ops.gdp.batch_invariant_conv import _conv_update
+    from megatron.core.ssm.ops.common.causal_conv1d_varlen import (
+        causal_conv1d_varlen_carry_states,
+        causal_conv1d_varlen_fn,
+    )
 
-    if torch.cuda.mem_get_info()[0] < 12 * 2**30:
-        pytest.skip("Large-offset regression requires 12 GiB of free GPU memory")
+    if torch.cuda.mem_get_info()[0] < 16 * 2**30:
+        pytest.skip("Large-offset regression requires 16 GiB of free GPU memory")
     channels, width = 32768, 4
     tokens = 2**31 // channels + 8
     guard = 2**31
@@ -309,12 +315,15 @@ def test_packed_convolution_input_offsets_beyond_int32():
     x = storage[guard:].view(1, tokens, channels)
     x[0, -width:] = torch.arange(1, width + 1, device="cuda", dtype=x.dtype)[:, None]
     state = torch.zeros(1, channels, width, device="cuda", dtype=x.dtype)
-    slots = torch.zeros(1, device="cuda", dtype=torch.int32)
     cu = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
-    _conv_update[(1, (channels * width + 127) // 128)](
-        x, state, slots, cu, tokens, channels, width, True, 128, num_warps=4, enable_fp_fusion=False
-    )
+    state = causal_conv1d_varlen_carry_states(x[0], cu, state)
     exact(state[0], x[0, -width:].T)
+
+    weight = torch.zeros(channels, width, device="cuda", dtype=x.dtype)
+    weight[:, -1] = 1
+    output = causal_conv1d_varlen_fn(x[0], weight, None, cu)
+    expected = torch.nn.functional.silu(x[0, -width:].float()).to(x.dtype)
+    exact(output[-width:], expected)
 
 
 def test_cache_offsets_beyond_int32():

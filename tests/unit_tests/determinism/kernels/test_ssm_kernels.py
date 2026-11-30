@@ -1128,3 +1128,44 @@ def test_batch_invariant_unfused_mixer_replays_bit_exactly(monkeypatch):
         )
     finally:
         Utils.destroy_model_parallel()
+
+
+@requires_deterministic_conv1d
+def test_conv_decode_bias_matches_training():
+    """Adding bias after the tap sum changes BF16 rounding near cancellation."""
+    from causal_conv1d import causal_conv1d_fn
+
+    from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
+
+    x = (
+        torch.tensor(
+            [-0.298828125, 0.6875, -0.1533203125, 1.1015625], device="cuda", dtype=torch.bfloat16
+        )[None, :, None]
+        .expand(1, 4, 8)
+        .contiguous()
+    )
+    weight = (
+        torch.tensor(
+            [0.244140625, -0.10986328125, -0.00089263916015625, 0.0123291015625],
+            device="cuda",
+            dtype=torch.bfloat16,
+        )[None]
+        .expand(8, 4)
+        .contiguous()
+    )
+    bias = torch.full((8,), 0.134765625, device="cuda", dtype=torch.bfloat16)
+    expected = causal_conv1d_fn(x.transpose(1, 2), weight, bias, activation="silu").transpose(1, 2)
+
+    def forward(values):
+        state = torch.zeros(1, 8, 4, device="cuda", dtype=values.dtype)
+        return torch.cat(
+            [
+                causal_conv1d_update(values[:, i : i + 1], state, weight, bias, "silu", None)
+                for i in range(4)
+            ],
+            dim=1,
+        )
+
+    actual = forward(x)
+    assert torch.equal(actual.view(torch.int16), expected.contiguous().view(torch.int16))
+    assert_replays_bit_exact(forward, (x,), contention=True, what="shared conv bias order")
