@@ -170,14 +170,51 @@ def _check_recompute_matches_no_recompute(distributed_setup, recipe, build, use_
     torch.testing.assert_close(weights, expected_weights, rtol=0, atol=0)
 
 
-def _check_mxfp8_mlp_matches_reference(
-    distributed_setup,
-    mesh,
-    placements,
-    num_microbatches,
-    shard_layout: ShardLayout = ShardLayout.PADDED,
+@pytest.mark.launch_on_gb200
+@requires_mxfp8
+@pytest.mark.parametrize(
+    "placements, shard_layout, num_microbatches, inner_dp_size",
+    [
+        (_ZERO3_PLACEMENTS, ShardLayout.PADDED, 1, None),
+        (_ZERO3_PLACEMENTS, ShardLayout.UNPADDED, 1, None),
+        (_ZERO2_PLACEMENTS, ShardLayout.PADDED, 1, None),
+        (_ZERO2_PLACEMENTS, ShardLayout.UNPADDED, 1, None),
+        (_NO_SHARD_PLACEMENTS, ShardLayout.PADDED, 1, None),
+        (_NO_SHARD_PLACEMENTS, ShardLayout.UNPADDED, 1, None),
+        (_HSDP_PLACEMENTS, ShardLayout.PADDED, 1, 1),
+        (_HSDP_PLACEMENTS, ShardLayout.PADDED, 3, 1),
+        (_HSDP_PLACEMENTS, ShardLayout.PADDED, 1, 4),
+        (_HSDP_PLACEMENTS, ShardLayout.PADDED, 3, 4),
+        (_HFSDP_PLACEMENTS, ShardLayout.PADDED, 1, 1),
+        (_HFSDP_PLACEMENTS, ShardLayout.PADDED, 3, 1),
+        (_HFSDP_PLACEMENTS, ShardLayout.PADDED, 1, 4),
+        (_HFSDP_PLACEMENTS, ShardLayout.PADDED, 3, 4),
+    ],
+    ids=str,
+)
+def test_mxfp8_mlp_training_matches_reference(
+    distributed_setup, placements, shard_layout, num_microbatches, inner_dp_size
 ):
-    """Train an MXFP8 MLP with MFSDP and check its losses track an unsharded reference."""
+    """MXFP8 MLP losses on 1-D and 2-D DP meshes track an independently trained unsharded model.
+
+    With ``ShardLayout.UNPADDED`` the two weights (128x64 and 32x128) pack into 12288 elements
+    split at 32-row block boundaries, so on 8 ranks some ranks own no weight rows at all.
+    """
+    world_size = distributed_setup.world_size
+    if world_size < 2:
+        pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
+    mesh_shape = (world_size,)
+    mesh_dim_names = None
+    if inner_dp_size is not None:
+        if world_size < 2 * inner_dp_size or world_size % inner_dp_size != 0:
+            pytest.skip(
+                "Requires at least two outer ranks and world size divisible by inner DP size."
+            )
+        mesh_shape = (world_size // inner_dp_size, inner_dp_size)
+        mesh_dim_names = ("dp_outer", "dp_inner")
+    mesh = init_device_mesh(
+        distributed_setup.device.type, mesh_shape, mesh_dim_names=mesh_dim_names
+    )
     device = distributed_setup.device
     recipe = MXFP8BlockScaling()
     with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
@@ -255,60 +292,6 @@ def _check_mxfp8_mlp_matches_reference(
     # BF16 reduction order can make the independent optimizer updates differ.
     torch.testing.assert_close(
         torch.stack(sharded_losses), torch.stack(reference_losses), rtol=0, atol=3e-3
-    )
-
-
-@pytest.mark.launch_on_gb200
-@requires_mxfp8
-@pytest.mark.parametrize(
-    "placements, shard_layout, num_microbatches, inner_dp_size",
-    [
-        (_ZERO3_PLACEMENTS, ShardLayout.PADDED, 1, None),
-        (_ZERO3_PLACEMENTS, ShardLayout.UNPADDED, 1, None),
-        (_ZERO2_PLACEMENTS, ShardLayout.PADDED, 1, None),
-        (_ZERO2_PLACEMENTS, ShardLayout.UNPADDED, 1, None),
-        (_NO_SHARD_PLACEMENTS, ShardLayout.PADDED, 1, None),
-        (_NO_SHARD_PLACEMENTS, ShardLayout.UNPADDED, 1, None),
-        (_HSDP_PLACEMENTS, ShardLayout.PADDED, 1, 1),
-        (_HSDP_PLACEMENTS, ShardLayout.PADDED, 3, 1),
-        (_HSDP_PLACEMENTS, ShardLayout.PADDED, 1, 4),
-        (_HSDP_PLACEMENTS, ShardLayout.PADDED, 3, 4),
-        (_HFSDP_PLACEMENTS, ShardLayout.PADDED, 1, 1),
-        (_HFSDP_PLACEMENTS, ShardLayout.PADDED, 3, 1),
-        (_HFSDP_PLACEMENTS, ShardLayout.PADDED, 1, 4),
-        (_HFSDP_PLACEMENTS, ShardLayout.PADDED, 3, 4),
-    ],
-    ids=str,
-)
-def test_mxfp8_mlp_training_matches_reference(
-    distributed_setup, placements, shard_layout, num_microbatches, inner_dp_size
-):
-    """MXFP8 MLP losses on 1-D and 2-D DP meshes track an independently trained unsharded model.
-
-    With ``ShardLayout.UNPADDED`` the two weights (128x64 and 32x128) pack into 12288 elements
-    split at 32-row block boundaries, so on 8 ranks some ranks own no weight rows at all.
-    """
-    world_size = distributed_setup.world_size
-    if world_size < 2:
-        pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
-    mesh_shape = (world_size,)
-    mesh_dim_names = None
-    if inner_dp_size is not None:
-        if world_size < 2 * inner_dp_size or world_size % inner_dp_size != 0:
-            pytest.skip(
-                "Requires at least two outer ranks and world size divisible by inner DP size."
-            )
-        mesh_shape = (world_size // inner_dp_size, inner_dp_size)
-        mesh_dim_names = ("dp_outer", "dp_inner")
-    mesh = init_device_mesh(
-        distributed_setup.device.type, mesh_shape, mesh_dim_names=mesh_dim_names
-    )
-    _check_mxfp8_mlp_matches_reference(
-        distributed_setup,
-        mesh,
-        placements,
-        num_microbatches=num_microbatches,
-        shard_layout=shard_layout,
     )
 
 
