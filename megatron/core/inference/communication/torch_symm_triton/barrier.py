@@ -1,6 +1,7 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 
-# Adapted from: https://github.com/meta-pytorch/kraken.git
+# Adapted from:
+# https://github.com/meta-pytorch/kraken/blob/819d403b439c7fcb2ca15319dfb3ca9b63f5baee/kraken/_ptx_utils/symm_mem_barrier.py
 
 from unittest.mock import MagicMock
 
@@ -69,13 +70,9 @@ def symm_mem_sync(
     world_size: tl.constexpr,
     hasPreviousMemAccess: tl.constexpr = False,
     hasSubsequentMemAccess: tl.constexpr = False,
-    padded_world_size: tl.constexpr = None,
 ):
     """
     Synchronizes blocks with matching block_id across participating devices.
-
-    tl.arange needs a power of two: a caller whose world_size may not be one passes
-    padded_world_size, a power of two >= world_size, and the extra lanes are masked.
 
     Note: the function itself is not a system level barrier/fence. It is a
     building block for expressing different synchronization patterns.
@@ -106,10 +103,10 @@ def symm_mem_sync(
         block_id = get_flat_bid()
     flat_tid = get_flat_tid()
 
-    if padded_world_size is None:
-        remote_ranks = tl.arange(0, world_size)
-    else:
-        remote_ranks = tl.arange(0, padded_world_size)
+    # tl.arange needs a power-of-two length, so pad the rank vector for any other world size
+    # (e.g. TP 3). Lane i is held by thread i and only threads below world_size signal (see
+    # below), so the padded lanes never touch a signal pad; their loads are masked.
+    remote_ranks = tl.arange(0, triton.next_power_of_2(world_size))
     signal_pad_ptrs = signal_pad_ptrs.to(tl.pointer_type(tl.uint64))
     remote_signal_pad_addrs = tl.load(
         signal_pad_ptrs + remote_ranks, mask=remote_ranks < world_size, other=0

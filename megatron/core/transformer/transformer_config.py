@@ -822,6 +822,16 @@ class TransformerConfig(ModelParallelConfig):
     under the MXFP8 autocast context. Only active when fp8=True and
     fp8_recipe='mxfp8', or with fp4, where the LM head runs under its own MXFP8 autocast."""
 
+    cross_entropy_mxfp8_grad: bool = False
+    """With the MXFP8 LM head (fp8_output_proj) and Transformer Engine's fused cross entropy
+    (cross_entropy_loss_fusion=True, cross_entropy_fusion_impl='te'), let the cross entropy
+    backward return the gradient of the logits already quantized to MXFP8, in the LM head's
+    gradient format, so the LM head does not quantize it again. Transformer Engine writes it
+    from the loss kernel directly with tensor parallel size 1, BF16 logits and token count and
+    vocabulary multiples of 128, and quantizes the BF16 gradient otherwise. Either way the
+    gradient has the bytes the LM head's own quantization would produce. Requires a Transformer
+    Engine whose parallel_cross_entropy accepts grad_quantizer."""
+
     fp8_recipe_attrs: Optional[Dict[str, Any]] = None
     """Attributes to set in the FP8 recipe."""
 
@@ -847,6 +857,19 @@ class TransformerConfig(ModelParallelConfig):
 
     use_kitchen: bool = False
     """Use the kitchen extension for transformer quantization."""
+
+    rmsnorm_impl: Literal["te", "liger"] = "te"
+    """Norm backend of the HybridModel stack spec. HybridModel only; GPTModel rejects it.
+
+    The Hybrid builders and HybridModel's default spec apply it with `with_norm_backend`, so
+    "liger" builds every norm slot of the spec (layer, QK, MoE pre-MLP, MTP and final norms) with
+    Liger-Kernel; a spec passed to HybridModel directly chooses its own norms. Norms fused into a
+    Transformer Engine linear, Mamba's gated norm and norms built outside the spec (MoE's latent
+    fc2 norm, shortcut-MoE norms) stay Transformer Engine. It is not a speedup: Liger is usually
+    slower than Transformer Engine's norms.
+    Requires `normalization="RMSNorm"` and `transformer_impl="transformer_engine"`; see
+    `__post_init__` for the other restrictions.
+    """
 
     use_kitchen_attention: bool = False
     """Use the kitchen extension for attention (instead of TE's attention)."""
@@ -1356,6 +1379,12 @@ class TransformerConfig(ModelParallelConfig):
     minimum of 2 per-graph warmup steps regardless of this value, because the first warmup builds
     the weight-prefetch chain and the second exercises the prefetch path before capture."""
 
+    cuda_graph_pair_hybrid_layers: bool = False
+    """With cuda_graph_impl="transformer_engine", capture each Hybrid mixer layer and the MoE or
+    MLP layer that follows it as one CUDA graph instead of two, and also graph the layers of
+    Hybrid MTP blocks. Layers that cannot be paired keep their own graphs, and unsupported
+    configurations fall back with a warning; see docs/user-guide/features/cuda_graph.md."""
+
     external_cuda_graph: bool = False
     """DEPRECATED and replaced by cuda_graph_impl.
     When set to true, TransformerLayer layers are swapped with user provided CUDA graphs."""
@@ -1534,18 +1563,28 @@ class TransformerConfig(ModelParallelConfig):
     enabled: "te_native" (default: keep the native cuBLASLt kernels and obtain
     invariance via workspace starvation — lowest overhead, no extra
     dependencies, and the configuration verified bitwise-identical to the TE
-    training forward), "deepgemm" (DeepGEMM bf16 kernels), or "triton"
-    (persistent Triton matmul; any dtype)."""
+    training forward) or "triton" (persistent Triton matmul for dense GEMMs, any
+    dtype; grouped expert GEMMs stay native under the same workspace starvation).
+    "deepgemm" is deprecated: it is accepted with a DeprecationWarning and runs
+    as "te_native"."""
 
     batch_invariant_collective: Literal["ordered", "multimem"] = "ordered"
-    """Cross-rank EP combine collective under batch_invariant_mode. "ordered"
-    (default) reduces with an explicit fixed rank-order fp32 Triton kernel —
-    deterministic by construction on any hardware. "multimem" keeps the native
+    """Cross-rank EP combine collective under batch_invariant_mode (TP reductions always use
+    the fp32 rank-order fold of ops/collectives/ordered_reduce.py). "ordered" (default)
+    reduces with an explicit fixed rank-order fp32 Triton kernel — deterministic by
+    construction on any hardware. "multimem" keeps the native
     NVLS in-switch reduce-scatter: measured to return the correctly-rounded
     exact fp32 sum (bitwise-equal to an fp64 reference over 16.7M adversarial
     channels on B200), deterministic and batch-invariant, with better scaling
     at large NVLink domains; software paths that must match it bitwise should
     accumulate in fp64."""
+
+    batch_invariant_peer_tp_size: Optional[int] = None
+    """The other model's tensor-parallel size when matching training and inference forward
+    bits under batch_invariant_mode. Set this to inference TP on the trainer and training
+    TP on inference. Row-parallel linears and native vocab-parallel cross entropy use a
+    common reduction partition derived from both TP sizes. Both models must use the same
+    padded vocabulary. None keeps reductions tied to this model's TP size."""
 
     moe_ep_invariant_combine: bool = False
     """Under batch_invariant_mode, combine each token's expert outputs over one fixed fp32
@@ -1708,6 +1747,15 @@ class TransformerConfig(ModelParallelConfig):
         default=True, metadata={"argparse_meta": {"arg_names": ["--disable-mamba-mem-eff-path"]}}
     )
     """Controls usage of the memory efficient path for Mamba layers."""
+
+    mamba_kernel_backend: Literal["triton", "cudnn"] = "triton"
+    """Kernel backend for the Mamba layers' training conv + SSD, the MambaMixer
+    ``split_conv1d_scan`` submodule when its spec leaves it unset. ``triton`` runs mamba_ssm's
+    fused kernel. ``cudnn`` runs causal-conv1d plus the cuDNN frontend's CuTe DSL Mamba-2
+    kernels (nvidia-cudnn-frontend[cutedsl]>=1.33.0), which need SM100 / SM103 / SM107,
+    mamba_head_dim=64 and mamba_state_dim=128. The selected backend is required to be
+    available; there is no automatic fallback. Inference and the non-memory-efficient path
+    always use the Triton kernels."""
 
     gdp_cutedsl_kernel: bool = False
     """Whether to use the CuTeDSL kernel for the GatedDeltaProduct mixer."""
@@ -1879,13 +1927,14 @@ class TransformerConfig(ModelParallelConfig):
         if self.linear_cp_mode == "chunkwise" and self.linear_cp_layout != "contiguous":
             raise ValueError("linear_cp_mode='chunkwise' requires linear_cp_layout='contiguous'.")
         if (
-            self.context_parallel_size > 1
-            and self.attention_cp_layout == "contiguous"
+            self.attention_cp_layout == "contiguous"
             and self.experimental_attention_variant != "dsv4_hybrid"
-        ):
-            raise ValueError(
-                "attention_cp_layout='contiguous' is not yet supported with context parallelism."
+            and (
+                self.dynamic_context_parallel
+                or (self.context_parallel_size > 1 and self.sequence_packing_scheduler is not None)
             )
+        ):
+            raise ValueError("Contiguous attention CP does not support dynamic CP.")
         if (
             self.context_parallel_size > 1
             and self.linear_cp_layout != self.attention_cp_layout
@@ -1898,12 +1947,36 @@ class TransformerConfig(ModelParallelConfig):
                 f"tensor-parallel size, got {self.tensor_model_parallel_size}."
             )
 
+    @property
+    def batch_invariant_tp_shards(self) -> Optional[int]:
+        """Common reduction partition for this model and its batch-invariant peer."""
+        if self.batch_invariant_peer_tp_size is None:
+            return None
+        return math.lcm(self.tensor_model_parallel_size, self.batch_invariant_peer_tp_size)
+
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
         details.
         """
         super().__post_init__()
+        if self.rmsnorm_impl not in ("te", "liger"):
+            raise ValueError(f"rmsnorm_impl must be 'te' or 'liger', not {self.rmsnorm_impl!r}.")
+        for unsupported, requirement in (
+            (self.normalization != "RMSNorm", "normalization='RMSNorm'"),
+            (
+                self.transformer_impl != "transformer_engine",
+                "transformer_impl='transformer_engine'",
+            ),
+            (
+                self.fused_residual_rmsnorm,
+                "fused_residual_rmsnorm=False (Liger has no residual fusion)",
+            ),
+            (self.use_kitchen, "use_kitchen=False"),
+            (self.experimental_attention_variant is not None, "no experimental_attention_variant"),
+        ):
+            if self.rmsnorm_impl == "liger" and unsupported:
+                raise ValueError(f"rmsnorm_impl='liger' requires {requirement}.")
         self._validate_cp_layouts()
 
         for name in ("mtp_ce_loss_weight", "mtp_kl_loss_weight"):
@@ -2070,6 +2143,12 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(
                 "gdn_kernel_backend must be one of {'transformer_engine', 'fla', 'torch'}, "
                 f"got {self.gdn_kernel_backend!r}."
+            )
+
+        if self.mamba_kernel_backend not in {"triton", "cudnn"}:
+            raise ValueError(
+                "mamba_kernel_backend must be one of {'triton', 'cudnn'}, "
+                f"got {self.mamba_kernel_backend!r}."
             )
 
         if self.dsa_indexer_weights_proj_output_dtype not in ("bf16", "fp32"):
@@ -2298,6 +2377,20 @@ class TransformerConfig(ModelParallelConfig):
             if self.fp8_recipe != Fp8Recipe.mxfp8:
                 raise ValueError(
                     f"fp8_output_proj requires fp8_recipe='mxfp8', got " f"'{self.fp8_recipe}'."
+                )
+
+        if self.cross_entropy_mxfp8_grad:
+            if not self.fp8_output_proj:
+                raise ValueError("cross_entropy_mxfp8_grad requires fp8_output_proj=True.")
+            if not (self.cross_entropy_loss_fusion and self.cross_entropy_fusion_impl == "te"):
+                raise ValueError(
+                    "cross_entropy_mxfp8_grad requires cross_entropy_loss_fusion=True and "
+                    "cross_entropy_fusion_impl='te'."
+                )
+            if self.use_mup:
+                raise ValueError(
+                    "cross_entropy_mxfp8_grad does not support use_mup: the MuP logit scaling "
+                    "between the LM head and the loss would take the MXFP8 gradient."
                 )
 
         # FP4 validation
@@ -4300,25 +4393,57 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.moe_megakernel_backend == "mok":
             if self.cuda_graph_impl in ("local", "transformer_engine"):
-                # Empty modules mean whole-layer capture here, not full_iteration.
-                # Per-layer replay needs per-microbatch ownership or recomputation
-                # of MOK's saved schedule/activations; this bridge has no stash integration.
-                if not self.cuda_graph_modules:
-                    raise ValueError(
-                        "MOK does not support per-layer whole-layer CUDA Graph capture"
-                    )
-                if any(
-                    scope in self.cuda_graph_modules
-                    for scope in (
-                        CudaGraphModule.moe,
-                        CudaGraphModule.moe_router,
-                        CudaGraphModule.moe_preprocess,
-                    )
-                ):
+                if CudaGraphModule.moe_preprocess in self.cuda_graph_modules:
                     raise ValueError(
                         "MOK does not support per-layer CUDA Graph scopes containing "
-                        "moe/moe_router/moe_preprocess"
+                        "moe_preprocess"
                     )
+                if CudaGraphModule.moe_router in self.cuda_graph_modules:
+                    # That graph would end between the router and the megakernel. The graph of a
+                    # MOK layer contains both or neither.
+                    raise ValueError(
+                        "MOK does not support the moe_router CUDA Graph scope; capture the MoE "
+                        "layer with the moe scope or whole-layer capture (empty "
+                        "cuda_graph_modules) and cuda_graph_impl='transformer_engine', or leave "
+                        "the MoE layer out of the CUDA Graph"
+                    )
+                # With the moe scope, or with empty modules (whole-layer capture here, not
+                # full_iteration), the graph covers the router and the megakernel, and its output
+                # is the layer output: MOK has static shapes and no host synchronization after
+                # warm-up. Only the TE implementation refreshes MOK's weight views eagerly before
+                # each replay (TECudaGraphTransformerLayerMixin._before_te_cuda_graph_replay).
+                if not self.cuda_graph_modules:
+                    graph_scope = "whole-layer CUDA Graph capture (empty cuda_graph_modules)"
+                elif CudaGraphModule.moe in self.cuda_graph_modules:
+                    graph_scope = "the moe CUDA Graph scope"
+                else:
+                    graph_scope = None
+                if graph_scope is not None:
+                    if self.cuda_graph_impl != "transformer_engine":
+                        raise ValueError(
+                            f"MOK supports {graph_scope} only with "
+                            "cuda_graph_impl='transformer_engine'"
+                        )
+                    if self.pipeline_model_parallel_size > 1:
+                        # Validated only without pipeline parallelism, where each microbatch's
+                        # backward runs before the next microbatch replays the layer's graph.
+                        # Pipeline schedules keep several microbatches in flight, and per-layer
+                        # MOK replay has not been validated there.
+                        raise ValueError(
+                            f"MOK with {graph_scope} requires pipeline_model_parallel_size=1"
+                        )
+                    if self.recompute_granularity == "selective" and "moe" in (
+                        self.recompute_modules or []
+                    ):
+                        raise ValueError(
+                            f"MOK does not support {graph_scope} with 'moe' in recompute_modules"
+                        )
+                    if not is_te_min_version("2.19.0"):
+                        # Older TE clones every returned parameter gradient on replay; MOK returns
+                        # full-size gradient sentinels for its routed weights.
+                        raise ValueError(
+                            f"MOK with {graph_scope} requires Transformer Engine >= 2.19"
+                        )
             elif self.cuda_graph_impl not in ("none", "full_iteration"):
                 raise ValueError(f"MOK does not support cuda_graph_impl={self.cuda_graph_impl!r}")
 
@@ -4388,8 +4513,10 @@ class TransformerConfig(ModelParallelConfig):
                         self.moe_expert_capacity_factor is None
                         or not self.moe_pad_expert_input_to_capacity
                     ):
+                        # A megakernel backend has static shapes without drop-and-pad.
                         assert (
                             CudaGraphModule.moe not in self.cuda_graph_modules
+                            or self.moe_megakernel_backend is not None
                         ), 'moe cuda graph is only supported with drop-padding MoE.'
                         if self.moe_token_dispatcher_type == 'alltoall' and (
                             self.moe_expert_capacity_factor is not None
@@ -4900,14 +5027,13 @@ class TransformerConfig(ModelParallelConfig):
                     "'tilelang' and 'cudnn' select fused kernels and are MLA-only."
                 )
                 # DSA over MLA supports CP/SP (upstream gates CP on cp_comm_type=allgather
-                # below). The GQA path does not: its min-memory kernels have no
-                # sequence-parallel gather and no CP support yet.
+                # below). The GQA path has no CP support yet. Sequence parallelism is supported
+                # by dynamic-batching inference only: its indexer gathers the sequence shards.
+                # Training and static inference (DSGQACoreAttention.forward) reject it at run
+                # time, since the min-memory kernels have no sequence-parallel gather.
                 assert (
                     self.context_parallel_size == 1
                 ), "Context parallelism is not supported by DSA over GQA."
-                assert (
-                    not self.sequence_parallel
-                ), "Sequence parallelism is not supported by DSA over GQA."
             assert not self.apply_rope_fusion, "RoPE fusion is not supported for DSAttention"
             if min_memory_dsa_backend:
                 if dense_dsa_warmup:
@@ -4949,6 +5075,12 @@ class TransformerConfig(ModelParallelConfig):
             assert (
                 self.num_moe_experts is None
             ), "--inference-fuse-tp-communication is not supported for MoE models."
+            # The fused reduce-scatter + add + norm + all-gather is an NVLS multimem kernel;
+            # batch-invariant mode reduces with the ordered sum instead, and the next layer
+            # would read a symmetric buffer that the fused kernel never wrote.
+            assert (
+                not self.batch_invariant_mode
+            ), "inference_fuse_tp_communication with batch_invariant_mode is not built yet."
 
         if self.inference_disable_triton_nvls_kernels:
             assert self.transformer_impl == "inference_optimized", (
@@ -4961,6 +5093,43 @@ class TransformerConfig(ModelParallelConfig):
                 "flash_attention_version must be one of 2, 3, or 4, got "
                 f"{self.flash_attention_version}"
             )
+
+        if self.batch_invariant_peer_tp_size is not None:
+            assert (
+                self.batch_invariant_mode
+            ), "batch_invariant_peer_tp_size requires batch_invariant_mode"
+            assert (
+                isinstance(self.batch_invariant_peer_tp_size, int)
+                and not isinstance(self.batch_invariant_peer_tp_size, bool)
+                and self.batch_invariant_peer_tp_size > 0
+            ), "batch_invariant_peer_tp_size must be a positive integer"
+            if self.cross_entropy_loss_fusion and self.cross_entropy_fusion_impl == "te":
+                raise ValueError(
+                    "batch_invariant_peer_tp_size needs the native cross entropy: TE's fused "
+                    "cross entropy sums each rank's vocab slice, which depends on the TP size."
+                )
+            if self.batch_invariant_tp_shards > self.tensor_model_parallel_size:
+                # Several shards per rank: the row-parallel forward is one batched cuBLAS GEMM
+                # over the rank's shards plus the ordered reduction, outside TE's linear.
+                unsupported = {
+                    # An MXFP8 GEMM per K-shard is not built yet; per-tensor-scaled FP8/FP4
+                    # would also need one scale per shard to match a rank holding one shard.
+                    "fp8": self.fp8 is not None,
+                    "fp4": self.fp4 is not None,
+                    "quant_recipe": self.quant_recipe is not None,
+                    # The weight gradient is computed in the backward, not deferred to TE.
+                    "delay_wgrad_compute": self.delay_wgrad_compute,
+                    "tp_comm_overlap": self.tp_comm_overlap,
+                    # The caller would reduce one partial per rank, not one per shard.
+                    "moe_shared_expert_overlap": self.moe_shared_expert_overlap,
+                }
+                names = sorted(name for name, enabled in unsupported.items() if enabled)
+                if names:
+                    raise ValueError(
+                        f"Matching peer TP {self.batch_invariant_peer_tp_size} from "
+                        f"tensor_model_parallel_size ({self.tensor_model_parallel_size}) is not "
+                        f"supported with {', '.join(names)} yet."
+                    )
 
         if self.moe_ep_invariant_combine:
             if not self.batch_invariant_mode:
@@ -4982,8 +5151,11 @@ class TransformerConfig(ModelParallelConfig):
         if self.batch_invariant_mode:
             from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
                 _BATCH_INVARIANT_BACKENDS,
+                _resolve_backend,
             )
 
+            # "deepgemm" is deprecated: warn and run as "te_native".
+            self.batch_invariant_backend = _resolve_backend(self.batch_invariant_backend)
             # argparse validates via the Literal annotation; guard here too so
             # programmatic TransformerConfig construction fails at build time
             # rather than inside enable_batch_invariant_mode() after model init.
@@ -5039,88 +5211,34 @@ class TransformerConfig(ModelParallelConfig):
             assert (
                 self.attention_dropout == 0.0
             ), "Batch invariant mode does not support attention dropout"
-            # Every TP reduce-scatter and all-reduce must sum a token's partials in rank order
-            # (megatron.core.tensor_parallel.batch_invariant_reduction), not in an order set
-            # by the token's position. Megatron routes TE's TP reductions there, but the
-            # Userbuffers reduce-scatter overlaps reduce inside the GEMM and TE's operation
-            # fuser calls torch.distributed directly. With two ranks each element is one add,
-            # which has no order to get wrong. All-gather overlaps sum nothing.
-            if self.tensor_model_parallel_size > 2:
-                ub_reduce_scatters = [
-                    name
-                    for name in (
-                        "tp_comm_overlap_rs",
-                        "tp_comm_overlap_rs_dgrad",
-                        "tp_comm_bulk_wgrad",
-                    )
-                    if self.tp_comm_overlap and getattr(self, name)
-                ]
-                assert not ub_reduce_scatters, (
-                    "Batch invariant mode with tensor_model_parallel_size > 2 does not support "
-                    f"the Userbuffers reduce-scatter overlaps {ub_reduce_scatters}: they reduce "
-                    "inside the GEMM, in an order that depends on a token's position in the "
-                    "batch. Set them to False; the all-gather overlaps remain available."
-                )
-                assert not self.use_transformer_engine_op_fuser, (
-                    "Batch invariant mode with tensor_model_parallel_size > 2 does not support "
-                    "use_transformer_engine_op_fuser: TE's fused operations reduce across the "
-                    "tensor-parallel group with NCCL directly, in an order that depends on a "
-                    "token's position in the batch."
-                )
-            # Only te_native leaves TE's GEMMs native; the GEMM the other backends put in their
-            # place cannot run Userbuffers' communication-overlapped GEMMs.
-            assert not self.tp_comm_overlap or self.batch_invariant_backend == "te_native", (
-                "Batch invariant mode supports tp_comm_overlap only with "
-                f"batch_invariant_backend='te_native' (got {self.batch_invariant_backend!r}): "
-                "the batch-invariant GEMM that replaces TE's cannot run Userbuffers' overlapped "
-                "GEMMs."
-            )
             if (self.num_moe_experts or 0) > 0:
-                from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
-                    HAVE_DEEPGEMM_BF16,
-                )
-
                 if self.transformer_impl != "inference_optimized":
                     assert self.moe_token_dispatcher_type == "alltoall", (
                         "Batch-invariant MoE training requires "
                         "moe_token_dispatcher_type='alltoall'."
                     )
-                    if self.batch_invariant_backend == "te_native":
-                        # Import lazily: the TE extension imports TransformerConfig.
-                        from megatron.core.extensions.transformer_engine import (
-                            TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
-                        )
+                    # Both backends run TE's native grouped GEMMs for the experts.
+                    # Import lazily: the TE extension imports TransformerConfig.
+                    from megatron.core.extensions.transformer_engine import (
+                        TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
+                    )
 
-                        assert (
-                            not self.use_transformer_engine_op_fuser
-                        ), "Batch-invariant training does not support TE op fuser."
-                        assert self.moe_use_grouped_tensor or not bool(
-                            int(os.getenv("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM", "0"))
-                        ), (
-                            "Enable device-metadata GEMM with moe_use_grouped_tensor=True, "
-                            "not just NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM, so expert "
-                            "padding uses the required "
-                            f"{TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT}-row alignment."
-                        )
+                    assert (
+                        not self.use_transformer_engine_op_fuser
+                    ), "Batch-invariant training does not support TE op fuser."
+                    assert self.moe_use_grouped_tensor or not bool(
+                        int(os.getenv("NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM", "0"))
+                    ), (
+                        "Enable device-metadata GEMM with moe_use_grouped_tensor=True, "
+                        "not just NVTE_GROUPED_LINEAR_USE_FUSED_GROUPED_GEMM, so expert "
+                        "padding uses the required "
+                        f"{TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT}-row alignment."
+                    )
                 mxfp8_params_enabled = (
                     bool(self.fp8)
                     and self.fp8_recipe == Fp8Recipe.mxfp8
                     and self.fp8_param
                     and not self.fp4
-                )
-                # DeepGEMM is used by the "deepgemm"/"triton" backends, and by
-                # the torch inference path for BF16 experts. MXFP8 experts use
-                # torch scaled_grouped_mm directly and do not need DeepGEMM.
-                needs_deepgemm = self.batch_invariant_backend in ("deepgemm", "triton") or (
-                    self.transformer_impl == "inference_optimized"
-                    and self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.TORCH
-                    and not mxfp8_params_enabled
-                )
-                assert not needs_deepgemm or HAVE_DEEPGEMM_BF16, (
-                    "batch_invariant_mode=True with MoE requires DeepGEMM with bf16 "
-                    "grouped-GEMM bindings (m_grouped_bf16_gemm_nt_contiguous) for "
-                    "this backend combination. "
-                    "Install via `uv pip install -e .[batch_invariant]`."
                 )
                 squared_relu_or_swiglu = (
                     not self.gated_linear_unit and self.activation_func == squared_relu

@@ -13,10 +13,6 @@
   ``general_gemm`` forward plus the corresponding input- and weight-gradient paths.
 * apex ``FusedLayerNorm`` (persistent and non-persistent) and ``FusedScaleMaskSoftmax``
   (causal and padding CUDA kernels).
-* The rank-order sum of batch-invariant mode's TP reduction, on the all-to-all output it
-  reduces when there is no symmetric memory and on peers' symmetric buffers (local buffers
-  stand in for the peers), at power-of-two and other TP sizes. Its multi-rank paths are checked
-  bit for bit in ``tests/unit_tests/tensor_parallel/test_batch_invariant_reduction.py``.
 """
 
 import importlib.util
@@ -33,23 +29,26 @@ from megatron.core.ops.loss.cross_entropy import (
     vocab_parallel_cross_entropy,
 )
 from megatron.core.ops.norm import fused_layer_norm
-from megatron.core.tensor_parallel.batch_invariant_reduction import _rank_ordered_sum
 from megatron.core.tensor_parallel.layers import (
     ColumnParallelLinear,
     RowParallelLinear,
     VocabParallelEmbedding,
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import set_batch_invariant_mode
+from megatron.core.transformer.dot_product_attention import DotProductAttention
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import attention_mask_func
 from megatron.core.utils import init_method_normal
 from tests.unit_tests.determinism.kernels.harness import (
-    LocalSymmetricPeers,
     assert_module_replays_bit_exact,
     assert_replays_bit_exact,
     deterministic_algorithms,
     seeded,
+)
+from tests.unit_tests.determinism.kernels.softmax_offset import (
+    assert_softmax_offset_clipping_replays,
 )
 from tests.unit_tests.test_utilities import Utils
 
@@ -75,6 +74,11 @@ def _config(**overrides):
     return TransformerConfig(**kwargs)
 
 
+def test_learnable_softmax_offset_clipping_replays():
+    """Every local-attention head shard contributes to repeatable TP norm/clipping."""
+    assert_softmax_offset_clipping_replays(DotProductAttention)
+
+
 class TestTensorParallelLayers:
     def setup_method(self, method):
         Utils.initialize_model_parallel()
@@ -82,6 +86,63 @@ class TestTensorParallelLayers:
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("declare_boundary", [False, True])
+    def test_gtp_dynamic_accumulation_replays(self, declare_boundary, monkeypatch):
+        """Changing accumulation windows replay both widened GEMMs and reduced grads exactly."""
+        from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+        from megatron.core.tensor_parallel.layers import (
+            linear_with_grad_accumulation_and_async_allreduce,
+        )
+
+        group = torch.distributed.group.WORLD
+        if not gtp.HAVE_TE or group.size() < 2:
+            pytest.skip("Requires GTP and at least two ranks")
+        seeded(1234 + group.rank())
+        monkeypatch.setattr(gtp.GTP_CONFIG, "async_reduction", False)
+        monkeypatch.setattr(gtp.GTP_CONFIG, "weight_prefetch", False)
+        model = torch.nn.Module()
+        # Keep every shard nonempty under GTP's 16-row alignment.
+        model.output_layer = torch.nn.Linear(
+            64, 16 * group.size(), bias=False, device="cuda", dtype=torch.bfloat16
+        )
+        gtp.wrap_module_params_gtp(model.output_layer, ["weight"], group)
+        gtp.classify_gtp_remat_chains(model)
+        weight = model.output_layer.weight
+        weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+        x = torch.randn(16, 1, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+        def run_windows(inputs):
+            results = []
+            for count in (2, 4, 1):
+                weight.main_grad.zero_()
+                weight.grad = None
+                for index in range(count):
+                    output = linear_with_grad_accumulation_and_async_allreduce(
+                        inputs * (index + 1),
+                        weight,
+                        None,
+                        False,
+                        False,
+                        False,
+                        tp_group=group,
+                        gtp_remat_size=group.size(),
+                    )
+                    if declare_boundary and index == count - 1:
+                        gtp.finalize_gtp_forward_counts(model)
+                    output.sum().backward()
+                gtp.wait_for_gtp_grad_reduction_on_current_stream()
+                results.append(weight.main_grad.detach().clone())
+            return results
+
+        try:
+            outputs, _ = assert_replays_bit_exact(
+                run_windows, (x,), backward=False, replays=3, what="GTP dynamic accumulation"
+            )
+            assert all(torch.count_nonzero(value) > 0 for value in outputs.values())
+        finally:
+            gtp.reset_gtp_state()
+            gtp._GTP_PARAMS.clear()
 
     @pytest.mark.parametrize(
         "deterministic_branch", [True, False], ids=["weight_index", "F.embedding"]
@@ -142,17 +203,20 @@ class TestTensorParallelLayers:
         )
 
     @pytest.mark.parametrize("label_smoothing", [0.0, 0.1])
-    def test_vocab_parallel_cross_entropy_replays(self, label_smoothing):
+    @pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "bi"])
+    def test_vocab_parallel_cross_entropy_replays(self, label_smoothing, batch_invariant):
+        """batch_invariant: the fixed-order vocab-shard sum and the ordered TP fold."""
         seeded()
         tp_group = parallel_state.get_tensor_model_parallel_group()
         logits = torch.randn(4096, 32768, device="cuda", dtype=torch.float32, requires_grad=True)
         target = torch.randint(0, 32768 * tp_group.size(), (4096,), device="cuda")
-        assert_replays_bit_exact(
-            lambda l, t: vocab_parallel_cross_entropy(l, t, label_smoothing, tp_group),
-            (logits, target),
-            replays=3,
-            what="vocab_parallel_cross_entropy",
-        )
+        with set_batch_invariant_mode(batch_invariant):
+            assert_replays_bit_exact(
+                lambda l, t: vocab_parallel_cross_entropy(l, t, label_smoothing, tp_group),
+                (logits, target),
+                replays=3,
+                what="vocab_parallel_cross_entropy",
+            )
 
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
     def test_vocab_parallel_cross_entropy_staged_helpers_match_composite(self, dtype):
@@ -252,7 +316,8 @@ class TestTensorParallelLayers:
     @pytest.mark.skipif(
         te_general_gemm is None, reason="Transformer Engine general_gemm is not available"
     )
-    def test_column_parallel_linear_fp32_output_replays(self):
+    @pytest.mark.parametrize("bias", [False, True])
+    def test_column_parallel_linear_fp32_output_replays(self, bias):
         """Replay the mixed-output GEMM used by FP32 language-model logits."""
         seeded()
         config = _config(hidden_size=512, num_attention_heads=8)
@@ -261,13 +326,20 @@ class TestTensorParallelLayers:
             1024,
             config=config,
             init_method=init_method_normal(0.02),
-            bias=False,
+            bias=bias,
             output_dtype=torch.float32,
         ).cuda()
+        if bias:
+            # The bias is zero-initialized; give the GEMM epilogue values to add.
+            torch.nn.init.normal_(module.bias, std=0.02)
         x = torch.randn(2048, 2, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
 
         outputs, _ = assert_module_replays_bit_exact(
-            module, (x,), replays=3, contention=True, what="column linear[bf16 input, fp32 output]"
+            module,
+            (x,),
+            replays=3,
+            contention=True,
+            what=f"column linear[bf16 input, fp32 output, bias={bias}]",
         )
         assert outputs["out[0]"].dtype is torch.float32
 
@@ -398,56 +470,3 @@ def test_windowed_config_with_fusion_uses_torch_path_replays(with_caller_mask):
         replays=3,
         what=f"FusedScaleMaskSoftmax[torch, swa-fusion{'+padding' if with_caller_mask else ''}]",
     )
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("world_size", [3, 8])
-def test_batch_invariant_rank_ordered_sum_replays(dtype, world_size):
-    """Each element is summed over the ranks' partials in a fixed order: bit-exact on replay,
-    and equal to the fp32 rank-order sum rounded once."""
-    seeded()
-    numel = 1 << 21
-    partials = torch.randn(world_size * numel, device="cuda").to(dtype)
-    ref = partials.view(world_size, numel)[0].float()
-    for p in partials.view(world_size, numel)[1:]:
-        ref = ref + p.float()
-    out, _ = assert_replays_bit_exact(
-        lambda x: _rank_ordered_sum(
-            torch.empty(numel, dtype=dtype, device="cuda"), x, world_size, 0
-        ),
-        (partials,),
-        replays=3,
-        backward=False,
-        contention=True,
-        what=f"_rank_ordered_sum[{dtype}, {world_size} ranks]",
-    )
-    assert torch.equal(out["out"], ref.to(dtype))
-
-
-@pytest.mark.parametrize("world_size", [3, 6, 8])
-def test_batch_invariant_rank_ordered_sum_from_peers_replays(world_size):
-    """The symmetric-memory reading: this rank's segment of every peer's buffer, summed in rank
-    order. TP sizes that are not powers of two pad and mask the barrier's arange."""
-    seeded()
-    numel, rank = 1 << 20, world_size - 1
-    peers = LocalSymmetricPeers(world_size, world_size * numel, torch.bfloat16, rank=rank)
-    for buf in peers.buffers:
-        buf.copy_(torch.randn(buf.numel(), device="cuda"))
-    ref = peers.buffers[0].view(world_size, numel)[rank].float()
-    for buf in peers.buffers[1:]:
-        ref = ref + buf.view(world_size, numel)[rank].float()
-
-    def reduce():
-        peers.prime()
-        out = torch.empty(numel, dtype=torch.bfloat16, device="cuda")
-        return _rank_ordered_sum(out, peers.buffers[rank], world_size, rank, peers)
-
-    out, _ = assert_replays_bit_exact(
-        reduce,
-        (),
-        replays=3,
-        backward=False,
-        contention=True,
-        what=f"_rank_ordered_sum[symmetric memory, {world_size} ranks]",
-    )
-    assert torch.equal(out["out"], ref.to(torch.bfloat16))

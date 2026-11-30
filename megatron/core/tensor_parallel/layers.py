@@ -16,6 +16,7 @@ from typing_extensions import override
 
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.model_parallel_config import ModelParallelConfig
+from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
 from megatron.core.parallel_state import (
     get_expert_gtp_weight_remat_rank,
     get_global_memory_buffer,
@@ -35,9 +36,7 @@ from megatron.core.utils import (
 )
 
 from ..dist_checkpointing.mapping import ShardedStateDict
-from ..transformer.custom_layers.batch_invariant_kernels import is_batch_invariant_mode_enabled
 from ..transformer.utils import make_sharded_tensors_for_checkpoint
-from .batch_invariant_reduction import batch_invariant_all_reduce, batch_invariant_reduce_scatter
 from .mappings import (
     copy_to_tensor_model_parallel_region,
     gather_from_sequence_parallel_region,
@@ -507,21 +506,29 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         if self.reduce_scatter_embeddings:
             # Data format change to avoid explicit tranposes : [b s h] --> [s b h].
-            output_parallel = output_parallel.transpose(0, 1).contiguous()
+            output_parallel = output_parallel.transpose(0, 1)
             if self.use_inference_optimized_reduce_scatter and InferenceMode.is_active():
                 # Deferred to avoid circular import: inference_layers → TE → layers.
                 from .inference_layers import inference_reduce_scatter_to_sequence_parallel_region
 
+                # Passes the transposed view: the symmetric-memory paths copy it into their
+                # buffer in [s b h] layout directly, without a separate contiguous copy.
                 output = inference_reduce_scatter_to_sequence_parallel_region(
                     output_parallel, self.tp_group, self.config
                 )
             else:
                 output = reduce_scatter_to_sequence_parallel_region(
-                    output_parallel, group=self.tp_group
+                    output_parallel.contiguous(),
+                    group=self.tp_group,
+                    ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
                 )
         elif self.tp_group.size() > 1:
             # Reduce across all the model parallel GPUs.
-            output = reduce_from_tensor_model_parallel_region(output_parallel, group=self.tp_group)
+            output = reduce_from_tensor_model_parallel_region(
+                output_parallel,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
+            )
         else:
             output = output_parallel
         return output
@@ -584,10 +591,7 @@ class LinearWithFrozenWeight(torch.autograd.Function):
 
         if ctx.allreduce_dgrad:
             # All-reduce. Note: here async and sync are effectively the same.
-            if is_batch_invariant_mode_enabled():
-                grad_input, _ = batch_invariant_all_reduce(grad_input, ctx.tp_group)
-            else:
-                torch.distributed.all_reduce(grad_input, group=ctx.tp_group)
+            torch.distributed.all_reduce(grad_input, group=ctx.tp_group)
 
         return grad_input, None, None, None, None, None
 
@@ -620,13 +624,14 @@ def _linear_forward(
     )
     # Cross entropy transforms FP32 logits in place. Have TE write through a 2-D view of
     # the final-shaped allocation, then return the owning tensor rather than that view.
+    # cuBLASLt reads the bias in the output dtype, and TE >= 2.21 rejects any other bias dtype.
     te_general_gemm(
         weight,
         input_2d,
         out_dtype=output_dtype,
         layout="TN",
         out=output.view(-1, weight.size(0)),
-        bias=bias,
+        bias=None if bias is None else bias.to(output_dtype),
     )
     return output
 
@@ -861,11 +866,8 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
             )
 
         if ctx.allreduce_dgrad:
-            # Asynchronous all-reduce; in batch-invariant mode the rank-ordered one.
-            if is_batch_invariant_mode_enabled():
-                grad_input, handle = batch_invariant_all_reduce(grad_input, tp_group, async_op=True)
-            else:
-                handle = torch.distributed.all_reduce(grad_input, group=tp_group, async_op=True)
+            # Asynchronous all-reduce
+            handle = torch.distributed.all_reduce(grad_input, group=tp_group, async_op=True)
             # Here we rely on CUDA_DEVICE_MAX_CONNECTIONS=1 to ensure that the
             # all-reduce is scheduled before the weight gradient computation
 
@@ -876,14 +878,9 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                 dim_size, dtype=input.dtype, device=torch.cuda.current_device(), requires_grad=False
             )
             # reduce_scatter
-            if is_batch_invariant_mode_enabled():
-                _, handle = batch_invariant_reduce_scatter(
-                    grad_input, tp_group, output=sub_grad_input, async_op=True
-                )
-            else:
-                handle = dist_reduce_scatter_func(
-                    sub_grad_input, grad_input, group=tp_group, async_op=True
-                )
+            handle = dist_reduce_scatter_func(
+                sub_grad_input, grad_input, group=tp_group, async_op=True
+            )
             # Here we rely on CUDA_DEVICE_MAX_CONNECTIONS=1 to ensure that the
             # reduce scatter is scheduled before the weight gradient computation
 
@@ -975,8 +972,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
             grad_weight = sharded_weight.wgrad_reduce_scatter(grad_weight)
 
         if ctx.sequence_parallel:
-            if handle is not None:
-                handle.wait()
+            handle.wait()
             # Need to return None's as gradient has to flow for all the input arguments
             # provided during forward
             return (
@@ -993,7 +989,7 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                 None,
             )
 
-        if ctx.allreduce_dgrad and handle is not None:
+        if ctx.allreduce_dgrad:
             handle.wait()
 
         return grad_input, grad_weight, grad_bias, None, None, None, None, None, None, None, None
@@ -1112,6 +1108,8 @@ def linear_with_grad_accumulation_and_async_allreduce(
                 )
                 linear_with_grad_accumulation_and_async_allreduce.warned = True
 
+    if gtp_remat_size > 1 and weight.requires_grad:
+        weight.record_wgrad_forward()
     return LinearWithGradAccumulationAndAsyncCommunication.apply(*args)
 
 
@@ -1777,10 +1775,16 @@ class RowParallelLinear(torch.nn.Module):
             output_ = output_parallel
         elif self.sequence_parallel:
             output_ = reduce_scatter_to_sequence_parallel_region(
-                output_parallel, group=self.tp_group
+                output_parallel,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
             )
         else:
-            output_ = reduce_from_tensor_model_parallel_region(output_parallel, group=self.tp_group)
+            output_ = reduce_from_tensor_model_parallel_region(
+                output_parallel,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
+            )
         if not self.skip_bias_add:
             output = (output_ + self.bias) if self.bias is not None else output_
             output_bias = None
