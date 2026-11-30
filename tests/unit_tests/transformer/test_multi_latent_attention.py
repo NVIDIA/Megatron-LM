@@ -7,6 +7,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from inspect import signature
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -21,8 +22,8 @@ from megatron.core.inference.config import InferenceConfig
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
 from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.inference.sampling_params import SamplingParams
-from megatron.core.inference.utils import InferenceMode
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_inference_submodules,
     get_gpt_layer_with_transformer_engine_submodules,
@@ -83,12 +84,13 @@ backend = TESpecProvider()
 linear_qkv_down_proj_options = [backend.linear(), backend.column_parallel_linear()]
 
 
-def _dynamic_flash_attention_call(attention, is_decode_only):
+def _dynamic_flash_attention_call(attention, is_decode_only, absorbed_decode_kernel="flash_mla"):
     """Run a dynamic-batching MLA forward up to the attention kernel and return the kernel's
     bound arguments."""
     attention.eval()
     attention.config.cache_mla_latents = True
     attention.cache_mla_latents = True
+    attention.absorbed_decode_kernel = absorbed_decode_kernel
 
     hidden_states = torch.empty((1, 1, attention.config.hidden_size))
     query = torch.empty((1, 1, 1, 1))
@@ -175,23 +177,30 @@ class TestParallelMLAAttention:
         missing_params = attn_params - mla_params
         assert not missing_params, f"Missing parameters in MultiLatentAttention: {missing_params}"
 
+    @pytest.mark.parametrize("absorbed_decode_kernel", ["flash_mla", None])
     @pytest.mark.parametrize("batch_invariant_mode", [False, True])
     @pytest.mark.parametrize("is_decode_only", [False, True])
     def test_dynamic_inference_forwards_decode_only_to_flash_attention(
-        self, is_decode_only, batch_invariant_mode
+        self, is_decode_only, batch_invariant_mode, absorbed_decode_kernel
     ):
         """Test that MLA runs the absorbed decode kernel for decode-only steps, except in
-        batch-invariant mode, where every step runs the varlen kernel."""
+        batch-invariant mode and on devices without one, where every step runs the varlen
+        kernel."""
         attention = self.parallel_attention
         attention.batch_invariant_mode = batch_invariant_mode
-        flash_call = _dynamic_flash_attention_call(attention, is_decode_only)
-        absorbed = is_decode_only and not batch_invariant_mode
+        flash_call = _dynamic_flash_attention_call(
+            attention, is_decode_only, absorbed_decode_kernel
+        )
+        absorbed = (
+            is_decode_only and not batch_invariant_mode and absorbed_decode_kernel is not None
+        )
         assert flash_call.arguments["is_decode_only"] is absorbed
 
+    @pytest.mark.parametrize("absorbed_decode_kernel", ["flash_mla", None])
     @pytest.mark.parametrize("batch_invariant_mode", [False, True])
     @pytest.mark.parametrize("is_decode_only", [False, True])
     def test_dynamic_inference_up_projects_cached_latents_unless_absorbed(
-        self, is_decode_only, batch_invariant_mode
+        self, is_decode_only, batch_invariant_mode, absorbed_decode_kernel
     ):
         """Test that the cached latents are up-projected to keys and values for every step that
         does not run absorbed attention."""
@@ -199,6 +208,7 @@ class TestParallelMLAAttention:
         attention.eval()
         attention.config.cache_mla_latents = True
         attention.cache_mla_latents = True
+        attention.absorbed_decode_kernel = absorbed_decode_kernel
         attention.batch_invariant_mode = batch_invariant_mode
 
         latents = torch.empty((1, 1, 1))
@@ -215,7 +225,9 @@ class TestParallelMLAAttention:
             attention._adjust_key_value_for_inference(
                 inference_context, latents, latents, None, rotary_pos_emb=None
             )
-        absorbed = is_decode_only and not batch_invariant_mode
+        absorbed = (
+            is_decode_only and not batch_invariant_mode and absorbed_decode_kernel is not None
+        )
         assert uncompress_kv_from_cache.called is not absorbed
 
     @pytest.mark.skipif(not is_te_min_version("2.8.0"), reason="softmax_type requires TE >= 2.8.0")
@@ -2812,6 +2824,52 @@ class TestMLALatentCacheDecode:
 
         assert relative_error(absorbed) < 0.05
         assert relative_error(absorbed_without_sink) > 0.2
+
+    @pytest.mark.launch_on_gb200
+    def test_decode_step_runs_on_this_device(self):
+        """A decode-only step, co-batched with three other requests, matches the prefill of the
+        same token on any device: with FlashMLA on SM90, and unabsorbed elsewhere. On Blackwell
+        FlashMLA's dense decode raises, so the layer must not pick it there."""
+        on_sm90 = torch.cuda.get_device_capability() == (9, 0) and attention_module.HAVE_FMLA
+        if on_sm90 and not _flash_mla_decode_runs():
+            pytest.skip("flash_mla was built without its SM90 decode kernels")
+        attention = self._attention()
+        inputs = self._inputs(attention.config.hidden_size)
+
+        decoded = self._decode(attention, inputs, num_cobatched=3)
+        prefilled = self._prefill(attention, inputs)
+
+        assert attention.absorbed_decode_kernel == ("flash_mla" if on_sm90 else None)
+        error = ((decoded.float() - prefilled.float()).norm() / prefilled.float().norm()).item()
+        assert error < 0.05, f"relative error {error:.3g}"
+
+
+@pytest.mark.parametrize(
+    ("capability", "have_flash_mla", "latent_shape", "expected"),
+    [
+        pytest.param((9, 0), True, (512, 64), "flash_mla", id="sm90"),
+        pytest.param((9, 0), False, (512, 64), None, id="sm90-no-fmla"),
+        pytest.param((9, 0), True, (256, 64), None, id="sm90-rank256"),
+        pytest.param((10, 0), True, (512, 64), None, id="sm100"),
+        pytest.param((10, 3), True, (512, 64), None, id="sm103"),
+        pytest.param((12, 0), True, (512, 64), None, id="sm120"),
+        pytest.param((8, 0), True, (512, 64), None, id="sm80"),
+    ],
+)
+def test_absorbed_mla_decode_kernel_follows_device(
+    capability, have_flash_mla, latent_shape, expected
+):
+    """FlashMLA runs absorbed MLA decode only on SM90, for DeepSeek's latent shape; a layer it
+    does not cover, on Blackwell for example, gets no absorbed decode kernel, and a reason."""
+    config = SimpleNamespace(kv_lora_rank=latent_shape[0], qk_pos_emb_head_dim=latent_shape[1])
+    with (
+        mock.patch.object(torch.cuda, "is_available", return_value=True),
+        mock.patch.object(torch.cuda, "get_device_capability", return_value=capability),
+        mock.patch.object(attention_module, "HAVE_FMLA", have_flash_mla),
+    ):
+        kernel, reason = attention_module.resolve_absorbed_mla_decode_kernel(config)
+    assert kernel == expected
+    assert bool(reason) is (expected is None)
 
 
 def _fused_kv_rope_quant_config(**overrides):
