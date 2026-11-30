@@ -59,7 +59,9 @@ from ..fp8_utils import (
     dequantize_fp8_tensor,
     get_grouped_quantized_members,
     is_float8tensor,
+    is_grouped_mxfp8tensor,
     is_grouped_tensor_with_quantized_storage,
+    is_mxfp8tensor,
     quantize_param_shard,
 )
 from ..full_cuda_graph import FullIterationGradCopy
@@ -557,10 +559,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 if model_param.type() in ['torch.cuda.HalfTensor', 'torch.cuda.BFloat16Tensor']:
 
                     # Generate sharded model param.
-                    if (
-                        cls._is_distopt_quantized_param(model_param)
-                        and config.fp8_recipe != "delayed"
-                    ) or is_nvfp4tensor(model_param):
+                    if cls._model_param_has_no_flat_view(model_param, config.fp8_recipe):
                         # MXFP8Tensor, BlockwiseQTensor, grouped quantized tensors, and NVFP4Tensor
                         # don't support view(-1).
                         shard_model_param = None
@@ -1440,6 +1439,20 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
     def _is_distopt_quantized_param(cls, tensor: torch.Tensor) -> bool:
         """Check if tensor should follow quantized parameter path in dist optimizer."""
         return is_float8tensor(tensor) or cls._is_grouped_quantized_tensor(tensor)
+
+    @classmethod
+    def _model_param_has_no_flat_view(cls, tensor: torch.Tensor, fp8_recipe) -> bool:
+        """Check if a model param cannot be sliced through ``view(-1)``.
+
+        Only delayed-scaling FP8 tensors share plain storage that can be viewed. The run-wide
+        ``fp8_recipe`` identifies them, so it must not be consulted for a tensor whose format
+        is known from its type: an MXFP8 param stored by a per-module recipe in an NVFP4 run,
+        where the run-wide recipe is left at its "delayed" default, would otherwise be
+        dequantized by ``view(-1)`` into a high-precision copy that nothing uses.
+        """
+        if is_nvfp4tensor(tensor) or is_mxfp8tensor(tensor) or is_grouped_mxfp8tensor(tensor):
+            return True
+        return cls._is_distopt_quantized_param(tensor) and fp8_recipe != "delayed"
 
     @classmethod
     def _get_grouped_quantized_members(cls, tensor: torch.Tensor) -> List[torch.Tensor]:

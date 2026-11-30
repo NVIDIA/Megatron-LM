@@ -267,6 +267,25 @@ def test_explicit_restaging_quantizes_nvfp4_before_staging_the_reused_buffer():
     ]
 
 
+@pytest.mark.parametrize("fp8_recipe", ["delayed", "mxfp8", None])
+def test_mxfp8_param_is_never_flat_viewed_by_the_optimizer(fp8_recipe):
+    """In an NVFP4 run the run-wide fp8_recipe stays "delayed", yet these params are MXFP8.
+
+    Taking ``view(-1)`` of one dequantizes it into a BF16 copy that nothing reads.
+    """
+    mxfp8, delayed_fp8 = _param(), _param()
+
+    with (
+        mock.patch(f'{_DISTOPT}.is_mxfp8tensor', side_effect=_is_one_of([mxfp8])),
+        mock.patch(f'{_DISTOPT}.is_float8tensor', side_effect=_is_one_of([mxfp8, delayed_fp8])),
+    ):
+        assert DistributedOptimizer._model_param_has_no_flat_view(mxfp8, fp8_recipe)
+        # Delayed-scaling FP8 tensors do share viewable storage; that case is unchanged.
+        assert DistributedOptimizer._model_param_has_no_flat_view(delayed_fp8, fp8_recipe) == (
+            fp8_recipe != "delayed"
+        )
+
+
 def _ddp_config(**overrides):
     fields = dict(
         fp8_param_gather=False,
