@@ -632,11 +632,25 @@ def test_embedding_floor_through_optimizer_builder(
 
 
 @pytest.mark.parametrize("ddp_embedding", [2], indirect=True, ids=["pp2"])
-def test_embedding_floor_enabled_only_on_input_stage(ddp_embedding):
-    """Both stages finish optimizer setup when only the untied input stage requests the floor."""
+@pytest.mark.parametrize(
+    ("tied", "model_group"),
+    [(False, False), (True, False), (True, True)],
+    ids=["untied", "tied", "tied-model-group"],
+)
+def test_embedding_floor_enabled_only_on_input_stage(ddp_embedding, tied, model_group):
+    """An untied input-only floor trains; a tied one fails setup on both stages.
+
+    If the optimizer's group collection omits the embedding group, the model's names it.
+    """
     input_stage = parallel_state.is_pipeline_first_stage()
     weight = ddp_embedding.module.weight
-    weight.is_word_embedding_parameter = input_stage
+    weight.is_word_embedding_parameter = input_stage or tied
+    weight.shared_embedding = tied
+    pg_collection = None
+    if model_group:  # As a LanguageModule holds it.
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        ddp_embedding.module.embd_group = pg_collection.embd
+        del pg_collection.embd
     config = OptimizerConfig(
         bf16=True,
         use_distributed_optimizer=True,
@@ -647,8 +661,13 @@ def test_embedding_floor_enabled_only_on_input_stage(ddp_embedding):
 
     # Bound the wait if one stage skips the optimizer setup check.
     peers = torch.distributed.new_group(backend="gloo", timeout=timedelta(seconds=30))
+    groups = dict(pg_collection=pg_collection, param_group_process_group=peers)
     try:
-        optimizer = get_megatron_optimizer(config, [ddp_embedding], param_group_process_group=peers)
+        if tied:
+            with pytest.raises(ValueError, match="differ in tied group"):
+                get_megatron_optimizer(config, [ddp_embedding], **groups)
+            return
+        optimizer = get_megatron_optimizer(config, [ddp_embedding], **groups)
         # Both stages must finish setup before either enters optimizer-step collectives.
         torch.distributed.barrier(group=peers)
     finally:

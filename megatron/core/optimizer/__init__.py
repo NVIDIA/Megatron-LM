@@ -1328,8 +1328,9 @@ def get_megatron_optimizer(
         dump_param_to_param_group_map (Optional[str]): path to dump parameter to param group map.
         param_group_process_group (Optional[torch.distributed.ProcessGroup]): group whose ranks
             must construct aligned optimizer parameter groups. ``None`` preserves WORLD alignment.
-            With a parameter norm recipe, it must contain every group that reduces or copies
-            constrained rows. Vocabulary partitions may extend outside it.
+            With a parameter norm recipe, it must contain every group that reduces, copies or
+            ties constrained rows, including tied embedding copies; vocabulary partitions may
+            extend outside it.
 
     Returns:
         Instance of MegatronOptimizer.
@@ -1620,7 +1621,7 @@ def get_megatron_optimizer(
         )
 
     # Once all optimizers are built, check that each constrained parameter has exactly one owner
-    # and that peers agree on reduction order.
+    # and that peers agree on reduction order and tied embedding rules.
     param_norm_check.validate()
     _clear_high_precision_initializers(model_chunks)
     return ChainedOptimizer(optimizers)

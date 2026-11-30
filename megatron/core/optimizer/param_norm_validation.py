@@ -21,9 +21,12 @@ class ParamNormCheck:
 
     - each selected parameter has exactly one DistributedOptimizer owner;
     - for each optimizer and group, every expected peer reports the same ordered entries (an
-      empty report is data), and no stub peer skips a reduction that an active peer schedules.
+      empty report is data), and no stub peer skips a reduction that an active peer schedules;
+    - per embedding group, the trainable shared-embedding copies have the same rules.
 
-    The construction group must contain every group that reduces or replicates constrained vectors.
+    Tied copies use the model's ``embd_group`` or the optimizer's ``pg_collection.embd``.
+    When both identify a group, their member ranks must agree. An active tied group must lie
+    inside the construction group, as must groups that reduce or replicate constrained vectors.
     Vocabulary partitions hold distinct rows and are compared within the construction group.
     """
 
@@ -66,20 +69,20 @@ class ParamNormCheck:
         """Raise the same error on every construction peer if any peer's setup is invalid."""
         if not self.required:
             return
-        tables = {}
+        tables, tied = {}, None
         if self.error is None:
             try:
                 constraints = []
                 if self.recipe is not None:
                     constraints = collect_param_norm_constraints(self.model_chunks, self.recipe)
                 self._check_owners(constraints)
-                tables = self._tables()
+                tables, tied = self._tables(), self._tied_report(constraints)
             except Exception as error:  # Peers wait for this rank in the gather below.
                 self.record_error(error)
         reports = [None] * dist.get_world_size(self.process_group)
-        report = (dist.get_rank(), self.error, tables)
+        report = (dist.get_rank(), self.error, tables, tied)
         dist.all_gather_object(reports, report, group=self.process_group)
-        _raise_first_error([(rank, error) for rank, error, _ in reports], self._cause)
+        _raise_first_error([(rank, error) for rank, error, _, _ in reports], self._cause)
         domain = dist.get_process_group_ranks(self.process_group or dist.group.WORLD)
         _compare(reports, set(domain))
 
@@ -127,6 +130,57 @@ class ParamNormCheck:
                     rows("replica", optimizer_index, full_dp).append((name, rule))
         return tables
 
+    def _tied_report(self, constraints):
+        """Return the embedding group and the rule of each trainable tied copy, or None.
+
+        A copy the recipe skips reports None. A frozen copy, such as a distillation teacher's,
+        is not updated and is left out. A copy with a rule needs a known embedding group.
+        """
+        constrained = {c.parameter: c for c in constraints}
+        copies = dict.fromkeys(
+            param
+            for chunk in self.model_chunks
+            for param in chunk.parameters()
+            if param.requires_grad and getattr(param, "shared_embedding", False)
+        )
+        if not copies:
+            return None
+        model_groups = _model_embedding_groups(self.model_chunks, copies)
+        embd = self.pg_collection.embd
+        groups = set(model_groups.values())
+        if embd is not None:
+            groups.add(embd)
+        else:
+            for param in copies:
+                if param in constrained and param not in model_groups:
+                    name = constrained[param].name
+                    raise ValueError(
+                        f"Cannot find the embedding group of the tied copy {name}. "
+                        "Pass get_megatron_optimizer a pg_collection with embd"
+                    )
+            copies = model_groups
+        # Tied rules are compared on the construction group. Only the endpoint ranks matter.
+        memberships = {tuple(sorted(dist.get_process_group_ranks(group))) for group in groups}
+        if len(memberships) > 1:
+            raise ValueError(
+                f"Tied embedding groups disagree on member ranks: {sorted(memberships)}"
+            )
+        if not memberships:
+            return None
+        rules = [constrained[p].validation_key() if p in constrained else None for p in copies]
+        return memberships.pop(), sorted(rules, key=repr)
+
+
+def _model_embedding_groups(model_chunks, copies):
+    """Return the innermost model embedding group known for each trainable tied copy."""
+    groups = {}
+    for chunk in model_chunks:
+        for module in chunk.modules():  # Outer modules come first, so the innermost holder wins.
+            group = getattr(module, "embd_group", None)
+            if group is not None:
+                groups.update((param, group) for param in module.parameters() if param in copies)
+    return groups
+
 
 def _raise_first_error(errors, cause: Exception | None) -> None:
     """Raise the first recorded error, chained to the original exception on its own rank."""
@@ -138,21 +192,29 @@ def _raise_first_error(errors, cause: Exception | None) -> None:
 
 
 def _compare(reports, domain: set[int]) -> None:
-    """Raise if a group's peers disagree or a scheduled reduction or replica leaves the domain."""
+    """Raise if a group misses a peer, differs, or leaves the domain with an entry or rule.
+
+    A tied copy without a rule reports None, which must match its peers but may leave the domain.
+    """
     by_key = defaultdict(list)
-    for rank, _, tables in reports:
+    for rank, _, tables, tied in reports:
         for key, value in tables.items():
             by_key[key].append((rank, value))
+        if tied is not None:
+            members, rules = tied
+            by_key[("tied", -1, members)].append((rank, (members, False, rules)))
     for key in sorted(by_key, key=repr):
         kind, optimizer_index, _ = key
         participants = by_key[key]
         expected = set(participants[0][1][0])
-        group = f"{kind} group {sorted(expected)} of DistributedOptimizer {optimizer_index}"
+        group = f"{kind} group {sorted(expected)}"
+        if optimizer_index >= 0:
+            group += f" of DistributedOptimizer {optimizer_index}"
         if kind == "partition":
             expected &= domain
         elif not expected <= domain:
-            if not any(rows for _, (_, _, rows) in participants):
-                continue  # No peer here schedules work on this group.
+            if all(row is None for _, (_, _, rows) in participants for row in rows):
+                continue  # No peer here schedules work on this group or ties a rule through it.
             raise ValueError(
                 f"Parameter norm {group} extends outside the optimizer construction group "
                 f"{sorted(domain)}; pass a param_group_process_group that contains it"
