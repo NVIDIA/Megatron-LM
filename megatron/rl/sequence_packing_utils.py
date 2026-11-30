@@ -736,8 +736,12 @@ class SequencePacker:
         # A prompt is the tokens before the first generated one.
         prefix, prefix_len = list(range(len(sequences))), [0] * len(sequences)
         if self.shared_prefix_halo and generation_masks is not None:
+            prompt_lengths = generation_masks.int().argmax(dim=1)
+            # A sequence that ends inside its prompt (its last prompt tokens equal the pad token)
+            # can neither hold nor continue a prompt.
+            prompt_lengths[prompt_lengths > prompt_lengths.new_tensor(seq_lengths)] = 0
             prefix, prefix_len = find_shared_prefixes(
-                sequences_tensor, generation_masks.int().argmax(dim=1), self.shared_prefix_halo
+                sequences_tensor, prompt_lengths, self.shared_prefix_halo
             )
             # Keep the sequences of a prompt together, ordered by their longest sequence.
             longest = {}

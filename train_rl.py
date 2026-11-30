@@ -295,7 +295,9 @@ def forward_step(data_iterator, model: GPTModel, loss_only: bool = False):
     with stimer:
         logprobs_or_hidden_states = get_logprobs(
             model_to_use, tokens, position_ids, no_grad=False,
-            packed_seq_params=packed_seq_params
+            packed_seq_params=packed_seq_params,
+            # The MTP loss of a bin with shared prefixes needs the mask of the generated tokens.
+            loss_mask=loss_mask if cfg.rl.rl_sequence_packing_share_prefixes else None,
         )
 
         if not is_pipeline_last_stage():

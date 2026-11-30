@@ -1320,7 +1320,15 @@ def _scatter_for_context_parallel(
     )
 
 
-def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=False, packed_seq_params=None):
+def get_logprobs(
+    model,
+    tokens,
+    position_ids,
+    no_grad=False,
+    sequence_packing=False,
+    packed_seq_params=None,
+    loss_mask=None,
+):
     """Get sequence logprobs from their token ids.
 
     Args:
@@ -1332,6 +1340,10 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
         packed_seq_params: Optional PackedSeqParams for sequence packing with TE.
             When provided with qkv_format='thd', the input tokens are sliced to
             remove padding before the forward pass, and outputs are padded back.
+        loss_mask: Optional mask of the returned logprobs  [batch, seq_len - 1], 1 where a
+            logprob carries loss. The MTP loss then counts those tokens only. The MTP loss of
+            a bin with shared prefixes needs it: over all tokens it would count a shared prompt
+            once instead of once per sequence.
 
     Returns:
         Next-token logprobs from `forward()` over the input sequences  [batch, seq_len - 1].
@@ -1394,6 +1406,13 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
                     packed_seq_params,
                 )
 
+            # The model masks MTP targets per token: logprob `i` belongs to token `i + 1`.
+            loss_mask_in = None
+            if loss_mask is not None:
+                loss_mask_in = torch.nn.functional.pad(loss_mask, (1, 0))
+                if cp_size > 1:
+                    loss_mask_in = loss_mask_in.index_select(1, cp_scatter.partition_index)
+
             with torch.no_grad() if no_grad else nullcontext():
                 logits_or_hidden_states = model(
                     tokens_in,
@@ -1402,6 +1421,7 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
                     packed_seq_params=packed_seq_params_in,
                     runtime_gather_output=False,
                     fp32_output=fp32_output,
+                    loss_mask=loss_mask_in,
                 )
 
             set_model_config_attribute(model, "flash_decode", flash_decode)

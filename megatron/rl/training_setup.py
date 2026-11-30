@@ -14,6 +14,7 @@ from megatron.core.num_microbatches_calculator import (
     init_num_microbatches_calculator,
     update_num_microbatches,
 )
+from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.utils import get_model_config
 from megatron.rl.inference.disagg import build_disagg_inference_model
 from megatron.rl.rl_utils import inference_model_alloc_context
@@ -177,6 +178,43 @@ def reinitialize_grpo_microbatch_calculator(args: Any, data_parallel_size: int) 
     print_rank_0(f"> GRPO training: num_microbatches set to {get_num_microbatches()}")
 
 
+def _global_aux_loss_coeff(config: Any) -> float:
+    """The coefficient of global_aux_loss, or 0 when the router does not use it."""
+    types, coeffs = config.moe_router_load_balancing_type, config.moe_aux_loss_coeff
+    if isinstance(types, str):
+        types, coeffs = [types], [coeffs]
+    return next((coeff for name, coeff in zip(types, coeffs) if name == "global_aux_loss"), 0.0)
+
+
+def check_share_prefixes_model(config: Any) -> None:
+    """At launch, refuse the model settings that bins with shared prefixes do not support: their
+    first forward comes after the first rollouts."""
+    partial_moe_graphs = {CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess}
+    unsupported = [
+        reason
+        for hit, reason in (
+            (config.hidden_dropout > 0, "hidden dropout"),
+            (config.attention_dropout > 0, "attention dropout"),
+            (config.batch_invariant_mode, "batch-invariant mode"),
+            (config.mamba_kernel_backend == "cudnn", "the cuDNN Mamba backend"),
+            # An MoE layer built with these graphs calls its router without packed_seq_params.
+            (
+                config.cuda_graph_impl == "local"
+                and not partial_moe_graphs.isdisjoint(config.cuda_graph_modules),
+                "CUDA graphs of the MoE router",
+            ),
+            # This loss reduces over the data-parallel ranks. A bin without the fields takes its
+            # rows times the ranks as the token count, a bin with them the tokens of the ranks.
+            (_global_aux_loss_coeff(config) > 0, "global_aux_loss"),
+        )
+        if hit
+    ]
+    if unsupported:
+        raise ValueError(
+            "--rl-sequence-packing-share-prefixes does not support " + ", ".join(unsupported) + "."
+        )
+
+
 class RLSetupCallback(Callback):
     """Builds the RL loop's state at `on_data_init_start` and keeps it for the rollout hooks."""
 
@@ -194,6 +232,8 @@ class RLSetupCallback(Callback):
         cfg = get_run_config()
         self.model = context.model
         self.optimizer = context.optimizer
+        if self._rl_config.rl_sequence_packing_share_prefixes and not cfg.validation.skip_train:
+            check_share_prefixes_model(get_model_config(self.model[0]))
         self.inference_model = build_rl_inference_model(
             self._rl_config,
             args,
