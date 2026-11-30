@@ -307,6 +307,44 @@ def test_distributed_initialization_prefers_config_to_args(
     assert vars(args) == original_args
 
 
+@pytest.mark.parametrize("case", ["bound", "lazy-callback", "no-numa-binding", "no-gpu"])
+def test_numa_binding_uses_active_device_of_initialized_group(monkeypatch, run_config, case):
+    parser = ArgumentParser()
+    arguments.add_megatron_arguments(parser)
+    args = parser.parse_args([])
+    args.rank = 0
+    run_config.dist.lazy_mpu_init = case == "lazy-callback"
+    run_config.dist.bind_to_gpu_numa_node = case != "no-numa-binding"
+    monkeypatch.setattr(run_config, "finalize", Mock())
+    monkeypatch.setattr(initialize, "get_args", lambda: args)
+    for name in ("initialize_runtime_services", "setup_logging", "set_default_log_ranks"):
+        monkeypatch.setattr(initialize, name, Mock())
+    monkeypatch.setattr(initialize.tuning, "install", Mock())
+    for name in ("set_tensor_model_parallel_world_size", "set_tensor_model_parallel_rank"):
+        monkeypatch.setattr(initialize.mpu, name, Mock())
+    # The group's owner selected device 1 for rank 3.
+    calls = Mock()
+    calls.current_device.return_value = 1
+    monkeypatch.setattr(initialize.torch.cuda, "device_count", lambda: 0 if case == "no-gpu" else 2)
+    monkeypatch.setattr(initialize.torch.cuda, "current_device", calls.current_device)
+    monkeypatch.setattr(initialize.torch.cuda, "set_device", calls.set_device)
+    monkeypatch.setattr(initialize, "_bind_to_device_numa_node", calls.bind)
+    monkeypatch.setattr(initialize.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(initialize.torch.distributed, "get_rank", lambda: 3)
+    monkeypatch.setattr(initialize.torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(initialize.torch.distributed, "init_process_group", calls.init_pg)
+
+    finish = initialize.initialize_megatron(
+        allow_no_cuda=True, skip_model_parallel_init=True, skip_random_seed=True
+    )
+    if case == "lazy-callback":
+        finish()
+
+    # Only the binding is added, on the active device: no device is selected, no group created.
+    bind = [call.current_device(), call.bind(1, 3)] if case in ("bound", "lazy-callback") else []
+    assert calls.mock_calls == bind
+
+
 @pytest.mark.parametrize(
     "separate_ag,explicit_pipeline_groups",
     [

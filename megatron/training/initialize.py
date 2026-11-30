@@ -426,6 +426,8 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
         print_rank_0("torch distributed is already initialized, skipping initialization ...")
         args.rank = torch.distributed.get_rank()
         args.world_size = torch.distributed.get_world_size()
+        if device_count > 0 and cfg.dist.bind_to_gpu_numa_node:
+            _bind_to_device_numa_node(torch.cuda.current_device(), args.rank)
 
     else:
 
