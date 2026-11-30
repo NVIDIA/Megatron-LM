@@ -157,6 +157,11 @@ masks. HF numerical comparisons use aligned vocabulary widths and masked trailin
 sequence padding. Unlike HF, an unmasked PAD-token lookup can update its embedding
 row; the HF padding token ID is retained only as export metadata.
 
+TODO: support separate output vocabulary widths in the Core inference controller
+and validate generation for pruned Apertus 1.5 heads. This PR covers conversion
+and model forward/backward execution; controller-based generation with a pruned
+head is not supported yet.
+
 Layer counts and custom `|` pipeline boundaries use Hybrid positions. Equal
 pipeline partitions are derived when boundaries are omitted. VPP is not supported
 by this builder. Conversion rejects attention biases, non-xIELU activations, and
