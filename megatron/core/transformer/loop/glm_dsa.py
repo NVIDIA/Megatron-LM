@@ -72,9 +72,22 @@ class GLMDSALoopStack(GLMRingStack):
         if "glm_index_holder" not in chunk_carriers:
             chunk_carriers["glm_index_holder"] = SimpleNamespace(cp_layout={})
         token = _INDEX_SHARE.set(chunk_carriers["glm_index_holder"])
+        link = None
         try:
-            yield
+            if (
+                getattr(self.config, "loop_ring_mtp_split_depth", 0)
+                and self.loop_ring is not None and self.loop_ring.role == "coda"
+            ):
+                from megatron.core.transformer.loop.ring_selector_p2p import prewarm_coda_link
+
+                if "glm_selector_link" not in chunk_carriers:
+                    chunk_carriers["glm_selector_link"] = prewarm_coda_link(self)
+                link = chunk_carriers["glm_selector_link"]
+            with link.bind() if link is not None else nullcontext():
+                yield
         finally:
+            if link is not None:
+                link.finish_send()
             _INDEX_SHARE.reset(token)
 
     def _run_range(self, x, start, end, ctx, label):

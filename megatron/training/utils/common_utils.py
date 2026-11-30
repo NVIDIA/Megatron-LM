@@ -181,6 +181,8 @@ def calc_params_l2_norm(
 
             # Route to the correct bucket.
             if is_expert:
+                if getattr(param, "mtp_pipeline_replica", False):
+                    continue
                 assert param_is_not_shared(param)
                 param = to_local_if_dtensor(param)
                 data, is_sharded = _get_param_data(

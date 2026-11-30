@@ -1,0 +1,198 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""Early integer DSA selector exchange on adjacent stages of the split-depth ring."""
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from weakref import WeakKeyDictionary
+
+import torch
+import torch.distributed as dist
+
+from megatron.core.pipeline_parallel.schedules import get_schedule_table
+from megatron.core.transformer.loop.shifted_heads_p2p import ShiftedHeadsCommunicator
+
+_ACTIVE = ContextVar("ring_selector_link", default=None)
+_PAIR_GROUPS = WeakKeyDictionary()
+
+
+def current_ring_selector_link():
+    """The original forward's side channel, absent on checkpoint replays."""
+    return _ACTIVE.get()
+
+
+def coda_selector_edges(config, offset, length):
+    """Return the one-based producer ordinals that enter and leave this coda chunk."""
+    from megatron.core.transformer.experimental_attention_variant.dsa import (
+        source_dsa_compute_layer,
+    )
+
+    if not length:
+        return None, None
+    first, last = offset // 2 + 1, (offset + length) // 2
+    coda_start = (config.num_layers - config.loop_coda_sublayers) // 2 + 1
+
+    def source(block):
+        return source_dsa_compute_layer(block, coda_start, config.dsa_indexer_topk_freq)
+
+    incoming = source(first) if source(first) != first else None
+    outgoing = (
+        source(last + 1) if last < config.num_layers // 2 and source(last + 1) <= last else None
+    )
+    if outgoing is not None and outgoing < first:
+        raise ValueError("A coda selector sharing group may cross only one pipeline edge")
+    return incoming, outgoing
+
+
+def _pair_group(pp, left):
+    """Use a separate two-peer communicator for each direction of forward progress.
+
+    Creating adjacent pairs in pipeline order avoids overlapping-group initialization
+    cycles. Independent CP lanes have disjoint members and may initialize concurrently.
+    """
+    cache = _PAIR_GROUPS.setdefault(pp, {})
+    if left not in cache:
+        peers = [dist.get_global_rank(pp, stage) for stage in (left, left + 1)]
+        backend = dist.get_backend(pp)
+        pair = dist.new_group(peers, backend=backend, use_local_synchronization=True)
+        device = torch.device("cuda", torch.cuda.current_device()) if backend == "nccl" else "cpu"
+        # Eagerly create the NCCL communicator before recording any full-iteration graph.
+        dist.all_reduce(torch.zeros(1, dtype=torch.int32, device=device), group=pair)
+        cache[left] = pair
+    return cache[left]
+
+
+class _Endpoints:
+    def __init__(self, pp, config, coda, include_mtp):
+        stage = pp.rank()
+        self.incoming, self.outgoing = coda_selector_edges(
+            config, coda.loop_ring.offset, coda.loop_ring.local.coda
+        )
+        self.mtp_out = include_mtp and stage == pp.size() - 2
+        mtp_in = include_mtp and stage == pp.size() - 1
+        self.width = config.dsa_indexer_topk
+        self.recv_pair = self.send_pair = None
+        if self.incoming is not None or mtp_in:
+            self.recv_pair = _pair_group(pp, stage - 1)
+            self.prev = dist.get_global_rank(pp, stage - 1)
+        if self.outgoing is not None or self.mtp_out:
+            self.send_pair = _pair_group(pp, stage)
+            self.next = dist.get_global_rank(pp, stage + 1)
+
+
+class SelectorLink:
+    """One immutable publication and at most one incoming packet for this visit."""
+
+    def __init__(self, endpoints, *, prewarm=False):
+        self.prewarm = prewarm
+        self.ends = endpoints
+        self.receive = self.send = None
+        self.consumed = False
+
+    @contextmanager
+    def bind(self):
+        token = _ACTIVE.set(self)
+        try:
+            yield self
+        finally:
+            _ACTIVE.reset(token)
+
+    def prepost(self, batch, rows, device):
+        if self.receive is not None:
+            raise RuntimeError("Duplicate ring selector receive")
+        n = batch * rows
+        packet = torch.empty(n * (self.ends.width + 1), device=device, dtype=torch.int32)
+        op = dist.P2POp(dist.irecv, packet, self.ends.prev, self.ends.recv_pair)
+        self.receive = (dist.batch_isend_irecv([op]), packet, batch, rows)
+
+    def consume(self):
+        if self.consumed or self.receive is None:
+            raise RuntimeError("Ring selector receive was not posted exactly once for this visit")
+        requests, packet, batch, rows = self.receive
+        for req in requests:
+            req.wait()
+        self.consumed = True
+        self.receive = None
+        width = self.ends.width
+        return packet[: -batch * rows].view(batch, rows, width), packet[-batch * rows :].view(
+            batch, rows
+        )
+
+    def publish(self, indices, lengths, *, skv, fused):
+        if self.send is not None or self.ends.send_pair is None:
+            raise RuntimeError("Unexpected or duplicate selector publication")
+        if lengths is None:
+            if fused:
+                # Match FlashMLA's ordinary handling of absent lengths (compact and sort).
+                from megatron.core.transformer.experimental_attention_variant.dsa_cudnn_kernels import (
+                    _prepare_attention_topk_indices,
+                )
+
+                indices, lengths = _prepare_attention_topk_indices(indices, skv)
+            else:
+                lengths = (indices >= 0).sum(dim=-1, dtype=torch.int32)
+        if indices.ndim != 3 or lengths.shape != indices.shape[:2]:
+            raise ValueError(
+                f"Invalid ring selector shape {indices.shape}, lengths {lengths.shape}"
+            )
+        width = self.ends.width
+        if indices.size(-1) > width:
+            raise ValueError(f"Selector width {indices.size(-1)} exceeds the configured {width}")
+        if indices.size(-1) < width:
+            indices = torch.nn.functional.pad(indices, (0, width - indices.size(-1)), value=-1)
+        # Freeze the publication before the producer's own sparse kernel uses the indices.
+        packet = torch.cat((indices.reshape(-1), lengths.reshape(-1))).to(torch.int32)
+        op = dist.P2POp(dist.isend, packet, self.ends.next, self.ends.send_pair)
+        self.send = (dist.batch_isend_irecv([op]), packet)
+
+    def finish_send(self):
+        if self.send is not None:
+            for req in self.send[0]:
+                req.wait()
+            self.send = None
+
+
+class RingSelectorCommunicator(ShiftedHeadsCommunicator):
+    """Prepost each selector receive alongside, and before waiting for, its hidden state."""
+
+    def __init__(self, pp_group, config, num_microbatches, *, coda):
+        super().__init__(pp_group, config, num_microbatches)
+        endpoints = _Endpoints(pp_group, config, coda, include_mtp=True)
+        self._links = [SelectorLink(endpoints) for _ in range(num_microbatches)]
+        views = config.virtual_pipeline_model_parallel_size
+        self._selector_receives = iter(
+            get_schedule_table(num_microbatches, views, config.microbatch_group_size_per_vp_stage)
+        )
+        self._last_view = views - 1
+
+    def for_microbatch(self, microbatch):
+        return self._links[microbatch].bind()
+
+    def _communicate(self, *, recv_prev, tensor_shape, **kwargs):
+        if recv_prev and self.current_stage > 0:
+            mb, view = next(self._selector_receives)
+            link = self._links[mb]
+            if view == self._last_view and link.ends.recv_pair is not None:
+                # DCP packs each local activation to a constant row cap even when the
+                # ordinary P2P code exchanges the shape at runtime.
+                if self.config.dynamic_context_parallel:
+                    rows, batch = self.config.max_seqlen_per_dp_cp_rank, 1
+                else:
+                    rows, batch = tensor_shape[:2]
+                link.prepost(batch, rows, torch.cuda.current_device())
+        return super()._communicate(recv_prev=recv_prev, tensor_shape=tensor_shape, **kwargs)
+
+    def finish(self):
+        for link in self._links:
+            if link.ends.recv_pair is not None and not link.consumed:
+                raise RuntimeError("A split-ring selector was never consumed")
+            if link.ends.send_pair is not None and link.send is None:
+                raise RuntimeError("A split-ring selector was never sent")
+            link.finish_send()
+
+
+def prewarm_coda_link(decoder):
+    """The single synthetic layer-prewarm request uses real cross-rank selectors."""
+    return SelectorLink(
+        _Endpoints(decoder.pg_collection.pp, decoder.config, decoder, include_mtp=False),
+        prewarm=True,
+    )

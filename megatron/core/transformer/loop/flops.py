@@ -273,9 +273,12 @@ def mor_router_forward_flops(tokens, hidden_size, loop_iterations):
     return 2 * tokens * hidden_size * (hidden_size + loop_iterations)
 
 
-def head_schedule_work(stack, tokens, squared_lengths, sequence):
+def head_schedule_work(stack, tokens, squared_lengths, sequence, *, mtp_depth_range=None):
     """Charge replay to the vocabulary projections that training reconstructs in backward."""
-    terms = stack.head_work_terms(tokens, squared_lengths, sequence)
+    if mtp_depth_range is None:
+        terms = stack.head_work_terms(tokens, squared_lengths, sequence)
+    else:
+        terms = stack.head_work_terms(tokens, squared_lengths, sequence, mtp_depth_range)
     head = getattr(stack, "_loop_head", None)
     config = getattr(stack, "config", None)
     linear_ce = (

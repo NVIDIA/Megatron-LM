@@ -1016,6 +1016,7 @@ def mtp_on_this_rank(
         layout = _config.pipeline_model_parallel_layout
         mtp_num_layers = _config.mtp_num_layers
         shifted_heads = uses_split_mtp_heads(_config)
+        include_loss_stage = include_loss_stage or bool(getattr(_config, "loop_ring_mtp_split_depth", 0))
     if layout is None and mtp_num_layers is None:
         # No MTP layers anywhere, so the pipeline rank is not needed.
         return False
@@ -1067,6 +1068,8 @@ def get_mtp_ranks(pp_ranks: List[int], config: TransformerConfig) -> List[int]:
     if config.mtp_num_layers is None:
         return []
     if config.pipeline_model_parallel_layout is None:
+        if getattr(config, "loop_ring_mtp_split_depth", 0):
+            return list(pp_ranks[-2:])
         return [pp_ranks[-2 if uses_split_mtp_heads(config) else -1]]
     layout = config.pipeline_model_parallel_layout.layout
     for pp_rank in range(len(layout)):
@@ -1136,8 +1139,11 @@ def get_mtp_num_layers_to_build(
         mtp_stage = config.pipeline_model_parallel_size - (
             2 if uses_split_mtp_heads(config) else 1
         )
+        split_depth = getattr(config, "loop_ring_mtp_split_depth", 0)
+        if split_depth and is_last_vp_stage and pp_rank == config.pipeline_model_parallel_size - 1:
+            return config.mtp_num_layers - split_depth
         num_layers_to_build = (
-            config.mtp_num_layers if pp_rank == mtp_stage and is_last_vp_stage else 0
+            (split_depth or config.mtp_num_layers) if pp_rank == mtp_stage and is_last_vp_stage else 0
         ) or 0
     return num_layers_to_build
 
@@ -2305,40 +2311,12 @@ class MultiTokenPredictionLayer(MegatronModule):
             return get_fp4_context(self.config)
         return nullcontext()
 
-    def _get_embeddings(
-        self,
-        input_ids: torch.Tensor,
-        position_ids: torch.Tensor,
-        embedding: Callable,
-        hidden_states: torch.Tensor,
-        packed_seq_params: Optional[PackedSeqParams] = None,
-        padding_mask: Optional[torch.Tensor] = None,
-        sequence_roll_context: Optional[MTPSequenceRollContext] = None,
-        roll_depth: int = 0,
-        mtp_input_mask: Optional[Tensor] = None,
-        _inputs_pre_aligned: bool = False,
-        return_rolled_padding_mask: bool = False,
+    def _align_embedding_inputs(
+        self, input_ids, position_ids, embedding, packed_seq_params, padding_mask,
+        sequence_roll_context, roll_depth, mtp_input_mask, _inputs_pre_aligned,
+        return_rolled_padding_mask,
     ):
-        """Roll MTP inputs once and compute the next-depth token embeddings.
-
-        Args:
-            input_ids: Current-depth token IDs.
-            position_ids: Position IDs corresponding to input_ids.
-            embedding: Parent model's embedding module.
-            hidden_states: Current-depth hidden states in [s, b, h] layout.
-            packed_seq_params: Packed sequence layout metadata.
-            padding_mask: Optional padding mask rolled with input IDs.
-            sequence_roll_context: Layout-specific state shared by MTP rolls
-                in this microbatch.
-            roll_depth: Zero-based prediction depth selecting the prefetched
-                successor row for this repeated roll.
-            _inputs_pre_aligned: Internal block-to-layer contract indicating that
-                input, learned position, and padding fields already represent the
-                absolute shifted row for this depth.
-            return_rolled_padding_mask: Also return, as a seventh value, the rolled
-                full-length ``[b, s]`` padding mask before any sequence-parallel scatter
-                (None without a padding mask): the indexer-loss row mask of this depth.
-        """
+        """Align token fields for one depth, including prefix depths on another stage."""
         rolled_padding_mask = padding_mask
         if not _inputs_pre_aligned:
             cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
@@ -2415,6 +2393,49 @@ class MultiTokenPredictionLayer(MegatronModule):
                 rolled_padding_mask = gather_from_sequence_parallel_region(
                     padding_mask.transpose(0, 1).contiguous(), tensor_parallel_output_grad=False, group=self.tp_group
                 ).transpose(0, 1).contiguous()
+        return input_ids, position_ids, padding_mask, mtp_input_mask, rolled_padding_mask
+
+    def _get_embeddings(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        embedding: Callable,
+        hidden_states: torch.Tensor,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+        padding_mask: Optional[torch.Tensor] = None,
+        sequence_roll_context: Optional[MTPSequenceRollContext] = None,
+        roll_depth: int = 0,
+        mtp_input_mask: Optional[Tensor] = None,
+        _inputs_pre_aligned: bool = False,
+        return_rolled_padding_mask: bool = False,
+    ):
+        """Roll MTP inputs once and compute the next-depth token embeddings.
+
+        Args:
+            input_ids: Current-depth token IDs.
+            position_ids: Position IDs corresponding to input_ids.
+            embedding: Parent model's embedding module.
+            hidden_states: Current-depth hidden states in [s, b, h] layout.
+            packed_seq_params: Packed sequence layout metadata.
+            padding_mask: Optional padding mask rolled with input IDs.
+            sequence_roll_context: Layout-specific state shared by MTP rolls
+                in this microbatch.
+            roll_depth: Zero-based prediction depth selecting the prefetched
+                successor row for this repeated roll.
+            _inputs_pre_aligned: Internal block-to-layer contract indicating that
+                input, learned position, and padding fields already represent the
+                absolute shifted row for this depth.
+            return_rolled_padding_mask: Also return, as a seventh value, the rolled
+                full-length ``[b, s]`` padding mask before any sequence-parallel scatter
+                (None without a padding mask): the indexer-loss row mask of this depth.
+        """
+        input_ids, position_ids, padding_mask, mtp_input_mask, rolled_padding_mask = (
+            MultiTokenPredictionLayer._align_embedding_inputs(
+                self, input_ids, position_ids, embedding, packed_seq_params, padding_mask,
+                sequence_roll_context, roll_depth, mtp_input_mask, _inputs_pre_aligned,
+                return_rolled_padding_mask,
+            )
+        )
         decoder_input = embedding(input_ids=input_ids, position_ids=position_ids)
         if mtp_input_mask is not None:
             valid_decoder_input = mtp_input_mask.transpose(0, 1).unsqueeze(-1)
@@ -3651,6 +3672,7 @@ class MultiTokenPredictionBlock(MegatronModule):
         cp_layout_plan: Optional[THDCPLayoutPlan] = None,
         attn_res_sources: Optional[tuple] = None,
         sequence_roll_padding_mask: Optional[Tensor] = None,
+        prefix_packet: Optional[Tensor] = None,
     ) -> Tensor:
         """
         Perform the forward pass through all of the MTP modules.
@@ -3689,7 +3711,19 @@ class MultiTokenPredictionBlock(MegatronModule):
         else:
             hidden_states = hidden_states_list[offset]
 
-        if self.config.mtp_detach_heads:
+        split_depth = getattr(self.config, "loop_ring_mtp_split_depth", 0)
+        depth_start = split_depth if prefix_packet is not None else 0
+        depth_end = split_depth if split_depth and prefix_packet is None else self.config.mtp_num_layers
+        if prefix_packet is not None:
+            from megatron.core.transformer.loop.ring_mtp import unpack_mtp_prefix
+
+            hidden_states_list, received_kv = unpack_mtp_prefix(
+                prefix_packet, depth_start, self.config.hidden_size,
+                self.config.kv_lora_rank + self.config.qk_pos_emb_head_dim, cp_group,
+            )
+            hidden_states = hidden_states_list[-1]
+
+        if self.config.mtp_detach_heads and not depth_start:
             hidden_states = hidden_states.detach()
             if attn_res_sources is not None:
                 # Keep the detach semantics: MTP depths must not backprop into
@@ -3756,7 +3790,20 @@ class MultiTokenPredictionBlock(MegatronModule):
             bind_sharing_carrier = dsa_forward_carrier_binder(
                 packed_seq_params, attention_mask, self.config, fresh=True
             )
-        for iteration in range(self.config.mtp_num_layers):
+        if split_depth:
+            shared_attention = self.layers[0].mtp_model_layer.layers[0].self_attention.core_attention
+            if depth_start:
+                from megatron.core.transformer.loop.ring_selector_p2p import (
+                    current_ring_selector_link,
+                )
+
+                indices, lengths = current_ring_selector_link().consume()
+                with bind_sharing_carrier():
+                    shared_attention.seed_remote_mtp_sharing(
+                        received_kv, indices, lengths, packed_seq_params, attention_mask
+                    )
+
+        for iteration in range(depth_end):
             layer_idx = 0 if self.mtp_use_repeated_layer else iteration
             if aligned_rows is not None:
                 input_ids = aligned_rows["input_ids"][iteration]
@@ -3800,6 +3847,16 @@ class MultiTokenPredictionBlock(MegatronModule):
                         return_sum=False,
                     )
                     padding_mask = ~valid_mask.transpose(0, 1).contiguous()
+
+            if iteration < depth_start:
+                if aligned_rows is None and decoder_input is None:
+                    input_ids, position_ids, padding_mask, mtp_input_mask, _ = (
+                        self.layers[0]._align_embedding_inputs(
+                            input_ids, position_ids, embedding, packed_seq_params, padding_mask,
+                            sequence_roll_context, iteration, mtp_input_mask, False, False,
+                        )
+                    )
+                continue
 
             # Older HSM entries predict earlier targets than the newest entry. Roll
             # them once per depth so all candidates correspond to the same target.
@@ -3898,6 +3955,13 @@ class MultiTokenPredictionBlock(MegatronModule):
                     **(extra_block_kwargs or {}),
                 )
             hidden_states, input_ids, position_ids, padding_mask, mtp_input_mask = layer_outputs
+            if split_depth and iteration == 0:
+                # Preserve the producer's graph-connected output before checkpointed
+                # consumers bind their own inputs into the per-forward carrier.
+                with bind_sharing_carrier():
+                    prefix_key, _, _ = shared_attention.get_mtp_checkpoint_tensors(
+                        packed_seq_params, attention_mask
+                    )
 
             if hidden_state_mixing_enabled:
                 hidden_state_history.append(hidden_states)
@@ -3907,6 +3971,11 @@ class MultiTokenPredictionBlock(MegatronModule):
                 hidden_states_list.append(self.layers[layer_idx]._postprocess(hidden_states))
             else:
                 hidden_states_list.append(hidden_states)
+
+        if split_depth and not depth_start:
+            from megatron.core.transformer.loop.ring_mtp import pack_mtp_prefix
+
+            return pack_mtp_prefix(hidden_states_list, prefix_key, cp_group)
 
         # concat the hidden states of all mtp layers
         hidden_states = torch.cat(hidden_states_list, dim=0)
@@ -3940,4 +4009,11 @@ class MultiTokenPredictionBlock(MegatronModule):
             )
             replace_prefix_for_sharding(layer_sharded_state_dict, state_dict_prefix, sharded_prefix)
             sharded_state_dict.update(layer_sharded_state_dict)
+        if (
+            getattr(self.config, "loop_ring_mtp_split_depth", 0)
+            and self.pp_rank == self.config.pipeline_model_parallel_size - 1
+        ):
+            from megatron.core.transformer.loop.mtp_replica import mark_mtp_checkpoint_replica
+
+            mark_mtp_checkpoint_replica(sharded_state_dict)
         return sharded_state_dict

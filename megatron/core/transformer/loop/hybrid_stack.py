@@ -110,6 +110,8 @@ from megatron.core.transformer.loop.guards import (
     RING_ROW_DEPTHS,
     LoopRingChunk,
     LoopRoles,
+    fixed_glm_loop,
+    fixed_glm_standard,
     has_dsv4_attention,
     has_module_gtp_shards,
     is_ring_loop_config,
@@ -123,8 +125,6 @@ from megatron.core.transformer.loop.guards import (
     validate_loop_carrier_stack,
     validate_loop_gtp_shards,
     validate_loop_mtp_pattern,
-    fixed_glm_loop,
-    fixed_glm_standard,
     validate_loop_ring_config,
     validate_loop_row_depths,
     validate_loop_stack_construction,
@@ -1403,7 +1403,7 @@ class LoopHybridStack(HybridStack):
         """Issued document extent for fixed-shape work counters, including packed subgroups."""
         return getattr(self, "ring_issued_sequence", local_sequence * self.config.context_parallel_size)
 
-    def head_work_terms(self, tokens, squared_lengths, sequence):
+    def head_work_terms(self, tokens, squared_lengths, sequence, mtp_depth_range=None):
         """``(forward work, backward factor)`` of the output layer and the MTP depths, in the
         order the FLOP sums add them: the logits, the MTP depth sublayers, the MTP logits
         (backward factor 1 under ``mtp_detach_heads``: no wgrad, the training FLOP
@@ -1411,6 +1411,7 @@ class LoopHybridStack(HybridStack):
         if self._loop_head is None:
             return []
         vocab_size, mtp_symbols, mtp_depths = self._loop_head
+        owned_depths = range(mtp_depths) if mtp_depth_range is None else mtp_depth_range
         hidden = self.config.hidden_size
         logits = flops.logits_forward_flops(tokens, hidden, vocab_size)
         terms = [(logits, 2)]
@@ -1428,7 +1429,7 @@ class LoopHybridStack(HybridStack):
                 )
                 continue
             shared = set(self.config.mtp_repeated_layer_shared_components or ())
-            for depth in range(mtp_depths):
+            for depth in owned_depths:
                 attention, indexer = flops.native_dsa_forward_work(
                     self.config,
                     tokens,
@@ -1439,7 +1440,7 @@ class LoopHybridStack(HybridStack):
                 terms.append((attention, 2))
                 if indexer:
                     terms.append((indexer, 2 if self.config.dsa_indexer_loss_coeff else 0))
-        terms.append((mtp_depths * depth_work, 2))
+        terms.append((len(owned_depths) * depth_work, 2))
         terms.append((mtp_depths * logits, 1 if self.config.mtp_detach_heads else 2))
         return terms
 

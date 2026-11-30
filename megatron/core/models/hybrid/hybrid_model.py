@@ -526,6 +526,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 pp_group=self.pg_collection.pp,
                 vp_size=self.config.virtual_pipeline_model_parallel_size,
                 shifted_heads=uses_split_mtp_heads(self.config),
+                include_loss_stage=bool(getattr(self.config, "loop_ring_mtp_split_depth", 0)),
             )
         )
         list_section_needs_standard_rope = not self._decoder_uses_mla or (
@@ -627,7 +628,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             pp_layer_offset=layer_offset,
             vp_stage=self.vp_stage,
             post_process=(
-                self.mtp_process
+                self.mtp_process and not self.post_process
                 if uses_split_mtp_heads(config)
                 else self.post_process
             ),
@@ -671,6 +672,10 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 hash_moe_layer_threshold=hash_moe_layer_threshold or None,
                 name="mtp",
             )
+            if getattr(self.config, "loop_ring_mtp_split_depth", 0):
+                from megatron.core.transformer.loop.mtp_replica import MTPPipelineReplica
+
+                self.mtp_pipeline_replica = MTPPipelineReplica(self.mtp, self.pg_collection.pp)
             self._setup_mtp_cuda_graphs()
 
         # Output. LinearCrossEntropyModule is a ColumnParallelLinear that can also fuse the LM head
@@ -1033,9 +1038,16 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         """Unpack the MTP edge. Only the normalized trunk enters the empty loss-stage decoder."""
         packet = self.decoder.input_tensor
         states = 1 + self.config.mtp_num_layers
-        if packet is None or packet.ndim != 3 or packet.size(0) % states:
-            raise ValueError(f"Shifted MTP heads require {states} equal sequence-major activations")
-        trunk = packet.narrow(0, 0, packet.size(0) // states)
+        split_depth = getattr(self.config, "loop_ring_mtp_split_depth", 0)
+        if split_depth:
+            width = (1 + split_depth) * self.config.hidden_size + self.config.kv_lora_rank + self.config.qk_pos_emb_head_dim
+            if packet is None or packet.ndim != 3 or packet.size(-1) != width:
+                raise ValueError("Invalid repeated-MTP prefix activation on the loss stage")
+            trunk = packet[..., :self.config.hidden_size].contiguous()
+        else:
+            if packet is None or packet.ndim != 3 or packet.size(0) % states:
+                raise ValueError(f"Shifted MTP heads require {states} equal sequence-major activations")
+            trunk = packet.narrow(0, 0, packet.size(0) // states)
         boundary, attention = mtp_cp_layouts(self.config, cp_batch)
         cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
         if cp_group.size() > 1 and boundary != attention:
@@ -1415,6 +1427,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 input_ids=mtp_inputs.input_ids,
                 position_ids=mtp_inputs.position_ids,
                 hidden_states=mtp_inputs.hidden_states,
+                **({"prefix_packet": received_mtp[0]} if received_mtp is not None else {}),
                 mhc_multistream=mtp_inputs.mhc_multistream,
                 attn_res_sources=mtp_inputs.attn_res_sources,
                 attention_mask=attention_mask,

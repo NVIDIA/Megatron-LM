@@ -303,6 +303,7 @@ class LoopRingRoundView(nn.Module):
         depths: Optional[Sequence[int]] = None,
         work_by_depth: Optional[dict] = None,
         online_exit: Optional[RingOnlineExit] = None,
+        selector_communicator=None,
     ):
         super().__init__()
         object.__setattr__(self, "module", module)
@@ -335,6 +336,7 @@ class LoopRingRoundView(nn.Module):
         self.depths = depths
         self.work_by_depth = work_by_depth
         self.online_exit = online_exit
+        self.selector_communicator = selector_communicator
         self.checkpoint = bool(checkpoint)
         self.sparse_banks = sparse_banks
         self._float16 = _wraps_float16_module(module)
@@ -389,7 +391,11 @@ class LoopRingRoundView(nn.Module):
         roles = self.roles_for(microbatch)
         if self._float16:
             kwargs["fp32_output"] = roles.post_process and self.view_index == self.views - 1
-        with loop_ring_call(decoder, roles):
+        selector_context = (
+            self.selector_communicator.for_microbatch(microbatch)
+            if self.selector_communicator is not None else contextlib.nullcontext()
+        )
+        with selector_context, loop_ring_call(decoder, roles):
             output = self.module(*args, **kwargs)
         if self.online_exit is not None and not roles.post_process:
             output = self.online_exit.send(microbatch, output)
@@ -609,6 +615,10 @@ class RingFinalize:
         # outlives both, including a training-step retry after the trim succeeded.
         if self.trimmed_models is not None:
             trim_cache_before_first_grad_sync(chunks, self.trimmed_models)
+        if getattr(self.model_config, "loop_ring_mtp_split_depth", 0):
+            for state in self.states:
+                if state.built[2]:
+                    state.model.mtp_pipeline_replica.sum_gradients(state.model.mtp)
         self.calls += 1
         return finalize(
             chunks, num_tokens, pg_collection=pg_collection, force_all_reduce=force_all_reduce
@@ -968,7 +978,15 @@ class LoopRingSchedule:
         ring_config.finalize_model_grads_func = (
             finalize if model_config.finalize_model_grads_func is not None else None
         )
-        if uses_split_mtp_heads(ring_config):
+        selector_communicator = None
+        if getattr(ring_config, "loop_ring_mtp_split_depth", 0):
+            from megatron.core.transformer.loop.ring_selector_p2p import RingSelectorCommunicator
+
+            selector_communicator = RingSelectorCommunicator(
+                pp_group, ring_config, num_microbatches, coda=states[-1].decoder
+            )
+            communicator = selector_communicator
+        elif uses_split_mtp_heads(ring_config):
             from megatron.core.transformer.loop.shifted_heads_p2p import ShiftedHeadsCommunicator
 
             communicator = ShiftedHeadsCommunicator(pp_group, ring_config, num_microbatches)
@@ -997,6 +1015,7 @@ class LoopRingSchedule:
                 depths=depths,
                 work_by_depth=work_by_depth,
                 online_exit=online_exit,
+                selector_communicator=selector_communicator if view == views - 1 else None,
             )
             for view, chunk, round_index in scheduled_laps
         ]
@@ -1033,6 +1052,8 @@ class LoopRingSchedule:
             force_all_reduce=force_all_reduce,
         )
 
+        if selector_communicator is not None:
+            selector_communicator.finish()
         if online_exit is not None:
             depths = online_exit.finish(num_microbatches, owner=stage == stages - 1)
         if depths is not None:
@@ -1063,6 +1084,12 @@ class LoopRingSchedule:
         )
         counts = [state.decoder.take_ring_counts() for state in states]
         _check_chunk_counts(states, counts, num_microbatches, depths)
+        if selector_communicator is not None and stage == stages - 2:
+            # Both physical halves ran once. Only the last one completes the logical chain.
+            counts = [
+                {mb: (*row[:3], 0) for mb, row in by_mb.items()} if state.built[2] else by_mb
+                for state, by_mb in zip(states, counts)
+            ]
         # The fixed graph captures the same checked Python calls on every replay. The
         # eager warmup has already reduced their counts over all ranks for this model
         # and geometry. Reading a NCCL result on the host inside capture is illegal.

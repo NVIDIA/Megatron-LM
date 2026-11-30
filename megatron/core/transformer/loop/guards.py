@@ -1541,9 +1541,14 @@ def _separate_ring_chunk(config, roles, offset, length, rank):
         if 2 * (first_dsa - 1) < end and is_dsa_skip_topk_layer(
             first_dsa, selector_offset, config.dsa_indexer_topk_freq
         ):
-            raise ValueError(
-                f"{role} chunk starts inside a DSA top-k sharing group at layer {first_dsa}"
-            )
+            if role != "coda" or not getattr(config, "loop_ring_mtp_split_depth", 0):
+                raise ValueError(
+                    f"{role} chunk starts inside a DSA top-k sharing group at layer {first_dsa}"
+                )
+            from megatron.core.transformer.loop.ring_selector_p2p import coda_selector_edges
+
+            # Validate every crossing on every rank before any communicator is created.
+            coda_selector_edges(config, offset, length)
     local = LoopRoles(
         length if role == "prelude" else 0,
         length if role == "core" else 0,

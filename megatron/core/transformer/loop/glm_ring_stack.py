@@ -82,12 +82,16 @@ class GLMRingStack(LoopHybridStack):
         # head_work_terms orders the LM projection, optional TV teacher projection,
         # MTP block work, and the aggregate draft projections. Preserve the serial
         # schedule's backward and recompute coefficients.
-        terms = tuple(flops.head_schedule_work(self, tokens, tokens * sequence, sequence))
+        split = getattr(self.config, "loop_ring_mtp_split_depth", 0)
+        depths = None
+        if split:
+            depths = range(split, self.config.mtp_num_layers) if self.loop_ring.round_end else range(split)
+        terms = tuple(flops.head_schedule_work(self, tokens, tokens * sequence, sequence, mtp_depth_range=depths))
         projections = {0, len(terms) - 1}
         if self.config.mtp_loss_type == "e2e_tv":
             projections.add(1)
         for i, term in enumerate(terms):
-            if (i in projections) == self.loop_ring.round_end:
+            if (i in projections and self.loop_ring.round_end) or (i not in projections and (split or not self.loop_ring.round_end)):
                 yield term
 
     def ring_microbatch_work(self, sequence, batch, codes, *, depth=None):
@@ -126,7 +130,8 @@ class GLMRingStack(LoopHybridStack):
         if uses_split_mtp_heads(self.config):
             owns_mtp = (
                 role == "coda"
-                and self.pg_collection.pp.rank() == self.config.pipeline_model_parallel_size - 2
+                and (self.pg_collection.pp.rank() == self.config.pipeline_model_parallel_size - 2
+                     or (getattr(self.config, "loop_ring_mtp_split_depth", 0) and chunk.round_end))
             )
             valid_mtp_role = call.mtp_process == owns_mtp
         if (

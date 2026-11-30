@@ -287,6 +287,10 @@ class TransformerConfig(ModelParallelConfig):
     """Keep prelude/core ownership and gates on their ordinary stages. Run final decoder
     normalization and MTP on the penultimate rank, then projections/loss on the last rank."""
 
+    loop_ring_mtp_split_depth: int = 0
+    """Run this many repeated MTP depths on the penultimate stage and the rest on the loss
+    stage. A positive value enables early P2P of DSA selectors in the coda."""
+
     loop_recompute_ring_gates: bool = False
     """Checkpoint each GLM loop residual gate independently of the local layers."""
 
@@ -3371,6 +3375,18 @@ class TransformerConfig(ModelParallelConfig):
             )
         if self.loop_ring_separate_edges and self.loop_schedule != "ring":
             raise ValueError("loop_ring_separate_edges requires loop_schedule='ring'")
+        if self.loop_ring_mtp_split_depth and not (
+            self.loop_ring_split_heads
+            and not self.mtp_hsm
+            and self.mtp_use_repeated_layer
+            and 0 < self.loop_ring_mtp_split_depth < (self.mtp_num_layers or 0)
+            and {"latent_kv", "sparse_attention_index"} <= set(self.mtp_repeated_layer_shared_components or ())
+            and self.tensor_model_parallel_size == 1
+        ):
+            raise ValueError(
+                "loop_ring_mtp_split_depth requires split heads, TP1, a nonempty prefix and "
+                "suffix of one repeated MTP block, and latent_kv/sparse_attention_index sharing"
+            )
         if self.loop_ring_split_heads and self.loop_ring_shifted_heads:
             raise ValueError("loop_ring_split_heads and loop_ring_shifted_heads are mutually exclusive")
         if (self.loop_ring_split_heads or self.loop_ring_shifted_heads) and not (

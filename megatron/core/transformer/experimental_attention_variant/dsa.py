@@ -47,9 +47,6 @@ from megatron.core.transformer.experimental_attention_variant.dsa_layout import 
 from megatron.core.transformer.experimental_attention_variant.dsa_logging import (
     DSAIndexerLossLoggingHelper,
 )
-from megatron.core.transformer.experimental_attention_variant.head_batched_matmul import (
-    head_batched_matmul,
-)
 from megatron.core.transformer.experimental_attention_variant.dsa_loop_kv import (
     compact_loop_source_topk,
     gather_packed_window_kv,
@@ -57,6 +54,9 @@ from megatron.core.transformer.experimental_attention_variant.dsa_loop_kv import
     packed_window_positions,
     two_bank_topk,
     zigzag_window_positions,
+)
+from megatron.core.transformer.experimental_attention_variant.head_batched_matmul import (
+    head_batched_matmul,
 )
 from megatron.core.transformer.loop.cross_loop_kv import current_cross_loop_pass
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
@@ -5085,6 +5085,15 @@ class DSAttention(MegatronModule):
             else:
                 payload.topk_length_by_layer.pop(self.layer_number, None)
 
+    def seed_remote_mtp_sharing(self, key, indices, lengths, packed_seq_params, attention_mask):
+        """Bind a graph-connected pipeline KV and the matching asynchronous indices."""
+        self.set_mtp_checkpoint_tensors(
+            (key, indices, lengths), packed_seq_params, attention_mask
+        )
+        payload = self._get_mtp_sharing_payload(packed_seq_params, attention_mask, create=False)
+        # The remote producer's host-side row certificate does not travel on the wire.
+        payload.topk_rows_nonempty_by_layer[self.layer_number] = False
+
     def should_reuse_mtp_latent_kv(
         self,
         packed_seq_params: Optional[PackedSeqParams],
@@ -5888,6 +5897,24 @@ class DSAttention(MegatronModule):
             )
         elif self.skip_topk:
             assert index_payload is not None
+            if (
+                getattr(self.config, "loop_ring_mtp_split_depth", 0)
+                and self.source_layer not in index_payload.topk_by_layer
+            ):
+                from megatron.core.transformer.loop.ring_selector_p2p import (
+                    current_ring_selector_link,
+                )
+
+                link = current_ring_selector_link()
+                if link is not None and self.source_layer == link.ends.incoming:
+                    if link.prewarm:
+                        link.prepost(b, sq, query.device)
+                    indices, lengths = link.consume()
+                    index_payload.topk_by_layer[self.source_layer] = indices
+                    index_payload.topk_length_by_layer[self.source_layer] = lengths
+                    # The later consumer derives validity from the transmitted indices;
+                    # only the producer can certify the originating packed geometry.
+                    index_payload.topk_rows_nonempty_by_layer[self.source_layer] = False
             if self.source_layer not in index_payload.topk_by_layer:
                 raise RuntimeError(
                     "DSA index-share skip layer "
@@ -6543,6 +6570,17 @@ class DSAttention(MegatronModule):
         publish_mtp_topk = bool(
             self.mtp_sparse_attention_index_share and mtp_payload is not None and is_mtp_source
         )
+        if getattr(self.config, "loop_ring_mtp_split_depth", 0) and (
+            publish_ordinary_topk or publish_mtp_topk
+        ):
+            from megatron.core.transformer.loop.ring_selector_p2p import current_ring_selector_link
+
+            link = current_ring_selector_link()
+            if link is not None and (
+                (publish_mtp_topk and link.ends.mtp_out)
+                or (publish_ordinary_topk and self.layer_number == link.ends.outgoing)
+            ):
+                link.publish(topk_indices, topk_length, skv=skv, fused=use_fused_kernels)
         # Every publication writes the certificate, False included, so a stale True can
         # never describe newer indices.
         if publish_ordinary_topk:
