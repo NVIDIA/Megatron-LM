@@ -4,11 +4,14 @@
 
 Run on one CUDA device, for example:
     uv run python tools/benchmark_gdp_batch_invariant.py --output results.json
+    uv run python tools/benchmark_gdp_batch_invariant.py \
+        --packed-lengths 128 128 4096 --updates 3 --output packed.json
 """
 
 import argparse
 import hashlib
 import json
+import time
 from pathlib import Path
 
 import torch
@@ -16,7 +19,60 @@ import triton
 from fla.ops.gated_delta_product import chunk_gated_delta_product
 from triton.testing import do_bench_cudagraph
 
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.ops.gdp import batch_invariant as bi
+from megatron.core.ssm.ops.gdp import batch_invariant_mixer as mixer
+
+
+def benchmark_packed(lengths, heads, updates):
+    """Measure the actual packed training adapter, including indexing and its gradients."""
+    total, key, value = sum(lengths), 128, 64
+
+    def normalized(shape):
+        return torch.nn.functional.normalize(torch.randn(shape, device="cuda"), dim=-1).bfloat16()
+
+    xs = (
+        normalized((1, total, heads, key)),
+        normalized((1, total, updates, heads, key)),
+        torch.randn(1, total, updates, heads, value, device="cuda", dtype=torch.bfloat16),
+        -torch.rand(1, total, heads, device="cuda") * 0.1,
+        torch.rand(1, total, updates, heads, device="cuda"),
+    )
+    for x in xs:
+        x.requires_grad_()
+    cu = torch.tensor([0, *lengths], dtype=torch.int32, device="cuda").cumsum(0, dtype=torch.int32)
+    params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu)
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    plan = mixer._packed_plan(params, total)
+    torch.cuda.synchronize()
+    prepare_ms = 1000 * (time.perf_counter() - start)
+    dy = torch.randn(1, total, heads, value, device="cuda", dtype=torch.bfloat16)
+
+    def forward():
+        return mixer._packed_train(xs, mixer._packed_plan(params, total), 16)
+
+    def backward():
+        return torch.autograd.grad(forward(), xs, dy)
+
+    row = {
+        "packed_lengths": lengths,
+        "heads": heads,
+        "updates": updates,
+        "backend": "C16",
+        "recurrence_rows": sum(batch * width for batch, width in plan.buckets),
+        "plan_prepare_ms": prepare_ms,
+        "forward_ms": do_bench_cudagraph(forward, rep=100),
+        "forward_backward_ms": do_bench_cudagraph(backward, rep=100),
+    }
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    grads = backward()
+    torch.cuda.synchronize()
+    row["forward_backward_peak_allocated_bytes"] = torch.cuda.max_memory_allocated() - baseline
+    del grads
+    return row
 
 
 def main() -> None:
@@ -26,8 +82,18 @@ def main() -> None:
     parser.add_argument("--tokens", type=int, default=4096)
     parser.add_argument("--heads", type=int, default=24)
     parser.add_argument("--updates", type=int, nargs="+", default=[1, 3])
+    parser.add_argument(
+        "--packed-lengths",
+        type=int,
+        nargs="+",
+        help="Benchmark C16 packed training for these sequence lengths instead of dense cases",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.packed_lengths is not None and (
+        min(args.packed_lengths) < 0 or sum(args.packed_lengths) == 0
+    ):
+        parser.error("--packed-lengths requires nonnegative lengths and at least one real token")
     torch.manual_seed(123)
     torch.backends.cuda.matmul.allow_tf32 = False
     results = {
@@ -38,6 +104,15 @@ def main() -> None:
         "measurement": "CUDA graph replay; prepared recurrence only; allocations captured",
         "cases": [],
     }
+    if args.packed_lengths is not None:
+        results["packed_adapter_sha256"] = hashlib.sha256(
+            Path(mixer.__file__).read_bytes()
+        ).hexdigest()
+        results["cases"] = [
+            benchmark_packed(args.packed_lengths, args.heads, updates) for updates in args.updates
+        ]
+        args.output.write_text(json.dumps(results, indent=2) + "\n")
+        return
     for batch in args.batch:
         for updates in args.updates:
             tokens, heads, key, value = args.tokens, args.heads, 128, 64
