@@ -406,7 +406,7 @@ def test_shortcut_fusion_rejects_residual_tensor_metrics(monkeypatch, metric):
     )
     args.tensor_metrics = ["global-param-l2:10", metric]
 
-    with pytest.raises(AssertionError, match="does not support the tensor metrics"):
+    with pytest.raises(ValueError, match="does not support the tensor metrics"):
         validate_args(args)
 
 
