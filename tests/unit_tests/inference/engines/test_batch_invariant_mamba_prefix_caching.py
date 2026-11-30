@@ -176,6 +176,7 @@ class TestBatchInvariantMambaPrefixCaching:
                 num_speculative_tokens=int(speculative),
             ),
         )
+        assert torch.count_nonzero(context.memory_buffer).item() == 0
         engine = DynamicInferenceEngine(
             TextGenerationController(
                 GPTInferenceWrapper(model, context), DummyTokenizer(vocab_size=128, eod=127)
