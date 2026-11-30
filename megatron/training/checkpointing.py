@@ -99,6 +99,7 @@ try:
         handle_mla_down_proj_in_state_dict,
         handle_mtp_in_state_dict,
         handle_swiglu_in_state_dict,
+        merge_chained_optimizer_state_dict,
         print_diff_in_state_dicts,
         validate_fsdp_dtensor_model_load,
     )
@@ -2027,6 +2028,8 @@ def _localize_redundant_extra_states(state_dict):
 
 def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
     state_dict = raw_state_dict.copy()
+    if 'optimizer' in state_dict:
+        state_dict['optimizer'] = merge_chained_optimizer_state_dict(state_dict['optimizer'])
     handle_fp8_extra_state_case(state_dict['model'])
 
     def apply(handler):
