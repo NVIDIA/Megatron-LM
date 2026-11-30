@@ -62,6 +62,17 @@ def resolve_tensor_parallel_weight_shards(
     return tensor_parallel_num_weight_shards, gtp_weight_remat_size
 
 
+def normalize_gtp_nccl_ub(value) -> Optional[list[str]]:
+    """Normalize a ``gtp*_remat_nccl_ub`` value: ``None``/``False`` -> ``None`` (off);
+    ``True`` (the old boolean form) or ``[]`` (a bare flag) -> ``["ag", "rs"]``; otherwise the
+    sorted, de-duplicated collectives."""
+    if value is None or value is False:
+        return None
+    if value is True:
+        return ["ag", "rs"]
+    return sorted(set(value)) or ["ag", "rs"]
+
+
 @dataclass
 @experimental_api
 class ModelParallelConfig:
@@ -95,6 +106,19 @@ class ModelParallelConfig:
        ``__post_init__`` from ``tensor_parallel_num_weight_shards`` (= that value divided by
        ``tensor_model_parallel_size``). Use ``tensor_parallel_num_weight_shards`` to control GTP.
     """
+
+    gtp_remat_nccl_ub: Optional[list[Literal["ag", "rs"]]] = field(
+        default=None, metadata={"argparse_meta": {"nargs": "*"}}
+    )
+    """Use NCCL symmetric memory for GTP communication on the dense GTP group, independent of
+    --use-nccl-ub (which covers the DP group). Takes a subset of {ag, rs}: "ag" registers the
+    weight all-gather buffers, "rs" the wgrad reduce-scatter send buffers. A bare flag enables
+    both."""
+
+    gtp_expert_remat_nccl_ub: Optional[list[Literal["ag", "rs"]]] = field(
+        default=None, metadata={"argparse_meta": {"nargs": "*"}}
+    )
+    """Like gtp_remat_nccl_ub but for the routed-expert (EGTP) groups."""
 
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
@@ -183,9 +207,6 @@ class ModelParallelConfig:
     min_dynamic_context_parallel_size: int = 1
     """Minimum CP group size for dynamic context parallel. Default 1 (no CP).
     The maximum is dp_size * context_parallel_size (the full DPxCP group)."""
-
-    hybrid_context_parallel: bool = False
-    """Deprecated. Use ``dynamic_context_parallel`` instead."""
 
     sequence_packing_scheduler: Optional[Literal['dp_balanced', 'default_dynamic_cp']] = None
     """
@@ -332,6 +353,16 @@ class ModelParallelConfig:
     deterministic_mode: bool = False
     """If true, code that has deterministic execution will be chosen. This usually
        means slower execution, but is good for debugging and testing. Defaults to False."""
+
+    strict_runtime_validation_frequency: Literal["never", "once_per_microbatch", "always"] = (
+        "always"
+    )
+    """Controls how often supported modules run strict runtime validation.
+
+    ``always`` preserves the default behavior. ``once_per_microbatch`` validates the first
+    instance of each supported layer type in every microbatch. ``never`` skips these checks and
+    may allow invalid runtime inputs to produce incorrect results.
+    """
 
     enable_autocast: bool = False
     """If true runs the forward step function inside torch.autocast context."""
@@ -660,20 +691,23 @@ class ModelParallelConfig:
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
         details.
         """
-        if self.hybrid_context_parallel:
+        if self.strict_runtime_validation_frequency not in (
+            "never",
+            "once_per_microbatch",
+            "always",
+        ):
+            raise ValueError(
+                "strict_runtime_validation_frequency must be 'never', "
+                "'once_per_microbatch', or 'always', got "
+                f"{self.strict_runtime_validation_frequency!r}."
+            )
+        if self.strict_runtime_validation_frequency == "never":
             warnings.warn(
-                "hybrid_context_parallel is deprecated and will be removed in a future release. "
-                "Use dynamic_context_parallel instead.",
-                DeprecationWarning,
+                "Strict runtime validation is disabled. Invalid runtime inputs may produce "
+                "incorrect results; use this mode at your own risk.",
+                UserWarning,
                 stacklevel=2,
             )
-            if self.dynamic_context_parallel:
-                raise ValueError(
-                    "Cannot set both hybrid_context_parallel and dynamic_context_parallel. "
-                    "Please use dynamic_context_parallel only."
-                )
-            self.dynamic_context_parallel = True
-            self.hybrid_context_parallel = False
 
         if self.dynamic_context_parallel:
             if self.sequence_packing_scheduler is None:
@@ -817,6 +851,9 @@ class ModelParallelConfig:
             shards_field="expert_tensor_parallel_num_weight_shards",
             tp_field="expert_tensor_parallel_size",
         )
+
+        for name in ("gtp_remat_nccl_ub", "gtp_expert_remat_nccl_ub"):
+            setattr(self, name, normalize_gtp_nccl_ub(getattr(self, name)))
 
         if self.pipeline_model_parallel_size > 1:
             if self.pipeline_dtype is None:

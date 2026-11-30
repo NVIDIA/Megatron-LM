@@ -278,6 +278,7 @@ def test_changed_function_selects_and_runs_only_affected_cases_in_same_file(proj
         cwd=project,
         env={
             **os.environ,
+            "COVERAGE_FILE": str(tmp_path / ".coverage"),
             "TEST_PYTHON": sys.executable,
             "PYTHONPATH": str(project),
             "PYTHONDONTWRITEBYTECODE": "1",
@@ -415,6 +416,7 @@ def test_selected_test_failure_does_not_run_full_bucket(tmp_path):
         ({"TARGET_BRANCH": ""}, "false"),
         ({"UNIT_TESTMON_REQUESTED": "false"}, "false"),
         ({"EVENT_NAME": "merge_group"}, "false"),
+        ({"TARGET_BRANCH": "dev", "MERGE_QUEUE_JOBS": "true"}, "false"),
         ({"REF": "refs/heads/main"}, "false"),
         ({"LABELS_VALID": "false"}, "false"),
         ({"HAS_RUN_TESTS": "true"}, "false"),
@@ -426,7 +428,7 @@ def test_selected_test_failure_does_not_run_full_bucket(tmp_path):
 def test_pr_resolved_testmon_gate(overrides, expected):
     workflow = _source(".github/workflows/cicd-main.yml")
     start = workflow.index('          case "${TARGET_BRANCH:-}" in')
-    end = workflow.index('\n\n          echo "scope=', start)
+    end = workflow.index("\n\n", workflow.index("            UNIT_TESTMON_ELIGIBLE=true", start))
     gate = textwrap.dedent(workflow[start:end])
     environment = {
         **os.environ,
@@ -434,7 +436,7 @@ def test_pr_resolved_testmon_gate(overrides, expected):
         "LABELS_VALID": "true",
         "UNIT_TESTMON_REQUESTED": "true",
         "IS_CI_WORKLOAD": "false",
-        "IS_MERGE_GROUP": "false",
+        "MERGE_QUEUE_JOBS": "false",
         "EVENT_NAME": "push",
         "REF": "refs/heads/pull-request/123",
         "HAS_RUN_TESTS": "false",
@@ -745,6 +747,7 @@ def test_cpu_plan_execution(tmp_path, validation_status, selected_runs):
         cwd=tmp_path,
         env={
             **os.environ,
+            "COVERAGE_FILE": str(tmp_path / ".coverage"),
             "UNIT_TESTMON_MODE": "preselected",
             "UNIT_TESTMON_CACHE_DIR": str(cache),
             "EVENTS": str(events),

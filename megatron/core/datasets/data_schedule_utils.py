@@ -724,8 +724,8 @@ def get_batch_and_global_seqlens(data_iterator, num_microbatches, dp_group):
             rank.
         seqlens_gathered (List[int]): Padded sequence length of every sub-sample in the
             DP group, indexed by global ID (``seqlens_gathered[gid]`` equals
-            ``global_id_seqlens[gid][1]``). Handy for global-batch token counts such as
-            the FLOPs accounting.
+            ``global_id_seqlens[gid][1]``). These lengths size the schedule; FLOPs
+            accounting counts real tokens with :func:`get_global_real_seqlen_stats`.
     """
 
     batch_list = [next(data_iterator) for _ in range(num_microbatches)]
@@ -757,12 +757,35 @@ def get_batch_and_global_seqlens(data_iterator, num_microbatches, dp_group):
     return batch, global_id_seqlens, global_ids_this_rank, offsets, seqlens_gathered
 
 
+def get_global_real_seqlen_stats(batch, dp_group, dev) -> Tuple[float, float]:
+    """Sum the real (unpadded) sub-sample lengths of the global batch and their squares.
+
+    Args:
+        batch: This DP rank's sub-samples as returned by :func:`get_batch_and_global_seqlens`.
+        dp_group: The DP group whose padded lengths were gathered for scheduling.
+        dev: Device for the reduction.
+
+    Returns:
+        ``(sum_i L_i, sum_i L_i**2)`` over the real lengths ``L_i`` of every sub-sample in
+        ``dp_group``, as expected by ``num_floating_point_operations``.
+    """
+    seqlens = [sample["original_seq_len"].reshape(-1) for sample in batch]
+    seqlens = (torch.cat(seqlens) if seqlens else torch.zeros(0)).to(
+        device=dev, dtype=torch.float64
+    )
+    stats = torch.stack((seqlens.sum(), seqlens.square().sum()))
+    if dp_group.size() > 1:
+        torch.distributed.all_reduce(stats, group=dp_group)
+    seqlen_sum, seqlen_squared_sum = stats.tolist()
+    return seqlen_sum, seqlen_squared_sum
+
+
 # =============================================================================
 # Dynamic CP scheduling algorithms (used by DefaultDynamicCPScheduler)
 # =============================================================================
 
 
-def next_hdp_group_packing_aware(
+def next_dynamic_cp_group_packing_aware(
     sample_seqlens: List[Tuple[int, int]],
     total_gpus: int,
     max_seq_len_per_rank: int,
@@ -859,7 +882,30 @@ def next_hdp_group_packing_aware(
         sample_ids_per_gpu[rank].append(sample_id)
 
     leftovers: List[Tuple[int, int]] = []
-    for sample_id, seq_len in sample_seqlens[1:]:
+    # Exact early exit. A sample is placed either by adding it to a group it still fits in
+    # or by forming a new group on free ranks. Samples are sorted longest first, so once no
+    # rank is free and the shortest sample fits no group, no later sample can be placed and
+    # the rest become leftovers in order, as the full scan would make them. The state only
+    # changes on a placement, so the check only reruns after one. A sample's per-rank cost
+    # is its (CP-padded) length over the group size, never below seq_len / size, so the
+    # unpadded check stays exact with pad_sequences. Non-positive lengths keep the full scan.
+    shortest_seq_len = sample_seqlens[-1][1]
+    placed = True
+    for index in range(1, len(sample_seqlens)):
+        if (
+            placed
+            and shortest_seq_len > 0
+            and None not in gpu_group_id
+            and all(
+                packing_sequence_len[group_id] + shortest_seq_len / size > max_seq_len_per_rank
+                for group_id, size in group_size.items()
+            )
+        ):
+            leftovers.extend((sample_id, seq_len) for sample_id, seq_len in sample_seqlens[index:])
+            break
+        placed = False
+
+        sample_id, seq_len = sample_seqlens[index]
         min_needed = cp_min_fn(seq_len)
         best = None
 
@@ -904,6 +950,7 @@ def next_hdp_group_packing_aware(
             leftovers.append((sample_id, seq_len))
             continue
 
+        placed = True
         _, selected_cp_size, action, group_id, chosen_members = best
         per_gpu_cost = workload(seq_len, selected_cp_size)
         if action == "add":

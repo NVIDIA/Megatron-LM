@@ -28,11 +28,18 @@ from megatron.core.tensor_parallel.random import (
 from megatron.core.transformer.cuda_graphs import (
     CudaGraphManager,
     _CudagraphGlobalRecord,
+    _CudaGraphRunner,
     create_cudagraphs,
 )
 from megatron.core.transformer.enums import AttnMaskType, CudaGraphModule, InferenceCudaGraphScope
 from megatron.core.transformer.hyper_connection_transformer_layer import (
     HyperConnectionTransformerLayer,
+)
+from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
+from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.residual_recompute import (
+    ResidualStreamRecomputeContext,
+    build_residual_stream_recompute_plan,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import (
@@ -95,7 +102,7 @@ def _no_layers_have_manager(block) -> bool:
     return all(not hasattr(layer, 'cudagraph_manager') for layer in block.layers)
 
 
-def _make_mhc_layer_spec(**kwargs):
+def _make_mhc_layer_spec(*, stages="both", **kwargs):
     """Build a layer spec with HyperConnectionModule submodules.
 
     This helper patches the mHC submodules directly so these layer tests do not
@@ -107,6 +114,16 @@ def _make_mhc_layer_spec(**kwargs):
     layer_spec.module = HyperConnectionTransformerLayer
     layer_spec.submodules.self_attention_hyper_connection = HyperConnectionModule
     layer_spec.submodules.mlp_hyper_connection = HyperConnectionModule
+    if stages == "attention":
+        layer_spec.submodules.pre_mlp_layernorm = IdentityOp
+        layer_spec.submodules.mlp = IdentityOp
+        layer_spec.submodules.mlp_bda = IdentityFuncOp
+        layer_spec.submodules.mlp_hyper_connection = IdentityOp
+    elif stages == "mlp":
+        layer_spec.submodules.input_layernorm = IdentityOp
+        layer_spec.submodules.self_attention = IdentityOp
+        layer_spec.submodules.self_attn_bda = IdentityFuncOp
+        layer_spec.submodules.self_attention_hyper_connection = IdentityOp
     return layer_spec
 
 
@@ -124,6 +141,10 @@ class TestParallelTransformerLayer:
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
+
+    def test_activation_must_be_positional(self):
+        with pytest.raises(TypeError, match="hidden_states"):
+            self.parallel_transformer_layer(hidden_states=torch.empty(0), attention_mask=None)
 
     def test_constructor(self):
         parallel_transformer_layer = self.parallel_transformer_layer
@@ -292,27 +313,37 @@ class TestParallelTransformerLayer:
 
     def test_set_offload_modules_requires_concrete_attention_branch(self, monkeypatch):
         """The stored capture flag must not survive on an attention-free split layer."""
-        import megatron.core.transformer.transformer_layer as transformer_layer_module
+        import megatron.core.transformer.transformer_layer_mixins as transformer_layer_mixins_module
         from megatron.core.transformer.identity_op import IdentityOp
 
         layer = self.parallel_transformer_layer
         layer.config.fine_grained_activation_offloading = True
         layer.config.offload_modules = ['core_attn']
+        layer.config.cuda_graph_impl = "transformer_engine"
         layer.config.cuda_graph_modules = [CudaGraphModule.attn]
         layer.config.cuda_graph_warmup_steps = 1
         layer.is_moe_layer = False
-        monkeypatch.setattr(transformer_layer_module, 'is_torch_min_version', lambda _version: True)
-        monkeypatch.setattr(transformer_layer_module, 'is_te_min_version', lambda _version: True)
+        # TE graph registration owns the offload-in-graph flag and its version gates. Keep the
+        # shared offload stream/event out of this flag check.
+        monkeypatch.setattr(
+            transformer_layer_mixins_module, 'is_torch_min_version', lambda _version: True
+        )
+        monkeypatch.setattr(
+            transformer_layer_mixins_module, 'is_te_min_version', lambda _version: True
+        )
+        monkeypatch.setattr(layer, 'get_offload_interface', lambda: None)
 
         # A normal GPT attention layer owns the configured core-attention boundary.
         assert not isinstance(layer.self_attention, IdentityOp)
         layer._set_offload_modules()
+        layer.register_te_cuda_graph()
         assert layer.offload_module_in_cuda_graph
 
         # A split Hybrid MoE tail shares the config but has no attention body.
         layer.self_attention = IdentityOp()
         layer.cross_attention = IdentityOp()
         layer._set_offload_modules()
+        layer.register_te_cuda_graph()
         assert not layer.offload_module_in_cuda_graph
 
     def test_split_branch_norms_join_mhc_recompute_manager(self, monkeypatch):
@@ -454,9 +485,7 @@ class TestParallelTransformerLayer:
 
         attention_mask = torch.ones((1, 1, sequence_length, sequence_length), dtype=bool).cuda()
 
-        output, context = parallel_transformer_layer(
-            hidden_states=hidden_states, attention_mask=attention_mask
-        )
+        output, context = parallel_transformer_layer(hidden_states, attention_mask=attention_mask)
         assert not parallel_transformer_layer.supports_two_stage_attention()
         assert context is None
         assert output.shape[0] == sequence_length
@@ -535,7 +564,7 @@ class TestParallelTransformerLayer:
 
         warning_messages = []
         monkeypatch.setattr(
-            "megatron.core.transformer.transformer_layer.log_single_rank",
+            "megatron.core.transformer.transformer_layer_mixins.log_single_rank",
             lambda _logger, _level, message: warning_messages.append(message),
         )
 
@@ -587,7 +616,7 @@ class TestParallelTransformerLayer:
                 for mlp_chunks_for_prefill in [1, 4]:
                     transformer_config.mlp_chunks_for_prefill = mlp_chunks_for_prefill
                     hidden_states, context = parallel_transformer_layer(
-                        hidden_states=input_hidden_states,
+                        input_hidden_states,
                         attention_mask=attention_mask,
                         inference_context=inference_context,
                     )
@@ -604,9 +633,7 @@ class TestParallelTransformerLayer:
             for mlp_chunks_for_training in [1, 4]:
                 transformer_config.mlp_chunks_for_training = mlp_chunks_for_training
                 hidden_states, context = parallel_transformer_layer(
-                    hidden_states=input_hidden_states,
-                    attention_mask=attention_mask,
-                    inference_context=None,
+                    input_hidden_states, attention_mask=attention_mask, inference_context=None
                 )
                 assert hidden_states.shape[0] == sequence_length
                 assert hidden_states.shape[1] == micro_batch_size
@@ -622,9 +649,7 @@ class TestParallelTransformerLayer:
             transformer_config.mlp_chunks_for_training = mlp_chunks_for_training
             parallel_transformer_layer.zero_grad()
             hidden_states, _ = parallel_transformer_layer(
-                hidden_states=input_hidden_states,
-                attention_mask=attention_mask,
-                inference_context=None,
+                input_hidden_states, attention_mask=attention_mask, inference_context=None
             )
             loss = hidden_states.sum()
             loss.backward()
@@ -1052,11 +1077,11 @@ class TestMHCRecomputeMemorySavingDevFeatures:
         h = hidden_states
         for i, layer in enumerate(layers):
             is_last_in_block = (i == num_layers - 1) or ((i + 1) % recompute_block_size == 0)
-            kwargs = dict(hidden_states=h, attention_mask=attention_mask)
+            kwargs = dict(attention_mask=attention_mask)
             if manager is not None:
                 manager.is_last_layer_in_recompute_block = is_last_in_block
                 kwargs['mhc_recompute_manager'] = manager
-            h, _ = layer(**kwargs)
+            h, _ = layer(h, **kwargs)
             if manager is not None and is_last_in_block:
                 manager.discard_all_outputs_and_register_unified_recompute(h)
                 if i < num_layers - 1:
@@ -1278,14 +1303,14 @@ class TestMHCWithCudaGraphDevFeatures:
     def test_te_graph_static_hidden_input_tracks_runtime_microbatch_slot(self):
         """Static-input handles use the same modulo slot selection as TE graphs."""
         layer, _ = self._create_mhc_layer()
-        layer.cuda_graphs = [object(), object()]
+        layer.te_cuda_graphs = [object(), object()]
         slot_inputs = (
             torch.empty((4, 1, 64), device="cuda"),
             torch.empty((4, 1, 64), device="cuda"),
         )
         layer.set_te_cuda_graph_static_hidden_inputs(slot_inputs)
 
-        layer.current_microbatch = 3
+        layer.te_cuda_graph_current_microbatch = 3
         assert layer.get_te_cuda_graph_static_hidden_input() is slot_inputs[1]
         layer.clear_te_cuda_graph_static_hidden_inputs()
         with pytest.raises(RuntimeError, match="have not been attached"):
@@ -1294,7 +1319,7 @@ class TestMHCWithCudaGraphDevFeatures:
     def test_te_graph_static_hidden_input_rejects_address_drift(self):
         """A retained static-input handle whose storage moved must refuse to serve."""
         layer, _ = self._create_mhc_layer()
-        layer.cuda_graphs = [object()]
+        layer.te_cuda_graphs = [object()]
         slot = torch.empty((4, 1, 64), device="cuda")
         layer.set_te_cuda_graph_static_hidden_inputs((slot,))
         slot.data = torch.empty_like(slot)
@@ -1303,7 +1328,7 @@ class TestMHCWithCudaGraphDevFeatures:
 
     def test_set_te_cuda_graph_static_hidden_inputs_validates_inputs(self):
         layer, _ = self._create_mhc_layer()
-        layer.cuda_graphs = [object(), object()]
+        layer.te_cuda_graphs = [object(), object()]
         with pytest.raises(ValueError, match="match graph count"):
             layer.set_te_cuda_graph_static_hidden_inputs((torch.empty(2, device="cuda"),))
         with pytest.raises(TypeError, match="CUDA tensors"):
@@ -1348,8 +1373,6 @@ class TestMHCWithCudaGraphDevFeatures:
 
     def _run_split_replay(self, layer, config, fake_graph_output, monkeypatch, manager=None):
         """Drive the split replay with a stubbed captured graph and eager tails."""
-        from megatron.core.transformer.module import GraphableMegatronModule
-
         recorded = {}
 
         def fake_replay(layer_self, *args, **kwargs):
@@ -1366,7 +1389,7 @@ class TestMHCWithCudaGraphDevFeatures:
             recorded["mlp_manager"] = kwargs.get("mhc_recompute_manager")
             return hidden_states
 
-        monkeypatch.setattr(GraphableMegatronModule, "_te_cuda_graph_replay", fake_replay)
+        monkeypatch.setattr(type(layer), "_te_cuda_graph_replay_graph", fake_replay)
         layer._forward_mhc_attention_post_cuda_graph = fake_post
         layer._forward_mlp = fake_mlp
         layer._mhc_recompute_manager = manager
@@ -1408,7 +1431,7 @@ class TestMHCWithCudaGraphDevFeatures:
         from megatron.core.tensor_parallel.random import MHCCheckpointManager
 
         layer, config = self._create_split_layer()
-        layer.cuda_graphs = [object()]
+        layer.te_cuda_graphs = [object()]
         slot = torch.empty((8, 2, config.hidden_size), device="cuda")
         layer.set_te_cuda_graph_static_hidden_inputs((slot,))
 
@@ -1514,7 +1537,7 @@ class TestMHCWithCudaGraphDevFeatures:
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
             for _ in range(3):
-                out, _ = layer(hidden_states=static_input, attention_mask=attention_mask)
+                out, _ = layer(static_input, attention_mask=attention_mask)
                 out.sum().backward()
         torch.cuda.current_stream().wait_stream(s)
 
@@ -1525,7 +1548,7 @@ class TestMHCWithCudaGraphDevFeatures:
 
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            output, _ = layer(hidden_states=static_input, attention_mask=attention_mask)
+            output, _ = layer(static_input, attention_mask=attention_mask)
             output.sum().backward()
 
         # Replay with new input data.
@@ -1558,7 +1581,7 @@ class TestMHCWithCudaGraphDevFeatures:
         graph_grad = static_input.grad.detach().clone()
 
         eager_input = test_data.clone().requires_grad_(True)
-        eager_output, _ = layer(hidden_states=eager_input, attention_mask=attention_mask)
+        eager_output, _ = layer(eager_input, attention_mask=attention_mask)
         eager_output.sum().backward()
 
         assert torch.allclose(graph_out, eager_output.detach(), atol=1e-5), (
@@ -1719,7 +1742,7 @@ class TestMHCWithCudaGraphDevFeatures:
         )
         attention_mask = torch.ones((1, 1, seq_len, seq_len), dtype=bool, device='cuda')
 
-        output, context = layer(hidden_states=hidden_states, attention_mask=attention_mask)
+        output, context = layer(hidden_states, attention_mask=attention_mask)
 
         assert output.shape == (seq_len, batch_size, n_channels)
 
@@ -1784,7 +1807,7 @@ class TestMHCWithOffloadingDevFeatures:
             pp_rank=0, vp_size=1, vp_stage=0, min_offloaded_tensor_size=0
         )
 
-        output, context = layer(hidden_states=hidden_states, attention_mask=attention_mask)
+        output, context = layer(hidden_states, attention_mask=attention_mask)
 
         assert output.shape == (
             seq_len,
@@ -1832,7 +1855,7 @@ class TestMHCWithOffloadingDevFeatures:
         layer_no_offload.train()
 
         h1 = input_data.clone().detach().requires_grad_(True)
-        out1, _ = layer_no_offload(hidden_states=h1, attention_mask=attention_mask)
+        out1, _ = layer_no_offload(h1, attention_mask=attention_mask)
         out1.sum().backward()
         grad_no_offload = h1.grad.clone()
         out1_detached = out1.detach().clone()
@@ -1856,7 +1879,7 @@ class TestMHCWithOffloadingDevFeatures:
         )
 
         h2 = input_data.clone().detach().requires_grad_(True)
-        out2, _ = layer_offload(hidden_states=h2, attention_mask=attention_mask)
+        out2, _ = layer_offload(h2, attention_mask=attention_mask)
         out2.sum().backward()
         grad_offload = h2.grad.clone()
 
@@ -2002,12 +2025,19 @@ class TestTransformerLayerWithHyperConnectionRecompute:
     def setup_method(self, method):
         Utils.initialize_model_parallel(1, 1)
         model_parallel_cuda_manual_seed(123)
+        # The replay-vs-eager checks below need both passes to run equivalent compiled code. The
+        # passes call the torch.compile'd mHC helpers under different guards (a no-grad record,
+        # detached rebuild inputs), so Dynamo state left by earlier tests in this process can
+        # send them down different code paths. For example, once a helper hits its recompile
+        # limit, calls that match no cached entry run uncompiled, and the rounding difference
+        # can exceed these tolerances. Start every case from an empty compile cache.
+        torch._dynamo.reset()
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
     def _create_layer_with_hyper_connection(
-        self, hidden_size=64, num_streams=4, layer_number=1, **extra
+        self, hidden_size=64, num_streams=4, layer_number=1, *, stages="both", **extra
     ):
         """Create a HyperConnectionTransformerLayer with hyper connection enabled."""
         config = _make_mhc_config(
@@ -2017,24 +2047,26 @@ class TestTransformerLayerWithHyperConnectionRecompute:
             recompute_granularity='selective',
             **extra,
         )
-        layer_spec = _make_mhc_layer_spec()
+        layer_spec = _make_mhc_layer_spec(stages=stages)
         layer = HyperConnectionTransformerLayer(
             config, layer_spec.submodules, layer_number=layer_number
         )
         layer.cuda()
         return layer, config
 
-    def test_forward_with_hyper_connection_recompute(self):
+    @pytest.mark.parametrize("stages", ["attention", "mlp", "both"])
+    def test_forward_with_hyper_connection_recompute(self, stages):
         """
-        Test that TransformerLayer forward works correctly with HyperConnection
-        and MHC block recomputation enabled.
+        Exercise real attention/MLP modules and mHC replay for each branch layout.
         """
         hidden_size = 64
         num_streams = 4
         seq_len = 8
         batch_size = 2
 
-        layer, config = self._create_layer_with_hyper_connection(hidden_size, num_streams)
+        layer, config = self._create_layer_with_hyper_connection(
+            hidden_size, num_streams, stages=stages
+        )
         layer.train()  # Enable training mode for recomputation
 
         # Input shape: [seq_len, batch_size, n * hidden_size] for hyper connections
@@ -2042,17 +2074,20 @@ class TestTransformerLayerWithHyperConnectionRecompute:
         hidden_states = torch.randn(
             seq_len, batch_size, n_channels, device='cuda', requires_grad=True
         )
-        attention_mask = torch.ones((1, 1, seq_len, seq_len), dtype=bool, device='cuda')
+        attention_mask = torch.ones((1, 1, seq_len, seq_len), dtype=torch.bool, device='cuda').triu(
+            diagonal=1
+        )
 
         # Create manager for MHC block recomputation
         manager = CheckpointWithoutOutputManager()
 
-        # Forward pass with recompute manager
-        manager.is_last_layer_in_recompute_block = True
+        # Forward pass with the shared replay context at a block boundary.
         output, context = layer(
-            hidden_states=hidden_states,
+            hidden_states,
             attention_mask=attention_mask,
-            mhc_recompute_manager=manager,
+            residual_stream_recompute_context=ResidualStreamRecomputeContext(
+                manager, is_block_end=True
+            ),
         )
 
         # Verify output shape
@@ -2063,15 +2098,109 @@ class TestTransformerLayerWithHyperConnectionRecompute:
         ), f"Expected output shape {(seq_len, batch_size, n_channels)}, got {output.shape}"
 
         # Register unified recompute hook at block boundary.
+        assert layer._mhc_recompute_context is None, "The layer must clear its context"
+        assert manager.checkpoints, "The real mHC layer must register replay work"
         manager.discard_all_outputs_and_register_unified_recompute(output)
 
         # Backward pass should work without error
-        loss = output.sum()
+        weights = torch.linspace(0.25, 1.25, output.numel(), device=output.device).reshape_as(
+            output
+        )
+        loss = (output.square() * weights).sum()
         loss.backward()
 
         # Verify gradients exist
         assert hidden_states.grad is not None, "Gradients should be computed for hidden_states"
         assert hidden_states.grad.shape == hidden_states.shape
+        assert torch.isfinite(hidden_states.grad).all()
+        for name, parameter in layer.named_parameters():
+            assert parameter.grad is not None, name
+            assert torch.isfinite(parameter.grad).all(), name
+        replay_gradients = {
+            name: parameter.grad.detach().clone() for name, parameter in layer.named_parameters()
+        }
+
+        # A subsequent call without a context must clear replay state and match numerically.
+        layer.zero_grad(set_to_none=True)
+        eager_input = hidden_states.detach().clone().requires_grad_(True)
+        eager_output, _ = layer(eager_input, attention_mask=attention_mask)
+        assert layer._mhc_recompute_context is None
+        (eager_output.square() * weights).sum().backward()
+        torch.testing.assert_close(output, eager_output, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(hidden_states.grad, eager_input.grad, rtol=1e-5, atol=1e-6)
+        for name, parameter in layer.named_parameters():
+            torch.testing.assert_close(replay_gradients[name], parameter.grad, rtol=1e-5, atol=1e-6)
+
+    def _real_layer_inputs(self, config, seq_len=8, batch_size=2):
+        n_channels = config.mhc_num_residual_streams * config.hidden_size
+        hidden_states = torch.randn(
+            seq_len, batch_size, n_channels, device='cuda', requires_grad=True
+        )
+        attention_mask = torch.ones((1, 1, seq_len, seq_len), dtype=torch.bool, device='cuda').triu(
+            diagonal=1
+        )
+        return hidden_states, attention_mask
+
+    def test_deprecated_manager_keyword_runs_real_replay(self):
+        """The deprecated keyword still drives real mHC replay, with a warning."""
+        layer, config = self._create_layer_with_hyper_connection()
+        layer.train()
+        hidden_states, attention_mask = self._real_layer_inputs(config)
+        manager = CheckpointWithoutOutputManager()
+        manager.is_last_layer_in_recompute_block = True
+
+        with pytest.warns(DeprecationWarning, match="mhc_recompute_manager"):
+            output, _ = layer(
+                hidden_states, attention_mask=attention_mask, mhc_recompute_manager=manager
+            )
+        assert manager.checkpoints, "The deprecated keyword must still register replay work"
+        assert layer._mhc_recompute_context is None
+        manager.discard_all_outputs_and_register_unified_recompute(output)
+        # Nonuniform weights expose changes that a uniform sum of residual streams can hide.
+        weights = torch.linspace(0.25, 1.25, output.numel(), device=output.device).reshape_as(
+            output
+        )
+        (output.square() * weights).sum().backward()
+
+        eager_input = hidden_states.detach().clone().requires_grad_(True)
+        eager_output, _ = layer(eager_input, attention_mask=attention_mask)
+        (eager_output.square() * weights).sum().backward()
+        torch.testing.assert_close(output, eager_output, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(hidden_states.grad, eager_input.grad, rtol=1e-5, atol=1e-6)
+
+    def test_direct_module_call_after_public_call_sees_no_context(self):
+        """A call that bypasses __call__, as deferred local graph capture does, runs eagerly."""
+        layer, config = self._create_layer_with_hyper_connection()
+        layer.train()
+        hidden_states, attention_mask = self._real_layer_inputs(config)
+        manager = CheckpointWithoutOutputManager()
+        output, _ = layer(
+            hidden_states,
+            attention_mask=attention_mask,
+            residual_stream_recompute_context=ResidualStreamRecomputeContext(
+                manager, is_block_end=True
+            ),
+        )
+        registered = len(manager.checkpoints)
+        assert registered, "The public call must register replay work"
+
+        # _CudaGraphRunner's default func, used by deferred local capture, is this call. It
+        # bypasses the mHC entry point.
+        direct_input = hidden_states.detach().clone().requires_grad_(True)
+        direct_output, _ = super(MegatronModule, layer).__call__(
+            direct_input, attention_mask=attention_mask
+        )
+        assert len(manager.checkpoints) == registered, "Bypassing calls must not replay"
+        torch.testing.assert_close(direct_output, output, rtol=1e-5, atol=1e-6)
+        direct_output.sum().backward()
+        assert direct_input.grad is not None and torch.isfinite(direct_input.grad).all()
+
+    def test_attention_only_layer_does_not_advertise_two_stage_attention(self):
+        """Real attention supports two-stage execution, but the mHC layer must not offer it."""
+        layer, _ = self._create_layer_with_hyper_connection(stages="attention")
+        assert layer.self_attention.supports_two_stage_attention()
+        assert TransformerLayer.supports_two_stage_attention(layer)
+        assert not layer.supports_two_stage_attention()
 
     def test_intermediate_layer_with_recompute(self):
         """
@@ -2095,11 +2224,12 @@ class TestTransformerLayerWithHyperConnectionRecompute:
         manager = CheckpointWithoutOutputManager()
 
         # Forward pass - NOT the last layer in block
-        manager.is_last_layer_in_recompute_block = False
         output, context = layer(
-            hidden_states=hidden_states,
+            hidden_states,
             attention_mask=attention_mask,
-            mhc_recompute_manager=manager,
+            residual_stream_recompute_context=ResidualStreamRecomputeContext(
+                manager, is_block_end=False
+            ),
         )
 
         # Verify output shape
@@ -2149,13 +2279,15 @@ class TestTransformerLayerWithHyperConnectionRecompute:
         # Forward through all layers
         h = hidden_states
         for i, layer in enumerate(layers):
-            is_last = i == num_layers - 1
-            manager.is_last_layer_in_recompute_block = is_last
-            h, _ = layer(
-                hidden_states=h, attention_mask=attention_mask, mhc_recompute_manager=manager
+            recompute_context = ResidualStreamRecomputeContext(
+                manager, is_block_end=i == num_layers - 1
             )
-            if is_last:
-                manager.discard_all_outputs_and_register_unified_recompute(h)
+            h, _ = layer(
+                h,
+                attention_mask=attention_mask,
+                residual_stream_recompute_context=recompute_context,
+            )
+            recompute_context.finalize(h)
 
         # Backward pass
         loss = h.sum()
@@ -2198,15 +2330,24 @@ class TestTransformerLayerWithHyperConnectionRecompute:
         layer = layer.cuda()
         hidden_states = torch.randn(8, 2, 128, device="cuda", requires_grad=True)
         attention_mask = torch.zeros((1, 1, 8, 8), dtype=bool, device="cuda")
-        output, _ = layer(hidden_states=hidden_states, attention_mask=attention_mask)
+        output, _ = layer(hidden_states, attention_mask=attention_mask)
         output.float().sum().backward()
 
         assert output.shape == hidden_states.shape
         assert torch.isfinite(output).all()
         assert hidden_states.grad is not None
 
-    def test_moe_layer_skips_mlp_cuda_graph(self):
-        """A global MLP graph request must leave the mHC MoE layer eager."""
+    @pytest.mark.parametrize(
+        "stages,cuda_graph_modules",
+        [
+            ("both", [CudaGraphModule.mlp]),
+            ("mlp", [CudaGraphModule.mlp]),
+            ("mlp", [CudaGraphModule.attn]),
+            ("mlp", [CudaGraphModule.attn, CudaGraphModule.mlp]),
+        ],
+    )
+    def test_moe_layer_skips_mlp_cuda_graph(self, stages, cuda_graph_modules):
+        """MLP-scope requests, and attn scopes without attention, leave mHC MoE layers eager."""
         config = _make_mhc_config(
             hidden_size=32,
             num_streams=4,
@@ -2219,18 +2360,19 @@ class TestTransformerLayerWithHyperConnectionRecompute:
             moe_token_dispatcher_type="allgather",
         )
         config.cuda_graph_impl = "local"
-        config.cuda_graph_modules = [CudaGraphModule.mlp]
+        config.cuda_graph_modules = cuda_graph_modules
 
         layer = HyperConnectionTransformerLayer(
             config,
             _make_mhc_layer_spec(
-                num_experts=4, moe_grouped_gemm=False, use_te_op_fuser=False
+                stages=stages, num_experts=4, moe_grouped_gemm=False, use_te_op_fuser=False
             ).submodules,
         )
 
         assert layer.is_moe_layer
+        assert (layer.self_attention_hyper_connection is None) == (stages == "mlp")
         assert not hasattr(layer, "cudagraph_manager")
-        assert layer.mlp_hyper_connection not in layer._get_submodules_under_cudagraphs()
+        assert not hasattr(layer, "te_cuda_graphs")
 
     @pytest.mark.parametrize(
         "cuda_graph_module",
@@ -2291,7 +2433,7 @@ class TestTransformerLayerWithHyperConnectionRecompute:
         attention_mask = torch.ones((1, 1, seq_len, seq_len), dtype=bool, device='cuda')
 
         with pytest.raises(ValueError, match=norm_attr):
-            layer(hidden_states=hidden_states, attention_mask=attention_mask)
+            layer(hidden_states, attention_mask=attention_mask)
 
 
 class TestMHCRecomputeMemorySaving:
@@ -2318,7 +2460,7 @@ class TestMHCRecomputeMemorySaving:
 
         When use_recompute=True, a new CheckpointWithoutOutputManager is created every
         `recompute_block_size` layers, mirroring TransformerBlock's
-        build_mhc_recompute_layer_plan logic.
+        build_residual_stream_recompute_plan logic.
         """
         config = _make_mhc_config(
             hidden_size=hidden_size,
@@ -2346,20 +2488,20 @@ class TestMHCRecomputeMemorySaving:
         torch.cuda.reset_peak_memory_stats()
         torch.cuda.synchronize()
 
-        manager = CheckpointWithoutOutputManager() if use_recompute else None
+        contexts = (
+            build_residual_stream_recompute_plan(num_layers, recompute_block_size)
+            if use_recompute
+            else [None] * num_layers
+        )
 
         h = hidden_states
-        for i, layer in enumerate(layers):
-            is_last_in_block = (i == num_layers - 1) or ((i + 1) % recompute_block_size == 0)
-            kwargs = dict(hidden_states=h, attention_mask=attention_mask)
-            if manager is not None:
-                manager.is_last_layer_in_recompute_block = is_last_in_block
-                kwargs['mhc_recompute_manager'] = manager
-            h, _ = layer(**kwargs)
-            if manager is not None and is_last_in_block:
-                manager.discard_all_outputs_and_register_unified_recompute(h)
-                if i < num_layers - 1:
-                    manager = CheckpointWithoutOutputManager()
+        for layer, recompute_context in zip(layers, contexts):
+            kwargs = dict(attention_mask=attention_mask)
+            if recompute_context is not None:
+                kwargs["residual_stream_recompute_context"] = recompute_context
+            h, _ = layer(h, **kwargs)
+            if recompute_context is not None:
+                recompute_context.finalize(h)
 
         loss = h.sum()
         loss.backward()
@@ -2368,7 +2510,7 @@ class TestMHCRecomputeMemorySaving:
         peak_mem = torch.cuda.max_memory_allocated()
         grad = hidden_states.grad.clone()
 
-        del layers, hidden_states, h, loss, manager
+        del layers, hidden_states, h, loss, contexts, recompute_context
         torch.cuda.empty_cache()
 
         return peak_mem, grad
@@ -2404,6 +2546,65 @@ class TestMHCRecomputeMemorySaving:
         )
 
 
+@pytest.mark.parametrize("has_mlp", [False, True])
+def test_mhc_context_is_cleared_before_deferred_cuda_graph_runner_call(has_mlp):
+    """The context is live only inside the public call; a deferred runner call sees none."""
+    layer = HyperConnectionTransformerLayer.__new__(HyperConnectionTransformerLayer)
+    MegatronModule.__init__(layer, _make_mhc_config(hidden_size=8, num_streams=2))
+    layer.residual_write_mlp = torch.nn.Identity() if has_mlp else None
+    manager = CheckpointWithoutOutputManager()
+    recompute_context = ResidualStreamRecomputeContext(manager, is_block_end=True)
+    hidden_states = torch.randn(2, 1, 16)
+    live_views = []
+
+    def record_live_views(*args, **kwargs):
+        # Eager execution and local graph recording run here, inside the public call.
+        live_views.append(
+            (layer._residual_recompute_context(), layer._residual_recompute_context(is_mlp=True))
+        )
+        return "recorded"
+
+    with patch.object(TransformerLayer, "__call__", side_effect=record_live_views) as base_call:
+        assert (
+            layer(hidden_states, residual_stream_recompute_context=recompute_context) == "recorded"
+        )
+    assert len(base_call.call_args.args) == 1
+    assert base_call.call_args.args[0] is hidden_states
+    assert not base_call.call_args.kwargs
+    [(attention_context, mlp_context)] = live_views
+    assert attention_context.manager is manager
+    assert attention_context.is_block_end == (not has_mlp)
+    assert mlp_context is recompute_context
+    if not has_mlp:
+        assert attention_context is recompute_context
+    assert layer._mhc_recompute_context is None
+
+    # Only the CUDA event is inert. The runner constructor chooses its real func, which
+    # bypasses HyperConnectionTransformerLayer.__call__ as deferred local graph capture does.
+    with patch("torch.cuda.Event"):
+        runner = _CudaGraphRunner(
+            base_module=layer,
+            mempool=0,
+            fwd_graph_input_args=list(base_call.call_args.args),
+            fwd_graph_input_kwargs=base_call.call_args.kwargs,
+            func=None,
+            need_backward=False,
+        )
+    assert len(runner.fwd_graph_input_arg_metas) == 1
+    assert not runner.fwd_graph_input_kwarg_metas
+
+    def forward(hidden_states):
+        # The block was finalized before deferred capture, so mHC must run without replay.
+        assert layer._residual_recompute_context() is None
+        assert layer._residual_recompute_context(is_mlp=True) is None
+        return hidden_states
+
+    with patch.object(layer, "forward", side_effect=forward) as deferred_forward:
+        assert runner.func(*base_call.call_args.args, **base_call.call_args.kwargs) is hidden_states
+    assert deferred_forward.call_count == 1
+    assert layer._mhc_recompute_context is None
+
+
 class TestMHCWithCudaGraph:
     """Test HyperConnectionTransformerLayer compatibility with CUDA graphs.
 
@@ -2433,7 +2634,7 @@ class TestMHCWithCudaGraph:
         this method. If the shape is [s, b, C] instead of [s, b, n*C], the graph
         capture will produce a shape mismatch at the first hyper connection module.
         """
-        layer, config = self._create_mhc_layer()
+        layer, config = self._create_mhc_layer(cuda_graph_impl="transformer_engine")
         seq_length = 32
         micro_batch_size = 2
 
@@ -2457,7 +2658,8 @@ class TestMHCWithCudaGraph:
         graph replay, leading to stale parameter values.
         """
         layer, config = self._create_mhc_layer(
-            cuda_graph_modules=[CudaGraphModule.attn, CudaGraphModule.mlp]
+            cuda_graph_impl="transformer_engine",
+            cuda_graph_modules=[CudaGraphModule.attn, CudaGraphModule.mlp],
         )
 
         submodules = layer._get_submodules_under_cudagraphs()
@@ -2472,7 +2674,7 @@ class TestMHCWithCudaGraph:
         For mHC layers, the input must be n-stream [s, b, n*C] and output must
         also be [s, b, n*C].
         """
-        layer, config = self._create_mhc_layer()
+        layer, config = self._create_mhc_layer(cuda_graph_impl="transformer_engine")
         layer.eval()
 
         seq_len = 8
@@ -2483,9 +2685,7 @@ class TestMHCWithCudaGraph:
         attention_mask = torch.ones((1, 1, seq_len, seq_len), dtype=bool, device='cuda')
 
         with torch.no_grad():
-            outputs = layer._te_cuda_graph_capture(
-                hidden_states=hidden_states, attention_mask=attention_mask
-            )
+            outputs = layer._te_cuda_graph_capture(hidden_states, attention_mask=attention_mask)
 
         if isinstance(outputs, tuple):
             output = outputs[0]
@@ -2522,7 +2722,7 @@ class TestMHCWithCudaGraph:
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
             for _ in range(3):
-                out, _ = layer(hidden_states=static_input, attention_mask=attention_mask)
+                out, _ = layer(static_input, attention_mask=attention_mask)
                 out.sum().backward()
         torch.cuda.current_stream().wait_stream(s)
 
@@ -2533,7 +2733,7 @@ class TestMHCWithCudaGraph:
 
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            output, _ = layer(hidden_states=static_input, attention_mask=attention_mask)
+            output, _ = layer(static_input, attention_mask=attention_mask)
             output.sum().backward()
 
         # Replay with new input data.
@@ -2566,7 +2766,7 @@ class TestMHCWithCudaGraph:
         graph_grad = static_input.grad.detach().clone()
 
         eager_input = test_data.clone().requires_grad_(True)
-        eager_output, _ = layer(hidden_states=eager_input, attention_mask=attention_mask)
+        eager_output, _ = layer(eager_input, attention_mask=attention_mask)
         eager_output.sum().backward()
 
         assert torch.allclose(graph_out, eager_output.detach(), atol=1e-5), (
@@ -2605,11 +2805,12 @@ class TestMHCWithCudaGraph:
         with torch.cuda.stream(s):
             for _ in range(3):
                 mgr = CheckpointWithoutOutputManager()
-                mgr.is_last_layer_in_recompute_block = True
                 out, _ = layer(
-                    hidden_states=static_input,
+                    static_input,
                     attention_mask=attention_mask,
-                    mhc_recompute_manager=mgr,
+                    residual_stream_recompute_context=ResidualStreamRecomputeContext(
+                        mgr, is_block_end=True
+                    ),
                 )
                 mgr.discard_all_outputs_and_register_unified_recompute(out)
                 out.sum().backward()
@@ -2619,14 +2820,15 @@ class TestMHCWithCudaGraph:
         static_input.grad = None
 
         capture_mgr = CheckpointWithoutOutputManager()
-        capture_mgr.is_last_layer_in_recompute_block = True
 
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
             output, _ = layer(
-                hidden_states=static_input,
+                static_input,
                 attention_mask=attention_mask,
-                mhc_recompute_manager=capture_mgr,
+                residual_stream_recompute_context=ResidualStreamRecomputeContext(
+                    capture_mgr, is_block_end=True
+                ),
             )
             capture_mgr.discard_all_outputs_and_register_unified_recompute(output)
             output.sum().backward()
@@ -2657,12 +2859,13 @@ class TestMHCWithCudaGraph:
         graph_grad = static_input.grad.detach().clone()
 
         eager_mgr = CheckpointWithoutOutputManager()
-        eager_mgr.is_last_layer_in_recompute_block = True
         eager_input = test_data.clone().requires_grad_(True)
         eager_output, _ = layer(
-            hidden_states=eager_input,
+            eager_input,
             attention_mask=attention_mask,
-            mhc_recompute_manager=eager_mgr,
+            residual_stream_recompute_context=ResidualStreamRecomputeContext(
+                eager_mgr, is_block_end=True
+            ),
         )
         eager_mgr.discard_all_outputs_and_register_unified_recompute(eager_output)
         eager_output.sum().backward()
@@ -2676,19 +2879,11 @@ class TestMHCWithCudaGraph:
             f"max diff = {(graph_grad - eager_input.grad).abs().max().item()}"
         )
 
-    def test_mcore_cudagraph_manager_with_mhc_recompute_manager(self):
-        """MCore CudaGraphManager must not crash on mhc_recompute_manager kwarg.
+    def test_mcore_cudagraph_manager_with_residual_stream_recompute_context(self):
+        """The layer consumes the shared context before CUDA-graph argument validation.
 
-        When cuda_graph_impl="local" is set, HyperConnectionTransformerLayer.__call__
-        runs first and pops mhc_recompute_manager off kwargs before
-        super().__call__ → MegatronModule.__call__ → CudaGraphManager.__call__,
-        which iterates over all kwargs to check supported types.
-        CheckpointWithoutOutputManager (used by mhc_recompute_manager) is not a
-        CUDA-graph-supported type.
-
-        This test verifies that mhc_recompute_manager is properly extracted
-        from kwargs before the CudaGraphManager sees them, preventing the
-        AssertionError that would otherwise occur.
+        The context contains a live manager that CUDA-graph kwargs cannot carry.
+        HyperConnectionTransformerLayer.__call__ holds it on the layer only while the call runs.
         """
         layer, config = self._create_mhc_layer(cuda_graph_impl="local", cuda_graph_scope="attn")
         layer.train()
@@ -2707,16 +2902,25 @@ class TestMHCWithCudaGraph:
         attention_mask = torch.ones((1, 1, seq_len, seq_len), dtype=bool, device='cuda')
 
         mgr = CheckpointWithoutOutputManager()
-        mgr.is_last_layer_in_recompute_block = True
 
         output, context = layer(
-            hidden_states=hidden_states, attention_mask=attention_mask, mhc_recompute_manager=mgr
+            hidden_states,
+            attention_mask=attention_mask,
+            residual_stream_recompute_context=ResidualStreamRecomputeContext(
+                mgr, is_block_end=True
+            ),
         )
 
         assert output.shape == (seq_len, batch_size, n_channels)
+        # The call took the local recording path, which runs the layer inside the call, so
+        # replay work reaches the manager.
+        runners = layer.cudagraph_manager.cudagraph_runners
+        assert len(runners) == 1 and runners[0].fwd_graph_recorded, "Expected a local graph record"
+        assert mgr.checkpoints, "mHC replay must stay active on the local CUDA-graph path"
+        assert layer._mhc_recompute_context is None
 
-    def test_mcore_cudagraph_manager_without_mhc_recompute_manager(self):
-        """MCore CudaGraphManager path works when mhc_recompute_manager is None."""
+    def test_mcore_cudagraph_manager_without_residual_stream_recompute_context(self):
+        """MCore CudaGraphManager path works without a residual replay context."""
         layer, config = self._create_mhc_layer(cuda_graph_impl="local", cuda_graph_scope="attn")
         layer.train()
 
@@ -2729,7 +2933,7 @@ class TestMHCWithCudaGraph:
         )
         attention_mask = torch.ones((1, 1, seq_len, seq_len), dtype=bool, device='cuda')
 
-        output, context = layer(hidden_states=hidden_states, attention_mask=attention_mask)
+        output, context = layer(hidden_states, attention_mask=attention_mask)
 
         assert output.shape == (seq_len, batch_size, n_channels)
 
@@ -2794,7 +2998,7 @@ class TestMHCWithOffloading:
             pp_rank=0, vp_size=1, vp_stage=0, min_offloaded_tensor_size=0
         )
 
-        output, context = layer(hidden_states=hidden_states, attention_mask=attention_mask)
+        output, context = layer(hidden_states, attention_mask=attention_mask)
 
         assert output.shape == (
             seq_len,
@@ -2842,7 +3046,7 @@ class TestMHCWithOffloading:
         layer_no_offload.train()
 
         h1 = input_data.clone().detach().requires_grad_(True)
-        out1, _ = layer_no_offload(hidden_states=h1, attention_mask=attention_mask)
+        out1, _ = layer_no_offload(h1, attention_mask=attention_mask)
         out1.sum().backward()
         grad_no_offload = h1.grad.clone()
         out1_detached = out1.detach().clone()
@@ -2866,7 +3070,7 @@ class TestMHCWithOffloading:
         )
 
         h2 = input_data.clone().detach().requires_grad_(True)
-        out2, _ = layer_offload(hidden_states=h2, attention_mask=attention_mask)
+        out2, _ = layer_offload(h2, attention_mask=attention_mask)
         out2.sum().backward()
         grad_offload = h2.grad.clone()
 

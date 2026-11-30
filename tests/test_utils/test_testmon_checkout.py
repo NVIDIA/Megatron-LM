@@ -157,7 +157,20 @@ def test_baseline_lookup_excludes_build_only_forks_and_retries(monkeypatch):
         {**candidate, "head_repository": {"full_name": "fork/Megatron-LM"}},
         candidate,
     ]
-    monkeypatch.setattr(checkout, "run", lambda *args: json.dumps({"workflow_runs": candidates}))
+
+    def list_main_runs(*args):
+        _, _, endpoint, flag, selector = args
+        assert endpoint.endswith("runs?branch=main&status=completed&per_page=100")
+        assert flag == "--jq"
+        return subprocess.check_output(
+            ["jq", "-c", selector], input=json.dumps({"workflow_runs": candidates}), text=True
+        )
+
+    # Main can reuse a cache published by a failed producer, but not a cancelled run.
+    for run in candidates:
+        run["conclusion"] = "failure"
+    candidates.insert(0, {**candidate, "id": 456, "conclusion": "cancelled"})
+    monkeypatch.setattr(checkout, "run", list_main_runs)
     assert checkout.latest_baseline() == ("a" * 40, "123-1")
     candidates.pop()
     with pytest.raises(ValueError, match="No successful first-attempt"):

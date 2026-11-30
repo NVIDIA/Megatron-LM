@@ -12,7 +12,10 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core import tensor_parallel
-from megatron.core.context_parallel_layout import convert_module_input_tensors_cp_partition_mode
+from megatron.core.context_parallel_layout import (
+    CpPartitionModeConverter,
+    convert_module_input_tensors_cp_partition_mode,
+)
 from megatron.core.extensions.transformer_engine import HAVE_TE_GDN, TEGatedDeltaNetAttention
 from megatron.core.inference.contexts import BaseInferenceContext, DynamicInferenceContext
 from megatron.core.inference.contexts.attention_context.triton.tensor_ops import (
@@ -42,7 +45,18 @@ from megatron.core.ssm.ops.gdp import (
     fused_recurrent_gated_delta_rule_update,
 )
 from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
-from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx_range_push
+from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.utils import (
+    deprecate_inference_params,
+    get_pg_size,
+    nvtx_range_pop,
+    nvtx_range_push,
+)
+
+try:
+    from megatron.core.fusions.fused_pre_gated_delta_rule import fused_streamed_pre_gated_delta_rule
+except ImportError:
+    fused_streamed_pre_gated_delta_rule = None
 
 
 def get_parameter_local_cp_headwise(
@@ -77,6 +91,17 @@ def get_parameter_local_cp_headwise(
 class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
     """Gated DeltaNet with a head-wise scalar memory-decay gate."""
 
+    @classmethod
+    def estimate_flops(
+        cls,
+        config: TransformerConfig,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+    ) -> float:
+        """Estimate forward projection, convolution, and gated-delta-rule FLOPs."""
+        return cls._estimate_flops(config, total_real_tokens_in_batch, use_gdn2=False)
+
     def _setup_variant_attrs(self):
         """Set the GDN in_proj sizing, split tables, gate parameter dims, and kernel."""
         self.gdn_pre_gated_delta_rule_fusion = self.config.gdn_pre_gated_delta_rule_fusion
@@ -84,6 +109,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             raise ValueError(
                 "Pre-GDR fusion is non-deterministic, but deterministic_mode=True. "
                 "Disable gdn_pre_gated_delta_rule_fusion or deterministic_mode."
+            )
+        if self.gdn_pre_gated_delta_rule_fusion and fused_streamed_pre_gated_delta_rule is None:
+            raise ImportError(
+                "gdn_pre_gated_delta_rule_fusion requires the streamed pre-GDR fusion "
+                "dependencies, including causal-conv1d."
             )
 
         # alpha, beta
@@ -156,6 +186,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
 
     def _get_feat_dim_split(self, cp_size_headwise: int) -> tuple[int, int, int, int]:
         """Return GDN1 qkv/z/beta/alpha split sizes for a runtime headwise CP size."""
+        self._validate_runtime_cp_size(cp_size_headwise)
         return (
             (self.qk_dim_local_tp * 2 + self.v_dim_local_tp) // cp_size_headwise,
             self.v_dim_local_tp // cp_size_headwise,
@@ -239,7 +270,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                     not self.config.batch_invariant_mode
                 ), "GDN dynamic inference does not support batch-invariant mode."
                 assert (
-                    self.cp_size == 1
+                    get_pg_size(resolve_cp_group(self.pg_collection.cp, packed_seq_params)) == 1
                 ), "Context parallelism is not supported for GDN dynamic inference."
                 assert (
                     inference_context.num_speculative_tokens == 0
@@ -295,8 +326,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             inference_context is None and not InferenceMode.is_active()
         ), "Two-stage GDN execution is training-only; inference is dispatched by forward()."
 
+        cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
+        cp_size = get_pg_size(cp_group)
+
         seq_len, batch, _ = hidden_states.shape
-        seq_len = seq_len * self.sp_size * self.cp_size
+        seq_len = seq_len * self.sp_size * cp_size
 
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
             assert batch == 1, "Packed sequence expects batch dimension to be 1"
@@ -310,14 +344,14 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 packed_seq_params.cu_seqlens_q,
                 seq_len,
                 "cu_seqlens_q",
-                cp_size=self.cp_size,
+                cp_size=cp_size,
             )
             cu_seqlens_kv = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_kv_padded,
                 packed_seq_params.cu_seqlens_kv,
                 seq_len,
                 "cu_seqlens_kv",
-                cp_size=self.cp_size,
+                cp_size=cp_size,
             )
             assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
                 "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
@@ -340,8 +374,8 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
             qkvzba,
             self.in_proj_split_sections,
-            self.cp_size,
-            self.pg_collection.cp,
+            cp_size,
+            cp_group,
             cu_seqlens_q,
             seq_len,
             packed_seq_params,
@@ -355,10 +389,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 else None
             )
             query, key, value, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
-                qkvzba,
-                cu_seqlens_q=cu_seqlens_q,
-                seq_idx=seq_idx,
-                cp_group_headwise=self.pg_collection.cp,
+                qkvzba, cu_seqlens_q=cu_seqlens_q, seq_idx=seq_idx, cp_group_headwise=cp_group
             )
             kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
             nvtx_range_pop(suffix="fused_streamed_pre_gated_delta_rule")
@@ -368,8 +399,8 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 qkvzba,
                 batch,
                 seq_len,
-                self.cp_size,
-                self.pg_collection.cp,
+                cp_size,
+                cp_group,
                 cu_seqlens_q,
                 packed_seq_params=packed_seq_params,
             )
@@ -393,21 +424,30 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 thd_cp_a2a_inv=thd_cp_a2a_inv,
                 batch=batch,
                 seq_len=seq_len,
+                cp_size=cp_size,
+                cp_group=cp_group,
                 packed_seq_params=packed_seq_params,
             )
             norm_out = self.norm_out_checkpoint.checkpoint(norm_func, core_attn_out, gate)
         else:
             norm_out = self._gated_norm_and_a2a(
-                core_attn_out, gate, thd_cp_a2a_inv, batch, seq_len, packed_seq_params
+                core_attn_out,
+                gate,
+                thd_cp_a2a_inv,
+                batch,
+                seq_len,
+                cp_size,
+                cp_group,
+                packed_seq_params,
             )
 
         return norm_out
 
     def _split_projection(
-        self, projected: torch.Tensor, batch: int, seq_len: int
+        self, projected: torch.Tensor, batch: int, seq_len: int, cp_size: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Split the fused projection into qkv, output gate, beta, and alpha."""
-        qkv, gate, beta, alpha = torch.split(projected, self.feat_dim_split, dim=-1)
+        qkv, gate, beta, alpha = torch.split(projected, self._get_feat_dim_split(cp_size), dim=-1)
         gate = gate.reshape(batch, seq_len, -1, self.value_head_dim)
         return qkv, gate, beta, alpha
 
@@ -442,6 +482,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         batch_indices: torch.Tensor,
         intermediate_conv_state: torch.Tensor | None = None,
         intermediate_ssm_state: torch.Tensor | None = None,
+        replay_context: DynamicInferenceContext | None = None,
     ) -> torch.Tensor:
         """Run one CUDA-graph-compatible GDN decode token per request.
 
@@ -453,8 +494,9 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         assert (
             intermediate_conv_state is None and intermediate_ssm_state is None
         ), "GDN speculative decoding state capture is not supported."
+        assert replay_context is None, "ReplaySSM supports only Mamba-2 mixers."
 
-        qkv, gate, beta, alpha = self._split_projection(projected, batch, seq_len)
+        qkv, gate, beta, alpha = self._split_projection(projected, batch, seq_len, cp_size=1)
         qkv = causal_conv1d_update(
             qkv.to(conv_state.dtype),
             conv_state,
@@ -498,7 +540,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         token_count = projected.shape[0]
 
         projected = projected.transpose(0, 1).contiguous()
-        qkv, gate, beta, alpha = self._split_projection(projected, 1, token_count)
+        qkv, gate, beta, alpha = self._split_projection(projected, 1, token_count, cp_size=1)
         read_indices = batch_indices.clamp(min=0)
 
         qkv_dtype = qkv.dtype
@@ -559,6 +601,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         *,
         pg_collection: Optional[ProcessGroupCollection] = None,
         inference_params: Optional[BaseInferenceContext] = None,
+        strict_runtime_validation: bool = True,
         **kwargs,
     ):
         """
@@ -602,6 +645,36 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 sequence_parallel=self.config.sequence_parallel,
                 config=self.config,
             )
+        elif (
+            cp_size_headwise > 1
+            and packed_seq_params is not None
+            and packed_seq_params.qkv_format == "thd"
+            and packed_seq_params.cp_partition_mode not in (None, "zigzag")
+        ):
+            # Runtime CP layout plans may hand GDN a non-zigzag THD layout (for example
+            # ``linear_cp_layout="contiguous"``). The headwise CP all-to-all assumes the
+            # zigzag order, so convert on entry and restore the caller's layout on exit.
+            input_partition_mode = packed_seq_params.cp_partition_mode
+            converter_kwargs = dict(
+                cp_group=cp_group_headwise,
+                packed_seq_params=packed_seq_params,
+                config=self.config,
+                tp_group=self.tp_group,
+                tp_cp_group=getattr(active_pg_collection, "tp_cp", None),
+            )
+            to_zigzag_converter = CpPartitionModeConverter(
+                source_partition_mode=input_partition_mode,
+                target_partition_mode="zigzag",
+                **converter_kwargs,
+            )
+            hidden_states = to_zigzag_converter.convert(
+                hidden_states, seq_dim=0, sequence_parallel=self.config.sequence_parallel
+            )
+            back_to_input_converter = CpPartitionModeConverter(
+                source_partition_mode="zigzag",
+                target_partition_mode=input_partition_mode,
+                **converter_kwargs,
+            )
 
         seq_len_local, batch, _ = hidden_states.shape
         seq_len_post_headwise = seq_len_local * self.sp_size * cp_size_headwise
@@ -614,6 +687,20 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             assert not self.config.sequence_parallel
             # TODO: support inference
             raise NotImplementedError("GDN does not support inference for now.")
+
+        if strict_runtime_validation:
+            if cp_size_chunkwise > 1:
+                if batch > 1:
+                    raise ValueError(
+                        "GDN chunkwise CP with SBHD inputs currently requires "
+                        "micro_batch_size == 1 when cp_context is used. Use packed THD input "
+                        "or micro_batch_size=1."
+                    )
+                if self.config.gdn_conv_pad_alignment is not None:
+                    raise ValueError(
+                        "gdn_conv_pad_alignment is incompatible with GDN chunkwise CP. "
+                        "Padding chunk-local causal-conv inputs can change later chunk numerics."
+                    )
 
         if cp_size_headwise > 1 and (
             (
@@ -644,6 +731,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 seq_len_global,
                 "cu_seqlens_q",
                 cp_size=cp_size_runtime,
+                strict_runtime_validation=strict_runtime_validation,
             )
             cu_seqlens_kv = self._resolve_cu_seqlens(
                 packed_seq_params.cu_seqlens_kv_padded,
@@ -651,16 +739,18 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 seq_len_global,
                 "cu_seqlens_kv",
                 cp_size=cp_size_runtime,
+                strict_runtime_validation=strict_runtime_validation,
             )
-            assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
-                "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
-                f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
-            )
-            num_packed_seqs = cu_seqlens_q.shape[0] - 1
-            assert num_packed_seqs > 0, (
-                "Number of packed sequences must be greater than 0, "
-                f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
-            )
+            if strict_runtime_validation:
+                assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
+                    "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
+                    f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
+                )
+                num_packed_seqs = cu_seqlens_q.shape[0] - 1
+                assert num_packed_seqs > 0, (
+                    "Number of packed sequences must be greater than 0, "
+                    f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
+                )
         else:
             cu_seqlens_q = None
             cu_seqlens_kv = None
@@ -712,6 +802,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                     cu_seqlens_q,
                     packed_seq_params,
                     chunkwise_cp_context,
+                    strict_runtime_validation,
                 )
 
             # Quantized recompute must restore TE's FP8/FP4 state, matching the
@@ -743,6 +834,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 cu_seqlens_q,
                 packed_seq_params,
                 chunkwise_cp_context,
+                strict_runtime_validation,
             )
 
         if back_to_input_converter is not None:
@@ -764,6 +856,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         cu_seqlens_q,
         packed_seq_params,
         chunkwise_cp_context,
+        strict_runtime_validation,
     ):
         """Core GDN computation (in_proj -> conv1d -> gated_delta_rule -> norm -> out_proj)."""
         # Input projection
@@ -782,16 +875,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         )
 
         if self.gdn_pre_gated_delta_rule_fusion:
-            if cp_size_chunkwise > 1 and batch > 1:
-                raise ValueError(
-                    "GDN chunkwise CP with SBHD inputs currently requires micro_batch_size == 1 "
-                    "when cp_context is used. Use packed THD input or micro_batch_size=1."
-                )
-            if cp_size_chunkwise > 1 and self.config.gdn_conv_pad_alignment is not None:
-                raise ValueError(
-                    "gdn_conv_pad_alignment is incompatible with GDN chunkwise CP. Padding "
-                    "chunk-local causal-conv inputs can change later chunk numerics."
-                )
             nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")
             seq_idx = (
                 packed_seq_params.seq_idx
@@ -811,24 +894,12 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 seq_idx=seq_idx,
                 cp_group=cp_group_chunkwise if cp_size_chunkwise > 1 else None,
                 cp_group_headwise=cp_group_headwise,
+                strict_runtime_validation=strict_runtime_validation,
             )
             kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
             nvtx_range_pop(suffix="fused_streamed_pre_gated_delta_rule")
         else:
             nvtx_range_push(suffix="pre_gated_delta_rule")
-            if cp_size_chunkwise > 1 and packed_seq_params is None and batch > 1:
-                # TODO: If additional gated delta rule backends are added, handle this
-                # SBHD + chunkwise CP + batch>1 case per backend instead of
-                # unconditionally rejecting it.
-                raise ValueError(
-                    "GDN chunkwise CP with SBHD inputs currently requires micro_batch_size == 1 "
-                    "when cp_context is used. Use packed THD input or micro_batch_size=1."
-                )
-            if cp_size_chunkwise > 1 and self.config.gdn_conv_pad_alignment is not None:
-                raise ValueError(
-                    "gdn_conv_pad_alignment is incompatible with GDN chunkwise CP. Padding "
-                    "chunk-local causal-conv inputs can change later chunk numerics."
-                )
             query, key, value, gate, beta, g = self.pre_gated_delta_rule(
                 qkvzba,
                 batch,
@@ -986,11 +1057,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                         "gdn_conv_pad_alignment is only supported with packed sequence "
                         "parameters in THD format. SBHD inputs do not need causal-conv padding."
                     )
-                if chunkwise_cp_context is not None:
-                    raise ValueError(
-                        "gdn_conv_pad_alignment is incompatible with GDN chunkwise CP. Padding "
-                        "chunk-local causal-conv inputs can change later chunk numerics."
-                    )
                 pad_n = -orig_seq % self.config.gdn_conv_pad_alignment
             if pad_n > 0:
                 conv_input = torch.nn.functional.pad(conv_input, (0, 0, 0, pad_n))
@@ -1039,19 +1105,15 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         )
 
     def _fused_streamed_pre_gated_delta_rule(
-        self, qkvzba, cu_seqlens_q=None, seq_idx=None, cp_group=None, cp_group_headwise=None
+        self,
+        qkvzba,
+        cu_seqlens_q=None,
+        seq_idx=None,
+        cp_group=None,
+        cp_group_headwise=None,
+        strict_runtime_validation=True,
     ):
         """Call the streamed fused pre-GDR wrapper."""
-
-        try:
-            from megatron.core.fusions.fused_pre_gated_delta_rule import (
-                fused_streamed_pre_gated_delta_rule,
-            )
-        except ImportError as exc:
-            raise ImportError(
-                "gdn_pre_gated_delta_rule_fusion requires the streamed pre-GDR fusion "
-                "dependencies, including causal-conv1d."
-            ) from exc
 
         qkv_channels_split_sections = [
             self.qk_dim_local_tp,
@@ -1095,6 +1157,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             cu_seqlens=cu_seqlens_q,
             seq_idx=seq_idx,
             cp_group=cp_group,
+            strict_runtime_validation=strict_runtime_validation,
         )
 
 

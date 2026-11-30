@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import inspect
 import logging
@@ -11,6 +11,7 @@ from megatron.core.distributed.distributed_data_parallel_config import Distribut
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
     get_transformer_block_with_experimental_attention_variant_spec,
+    get_transformer_layer_with_experimental_attention_variant_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.gpt.heterogeneous.heterogeneous_layer_specs import (
@@ -220,6 +221,25 @@ class GPTModelConfig(ModelConfig):
 
     @override
     def __setattr__(self, name: str, value: Any, /) -> None:
+        # Own dataclass fields always live on this object: proxying them only to
+        # the embedded TransformerConfig would leave the class-level default
+        # visible through normal attribute lookup on self whenever
+        # TransformerConfig declares a same-named field (e.g.
+        # ``hybrid_layer_pattern``), silently dropping the configured value.
+        # The value is still mirrored into the transformer config when it
+        # declares the same attribute (e.g. ``rotary_base`` / ``rotary_percent``
+        # on MLATransformerConfig, which MLA reads from the inner config).
+        if name in type(self).__dataclass_fields__:
+            super().__setattr__(name, value)
+            if name == "transformer":
+                return
+            try:
+                transformer = object.__getattribute__(self, "transformer")
+            except AttributeError:
+                return
+            if hasattr(transformer, name):
+                setattr(transformer, name, value)
+            return
         # Use object.__getattribute__ to avoid triggering __getattr__ while
         # `transformer` may not yet exist (e.g. during dataclass __init__).
         try:
@@ -233,18 +253,8 @@ class GPTModelConfig(ModelConfig):
         else:
             super().__setattr__(name, value)
 
-    def finalize(self) -> None:
-        """One time validation to run once config is ready to be used by builder."""
-
-        if hasattr(self.transformer, "finalize") and callable(self.transformer.finalize):
-            self.transformer.finalize()
-
-        if self.transformer.cuda_graph_impl != "none":
-            assert self.transformer.use_te_rng_tracker, (
-                "Transformer engine's RNG tracker is required for cudagraphs, it can be "
-                "enabled with use_te_rng_tracker=True'."
-            )
-
+    def validate(self) -> None:
+        """Check model layout without mutation or runtime-derived RNG settings."""
         vp_size = self.transformer.virtual_pipeline_model_parallel_size
         is_pipeline_asymmetric = (
             self.transformer.account_for_embedding_in_pipeline_split
@@ -264,6 +274,14 @@ class GPTModelConfig(ModelConfig):
             ) % vp_size == 0, (
                 "Make sure the number of model chunks is the same across all pipeline stages."
             )
+
+    def finalize(self) -> None:
+        """Finalize nested model settings after the run has propagated its RNG policy."""
+        if hasattr(self.transformer, "finalize") and callable(self.transformer.finalize):
+            self.transformer.finalize()
+
+        # Standalone model finalization retains the same layout checks as container startup.
+        self.validate()
 
 
 class GPTModelBuilder(ModelBuilder[GPTModel, GPTModelConfig]):
@@ -473,6 +491,15 @@ def mtp_block_spec(
             if transformer_layer_spec.layer_specs:
                 # Reuse the resolved spec: the generic decoder builder rejects experimental attention.
                 spec = transformer_layer_spec.layer_specs[-1]
+            elif transformer_cfg.experimental_attention_variant is not None:
+                # An MTP-only pipeline stage has no local decoder spec to copy. Preserve the
+                # global experimental-attention pattern instead of selecting standard attention.
+                experimental_layer_specs = (
+                    get_transformer_layer_with_experimental_attention_variant_spec(
+                        config=transformer_cfg
+                    )
+                )
+                spec = experimental_layer_specs[-1]
             else:
                 # A pipeline stage with no decoder layers still needs a decoder spec for MTP.
                 spec = _te_or_local_layer_spec(config, vp_stage)

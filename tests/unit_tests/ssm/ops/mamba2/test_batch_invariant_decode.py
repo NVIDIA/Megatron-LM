@@ -20,6 +20,17 @@ try:
 except ImportError:
     HAVE_BATCH_INVARIANT_DECODE = False
 
+try:
+    # The prep kernel test needs Triton, not mamba_ssm.
+    from megatron.core.ssm.ops.mamba2.batch_invariant_decode import (
+        BatchInvariantDecodeBuffers,
+        _decode_step_prep_kernel,
+    )
+
+    HAVE_DECODE_STEP_PREP = True
+except ImportError:
+    HAVE_DECODE_STEP_PREP = False
+
 
 def _full_scan(x, dt, A, B, C, D, dt_bias, chunk_size, initial_states=None):
     """Reference: a single `mamba_chunk_scan_combined` over the whole sequence."""
@@ -784,6 +795,83 @@ class TestBatchInvariantDecodeBufferedScan(unittest.TestCase):
                 torch.equal(outs[0], outs[i]), f"determinism: run {i} differs from run 0"
             )
 
+    def test_adapter_cached_params_match_per_step_casts(self):
+        """The decode adapter reads A and dt_bias from the mixer's FP32 caches when present.
+
+        A step on the cached values must be bitwise the step on the per-step
+        ``-exp(A_log.float())`` and ``dt_bias.float()`` of BF16 parameters, outputs, SSM
+        state and replay buffers alike.
+        """
+        from types import SimpleNamespace
+
+        from megatron.core.ssm.mamba_mixer import MambaInferenceParamCache
+        from megatron.core.ssm.ops.mamba2.batch_invariant_decode import MambaBatchInvariantDecode
+
+        nh, p, ng, n = self.nh, self.headdim, self.ngroups, self.dstate
+        A_log = (torch.rand(nh, device=self.device) + 0.5).log().bfloat16()
+        dt_bias = (torch.randn(nh, device=self.device) * 0.01).bfloat16()
+        cp = SimpleNamespace(
+            get_A_log=lambda: A_log, get_dt_bias=lambda: dt_bias, get_D=lambda: self.D
+        )
+
+        def mixer(cached):
+            params = (
+                MambaInferenceParamCache(
+                    A_neg_exp=-torch.exp(A_log.float()),
+                    conv_weight=torch.empty(0, device=self.device),  # unused by the adapter
+                    conv_bias=torch.empty(0, device=self.device),
+                    dt_bias=dt_bias.float(),
+                )
+                if cached
+                else None
+            )
+            return SimpleNamespace(
+                rmsnorm=True,
+                headdim=p,
+                ngroups_local_tp=ng,
+                chunk_size=self.chunk_size,
+                D_has_hdim=False,
+                cp=cp,
+                _get_batch_invariant_decode_params=lambda: params,
+            )
+
+        max_requests, slot, prefill_len = 2, 1, 45
+        x, dt, B, C = self._make_seq(prefill_len + 1)
+        z = torch.randn_like(x)
+        cu = torch.tensor([0, prefill_len], dtype=torch.int32, device=self.device)
+        batch_indices = torch.tensor([slot], dtype=torch.int32, device=self.device)
+        ssm_state = torch.randn(max_requests, nh, p, n, device=self.device) * 0.1
+
+        results = []
+        for cached in (False, True):
+            adapter = MambaBatchInvariantDecode(mixer(cached))
+            adapter.seed(
+                x[0, :prefill_len],
+                dt[0, :prefill_len],
+                B[0, :prefill_len],
+                C[0, :prefill_len],
+                cu,
+                batch_indices,
+                max_requests,
+            )
+            state = ssm_state.clone()
+            pos = slice(prefill_len, prefill_len + 1)
+            y = adapter.step(
+                x[0, pos].reshape(1, nh * p),
+                z[0, pos].reshape(1, nh * p),
+                dt[:, pos],
+                B[0, pos].reshape(1, ng * n),
+                C[0, pos].reshape(1, ng * n),
+                batch_indices,
+                state,
+            )
+            bufs = adapter.buffers
+            results.append((y, state, bufs.x, bufs.dt, bufs.B, bufs.C, bufs.num_buffered))
+        for name, uncached, cached in zip(
+            ("y", "ssm_state", "x_buf", "dt_buf", "B_buf", "C_buf", "num_buffered"), *results
+        ):
+            self.assertTrue(torch.equal(uncached, cached), f"{name} differs with cached params")
+
 
 def _bits(t):
     """Raw bits, so signed zeros and NaN payloads compare too."""
@@ -1093,6 +1181,94 @@ class TestBatchInvariantDecodeRowKernels(unittest.TestCase):
                     torch.equal(_bits(out_tile[:, i, 0]), _bits(y_full[0, plen:])),
                     f"slot {slots[i]}: decode differs from the training scan",
                 )
+
+
+@unittest.skipIf(not HAVE_DECODE_STEP_PREP, "batch_invariant_decode unavailable")
+@unittest.skipIf(not torch.cuda.is_available(), "CUDA required")
+class TestDecodeStepPrepKernel(unittest.TestCase):
+    """The decode-step prep kernel alone, launched many times (CUDA and Triton only)."""
+
+    def test_every_token_row_lands_in_the_row_num_buffered_named(self):
+        """Each launch must buffer the whole token in the row its slot's cursor named.
+
+        The kernel reads num_buffered[slot] in every thread of a program and one thread stores
+        the advanced value at the end. The threads of a Triton program are not synchronized, so
+        without the barrier before that store a thread that got to the read late saw the
+        advanced cursor and copied its elements into the next buffer row (row 0 after a
+        crossing), leaving its part of the right row stale. It needs a row wider than one warp's
+        256 elements: with nheads * headdim = 512 and 65536 entries per launch, GB300 put the
+        second warp's 256 elements of x into the wrong row about once in 2.2 million programs
+        (22,668 rows in 50 billion), and this test counted 33 to 62 such rows per rank in two
+        runs on four ranks.
+
+        Launch i buffers the constant i % 251 + 1, so after each whole chunk every row of every
+        slot must hold its own launch's constant in every element; a row with stale elements
+        holds the constant of one chunk earlier.
+        """
+        device, dtype = torch.device("cuda"), torch.bfloat16
+        entries, chunk_size, nheads, headdim, ngroups, dstate, chunks = 65536, 4, 8, 64, 1, 64, 512
+        x_size, bc_size = nheads * headdim, ngroups * dstate
+        buffers = BatchInvariantDecodeBuffers.allocate(
+            entries, chunk_size, nheads, headdim, ngroups, dstate, device, dtype
+        )
+        generator = torch.Generator().manual_seed(11)
+        slots = torch.randperm(entries, generator=generator).to(torch.int32).to(device)
+        # One constant row per entry; dt, B and C read prefixes of it through their row strides.
+        token = torch.empty((entries, x_size), dtype=dtype, device=device)
+        x_rows, dt_rows, bc_rows = token, token[:, :nheads], token[:, :bc_size]
+        replay = (("x", buffers.x), ("dt", buffers.dt), ("B", buffers.B), ("C", buffers.C))
+        wrong = {name: torch.zeros((), dtype=torch.int64, device=device) for name, _ in replay}
+        wrong["bookkeeping"] = torch.zeros((), dtype=torch.int64, device=device)
+        rows = torch.arange(chunk_size, device=device)
+
+        for launch in range(chunks * chunk_size):
+            row = launch % chunk_size
+            token.fill_(launch % 251 + 1)
+            _decode_step_prep_kernel[(entries,)](
+                slots,
+                buffers.num_buffered,
+                x_rows,
+                dt_rows,
+                bc_rows,
+                bc_rows,
+                buffers.x,
+                buffers.dt,
+                buffers.B,
+                buffers.C,
+                buffers.out,
+                buffers.target_rows,
+                buffers.chunk_flags,
+                buffers.chunk_starts,
+                x_rows.stride(0),
+                dt_rows.stride(0),
+                bc_rows.stride(0),
+                bc_rows.stride(0),
+                X_SIZE=x_size,
+                DT_SIZE=nheads,
+                BC_SIZE=bc_size,
+                OUT_SIZE=x_size,
+                CHUNK_SIZE=chunk_size,
+                BLOCK_SIZE=1024,
+            )
+            wrong["bookkeeping"] += (
+                (buffers.target_rows != row).sum()
+                + (buffers.chunk_flags != int(row == chunk_size - 1)).sum()
+                + (buffers.chunk_starts != slots * chunk_size).sum()
+                + (buffers.num_buffered != (row + 1) % chunk_size).sum()
+                + (buffers.out != 0).any(dim=-1).sum()
+            )
+            if row == chunk_size - 1:
+                first = launch - row
+                expected = ((first + rows) % 251 + 1).to(dtype).view(1, chunk_size, 1)
+                for name, buffer in replay:
+                    wrong[name] += (buffer.flatten(2) != expected).any(dim=2).sum()
+
+        counts = {name: int(count) for name, count in wrong.items()}
+        self.assertEqual(
+            sum(counts.values()),
+            0,
+            f"wrong (slot, row) pairs per buffer in {chunks * chunk_size * entries} programs: {counts}",
+        )
 
 
 if __name__ == "__main__":

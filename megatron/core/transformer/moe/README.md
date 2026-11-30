@@ -108,6 +108,26 @@ Detailed documentation for each feature is available in the [Feature Documentati
 ### Use the pre-defined config to train the popular MoE models
 We have provided some pre-defined config to train the popular MoE models in the [Megatron-MoE-Model-Zoo](https://github.com/yanring/Megatron-MoE-ModelZoo/tree/main) repository. You can use them as a reference to configure your training script. Currently we have added the config for Mixtral 8x7B, Mixtral 8x22B, DeepSeek-V3, Qwen3-30B-A3B, Qwen3-235B-A22B.
 
+### Default backends and SequentialMLP deprecation
+
+The default training token dispatcher is `alltoall`, and `moe_grouped_gemm=True` selects grouped
+experts on the Transformer Engine backend. Existing
+`--moe-grouped-gemm` launch arguments remain valid. To explicitly use the previous choices,
+pass `--moe-token-dispatcher-type allgather` and `--no-moe-grouped-gemm` (also spelled
+`--disable-moe-grouped-gemm`). Python callers can set `moe_grouped_gemm=False`.
+
+`SequentialMLP` is deprecated. Constructing it emits a `FutureWarning` once on the primary rank.
+It remains available for local-backend, checkpoint, and per-expert post-training workflows.
+The local backend still selects `SequentialMLP` even with `moe_grouped_gemm=True`; migrate to
+the Transformer Engine backend to use `TEGroupedMLP`. Grouped experts require `add_bias_linear=False` or
+`bias_dropout_fusion=False` when using linear biases.
+
+With `--use-checkpoint-args`, an explicitly saved `moe_grouped_gemm` setting is still restored;
+changing the default does not convert a SequentialMLP checkpoint's weight or optimizer layout.
+The dispatcher remains a runtime choice: pass `--moe-token-dispatcher-type allgather` explicitly
+to retain it when resuming. Inference-specific dispatchers and optional GroupedTensor, fused MLP,
+and single-grouped-weight settings retain their existing defaults.
+
 ### General Performance Tips
 #### Training arguments
 The following flags are general performance flags that can help to achieve higher performance on almost all workloads. Check if you have enabled all of them in your training script.
@@ -603,7 +623,7 @@ moe_grouped_gemm: true
 moe_ffn_hidden_size: 3072
 gradient_accumulation_fusion: true
 moe_shared_expert_intermediate_size: 3072
-moe_megakernel_backend: mok
+moe_megakernel_backend: cutemok
 moe_megakernel_backend_config:
   fwd_num_comm_sms: 40
   bwd_num_comm_sms: 28
@@ -612,11 +632,15 @@ moe_megakernel_backend_config:
 The equivalent backend-specific CLI value is a JSON object:
 
 ```bash
---moe-megakernel-backend mok --moe-megakernel-backend-config '{"fwd_num_comm_sms": 40, "bwd_num_comm_sms": 28}'
+--moe-megakernel-backend cutemok --moe-megakernel-backend-config '{"fwd_num_comm_sms": 40, "bwd_num_comm_sms": 28}'
 ```
 
-MOK is an optional dependency, imported only when the backend is selected. The ARM64 development
-image already installs the supported
+`cutemok` runs cuDNN frontend's CuTe MoK (see [CuTe MoK](#cute-mok) below). The previous
+`moe_megakernel_backend: mok` is deprecated: it runs as `cutemok` when CuTe MoK is available and
+otherwise through the standalone MOK package, with a `FutureWarning` either way.
+
+The standalone MOK package is an optional dependency, imported only when it runs. The ARM64
+development image already installs the supported
 [MCore integration snapshot](https://github.com/QiZhangNV/mixture-of-kittens/tree/7a8cfb7fdd96a1cfba506caf4756c6c86073399a)
 through `docker/common/install_mok.sh`. Use that image or its installation helper to retain the
 supported dependency and Blackwell build targets. The AMD64 image skips MOK because its H100
@@ -669,6 +693,25 @@ recompute, GTP weight rematerialization, shortcut MoE, inference-optimized layer
 partial MoE CUDA Graph replay, MCore expert-input
 capacity padding, FC1 GLU-interleaved weights, or checkpoint conversion between physical weight
 layouts.
+
+#### CuTe MoK
+
+`moe_megakernel_backend: cutemok` runs the same MOK adapter on cuDNN frontend's CuTe MoK
+(`cudnn.moe_ep.cutemok`), added in
+[NVIDIA/cudnn-frontend#2767](https://github.com/NVIDIA/cudnn-frontend/pull/2767). CuTe MoK is an
+optimized CuTe DSL version of MOK, so it is expected to outperform the standalone MOK package;
+MCore calls it through cuDNN frontend's public API (`cutemok_prepare` / `cutemok_forward` /
+`cutemok_backward`), shares one prepared plan among the layers of one configuration, and keeps
+everything else of the MOK integration: the constraints and support table above,
+`shared_expert_mode`, main-grad accumulation and checkpointing.
+
+The backend config is validated by `CuteMoKConfig`, which takes MOK's keys and CuTe MoK's own
+(for example `comm_tile_shape` and `gate_up_context`). CuTe MoK needs a cuDNN frontend that
+includes it (its `develop` branch since #2767), the cu13 build of CuTe DSL
+(`nvidia-cutlass-dsl[cu13]`) 4.8 or later, and PyTorch built for CUDA 13. If Transformer Engine's
+optional FlashAttention-4 and QuACK packages are installed, they must be versions built for that
+CuTe DSL (older ones fail to import under it). Unlike the table above, hidden and expert
+intermediate sizes need only be multiples of 128 (at least 256).
 
 
 ### GLU Checkpoint Layout
@@ -758,7 +801,7 @@ For MoE models, certain configurations may prevent CUDA Graph capture of MoE lay
 ### Token Dispatching
 | Argument | Description | Default |
 |----------|-------------|---------|
-| --moe-token-dispatcher-type | Dispatcher: allgather, alltoall, flex | allgather |
+| --moe-token-dispatcher-type | Dispatcher: allgather, alltoall, flex | alltoall |
 | --moe-enable-deepep | Enable DeepEP (with flex) | False |
 | --moe-expert-capacity-factor | Capacity factor | None |
 | --moe-pad-expert-input-to-capacity | Pad to capacity | False |
@@ -768,7 +811,7 @@ For MoE models, certain configurations may prevent CUDA Graph capture of MoE lay
 ### Performance Optimization
 | Argument | Description | Default |
 |----------|-------------|---------|
-| --moe-grouped-gemm | Use GroupedGEMM | False |
+| --moe-grouped-gemm | Use GroupedGEMM; disable with --no-moe-grouped-gemm | True |
 | --overlap-moe-expert-parallel-comm | Batch-level EP overlap | False |
 | --delay-wgrad-compute | Split dgrad/wgrad compute | False |
 | --moe-shared-expert-intermediate-size | Shared expert FFN size | None |

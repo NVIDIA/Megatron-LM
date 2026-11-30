@@ -72,19 +72,24 @@ def published_dev_baseline(candidate: dict, tip: str) -> bool:
 
 
 def latest_producer(target_branch: str = "main") -> dict:
-    """Find the newest successful trusted producer run that published the target's baseline."""
+    """Find the newest trusted producer eligible for the target branch."""
     if target_branch not in PRODUCER_EVENTS:
         raise ValueError(f"No trusted Testmon baseline producer for {target_branch}")
-    response = json.loads(
-        run(
+    runs = f"repos/{REPOSITORY}/actions/workflows/populate-build-cache.yml/runs"
+    if target_branch == "main":
+        # A failed main producer can still publish valid per-bucket caches.
+        response = run(
             "gh",
             "api",
-            f"repos/{REPOSITORY}/actions/workflows/populate-build-cache.yml/"
-            f"runs?branch={target_branch}&status=success&per_page=100",
+            f"{runs}?branch=main&status=completed&per_page=100",
+            "--jq",
+            '{workflow_runs: [.workflow_runs[] | select(.conclusion == "success" or '
+            '.conclusion == "failure")]}',
         )
-    )
+    else:
+        response = run("gh", "api", f"{runs}?branch=dev&status=success&per_page=100")
     tip = ""
-    for candidate in response["workflow_runs"]:
+    for candidate in json.loads(response)["workflow_runs"]:
         # Retried runs can publish different generations for different buckets.
         if (
             candidate["event"] in PRODUCER_EVENTS[target_branch]
@@ -110,7 +115,7 @@ def latest_producer(target_branch: str = "main") -> dict:
 
 
 def latest_baseline(target_branch: str = "main") -> tuple[str, str]:
-    """Find a successful trusted producer of the PR target with a common cache generation."""
+    """Find a trusted producer of the PR target with a common cache generation."""
     candidate = latest_producer(target_branch)
     return sha(candidate["head_sha"]), f'{candidate["id"]}-1'
 

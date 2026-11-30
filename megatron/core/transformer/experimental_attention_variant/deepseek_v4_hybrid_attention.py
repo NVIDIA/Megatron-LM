@@ -22,6 +22,7 @@ from megatron.core.models.common.embeddings import (
     YarnRotaryEmbedding,
     apply_rotary_pos_emb,
 )
+from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import resolve_cp_group
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
@@ -32,7 +33,6 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.csa import _build_csa_submodule
 from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from megatron.core.transformer.torch_norm import LayerNormBuilder
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import get_pg_size, is_te_min_version
@@ -263,6 +263,11 @@ class DSv4HybridAttention(Attention):
                 name=(name + ".linear_o_group_proj") if name is not None else None,
             )
             set_save_original_input(self.linear_o_group_proj)
+            # TE owns a [groups, rank, input] parameter, but Muon must still
+            # orthogonalize the same complete matrix as the legacy einsum path.
+            self.linear_o_group_proj.weight.muon_matrix_shape = (
+                self._linear_o_group_proj_checkpoint_shape
+            )
             self._register_state_dict_hook(self._linear_o_group_proj_state_dict_hook)
 
         linear_proj_in_size = self.config.o_groups * self.config.o_lora_rank
@@ -299,6 +304,15 @@ class DSv4HybridAttention(Attention):
             # linear_proj to save the original input tensors to avoid the extra memory usage of
             # the quantized tensor.
             set_save_original_input(self.linear_proj)
+
+    def _apply(self, fn, recurse=True):
+        """Restore matrix metadata that TE quantized tensor conversions can drop."""
+        result = super()._apply(fn, recurse=recurse)
+        if self._uses_te_batched_linear:
+            self.linear_o_group_proj.weight.muon_matrix_shape = (
+                self._linear_o_group_proj_checkpoint_shape
+            )
+        return result
 
     @property
     def _linear_o_group_proj_weight(self) -> torch.nn.Parameter:
@@ -598,6 +612,64 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
     Self-attention layer takes input with size [s, b, h]
     and returns output of the same size.
     """
+
+    @classmethod
+    def estimate_flops(
+        cls,
+        config: MLATransformerConfig,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+    ) -> float:
+        """Estimate forward W/C/H attention, including projections, compression and indexing.
+
+        Packed top-k saturation uses the token-weighted mean sequence length, as the
+        batch aggregates do not retain individual document lengths. Includes FMA x2.
+        """
+        if config.compress_ratio not in (0, 4, 128):
+            raise ValueError(f"Unsupported CSA compression ratio: {config.compress_ratio}")
+        if total_real_tokens_in_batch == 0:
+            return 0
+        hidden = config.hidden_size
+        heads = config.num_attention_heads
+        # The stack config may still carry ordinary MLA's qk_head_dim default.
+        head_dim = config.v_head_dim
+        q_rank = config.q_lora_rank
+        output_rank = config.output_projection_lora_rank
+        output_groups = config.output_projection_groups
+        sequence_length = seqlen_squared_sum_in_batch / total_real_tokens_in_batch
+        token_term = (
+            q_rank * (hidden + heads * head_dim + 1)
+            + hidden * head_dim
+            + head_dim
+            + heads * head_dim * output_rank
+            + output_groups * output_rank * hidden
+            + heads * config.csa_window_size * head_dim * 2
+        )
+        core_term = 0
+        if config.compress_ratio == 128:
+            token_term += hidden * head_dim * 2
+            core_term += heads * head_dim / 128
+        elif config.compress_ratio == 4:
+            # Ratio-4 compression overlaps two windows.
+            token_term += hidden * (2 * head_dim) * 2
+            if config.csa_dense_mode:
+                core_term += heads * head_dim / 4
+            else:
+                indexer_heads = config.dsa_indexer_n_heads
+                indexer_dim = config.dsa_indexer_head_dim
+                topk = min(config.dsa_indexer_topk, sequence_length // 4)
+                average_compressed_keys = topk * (1 - topk * 4 / (2 * sequence_length))
+                token_term += heads * average_compressed_keys * head_dim * 2
+                token_term += (
+                    hidden * (2 * indexer_dim) * 2
+                    + q_rank * indexer_heads * indexer_dim
+                    + hidden * indexer_heads
+                )
+                core_term += indexer_heads * indexer_dim / 4
+        return 2 * (
+            token_term * total_real_tokens_in_batch + core_term * seqlen_squared_sum_in_batch
+        )
 
     def __init__(
         self,

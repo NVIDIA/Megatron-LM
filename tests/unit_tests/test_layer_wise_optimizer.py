@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import os
 from contextlib import nullcontext
@@ -13,6 +13,7 @@ from packaging.version import Version
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.optimizer import ChainedOptimizer, OptimizerConfig, get_megatron_optimizer
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
 from megatron.core.optimizer.optimizer import Float16OptimizerWithFloat16Params
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -100,7 +101,10 @@ def test_layerwise_fraction_zero_skips_offload_specific_child_inspection(monkeyp
         use_layer_wise_param_layout=False,
     )
 
-    optimizer = LayerWiseDistributedOptimizer([object()], config)
+    # The bf16 constructor path marks main params DP-sharded by iterating each
+    # child's param_groups; expose only that attribute so any other child
+    # inspection still fails loudly.
+    optimizer = LayerWiseDistributedOptimizer([SimpleNamespace(param_groups=[])], config)
 
     assert optimizer._managed_optimizer_state_offload_child_indices() == ()
     LayerWiseDistributedOptimizer._before_child_step(optimizer, 0)
@@ -125,7 +129,9 @@ def test_layerwise_offload_rejects_multiple_nonempty_muon_children(monkeypatch):
     raw_optimizers = []
     for _ in range(2):
         raw_optimizer = object.__new__(TensorParallelMuon)
-        raw_optimizer.param_groups = [{"params": [object()]}]
+        # Main #7132 marks bf16 main params during construction, so the stub params need
+        # tensor attributes (requires_grad/type) before the Muon-child schema check runs.
+        raw_optimizer.param_groups = [{"params": [torch.nn.Parameter(torch.empty(1))]}]
         raw_optimizers.append(raw_optimizer)
 
     monkeypatch.setattr(
@@ -145,6 +151,53 @@ def test_layerwise_offload_rejects_multiple_nonempty_muon_children(monkeypatch):
 
     with pytest.raises(AssertionError, match="at most one non-empty TensorParallelMuon child"):
         LayerWiseDistributedOptimizer(raw_optimizers, config)
+
+
+def test_layerwise_offload_rejects_padded_param_layout(monkeypatch):
+    """Chunked optimizer-state offload is wired for the compact LayerWise layout only.
+
+    ``OptimizerConfig`` already rejects the padded layout with Muon offload; the optimizer
+    rejects it explicitly as well so a config assembled past ``__post_init__`` cannot reach
+    the offload lifecycle with a layout that has no fp32-master staging point.
+    """
+
+    from megatron.core.optimizer.emerging_optimizers import TensorParallelMuon
+
+    class FakeWrappedOptimizer:
+        def __init__(self, optimizer, config, grad_scaler, init_state_fn):
+            self.optimizer = optimizer
+            self.config = config
+            self.fp32_from_float16_groups = [[]]
+            self._optimizer_state_offloader = None
+
+    def fake_shard_params(self, optimizers, full_param_layouts=None, model_chunks=None):
+        self.dp_cp_params_list = []
+        self.expt_dp_params_list = []
+
+    raw_optimizer = object.__new__(TensorParallelMuon)
+    # Main #7132 marks bf16 main params during construction, so the stub param needs
+    # tensor attributes (requires_grad/type) before the padded-layout check runs.
+    raw_optimizer.param_groups = [{"params": [torch.nn.Parameter(torch.empty(1))]}]
+
+    monkeypatch.setattr(
+        "megatron.core.optimizer.layer_wise_optimizer.Float16OptimizerWithFloat16Params",
+        FakeWrappedOptimizer,
+    )
+    monkeypatch.setattr(LayerWiseDistributedOptimizer, "shard_params", fake_shard_params)
+    config = OptimizerConfig(
+        optimizer="muon",
+        use_layer_wise_distributed_optimizer=True,
+        bf16=True,
+        chunked_optimizer_state_offload=True,
+        optimizer_state_offload_fraction=1.0,
+        overlap_param_gather=False,
+        use_layer_wise_param_layout=False,
+    )
+    # Flip the layout after construction: __post_init__ rejects the combination itself.
+    config.use_layer_wise_param_layout = True
+
+    with pytest.raises(ValueError, match="requires the compact LayerWise layout"):
+        LayerWiseDistributedOptimizer([raw_optimizer], config)
 
 
 def test_layerwise_param_sync_subset_excludes_distopt_buckets():
@@ -692,6 +745,45 @@ class TestLayerWiseOptimizer:
         torch.distributed.all_gather(gathered, excluded_weight, group=pg_collection.dp_cp)
         for replica in gathered[1:]:
             torch.testing.assert_close(gathered[0], replica, rtol=0, atol=0)
+
+    @pytest.mark.parametrize('use_gloo_process_groups', [False, True])
+    def test_scalar_distributed_optimizer_uses_collection_gloo_group(self, use_gloo_process_groups):
+        """The DistOpt for non-Muon params gets the collection's Gloo group when Gloo is on."""
+        from megatron.training.training import wrap_model_chunks_with_ddp
+
+        model = wrap_model_chunks_with_ddp(
+            [SimpleModel().bfloat16().cuda()],
+            TransformerConfig(num_attention_heads=1, num_layers=1),
+            DistributedDataParallelConfig(),
+            use_layer_wise_distributed_optimizer=True,
+        )[0]
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        # Fresh groups over every rank (the dp_cp and expt_dp ranks here), distinct from the
+        # parallel_state Gloo groups, so the identity check shows where the group came from.
+        pg_collection.intra_dp_cp_gloo = torch.distributed.new_group(backend="gloo")
+        pg_collection.intra_expt_dp_gloo = torch.distributed.new_group(backend="gloo")
+        optimizer_config = OptimizerConfig(
+            optimizer='muon',
+            lr=0.01,
+            bf16=True,
+            muon_tp_mode="duplicated",
+            use_layer_wise_distributed_optimizer=True,
+        )
+
+        optimizer = get_megatron_optimizer(
+            optimizer_config,
+            [model],
+            pg_collection=pg_collection,
+            use_gloo_process_groups=use_gloo_process_groups,
+        )
+
+        (scalar_optimizer,) = [
+            sub_optimizer
+            for sub_optimizer in optimizer.chained_optimizers
+            if isinstance(sub_optimizer, DistributedOptimizer)
+        ]
+        expected_gloo_group = pg_collection.intra_dp_cp_gloo if use_gloo_process_groups else None
+        assert scalar_optimizer.data_parallel_group_gloo is expected_gloo_group
 
     def test_get_grad_norm(self):
         """Test LayerWiseDistributedOptimizer gradient norm computation."""

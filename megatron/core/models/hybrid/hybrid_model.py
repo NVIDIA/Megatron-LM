@@ -123,7 +123,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
 
     Args:
         config (TransformerConfig): Model config
-        hybrid_stack_spec (ModuleSpec): Specifies the modules to use for the various layer types
+        hybrid_stack_spec (ModuleSpec, optional): Legacy override for built-in layer construction.
+            When omitted, use the standard Core stack; custom configs supply a layer_type class.
         vocab_size (int): Vocabulary size
         max_sequence_length (int): maximum size of sequence.
             This is used for positional embedding
@@ -174,9 +175,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
     def __init__(
         self,
         config: TransformerConfig,
-        hybrid_stack_spec: ModuleSpec,
-        vocab_size: int,
-        max_sequence_length: int,
+        hybrid_stack_spec: ModuleSpec | None = None,
+        vocab_size: int | None = None,
+        max_sequence_length: int | None = None,
         hybrid_layer_pattern: Optional[str] = None,
         hybrid_attention_ratio: Optional[float] = None,
         hybrid_mlp_ratio: Optional[float] = None,
@@ -199,6 +200,16 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         vp_stage: Optional[int] = None,
         hybrid_layer_config_list: Optional[Sequence[HybridLayerEntry]] = None,
     ) -> None:
+        if vocab_size is None or max_sequence_length is None:
+            raise ValueError("vocab_size and max_sequence_length must be provided.")
+        if hybrid_stack_spec is None:
+            # Resolve the existing built-in construction only at the model boundary. External
+            # configs supply module classes directly, independently of this compatibility API.
+            from megatron.core.models.hybrid.hybrid_layer_specs import (
+                hybrid_stack_spec as default_hybrid_stack_spec,
+            )
+
+            hybrid_stack_spec = default_hybrid_stack_spec
         # Snapshot the container immediately. If the root config is also used as a layer entry,
         # detach it before applying model-level normalization so that entry remains caller-owned.
         hybrid_layer_config_list_snapshot = (
@@ -237,6 +248,10 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         self.max_sequence_length = max_sequence_length
         self.hybrid_layer_pattern = hybrid_layer_pattern
         self.hybrid_layer_config_list = hybrid_layer_config_list_snapshot
+        self._has_custom_layers = any(
+            layer_utils.get_custom_layer_type(entry) is not None
+            for entry in (hybrid_layer_config_list_snapshot or ())
+        )
         self.pre_process = pre_process
         self.post_process = post_process
         self.fp16_lm_cross_entropy = fp16_lm_cross_entropy
@@ -423,6 +438,10 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             )
 
         # Validate the full architecture, including MTP heads on other pipeline stages.
+        if self.config.mtp_kl_loss_weight > 0 and (
+            self.config.mtp_num_layers is None or self.config.mtp_num_layers <= 0
+        ):
+            raise ValueError("MTP KL loss requires positive mtp_num_layers")
         if self.mtp_num_depths > 0 and any(
             getattr(layer_config, "overlap_moe_expert_parallel_comm", False)
             for layer_config in mtp_overlap_configs
@@ -573,6 +592,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             pre_process=self.pre_process,
             layer_config_list=layer_config_list,
             pp_layer_offset=layer_offset,
+            vp_stage=self.vp_stage,
             post_process=self.post_process,
             dtype=config.params_dtype,
             pg_collection=self.pg_collection,
@@ -772,6 +792,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
         in_inference_mode = InferenceMode.is_active()
+        if self._has_custom_layers and (inference_context is not None or in_inference_mode):
+            raise ValueError("Custom hybrid layers do not support inference contexts yet.")
 
         if in_inference_mode:
             assert runtime_gather_output, "Inference must always gather TP logits"
@@ -831,7 +853,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         # Hash routing consumes batch-major token IDs. Under sequence parallelism,
         # shard them with decoder activations so each TP rank hashes its local tokens.
         hash_input_ids = None
-        if self.config.moe_num_hash_layers > 0:
+        if self.config.moe_num_hash_layers > 0 or self._has_custom_layers:
             hash_input_ids = input_ids
         if (
             self.config.sequence_parallel
@@ -980,11 +1002,18 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 cp_layout_plan=cp_layout_plan,
                 input_ids=hash_input_ids,
             )
+        # With MTP the outer HybridStack may return one auxiliary value: mHC's
+        # pre-contraction multi-stream tensor or AttnRes's complete trunk source
+        # tuple. The modes are mutually exclusive, so disambiguate by config.
+        mhc_multistream = None
+        attn_res_sources = None
         if isinstance(decoder_output, tuple):
-            hidden_states, mhc_multistream = decoder_output
+            if self.config.enable_attention_residuals:
+                hidden_states, attn_res_sources = decoder_output
+            else:
+                hidden_states, mhc_multistream = decoder_output
         else:
             hidden_states = decoder_output
-            mhc_multistream = None
 
         output_weight = None
         if self.share_embeddings_and_output_weights:
@@ -1013,12 +1042,13 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 hidden_states=hidden_states,
                 decoder_input=decoder_input if use_precomputed_mtp_embeddings else None,
                 mhc_multistream=mhc_multistream,
+                attn_res_sources=attn_res_sources,
                 labels=labels,
                 loss_mask=loss_mask,
+                padding_mask=padding_mask,
                 mtp_input_mask=mtp_input_mask,
                 packed_seq_params=packed_seq_params,
                 cp_batch=cp_batch,
-                padding_mask=padding_mask,
             )
             if mtp_inputs.decoder_input is None:
                 assert mtp_inputs.input_ids is not None and mtp_inputs.position_ids is not None, (
@@ -1063,6 +1093,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 position_ids=mtp_inputs.position_ids,
                 hidden_states=mtp_inputs.hidden_states,
                 mhc_multistream=mtp_inputs.mhc_multistream,
+                attn_res_sources=mtp_inputs.attn_res_sources,
                 attention_mask=attention_mask,
                 inference_params=inference_params,
                 rotary_pos_emb=(
@@ -1074,8 +1105,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 sequence_roll_context=sequence_roll_context,
                 embedding=self.embedding,
                 decoder_input=mtp_inputs.decoder_input,
-                mtp_input_mask=mtp_inputs.mtp_input_mask,
                 padding_mask=mtp_inputs.padding_mask,
+                mtp_input_mask=mtp_inputs.mtp_input_mask,
                 packed_seq_params_by_layout=packed_seq_params_by_layout,
                 cp_layout_plan=cp_layout_plan,
             )
@@ -1187,10 +1218,25 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 labels=labels,
             )
 
+        # Inference consumes logits in fp32: emit them so when the head can, upcast otherwise.
+        emit_fp32 = in_inference_mode and self.lm_head_can_emit_fp32
         logits, _ = self.output_layer(
-            hidden_states, weight=output_weight, runtime_gather_output=runtime_gather_output
+            hidden_states,
+            weight=output_weight,
+            runtime_gather_output=runtime_gather_output,
+            output_dtype=torch.float32 if emit_fp32 else None,
         )
+        # Apply MuP output scaling to logits
         logits = self._scale_logits(logits)
+        if in_inference_mode:
+            logits = logits.float()
+        # Dynamic inference under CUDA graphs: write the logits into the controller's
+        # persistent buffer and return a view of it, so no graph pins its own copy.
+        logits_buffer = getattr(inference_context, "logits_output_buffer", None)
+        if logits_buffer is not None:
+            buffer_rows = logits_buffer[0, : logits.shape[0]]
+            buffer_rows.copy_(logits.squeeze(1))
+            logits = buffer_rows.unsqueeze(1)
         gather_output = (
             self.output_layer.gather_output
             if runtime_gather_output is None

@@ -345,6 +345,15 @@ def _stage_param_to_bf16(p: torch.Tensor) -> torch.Tensor:
     """
     main_param = getattr(p, "main_param", None)
     if main_param is not None:
+        if not main_param.is_cuda:
+            # A CPU-bound master here means chunked optimizer-state offload has already
+            # started (or not yet finished) moving it; its pinned buffer may be an in-flight
+            # D2H/H2D target, so staging from it would silently gather stale weights.
+            raise RuntimeError(
+                "fp8 param-gather staging found a CPU-resident fp32 master; restore the "
+                "optimizer masters (ensure_master_weights_for_param_sync) before dispatching "
+                "a LayerWise parameter all-gather under chunked optimizer-state offload"
+            )
         return main_param.detach().to(torch.bfloat16)
     if is_float8tensor(p):
         return dequantize_fp8_tensor(p).detach().to(torch.bfloat16)
@@ -773,13 +782,16 @@ def is_first_last_bf16_layer(config: TransformerConfig, layer_no: int):
 def is_mxfp8_output_proj_active(config) -> bool:
     """Return True when the LM-head output projection should run under MXFP8.
 
-    Active when ``fp8_output_proj=True``, ``fp8=True``, ``fp8_recipe='mxfp8'``,
-    and Transformer Engine is installed.
+    Active when ``fp8_output_proj=True`` and Transformer Engine is installed, with either
+    ``fp8=True`` and ``fp8_recipe='mxfp8'``, or an FP4 model (``fp4`` set), whose LM head then
+    runs under its own MXFP8 autocast.
     """
     if not HAVE_TE:
         return False
     if not getattr(config, "fp8_output_proj", False):
         return False
+    if getattr(config, "fp4", None):
+        return True
     if not getattr(config, "fp8", False):
         return False
 
@@ -850,6 +862,12 @@ if HAVE_TE:
                 fp8_format=fp8_format,
                 override_linear_precision=(False, False, not config.fp8_wgrad),
             )
+
+        # Set recipe attrs
+        if fp8_recipe is not None and config.fp8_recipe_attrs is not None:
+            for key, val in config.fp8_recipe_attrs.items():
+                setattr(fp8_recipe, key, val)
+
         return fp8_recipe
 
     def get_fp8_recipe_for_a2a(a2a_dtype: str):
@@ -862,7 +880,7 @@ if HAVE_TE:
         communication payload).
 
         Arguments:
-            a2a_dtype (str): Wire dtype, 'bf16' (returns None) or 'mxfp8'.
+            a2a_dtype (str): Wire dtype, 'bf16' (returns None), 'mxfp8' or 'nvfp4'.
         """
         if a2a_dtype == 'bf16':
             return None
@@ -870,6 +888,8 @@ if HAVE_TE:
             return transformer_engine.common.recipe.MXFP8BlockScaling(
                 fp8_format=transformer_engine.common.recipe.Format.E4M3
             )
+        if a2a_dtype == 'nvfp4':
+            return transformer_engine.common.recipe.NVFP4BlockScaling()
         raise ValueError(f"Unsupported a2a wire dtype: {a2a_dtype!r}.")
 
     def get_fp8_context(config: TransformerConfig, layer_no: int = -1, is_init: bool = False):
