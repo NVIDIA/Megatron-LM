@@ -43,9 +43,11 @@ class HyperConnectionHybridLayer(MegatronModule):
         if hasattr(layer, 'tp_group'):
             self.tp_group = layer.tp_group
 
-    def estimate_flops(self, **kwargs) -> float:
+    def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
         """Delegate to the wrapped layer; residual mixing remains outside the estimate."""
-        return estimate_layer_flops(self.inner_layer, **kwargs)
+        return estimate_layer_flops(
+            self.inner_layer, forward_grad_enabled=forward_grad_enabled, **kwargs
+        )
 
     def mamba_state_shapes_per_request(self) -> Optional[Tuple[Tuple[int], Tuple[int]]]:
         """Delegate Mamba inference state shape requests to the wrapped layer."""

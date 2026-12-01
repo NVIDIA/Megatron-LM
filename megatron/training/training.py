@@ -99,7 +99,6 @@ from megatron.core.optimizer_param_scheduler import (
     get_canonical_lr_for_logging,
 )
 from megatron.core.parallel_state import (
-    create_all_gather_groups,
     destroy_global_memory_buffer,
     destroy_model_parallel,
     get_context_parallel_group,
@@ -1385,7 +1384,7 @@ def pretrain(
     skip_random_seed = isinstance(pg_collection, MultiModuleProcessGroupCollection)
 
     # Initalize and get arguments, timers, and Tensorboard writer.
-    initialize_megatron(
+    initialized_pg_collection = initialize_megatron(
         training=True,
         build_tokenizer=build_tokenizer,
         get_embedding_ranks=get_embedding_ranks,
@@ -1670,6 +1669,16 @@ def pretrain(
             args, train_valid_test_dataset_provider
         )
 
+    # Retain bootstrap groups for model setup without changing the schedule's
+    # caller-provided pg_collection/p2p_communicator pair.
+    model_pg_collection = pg_collection
+    if isinstance(initialized_pg_collection, ProcessGroupCollection):
+        if model_pg_collection is None:
+            model_pg_collection = initialized_pg_collection
+        elif cfg_container.dist.create_separate_param_all_gather_groups:
+            model_pg_collection.dp_cp_ag = initialized_pg_collection.dp_cp_ag
+            model_pg_collection.expt_dp_ag = initialized_pg_collection.expt_dp_ag
+
     # Model, optimizer, and learning rate.
     timers('model-and-optimizer-setup', log_level=0).start(barrier=True)
     with _otel_managed_span('model_init', 'megatron.startup.model_init', is_goodput_span=True):
@@ -1678,10 +1687,9 @@ def pretrain(
             model_provider_func=model_provider,
             checkpointing_context=checkpointing_context,
             cfg_container=cfg_container,
-            # TODO (@maanug): temporary until initialize.py builds a pgcollection as bridge does.
             pg_collection=(
-                pg_collection
-                if pg_collection is not None
+                model_pg_collection
+                if model_pg_collection is not None
                 else ProcessGroupCollection.use_mpu_process_groups()
             ),
             run_train_loop_without_updates=run_train_loop_without_updates,
@@ -2158,7 +2166,7 @@ def _add_model_freeze_pre_wrap_hook(model_config, *, freeze_all_layers, freeze_b
         model_config.pre_wrap_hooks.append(freeze_hook)
 
 
-def _forward_backward_grad_context(args):
+def _forward_backward_grad_context(train_config):
     """Grad context for a train step's forward/backward pass.
 
     Returns a tuple of (grad_context, forward_only).
@@ -2167,8 +2175,10 @@ def _forward_backward_grad_context(args):
     autograd graph. Otherwise returns a no-op context.
     forward_only is True when all layers are frozen, False otherwise.
     """
-    grad_context = torch.no_grad() if getattr(args, "freeze_all_layers", False) else nullcontext()
-    forward_only = getattr(args, "freeze_all_layers", False)
+    grad_context = (
+        torch.no_grad() if getattr(train_config, "freeze_all_layers", False) else nullcontext()
+    )
+    forward_only = getattr(train_config, "freeze_all_layers", False)
     return grad_context, forward_only
 
 
@@ -2182,20 +2192,9 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         config = cfg.model.transformer
     args.model_type = model_type
     if pg_collection is None:
+        if wrap_with_ddp and cfg.dist.create_separate_param_all_gather_groups:
+            raise RuntimeError("Attach the returned AG handles to pg_collection before get_model")
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-
-        if wrap_with_ddp and ddp_config.create_all_gather_group:
-            timeout = timedelta(minutes=cfg.dist.distributed_timeout_minutes) if cfg.dist.distributed_timeout_minutes else None
-            dp_cp_ag, expt_dp_ag = create_all_gather_groups(
-                for_expert_parallelism=(config.expert_model_parallel_size > 1),
-                timeout=timeout,
-            )
-            pg_collection.dp_cp_ag = dp_cp_ag
-            pg_collection.expt_dp_ag = expt_dp_ag
-
-            print_rank_0("> created all-gather process groups for AG/RS overlap")
-            if expt_dp_ag is not None:
-                print_rank_0(">   including expert parallelism AG group")
 
     # Build model.
     def build_model():
@@ -2235,7 +2234,6 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
             model.model_type = model_type
         return model
 
-
     if config.init_model_with_meta_device:
         with torch.device('meta'):
             model = build_model()
@@ -2246,7 +2244,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         model = [model]
 
     # For rare operations like post-training logits saving
-    if args.freeze_all_layers:
+    if getattr(getattr(cfg, "train", None), "freeze_all_layers", False):
         _freeze_all_model_chunks(model)
     elif config.freeze_base_model_for_mtp:
         _freeze_base_model_for_mtp(model)
@@ -2464,7 +2462,7 @@ def setup_model_and_optimizer(
             # gradient storage for parameters that remain trainable (matching get_model behavior).
             _add_model_freeze_pre_wrap_hook(
                 model_config,
-                freeze_all_layers=args.freeze_all_layers,
+                freeze_all_layers=cfg.train.freeze_all_layers,
                 freeze_base_model_for_mtp=cfg.model.transformer.freeze_base_model_for_mtp,
             )
 
@@ -2564,19 +2562,29 @@ def setup_model_and_optimizer(
             cuda_graph_impl=cfg.model.transformer.cuda_graph_impl,
         )
 
-    if args.logits_save_dir is not None and mpu.is_pipeline_last_stage():
+    offline_kd_cfg = cfg.offline_distillation
+    if (
+        offline_kd_cfg is not None
+        and offline_kd_cfg.teacher_save is not None
+        and mpu.is_pipeline_last_stage()
+    ):
         from megatron.training.distillation import LogitsSaverHooks
 
+        teacher_save_cfg = offline_kd_cfg.teacher_save
         logits_saver = LogitsSaverHooks(
-            save_dir=args.logits_save_dir,
-            k=args.logits_save_top_k,
-            p=args.logits_save_top_p,
-            min_k=args.logits_save_top_p_min_k,
-            save_dtype=args.logits_save_dtype,
+            save_dir=teacher_save_cfg.directory,
+            k=teacher_save_cfg.top_k,
+            p=teacher_save_cfg.top_p,
+            min_k=teacher_save_cfg.min_k,
+            save_dtype=teacher_save_cfg.dtype,
         )
         logits_saver.attach_hooks(unwrapped_model[-1])
 
-    if args.logits_load_dir is not None and mpu.is_pipeline_last_stage():
+    if (
+        offline_kd_cfg is not None
+        and offline_kd_cfg.student_load is not None
+        and mpu.is_pipeline_last_stage()
+    ):
         from megatron.training.distillation import StudentLogitsCapture
 
         student_logits_capture = StudentLogitsCapture()
@@ -3172,7 +3180,7 @@ def train_step(
             enable_tokens_per_expert_logging(model, checkpoint.save)
         if save_dgrads_in_this_iteration:
             enable_dgrad_logging(model, checkpoint.save)
-        grad_context, forward_only = _forward_backward_grad_context(args)
+        grad_context, forward_only = _forward_backward_grad_context(cfg.train)
         _fb_cm = (
             span_cm("megatron.train.iteration.forward_backward", tracer=_otel_step_tracer, num_microbatches=scheduled_num_microbatches)
             if _otel_sg_enabled('forward_backward') and _otel_step_tracer is not None else nullcontext()
@@ -3493,10 +3501,7 @@ def training_log(
     uses the constructed model chunks.
     """
     callback_manager = normalize_callbacks(callback_manager)
-    args = get_args()
     train_state = get_train_state()
-    # Temporary args/config duplication during the training-loop refactor:
-    # migrated settings use config; remaining settings still use legacy args.
     cfg = get_run_config()
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
@@ -3590,7 +3595,7 @@ def training_log(
     learning_rate: float | None = reduce_max_stat_across_model_parallel_group(
         learning_rate, group=_lr_mp_group
     )
-    if learning_rate is None and args.freeze_all_layers:
+    if learning_rate is None and cfg.train.freeze_all_layers:
         learning_rate = 0.0
     # Tensorboard values.
     if writer and (iteration % cfg.logger.tensorboard_log_interval == 0):
@@ -5329,7 +5334,10 @@ def train(
         # uncaught exception there would otherwise stall silently (both future
         # logits and regular checkpoint saves for that rank) rather than
         # surfacing until a much later blocking checkpoint finalize hangs.
-        if args.logits_save_dir is not None:
+        if (
+            cfg.offline_distillation is not None
+            and cfg.offline_distillation.teacher_save is not None
+        ):
             from megatron.training.distillation import check_logits_saver_failure
 
             check_logits_saver_failure()

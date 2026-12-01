@@ -2,6 +2,8 @@
 
 """Megatron Module."""
 
+import inspect
+from functools import lru_cache
 from typing import Any, Optional, Tuple
 
 import torch
@@ -22,8 +24,24 @@ _HALF_TYPES = (torch.HalfTensor, torch.cuda.HalfTensor)
 _BF16_TYPES = (torch.BFloat16Tensor, torch.cuda.BFloat16Tensor)
 
 
-def estimate_layer_flops(layer, *, include_backward=False, **batch_stats) -> float:
-    """Allow custom layers with the original classmethod hook to report forward FLOPs."""
+# Cache signatures of unbound Python methods without retaining their module instances.
+_cached_signature = lru_cache(maxsize=128)(inspect.signature)
+
+
+def _accepts_forward_grad_enabled(estimate) -> bool:
+    method = getattr(estimate, "__func__", None)
+    try:
+        signature = _cached_signature(method) if method is not None else inspect.signature(estimate)
+    except (TypeError, ValueError):
+        return False
+    param = signature.parameters.get("forward_grad_enabled")
+    return param is not None and param.kind in (param.KEYWORD_ONLY, param.POSITIONAL_OR_KEYWORD)
+
+
+def estimate_layer_flops(
+    layer, *, include_backward=False, forward_grad_enabled=None, **batch_stats
+) -> float:
+    """Pass the modeled grad mode only to hooks that explicitly declare it."""
     estimate = layer.estimate_flops
     if isinstance(getattr(estimate, "__self__", None), type):
         if include_backward:
@@ -32,6 +50,8 @@ def estimate_layer_flops(layer, *, include_backward=False, **batch_stats) -> flo
                 "with include_backward to estimate backward FLOPs."
             )
         return estimate(layer.config, **batch_stats)
+    if forward_grad_enabled is not None and _accepts_forward_grad_enabled(estimate):
+        batch_stats["forward_grad_enabled"] = forward_grad_enabled
     return estimate(include_backward=include_backward, **batch_stats)
 
 
@@ -101,7 +121,8 @@ class MegatronModule(torch.nn.Module):
 
         Return forward FLOPs by default, or forward plus backward when requested.
         Each concrete layer implements its own estimate; composites sum their children.
-        Custom layers implement this method directly; no registration is required.
+        Custom layers may declare the optional keyword forward_grad_enabled if their forward
+        work depends on grad mode. Composites pass it to children via estimate_layer_flops.
 
         Estimates must be pure, finite, nonnegative real numbers. Do not construct
         modules, mutate state, or run collectives. Count each child execution once.

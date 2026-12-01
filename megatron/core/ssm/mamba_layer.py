@@ -104,6 +104,7 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
         include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
     ) -> float:
         """Use the mixer actually selected for this layer."""
         return estimate_layer_flops(
@@ -111,6 +112,7 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
             total_real_tokens_in_batch=total_real_tokens_in_batch,
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
             include_backward=include_backward,
+            forward_grad_enabled=forward_grad_enabled,
         )
 
     def __init__(

@@ -146,22 +146,40 @@ def test_frozen_backbone_counts_only_mtp_gradients(
     )
 
 
-@pytest.mark.parametrize("grad_enabled,backward", [(True, False), (False, False), (False, True)])
-def test_frozen_decoder_scopes_forward_grad_mode(monkeypatch, grad_enabled, backward):
+@pytest.mark.parametrize(
+    "training,forward_grad_enabled,backward,expected",
+    [
+        (True, None, False, 1),
+        (True, False, False, 0),
+        (True, None, True, 2),
+        (False, None, False, 0),
+        (False, True, False, 2),
+    ],
+)
+def test_mode_reaches_custom_layers_in_decoder_and_mtp(
+    training, forward_grad_enabled, backward, expected
+):
+    class GradDependentLayer(MegatronModule):
+        def estimate_flops(self, *, forward_grad_enabled, include_backward, **batch_stats):
+            return int(forward_grad_enabled) + int(include_backward)
+
     config = _config(mtp_num_layers=1, freeze_base_model_for_mtp=True)
-    model = _model(config, [], mtp=_stack(config, []))
-    modes = []
-
-    def record_mode(**stats):
-        modes.append((torch.is_grad_enabled(), stats["include_backward"]))
-        return 0
-
-    monkeypatch.setattr(model.decoder, "estimate_flops", record_mode)
-    monkeypatch.setattr(model.mtp, "estimate_flops", record_mode)
-    with torch.set_grad_enabled(grad_enabled):
-        model.estimate_flops(**BATCH_STATS, include_backward=backward)
-        assert torch.is_grad_enabled() == grad_enabled
-    assert modes == [(False, False), (grad_enabled or backward, backward)]
+    model = _model(
+        config,
+        [_bare(GradDependentLayer, config)],
+        mtp=_stack(config, [_bare(GradDependentLayer, config)]),
+        post_process=False,
+    ).train(training)
+    for ambient_grad_enabled in (False, True):
+        with torch.set_grad_enabled(ambient_grad_enabled):
+            assert (
+                model.estimate_flops(
+                    **BATCH_STATS,
+                    include_backward=backward,
+                    forward_grad_enabled=forward_grad_enabled,
+                )
+                == expected
+            )
 
 
 def test_last_token_projection_preserves_decoder_flops():
@@ -194,11 +212,15 @@ def test_mtp_counts_each_mhc_hidden_stream(include_backward):
 
 @pytest.mark.parametrize("include_backward,expected", [(False, 28_896), (True, 86_880)])
 def test_nested_custom_children_and_wrappers_count_once(include_backward, expected):
+    class ForwardingGainLayer(ExternalGainLayer):
+        def estimate_flops(self, **kwargs):
+            return super().estimate_flops(**kwargs)
+
     config = _config(ffn_hidden_size=64)
     transformer = _bare(
         TransformerLayer,
         config,
-        self_attention=_bare(ExternalGainLayer, config),
+        self_attention=_bare(ForwardingGainLayer, config),
         cross_attention=IdentityOp(),
         mlp=_mlp(config),
     )
