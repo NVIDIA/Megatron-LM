@@ -735,6 +735,22 @@ MCore calls it through cuDNN frontend's public API (`cutemok_prepare` / `cutemok
 everything else of the MOK integration: the constraints and support table above,
 `shared_expert_mode`, main-grad accumulation and checkpointing.
 
+Plans grow with the per-rank input token count. Growth retires the old plan; MCore reclaims
+retired plans collectively at the end of forward/backward scheduling. Reclamation drains submitted
+GPU work and checks that no EP rank has a pending backward or CUDA graph using the old plan.
+Old and new workspaces can coexist until that boundary, including several generations if a step
+grows repeatedly. Unused retired generations do not accumulate across completed steps; the current
+maximum-capacity plan remains cached. A stable cache adds no reclamation collectives.
+
+Graph teardown revisits plans retained by graphs. Wrap external captures in `capture_constants(graph)`
+so their resource ownership is known, then reset the graph and call
+`release_capture_constants(graph)` before collective reclamation. Unmanaged captures conservatively
+retain resources until process exit.
+
+Custom loops must call `reclaim_cutemok_plans(ep_group)` from the MOK runtime on every EP rank at the
+same safe boundary. Complete backwards and destroy graphs before `clear_cutemok_plans(ep_group)`
+or group teardown.
+
 The backend config is validated by `CuteMoKConfig`, which takes MOK's keys and CuTe MoK's own
 (for example `comm_tile_shape` and `gate_up_context`). CuTe MoK needs a cuDNN frontend that
 includes it (its `develop` branch since #2767), the cu13 build of CuTe DSL

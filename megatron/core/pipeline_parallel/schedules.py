@@ -26,6 +26,7 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
 )
 from megatron.core.transformer.cuda_graphs import create_cudagraphs
+from megatron.core.transformer.moe.megakernel.mok.runtime import reclaim_cutemok_plans_for_models
 from megatron.core.transformer.moe.paged_stash import paged_stash_reset
 from megatron.core.transformer.moe.router import MoEAuxLossAutoScaler
 from megatron.core.utils import (
@@ -887,6 +888,7 @@ def forward_backward_no_pipelining(
     if hasattr(config, 'cuda_graph_impl') and config.cuda_graph_impl == "local":
         create_cudagraphs()
 
+    reclaim_cutemok_plans_for_models(model)
     return forward_data_store
 
 
@@ -2108,6 +2110,7 @@ def forward_backward_pipelining_with_interleaving(
         create_cudagraphs()
     nvtx_range_pop(suffix="misc")
 
+    reclaim_cutemok_plans_for_models(model)
     return forward_data_store
 
 
@@ -2547,4 +2550,5 @@ def forward_backward_pipelining_without_interleaving(
     if hasattr(config, 'cuda_graph_impl') and config.cuda_graph_impl == "local":
         create_cudagraphs()
 
+    reclaim_cutemok_plans_for_models(model)
     return forward_data_store

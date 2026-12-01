@@ -636,13 +636,13 @@ class _CudagraphGlobalRecord:
     _te_capture_started = False
 
     # Owners are local/full-iteration graphs or TE graph callables.
-    # Weak keys avoid extending their lifetimes merely to retain their constants.
-    capture_constants: WeakKeyDictionary[torch.cuda.CUDAGraph, dict[int, torch.Tensor]] = (
+    # Weak keys avoid extending their lifetimes merely to retain captured resources.
+    capture_constants: WeakKeyDictionary[torch.cuda.CUDAGraph, dict[int, object]] = (
         WeakKeyDictionary()
     )
-    active_capture_constants: dict[int, torch.Tensor] | None = None
+    active_capture_constants: dict[int, object] | None = None
     # Without a graph owner these references cannot be released safely before process exit.
-    unowned_capture_constants: dict[int, torch.Tensor] = {}
+    unowned_capture_constants: dict[int, object] = {}
     captured_runners: WeakSet["_CudaGraphRunner"] = WeakSet()
 
     @classmethod
@@ -868,10 +868,10 @@ def create_cudagraphs():
 
 @contextmanager
 def capture_constants(owner_graph: torch.cuda.CUDAGraph) -> Iterator[None]:
-    """Retain constants for a graph owner until teardown or owner destruction.
+    """Retain tensors and resource leases until graph teardown or owner destruction.
 
     Wrap the capture context, not replay. For APIs that capture several graphs at
-    once (TE), the owner must outlive every graph and release its constants only
+    once (TE), the owner must outlive every graph and release its resources only
     after destroying all of them. Failed captures discard their registrations.
     """
     previous = _CudagraphGlobalRecord.active_capture_constants
@@ -884,29 +884,43 @@ def capture_constants(owner_graph: torch.cuda.CUDAGraph) -> Iterator[None]:
         _CudagraphGlobalRecord.active_capture_constants = previous
 
 
-def register_capture_constant(tensor: torch.Tensor) -> None:
-    """Retain a capture constant for its graph, or process lifetime when no owner is known."""
+def register_capture_resource(resource: object, *, key: object | None = None) -> None:
+    """Retain a tensor or resource lease for this capture; unknown owners retain it until exit.
+
+    ``key`` deduplicates leases for the same resource. Destructors must only update local state;
+    collective reclamation runs at an explicit boundary after graphs are reset.
+    """
     if not torch.cuda.is_current_stream_capturing():
         return
-
     constants = _CudagraphGlobalRecord.active_capture_constants
     if constants is None:
         constants = _CudagraphGlobalRecord.unowned_capture_constants
         if not constants:
             logger.warning(
-                "CUDA graph captured outside capture_constants(); cached positional "
-                "embeddings it reads are retained for the process lifetime."
+                "CUDA graph captured outside capture_constants(); captured resources "
+                "are retained for the process lifetime."
             )
-    constants[id(tensor)] = tensor
+    constants[id(resource if key is None else key)] = resource
+
+
+def register_capture_constant(tensor: torch.Tensor) -> None:
+    """Retain a capture constant for its graph, or process lifetime when no owner is known."""
+    register_capture_resource(tensor)
 
 
 def release_capture_constants(owner_graph: torch.cuda.CUDAGraph) -> None:
-    """Release an owner's constants after all of its graphs have been destroyed."""
+    """Release an owner's resources after all of its graphs have been destroyed."""
     _CudagraphGlobalRecord.capture_constants.pop(owner_graph, None)
 
 
 def delete_cuda_graphs():
-    """Delete all CUDA graphs."""
+    """Delete local graphs; CuTe MoK owners participate collectively on their EP groups."""
+    from megatron.core.transformer.moe.megakernel.mok.runtime import (
+        cutemok_capture_groups,
+        reclaim_cutemok_plans,
+    )
+
+    cutemok_groups = set()
 
     _CudagraphGlobalRecord._disable_saved_tensors_observer()
 
@@ -927,6 +941,7 @@ def delete_cuda_graphs():
         # before the global teardown runs.
         for graph in (getattr(runner, "fwd_graph", None), getattr(runner, "bwd_graph", None)):
             if graph is not None:
+                cutemok_groups.update(cutemok_capture_groups(graph))
                 graph.reset()
                 release_capture_constants(graph)
         runner.cudagraph_created = False
@@ -951,6 +966,8 @@ def delete_cuda_graphs():
     torch.cuda.empty_cache()
 
     CudaGraphManager.global_mempool = None
+    for group in sorted(cutemok_groups, key=lambda group: group.group_name):
+        reclaim_cutemok_plans(group)
 
 
 class _GraphStatus(Enum):
@@ -3611,9 +3628,13 @@ class TECudaGraphHelper:
                 layer.setup_manual_hooks(model_chunk._make_forward_pre_hook)
 
     def delete_cuda_graphs(self):
-        """
-        Delete all CUDA graphs.
-        """
+        """Delete TE graphs; CuTe MoK owners participate collectively on their EP groups."""
+        from megatron.core.transformer.moe.megakernel.mok.runtime import (
+            cutemok_capture_groups,
+            reclaim_cutemok_plans,
+        )
+
+        cutemok_groups = set()
         assert self._graphs_created, "No CUDA Graphs were created to delete."
 
         torch.cuda.synchronize()
@@ -3623,6 +3644,7 @@ class TECudaGraphHelper:
         for layers in self.callables_per_chunk:
             for layer in layers:
                 for graph in layer.te_cuda_graphs:
+                    cutemok_groups.update(cutemok_capture_groups(graph))
                     if graph_resettable:
                         graph.reset()
                         release_capture_constants(graph)
@@ -3643,6 +3665,8 @@ class TECudaGraphHelper:
             f'{graphs_not_reset} graphs deleted without explicit reset.',
         )
         self._graphs_created = False
+        for group in sorted(cutemok_groups, key=lambda group: group.group_name):
+            reclaim_cutemok_plans(group)
 
 
 def convert_te_cuda_graph_schedule_table_to_order(

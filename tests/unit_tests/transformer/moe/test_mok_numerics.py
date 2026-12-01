@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Real MoK entrypoints with MCore DDP and an independent EP1 PyTorch oracle."""
 
+import weakref
 from unittest.mock import patch
 
 import pytest
@@ -121,6 +122,7 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype, backend, monkeypatch):
     )
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.cuda_graphs import capture_constants, release_capture_constants
     from megatron.core.transformer.moe.moe_layer import MoELayer
     from megatron.core.transformer.spec_utils import get_submodules
     from megatron.core.transformer.transformer_config import TransformerConfig
@@ -129,6 +131,8 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype, backend, monkeypatch):
     Utils.initialize_model_parallel()
     old_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
+    grow = backend == "cutemok" and main_grad_dtype == torch.float32
+    captured = None
     try:
         model_parallel_cuda_manual_seed(123)
         config = TransformerConfig(
@@ -210,16 +214,35 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype, backend, monkeypatch):
         original = {name: p.detach().clone() for name, p in parameters.items()}
         expected = {name: torch.zeros_like(p.main_grad) for name, p in parameters.items()}
         batches = []
+        pending = []
         ddp.zero_grad_buffer()
-        for _ in range(2):
-            x = torch.randn(512, 256, generator=generator, device="cuda", dtype=torch.bfloat16)
-            probs = torch.randn(512, 2, generator=generator, device="cuda").softmax(-1)
+        for tokens in (512, 1024 if grow else 512):
+            x = torch.randn(tokens, 256, generator=generator, device="cuda", dtype=torch.bfloat16)
+            probs = torch.randn(tokens, 2, generator=generator, device="cuda").softmax(-1)
             upstream = torch.randn(x.shape, generator=generator, device="cuda", dtype=x.dtype) / 16
             reference, dx, dp, dw = _reference_backward(x, probs, original, upstream)
             x.requires_grad_()
             probs.requires_grad_()
-            output = ddp(x, probs)
+            if grow and not gated and tokens == 512:
+                with torch.no_grad():
+                    ddp(x, probs)
+                torch.cuda.synchronize()
+                captured = torch.cuda.CUDAGraph()
+                with capture_constants(captured), torch.cuda.graph(captured):
+                    output = ddp(x, probs)
+                captured.replay()
+            else:
+                output = ddp(x, probs)
             _assert_numerics(output, reference, "output")
+            pending.append((x, probs, upstream, output, dx, dp, dw))
+            if grow and tokens == 512:
+                entry = runtime._cutemok_plan(megakernel, megakernel.cutemok, x)
+                old_buffer = weakref.ref(entry.plan.workspace.x_buffer)
+                del entry
+        if grow:
+            assert old_buffer() is not None
+            assert runtime.reclaim_cutemok_plans(groups.ep) == 0  # Backwards are still pending.
+        for x, probs, upstream, output, dx, dp, dw in pending:
             output.backward(upstream)
             _assert_numerics(x.grad, dx, "input gradient")
             _assert_numerics(probs.grad, dp, "router probability gradient")
@@ -236,6 +259,15 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype, backend, monkeypatch):
             batches.append((x.detach(), probs.detach(), upstream))
         ddp.finish_grad_sync()
         _check_main_grads(parameters, expected)
+        if grow:
+            runtime.reclaim_cutemok_plans_for_models(ddp)
+            assert (old_buffer() is not None) == (captured is not None)
+            if captured is not None:
+                torch.cuda.synchronize()
+                captured.reset()
+                release_capture_constants(captured)
+                runtime.reclaim_cutemok_plans(groups.ep)
+            assert old_buffer() is None
 
         # Use a real optimizer over deduplicated native parameters. This checks
         # payload/cache refresh, not the distributed optimizer or MXFP8 mode.
@@ -286,6 +318,10 @@ def test_real_mok_ddp_numerics(gated, main_grad_dtype, backend, monkeypatch):
         clear_mok_caches()
         assert not runtime._CUTEMOK_PLANS and not runtime._RETIRED_CUTEMOK_PLANS
     finally:
+        if captured is not None:
+            torch.cuda.synchronize()
+            captured.reset()
+            release_capture_constants(captured)
         clear_mok_caches()
         torch.backends.cuda.matmul.allow_tf32 = old_tf32
         Utils.destroy_model_parallel()

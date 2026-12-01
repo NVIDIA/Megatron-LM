@@ -1162,6 +1162,27 @@ class TestMoEModules:
             for name, param in layer.named_parameters():
                 assert any(key.endswith(name) for key in grads), name
                 assert param.main_grad.dtype == torch.float32
+            if backend == "cutemok":
+                from megatron.core.transformer.moe.megakernel.mok import runtime
+
+                handle.remove()  # The inference warmup below has no router gradient to observe.
+                # Grow, reclaim at the model's schedule boundary, then replay the original shape.
+                # Capacity changes must not change results/main-grad accumulation, including MXFP8.
+                with torch.no_grad():
+                    model(torch.cat([hidden.detach(), hidden.detach()], dim=0))
+                runtime.reclaim_cutemok_plans_for_models(model)
+                assert megakernel.ep_group not in runtime._RETIRED_CUTEMOK_PLANS
+                with deterministic_algorithms(True):
+                    after_outputs, after_grads = assert_module_replays_bit_exact(
+                        model,
+                        (hidden,),
+                        replays=2,
+                        contention=True,
+                        what="CuTe MoK after workspace growth and reclamation",
+                    )
+                assert outputs.keys() == after_outputs.keys() and grads.keys() == after_grads.keys()
+                assert all(bytes_equal(outputs[key], after_outputs[key]) for key in outputs)
+                assert all(bytes_equal(grads[key], after_grads[key]) for key in grads)
         finally:
             handle.remove()
             clear_mok_caches()

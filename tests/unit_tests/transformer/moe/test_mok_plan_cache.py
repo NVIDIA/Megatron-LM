@@ -3,6 +3,7 @@
 
 import gc
 import weakref
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -99,7 +100,7 @@ def test_cutemok_plans_released_before_model_parallel_reinitialization():
             plan = runtime._cutemok_plan(module, api, x)
             assert runtime._cutemok_plan(module, api, x) is plan
             # CuteMoKPlan uses slots without weakref support; observe its owned buffer instead.
-            buffer_ref, group_ref = weakref.ref(plan.workspace.x_buffer), weakref.ref(group)
+            buffer_ref, group_ref = weakref.ref(plan.plan.workspace.x_buffer), weakref.ref(group)
             del plan, module
             # Exercise the production teardown hook, without manually clearing the cache first.
             parallel_state.destroy_model_parallel()
@@ -110,3 +111,136 @@ def test_cutemok_plans_released_before_model_parallel_reinitialization():
             assert group_ref() is None
         finally:
             Utils.destroy_model_parallel()
+
+
+@contextmanager
+def _no_sync(monkeypatch):
+    with monkeypatch.context() as patch:
+        fail = Mock(side_effect=AssertionError("cache bookkeeping must not synchronize"))
+        patch.setattr(torch.cuda, "synchronize", fail)
+        patch.setattr(torch.distributed, "all_reduce", fail)
+        yield
+
+
+@pytest.fixture
+def cached_cutemok():
+    """Real EP collectives and CUDA storage, with a minimal model owner."""
+    from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
+
+    Utils.initialize_distributed()
+    group = torch.distributed.new_group()
+    module = _module(group)
+    model = MoKMegakernel.__new__(MoKMegakernel)
+    torch.nn.Module.__init__(model)
+    model.ep_group, model._use_cutemok = group, True
+    api = SimpleNamespace(cutemok_prepare=lambda *args, **kwargs: torch.ones(1, device="cuda"))
+
+    def get(tokens):
+        return runtime._cutemok_plan(module, api, torch.empty(tokens, 256, device="cuda"))
+
+    try:
+        yield group, get, model
+    finally:
+        runtime.clear_cutemok_plans(group)
+        torch.distributed.destroy_process_group(group)
+
+
+def test_cutemok_growth_releases_superseded_storage_at_boundary(cached_cutemok, monkeypatch):
+    group, get, model = cached_cutemok
+    buffers = []
+    for tokens_in_step in ((512, 768, 1024), (1280, 1536, 1792)):
+        live = buffers[-1:]  # The previous step's current plan also survives until the boundary.
+        with _no_sync(monkeypatch):
+            for tokens in tokens_in_step:
+                entry = get(tokens)
+                live.append(weakref.ref(entry.plan))
+                buffers.append(live[-1])
+        assert all(ref() is not None for ref in live)
+        runtime.reclaim_cutemok_plans_for_models(model)
+        assert all(ref() is None for ref in buffers[:-1]) and buffers[-1]() is not None
+        assert group not in runtime._RETIRED_CUTEMOK_PLANS
+    assert get(512) is entry
+
+
+def test_cutemok_reclaim_waits_for_every_rank_and_model_owner(cached_cutemok, monkeypatch):
+    group, get, model = cached_cutemok
+    entry = get(512)
+    buffer_ref = weakref.ref(entry.plan)
+    use = runtime._PlanUse(entry) if group.rank() == 0 else None
+    del entry
+    get(1024)
+    assert runtime.reclaim_cutemok_plans(group) == 0  # One rank's backward protects every peer.
+    with pytest.raises(RuntimeError, match="pending backwards"):
+        runtime.clear_cutemok_plans(group)
+    with _no_sync(monkeypatch):
+        use = None
+        gc.collect()
+    runtime.reclaim_cutemok_plans_for_models(torch.nn.Linear(1, 1))
+    assert buffer_ref() is not None  # An unrelated model cannot reclaim this group's storage.
+    runtime.reclaim_cutemok_plans_for_models(model)
+    assert buffer_ref() is None
+    with _no_sync(monkeypatch):
+        runtime.reclaim_cutemok_plans_for_models(model)
+
+
+@pytest.mark.parametrize("cleanup", ["local", "te", "full"])
+def test_cutemok_graph_owns_old_plan_until_reset(cached_cutemok, monkeypatch, cleanup):
+    from megatron.core import full_cuda_graph
+    from megatron.core.transformer import cuda_graphs
+
+    group, get, model = cached_cutemok
+    entry = get(512)
+    buffer_ref = weakref.ref(entry.plan)
+    graph = torch.cuda.CUDAGraph()
+    record = cuda_graphs._CudagraphGlobalRecord
+    try:
+        with cuda_graphs.capture_constants(graph), torch.cuda.graph(graph):
+            runtime._retain_cutemok_capture(entry)
+            runtime._retain_cutemok_capture(entry)  # Deduplicate layers sharing one plan.
+            output = entry.plan * 3
+        assert entry.graph_users == 1
+        del entry
+        get(1024)
+        runtime.reclaim_cutemok_plans_for_models(model)
+        with _no_sync(monkeypatch):
+            runtime.reclaim_cutemok_plans_for_models(model)
+        graph.replay()
+        torch.testing.assert_close(output, torch.full_like(output, 3), rtol=0, atol=0)
+        assert runtime.reclaim_cutemok_plans(group) == 0
+        if cleanup == "local":
+            runner = cuda_graphs._CudaGraphRunner.__new__(cuda_graphs._CudaGraphRunner)
+            runner.fwd_graph, runner.bwd_graph = graph, None
+            monkeypatch.setattr(record, "captured_runners", weakref.WeakSet([runner]))
+            cuda_graphs.delete_cuda_graphs()
+        elif cleanup == "te":
+            helper = cuda_graphs.TECudaGraphHelper.__new__(cuda_graphs.TECudaGraphHelper)
+            helper._graphs_created, helper.tp_group, helper.dp_cp_group = True, group, group
+            helper.callables_per_chunk = [
+                [
+                    SimpleNamespace(
+                        te_cuda_graphs=[graph], _after_te_cuda_graphs_deleted=lambda: None
+                    )
+                ]
+            ]
+            monkeypatch.setattr(
+                cuda_graphs, "log_on_each_pipeline_stage", lambda *args, **kwargs: None
+            )
+            helper.delete_cuda_graphs()
+        else:
+            wrapper = full_cuda_graph.FullCudaGraphWrapper(lambda: None)
+            for name, value in dict(
+                cuda_graph={"training": graph, "validation": None},
+                result={"training": None, "validation": None},
+                curr_iteration={"training": 0, "validation": 0},
+            ).items():
+                monkeypatch.setattr(wrapper.__class__, name, value)
+            monkeypatch.setattr(full_cuda_graph, "get_rerun_state_machine", lambda: Mock())
+            graph = None  # No external owner survives the wrapper reset.
+            wrapper.reset_cuda_graph()
+        assert buffer_ref() is None
+    finally:
+        if graph is not None:
+            torch.cuda.synchronize()
+            graph.reset()
+            cuda_graphs.release_capture_constants(graph)
+        runtime.reclaim_cutemok_plans(group)

@@ -17,6 +17,11 @@ from megatron.core.tensor_parallel.random import (
     prime_cuda_rng_states_for_graph_capture,
 )
 from megatron.core.transformer.cuda_graphs import capture_constants, no_gc_during_capture
+from megatron.core.transformer.moe.megakernel.mok.runtime import (
+    cutemok_capture_groups,
+    reclaim_cutemok_plans,
+    reclaim_cutemok_plans_for_models,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -363,6 +368,7 @@ class FullCudaGraphWrapper:
         self.next_iter(training_str)
         # Validate before returning to the training loop's rerun/update decision.
         get_rerun_state_machine().run_deferred_validations(training_str)
+        reclaim_cutemok_plans_for_models(model)
         return FullCudaGraphWrapper.result[training_str]
 
     def curr_iter(self, stage):
@@ -374,12 +380,16 @@ class FullCudaGraphWrapper:
         FullCudaGraphWrapper.curr_iteration[stage] += 1
 
     def reset_cuda_graph(self, stage=None):
-        """Reset CUDA graph."""
+        """Reset graphs collectively over any EP groups whose CuTe MoK plans they use."""
+        cutemok_groups = set()
         captured = any(graph is not None for graph in FullCudaGraphWrapper.cuda_graph.values())
         if captured:
             torch.cuda.synchronize()
         if stage is None or stage == 'training':
             if FullCudaGraphWrapper.cuda_graph['training'] is not None:
+                cutemok_groups.update(
+                    cutemok_capture_groups(FullCudaGraphWrapper.cuda_graph['training'])
+                )
                 del FullCudaGraphWrapper.cuda_graph['training']
                 FullCudaGraphWrapper.cuda_graph['training'] = None
             FullCudaGraphWrapper.result['training'] = None
@@ -387,6 +397,9 @@ class FullCudaGraphWrapper:
             get_rerun_state_machine().clear_deferred_validations("training")
         if stage is None or stage == 'validation':
             if FullCudaGraphWrapper.cuda_graph['validation'] is not None:
+                cutemok_groups.update(
+                    cutemok_capture_groups(FullCudaGraphWrapper.cuda_graph['validation'])
+                )
                 del FullCudaGraphWrapper.cuda_graph['validation']
                 FullCudaGraphWrapper.cuda_graph['validation'] = None
             FullCudaGraphWrapper.result['validation'] = None
@@ -395,3 +408,5 @@ class FullCudaGraphWrapper:
         if captured:
             symmetric_wgrad_pool.reset_completed_reuse_events()
         gc.collect()
+        for group in sorted(cutemok_groups, key=lambda group: group.group_name):
+            reclaim_cutemok_plans(group)

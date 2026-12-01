@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import inspect
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -55,15 +56,57 @@ def _gate_up_main_grad_arguments(main_grads, main_grad_storage_tables, intermedi
     return split_main_grads, (routed_fc1_table, routed_fc1_table, routed_fc2_table)
 
 
-# CuTe MoK plans by layer configuration: a plan owns its symmetric workspace, and every layer of one
-# configuration shares it. Keep the actual EP group alive until explicit cleanup, so a new
-# group cannot inherit its plans through a reused Python id. Outgrown plans remain retired.
+@dataclass(eq=False)
+class _CuTeMoKPlan:
+    """Track one plan generation and the owners that may enqueue more work with it."""
+
+    plan: object
+    group: torch.distributed.ProcessGroup
+    device: torch.device
+    capacity: int
+    eager_users: int = 0
+    graph_users: int = 0
+    # Set by collective agreement. Schedules skip graph-blocked entries until graph cleanup
+    # or an explicit reclamation call checks their owners again.
+    graph_blocked: bool = False
+
+
+class _PlanUse:
+    """A ctx/graph-owned reference. Destruction only updates local Python bookkeeping."""
+
+    def __init__(self, entry: _CuTeMoKPlan, *, graph: bool = False) -> None:
+        self.entry = entry
+        self.graph = graph
+        if graph:
+            entry.graph_users += 1
+        else:
+            entry.eager_users += 1
+
+    def __del__(self):
+        if self.graph:
+            self.entry.graph_users -= 1
+        else:
+            self.entry.eager_users -= 1
+
+
+def _retain_cutemok_capture(entry: _CuTeMoKPlan) -> None:
+    if torch.cuda.is_current_stream_capturing():
+        from megatron.core.transformer.cuda_graphs import register_capture_resource
+
+        # Deduplicate uses of one plan within one capture. A capture may serve several TE
+        # callables; their shared resource dictionary keeps this use until its last owner dies.
+        register_capture_resource(_PlanUse(entry, graph=True), key=entry)
+
+
+# Layers with one EP group/configuration share a current plan. The group object stays alive
+# until explicit cleanup, preventing Python-id reuse. Prepare/growth is collective, so every
+# rank retains the same ordered generations for reclamation.
 _CUTEMOK_PLANS: dict = {}
 _RETIRED_CUTEMOK_PLANS: dict = {}
 
 
 def _cutemok_plan(module: "MoKMegakernel", api, x: torch.Tensor):
-    """Return the CuTe MoK plan of ``module``'s configuration for ``x.shape[0]`` tokens per rank."""
+    """Return the plan entry of ``module``'s configuration, growing outside capture if needed."""
     if module.ep_group not in torch.distributed.distributed_c10d._world.pg_map:
         raise RuntimeError("CuTe MoK requires a live EP process group")
     main_grad = getattr(module.routed_fc1_parameters[0], "main_grad", None)
@@ -85,42 +128,125 @@ def _cutemok_plan(module: "MoKMegakernel", api, x: torch.Tensor):
     key = (module.ep_group, x.device, repr(module.mok_config), tuple(sorted(variant.items())))
     tokens = x.shape[0]
     cached = _CUTEMOK_PLANS.get(key)
-    if cached is not None and cached[0] >= tokens:
-        return cached[1]
+    if cached is not None and cached.capacity >= tokens:
+        return cached
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             "CuTe MoK prepares its plan outside CUDA graph capture; run an eager step first"
         )
     if cached is not None:
-        _RETIRED_CUTEMOK_PLANS.setdefault(module.ep_group, []).append(cached[1])
+        # Hold superseded storage until a collective schedule/graph boundary. Reclaiming here
+        # would synchronize the GPU before the CPU can prepare the replacement.
+        _RETIRED_CUTEMOK_PLANS.setdefault(module.ep_group, []).append(_CUTEMOK_PLANS.pop(key))
     plan = api.cutemok_prepare(
         module.mok_config, module.ep_group, device=x.device, max_tokens_per_rank=tokens, **variant
     )
-    _CUTEMOK_PLANS[key] = (tokens, plan)
-    return plan
+    entry = _CuTeMoKPlan(plan, module.ep_group, x.device, tokens)
+    _CUTEMOK_PLANS[key] = entry
+    return entry
+
+
+def _plan_users_on_all_ranks(group, entries):
+    """Drain submitted work, then agree on future users of identically ordered entries."""
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("CuTe MoK plan reclamation must run outside CUDA graph capture")
+    if group not in torch.distributed.distributed_c10d._world.pg_map:
+        raise RuntimeError("Clear CuTe MoK plans before destroying their EP process group")
+    for device in dict.fromkeys(entry.device for entry in entries):
+        torch.cuda.synchronize(device)
+    users = torch.tensor(
+        [(entry.eager_users > 0, entry.graph_users > 0) for entry in entries],
+        dtype=torch.int32,
+        device=entries[0].device,
+    )
+    torch.distributed.all_reduce(users, op=torch.distributed.ReduceOp.MAX, group=group)
+    # Reading the result also completes the collective. Every peer synchronized before entering
+    # it, so no old GPU work can write these buffers after a globally unused entry is freed.
+    return users.tolist()
+
+
+def reclaim_cutemok_plans(
+    ep_group: torch.distributed.ProcessGroup, *, include_graphs: bool = True
+) -> int:
+    """Collectively release unused retired plans; leave the current capacity cached.
+
+    Every EP rank must call at the same boundary, outside capture, with the same option. The
+    retired list and graph_blocked flags are maintained identically across ranks; local reference
+    counts must never decide whether to enter the collective. No candidates means no GPU work.
+    Custom training loops can call this after a complete step or after destroying their graphs.
+    """
+    retired = _RETIRED_CUTEMOK_PLANS.get(ep_group, [])
+    candidates = [entry for entry in retired if include_graphs or not entry.graph_blocked]
+    if not candidates:
+        return 0
+    users = _plan_users_on_all_ranks(ep_group, candidates)
+    released = 0
+    for entry, (eager, graph) in zip(candidates, users):
+        if not eager and not graph:
+            retired.remove(entry)
+            released += 1
+        else:
+            entry.graph_blocked = bool(graph)
+    if not retired:
+        _RETIRED_CUTEMOK_PLANS.pop(ep_group, None)
+    return released
+
+
+def reclaim_cutemok_plans_for_models(models, *, include_graphs: bool = False) -> None:
+    """Reclaim retired plans for the EP groups explicitly owned by these models."""
+    # Keep the stable-cache path free of model traversal and GPU work.
+    if not any(
+        include_graphs or not entry.graph_blocked
+        for entries in _RETIRED_CUTEMOK_PLANS.values()
+        for entry in entries
+    ):
+        return
+    # A full-iteration capture invokes the schedule too. Reclamation belongs outside capture.
+    if torch.cuda.is_current_stream_capturing():
+        return
+    from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
+
+    if isinstance(models, torch.nn.Module):
+        models = [models]
+    groups = {
+        module.ep_group
+        for model in models
+        for module in model.modules()
+        if isinstance(module, MoKMegakernel) and module._use_cutemok
+    }
+    for group in sorted(groups, key=lambda group: group.group_name):
+        reclaim_cutemok_plans(group, include_graphs=include_graphs)
+
+
+def cutemok_capture_groups(graph) -> set:
+    """Return group identities only, without extending any captured plan-use lifetime."""
+    from megatron.core.transformer.cuda_graphs import _CudagraphGlobalRecord
+
+    return {
+        resource.entry.group
+        for resource in _CudagraphGlobalRecord.capture_constants.get(graph, {}).values()
+        if isinstance(resource, _PlanUse)
+    }
 
 
 def clear_cutemok_plans(ep_group: torch.distributed.ProcessGroup | None = None) -> None:
-    """Collectively release plans for one EP group, or all cached groups when omitted.
+    """Collectively release all plans before group destruction; reject future users.
 
-    Call on every participating rank, in the same group order, before destroying the group.
-    All backwards using these plans must have finished, and graphs referencing them must have
-    been destroyed. Device synchronization and the group barrier drain already submitted work;
-    they cannot make a future backward or graph replay safe. An empty cache is a no-op.
+    Call on every participating rank after completing backwards and destroying graphs. Unlike
+    reclamation, this also drops the current capacity. Empty caches perform no GPU work.
     """
-    keys = [key for key in _CUTEMOK_PLANS if ep_group is None or key[0] is ep_group]
-    groups = dict.fromkeys(key[0] for key in keys)
-    if not groups:
-        return
-    if any(group not in torch.distributed.distributed_c10d._world.pg_map for group in groups):
-        raise RuntimeError("Clear CuTe MoK plans before destroying their EP process group")
-    for device in dict.fromkeys(key[1] for key in keys):
-        torch.cuda.synchronize(device)
-    for group in groups:
-        torch.distributed.barrier(group=group)
-    for key in keys:
-        del _CUTEMOK_PLANS[key]
-    for group in groups:
+    groups = dict.fromkeys(key[0] for key in _CUTEMOK_PLANS)
+    groups.update(dict.fromkeys(_RETIRED_CUTEMOK_PLANS))
+    for group in sorted(groups, key=lambda group: group.group_name):
+        if ep_group is not None and group is not ep_group:
+            continue
+        keys = [key for key in _CUTEMOK_PLANS if key[0] is group]
+        entries = [_CUTEMOK_PLANS[key] for key in keys] + _RETIRED_CUTEMOK_PLANS.get(group, [])
+        users = _plan_users_on_all_ranks(group, entries)
+        if any(eager or graph for eager, graph in users):
+            raise RuntimeError("CuTe MoK plans still have pending backwards or live CUDA graphs")
+        for key in keys:
+            del _CUTEMOK_PLANS[key]
         _RETIRED_CUTEMOK_PLANS.pop(group, None)
 
 
@@ -244,7 +370,10 @@ class _MoKAutograd(torch.autograd.Function):
             )
         else:
             # The plan takes the workspace's role; the forward also builds the schedule.
-            workspace = _cutemok_plan(module, api, x)
+            entry = _cutemok_plan(module, api, x)
+            ctx.plan_use = _PlanUse(entry)
+            _retain_cutemok_capture(entry)
+            workspace = entry.plan
             output, schedule, forward_context = api.cutemok_forward(
                 x,
                 top_experts,
@@ -312,6 +441,7 @@ class _MoKAutograd(torch.autograd.Function):
                 **_backward_options(functional.backward),
             )
         else:
+            _retain_cutemok_capture(ctx.plan_use.entry)
             d_x, d_router_weights, *_ = api.cutemok_backward(
                 grad_output.contiguous(),
                 x,
@@ -349,6 +479,7 @@ class _MoKAutograd(torch.autograd.Function):
         ctx.schedule = None
         ctx.forward_context = None
         ctx.routed_weight_views = None
+        ctx.plan_use = None
         return (
             None,
             d_x,
