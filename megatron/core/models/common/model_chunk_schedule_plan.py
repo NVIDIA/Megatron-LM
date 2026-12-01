@@ -419,6 +419,15 @@ class TransformerLayerSchedulePlan:
             # in place rather than replacing it.
             self.layer_state.__dict__.clear()
 
+    def has_ep_comm(self) -> bool:
+        """Whether the layer has real EP communication (MoE dispatch and combine).
+
+        A dense layer has NoopScheduleNode placeholders, so it has no comm window to fill.
+        """
+        return not isinstance(self.moe_dispatch, NoopScheduleNode) and not isinstance(
+            self.moe_combine, NoopScheduleNode
+        )
+
     def get_low_precision_context(self):
         """Get the low-precision context for the transformer layer."""
         return self.layer.get_inner_quantization_context()
@@ -878,24 +887,51 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         overlapped_layers = min(f_num_layers, b_num_layers)
 
         # Unpaired layers (the chunks have different layer counts) have no partner to hide
-        # their EP communication behind. Optionally fill the first unpaired layer's comm
-        # window with the other microbatch's post-process (output layer + loss).
+        # their EP communication behind. Optionally fill the comm window of the first
+        # unpaired layer with real EP communication (a MoE layer, not a dense one) with the
+        # other microbatch's post-process (output layer + loss). If no unpaired layer has EP
+        # communication, the usual order is kept.
         # - defer_b_post: the backward chunk has the post-process and fewer layers; its
-        #   output-layer backward fills the first unpaired forward layer's dispatch window.
+        #   output-layer backward fills the dispatch window of forward layer fill_f_idx.
         # - early_f_post: the forward chunk has the post-process and fewer layers; its
-        #   output-layer forward fills the first unpaired backward layer's combine window.
-        defer_b_post = (
+        #   output-layer forward fills the combine-backward window of backward layer
+        #   fill_b_idx.
+        fill_f_idx = fill_b_idx = None
+        if (
             b_schedule_plan is not None
             and b_schedule_plan.unpaired_layer_post_process
             and b_schedule_plan.post_process is not None
             and f_num_layers > b_num_layers
-        )
-        early_f_post = (
+        ):
+            # The unpaired forward layers run first (see below), so the candidates are the
+            # first f_num_layers - b_num_layers forward layers.
+            fill_f_idx = next(
+                (
+                    i
+                    for i in range(f_num_layers - b_num_layers)
+                    if f_schedule_plan.get_layer(i).has_ep_comm()
+                ),
+                None,
+            )
+        if (
             f_schedule_plan is not None
             and f_schedule_plan.unpaired_layer_post_process
             and f_schedule_plan.post_process is not None
             and b_num_layers > f_num_layers
-        )
+        ):
+            # Backward layers run in reverse order; the unpaired ones are the layers with
+            # index < b_num_layers - f_num_layers, and the first one to run has the highest
+            # index.
+            fill_b_idx = next(
+                (
+                    i
+                    for i in reversed(range(b_num_layers - f_num_layers))
+                    if b_schedule_plan.get_layer(i).has_ep_comm()
+                ),
+                None,
+            )
+        defer_b_post = fill_f_idx is not None
+        early_f_post = fill_b_idx is not None
 
         if b_schedule_plan:
             b_schedule_plan.record_current_stream()
@@ -925,10 +961,11 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         if defer_b_post:
             # The backward layers need the post-process gradient, so the unpaired forward
             # layers run first and the remaining forward layers pair with all backward layers.
+            # pop() so that the box does not keep a gradient alive after it is consumed.
             b_grad_box = [b_grad]
 
             def b_post_process_backward():
-                b_grad_box[0] = b_schedule_plan.post_process.backward(b_grad_box[0])
+                b_grad_box.append(b_schedule_plan.post_process.backward(b_grad_box.pop()))
 
             f_start = f_num_layers - b_num_layers
             for i in range(f_start):
@@ -939,10 +976,12 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
                     f_layer,
                     None,
                     f_input=f_input,
-                    fill_comm_window=b_post_process_backward if i == 0 else None,
+                    fill_comm_window=b_post_process_backward if i == fill_f_idx else None,
                 )
                 nvtx_range_pop(nvtx_msg)
-            b_grad = b_grad_box[0]
+            # The post-process backward ran in layer fill_f_idx, before any layer backward.
+            assert len(b_grad_box) == 1
+            b_grad = b_grad_box.pop()
 
         # combined forward and backward pass for overlapped layers
         for i in range(overlapped_layers):
@@ -961,29 +1000,32 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
                 b_layer.release_state()
             nvtx_range_pop(nvtx_msg)
 
-        # With early_f_post the forward chunk is done here, and its post-process output
-        # lands in f_post_box.
-        f_post_box = [None]
+        # With early_f_post the forward chunk is done here; the box holds its output hidden
+        # state and then the post-process output.
+        f_post_box = []
         f_post_process_forward = None
         if early_f_post:
-            f_hidden = f_input
+            f_post_box.append(f_input)
 
             def f_post_process_forward():
-                f_post_box[0] = TransformerModelChunkSchedulePlan._post_process_forward(
-                    f_schedule_plan, f_hidden
+                f_post_box.append(
+                    TransformerModelChunkSchedulePlan._post_process_forward(
+                        f_schedule_plan, f_post_box.pop()
+                    )
                 )
 
         # backward pass for the remaining layers
         for i in range(overlapped_layers, b_num_layers):
             b_layer = b_schedule_plan.pop_layer()
-            nvtx_msg = f"layer_{b_schedule_plan.num_layers()}b"
+            b_idx = b_schedule_plan.num_layers()
+            nvtx_msg = f"layer_{b_idx}b"
             nvtx_range_push(nvtx_msg)
             _, b_grad = TransformerLayerSchedulePlan.run(
                 None,
                 b_layer,
                 b_grad=b_grad,
                 is_last_layer_in_bwd=(i == b_num_layers - 1),
-                fill_comm_window=f_post_process_forward if i == overlapped_layers else None,
+                fill_comm_window=f_post_process_forward if b_idx == fill_b_idx else None,
             )
             if i < b_num_layers - 1:
                 b_layer.release_state()
@@ -1019,7 +1061,9 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
 
         # post process forward
         if early_f_post:
-            f_input = f_post_box[0]
+            # The post-process forward ran in backward layer fill_b_idx.
+            assert len(f_post_box) == 1
+            f_input = f_post_box.pop()
         elif f_schedule_plan is not None and f_schedule_plan.post_process is not None:
             f_input = TransformerModelChunkSchedulePlan._post_process_forward(
                 f_schedule_plan, f_input

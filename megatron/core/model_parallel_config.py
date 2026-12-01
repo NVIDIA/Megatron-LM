@@ -462,11 +462,14 @@ class ModelParallelConfig:
     When the forward and backward model chunks of a 1F1B step have different layer counts, the
     extra layers run without a partner and their dispatch/combine is exposed. With this flag:
     - if the backward chunk has the post-process and fewer layers, its output-layer backward
-      runs in the dispatch window of the first unpaired forward layer, and the unpaired forward
-      layers run before the paired ones;
+      runs in the dispatch window of the first unpaired forward layer with EP communication
+      (a MoE layer), and the unpaired forward layers run before the paired ones;
     - if the forward chunk has the post-process and fewer layers, its output-layer forward runs
-      in the combine-backward window of the first unpaired backward layer.
+      in the combine-backward window of the first unpaired backward layer with EP communication.
+    If no unpaired layer has EP communication (all are dense), the usual order is kept.
     Only the execution order changes; the computed values are the same.
+    Not supported with cuda_graph_impl="transformer_engine" (TE partial CUDA graphs), whose
+    capture order follows the usual layer order.
     """
 
     ###################
