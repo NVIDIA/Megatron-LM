@@ -327,7 +327,9 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         # YaRN scales q and k by the concentration factor, so the attention logits by its square.
         # TE's fused RoPE takes no scale: with RoPE fusion, the square goes into the softmax scale.
         # That is exact only if RoPE covers the whole head and both q and k; forward() handles the
-        # rest. Declared no-RoPE layers and cross-attention keep the plain scale.
+        # rest. Declared no-RoPE layers and cross-attention keep the plain scale, and so does TE
+        # before 1.12: TEDotProductAttention drops softmax_scale before 1.10, and the fused THD
+        # RoPE has no context parallelism before 1.12.
         self._rope_mscale = self._yarn_concentration_factor
         self._yarn_factor_in_softmax_scale = bool(
             config.apply_rope_fusion
@@ -335,6 +337,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             and not config.multi_latent_attention
             and attention_type == "self"
             and not (config.no_rope_freq and config.no_rope_freq[layer_number - 1])
+            and is_te_min_version("1.12.0")
         )
         if self._yarn_factor_in_softmax_scale:
             base_scale = config.softmax_scale

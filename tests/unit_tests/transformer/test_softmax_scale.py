@@ -17,11 +17,13 @@ installed and stay small-scale.
 """
 
 import contextlib
+import dataclasses
 import math
 from unittest.mock import patch
 
 import pytest
 import torch
+from packaging.version import Version as PkgVersion
 
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelLinear,
@@ -49,6 +51,7 @@ from megatron.core.transformer.transformer_config import MLATransformerConfig, T
 from tests.unit_tests.test_utilities import Utils, nan_filled_uninitialized_memory
 
 _ATTN_MODULE = 'megatron.core.transformer.attention'
+_TE_MODULE = "megatron.core.extensions.transformer_engine"
 
 
 def _get_mla_submodules():
@@ -526,6 +529,47 @@ def _make_yarn_cross_attention(apply_rope_fusion):
     return attn.cuda()
 
 
+def _te_version_check(installed):
+    """Stand-in for is_te_min_version, as if TE `installed` were installed."""
+
+    def is_te_min_version(version, check_equality=True):
+        if check_equality:
+            return PkgVersion(installed) >= PkgVersion(version)
+        return PkgVersion(installed) > PkgVersion(version)
+
+    return is_te_min_version
+
+
+def _make_yarn_self_attention_with_te(te_version):
+    """YaRN self-attention with RoPE fusion, where the layer and TEDotProductAttention see TE
+    `te_version`. The other TE modules see the installed TE."""
+    older_te = _te_version_check(te_version)
+    submodules = get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules
+    build_core_attention = submodules.core_attention
+
+    def core_attention(*args, **kwargs):
+        with patch(f"{_TE_MODULE}.is_te_min_version", older_te):
+            return build_core_attention(*args, **kwargs)
+
+    submodules = dataclasses.replace(submodules, core_attention=core_attention)
+    with patch(f"{_ATTN_MODULE}.is_te_min_version", older_te):
+        attn = SelfAttention(
+            _yarn_config(True), submodules, layer_number=1, attn_mask_type=AttnMaskType.causal
+        )
+    return attn.cuda()
+
+
+class _FakeCPGroup:
+    def __init__(self, size, rank):
+        self._size, self._rank = size, rank
+
+    def size(self):
+        return self._size
+
+    def rank(self):
+        return self._rank
+
+
 def _assert_matches(got_all, ref_all, tol=1e-3):
     (out, dx, dw), (ref_out, ref_dx, ref_dw) = got_all, ref_all
     assert dw.keys() == ref_dw.keys()
@@ -759,3 +803,61 @@ class TestYarnRopeFusionSoftmaxScale(_GpuTestFixtureBase):
         assert torch.equal(dx[8:], torch.zeros_like(dx[8:]))
         # The paths round q and k differently in BF16. A leaked NaN fails at any bound.
         _assert_matches(got, ref, tol=5e-2)
+
+    @pytest.mark.parametrize("te_version", ["1.9.0", "1.11.0"])
+    def test_older_te_keeps_factor_in_rope(self, te_version):
+        """With TE before 1.12, the factor stays in the unfused RoPE, so outputs and grads (fp32)
+        match the path without RoPE fusion. Before TE 1.10, TEDotProductAttention drops
+        softmax_scale, so a factor folded into it would be lost."""
+        unfused = _make_yarn_self_attention(False)
+        fused = _make_yarn_self_attention_with_te(te_version)
+        assert not fused._yarn_factor_in_softmax_scale
+        assert fused._rope_mscale == pytest.approx(self.FACTOR)
+        assert not hasattr(fused, "softmax_scale")
+        fused.load_state_dict(unfused.state_dict())
+        seq_len, batch, head_dim = 32, 2, unfused.config.kv_channels
+        x = torch.randn(seq_len, batch, unfused.config.hidden_size, device="cuda")
+        freqs = torch.rand(seq_len, 1, 1, head_dim, device="cuda") * 8
+
+        ref = _run(unfused, x, rotary_pos_emb=freqs)
+        with patch.object(
+            rope_utils, "fused_apply_rotary_pos_emb", wraps=rope_utils.fused_apply_rotary_pos_emb
+        ) as fused_rope:
+            got = _run(fused, x, rotary_pos_emb=freqs)
+        assert fused_rope.call_count == 0
+        _assert_matches(got, ref)
+
+    def test_older_te_packed_cp_keeps_unfused_rope(self):
+        """Before TE 1.12, the fused THD RoPE has no context parallelism, and Megatron asserts on
+        it. With such TE, a packed input split over two CP ranks gets the unfused RoPE, with the
+        factor, as without RoPE fusion."""
+        unfused = _make_yarn_self_attention(False)
+        fused = _make_yarn_self_attention_with_te("1.11.0")
+        head_dim = unfused.config.kv_channels
+        # Sequences of 8 and 16 tokens. This CP rank holds half of each.
+        cu_seqlens = torch.tensor([0, 8, 24], device="cuda", dtype=torch.int32)
+        t = torch.randn(12, 4, head_dim, device="cuda")
+        freqs = torch.rand(16, 1, 1, head_dim, device="cuda") * 8
+
+        def rope(attn):
+            return rope_utils.apply_rotary_pos_emb(
+                t,
+                freqs,
+                config=attn.config,
+                cu_seqlens=cu_seqlens,
+                mscale=attn._rope_mscale,
+                cp_group=_FakeCPGroup(size=2, rank=1),
+                max_seqlen=16,
+            )
+
+        with (
+            patch(f"{_TE_MODULE}.is_te_min_version", _te_version_check("1.11.0")),
+            patch.object(
+                rope_utils,
+                "fused_apply_rotary_pos_emb_thd",
+                wraps=rope_utils.fused_apply_rotary_pos_emb_thd,
+            ) as fused_thd,
+        ):
+            got = rope(fused)
+        assert fused_thd.call_count == 0
+        torch.testing.assert_close(got, rope(unfused), rtol=0, atol=0)
