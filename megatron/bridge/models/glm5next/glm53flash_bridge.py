@@ -141,6 +141,38 @@ def _glm5next_hybrid_layout(hf_config) -> tuple[str, list[int]]:
     return "".join(pattern_chars), moe_layer_freq
 
 
+def _glm5next_router_score_function(text_config) -> str:
+    """Return the router score function, which is a sigmoid in Transformers' GLM-5.3-Flash router.
+
+    The router applies a sigmoid unconditionally. Native configs have no ``scoring_func``; the
+    released checkpoints' configs declare ``"sigmoid"``.
+    """
+    scoring_func = getattr(text_config, "scoring_func", "sigmoid")
+    if scoring_func != "sigmoid":
+        raise ValueError(
+            "Transformers' GLM-5.3-Flash router scores experts with a sigmoid; "
+            f"got scoring_func={scoring_func!r}."
+        )
+    return "sigmoid"
+
+
+def _glm5next_kda_lower_bound(text_config) -> float:
+    """Return the KDA forget-gate lower bound.
+
+    Transformers stores the KDA geometry in ``linear_num_heads``, ``linear_head_dim``,
+    ``linear_conv_kernel_dim`` and ``linear_lower_bound``, and reads the ``linear_attn_config``
+    dictionary of the released checkpoints into those fields. A ``linear_lower_bound`` of None
+    selects an unbounded softplus gate, which this conversion does not map.
+    """
+    lower_bound = text_config.linear_lower_bound
+    if lower_bound is None:
+        raise ValueError(
+            "GLM-5.3-Flash conversion supports the bounded KDA forget gate only; "
+            "text_config.linear_lower_bound is None."
+        )
+    return float(lower_bound)
+
+
 # ---------------------------------------------------------------------------
 # Packed-layout helpers
 # ---------------------------------------------------------------------------
@@ -703,7 +735,6 @@ class GLM53FlashBridge(MegatronModelBridge):
         config_kwargs.pop("_mla_rope_params", None)
 
         main_pattern, moe_layer_freq = _glm5next_hybrid_layout(hf_config)
-        lin = text_config.linear_attn_config
         num_mtp = int(getattr(text_config, "num_nextn_predict_layers", 0) or 0)
         vision_config = getattr(hf_config, "vision_config", None)
 
@@ -728,7 +759,7 @@ class GLM53FlashBridge(MegatronModelBridge):
             moe_flex_dispatcher_num_sms=16,
             moe_router_load_balancing_type="seq_aux_loss",
             moe_shared_expert_overlap=False,
-            moe_router_score_function=text_config.scoring_func,  # "sigmoid"
+            moe_router_score_function=_glm5next_router_score_function(text_config),
             moe_router_enable_expert_bias=True,
             moe_router_dtype="fp32",
             moe_permute_fusion=True,
@@ -795,14 +826,14 @@ class GLM53FlashBridge(MegatronModelBridge):
             kda_disable_fp8=True,
             kda_two_stage_gates=True,
             kda_safe_gate=True,
-            kda_lower_bound=float(lin.get("gate_lower_bound", -5.0)),
+            kda_lower_bound=_glm5next_kda_lower_bound(text_config),  # -5.0
             gdn_pre_gated_delta_rule_fusion=False,
             gdn_conv_pad_alignment=None,
-            linear_num_key_heads=int(lin["num_heads"]),  # 64
-            linear_num_value_heads=int(lin["num_heads"]),  # 64
-            linear_key_head_dim=int(lin["head_dim"]),  # 128
-            linear_value_head_dim=int(lin["head_dim"]),  # 128
-            linear_conv_kernel_dim=int(lin["short_conv_kernel_size"]),  # 4
+            linear_num_key_heads=text_config.linear_num_heads,  # 64
+            linear_num_value_heads=text_config.linear_num_heads,  # 64
+            linear_key_head_dim=text_config.linear_head_dim,  # 128
+            linear_value_head_dim=text_config.linear_head_dim,  # 128
+            linear_conv_kernel_dim=text_config.linear_conv_kernel_dim,  # 4
             # ---- mHC (multi-stream hyper-connections) ----
             enable_mhc_connections=True,
             mhc_num_residual_streams=int(getattr(text_config, "hc_mult", 4)),

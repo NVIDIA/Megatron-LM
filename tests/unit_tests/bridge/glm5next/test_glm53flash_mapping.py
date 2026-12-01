@@ -128,6 +128,63 @@ def test_glm5next_config_precision_contract(gate_lower_bound, kda_disable_fp8):
     assert kda_config.kda_lower_bound == gate_lower_bound
 
 
+@pytest.mark.parametrize(
+    "text_config",
+    [
+        {
+            "linear_num_heads": 8,
+            "linear_head_dim": 32,
+            "linear_conv_kernel_dim": 3,
+            "linear_lower_bound": -2.0,
+        },
+        {
+            "scoring_func": "sigmoid",
+            "linear_attn_config": {
+                "num_heads": 8,
+                "head_dim": 32,
+                "short_conv_kernel_size": 3,
+                "gate_lower_bound": -2.0,
+            },
+        },
+    ],
+    ids=["native", "released"],
+)
+def test_native_and_released_configs_convert_to_the_same_kda_geometry(text_config):
+    """A native config has only the linear_* fields; the released form's dictionary converts the same."""
+    config_module = pytest.importorskip("transformers.models.glm5_next.configuration_glm5_next")
+    config = config_module.Glm5NextConfig(text_config=text_config)
+    released_form = "linear_attn_config" in text_config
+    assert hasattr(config.text_config, "linear_attn_config") is released_form
+    assert hasattr(config.text_config, "scoring_func") is released_form
+
+    model_config = GLM53FlashBridge().hf_config_to_model_config(config)
+    assert model_config.moe_router_score_function == "sigmoid"
+    model_config.finalize()
+
+    kda_config = create_layer_config(model_config.transformer, "K")
+    assert (kda_config.linear_num_key_heads, kda_config.linear_num_value_heads) == (8, 8)
+    assert (kda_config.linear_key_head_dim, kda_config.linear_value_head_dim) == (32, 32)
+    assert kda_config.linear_conv_kernel_dim == 3
+    assert kda_config.kda_safe_gate
+    assert kda_config.kda_lower_bound == -2.0
+
+
+@pytest.mark.parametrize(
+    ("text_config", "match"),
+    [
+        ({"scoring_func": "softmax"}, "sigmoid"),
+        ({"linear_lower_bound": None}, "bounded KDA forget gate"),
+    ],
+    ids=["softmax_router", "unbounded_kda_gate"],
+)
+def test_conversion_rejects_configs_transformers_computes_differently(text_config, match):
+    """Transformers' router always applies a sigmoid, and a None lower bound selects a softplus gate."""
+    config_module = pytest.importorskip("transformers.models.glm5_next.configuration_glm5_next")
+    config = config_module.Glm5NextConfig(text_config=text_config)
+    with pytest.raises(ValueError, match=match):
+        GLM53FlashBridge().hf_config_to_model_config(config)
+
+
 @pytest.mark.parametrize("index", [0, 1, 2])
 def test_hc_alpha_import_export_and_wildcard_resolution(index):
     attr = ("alpha_pre", "alpha_post", "alpha_res")[index]
