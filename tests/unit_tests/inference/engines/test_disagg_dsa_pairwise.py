@@ -4,7 +4,8 @@
 
 Even ranks prefill and hand off; odd ranks import the KV and DSA index-key pages and decode. The
 imported caches must equal the prefill's bytes. A second request shares the first two blocks, so
-the decode takes them from its prefix cache and imports only the suffix.
+the decode takes them from its prefix cache and imports only the suffix. A third fits in part of
+one block and is shorter than the top-k.
 
 Sparse decode attention sums the selected keys in the order the top-k kernel returns them, which
 varies between runs, so aggregated serving is itself not bit-reproducible. Only the FlashInfer
@@ -55,6 +56,8 @@ VOCAB_SIZE, BLOCK, TOPK, GENERATE = 1024, 256, 512, 8
 # Longer than the top-k, ending in a partial block; the second prompt shares two full blocks.
 FIRST, SECOND = 600, 700
 SHARED = 2 * BLOCK
+# Part of one block, shorter than the top-k.
+SHORT = 37
 # Largest log-prob difference allowed outside batch-invariant mode. Aggregated serving differs
 # from itself (repeat run, other GPU) by up to ~4.4e-3 (BF16, Triton and FlashInfer); the budget
 # is ~5x that.
@@ -269,7 +272,8 @@ def test_disaggregated_dsa_matches_aggregated(
             first[:SHARED]
             + torch.randint(VOCAB_SIZE, (SECOND - SHARED,), generator=generator).tolist()
         )
-        prompts = {101: first, 103: second}
+        short = torch.randint(VOCAB_SIZE, (SHORT,), generator=generator).tolist()
+        prompts = {101: first, 103: second, 105: short}
         budget = LOGPROB_BUDGET[index_key_dtype]
         label = f"{dsa_backend}/{index_key_dtype}/batch_invariant={batch_invariant}"
 
