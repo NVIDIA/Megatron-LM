@@ -11,16 +11,19 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.optimizer import (
     Adam,
     OptimizerConfig,
     _get_param_groups,
+    get_megatron_optimizer,
     get_standard_config_overrides,
 )
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.core.transformer import TransformerConfig
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
 from megatron.training.utils.common_utils import _get_param_data
 from tests.unit_tests.determinism.kernels.harness import (
@@ -199,6 +202,98 @@ def test_fused_adam_step_replays(monkeypatch, rmsnorm_weight_decay_mult):
         assert len(got) == len(ref)
         for j, (a, b) in enumerate(zip(ref, got)):
             assert bytes_equal(a, b), f"Adam tensor {j} differs on replay {i}"
+
+
+class _MixedPrecisionLinear(torch.nn.Linear):
+    """BF16 weight (remainder-capable) with an FP32 bias (full master)."""
+
+    def forward(self, inputs):
+        return torch.nn.functional.linear(inputs, self.weight).float() + self.bias
+
+
+@pytest.mark.parametrize("initialized", [False, True], ids=["fresh_state", "stepped_state"])
+@pytest.mark.parametrize("store_remainders", [False, True], ids=["full_masters", "remainders"])
+def test_precision_aware_master_reload_replays(monkeypatch, store_remainders, initialized):
+    """Replay ``FusedAdam.update_param`` reloads of FP32 checkpoints not exactly BF16-representable.
+
+    Each replay builds a fresh optimizer (so Adam state is reset), reloads the same FP32 values
+    through ``DistributedOptimizer.reload_model_params`` and compares model weights, masters
+    (full FP32 or BF16 remainders) and Adam moments byte for byte.
+    """
+    te = pytest.importorskip("transformer_engine.pytorch")
+    if not hasattr(te.optimizers.FusedAdam, "update_param"):
+        pytest.skip("Requires the companion TE FusedAdam.update_param change")
+    Utils.initialize_model_parallel()
+    try:
+        calls = []
+        real_update_param = te.optimizers.FusedAdam.update_param
+
+        def counting_update_param(self, *args, **kwargs):
+            calls.append(1)
+            return real_update_param(self, *args, **kwargs)
+
+        monkeypatch.setattr(te.optimizers.FusedAdam, "update_param", counting_update_param)
+
+        def run():
+            seeded()
+            module = _MixedPrecisionLinear(256, 256, dtype=torch.bfloat16, device="cuda")
+            module.bias.data = module.bias.float()
+            model = DistributedDataParallel(
+                TransformerConfig(num_attention_heads=1, num_layers=1),
+                DistributedDataParallelConfig(use_distributed_optimizer=True),
+                module,
+            )
+            optimizer = get_megatron_optimizer(
+                OptimizerConfig(
+                    optimizer="adam",
+                    lr=0.01,
+                    bf16=True,
+                    use_distributed_optimizer=True,
+                    use_precision_aware_optimizer=True,
+                    store_param_remainders=store_remainders,
+                ),
+                [model],
+            )
+            if initialized:
+                optimizer.zero_grad()
+                model.zero_grad_buffer()
+                inputs = torch.randn(16, 256, dtype=torch.bfloat16, device="cuda")
+                model(inputs).square().mean().backward()
+                model.finish_grad_sync()
+                assert optimizer.step()[0]
+            checkpoint = {
+                name: torch.randn(param.shape, dtype=torch.float32, device="cuda")
+                for name, param in model.module.named_parameters()
+            }
+            model.module.load_state_dict(checkpoint)
+            calls.clear()
+            with RacingStreams():
+                optimizer.reload_model_params({"model": checkpoint})
+            torch.cuda.synchronize()
+            assert calls, "reload did not reach FusedAdam.update_param"
+            (distributed,) = optimizer.chained_optimizers
+            adam = distributed.optimizer
+            out = [param.detach().clone() for param in model.module.parameters()]
+            masters = []
+            for group in adam.param_groups:
+                for param in group["params"]:
+                    state = adam.state.get(param)
+                    if not state:
+                        continue
+                    masters.append(state["master_param"])
+                    out += [state[k].clone() for k in sorted(state) if torch.is_tensor(state[k])]
+            expected_dtype = torch.int16 if store_remainders else torch.float32
+            assert any(m.dtype == expected_dtype for m in masters)
+            return out
+
+        reference = run()
+        for replay in range(1, 4):
+            candidate = run()
+            assert len(reference) == len(candidate)
+            for index, (left, right) in enumerate(zip(reference, candidate)):
+                assert bytes_equal(left, right), f"Reload tensor {index} differs on replay {replay}"
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("gradient_dtype", [torch.float32, torch.bfloat16])
