@@ -427,6 +427,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="te-wrapper",
         exempt_reason="Public stub of the internal Kitchen library; no kernels in this repository.",
     ),
+    KernelEntry(
+        name="gemma4_te_attention",
+        sources=("megatron/bridge/models/gemma/modeling_gemma4.py",),
+        tests=(K + "test_gemma4_attention.py",),
+        kind="te-wrapper",
+        notes="Gemma 4's TE core attention gives a text model's sliding layers TE's left window "
+        "with causal attention, and a vision model's sliding layers an arbitrary mask that opens "
+        "image blocks with the window composed in; both replay forward and backward per backend. "
+        "Global layers use plain TE causal attention, covered by transformer_engine_wrappers.",
+    ),
     # ---------------------------------------------------------------- MoE
     KernelEntry(
         name="virtual_expert_planner",
