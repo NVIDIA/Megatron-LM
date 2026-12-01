@@ -53,12 +53,15 @@ def shell_environment(tmp_path: Path) -> dict[str, str]:
         pytest.skip("Workflow shell validation requires jq")
     binaries = tmp_path / "bin"
     binaries.mkdir()
-    # CI provides yq. Parse YAML locally and execute the workflow query with jq.
+    # CI provides yq. Parse YAML locally and execute the workflow query with jq. The two differ
+    # on object construction: given an empty stream, yq still emits an object of the constant
+    # fields, so workflows build objects in jq, which this stand-in runs faithfully.
     yq = binaries / "yq"
     yq.write_text(
         f"#!{sys.executable}\n"
         "import json, subprocess, sys, yaml\n"
         "assert sys.argv[1:3] == ['-o', 'json']\n"
+        "assert '{' not in sys.argv[3], 'build objects in jq, not yq'\n"
         "with open(sys.argv[4]) if len(sys.argv) == 5 else sys.stdin as stream:\n"
         "    recipe = yaml.safe_load(stream)\n"
         "subprocess.run(['jq', sys.argv[3]], input=json.dumps(recipe), text=True, check=True)\n"
