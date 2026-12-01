@@ -1183,7 +1183,6 @@ class TestResidualStreamRecomputeIntegration:
         # Use real WR layers with the numerical mixer, without CP doubles or tensor observers.
         num_layers, hidden_size = 8, 256
         seq_len, batch_size = 2048, 2
-        device = torch.cuda.current_device()
 
         def build_model_and_input(recompute):
             config = _wide_recompute_config(num_layers=num_layers, hidden_size=hidden_size)
@@ -1203,7 +1202,7 @@ class TestResidualStreamRecomputeIntegration:
                 pg_collection=_process_groups(),
             ).cuda()
             hidden_states = torch.randn(
-                seq_len, batch_size, hidden_size, device=device, requires_grad=True
+                seq_len, batch_size, hidden_size, device="cuda", requires_grad=True
             )
             return model, hidden_states
 
