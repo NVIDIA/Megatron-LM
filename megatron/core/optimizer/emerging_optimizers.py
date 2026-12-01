@@ -25,7 +25,7 @@ from megatron.core.utils import (
     log_single_rank,
 )
 
-from .optimizer_config import ParamKey, ParamPredicate
+from .optimizer_config import OptimizerConfig, ParamKey, ParamPredicate
 
 try:
     from emerging_optimizers import registry
@@ -34,11 +34,15 @@ try:
         OrthogonalizedOptimizer,
         get_muon_scale_factor,
     )
+    from emerging_optimizers.orthogonalized_optimizers.muon import Muon
     from emerging_optimizers.orthogonalized_optimizers.muon_utils import NSCoeffT, newton_schulz_tp
 
     # It is necessary to import optimizers for the registry to work.
+    # isort: split
+    from emerging_optimizers.legacy_soap import SOAP  # pylint: disable=unused-import
     from emerging_optimizers.scalar_optimizers import Lion  # pylint: disable=unused-import
-    from emerging_optimizers.soap import SOAP  # pylint: disable=unused-import
+
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.muon import FsdpMuon
 
     HAVE_EMERGING_OPTIMIZERS = True
 except ImportError:
@@ -137,6 +141,15 @@ def _create_emerging_optimizer(config, param_groups, eopt_name, model_chunks, pg
     )
     optimizer = optimizer_cls(param_groups, **eopt_kwargs)
     return optimizer, entry.init_state_fn
+
+
+def _create_fsdp_emerging_optimizer(
+    config: OptimizerConfig, param_groups: list[dict[str, Any]]
+) -> torch.optim.Optimizer:
+    """Build FsdpMuon."""
+    kwargs = _kwargs_from_config(Muon, "muon", config)
+    kwargs["weight_decay_method"] = "decoupled" if config.decoupled_weight_decay else "l2"
+    return FsdpMuon(param_groups, **kwargs)
 
 
 # ===========================================================================
@@ -813,8 +826,11 @@ def _default_adam_based_eopt_config_to_kwargs(
     eopt_name, config, model_chunks, pg_collection
 ) -> Dict[str, Any]:
     """Convert OptimizerConfig to default emerging optimizer constructor kwargs."""
-    kwargs = _kwargs_from_config(registry.get_optimizer_cls(eopt_name), eopt_name, config)
-    kwargs["betas"] = (config.adam_beta1, config.adam_beta2)
+    optimizer_cls = registry.get_optimizer_cls(eopt_name)
+    kwargs = _kwargs_from_config(optimizer_cls, eopt_name, config)
+    sig = inspect.signature(optimizer_cls.__init__)
+    if "betas" in sig.parameters:
+        kwargs["betas"] = (config.adam_beta1, config.adam_beta2)
     return kwargs
 
 
