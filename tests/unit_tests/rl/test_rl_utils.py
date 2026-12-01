@@ -584,6 +584,15 @@ class TestRLUtils:
             rollout, rollout.trajectory[-1], seq_len=16, eod=99
         )
 
+    @pytest.mark.parametrize("last_token, ok", [(2, True), (7, False)])
+    def test_compute_group_stats_single_turn_end_tokens(self, last_token, ok):
+        """A single-turn rollout may end in any end token the model declares, and in no other."""
+        tokenizer = MockTokenizer()
+        tokenizer.eod, tokenizer.generation_config = 11, {"eos_token_id": [2, 11]}
+        rollout = make_token_rollout([[1, 5, last_token]], [[0.1, 0.2]], [[False, True, True]])
+        with nullcontext() if ok else pytest.raises(AssertionError, match="must end in eod"):
+            rl_utils.compute_group_stats([[rollout]], tokenizer, 8, _ledger_for(rollout))
+
     def test_rl_granularity_defaults(self):
         args = self.create_test_args(perform_rl_step=True, grpo_prompts_per_step=8)
         cfg = _default_config_from_args(RLConfig, args)
@@ -842,7 +851,14 @@ class TestRLUtils:
         )
         monkeypatch.setattr(rl_utils, "set_decode_expert_padding", MagicMock())
         monkeypatch.setattr(rl_utils.dist, "get_rank", lambda: 0)
-        return interface, loop
+        cached = []
+
+        def allocate(*_args, **_kwargs):
+            if cached:
+                raise MemoryError(f"training cache is still reserved: {cached}")
+
+        monkeypatch.setattr(rl_utils.torch.cuda, "empty_cache", cached.clear)
+        return interface, SimpleNamespace(cached=cached, allocate=allocate)
 
     def _make_toggle_cuda_graphs_mock(self):
         def _toggle(lang_module, set_to):
@@ -956,6 +972,70 @@ class TestRLUtils:
         elif has_optimizer:
             optimizer.prepare_model_params_for_param_sync.assert_not_called()
 
+    def test_megatron_rl_inference_mode_releases_training_cache(self, monkeypatch):
+        """Optimizer and gradient-buffer offload leave their bytes in the training cache, which is
+        released before the engine's resume allocates."""
+        args = SimpleNamespace(
+            num_experts=None,
+            cuda_graph_impl="none",
+            cuda_graph_modules=[],
+            inference_cuda_graph_scope=InferenceCudaGraphScope.none,
+        )
+        interface, allocator = self._patch_rl_inference_mode_deps(
+            monkeypatch, args, RLConfig(rl_training_cuda_graphs=False)
+        )
+        interface.resume.side_effect = allocator.allocate
+        config = SimpleNamespace()
+        model = [MagicMock(config=config, module=DummyLangModule(config))]
+        model[0].offload_grad_buffers.side_effect = lambda: allocator.cached.append("gradients")
+        optimizer = MagicMock()
+        optimizer.offload_to_cpu.side_effect = lambda: allocator.cached.append("optimizer")
+
+        with rl_utils.megatron_rl_inference_mode(model, optimizer, "none", True):
+            interface.resume.assert_called_once_with()
+        assert model[0].offload_grad_buffers.called and optimizer.offload_to_cpu.called
+
+    @pytest.mark.parametrize(
+        "offload, uvm_level, paused, to_cpu, calls, released",
+        [
+            pytest.param(True, 0, True, False, ["resume"], True, id="saver-resume"),
+            pytest.param(True, 1, False, False, ["advise", "prefetch"], True, id="uvm-prefetch"),
+            pytest.param(False, 0, True, False, [], False, id="offload-disabled"),
+            pytest.param(True, 0, False, True, ["pause"], False, id="cpu-offload"),
+            pytest.param(True, 0, False, False, [], False, id="saver-already-active"),
+        ],
+    )
+    def test_prefetch_inference_model_weights_releases_training_cache(
+        self, monkeypatch, offload, uvm_level, paused, to_cpu, calls, released
+    ):
+        """Bringing offloaded inference-model weights back to the device allocates, so the training
+        cache is released first; every other path leaves the cache alone."""
+        prefetch_weights = rl_utils._maybe_prefetch_separate_inference_model_weights  # mocked below
+        rl_config = RLConfig(
+            rl_offload_inference_model_weights=offload,
+            rl_inference_model_unified_memory_level=uvm_level,
+        )
+        _, allocator = self._patch_rl_inference_mode_deps(monkeypatch, None, rl_config)
+        driver = MagicMock()
+        driver.resume.side_effect = allocator.allocate
+        driver.prefetch.side_effect = lambda *args, **kwargs: allocator.allocate() or 0
+        monkeypatch.setattr(rl_utils, "HAVE_TORCH_MEMORY_SAVER", True)
+        monkeypatch.setattr(rl_utils, "torch_memory_saver", driver, raising=False)
+        monkeypatch.setattr(rl_utils, "_INFERENCE_MODEL_IS_PAUSED", paused)
+        monkeypatch.setattr(rl_utils, "device_memory_summary", lambda: "")
+        monkeypatch.setattr(
+            rl_utils, "advise_managed_module_parameters_preferred_location", driver.advise
+        )
+        monkeypatch.setattr(rl_utils, "prefetch_managed_module_parameters", driver.prefetch)
+        monkeypatch.setattr(rl_utils.torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(rl_utils.torch.cuda, "synchronize", lambda: None)
+        allocator.cached.append("training")
+
+        prefetch_weights(object(), to_cpu=to_cpu)
+
+        assert [name for name, _, _ in driver.mock_calls] == calls
+        assert bool(allocator.cached) is not released
+
     @pytest.mark.parametrize("do_train", [True, False], ids=["training", "eval_only"])
     def test_evaluate_and_print_results_rl_wandb_step_handling(self, monkeypatch, do_train):
         """Only eval-only runs (--skip-train never enters the loop, so do_train=False) take the
@@ -975,7 +1055,14 @@ class TestRLUtils:
 
         monkeypatch.setattr(rl_utils, "get_args", lambda: args)
         monkeypatch.setattr(rl_utils, "get_train_state", lambda: train_state)
-        monkeypatch.setattr(rl_utils, "get_run_config", lambda: SimpleNamespace(rl=rl_config))
+        monkeypatch.setattr(
+            rl_utils,
+            "get_run_config",
+            lambda: SimpleNamespace(
+                rl=rl_config,
+                model=SimpleNamespace(transformer=SimpleNamespace(max_seq_length_per_sample=SEQ)),
+            ),
+        )
         monkeypatch.setattr(
             rl_utils, "megatron_rl_inference_mode", lambda *_a, **_k: nullcontext(MagicMock())
         )
@@ -2326,7 +2413,6 @@ class TestRLUtils:
                 trajs_batch_size=micro_batch_size,
                 seq_length=sequence_length,
                 logprobs_batch_size=micro_batch_size,
-                decoder_seq_length=sequence_length,
                 dtype=torch.bfloat16,
                 pp_group=gpt_model.pg_collection.pp,
                 is_correction=False,

@@ -87,8 +87,8 @@ def initialize_megatron(
     `training` enables training rerun, checkpoint workers, autoresume and dataset
     compilation in addition to the shared distributed execution and RNG setup.
     `build_tokenizer` is False for workloads that provide their own tokenization.
-    Returns a function to finalize distributed env initialization
-    (optionally, only when cfg.dist.lazy_mpu_init == True)
+    Returns the initialized ProcessGroupCollection, or a callback returning it for lazy
+    initialization. Returns None when model-parallel setup is skipped or unavailable.
     """
     if not allow_no_cuda:
         # Make sure cuda is available.
@@ -163,7 +163,7 @@ def initialize_megatron(
         cfg = get_run_config()
         args = get_args()
         # Pytorch distributed.
-        _initialize_distributed(
+        pg_collection = _initialize_distributed(
             get_embedding_ranks,
             get_position_embedding_ranks,
             store,
@@ -173,6 +173,11 @@ def initialize_megatron(
                 cfg.ddp.num_distributed_optimizer_instances
                 if isinstance(cfg, PretrainConfigContainer)
                 else 1
+            ),
+            expert_num_distributed_optimizer_instances=(
+                cfg.ddp.expert_num_distributed_optimizer_instances
+                if isinstance(cfg, PretrainConfigContainer)
+                else None
             ),
         )
 
@@ -210,6 +215,7 @@ def initialize_megatron(
             from megatron.core.transformer.moe.router import MoEAuxLossAutoScaler
 
             MoEAuxLossAutoScaler.set_loss_scale(torch.ones(1, device=torch.cuda.current_device()))
+        return pg_collection
 
     if skip_mpu_initialization:
         return None
@@ -227,7 +233,7 @@ def initialize_megatron(
         return finish_mpu_init
     else:
         # Megatron's MPU is the master. Complete initialization right away.
-        finish_mpu_init()
+        pg_collection = finish_mpu_init()
 
         # Autoresume.
         if training:
@@ -244,22 +250,14 @@ def initialize_megatron(
                 tp_comm_overlap_cfg = args.tp_comm_overlap_cfg
             else:
                 tp_comm_overlap_cfg = cfg.model.tp_comm_overlap_cfg
-            # Model seq_length is position capacity, not the actual batch length.
-            # VLM overlap uses the padded text+image decoder length.
-            sequence_length = (
-                args.decoder_seq_length
-                if getattr(args, "decoder_tp_comm_overlap", False)
-                else args.seq_length
-            )
             _initialize_tp_communicators(
                 transformer_config,
-                sequence_length=sequence_length,
+                sequence_length=cfg.model.transformer.max_seq_length_per_sample,
                 micro_batch_size=cfg.train.micro_batch_size,
                 tp_comm_overlap_cfg=tp_comm_overlap_cfg,
             )
 
-        # No continuation function
-        return None
+        return pg_collection
 
 
 def _compile_dependencies():
@@ -363,7 +361,8 @@ def _initialize_tp_communicators(
 
 def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, store,
                             skip_model_parallel_init=False, *,
-                            model_config=None, num_distributed_optimizer_instances=1):
+                            model_config=None, num_distributed_optimizer_instances=1,
+                            expert_num_distributed_optimizer_instances=None):
     """Initialize torch.distributed and core model parallel."""
     cfg = get_run_config()
     args = get_args()
@@ -383,8 +382,9 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
         print_rank_0("> initializing torch distributed ...")
         # Manually set the device ids.
         if device_count > 0:
-            torch.cuda.set_device(cfg.dist.local_rank)
-            device_id = torch.device(f'cuda:{cfg.dist.local_rank}')
+            device_index = 0 if cfg.dist.external_gpu_device_mapping else cfg.dist.local_rank
+            torch.cuda.set_device(device_index)
+            device_id = torch.device(f'cuda:{device_index}')
         else:
             device_id = None
 
@@ -465,6 +465,10 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
     # (skipped when caller owns model-parallel setup)
     if device_count > 0 and not skip_model_parallel_init:
         if mpu.model_parallel_is_initialized():
+            if cfg.dist.create_separate_param_all_gather_groups:
+                raise RuntimeError(
+                    "Retain the collection from the first initialization and skip model-parallel init when reusing AG groups."
+                )
             print("model parallel is already initialized")
         else:
             if model_config.gtp_weight_remat_size > 1 or model_config.expert_gtp_weight_remat_size > 1:
@@ -478,12 +482,13 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
             # Dense grid: world_size must be divisible by
             # TP * PP * (runtime_CP / gtp_remat_num_sequence_shards) * GTP_remat.
             # Expert grid: world_size must be divisible by ETP * EP * PP * EGTP_remat.
-            mpu.initialize_model_parallel(
+            pg_collection = mpu.initialize_model_parallel(
                 model_config.tensor_model_parallel_size,
                 model_config.pipeline_model_parallel_size,
                 model_config.virtual_pipeline_model_parallel_size,
                 pipeline_model_parallel_comm_backend=model_config.pipeline_model_parallel_comm_backend,
                 use_sharp=cfg.dist.use_sharp,
+                create_separate_param_all_gather_groups=cfg.dist.create_separate_param_all_gather_groups,
                 gtp_remat_size=model_config.gtp_weight_remat_size,
                 expert_gtp_remat_size=model_config.expert_gtp_weight_remat_size,
                 gtp_remat_num_sequence_shards=model_config.gtp_remat_num_sequence_shards,
@@ -493,6 +498,7 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                 min_dynamic_context_parallel_size=model_config.min_dynamic_context_parallel_size,
                 expert_model_parallel_size=model_config.expert_model_parallel_size,
                 num_distributed_optimizer_instances=num_distributed_optimizer_instances,
+                expert_num_distributed_optimizer_instances=expert_num_distributed_optimizer_instances,
                 expert_tensor_parallel_size=model_config.expert_tensor_parallel_size,
                 distributed_timeout_minutes=cfg.dist.distributed_timeout_minutes,
                 nccl_communicator_config_path=cfg.dist.nccl_communicator_config_path,
@@ -515,6 +521,7 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                 f"> initialized pipeline model parallel with size "
                 f"{mpu.get_pipeline_model_parallel_world_size()}"
             )
+            return pg_collection
 
 
 def _init_autoresume():
