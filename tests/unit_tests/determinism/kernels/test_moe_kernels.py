@@ -1282,6 +1282,47 @@ class TestMoEModules:
             router, (hidden,), replays=3, what=f"TopKRouter[flex-{backend}-dense]"
         )
 
+    @pytest.mark.parametrize("pad_to_capacity", [False, True], ids=["drop", "drop-and-pad"])
+    def test_topk_router_capacity_expert_bias_counts_replay(self, pad_to_capacity):
+        """With token dropping, the expert-bias counts replay bit-exactly and stay equal to the
+        router's top-k selection: capacity drops (and pads) the dispatched map only."""
+        self._init()
+        seeded()
+        config = _moe_config(
+            num_moe_experts=64,
+            moe_router_topk=8,
+            moe_router_load_balancing_type="none",
+            moe_aux_loss_coeff=0.0,
+            moe_router_score_function="sigmoid",
+            moe_router_enable_expert_bias=True,
+            moe_expert_capacity_factor=1.0,
+            moe_pad_expert_input_to_capacity=pad_to_capacity,
+        )
+        router = TopKRouter(
+            config, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
+        ).cuda()
+        with torch.no_grad():
+            router.expert_bias.copy_(torch.linspace(-0.1, 0.1, 64, device="cuda"))
+        logits = torch.randn(8192, 64, device="cuda", requires_grad=True)
+        _, selected = moe_utils.topk_routing_with_score_function(
+            logits.detach(), topk=8, score_function="sigmoid", expert_bias=router.expert_bias
+        )
+
+        def fn(logits):
+            router.local_tokens_per_expert.zero_()
+            probs, routing_map = router.routing(logits)
+            return probs, routing_map, router.local_tokens_per_expert.clone()
+
+        outputs, _ = assert_replays_bit_exact(
+            fn,
+            (logits,),
+            replays=3,
+            contention=True,
+            what=f"TopKRouter[expert bias, capacity, pad={pad_to_capacity}]",
+        )
+        assert not torch.equal(outputs["out[1]"], selected), "capacity should drop tokens"
+        torch.testing.assert_close(outputs["out[2]"], selected.sum(dim=0), rtol=0, atol=0)
+
     @pytest.mark.parametrize("accumulate", [True, False])
     @pytest.mark.parametrize("output_mode", ["bool", "moonep", "moonep-fused", "moonep-fallback"])
     def test_global_batch_quantile_router_replays(self, accumulate, output_mode, monkeypatch):

@@ -1193,6 +1193,48 @@ class TestTop2Router:
         assert router.weight.grad is not None
         assert router.weight.grad.isfinite().all()
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize(
+        "capacity_factor,pad_to_capacity", [(None, False), (1.0, False), (1.0, True)]
+    )
+    def test_expert_bias_counts_tokens_before_dropping(self, capacity_factor, pad_to_capacity):
+        """Expert-bias counts are the router's top-k selection, before capacity drops tokens."""
+        config = dataclasses.replace(
+            self.transformer_config,
+            moe_router_enable_expert_bias=True,
+            moe_router_load_balancing_type="none",
+            moe_router_score_function="sigmoid",
+            moe_expert_capacity_factor=capacity_factor,
+            moe_pad_expert_input_to_capacity=pad_to_capacity,
+        )
+        router = TopKRouter(config, pg_collection=ProcessGroupCollection.use_mpu_process_groups())
+        router = router.cuda()
+        # 16 tokens pick 2 of the 4 experts: experts 0-3 are picked 14, 10, 7 and 1 times.
+        # The mean load and the expert capacity are both 8.
+        pairs = torch.tensor([[0, 1]] * 9 + [[0, 2]] * 5 + [[1, 2]] + [[2, 3]], device="cuda")
+        logits = torch.zeros(16, 4, device="cuda").scatter(1, pairs, 1.0).unsqueeze(1)
+
+        _, routing_map = router.routing(logits)
+
+        if capacity_factor is not None:
+            # Dispatch still drops, and pads, to the capacity.
+            expected_dispatch = [8, 8, 8, 8] if pad_to_capacity else [8, 8, 7, 1]
+            assert routing_map.sum(dim=0).tolist() == expected_dispatch
+        selected = torch.tensor([14, 10, 7, 1], device="cuda")
+        torch.testing.assert_close(router.local_tokens_per_expert, selected)
+        # As in a dropless run, the bias falls for experts 0 and 1 and rises for 2 and 3.
+        # Counting the dropped map instead gives [8, 8, 7, 1], which lowers expert 2 (above
+        # that map's mean of 6), or [8, 8, 8, 8] with padding, which never moves the bias.
+        updated_bias = get_updated_expert_bias(
+            router.local_tokens_per_expert.clone(),
+            router.expert_bias,
+            config.moe_router_bias_update_rate,
+        )
+        torch.testing.assert_close(
+            torch.sign(updated_bias - router.expert_bias),
+            torch.tensor([-1.0, -1.0, 1.0, 1.0], device="cuda"),
+        )
+
     @pytest.mark.internal
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_router_dtype(self):
