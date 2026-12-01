@@ -487,6 +487,8 @@ class PretrainConfigContainer(ConfigContainerBase):
         # Config-only topology checks also run when validating a recipe off-cluster.
         # Launch world-size checks remain in the runtime parallel-size helpers.
         transformer = self.model.transformer
+        if transformer.moe_shortcut_wide_residual_norm_fusion:
+            self.logger.validate_shortcut_fusion_metrics()
         if (
             transformer.max_seq_length_per_sample is not None
             and transformer.max_seq_length_per_sample <= 0
