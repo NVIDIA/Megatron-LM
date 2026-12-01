@@ -592,10 +592,14 @@ class FsdpParameterGroup:
                     columnwise=columnwise,
                 )
 
-    def release_unsharded_storage(self, *, rowwise_only: bool = False) -> None:
+    def release_unsharded_storage(
+        self, *, rowwise_only: bool = False, read_on: torch.cuda.Stream | None = None
+    ) -> None:
         """Release gathered weights, or only their MXFP8 rowwise planes.
 
-        The caller orders this release after compute on the all-gather stream.
+        ``read_on`` is a stream whose queued work may still read the gathered weights: the
+        caching allocator reuses their memory only after it. Without it, the caller orders
+        this release after compute on the all-gather stream.
 
         Storage is resized to zero instead of replacing parameter ``.data``: autograd
         may have saved views into the unsharded parameters during forward, and those
@@ -613,8 +617,11 @@ class FsdpParameterGroup:
             return
         if isinstance(unsharded_model_weight, DBuffer):
             assert not rowwise_only
+            _record_read(unsharded_model_weight.local_buffer, read_on)
             unsharded_model_weight.release_storage()
             return
+        for plane in unsharded_model_weight.planes_for(rowwise=True, columnwise=not rowwise_only):
+            _record_read(plane.local_buffer, read_on)
         unsharded_model_weight.release_storage(rowwise_only=rowwise_only)
         for parameter in self.fsdp_parameters:
             weight = parameter.unsharded
@@ -622,8 +629,10 @@ class FsdpParameterGroup:
             # from the buffer's compact scales. Release these copies too.
             # https://github.com/NVIDIA/TransformerEngine/issues/3518
             if weight._rowwise_scale_inv is not None:
+                _record_read(weight._rowwise_scale_inv, read_on)
                 weight._rowwise_scale_inv.untyped_storage().resize_(0)
             if not rowwise_only and weight._columnwise_scale_inv is not None:
+                _record_read(weight._columnwise_scale_inv, read_on)
                 weight._columnwise_scale_inv.untyped_storage().resize_(0)
             # Keep an empty data view for TE's device queries when neither plane
             # remains. Otherwise, remove the released plane from the tensor.
@@ -788,6 +797,12 @@ class FsdpParameterGroup:
         """Bind each sharded parameter's ``.grad`` to the given reduced gradient buffer."""
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.sharded.grad = grad_buffer.get_dtensor(index)
+
+
+def _record_read(tensor: torch.Tensor, stream: torch.cuda.Stream | None) -> None:
+    """Keep ``tensor``'s memory from reuse until ``stream``'s queued work is done."""
+    if stream is not None and tensor.untyped_storage().nbytes() > 0:
+        tensor.record_stream(stream)
 
 
 def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGroup | None:

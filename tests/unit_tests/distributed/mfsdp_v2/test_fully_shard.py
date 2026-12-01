@@ -6,6 +6,7 @@ Use this file only as a last resort when no focused test file fits.
 """
 
 import logging
+import time
 from typing import NamedTuple
 
 import pytest
@@ -469,6 +470,39 @@ def test_losses_match_baseline(
         torch.stack(baseline_losses),
         msg="Losses did not match baseline losses.",
     )
+
+
+def test_release_does_not_hold_later_gathers_behind_compute(distributed_setup):
+    """A gather issued after another unit's release runs while that unit's compute is in flight.
+
+    The released memory is kept from reuse by the caching allocator until compute is done with
+    it, so the all-gather stream does not have to wait for compute at the release.
+    """
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires sharded parameters on at least 2 ranks.")
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = MultiChildModel(dim=64, num_children=2).to(device)
+    with fully_shard_context(FsdpContext(device=device)) as context:
+        for layer in model.layers:
+            fully_shard(layer, mesh=mesh, placements=_default_placements())
+    first, second = model.layers
+    first.unshard()
+    torch.cuda.synchronize(device)
+
+    # About a second of compute that still "reads" first's gathered weights.
+    torch.cuda._sleep(2_000_000_000)
+    compute_done = torch.cuda.current_stream(device).record_event()
+    first.reshard()
+    second.unshard()
+    gathered = context.allgather_stream.record_event()
+    deadline = time.monotonic() + 0.5
+    while not gathered.query() and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert gathered.query(), "The gather waited for compute that preceded another unit's release."
+    assert not compute_done.query(), "Compute finished too early to show the gather did not wait."
+    torch.cuda.synchronize(device)
+    second.reshard()
 
 
 def test_hsdp_defers_dp_outer_allreduce_to_last_microbatch(distributed_setup):

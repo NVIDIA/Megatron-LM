@@ -252,8 +252,10 @@ def test_overlaps_communication_and_compute(
         for group in reduce_scatter_groups
     )
     if not use_symmetric_memory:
-        assert allgather_overlap_count == expected_allgather_overlap_count, (
-            f"Expected exactly {expected_allgather_overlap_count} all-gathers to "
+        # Every prefetched all-gather overlaps compute. A release does not hold later gathers
+        # behind its compute, so the first gather of a backward may overlap the forward too.
+        assert allgather_overlap_count >= expected_allgather_overlap_count, (
+            f"Expected at least {expected_allgather_overlap_count} all-gathers to "
             f"overlap compute, got {allgather_overlap_count}/{len(allgather_groups)}."
         )
     # Skipping the wait after non-final microbatches can also let their last
