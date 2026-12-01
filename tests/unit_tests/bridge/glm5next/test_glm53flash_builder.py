@@ -174,6 +174,32 @@ class TestGLM53FlashModelConfig:
             model_config.finalize()
         assert model_config.hybrid_layer_pattern.count(Symbols.PIPE) + 1 == segments
 
+    def test_finalize_rejects_dynamic_context_parallelism(self):
+        model_config = _model_config()
+        model_config.transformer.dynamic_context_parallel = True
+        with patch.object(BridgeHybridModelConfig, "finalize"):
+            with pytest.raises(ValueError, match="dynamic context parallelism"):
+                model_config.finalize()
+
+    @pytest.mark.parametrize("field", ["attention_cp_layout", "linear_cp_layout"])
+    def test_finalize_rejects_contiguous_context_parallel_layouts(self, field):
+        """The model selects each CP rank's tokens in the zigzag split."""
+        model_config = _model_config()
+        for name, value in (("context_parallel_size", 2), (field, "contiguous")):
+            if not hasattr(model_config.transformer, name):
+                raise ValueError(f"GLM-5.3-Flash transformer config has no field {name!r}")
+            setattr(model_config.transformer, name, value)
+        with patch.object(BridgeHybridModelConfig, "finalize"):
+            with pytest.raises(ValueError, match="zigzag"):
+                model_config.finalize()
+
+    def test_finalize_accepts_zigzag_context_parallelism(self):
+        model_config = _model_config()
+        model_config.transformer.context_parallel_size = 2
+        with patch.object(BridgeHybridModelConfig, "finalize") as hybrid_finalize:
+            model_config.finalize()
+        hybrid_finalize.assert_called_once()
+
     def test_checkpoint_run_config_reload(self, tmp_path):
         """A config saved to run_config.yaml reloads as the same config and exports identically."""
         model_config = _model_config(num_nextn_predict_layers=1)

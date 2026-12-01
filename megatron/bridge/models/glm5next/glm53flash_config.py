@@ -62,8 +62,9 @@ class GLM53FlashTransformerConfig(
 class GLM53FlashModelConfig(BridgeHybridModelConfig):
     """GLM-5.3-Flash as a Hybrid MLA language model with a Hugging Face vision tower.
 
-    ``finalize()`` places DSA-safe pipeline separators in ``hybrid_layer_pattern`` before the
-    Hybrid finalization. The nested transformer config is an MLA config, but ``rotary_base`` and
+    ``finalize()`` rejects the context-parallel modes the model does not split tokens for and
+    places DSA-safe pipeline separators in ``hybrid_layer_pattern`` before the Hybrid
+    finalization. The nested transformer config is an MLA config, but ``rotary_base`` and
     ``rotary_percent`` stay on this outer config, as in ``BridgeHybridModelConfig``; GLM-5.3-Flash
     applies no rotary embedding (``qk_pos_emb_head_dim=0``) and keeps their defaults.
     """
@@ -78,7 +79,28 @@ class GLM53FlashModelConfig(BridgeHybridModelConfig):
     freeze_vision_projection: bool = False
 
     def finalize(self) -> None:
-        """Add DSA-safe pipeline separators, then finalize the Hybrid config."""
+        """Check the context-parallel mode, add DSA-safe pipeline separators, then finalize.
+
+        ``GLM53FlashModel`` packs the tokens and selects each context-parallel rank's share in
+        the zigzag split of the static CP group, so the Hybrid stack must take its input in that
+        layout.
+
+        Raises:
+            ValueError: If dynamic context parallelism or a CP layout other than zigzag is set.
+        """
+        transformer = self.transformer
+        if transformer.dynamic_context_parallel:
+            raise ValueError(
+                "GLM-5.3-Flash splits tokens over the static context-parallel group; "
+                "dynamic context parallelism is not supported."
+            )
+        if transformer.context_parallel_size > 1 and (
+            transformer.linear_cp_layout != "zigzag" or transformer.attention_cp_layout != "zigzag"
+        ):
+            raise ValueError(
+                "GLM-5.3-Flash splits tokens for context parallelism in the zigzag layout; set "
+                "linear_cp_layout and attention_cp_layout to 'zigzag'."
+            )
         apply_dsa_pipeline_separators(self)
         super().finalize()
 
