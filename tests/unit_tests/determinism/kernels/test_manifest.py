@@ -15,6 +15,8 @@ import pytest
 from tests.unit_tests.determinism.kernels import manifest
 from tools import check_kernel_determinism_coverage as coverage
 
+pytestmark = pytest.mark.single_rank
+
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
 

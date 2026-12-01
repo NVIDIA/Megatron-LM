@@ -51,9 +51,12 @@ try:
 except ImportError:
     HAVE_TRITON = False
 
-pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and HAVE_TRITON), reason="needs a GPU and Triton"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not (torch.cuda.is_available() and HAVE_TRITON), reason="needs a GPU and Triton"
+    ),
+    pytest.mark.single_rank,
+]
 
 
 @pytest.fixture(autouse=True)

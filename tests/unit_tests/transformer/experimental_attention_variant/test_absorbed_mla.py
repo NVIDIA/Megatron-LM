@@ -231,6 +231,7 @@ def get_mla_submodules(
     )
 
 
+@pytest.mark.single_rank
 def test_checkpointed_attention_forward_captures_metadata(monkeypatch):
     """Optional metadata should stay in the closure instead of checkpoint tensor args."""
 
@@ -278,6 +279,7 @@ def test_checkpointed_attention_forward_captures_metadata(monkeypatch):
     assert output is hidden_states
 
 
+@pytest.mark.single_rank
 def test_restore_packed_thd_batch_dim_when_core_output_is_2d():
     """Packed-THD absorbed MLA should restore a missing singleton batch dim."""
     hidden_states = torch.empty(7, 1, 16)
@@ -291,6 +293,7 @@ def test_restore_packed_thd_batch_dim_when_core_output_is_2d():
     assert restored.shape == (7, 1, 16)
 
 
+@pytest.mark.single_rank
 def test_restore_packed_thd_batch_dim_keeps_already_normalized_output():
     """Packed-THD absorbed MLA should keep an already restored batch dim."""
     hidden_states = torch.empty(7, 1, 16)
@@ -305,6 +308,7 @@ def test_restore_packed_thd_batch_dim_keeps_already_normalized_output():
     assert restored.shape == hidden_states.shape
 
 
+@pytest.mark.single_rank
 def test_absorbed_v_up_projection_applies_when_core_did_not_consume_weight():
     """Absorbed MLA should apply V-up when core attention returns latent channels."""
     torch.manual_seed(123)
@@ -327,6 +331,7 @@ def test_absorbed_v_up_projection_applies_when_core_did_not_consume_weight():
     torch.testing.assert_close(projected, expected, rtol=0, atol=0)
 
 
+@pytest.mark.single_rank
 def test_absorbed_v_up_projection_skips_when_core_consumed_weight():
     """Absorbed MLA should not reapply V-up when core attention already consumed it."""
     num_heads, kv_lora_rank, v_head_dim = 2, 3, 3
@@ -345,6 +350,7 @@ def test_absorbed_v_up_projection_skips_when_core_consumed_weight():
     assert projected is core_attn_out
 
 
+@pytest.mark.single_rank
 def test_load_from_state_dict_backwards_compatible_with_split_kv_up_projection(monkeypatch):
     """Pre-refactor split K/V up-projection checkpoints load into the combined layout."""
 
@@ -388,7 +394,9 @@ def test_load_from_state_dict_backwards_compatible_with_split_kv_up_projection(m
     assert f"{prefix}linear_v_up_proj._extra_state" not in captured_state_dict
 
 
-@pytest.mark.parametrize("tp_cp", [[1, 1], [2, 1], [1, 2], [2, 2]])
+@pytest.mark.parametrize(
+    "tp_cp", [pytest.param([1, 1], marks=pytest.mark.single_rank), [2, 1], [1, 2], [2, 2]]
+)
 @pytest.mark.parametrize("qkv_format", ['sbhd', 'thd'])
 @pytest.mark.parametrize("down_proj_use_column_parallel", [False, True])
 def test_functionality(tp_cp: List[int], qkv_format: str, down_proj_use_column_parallel: bool):

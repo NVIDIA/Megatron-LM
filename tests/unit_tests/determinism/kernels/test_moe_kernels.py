@@ -251,6 +251,7 @@ def _routes_for_skew(ep_size, num_experts, num_tokens, topk, skew):
 
 
 @pytest.mark.internal
+@pytest.mark.single_rank
 def test_virtual_expert_planner_reference_tie_breaks():
     """Hand-computed over-migration exercises rank/expert ties and reversed slot ties."""
     # Two equally overloaded senders and two equally empty receivers pair in rank order.
@@ -479,6 +480,7 @@ def _routing(num_tokens=NUM_TOKENS, num_experts=NUM_EXPERTS, topk=TOPK):
 
 @pytest.mark.parametrize("dtype", [torch.int16, torch.int64])
 @pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.single_rank
 def test_virtual_expert_routing_adapter_replay(dtype, compiled):
     """Compact router outputs retain their pairing, zero scores, padding and gradients."""
     Utils.initialize_distributed()
@@ -532,6 +534,7 @@ def test_virtual_expert_routing_adapter_replay(dtype, compiled):
 
 
 @pytest.mark.parametrize("routing", ["bool", "indices"])
+@pytest.mark.single_rank
 def test_ncclep_padding_mask_metadata_replays(routing):
     """NCCL EP routing metadata under a padding mask: padded rows become -1 routes with zero
     weight (the kernels skip them and combine writes zeros back), valid rows keep their ids and
@@ -609,6 +612,7 @@ def _permute_roundtrip(fused, with_probs):
     ],
 )
 @pytest.mark.parametrize("with_probs", [False, True])
+@pytest.mark.single_rank
 def test_permute_unpermute_replay_under_deterministic_algorithms(fused, with_probs):
     """Deterministic branch: ``index_add_`` combine, ``index_put_`` gathers -- bit-exact."""
     seeded()
@@ -631,6 +635,7 @@ def test_permute_unpermute_replay_under_deterministic_algorithms(fused, with_pro
     reason="Negative control. On GB300 the bf16 scatter_add_ combine replayed bit-exactly 8 "
     "times (2026-09-04), so the race is hardware/shape dependent; recorded, not gated.",
 )
+@pytest.mark.single_rank
 def test_default_unpermute_is_the_racy_path():
     """Negative control: without deterministic algorithms the torch combine uses
     ``scatter_add_`` (atomic bf16 accumulation of 8 rows per token over 16k tokens). When it
@@ -658,6 +663,7 @@ def test_default_unpermute_is_the_racy_path():
     ],
 )
 @pytest.mark.parametrize("with_probs", [False, True])
+@pytest.mark.single_rank
 def test_sort_chunks_by_idxs_replays(fused, with_probs):
     seeded()
     num_chunks = 32
@@ -698,6 +704,7 @@ ROUTING_CASES = {
     ],
 )
 @pytest.mark.parametrize("det_algos", [True, False], ids=["det-branch", "default-branch"])
+@pytest.mark.single_rank
 def test_topk_routing_replays(case, fused, det_algos):
     seeded()
     kwargs = dict(ROUTING_CASES[case])
@@ -722,6 +729,7 @@ def test_topk_routing_replays(case, fused, det_algos):
 
 @pytest.mark.parametrize("num_tokens", [64, 4096], ids=["decode", "prefill"])
 @pytest.mark.parametrize("topk,scaling_factor", [(4, None), (8, 2.5)])
+@pytest.mark.single_rank
 def test_batch_invariant_sigmoid_topk_routing_replays(num_tokens, topk, scaling_factor):
     """Batch-invariant sigmoid routing runs the Triton top-k kernel (training and inference).
 
@@ -760,6 +768,7 @@ def test_batch_invariant_sigmoid_topk_routing_replays(num_tokens, topk, scaling_
 
 
 @pytest.mark.parametrize("det_algos", [True, False])
+@pytest.mark.single_rank
 def test_quantile_balancing_histogram_and_bias_replay(det_algos):
     """Replay accumulated integer histograms, routing gradients, and the batch update."""
     seeded()
@@ -809,6 +818,7 @@ def test_quantile_balancing_histogram_and_bias_replay(det_algos):
     assert grads["in[0]"].abs().sum() > 0
 
 
+@pytest.mark.single_rank
 def test_group_limited_topk_replays():
     seeded()
     scores = torch.rand(8192, 256, device="cuda")
@@ -835,6 +845,7 @@ def test_group_limited_topk_replays():
 )
 @pytest.mark.parametrize("all_padding", [False, True])
 @pytest.mark.parametrize("torch_enabled", [False, True])
+@pytest.mark.single_rank
 def test_switch_load_balancing_loss_replays(fused, all_padding, torch_enabled):
     """An explicit deterministic request replays with either PyTorch global setting."""
     seeded()
@@ -874,6 +885,7 @@ def test_switch_load_balancing_loss_replays(fused, all_padding, torch_enabled):
     strict=False,
     reason="Negative control: floating-point atomic accumulation may repeat on some hardware.",
 )
+@pytest.mark.single_rank
 def test_default_fused_aux_loss_is_the_racy_path():
     """The default atomic branch remains non-deterministic without an explicit request."""
     seeded()
@@ -892,6 +904,7 @@ def test_default_fused_aux_loss_is_the_racy_path():
 
 @pytest.mark.parametrize("router_dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.single_rank
 def test_router_gating_linear_replays(router_dtype, with_bias):
     seeded()
     inp = torch.randn(8192, 4096, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -1104,12 +1117,16 @@ class TestMoEModules:
     @pytest.mark.parametrize(
         "balancing,score,expert_bias,hash_routing,per_token_loss",
         [
-            ("aux_loss", "softmax", False, False, False),
+            pytest.param("aux_loss", "softmax", False, False, False, marks=pytest.mark.single_rank),
+            # At full width: in the one-GPU lane this case stopped covering the expert-bias
+            # padding-mask update (router.py `_apply_expert_bias`), though it passed there.
             ("seq_aux_loss", "sigmoid", True, False, False),
-            ("sinkhorn", "softmax", False, False, False),
-            ("none", "sigmoid", False, True, False),
-            ("none", "softmax", False, True, False),
-            ("seq_aux_loss", "softmax", False, False, True),
+            pytest.param("sinkhorn", "softmax", False, False, False, marks=pytest.mark.single_rank),
+            pytest.param("none", "sigmoid", False, True, False, marks=pytest.mark.single_rank),
+            pytest.param("none", "softmax", False, True, False, marks=pytest.mark.single_rank),
+            pytest.param(
+                "seq_aux_loss", "softmax", False, False, True, marks=pytest.mark.single_rank
+            ),
         ],
         ids=[
             "aux_loss",
@@ -1170,6 +1187,7 @@ class TestMoEModules:
             what=f"TopKRouter[{balancing}, hash={hash_routing}]",
         )
 
+    @pytest.mark.single_rank
     def test_topk_router_per_token_loss_replays_and_captures(self):
         """seq_aux_loss with per-token-loss scaling replays bit-exactly and its scale tensor can
         be created inside CUDA graph capture (a pageable H2D copy there fails the capture)."""
@@ -1209,6 +1227,7 @@ class TestMoEModules:
         ids=["nano", "super-ultra"],
     )
     @pytest.mark.parametrize("num_tokens", [2, 512])
+    @pytest.mark.single_rank
     def test_inference_topk_router_replays(self, num_experts, topk, scaling_factor, num_tokens):
         """Inference router replay through the fused sigmoid top-k kernel."""
         self._init()
@@ -1251,6 +1270,7 @@ class TestMoEModules:
     )
     @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
     @pytest.mark.parametrize("expert_bias", [False, True], ids=["no_bias", "bias"])
+    @pytest.mark.single_rank
     def test_topk_router_dense_indices_replays(self, backend, expert_bias):
         """With TE dense fused output, flex deepep/ncclep routers return dense int64
         [tokens, topk] indices next to the full-width [tokens, num_experts] probs (the dispatcher
@@ -1284,6 +1304,7 @@ class TestMoEModules:
 
     @pytest.mark.parametrize("accumulate", [True, False])
     @pytest.mark.parametrize("output_mode", ["bool", "moonep", "moonep-fused", "moonep-fallback"])
+    @pytest.mark.single_rank
     def test_global_batch_quantile_router_replays(self, accumulate, output_mode, monkeypatch):
         """Include the router's nonpersistent histogram in the replay comparison."""
         fused = output_mode in ("moonep-fused", "moonep-fallback")
@@ -1380,6 +1401,7 @@ class TestMoEModules:
         ],
         ids=["multi-stream", "device-initiated"],
     )
+    @pytest.mark.single_rank
     def test_te_grouped_mlp_replays_on_uneven_experts(self, use_grouped_tensor):
         self._init()
         seeded()
@@ -1407,6 +1429,7 @@ class TestMoEModules:
         )
 
     @pytest.mark.parametrize("gated", [False, True], ids=["squared_relu", "swiglu"])
+    @pytest.mark.single_rank
     def test_inference_nvfp4_moe_layer_replays(self, gated):
         """Inference MoELayer through FlashInfer per-token NVFP4 squared-ReLU or SwiGLU experts."""
         from megatron.core.inference.moe.flashinfer_nvfp4 import HAVE_FLASHINFER_ROUTED_NVFP4
@@ -1465,6 +1488,7 @@ class TestMoEModules:
             )
         assert layer.experts._nvfp4_weights is not None
 
+    @pytest.mark.single_rank
     def test_inference_vllm_moe_layer_replays(self):
         """Inference MoELayer through the vLLM BF16 experts (parallel alignment and tiled
         top-k sum included)."""
@@ -1519,6 +1543,7 @@ class TestMoEModules:
         ],
         ids=["fc1+act->one_group", "fc1", "act", "fused-mxfp8"],
     )
+    @pytest.mark.single_rank
     def test_te_grouped_mlp_replays_under_fine_grained_offloading(
         self, offload_modules, offloaded_group, op_fuser
     ):
@@ -1610,6 +1635,7 @@ class TestMoEModules:
 
     @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
+    @pytest.mark.single_rank
     def test_te_op_fuser_bf16_override_replays_under_mxfp8(self, monkeypatch):
         """Replay the real BF16 TE ops selected inside an outer MXFP8 context."""
         from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
@@ -1692,6 +1718,7 @@ class TestMoEModules:
         reason="MXFP8 parameter storage needs Blackwell",
     )
     @pytest.mark.parametrize("backend", ["vllm", "flashinfer_cutlass", "flashinfer_routed"])
+    @pytest.mark.single_rank
     def test_mxfp8_expert_weight_build_replays(self, backend):
         """Canonical, CUTLASS and write-through routed expert stacks build bit-exactly."""
         from types import SimpleNamespace
@@ -1750,6 +1777,7 @@ class TestMoEModules:
         not hasattr(torch, "float8_e8m0fnu") or torch.cuda.get_device_capability()[0] < 10,
         reason="MXFP8 parameter storage needs Blackwell",
     )
+    @pytest.mark.single_rank
     def test_mxfp8_training_stack_replays(self):
         """The training value pass re-quantizes TE MXFP8 weights bit-exactly on every forward.
 
@@ -1790,6 +1818,7 @@ class TestMoEModules:
         )
 
     @pytest.mark.parametrize("recipe", ["nvfp4-squared_relu", "nvfp4-swiglu"])
+    @pytest.mark.single_rank
     def test_inference_kernel_value_pass_replays(self, recipe):
         """``moe_training_matches_inference``: value pass, recompute and backward replay.
 
@@ -1834,6 +1863,7 @@ class TestMoEModules:
 
     @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
     @pytest.mark.parametrize("op_fuser", [False, True], ids=["unfused", "op-fuser-mxfp8"])
+    @pytest.mark.single_rank
     def test_te_grouped_mlp_tanh_clamp_replays_on_uneven_experts(self, op_fuser):
         """Squared ReLU with the tanh soft clamp: the unfused weighted_squared_relu_impl path, and
         the fused cuDNN srelu_tanh grouped GEMM (op fuser + MXFP8; SM100 and ScaledTanhSReLU)."""
@@ -1880,6 +1910,7 @@ class TestMoEModules:
 
     @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
+    @pytest.mark.single_rank
     def test_te_grouped_mlp_replays_under_quantized_precision_override(self, monkeypatch):
         """Fused ``TEGroupedMLP`` whose ``--te-precision-config-file`` override keeps the experts
         quantized but with a different recipe than the ambient autocast (MXFP8 experts under a
@@ -1978,6 +2009,7 @@ class TestMoEModules:
         for fc in grouped_linears:
             assert isinstance(fc.get_quantizer("forward", 1), MXFP8Quantizer)
 
+    @pytest.mark.single_rank
     def test_sequential_mlp_replays_on_uneven_experts(self):
         self._init()
         seeded()
@@ -2005,13 +2037,15 @@ class TestMoEModules:
     @pytest.mark.parametrize(
         "dispatcher,ep,extra",
         [
-            ("allgather", 1, {}),
-            ("alltoall", 1, {}),
+            # EP=1 cases need one rank; the EP=2 cases below need several.
+            pytest.param("allgather", 1, {}, marks=pytest.mark.single_rank),
+            pytest.param("alltoall", 1, {}, marks=pytest.mark.single_rank),
             pytest.param(
                 "alltoall",
                 1,
                 {"moe_shared_expert_intermediate_size": 2048},
                 id="alltoall-native-shared-expert",
+                marks=pytest.mark.single_rank,
             ),
             pytest.param(
                 "alltoall",
@@ -2024,11 +2058,13 @@ class TestMoEModules:
                     "moe_aux_loss_coeff": 0.0,
                 },
                 id="alltoall-hash",
+                marks=pytest.mark.single_rank,
             ),
-            (
+            pytest.param(
                 "alltoall",
                 1,
                 {"moe_expert_capacity_factor": 0.5, "moe_pad_expert_input_to_capacity": True},
+                marks=pytest.mark.single_rank,
             ),
             pytest.param("alltoall", 2, {"moe_permute_fusion": HAVE_TE_PERMUTE}, id="alltoall-ep2"),
             pytest.param(
@@ -2091,6 +2127,7 @@ class TestMoEModules:
                 torch.utils.deterministic.fill_uninitialized_memory = prev_fill
 
     @pytest.mark.parametrize("recompute", [False, True], ids=["no_recompute", "moe_recompute"])
+    @pytest.mark.single_rank
     def test_moe_layer_replay_topk_idx_replays(self, recompute):
         """Routing replay through ``MoELayer.forward(replay_topk_idx=...)``, which chunked MLPs
         pass per chunk and a selective ``"moe"`` recompute replays again, replays bit-exactly
@@ -2149,6 +2186,7 @@ class TestMoEModules:
                 assert bytes_equal(reference[name], current[name]), name
         moe_utils.get_moe_metrics_tracker().clear()
 
+    @pytest.mark.single_rank
     def test_alltoall_dispatcher_releases_router_probs_after_forward(self):
         """combine_preprocess drops ``self.probs`` so it does not pin the recompute graph.
 
@@ -2175,6 +2213,7 @@ class TestMoEModules:
         assert layer.token_dispatcher.probs is None
 
     @pytest.mark.skipif(not HAVE_TE, reason="MOK layers build TE grouped experts")
+    @pytest.mark.single_rank
     def test_megakernel_padding_routes_replay(self, monkeypatch):
         """The megakernel branch of ``MoELayer`` passes the layer's padding mask to the backend,
         whose MOK route compaction gives padding tokens no routes.
@@ -2237,6 +2276,7 @@ class TestMoEModules:
             assert bytes_equal(actual, expected), f"{name} differs from drop_padding_routes"
 
     @pytest.mark.skipif(not HAVE_TE, reason="MOK layers build TE grouped experts")
+    @pytest.mark.single_rank
     def test_megakernel_padding_routes_graph_replay(self, monkeypatch):
         """A CUDA graph of the megakernel branch applies whatever mask its static buffer holds.
 
@@ -2294,6 +2334,7 @@ class TestMoEModules:
 
 @pytest.mark.parametrize("collective", ["ordered", "multimem"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.single_rank
 def test_batch_invariant_unpermute_replays(monkeypatch, collective, dtype):
     """The fused batch-invariant unpermute (``probs=None``) and its backward replay bit-exactly."""
     if not batch_invariant.HAVE_TRITON:
@@ -2329,6 +2370,7 @@ def test_batch_invariant_unpermute_replays(monkeypatch, collective, dtype):
 
 
 @pytest.mark.parametrize("weighted", [False, True], ids=["unweighted", "weighted"])
+@pytest.mark.single_rank
 def test_ep_invariant_tree_replays(weighted):
     """moe_ep_invariant_combine's training tree (forward, row and probability gradients)
     replays bit-exactly, with missing routes and three-expert leaves (96 experts)."""

@@ -39,6 +39,7 @@ def reset_full_cuda_graph_state():
     StaticBufferLoader.static_buffers = {'training': [], 'validation': []}
 
 
+@pytest.mark.single_rank
 def test_ddp_grad_accumulators_share_full_cuda_graph_stream():
     """Retained DDP AccumulateGrad nodes must use the full-iteration capture stream."""
 
@@ -107,6 +108,7 @@ def test_ddp_grad_accumulators_share_full_cuda_graph_stream():
     assert all(param.grad is not None for param in wrapped_model.parameters())
 
 
+@pytest.mark.single_rank
 def test_full_cuda_graph_warmup_with_retained_none_grad_leaf(mocker):
     """Warmup-created leaves returning None must retain the stream used for capture."""
 
@@ -173,6 +175,7 @@ def test_full_cuda_graph_warmup_with_retained_none_grad_leaf(mocker):
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 @pytest.mark.skipif(
     not is_torch_min_version("2.14.0a0"),
     reason="Generator capture state is created lazily only on PyTorch >= 2.14",

@@ -6,6 +6,8 @@ import torch
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 
+pytestmark = pytest.mark.single_rank
+
 
 @pytest.mark.parametrize("fp32_mixing", [False, True])
 @pytest.mark.parametrize("input_scale", [1.0, 0.001])

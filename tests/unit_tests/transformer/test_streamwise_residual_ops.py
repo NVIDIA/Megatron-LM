@@ -18,6 +18,8 @@ from megatron.core.transformer.streamwise_residual_ops import (
     streamwise_writeback,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 def _reference_accumulation_dtype(*tensors: torch.Tensor) -> torch.dtype:
     return (

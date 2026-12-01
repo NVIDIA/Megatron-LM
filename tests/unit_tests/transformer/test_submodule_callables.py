@@ -103,6 +103,7 @@ def run_model_submodules_with_capture(model, input_tensors, microbatches):
     return capture
 
 
+@pytest.mark.single_rank
 def test_mtp_pre_dispatch_applies_hybrid_empty_decoder_final_norm(monkeypatch):
     """Covers the HybridModel empty-decoder MTP pre-dispatch final_norm path."""
 
