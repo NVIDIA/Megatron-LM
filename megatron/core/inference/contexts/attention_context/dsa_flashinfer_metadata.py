@@ -127,6 +127,7 @@ class FlashInferDSAMetadata(MetadataBase):
         padded_rows: int,
         padded_requests: int,
         block_table: torch.Tensor,
+        dummy_block: int,
     ) -> None:
         """Stage an all-decode-path plan directly on the GPU, for the MTP draft and CUDA-graphed
         commit forwards, whose lengths exist only on the GPU.
@@ -134,7 +135,8 @@ class FlashInferDSAMetadata(MetadataBase):
         Row ``r`` reads the first ``row_lengths[r]`` keys of block-table row
         ``row_requests[r]``; rows past ``row_requests.numel()`` (padding) read none. The plan's
         sizes depend only on ``padded_rows`` and ``padded_requests``, so captured graphs replay.
-        No host synchronization.
+        No host synchronization. As in the step's own page table, unused (-1) blocks and every
+        block of a request no row reads map to the dummy block's pages.
 
         Args:
             row_requests (Tensor): [n] block-table row of each real row.
@@ -143,6 +145,7 @@ class FlashInferDSAMetadata(MetadataBase):
             padded_requests (int): Block-table rows the forward reads.
             block_table (Tensor): [>=padded_requests, max_kv_blocks] block ids; the MTP forwards
                 mark padding requests' blocks with -1.
+            dummy_block (int): The KV cache's dummy block.
         """
         n = row_requests.numel()
         assert n <= padded_rows <= self._capacity["decode_requests"]
@@ -152,10 +155,11 @@ class FlashInferDSAMetadata(MetadataBase):
         requests[n:padded_rows].zero_()
         lengths[:n].copy_(row_lengths, non_blocking=True)
         lengths[n:padded_rows].zero_()
-        pages = self.page_table[:padded_requests]
-        plan_lib.fill_page_table(block_table[:padded_requests], self.block_size_tokens, pages)
-        # -1 blocks give negative pages. No row reads them, but keep every page in range.
-        pages.clamp_(min=0)
+        blocks = block_table[:padded_requests]
+        read = torch.zeros(padded_requests, 1, dtype=torch.bool, device=blocks.device)
+        read[row_requests] = True
+        blocks = torch.where(read & (blocks >= 0), blocks, dummy_block)
+        plan_lib.fill_page_table(blocks, self.block_size_tokens, self.page_table[:padded_requests])
         self._lengths = {name: 0 for name in self._capacity}
         self._lengths["decode_requests"] = padded_rows
         self._lengths["decode_lengths"] = padded_rows

@@ -410,9 +410,7 @@ def test_mtp_forwards_stage_their_dsa_plan():
         context = DynamicInferenceContext(
             model_config=_config(mtp_num_layers=1, mtp_use_repeated_layer=True),
             inference_config=_inference_config(
-                dsa_backend="flashinfer",
-                block_size_tokens=256,
-                num_speculative_tokens=2,
+                dsa_backend="flashinfer", block_size_tokens=256, num_speculative_tokens=2
             ),
         )
         assert context.enable_mtp_kv_cache
@@ -454,15 +452,18 @@ def test_mtp_forwards_stage_their_dsa_plan():
 
 
 @requires_flashinfer_dsa
-def test_flashinfer_gpu_staged_decode_rows():
+@pytest.mark.parametrize("real_requests", [3, 1], ids=["3-of-4-requests", "1-of-4-requests"])
+def test_flashinfer_gpu_staged_decode_rows(real_requests):
     """A plan staged on the GPU (MTP draft and graphed-commit forwards) attends like the exact
-    reference, padding requests whose blocks are -1 included, and snapshot/restore puts the
-    previous plan back."""
+    reference, and snapshot/restore puts the previous plan back. Its page table has no negative
+    page: unused (-1) blocks of live requests and every block of a padding request map to the
+    dummy block's pages, which are NaN here and never read."""
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(5)
     page_size, bound, max_requests = 256, 4096, 4
     max_pages = bound // page_size
-    num_pages = max_requests * max_pages
+    num_pages = max_requests * max_pages + 1
+    dummy = num_pages - 1
     metadata = FlashInferDSAMetadata(
         max_requests=max_requests,
         max_tokens=64,
@@ -476,18 +477,22 @@ def test_flashinfer_gpu_staged_decode_rows():
     keys = torch.randn(num_pages, page_size, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
     values = torch.randn_like(keys)
     index_keys = torch.randn(num_pages, page_size, INDEX_DIM, device=device, dtype=torch.bfloat16)
-    table = torch.randperm(num_pages, device=device, dtype=torch.int32).view(max_requests, -1)
+    for cache in (keys, values, index_keys):
+        cache[dummy] = float("nan")
+    table = torch.randperm(dummy, device=device, dtype=torch.int32).view(max_requests, -1)
     main_table = table.clone()
-    # A graphed commit pass: 2 rows per request over 3 real requests of 4 padded slots; the
-    # padding request's blocks are -1, as the MTP metadata writes them.
-    table[3] = -1
-    kv_lengths = [900, 4000, 2]
-    requests, lengths = _rows_of([2] * 3, kv_lengths)
-    padded_rows = 2 * max_requests
+    # A graphed commit pass: 2 rows per real request over 4 padded slots. Blocks past a request's
+    # keys and every block of a padding request are -1, as the MTP metadata writes them.
+    kv_lengths = [900, 4000, 2][:real_requests]
+    for request, kv_len in enumerate(kv_lengths):
+        table[request, -(-kv_len // page_size) :] = -1
+    table[real_requests:] = -1
+    requests, lengths = _rows_of([2] * real_requests, kv_lengths)
+    rows, padded_rows = 2 * real_requests, 2 * max_requests
     query = torch.zeros(padded_rows, NUM_HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
     index_query = torch.zeros(padded_rows, INDEX_DIM, device=device, dtype=torch.bfloat16)
-    query[:6] = torch.randn(6, NUM_HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
-    index_query[:6] = torch.randn(6, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    query[:rows] = torch.randn(rows, NUM_HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    index_query[:rows] = torch.randn(rows, INDEX_DIM, device=device, dtype=torch.bfloat16)
 
     metadata.update([1], [7], padded_tokens=4, padded_requests=4, decode_only=True)
     metadata.transfer(main_table, non_blocking=False)
@@ -499,10 +504,17 @@ def test_flashinfer_gpu_staged_decode_rows():
         padded_rows=padded_rows,
         padded_requests=max_requests,
         block_table=table,
+        dummy_block=dummy,
     )
     plan = metadata.plan()
     assert plan.decode_rows == padded_rows and plan.num_tiles == 0
+    per = page_size // dsa_gqa_flashinfer.FI_PAGE
+    expected_pages = torch.where(table >= 0, table, dummy).long()[:, :, None] * per
+    expected_pages = (expected_pages + torch.arange(per, device=device)).flatten(1)
+    pages = plan.page_table[:, : expected_pages.size(1)]
     assert int(plan.page_table.min()) >= 0
+    assert torch.equal(pages.long(), expected_pages)
+    assert (pages[real_requests:] // per == dummy).all()
     output = dsa_gqa_flashinfer.flashinfer_sparse_attention(
         query=query,
         key_cache=keys,
@@ -513,11 +525,12 @@ def test_flashinfer_gpu_staged_decode_rows():
         index_topk=TOPK,
         softmax_scale=HEAD_DIM**-0.5,
     )
+    assert torch.isfinite(output).all()
     expected = _reference_rows(
-        query[:6], index_query[:6], keys, values, index_keys, table, requests, lengths
+        query[:rows], index_query[:rows], keys, values, index_keys, table, requests, lengths
     )
-    torch.testing.assert_close(output[:6].float(), expected, atol=2e-2, rtol=2e-2)
-    assert torch.count_nonzero(output[6:]) == 0
+    torch.testing.assert_close(output[:rows].float(), expected, atol=2e-2, rtol=2e-2)
+    assert torch.count_nonzero(output[rows:]) == 0
 
     metadata.restore(saved)
     plan = metadata.plan()

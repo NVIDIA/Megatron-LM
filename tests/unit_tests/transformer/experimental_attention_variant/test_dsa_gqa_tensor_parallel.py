@@ -81,7 +81,10 @@ class Layout:
     ``moe`` models put MoE layers between the DSA layers and use the inference-optimized layers;
     ``nvls`` selects their NVLS collectives for TP (off: NCCL), and ``dispatcher`` their EP token
     dispatcher. With ``idle_ep_rank`` the second rank of each EP group serves no request and
-    joins the first's steps with dummy forwards; otherwise EP ranks split the requests.
+    joins the first's steps with dummy forwards; otherwise EP ranks split the requests. ``mtp``
+    adds an MTP head (one repeated attention layer) that drafts two tokens per step; with
+    ``accept_drafts`` the main and MTP logits favor token 0, so drafts are accepted and the MTP
+    commit forward refreshes their KV (randomly initialized heads otherwise reject every draft).
     """
 
     tp: int = 1
@@ -92,6 +95,8 @@ class Layout:
     nvls: bool = True
     dispatcher: str = "nvls"
     idle_ep_rank: bool = False
+    mtp: bool = False
+    accept_drafts: bool = False
 
 
 def _config(layout: Layout, cuda_graphs: bool, mxfp8: bool = False) -> TransformerConfig:
@@ -111,6 +116,8 @@ def _config(layout: Layout, cuda_graphs: bool, mxfp8: bool = False) -> Transform
             expert_model_parallel_size=layout.ep,
             expert_tensor_parallel_size=layout.etp,
         )
+    if layout.mtp:
+        moe.update(mtp_num_layers=1, mtp_use_repeated_layer=True)
     if mxfp8:
         # MXFP8 GEMMs with MXFP8 parameter storage (--fp8-param-gather).
         moe.update(fp8="e4m3", fp8_recipe="mxfp8", fp8_param=True)
@@ -160,8 +167,10 @@ def _model(config: TransformerConfig) -> HybridModel:
             hybrid_stack_spec=dsa_inference_stack_spec if optimized else dsa_stack_spec,
             vocab_size=VOCAB_SIZE,
             max_sequence_length=2048,
-            hybrid_layer_pattern="*E*-" if config.num_moe_experts else "*-*-",
-            position_embedding_type="rope",
+            hybrid_layer_pattern=("*E*-" if config.num_moe_experts else "*-*-")
+            + ("/*-" if config.mtp_num_layers else ""),
+            # The MTP draft KV cache takes no positional embedding; the indexer keeps its RoPE.
+            position_embedding_type="none" if config.mtp_num_layers else "rope",
             rotary_base=10000,
             rotary_percent=1.0,
         ).cuda()
@@ -186,6 +195,29 @@ def _release_inference_buffers():
 def release_inference_buffers():
     yield
     _release_inference_buffers()
+
+
+def _favor_token_zero(controller):
+    """Add a large logit to token 0 in the main and MTP forwards' logits, so every draft is
+    accepted; the attention, KV and commit paths still run for real. Under TP the logits may be
+    vocab-parallel, where token 0 is on TP rank 0."""
+    model = controller.inference_wrapped_model.model
+    unwrapped = controller._unwrapped_model
+    forward, mtp_step = model.forward, unwrapped.compute_mtp_single_step
+    holds_token_zero = parallel_state.get_tensor_model_parallel_rank() == 0
+
+    def favor(logits):
+        if logits is not None and (logits.size(-1) == VOCAB_SIZE or holds_token_zero):
+            logits[..., 0] += 100.0
+        return logits
+
+    model.forward = lambda *args, **kwargs: favor(forward(*args, **kwargs))
+
+    def favored_mtp_step(*args, **kwargs):
+        hidden_states, logits = mtp_step(*args, **kwargs)
+        return hidden_states, favor(logits)
+
+    unwrapped.compute_mtp_single_step = favored_mtp_step
 
 
 def _owned(layout: Layout, request_id: int) -> bool:
@@ -218,14 +250,18 @@ def _serve(model, config, prompts, dsa_backend, cuda_graphs, layout=Layout()):
             materialize_only_last_token_logits=False,
             use_flashinfer_fused_rope=False,
             dsa_backend=dsa_backend,
+            num_speculative_tokens=2 if layout.mtp else 0,
         ),
     )
+    assert context.enable_mtp_kv_cache == layout.mtp
     controller = TextGenerationController(
         inference_wrapped_model=GPTInferenceWrapper(model, context),
         tokenizer=types.SimpleNamespace(
             vocab_size=VOCAB_SIZE, detokenize=lambda tokens, **kwargs: str(tokens[0])
         ),
     )
+    if layout.accept_drafts:
+        _favor_token_zero(controller)
     delete_cuda_graphs()
     engine = DynamicInferenceEngine(controller, context)
 
@@ -269,6 +305,13 @@ def _serve(model, config, prompts, dsa_backend, cuda_graphs, layout=Layout()):
             controller.dummy_forward()  # Join the EP peers' step.
             dummy_steps += 1
         step += 1
+    if layout.mtp:
+        accepted = int(engine._spec_tokens_accepted_per_pos.sum())
+        print(
+            f"{layout}: accepted {accepted} of "
+            f"{int(engine._spec_tokens_proposed_per_pos.sum())} drafts"
+        )
+        assert accepted > 0 or not (layout.accept_drafts and finished)
     _release_inference_buffers()
     owned = [i for i in range(len(prompts)) if _owned(layout, i)]
     assert sorted(finished) == owned
@@ -372,6 +415,38 @@ LAYOUTS = [
         for dispatcher in ("nvls", "nccl")
         for idle in (False, True)
     ),
+    # MTP speculative decoding (draft, commit and verify forwards) in the same layouts.
+    *(
+        pytest.param(
+            "flashinfer",
+            True,
+            Layout(tp=2, sequence_parallel=True, mtp=True, accept_drafts=accept),
+            id=f"mtp-tp2-sp-{'accepted' if accept else 'rejected'}",
+        )
+        for accept in (False, True)
+    ),
+    pytest.param(
+        "flashinfer",
+        True,
+        Layout(tp=2, sequence_parallel=True, moe=True, etp=2, mtp=True, accept_drafts=True),
+        id="mtp-moe-tp2-etp2-sp-nvls-accepted",
+    ),
+    *(
+        pytest.param(
+            "flashinfer",
+            True,
+            Layout(
+                moe=True,
+                ep=2,
+                dispatcher=dispatcher,
+                idle_ep_rank=idle,
+                mtp=True,
+                accept_drafts=True,
+            ),
+            id=f"mtp-moe-ep2-{'idle_rank' if idle else 'dp2'}-{dispatcher}-accepted",
+        )
+        for dispatcher, idle in (("nvls", True), ("nccl", False))
+    ),
 ]
 
 
@@ -387,7 +462,7 @@ def test_parallel_layout_matches_one_rank(tmp_path_dist_ckpt, dsa_backend, cuda_
     Utils.initialize_model_parallel(1, 1)  # The checkpoint directory syncs ranks.
     name = f"dsa_gqa_tp_{dsa_backend}_{cuda_graphs}_" + "_".join(map(str, astuple(layout)))
     with TempNamedDir(tmp_path_dist_ckpt / name) as checkpoint:
-        reference = Layout(moe=layout.moe)
+        reference = Layout(moe=layout.moe, mtp=layout.mtp, accept_drafts=layout.accept_drafts)
         for parallel in (reference, layout):
             Utils.initialize_model_parallel(
                 parallel.tp,

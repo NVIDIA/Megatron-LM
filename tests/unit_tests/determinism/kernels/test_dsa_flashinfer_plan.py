@@ -29,7 +29,7 @@ def test_fill_page_table_replay():
 
 def test_gpu_staged_decode_plan_replay():
     """The all-decode-path plan the MTP forwards stage on the GPU (decode rows, their key counts
-    and the page table, with -1 padding requests clamped out) replays bit-exactly."""
+    and the page table, with -1 blocks mapped to the dummy block) replays bit-exactly."""
     from megatron.core.inference.contexts.attention_context.dsa_flashinfer_metadata import (
         FlashInferDSAMetadata,
     )
@@ -52,7 +52,7 @@ def test_gpu_staged_decode_plan_replay():
     row_lengths = torch.randint(1, blocks * PAGE, (6,), device="cuda", dtype=torch.int32)
 
     def stage(table, row_lengths):
-        metadata.stage_decode_rows(row_requests, row_lengths, 8, requests, table)
+        metadata.stage_decode_rows(row_requests, row_lengths, 8, requests, table, dummy_block=8)
         plan = metadata.plan()
         return plan.decode_requests.clone(), plan.decode_lengths.clone(), plan.page_table.clone()
 
