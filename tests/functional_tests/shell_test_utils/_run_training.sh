@@ -233,8 +233,13 @@ DISTRIBUTED_ARGS=(
 
 # On Grace (aarch64), inference engines check that each rank is bound to its GPU's NUMA node.
 MODE=$(/usr/local/bin/yq '.MODE // "pretraining"' "$TRAINING_PARAMS_PATH")
-if [[ "$(uname -m)" == "aarch64" && "$LAUNCHER" == "torchrun" && ( "$MODE" == "inference" || "$MODE" == "rl" ) ]]; then
-    DISTRIBUTED_ARGS+=(--numa-binding node)
+if [[ "$(uname -m)" == "aarch64" && ( "$MODE" == "inference" || "$MODE" == "rl" ) ]]; then
+    if [[ "$LAUNCHER" == "torchrun" ]]; then
+        DISTRIBUTED_ARGS+=(--numa-binding node)
+    else
+        # ft_launcher has no --numa-binding, so skip the check.
+        PARAMS+=(--no-require-gpu-local-cpu-affinity)
+    fi
 fi
 
 FT_LAUNCHER_ARGS=(
