@@ -2522,6 +2522,23 @@ def _packed_forward_step(data_iterator, model):
     return output, loss_func
 
 
+def _assert_moe_within_static_budgets(model: GPTModel, when: str) -> None:
+    """A dispatcher that received more tokens than its rank capacity holds has dropped tokens,
+    and a paged stash that overflowed has lost activations. The training loop stops or reruns
+    such a step; a test that goes on compares two results of another computation."""
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.transformer.moe.paged_stash import check_paged_stash_overflow
+
+    for name, module in model.named_modules():
+        if isinstance(module, MoELayer) and hasattr(module.token_dispatcher, "check_over_budget"):
+            over_budget = module.token_dispatcher.check_over_budget()
+            assert (
+                over_budget is None or not over_budget.any().item()
+            ), f"{when}: {name} received more tokens than its rank capacity holds"
+    if model.config.moe_paged_stash:
+        assert not check_paged_stash_overflow().any().item(), f"{when}: the paged stash overflowed"
+
+
 def _run_partial_cg_offload_case(
     *, num_layers: int, moe_layer_freq, offload_modules: List[str], **config_overrides
 ) -> None:
@@ -2539,6 +2556,7 @@ def _run_partial_cg_offload_case(
     from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
     from megatron.core.transformer.enums import CudaGraphModule
     from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.transformer.moe.paged_stash import PagedStashManager
 
     os.environ.pop("NVTE_FUSED_ATTN", None)
     os.environ.pop("NVTE_FLASH_ATTN", None)
@@ -2619,6 +2637,9 @@ def _run_partial_cg_offload_case(
             if param.grad is not None
         }
         eager_loss_values = [item["lm loss"].float().cpu() for item in eager_losses]
+        _assert_moe_within_static_budgets(model, "eager iterations")
+        nonfinite = [name for name, grad in eager_grads.items() if not torch.isfinite(grad).all()]
+        assert not nonfinite, f"the eager reference is not finite: {nonfinite[:3]}"
         offload_summary = PipelineOffloadManager.get_instance().offload_summary_bytes
         for offload_module in _offload_summary_groups(offload_modules):
             global_offload_bytes = torch.tensor(
@@ -2636,6 +2657,7 @@ def _run_partial_cg_offload_case(
                 param.grad.zero_()
         losses = _run_partial_cg_pipeline_iteration(model, forward_step)
         torch.cuda.synchronize()
+        _assert_moe_within_static_budgets(model, "replayed iteration")
 
         graph_grads = {
             name: param.grad.detach().float().cpu()
@@ -2660,6 +2682,7 @@ def _run_partial_cg_offload_case(
         destroy_num_microbatches_calculator()
         off_interface.reset_instance()
         reset_hybrid_ep_buffer()
+        PagedStashManager.STASH_MGR = None  # its state machine never returns to 'begin'
         Utils.destroy_model_parallel()
 
 
@@ -2691,9 +2714,17 @@ _CHUNK_WISE_PAGED_STASH_MOE = dict(
     moe_permute_fusion=True,
     moe_use_grouped_tensor=True,
     use_transformer_engine_op_fuser=False,
-    moe_expert_rank_capacity_factor=2.0,
+    # Grouped-tensor experts pad every expert's rows to a multiple of 256
+    # (TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT). A microbatch of the pipeline iteration has 128
+    # tokens, so none of the 4 experts gets more than 128 and each takes 256 rows: the rank
+    # capacity has to hold 4 x 256 = 128 tokens x top-2 x 4.0 rows. With less, HybridEP drops
+    # the tokens of the experts that no longer fit.
+    moe_expert_rank_capacity_factor=4.0,
     moe_paged_stash=True,
-    moe_paged_stash_buffer_size_factor_cuda=2.0,
+    # Negative: sized from the rows that were really stashed (that padding makes them four times
+    # the pre-padding estimate a positive factor starts from), times two: an MXFP8 scale tensor
+    # is a few rows and takes a whole page. No host pages.
+    moe_paged_stash_buffer_size_factor_cuda=-2.0,
     moe_paged_stash_buffer_size_factor_cpu=0.0,
     moe_router_padding_for_quantization=True,
     gated_linear_unit=True,
