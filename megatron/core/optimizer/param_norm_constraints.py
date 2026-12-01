@@ -1,13 +1,23 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Declare post-step L2 norm constraints on vectors of trainable parameters."""
+"""Post-step L2 norm constraints on vectors of trainable parameters.
+
+DistributedOptimizer applies bound constraints with ParamNormPlan.
+get_megatron_optimizer uses ParamNormCheck to validate setup across ranks.
+"""
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
 import torch
+import torch.distributed as dist
+from torch.distributed.tensor import Placement, Replicate, Shard
+
+from .. import tensor_parallel
+from ..fp8_utils import is_grouped_tensor
 
 
 class ParamNormRule(ABC):
@@ -168,3 +178,496 @@ def collect_param_norm_constraints(
         kept = set(params)
         declarations = {p: c for p, c in declarations.items() if p in kept}
     return sorted(declarations.values(), key=lambda constraint: constraint.name)
+
+
+ProcessGroups = tuple[torch.distributed.ProcessGroup, ...]
+
+
+@dataclass(frozen=True)
+class _LocalTile:
+    """Resolved local context of one constraint on this rank.
+
+    ``shape`` is the TP/GTP-local matrix, including ``pad_rows`` trailing GTP padding rows. The
+    optimizer owns the flat range [start, end). ``end`` stops after the last valid element, so a
+    range of padding only has ``end == start``. A mapping may use ``constraint`` to select
+    vectors; a coordinate added here later must be one that all reduction peers share.
+    """
+
+    constraint: ParamNormConstraint
+    shape: tuple[int, int]
+    pad_rows: int
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class _LocalNormMapping(ABC):
+    """Map each element of the local range [start, end) to the norm slot of its vector.
+
+    Reduction peers allocate ``num_vectors`` slots in the same vector order. A peer with an
+    empty range adds zeros.
+    """
+
+    start: int
+    end: int
+    num_vectors: int
+
+    @abstractmethod
+    def add_square_sums(self, sums: torch.Tensor, shard: torch.Tensor) -> None:
+        """Add the squares of the local elements to their vector slots."""
+
+    @abstractmethod
+    def scale_(self, shard: torch.Tensor, scales: torch.Tensor) -> None:
+        """Multiply each local element in place by the scale of its vector."""
+
+
+@dataclass(frozen=True)
+class _RowNormMapping(_LocalNormMapping):
+    """Map a flat shard of a row-major matrix to one slot per valid row.
+
+    With width 3 and flat range [2, 7), dots mark elements owned by other ranks.
+
+        row 0   . . 1    adds 1² = 1
+        row 1   2 3 4    adds 2² + 3² + 4² = 29
+        row 2   5 . .    adds 5² = 25
+
+    Doubling row 1 changes the local shard from [1, 2, 3, 4, 5] to [1, 4, 6, 8, 5].
+    """
+
+    width: int
+
+    @classmethod
+    def bind(cls, tile: _LocalTile) -> "_RowNormMapping":
+        """Keep a slot for every valid local row, including rows this rank owns only in part."""
+        num_rows, width = tile.shape
+        return cls(tile.start, tile.end, num_vectors=num_rows - tile.pad_rows, width=width)
+
+    def add_square_sums(self, sums: torch.Tensor, shard: torch.Tensor) -> None:
+        """Sum squared shard values by row, including partial first and last rows."""
+        row, offset = divmod(self.start, self.width)
+        position = 0
+        if offset:
+            head = min(self.width - offset, shard.numel())
+            sums[row] += shard[:head].square().sum()
+            position = head
+            row += 1
+        num_full_rows = (shard.numel() - position) // self.width
+        if num_full_rows:
+            full_end = position + num_full_rows * self.width
+            sums[row : row + num_full_rows] += (
+                shard[position:full_end].view(num_full_rows, self.width).square().sum(dim=1)
+            )
+            position = full_end
+            row += num_full_rows
+        if position < shard.numel():
+            sums[row] += shard[position:].square().sum()
+
+    def scale_(self, shard: torch.Tensor, scales: torch.Tensor) -> None:
+        """Multiply each shard element in place by the scale of its row."""
+        rows = torch.arange(self.start, self.end, dtype=torch.int64, device=shard.device).div_(
+            self.width, rounding_mode="floor"
+        )
+        shard.mul_(scales[rows])
+
+
+@dataclass(frozen=True, eq=False)
+class _ParamNormPlanEntry:
+    """A constraint bound to this rank's mapping, its reusable FP32 sums and its groups.
+
+    ``reduction_groups`` hold parts of the same vectors and are reduced in order, starting
+    with the optimizer's DP shard group. ``replica_groups`` hold copies of these vectors and
+    ``partition_groups`` hold the parameter's other vectors. Setup compares peers in all of
+    them; metrics come from rank 0 of the reduction and replica groups.
+    """
+
+    constraint: ParamNormConstraint
+    mapping: _LocalNormMapping
+    square_sums: torch.Tensor
+    reduction_groups: ProcessGroups
+    replica_groups: ProcessGroups
+    partition_groups: ProcessGroups
+
+    def local_master_shard(self) -> torch.Tensor | None:
+        """Return a writable view of this rank's FP32 values, or None if the range is empty.
+
+        An FP32 parameter is scaled in place. A BF16 or FP16 parameter is scaled through its
+        FP32 ``main_param`` shard, which starts at the range's start.
+        """
+        start, end = self.mapping.start, self.mapping.end
+        if start == end:
+            return None
+        parameter = self.constraint.parameter
+        if parameter.dtype == torch.float32:
+            return parameter.view(-1)[start:end]
+        if parameter.main_param is None:
+            raise RuntimeError(f"Could not find the FP32 master shard of {self.constraint.name}")
+        return parameter.main_param[: end - start]
+
+
+@dataclass(frozen=True, eq=False)
+class ParamNormPlan:
+    """Apply one optimizer's constraints, in parameter-name order, after each successful step."""
+
+    entries: tuple[_ParamNormPlanEntry, ...]
+
+    @torch.no_grad()
+    def apply_(self) -> None:
+        """Compute each vector's full norm and scale the elements this rank owns."""
+        for entry in self.entries:
+            if not entry.square_sums.numel():
+                continue  # Every reduction peer holds the same padding-only tile.
+            sums = entry.square_sums.zero_()
+            shard = entry.local_master_shard()
+            if shard is not None:
+                entry.mapping.add_square_sums(sums, shard)
+            # A rank that owns none of the parameter still joins each reduction.
+            for group in entry.reduction_groups:
+                torch.distributed.all_reduce(sums, group=group)
+            scales = entry.constraint.rule.multipliers(sums.sqrt())
+            if shard is not None:
+                entry.mapping.scale_(shard, scales)
+
+
+@dataclass(frozen=True)
+class _NormLayout:
+    """A vector axis's local mapping and the TP/GTP placements it implements.
+
+    A placement's role says how the ranks of its group share vectors: "reduction" (parts of
+    each vector, so the group is reduced after the DP shard group), "replica" (copies) or
+    "partition" (distinct vectors). Placements that are not listed are not implemented.
+    """
+
+    bind_mapping: Callable[[_LocalTile], _LocalNormMapping]
+    placement_roles: dict[Placement, Literal["reduction", "replica", "partition"]]
+
+
+_NORM_LAYOUT_BY_VECTOR_AXIS = {
+    # Rows are whole on each TP and GTP rank: vocabulary-parallel and GTP shards own distinct
+    # rows. Rows split by TP Shard(1) would add a TP reduction and are not implemented yet.
+    "rows": _NormLayout(_RowNormMapping.bind, {Replicate(): "replica", Shard(0): "partition"})
+}
+
+
+def _model_parallel_placements(parameter: torch.nn.Parameter, chunk, name: str) -> tuple:
+    """Return (axis, placement, group) for the TP and GTP axes of a TP/GTP-local weight.
+
+    The groups come from the DDP-wrapped chunk, or from the weight itself when GTP shards it. A
+    chunk may omit a group whose axis has one rank.
+    """
+    tp, tp_group = Replicate(), getattr(chunk, "tp_group", None)
+    if tp_group is None and chunk.config.tensor_model_parallel_size > 1:
+        raise ValueError(f"Missing tp group of a tensor-parallel model chunk for {name}")
+    if getattr(parameter, "tensor_model_parallel", False):
+        partition_dim = getattr(parameter, "partition_dim", None)
+        if partition_dim not in (0, 1):
+            raise ValueError(f"A TP-sharded matrix must have partition_dim 0 or 1: {name}")
+        tp = Shard(partition_dim)
+    if getattr(parameter, "is_gtp_weight_remat", False):
+        # Weight rematerialization shards dimension 0 of the TP-local weight.
+        gtp, gtp_group = Shard(0), getattr(parameter, "group", None)
+        if gtp_group is None:
+            raise ValueError(f"Missing gtp_remat group of the GTP-sharded weight {name}")
+    else:
+        gtp, gtp_group = Replicate(), getattr(chunk, "gtp_remat_group", None)
+        if gtp_group is None and chunk.config.gtp_weight_remat_size > 1:
+            raise ValueError(f"Missing gtp_remat group of a GTP-parallel model chunk for {name}")
+    return (("TP", tp, tp_group), ("GTP", gtp, gtp_group))
+
+
+def bind_param_norm_constraint(
+    constraint: ParamNormConstraint,
+    *,
+    chunk,
+    local_range: Callable[[torch.nn.Parameter], tuple[int, int]],
+    data_parallel_group: torch.distributed.ProcessGroup,
+) -> _ParamNormPlanEntry:
+    """Build this rank's vector mapping and process groups for one norm constraint.
+
+    ``local_range(parameter)`` gives the optimizer's flat slice of the TP/GTP-local weight.
+    The vector axis selects how its unpadded elements map to norm slots. The DP group sums
+    shard contributions first. A TP or GTP group joins the reduction only if its placement
+    splits a vector across ranks.
+    """
+    parameter, name = constraint.parameter, constraint.name
+    if (
+        is_grouped_tensor(parameter)
+        or parameter.ndim > 2
+        or not getattr(parameter, "allreduce", True)
+    ):
+        raise NotImplementedError(
+            f"Parameter norm layouts for grouped, N-D or expert weights are not implemented: {name}"
+        )
+    if parameter.ndim < 2 or parameter.shape[1] == 0:
+        raise ValueError(f"Parameter norm constraints need a 2-D weight with nonempty rows: {name}")
+    if parameter.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        raise TypeError(f"Parameter norm constraints need an FP32, FP16 or BF16 weight: {name}")
+    placements = _model_parallel_placements(parameter, chunk, name)
+    layout = _NORM_LAYOUT_BY_VECTOR_AXIS.get(constraint.vector_axis)
+    if layout is None or any(p not in layout.placement_roles for _, p, _ in placements):
+        described = ", ".join(f"{axis} {placement!r}" for axis, placement, _ in placements)
+        raise NotImplementedError(
+            f"Parameter norm layout for {name} is not implemented: "
+            f"vector_axis={constraint.vector_axis!r}, {described}"
+        )
+    # ParamNormPlan.apply_() reduces over DP first, then any TP or GTP group assigned the
+    # "reduction" role below. For complete rows, TP and GTP are replicas or partitions,
+    # so only DP combines the row sums.
+    groups = {"reduction": [data_parallel_group], "replica": [], "partition": []}
+    for _, placement, group in placements:
+        if group is not None and group.size() > 1:
+            groups[layout.placement_roles[placement]].append(group)
+
+    num_rows, width = parameter.shape
+    padding = tensor_parallel.gtp_local_pad_zero_count(parameter, 0, parameter.numel())
+    pad_rows, remainder = divmod(padding, width)
+    if remainder:
+        raise RuntimeError(f"GTP padding of {name} must contain complete rows")
+    start, end = local_range(parameter)
+    if not 0 <= start <= end <= parameter.numel():
+        raise ValueError(f"The optimizer's range [{start}, {end}) lies outside {name}")
+    # A range of padding only keeps its start, where the FP32 master shard begins.
+    valid_end = (num_rows - pad_rows) * width
+    tile = _LocalTile(
+        constraint, (num_rows, width), pad_rows, start, max(start, min(end, valid_end))
+    )
+    mapping = layout.bind_mapping(tile)
+    return _ParamNormPlanEntry(
+        constraint,
+        mapping,
+        torch.zeros(mapping.num_vectors, dtype=torch.float32, device=parameter.device),
+        reduction_groups=tuple(groups["reduction"]),
+        replica_groups=tuple(groups["replica"]),
+        partition_groups=tuple(groups["partition"]),
+    )
+
+
+_ERROR_TYPES = (ValueError, TypeError, NotImplementedError, RuntimeError)
+
+
+class ParamNormCheck:
+    """One coordinated setup check per ``get_megatron_optimizer`` call.
+
+    All construction peers (``process_group``) enter the same collectives. ``_get_param_groups``
+    exchanges whether any peer has a recipe, so peers without one still join, and raises errors
+    recorded so far on every peer. Once all optimizers exist, ``validate`` raises the first
+    recorded error or failed check on every peer:
+
+    - each selected parameter has exactly one DistributedOptimizer owner;
+    - for each optimizer and group, every expected peer reports the same ordered entries (an
+      empty report is data), and no stub peer skips a reduction that an active peer schedules;
+    - per embedding group, the trainable shared-embedding copies have the same rules.
+
+    Tied copies use the model's ``embd_group`` or the optimizer's ``pg_collection.embd``.
+    When both identify a group, their member ranks must agree. An active tied group must lie
+    inside the construction group, as must groups that reduce or replicate constrained vectors.
+    Vocabulary partitions hold distinct rows and are compared within the construction group.
+    """
+
+    def __init__(
+        self, model_chunks, recipe: ParamNormRecipe | None, pg_collection, process_group
+    ) -> None:
+        self.model_chunks = model_chunks
+        self.recipe = recipe
+        self.pg_collection = pg_collection
+        self.process_group = process_group
+        self.required = False
+        self.error: tuple[type, str] | None = None
+        self._cause: Exception | None = None
+        self._optimizer_records = []
+
+    def record_error(self, error: Exception) -> None:
+        """Keep the first local error for every peer to raise.
+
+        Peers raise it as the first ``_ERROR_TYPES`` class in its MRO, or else as ValueError.
+        """
+        if self.error is None:
+            kind = next((t for t in type(error).__mro__ if t in _ERROR_TYPES), ValueError)
+            self.error, self._cause = (kind, str(error)), error
+
+    def record_distributed_optimizer(self, plan, data_parallel_group, *, stub: bool) -> None:
+        """Record the plan, DP group and stub status so peers can compare optimizers in order."""
+        self._optimizer_records.append((plan, data_parallel_group, stub))
+
+    def exchange_state(self) -> tuple:
+        """Return what ``_get_param_groups`` sends with the parameter-group keys."""
+        return dist.get_rank(), self.recipe is not None, self.error
+
+    def merge_exchange(self, states) -> None:
+        """Agree to validate if any peer has a recipe, and raise errors recorded by now."""
+        states = [state for state in states if state is not None]
+        self.required |= any(has_recipe for _, has_recipe, _ in states)
+        _raise_first_error([(rank, error) for rank, _, error in states], self._cause)
+
+    def validate(self) -> None:
+        """Raise the same error on every construction peer if any peer's setup is invalid."""
+        if not self.required:
+            return
+        tables, tied = {}, None
+        if self.error is None:
+            try:
+                constraints = []
+                if self.recipe is not None:
+                    constraints = collect_param_norm_constraints(self.model_chunks, self.recipe)
+                self._check_owners(constraints)
+                tables, tied = self._tables(), self._tied_report(constraints)
+            except Exception as error:  # Peers wait for this rank in the gather below.
+                self.record_error(error)
+        reports = [None] * dist.get_world_size(self.process_group)
+        report = (dist.get_rank(), self.error, tables, tied)
+        dist.all_gather_object(reports, report, group=self.process_group)
+        _raise_first_error([(rank, error) for rank, error, _, _ in reports], self._cause)
+        domain = dist.get_process_group_ranks(self.process_group or dist.group.WORLD)
+        _compare(reports, set(domain))
+
+    def _check_owners(self, constraints) -> None:
+        owners = defaultdict(int)
+        for plan, _, _ in self._optimizer_records:
+            for entry in plan.entries if plan is not None else ():
+                owners[entry.constraint.parameter] += 1
+        for constraint in constraints:
+            if owners[constraint.parameter] != 1:
+                raise ValueError(
+                    f"{constraint.name} has a norm constraint, so exactly one "
+                    f"DistributedOptimizer must own it; found {owners[constraint.parameter]}"
+                )
+
+    def _tables(self) -> dict:
+        """Map (kind, optimizer index, group) to members, stub status and scheduled rows."""
+        tables = {}
+        full_dp = self.pg_collection.dp_cp or self.pg_collection.dp
+
+        def rows(kind, optimizer_index, group, stub=False):
+            key = (kind, optimizer_index, group.group_name)
+            if key not in tables:
+                tables[key] = (tuple(dist.get_process_group_ranks(group)), stub, [])
+            return tables[key][2]
+
+        for optimizer_index, (plan, dp_group, stub) in enumerate(self._optimizer_records):
+            if dp_group.size() > 1:
+                rows("reduction", optimizer_index, dp_group, stub)  # Report even when empty.
+            for entry in plan.entries if plan is not None else ():
+                name, rule = entry.constraint.name, entry.constraint.validation_key()
+                for index, group in enumerate(entry.reduction_groups):
+                    if group.size() > 1:
+                        rows("reduction", optimizer_index, group).append(
+                            (name, rule, index, entry.square_sums.numel())
+                        )
+                for kind, groups in (
+                    ("replica", entry.replica_groups),
+                    ("partition", entry.partition_groups),
+                ):
+                    for group in groups:
+                        rows(kind, optimizer_index, group).append((name, rule))
+                # Ranks of other distributed-optimizer instances hold copies of this shard.
+                if full_dp is not None and full_dp.size() > dp_group.size():
+                    rows("replica", optimizer_index, full_dp).append((name, rule))
+        return tables
+
+    def _tied_report(self, constraints):
+        """Return the embedding group and the rule of each trainable tied copy, or None.
+
+        A copy the recipe skips reports None. A frozen copy, such as a distillation teacher's,
+        is not updated and is left out. A copy with a rule needs a known embedding group.
+        """
+        constrained = {c.parameter: c for c in constraints}
+        copies = dict.fromkeys(
+            param
+            for chunk in self.model_chunks
+            for param in chunk.parameters()
+            if param.requires_grad and getattr(param, "shared_embedding", False)
+        )
+        if not copies:
+            return None
+        model_groups = _model_embedding_groups(self.model_chunks, copies)
+        embd = self.pg_collection.embd
+        groups = set(model_groups.values())
+        if embd is not None:
+            groups.add(embd)
+        else:
+            for param in copies:
+                if param in constrained and param not in model_groups:
+                    name = constrained[param].name
+                    raise ValueError(
+                        f"Cannot find the embedding group of the tied copy {name}. "
+                        "Pass get_megatron_optimizer a pg_collection with embd"
+                    )
+            copies = model_groups
+        # Tied rules are compared on the construction group. Only the endpoint ranks matter.
+        memberships = {tuple(sorted(dist.get_process_group_ranks(group))) for group in groups}
+        if len(memberships) > 1:
+            raise ValueError(
+                f"Tied embedding groups disagree on member ranks: {sorted(memberships)}"
+            )
+        if not memberships:
+            return None
+        rules = [constrained[p].validation_key() if p in constrained else None for p in copies]
+        return memberships.pop(), sorted(rules, key=repr)
+
+
+def _model_embedding_groups(model_chunks, copies):
+    """Return the innermost model embedding group known for each trainable tied copy."""
+    groups = {}
+    for chunk in model_chunks:
+        for module in chunk.modules():  # Outer modules come first, so the innermost holder wins.
+            group = getattr(module, "embd_group", None)
+            if group is not None:
+                groups.update((param, group) for param in module.parameters() if param in copies)
+    return groups
+
+
+def _raise_first_error(errors, cause: Exception | None) -> None:
+    """Raise the first recorded error, chained to the original exception on its own rank."""
+    for rank, error in errors:
+        if error is not None:
+            kind, message = error
+            original = cause if rank == dist.get_rank() else None
+            raise kind(f"Parameter norm setup failed on rank {rank}: {message}") from original
+
+
+def _compare(reports, domain: set[int]) -> None:
+    """Raise if a group misses a peer, differs, or leaves the domain with an entry or rule.
+
+    A tied copy without a rule reports None, which must match its peers but may leave the domain.
+    """
+    by_key = defaultdict(list)
+    for rank, _, tables, tied in reports:
+        for key, value in tables.items():
+            by_key[key].append((rank, value))
+        if tied is not None:
+            members, rules = tied
+            by_key[("tied", -1, members)].append((rank, (members, False, rules)))
+    for key in sorted(by_key, key=repr):
+        kind, optimizer_index, _ = key
+        participants = by_key[key]
+        expected = set(participants[0][1][0])
+        group = f"{kind} group {sorted(expected)}"
+        if optimizer_index >= 0:
+            group += f" of DistributedOptimizer {optimizer_index}"
+        if kind == "partition":
+            expected &= domain
+        elif not expected <= domain:
+            if all(row is None for _, (_, _, rows) in participants for row in rows):
+                continue  # No peer here schedules work on this group or ties a rule through it.
+            raise ValueError(
+                f"Parameter norm {group} extends outside the optimizer construction group "
+                f"{sorted(domain)}; pass a param_group_process_group that contains it"
+            )
+        reported = {rank for rank, _ in participants}
+        if reported != expected:
+            raise ValueError(
+                f"Parameter norm plans differ in {group}: ranks {sorted(expected - reported)} "
+                f"did not report the plan that ranks {sorted(reported)} reported"
+            )
+        stubs = [rank for rank, (_, stub, _) in participants if stub]
+        active = [(rank, rows) for rank, (_, stub, rows) in participants if not stub]
+        if stubs and any(rows for _, rows in active):
+            raise ValueError(
+                f"Parameter norm {group}: the stub optimizer on rank {stubs[0]} would skip "
+                "reductions that its peers schedule"
+            )
+        for rank, rows in active[1:]:
+            if rows != active[0][1]:
+                raise ValueError(
+                    f"Parameter norm plans differ in {group}: rank {active[0][0]} has "
+                    f"{active[0][1]}, rank {rank} has {rows}"
+                )

@@ -65,7 +65,6 @@ from ..fp8_utils import (
 from ..full_cuda_graph import FullIterationGradCopy
 from ..transformer.fsdp_dtensor_checkpoint import handle_experts_in_state_dict
 from ..transformer.module import MegatronModule
-from .apply_param_norm_constraints import ParamNormPlan, bind_param_norm_constraint
 from .grad_scaler import MegatronGradScaler
 from .optimizer import (
     MixedPrecisionOptimizer,
@@ -80,11 +79,13 @@ from .param_layout import FullParamLayout, PerBufferParamLayout, pad_bucket_end,
 from .param_norm_constraints import (
     EmbeddingMinNorm,
     EmbeddingMinNormStats,
+    ParamNormCheck,
+    ParamNormPlan,
     ParamNormRecipe,
+    bind_param_norm_constraint,
     collect_param_norm_constraints,
     get_param_norm_recipe,
 )
-from .param_norm_validation import ParamNormCheck
 
 logger = getLogger(__name__)
 

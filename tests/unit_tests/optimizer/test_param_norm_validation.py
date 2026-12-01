@@ -13,11 +13,10 @@ import torch.distributed as dist
 from torch.distributed.tensor import Shard
 
 from megatron.core.optimizer import _get_megatron_optimizer_based_on_param_groups, _get_param_groups
-from megatron.core.optimizer import apply_param_norm_constraints as norm_binding
+from megatron.core.optimizer import param_norm_constraints as norm_binding
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
-from megatron.core.optimizer.param_norm_constraints import get_param_norm_recipe
-from megatron.core.optimizer.param_norm_validation import ParamNormCheck
+from megatron.core.optimizer.param_norm_constraints import ParamNormCheck, get_param_norm_recipe
 from megatron.core.process_groups_config import ProcessGroupCollection
 
 TIMEOUT = timedelta(seconds=30)

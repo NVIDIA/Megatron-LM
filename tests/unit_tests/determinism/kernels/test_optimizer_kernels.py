@@ -18,10 +18,6 @@ from megatron.core.optimizer import (
     _get_param_groups,
     get_standard_config_overrides,
 )
-from megatron.core.optimizer.apply_param_norm_constraints import (
-    ParamNormPlan,
-    bind_param_norm_constraint,
-)
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
@@ -29,6 +25,8 @@ from megatron.core.optimizer.param_norm_constraints import (
     EmbeddingMinNorm,
     EmbeddingMinNormStats,
     ParamNormConstraint,
+    ParamNormPlan,
+    bind_param_norm_constraint,
 )
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl

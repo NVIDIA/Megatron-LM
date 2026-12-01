@@ -792,7 +792,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="param_norm_constraints",
-        sources=("megatron/core/optimizer/apply_param_norm_constraints.py",),
+        sources=("megatron/core/optimizer/param_norm_constraints.py",),
         tests=(K + "test_optimizer_kernels.py",),
         kind="torch-op",
         notes="Embedding row sums of squares and rescaling on flat FP32 optimizer shards.",

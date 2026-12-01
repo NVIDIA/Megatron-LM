@@ -89,8 +89,11 @@ from .optimizer_config import (
     SGDOptimizerConfig,
     resolve_layer_wise_distributed_optimizer,
 )
-from .param_norm_constraints import collect_param_norm_constraints, get_param_norm_recipe
-from .param_norm_validation import ParamNormCheck
+from .param_norm_constraints import (
+    ParamNormCheck,
+    collect_param_norm_constraints,
+    get_param_norm_recipe,
+)
 
 logger = logging.getLogger(__name__)
 

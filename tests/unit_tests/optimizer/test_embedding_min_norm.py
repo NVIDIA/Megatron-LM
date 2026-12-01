@@ -15,17 +15,17 @@ from megatron.core.optimizer import (
     _get_megatron_optimizer_based_on_param_groups,
     get_megatron_optimizer,
 )
-from megatron.core.optimizer.apply_param_norm_constraints import bind_param_norm_constraint
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer import MixedPrecisionOptimizer, copy_optimizer_param_metadata
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 from megatron.core.optimizer.param_norm_constraints import (
     EmbeddingMinNorm,
     EmbeddingMinNormRecipe,
+    ParamNormCheck,
     ParamNormConstraint,
+    bind_param_norm_constraint,
     collect_param_norm_constraints,
 )
-from megatron.core.optimizer.param_norm_validation import ParamNormCheck
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -285,7 +285,7 @@ def test_binder_rejects_unimplemented_layouts_and_invalid_inputs(
     for key, value in attrs.items():
         setattr(weight, key, value)
     monkeypatch.setattr(  # Stands in for a Transformer Engine grouped tensor.
-        "megatron.core.optimizer.apply_param_norm_constraints.is_grouped_tensor",
+        "megatron.core.optimizer.param_norm_constraints.is_grouped_tensor",
         lambda tensor: getattr(tensor, "grouped", False),
     )
     constraint = ParamNormConstraint(weight, EmbeddingMinNorm(1.0), vector_axis="rows", name="w")
