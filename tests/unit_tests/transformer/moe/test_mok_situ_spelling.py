@@ -63,10 +63,19 @@ def test_tanh_clamped_silu_glu_is_situlu(betas, sigma):
     torch.testing.assert_close(x.grad, y.grad, rtol=0, atol=0)
 
 
-def test_mok_accepts_tanh_clamped_situ_glu():
-    config = _mok_config()
-    assert config.moe_megakernel_backend == "mok"
-    assert config.activation_func is F.silu
+@pytest.mark.parametrize("replicas", [False, True], ids=["owner-only", "moonep"])
+@pytest.mark.parametrize("activation", [F.silu, situlu], ids=["tanh-clamped-silu", "situlu"])
+def test_mok_accepts_both_situ_spellings(activation, replicas):
+    config = _mok_config(
+        activation_func=activation,
+        activation_func_tanh_clamp_scale=4.0 if activation is F.silu else None,
+        activation_func_tanh_clamp_scale_linear=25.0 if activation is F.silu else None,
+        moe_virtual_expert_load_balance=replicas,
+        moe_latent_size=128,
+        moe_router_dtype="fp32",
+        params_dtype=torch.bfloat16,
+    )
+    assert config.activation_func is activation
 
 
 @pytest.mark.parametrize(

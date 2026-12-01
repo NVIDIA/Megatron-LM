@@ -29,7 +29,7 @@ from megatron.core.utils import nvtx_decorator
 class _MoKReplicaPool(_VirtualExpertStorage):
     """Two physical weight orientations and a single FP32 gradient arena."""
 
-    def __init__(self, group, layout):
+    def __init__(self, group, layout) -> None:
         self.column = None
         self.slot_views = self.slot_grads = ()
         # MoK consumes raw slot tensors rather than TE Parameter wrappers.
@@ -100,7 +100,7 @@ class MoKVirtualExperts:
     _planners = {}
     _pools = {}
 
-    def __init__(self, config, ep_group, num_local_experts):
+    def __init__(self, config, ep_group, num_local_experts) -> None:
         self.config = config
         self.group = ep_group
         self.num_local_experts = num_local_experts

@@ -35,7 +35,7 @@ def _owner_members(params, native):
 class MoKVirtualLayout:
     """Exchange replicas through MoonEP while leaving MoK and the optimizer on their native APIs."""
 
-    def __init__(self, config, group, num_local_experts):
+    def __init__(self, config, group, num_local_experts) -> None:
         from megatron.core.transformer.moe.mok_virtual_experts import MoKVirtualExperts
 
         try:

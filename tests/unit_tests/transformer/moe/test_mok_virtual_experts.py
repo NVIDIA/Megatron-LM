@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from megatron.core.activations import situlu
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_submodules,
@@ -59,9 +60,10 @@ def _module(groups, replicas):
             schedule_capacity_multiplier=2.0,
         ),
         gated_linear_unit=True,
-        activation_func=F.silu,
-        activation_func_tanh_clamp_scale=4.0,
-        activation_func_tanh_clamp_scale_linear=25.0,
+        # Use both equivalent SiTU spellings across the owner/replica comparison.
+        activation_func=situlu if replicas else F.silu,
+        activation_func_tanh_clamp_scale=None if replicas else 4.0,
+        activation_func_tanh_clamp_scale_linear=None if replicas else 25.0,
         add_bias_linear=False,
         gradient_accumulation_fusion=True,
         params_dtype=torch.bfloat16,

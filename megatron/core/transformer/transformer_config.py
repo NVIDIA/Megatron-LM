@@ -4086,15 +4086,17 @@ class TransformerConfig(ModelParallelConfig):
                 "sinkhorn" not in ((routing,) if isinstance(routing, str) else routing),
                 "no sinkhorn routing",
             )
-            require(
-                (self.gated_linear_unit and self.activation_func in (F.silu, quick_gelu))
-                or (
-                    not self.gated_linear_unit
-                    and self.activation_func == squared_relu
-                    and self.use_fused_weighted_squared_relu
-                ),
-                "fused SwiGLU, quick-GeGLU, or weighted squared-ReLU activation",
-            )
+            if not mok:
+                # MoK validates its own fused activations below, with or without replicas.
+                require(
+                    (self.gated_linear_unit and self.activation_func in (F.silu, quick_gelu))
+                    or (
+                        not self.gated_linear_unit
+                        and self.activation_func == squared_relu
+                        and self.use_fused_weighted_squared_relu
+                    ),
+                    "fused SwiGLU, quick-GeGLU, or weighted squared-ReLU activation",
+                )
             require(
                 (self.moe_latent_size or self.hidden_size) % 128 == 0,
                 "moe_latent_size (or hidden_size) divisible by 128",
