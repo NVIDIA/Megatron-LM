@@ -461,8 +461,10 @@ def stack_gemma4_layer_masks(image_block_mask: Tensor, caller_restrictions: Tens
     """Stack a vision-language model's per-pattern attention masks with the caller's restrictions.
 
     Layers with bidirectional image attention take the first mask, which keeps the image blocks
-    open; every other layer takes the second, which is causal. The caller's restrictions apply to
-    past and present keys only, so the image blocks never reopen padding or a document boundary.
+    open; every other layer takes the second, which is causal. The caller's restrictions on past and
+    present keys apply as given, and each one also blocks the mirrored future key, so a document
+    boundary stays closed in both directions, even inside a run of image tokens. Other future
+    restrictions, such as a causal mask's, are the model's own causality, which image blocks open.
     Causal layers otherwise run kernels that ignore an explicit mask, so only a mask stacked this
     way makes them apply one.
 
@@ -478,7 +480,8 @@ def stack_gemma4_layer_masks(image_block_mask: Tensor, caller_restrictions: Tens
     future = torch.ones(seq_len, seq_len, dtype=torch.bool, device=image_block_mask.device).triu(
         diagonal=1
     )
-    restrictions = caller_restrictions & ~future
+    past = caller_restrictions & ~future
+    restrictions = past | past.transpose(-1, -2)
     causal = (future | restrictions).expand_as(image_block_mask)
     return torch.cat([image_block_mask | restrictions, causal], dim=1)
 

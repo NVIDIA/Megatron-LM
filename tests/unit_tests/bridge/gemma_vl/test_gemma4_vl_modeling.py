@@ -275,10 +275,9 @@ class TestCallerAttentionMask:
 
         for mask in (image, causal):
             assert mask[3:, :3].all()  # document B never sees document A
-            assert mask[2, 1]  # the image block never reopens a blocked key
+            # The image block never reopens a blocked key, and the block closes in both directions.
+            assert mask[2, 1] and mask[1, 2]
             assert not mask[4, 3]  # attention within document B is unchanged
-        assert not image[1, 2]  # same-image future attention stays open
-        assert causal[1, 2]  # but not in causal layers
 
     def test_without_a_callers_mask_the_layers_get_the_image_block_mask_alone(self):
         input_ids = torch.tensor([[self.TEXT, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, self.TEXT]])
@@ -287,6 +286,66 @@ class TestCallerAttentionMask:
 
         assert mask.shape == (1, 1, 4, 4)
         assert not mask[0, 0, 1, 2]  # the image block is open
+
+    def test_document_boundary_inside_an_image_run_stays_blocked_in_every_layer(self, monkeypatch):
+        from megatron.bridge.models.gemma import modeling_gemma4
+        from megatron.core.transformer.enums import AttnMaskType
+
+        # Document A: text, image, image. Document B: image, text. One run of image tokens, 1-3,
+        # crosses the boundary.
+        input_ids = torch.tensor(
+            [[self.TEXT, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, self.TEXT]]
+        )
+        document = torch.tensor([0, 0, 0, 1, 1])
+        q = torch.arange(5)[:, None]
+        k = torch.arange(5)[None, :]
+        blocked = (k > q) | (document[:, None] != document[None, :])
+
+        masks = self._mask_reaching_language_model(input_ids, blocked[None, None])
+
+        # Layers pick their mask the way the language model's layers do.
+        captured = []
+
+        def capture(self, query, key, value, attention_mask, *args, **kwargs):
+            captured.append(attention_mask[0, 0])
+            return value
+
+        def fake_init(self, **kwargs):
+            self.attn_mask_type = kwargs["attn_mask_type"]
+            self.scale_mask_softmax = SimpleNamespace(attn_mask_type=kwargs["attn_mask_type"])
+
+        monkeypatch.setattr(modeling_gemma4.DotProductAttention, "__init__", fake_init)
+        monkeypatch.setattr(modeling_gemma4.DotProductAttention, "forward", capture)
+        monkeypatch.setattr(modeling_gemma4.TEDotProductAttention, "forward", capture)
+        dense_config = SimpleNamespace(
+            window_size=(511, 0),
+            window_attn_skip_freq=["sliding_attention", "full_attention"],
+            text_config=SimpleNamespace(use_bidirectional_attention="vision"),
+        )
+        qkv = torch.zeros(5, 1, 1, 4)
+        for layer_number in (1, 2):
+            modeling_gemma4.Gemma4DotProductAttention(
+                config=dense_config,
+                layer_number=layer_number,
+                attn_mask_type=AttnMaskType.causal,
+                attention_type="self",
+            ).forward(qkv, qkv, qkv, masks)
+        for image_bidirectional, window in ((True, 512), (False, None)):
+            te_layer = object.__new__(modeling_gemma4.Gemma4TEDotProductAttention)
+            te_layer._image_bidirectional_attention = image_bidirectional
+            te_layer._left_window = window
+            te_layer.forward(qkv, qkv, qkv, masks, AttnMaskType.causal)
+        dense_sliding, dense_global, te_sliding, te_global = captured
+
+        for sliding in (dense_sliding, te_sliding):
+            # The boundary stays closed in both directions inside the image run.
+            assert sliding[1, 3] and sliding[2, 3] and sliding[3, 1] and sliding[3, 2]
+            # Image tokens of one document still attend to each other in both directions.
+            assert not sliding[1, 2] and not sliding[2, 1]
+        for global_mask in (dense_global, te_global):
+            # Global layers stay causal, with the boundary blocked.
+            assert global_mask[1, 2] and global_mask[3, 1]
+            assert not global_mask[2, 1]
 
     @pytest.mark.parametrize(
         "attention_mask",

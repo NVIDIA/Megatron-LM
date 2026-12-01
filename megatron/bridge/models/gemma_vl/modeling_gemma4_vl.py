@@ -391,7 +391,8 @@ class Gemma4VLModel(MegatronModule):
             )
             if caller_restrictions is not None:
                 # Causality is the model's own, including the future attention inside an image
-                # block, so the caller's mask only restricts past and present keys.
+                # block, so the caller's past and present restrictions decide; the stacked masks
+                # also block their mirrored future keys.
                 seq_len = input_ids.shape[1]
                 past_or_present = torch.ones(
                     (seq_len, seq_len), dtype=torch.bool, device=attention_mask.device
