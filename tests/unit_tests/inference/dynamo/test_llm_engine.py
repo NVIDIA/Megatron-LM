@@ -386,7 +386,6 @@ async def test_decode_claim_expiry_is_retryable_without_read_or_release(monkeypa
     coord = SimpleNamespace(
         instance_id="source",
         known_clients=set(),
-        router_socket=router,
         _send_to_client=router.send_multipart,
         handoff_ownership=ownership,
     )
@@ -507,7 +506,6 @@ async def test_release_reregisters_after_coordinator_replacement():
             coordinator = SimpleNamespace(
                 instance_id=instance_id,
                 known_clients=set(),
-                router_socket=router,
                 _send_to_client=router.send_multipart,
                 _broadcast_to_engines=MagicMock(),
                 handoff_ownership=HandoffOwnership(),

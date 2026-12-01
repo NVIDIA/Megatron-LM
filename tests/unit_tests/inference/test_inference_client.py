@@ -42,7 +42,7 @@ async def test_inference_client_lifecycle():
     # start(): CONNECT is the first frame on the wire and the listener task is running.
     # The coordinator's CONNECT_ACK is observed by that task, not awaited in a
     # blocking handshake.
-    assert isinstance(client.listener_task, asyncio.Task)
+    assert isinstance(client.listener, asyncio.Future)
     assert msgpack.unpackb(fake_socket.sent[0][0], raw=False) == [Headers.CONNECT.value]
     assert not client.connected.is_set()
     fake_socket.deliver(
@@ -105,7 +105,7 @@ async def test_inference_client_lifecycle():
     # stop(): cancels the listener and pending futures, closes the socket + terminates ctx.
     client.stop()
     await _settle()
-    assert client.listener_task.cancelled() or client.listener_task.done()
+    assert client.listener.done()
     assert pending.cancelled()
     assert client.completion_futures == {}
     assert fake_socket.closed and fake_context.termed
@@ -116,7 +116,7 @@ async def test_inference_client_ignores_unknown_reply():
     client, _, fake_socket = _make_client()
     fake_socket.deliver(msgpack.packb([Headers.STOP.value], use_bin_type=True))
     await _settle()
-    assert not client.listener_task.done()
+    assert not client.listener.done()
 
     fut = client.add_request("x", SamplingParams())
     request_id = msgpack.unpackb(_last(fake_socket)[0], raw=False)[1]
@@ -193,7 +193,7 @@ async def test_terminal_error_and_abort_acknowledgement():
         msgpack.packb({}, use_bin_type=True),
     )
     await asyncio.sleep(0.01)
-    assert not client.listener_task.done()
+    assert not client.listener.done()
 
     client.stop()
 

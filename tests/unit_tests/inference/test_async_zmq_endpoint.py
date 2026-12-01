@@ -49,6 +49,13 @@ def _wait_for_message(endpoint, timeout=2.0):
     assert endpoint.socket.poll(timeout=int(timeout * 1000)), "no message arrived"
 
 
+def _unbound_address(make_endpoint):
+    """An address nothing listens on: the one a probe endpoint bound and released."""
+    probe = make_endpoint("PULL", bind=True, bind_host="127.0.0.1")
+    probe.shutdown()
+    return probe.address
+
+
 async def test_async_zmq_endpoint_socket_roundtrips(make_endpoint):
     """Frames cross verbatim both ways, an awaited recv waits for a message, a send never
     waits for a peer that reads nothing, and the drain takes what is queued, in order."""
@@ -83,7 +90,8 @@ async def test_async_zmq_endpoint_socket_roundtrips(make_endpoint):
 
 async def test_async_zmq_endpoint_readable_waits_without_taking(make_endpoint):
     """`readable` returns once a message is queued and leaves it there, including for a
-    message whose descriptor edge a send on the same socket consumed."""
+    message whose descriptor edge a send on the same socket consumed, even a send that
+    raised."""
     router = make_endpoint("ROUTER", bind=True)
     dealer = make_endpoint("DEALER", identity="d", connect=router.address)
     dealer.send([b"hello"])
@@ -109,34 +117,64 @@ async def test_async_zmq_endpoint_readable_waits_without_taking(make_endpoint):
     await asyncio.wait_for(waiting, timeout=2.0)
     assert dealer.drain() == [[b"two"]]
 
+    # A send that raises flags it too: here one to a peer the ROUTER does not know.
+    router.socket.setsockopt(zmq.ROUTER_MANDATORY, 1)
+    assert await asyncio.wait_for(router.recv(), timeout=2.0) == [b"d", b"again"]
+    waiting = asyncio.ensure_future(router.readable())
+    await asyncio.sleep(0.05)
+    dealer.send([b"three"])
+    _wait_for_message(router)
+    with pytest.raises(zmq.ZMQError):
+        router.send([b"nobody", b"lost"])
+    await asyncio.wait_for(waiting, timeout=2.0)
+    assert router.drain() == [[b"d", b"three"]]
+
 
 async def test_async_zmq_endpoint_listener_hands_over_every_message(make_endpoint):
-    """An endpoint given `on_message` gets the listener from `start`: every message reaches
-    the handler, in order, and shutdown ends the listener. One without is read by its owner."""
-    handled = []
+    """An endpoint given `on_message` hands over every message from `start` on, in order,
+    until the handler returns a true result or the endpoint is shut down. One without is
+    read by its owner."""
     router = make_endpoint("ROUTER", bind=True)
-    dealer = make_endpoint(
-        "DEALER", identity="d", connect=router.address, on_message=handled.append
-    )
-    assert dealer.listener_task is None
-    dealer.start()
-    dealer.send([b"hello"])
-    assert await asyncio.wait_for(router.recv(), timeout=2.0) == [b"d", b"hello"]
-    for i in range(5):
-        router.send([b"d", str(i).encode(), b"body"])
-    await _until(lambda: len(handled) == 5)
-    assert handled == [[str(i).encode(), b"body"] for i in range(5)]
-
-    listener = dealer.listener_task
-    dealer.shutdown()
-    await asyncio.wait_for(listener, timeout=2.0)
-
     router.start()
-    assert router.listener_task is None
+    assert router.listener is None
+
+    handled = {b"a": [], b"b": []}
+    dealers = {}
+    for name, messages in handled.items():
+        dealers[name] = dealer = make_endpoint(
+            "DEALER",
+            identity=name.decode(),
+            connect=router.address,
+            on_message=lambda frames, messages=messages: messages.append(frames)
+            or frames == [b"stop"],
+        )
+        assert dealer.listener is None
+        dealer.start()
+        dealer.send([b"hello"])
+        assert await asyncio.wait_for(router.recv(), timeout=2.0) == [name, b"hello"]
+        for i in range(5):
+            router.send([name, str(i).encode(), b"body"])
+    await _until(lambda: all(len(messages) == 5 for messages in handled.values()))
+    for messages in handled.values():
+        assert messages == [[str(i).encode(), b"body"] for i in range(5)]
+
+    # A true result ends it, and the next message stays queued.
+    router.send([b"a", b"stop"])
+    router.send([b"a", b"late"])
+    await asyncio.wait_for(dealers[b"a"].listener, timeout=2.0)
+    assert handled[b"a"][5:] == [[b"stop"]]
+    _wait_for_message(dealers[b"a"])
+    assert dealers[b"a"].drain() == [[b"late"]]
+
+    # So does shutdown.
+    listener = dealers[b"b"].listener
+    dealers[b"b"].shutdown()
+    await asyncio.wait_for(listener, timeout=2.0)
 
 
 async def test_async_zmq_endpoint_shutdown(make_endpoint):
-    """A send after shutdown raises, and only an owned context is terminated."""
+    """A send after shutdown raises, only an owned context is terminated, and the sends
+    still queued are dropped unless shutdown is asked to keep the socket's own linger."""
     endpoint = make_endpoint("PUSH", bind=True)
     endpoint.shutdown()
     assert endpoint.socket.closed and endpoint._ctx.closed
@@ -148,6 +186,32 @@ async def test_async_zmq_endpoint_shutdown(make_endpoint):
     endpoint.shutdown()
     assert endpoint.socket.closed and not shared.closed
     shared.term()
+
+    # Nothing listens yet, so a send stays queued. Shutdown drops it, or with `linger=None`
+    # keeps it for as long as the socket's own LINGER option allows.
+    address = _unbound_address(make_endpoint)
+    dropped = make_endpoint("PUSH", connect=address)
+    dropped.send([b"dropped"])
+    dropped.shutdown()
+    kept = make_endpoint("PUSH", connect=address)
+    kept.socket.setsockopt(zmq.LINGER, 5000)
+    kept.send([b"kept"])
+    closing = asyncio.get_running_loop().run_in_executor(None, kept.shutdown, None)
+    receiver = make_endpoint(
+        "PULL", bind=True, bind_host="127.0.0.1", bind_port=int(address.rsplit(":", 1)[1])
+    )
+    assert receiver.address == address
+    assert await asyncio.wait_for(receiver.recv(), timeout=2.0) == [b"kept"]
+    await asyncio.wait_for(closing, timeout=2.0)
+    assert receiver.drain() == []
+
+
+async def test_async_zmq_endpoint_taken_port_falls_back_to_a_free_one(make_endpoint):
+    """A requested port that cannot be bound is replaced by a random free one."""
+    first = make_endpoint("PULL", bind=True, bind_host="127.0.0.1")
+    port = int(first.address.rsplit(":", 1)[1])
+    second = make_endpoint("PULL", bind=True, bind_host="127.0.0.1", bind_port=port)
+    assert second.address.startswith("tcp://127.0.0.1:") and second.address != first.address
 
 
 async def test_async_zmq_endpoint_xpub_waits_for_subscribers(make_endpoint):

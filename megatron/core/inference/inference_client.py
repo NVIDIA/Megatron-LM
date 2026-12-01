@@ -53,7 +53,7 @@ class InferenceClient(AsyncZmqEndpoint):
 
     The client connects a ZMQ DEALER socket to the coordinator's ROUTER socket.
     Requests are sent with a unique ID, and an `asyncio.Future` is created for
-    each request. A background task awaits replies and resolves the matching
+    each request. Replies are handled as they arrive and resolve the matching
     future; neither a send nor that wait blocks the event loop.
 
     Attributes:
@@ -61,8 +61,8 @@ class InferenceClient(AsyncZmqEndpoint):
         completion_futures (dict[int, asyncio.Future]): A dictionary mapping
             request IDs to the asyncio Future objects that will hold the results.
         next_request_id (int): A counter for generating unique request IDs.
-        listener_task (asyncio.Task): The background task that listens for
-            completed requests.
+        listener (asyncio.Future): Pending while the client handles the
+            coordinator's replies.
         connected (asyncio.Event): Set once the coordinator's CONNECT_ACK arrives.
     """
 
@@ -92,7 +92,7 @@ class InferenceClient(AsyncZmqEndpoint):
             HAVE_MSGPACK
         ), "please install the messagepack library to use InferenceClient - pip install msgpack"
         # DEALER on a private context; the base sets SNDHWM/RCVHWM=0 so a send never
-        # waits at >1000 concurrent requests. Its listener hands every reply to `_handle_reply`.
+        # waits at >1000 concurrent requests. Every reply is handed to `_handle_reply`.
         super().__init__(
             "DEALER", connect=inference_coordinator_address, on_message=self._handle_reply
         )
@@ -622,10 +622,10 @@ class InferenceClient(AsyncZmqEndpoint):
 
     def start(self, loop: Optional[asyncio.AbstractEventLoop] = None):
         """
-        Connects to the coordinator and starts the background listener task.
+        Connects to the coordinator and starts handling its replies.
 
         This must be called before submitting any requests.
-        CONNECT is sent first and the listener then observes the coordinator's CONNECT_ACK.
+        CONNECT is sent first and the coordinator's CONNECT_ACK is then handled like any reply.
         """
         logging.info("Client: Connecting to InferenceCoordinator...")
         self._loop = get_asyncio_loop(loop)

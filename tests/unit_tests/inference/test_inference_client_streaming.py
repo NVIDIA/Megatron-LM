@@ -90,7 +90,7 @@ async def test_streaming_partial_for_unknown_request_is_dropped():
 
     await asyncio.sleep(0.02)
     assert client.streams == {}
-    assert not client.listener_task.done()  # the stray partial did not kill the listener
+    assert not client.listener.done()  # the stray partial did not kill the listener
 
     client.stop()
 

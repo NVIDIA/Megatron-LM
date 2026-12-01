@@ -43,10 +43,10 @@ class _CoordinatorRuntime(CoordinatorThread):
     def __init__(self):
         self.monitor_endpoint = "inproc://coordinator-monitor"
         super().__init__(
-            0, None, setup=lambda c: c.router_socket.monitor(self.monitor_endpoint, zmq.EVENT_ALL)
+            0, None, setup=lambda c: c.socket.monitor(self.monitor_endpoint, zmq.EVENT_ALL)
         )
         assert self.ready.wait(timeout=5.0)
-        self.monitor = self.coordinator.context.socket(zmq.PAIR)
+        self.monitor = self.coordinator.socket.context.socket(zmq.PAIR)
         self.monitor.connect(self.monitor_endpoint)
 
     @property
@@ -69,6 +69,9 @@ class _CoordinatorRuntime(CoordinatorThread):
                 socket.send(msgpack.packb([Headers.SHUTDOWN.value], use_bin_type=True))
             socket.close(linger=100)
             context.term()
+        # Disabling the monitor blocks once this end of it is closed, and the coordinator's
+        # context terminates only after it is: close it between the two.
+        assert self.monitor_disabled.wait(timeout=5.0), "coordinator thread did not stop"
         self.monitor.close(linger=0)
         self.thread.join(timeout=5.0)
         assert not self.thread.is_alive(), "coordinator thread did not stop"
@@ -159,10 +162,54 @@ def _assert_reply(reply, status=Status.FAILED):
 def test_send_to_client_reraises_other_errors(coordinator_runtime):
     coordinator = coordinator_runtime.coordinator
     error = zmq.ZMQError(zmq.EINVAL)
-    with patch.object(coordinator.router_socket, "send_multipart", side_effect=error):
+    with patch.object(coordinator, "send", side_effect=error):
         with pytest.raises(zmq.ZMQError) as caught:
             coordinator._send_to_client([b"client", b"reply"])
     assert caught.value is error
+
+
+@pytest.mark.asyncio
+async def test_engine_that_stops_reading_does_not_stop_the_coordinator(coordinator_runtime):
+    """The loop keeps serving while one engine reads nothing.
+
+    The engine's socket holds one message, so everything else queues in the router. With a
+    send high-water mark (libzmq's default is 1,000) a send to that engine would wait or
+    fail there; the prompts are large so that the kernel's socket buffers hold only a few
+    hundred more.
+    """
+    runtime = coordinator_runtime
+    context = zmq.Context()
+    stalled = context.socket(zmq.DEALER)
+    stalled.setsockopt(zmq.IDENTITY, b"stalled-engine")
+    stalled.setsockopt(zmq.RCVHWM, 1)
+    stalled.connect(runtime.address)
+    stalled.send(b"")
+    client, live = _start_client(runtime), None
+    requests, prompt = 2000, list(range(16384))
+    try:
+        await _eventually(
+            lambda: b"stalled-engine" in runtime.coordinator.identities_of_data_parallel_ranks,
+            "engine did not register",
+        )
+        for _ in range(requests):
+            client.add_request(prompt, SamplingParams(num_tokens_to_generate=1))
+        await _eventually(
+            lambda: runtime.processed[Headers.SUBMIT_REQUEST] == requests,
+            "the coordinator stopped routing behind an engine that reads nothing",
+        )
+        # It still serves: the next request goes to an engine that reads, and completes.
+        live = _EnginePeer(runtime.address, b"live-engine")
+        await runtime.wait_for_engine(live)
+        future = client.add_request([1, 2], SamplingParams(num_tokens_to_generate=1))
+        live.send_reply(live.receive_request())
+        _assert_reply(await asyncio.wait_for(future, timeout=REPLY_TIMEOUT), Status.COMPLETED)
+        runtime.assert_healthy()
+    finally:
+        client.stop()
+        if live is not None:
+            live.close()
+        stalled.close(linger=0)
+        context.term()
 
 
 @pytest.mark.asyncio
@@ -214,7 +261,7 @@ async def test_engine_disconnect_fails_owned_request_and_ignores_late_reply(coor
             barrier = client.add_request([9], SamplingParams(num_tokens_to_generate=1))
             engine.send_reply(engine.receive_request())
             _assert_reply(await asyncio.wait_for(barrier, 5.0), Status.COMPLETED)
-            assert not client.listener_task.done()
+            assert not client.listener.done()
         assert first_client.socket.replies == second_client.socket.replies == {0: 1, 1: 1}
         runtime.assert_requests_retired()
         assert coordinator._pending_counts.tolist() == [0]
