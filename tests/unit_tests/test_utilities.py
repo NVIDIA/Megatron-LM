@@ -287,14 +287,18 @@ class Utils:
     # tests never use Gloo groups can turn it off in its conftest.py: each group costs a
     # TCP rendezvous to create and a blocking teardown to destroy.
     create_gloo_process_groups = True
-    # Whether destroy_model_parallel also destroys the NCCL groups model-parallel init created.
+    # Whether the NCCL groups model-parallel init created are destroyed once their test ends.
     # parallel_state drops its references, but torch keeps every group, and the threads it
     # starts, until destroy_process_group(). A test process that initializes model parallelism
     # in thousands of tests would hold thousands of groups and run out of threads ("Process
-    # group watchdog thread terminated with exception: Resource temporarily unavailable"), so
-    # each test's groups are destroyed when it tears down. A test that must keep its groups past
-    # destroy_model_parallel turns this off in a fixture, with a comment saying why.
+    # group watchdog thread terminated with exception: Resource temporarily unavailable").
+    # destroy_model_parallel and a re-initialization release the groups, and they are destroyed
+    # when the test ends (tests/unit_tests/conftest.py): a test may still use objects built on
+    # them after a re-initialization, such as a checkpoint's device mesh. A test that must keep
+    # its groups longer turns this off in a fixture, with a comment saying why.
     destroy_nccl_process_groups = True
+    # NCCL groups released during the current test, destroyed when it ends.
+    released_nccl_groups = []
 
     @staticmethod
     def initialize_distributed():
@@ -381,25 +385,36 @@ class Utils:
         except Exception:
             Utils.inited = False
             return
-        nccl_groups = []
-        if Utils.destroy_nccl_process_groups:
-            nccl_groups = [
+        Utils.release_model_parallel()
+        Utils.inited = False
+        torch.cuda.memory.empty_cache()
+
+    @staticmethod
+    def release_model_parallel():
+        """Tear down parallel_state and keep its NCCL groups for destroy_released_process_groups.
+
+        parallel_state releases what is built on the groups while they are alive: the NCCL EP
+        context, MoonEP's and the symmetric-memory manager's windows, and the Gloo groups it
+        destroys. It never destroys an NCCL group.
+        """
+        if Utils.destroy_nccl_process_groups and torch.distributed.is_initialized():
+            Utils.released_nccl_groups.extend(
                 group
                 for group in ps._global_process_group_list or ()
                 if group is not None and torch.distributed.get_backend(group) == "nccl"
-            ]
-        # parallel_state first releases what is built on the groups while they are alive: the
-        # NCCL EP context, MoonEP's and the symmetric-memory manager's windows, and the Gloo
-        # groups it destroys. It never destroys an NCCL group, so these are then destroyed here.
+            )
         ps.destroy_model_parallel()
-        for group in nccl_groups:
+
+    @staticmethod
+    def destroy_released_process_groups():
+        """Destroy the NCCL groups released during the test that just ended."""
+        groups, Utils.released_nccl_groups = Utils.released_nccl_groups, []
+        for group in groups:
             torch.distributed.destroy_process_group(group)
-        if Utils.destroy_nccl_process_groups and FP8GlobalStateManager is not None:
+        if groups and FP8GlobalStateManager is not None:
             # TE keeps each FP8 autocast's amax-reduction group and reduces over all of them at
-            # the next autocast exit, which would now reach destroyed groups.
+            # the next autocast exit, which would reach the destroyed groups.
             FP8GlobalStateManager.reset()
-        Utils.inited = False
-        torch.cuda.memory.empty_cache()
 
     @staticmethod
     def initialize_model_parallel(
@@ -419,7 +434,7 @@ class Utils:
             # by peer", and the ranks fall out of step.
             torch.cuda.synchronize()
             torch.distributed.barrier()
-        ps.destroy_model_parallel()
+        Utils.release_model_parallel()
         Utils.initialize_distributed()
         kwargs.setdefault("create_gloo_process_groups", Utils.create_gloo_process_groups)
         ag_groups = ps.initialize_model_parallel(
