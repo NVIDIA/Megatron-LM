@@ -115,6 +115,23 @@ class TestGDPBatchInvariantRecurrence(unittest.TestCase):
             exact(self, alone.detach(), expected[:1])
             exact(self, alone_state.detach(), cache.state[:1])
 
+    def test_returned_state_resumes_training(self):
+        # With B > 1 the boundary state is a batch-strided view into the cache.
+        xs = inputs()
+        initial = torch.randn(2, 24, 128, 64, device="cuda") * 0.1
+        expected, expected_state = train(*xs, initial_state=initial)
+        for grad in (False, True):
+            parts = tuple(x.clone().requires_grad_(grad) for x in xs)
+            # Three updates per token: 16 tokens end exactly on the third block.
+            head, state = train(*(x[:, :16].contiguous() for x in parts), initial_state=initial)
+            self.assertFalse(state.is_contiguous())
+            tail, final = train(*(x[:, 16:].contiguous() for x in parts), initial_state=state)
+            exact(self, torch.cat([head, tail], 1).detach(), expected)
+            exact(self, final.detach(), expected_state)
+            if grad:
+                torch.cat([head, tail], 1).float().square().sum().backward()
+                self.assertTrue(all(torch.isfinite(x.grad).all() for x in parts))
+
     def test_boundaries_and_single_update(self):
         for c in (16, 32):
             for r in (1, 3):

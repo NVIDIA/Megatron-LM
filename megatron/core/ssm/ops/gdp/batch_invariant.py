@@ -1317,13 +1317,14 @@ def train(
     b, t, h, d = q.shape
     if initial_state is None:
         initial_state = torch.zeros((b, h, d, v.shape[-1]), device=q.device, dtype=torch.float32)
+    # Any strides are accepted: a returned boundary state is a batch-strided cache view,
+    # and every consumer copies it into fresh cache storage.
     if (
         initial_state.shape != (b, h, d, v.shape[-1])
         or initial_state.dtype != torch.float32
         or initial_state.device != q.device
-        or not initial_state.is_contiguous()
     ):
-        raise ValueError("initial_state must be contiguous FP32 [B,H,K,V] on input device")
+        raise ValueError("initial_state must be FP32 [B,H,K,V] on input device")
     if not torch.is_grad_enabled() or not any(
         x.requires_grad for x in (q, k, v, g, beta, initial_state)
     ):
