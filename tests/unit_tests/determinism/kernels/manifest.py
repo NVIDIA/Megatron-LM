@@ -433,6 +433,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "MXFP8 ordered row reductions with BF16 master weights replay through TE autograd; "
         "other FP8/FP4 recipes are in the model-level suite. Runtime CP binding and restoration are "
         "replayed through packed SelfAttention in test_runtime_cp_attention.py. "
+        "Batch-invariant all-gather CP attention on FA4 (sbhd and thd) is replayed at CP2/CP4 "
+        "in test_te_wrappers.py. "
         "QB-capable TE routing replays probabilities, gradients, and atomic histograms.",
     ),
     KernelEntry(
