@@ -9,8 +9,8 @@ two data-parallel replicas (NVLS or NCCL dispatcher; both serving, or one idle a
 dummy forwards). Each layout serves requests through the dynamic engine and must reproduce TP1's
 greedy tokens and log-probs: teacher-forced prompt log-probs, which cover prefill (prompts longer
 than the indexer top-k), and generated ones, which cover decode and mixed decode/prefill steps,
-eager and in CUDA graphs; TP2 also with NVFP4 index keys. The same model with MXFP8 GEMMs must
-stay within MXFP8's error of BF16.
+eager and in CUDA graphs. Some layouts also run with NVFP4 index keys. The same model with MXFP8
+GEMMs must stay within MXFP8's error of BF16.
 """
 
 import types
@@ -463,6 +463,25 @@ LAYOUTS = [
         )
         for dispatcher, idle in (("nvls", True), ("nccl", False))
     ),
+    # NVFP4 index keys with MoE layers and with MTP.
+    pytest.param(
+        "flashinfer",
+        True,
+        Layout(tp=2, sequence_parallel=True, moe=True, etp=2, index_key_dtype="nvfp4"),
+        id="flashinfer-nvfp4-moe-tp2-etp2-sp-nvls",
+    ),
+    pytest.param(
+        "flashinfer",
+        True,
+        Layout(moe=True, ep=2, idle_ep_rank=True, index_key_dtype="nvfp4"),
+        id="flashinfer-nvfp4-moe-ep2-idle_rank-nvls",
+    ),
+    pytest.param(
+        "flashinfer",
+        True,
+        Layout(tp=2, sequence_parallel=True, mtp=True, index_key_dtype="nvfp4"),
+        id="mtp-nvfp4-tp2-sp",
+    ),
 ]
 
 
@@ -519,16 +538,18 @@ def test_parallel_layout_matches_one_rank(tmp_path_dist_ckpt, dsa_backend, cuda_
     )
 
 
+@pytest.mark.parametrize("index_key_dtype", ["bf16", "nvfp4"])
 @pytest.mark.parametrize("cuda_graphs", [False, True], ids=["eager", "cuda_graphs"])
-def test_mxfp8_matches_bf16(monkeypatch, cuda_graphs):
+def test_mxfp8_matches_bf16(monkeypatch, cuda_graphs, index_key_dtype):
     """With MXFP8 GEMMs (inference-optimized layers, fp8_recipe='mxfp8', MXFP8 parameters) the
-    model serves within MXFP8's error of BF16 on the same weights. MXFP8 is checked to be in
-    use: every attention, MLP and expert GEMM weight is MCore MXFP8 storage. Padding rows do not
-    reach the live rows' quantization: an MXFP8 GEMM's live rows are bit-identical whatever its
-    padding rows hold (MXFP8 scales each row's 32-element blocks; there is no tensor amax). The
-    GEMMs that run are MCore's MXFP8 GEMMs; no Transformer Engine GEMM takes quantized operands."""
-    _skip_without_backend("flashinfer")
-    layout = Layout(moe=True)
+    model serves within MXFP8's error of BF16 on the same weights, with BF16 or NVFP4 index
+    keys. MXFP8 is checked to be in use: every attention, MLP and expert GEMM weight is MCore
+    MXFP8 storage. Padding rows do not reach the live rows' quantization: an MXFP8 GEMM's live
+    rows are bit-identical whatever its padding rows hold (MXFP8 scales each row's 32-element
+    blocks; there is no tensor amax). The GEMMs that run are MCore's MXFP8 GEMMs; no Transformer
+    Engine GEMM takes quantized operands."""
+    _skip_without_backend("flashinfer", index_key_dtype)
+    layout = Layout(moe=True, index_key_dtype=index_key_dtype)
     prompts = _prompts()
     Utils.initialize_model_parallel(1, 1)
     served = {}

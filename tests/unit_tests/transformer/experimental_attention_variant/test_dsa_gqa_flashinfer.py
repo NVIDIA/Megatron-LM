@@ -390,11 +390,13 @@ PADDING_CASES = {
 
 
 @requires_flashinfer_dsa
+@pytest.mark.parametrize("index_key_dtype", INDEX_KEY_DTYPES)
 @pytest.mark.parametrize("case", list(PADDING_CASES))
-def test_padding_rows_are_zero_and_unwritten_cache_is_never_read(case):
+def test_padding_rows_are_zero_and_unwritten_cache_is_never_read(case, index_key_dtype):
     """Padding rows come out exactly zero and live rows match the exact reference, with NaN in
     every cache slot past a request's keys, in padding requests' pages and unused page-table
-    entries, in the padding rows' queries, and in the allocator's free memory."""
+    entries, in the padding rows' queries, and in the allocator's free memory. NVFP4 index keys
+    poison those slots with NaN scales."""
     query_lengths, kv_lengths, padded_rows, padded_requests, decode_only = PADDING_CASES[case]
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(len(case))
@@ -412,11 +414,13 @@ def test_padding_rows_are_zero_and_unwritten_cache_is_never_read(case):
     )
     table = torch.randperm(num_pages - 1, device=device, dtype=torch.int32)
     table = table.view(padded_requests, max_pages)
+    written = []
     for request, kv_len in enumerate(kv_lengths):
         used = -(-kv_len // page_size)
         table[request, used:] = dummy  # Unused entries: -1 in the block table, then dummy.
         flat = table[request, :used, None] * page_size + torch.arange(page_size, device=device)
         slots = flat.flatten()[:kv_len].long()
+        written.append(slots)
         keys.view(-1, 1, HEAD_DIM)[slots] = torch.randn_like(keys.view(-1, 1, HEAD_DIM)[slots])
         values.view(-1, 1, HEAD_DIM)[slots] = torch.randn_like(keys.view(-1, 1, HEAD_DIM)[slots])
         index_keys.view(-1, INDEX_DIM)[slots] = torch.randn_like(
@@ -457,25 +461,62 @@ def test_padding_rows_are_zero_and_unwritten_cache_is_never_read(case):
         **{name: torch.from_numpy(v).to(device) for name, v in arrays.items()},
     )
 
+    selector_query, selector_keys, index_kwargs = index_query, index_keys, {}
+    if index_key_dtype == "nvfp4":
+        # Every byte 0xFF: E4M3 scale bytes of NaN wherever no key was written.
+        cache = torch.full(
+            dsa_gqa_flashinfer.nvfp4_index_cache_shape(num_pages, page_size),
+            0xFF,
+            device=device,
+            dtype=torch.uint8,
+        )
+        slots = torch.cat(written)
+        packed, scales = dsa_gqa_flashinfer.write_nvfp4_index_keys(
+            index_keys.view(-1, INDEX_DIM)[slots],
+            index_query,
+            cache,
+            slots // page_size,
+            slots % page_size,
+        )
+        index_kwargs = dict(index_query=packed, index_key_cache=cache, index_query_scales=scales)
+        selector_query = _dequantize_nvfp4(packed, scales)
+        selector_keys = _nvfp4_cache_values(cache, num_pages, page_size)
+    else:
+        index_kwargs = dict(index_query=index_query, index_key_cache=index_keys)
+
     _poison_allocator(device)
     output = dsa_gqa_flashinfer.flashinfer_sparse_attention(
         query=query,
         key_cache=keys,
         value_cache=values,
-        index_query=index_query,
-        index_key_cache=index_keys,
         plan=plan,
         index_topk=TOPK,
         softmax_scale=HEAD_DIM**-0.5,
+        **index_kwargs,
     )
     assert output.shape[0] == padded_rows
     assert torch.isfinite(output).all(), "NaN from an unwritten slot or padding reached the output"
     assert torch.count_nonzero(output[real:]) == 0
     requests, lengths = _rows_of(query_lengths, kv_lengths)
+    tied = []
     expected = _reference_rows(
-        query[:real], index_query[:real], keys, values, index_keys, table, requests, lengths
+        query[:real],
+        selector_query[:real],
+        keys,
+        values,
+        selector_keys,
+        table,
+        requests,
+        lengths,
+        tied,
     )
-    torch.testing.assert_close(output[:real].float(), expected, atol=2e-2, rtol=2e-2)
+    # NVFP4 scores can tie at a row's top-k boundary, which the kernels may break either way;
+    # compare the rows with a unique selection.
+    unique = torch.ones(real, dtype=torch.bool, device=device)
+    unique[tied] = False
+    torch.testing.assert_close(
+        output[:real][unique].float(), expected[unique], atol=2e-2, rtol=2e-2
+    )
 
 
 # Dynamic inference context and attention layer.
