@@ -3,11 +3,10 @@
 import contextlib
 from collections.abc import Sequence
 from contextlib import nullcontext
-from typing import List, Union
+from typing import TYPE_CHECKING, List, Union
 
 import torch
 
-from megatron.core.distributed.fsdp.mcore_adapter_v2 import FullyShardedDataParallelV2
 from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import (
     any_sharding_strategy_in,
     find_megatron_fsdp,
@@ -22,6 +21,10 @@ from megatron.core.pipeline_parallel.utils import (
     set_streams,
 )
 from megatron.core.utils import get_attr_wrapped_model
+
+if TYPE_CHECKING:
+    from megatron.core.distributed.fsdp.mcore_adapter_v2 import FullyShardedDataParallelV2
+
 
 # Types
 Shape = Union[List[int], torch.Size]
@@ -38,7 +41,7 @@ def _release_tensor_storage(tensors):
             tensor.untyped_storage().resize_(0)
 
 
-def setup_mfsdp_v2_ep_overlap(model_chunks: Sequence[FullyShardedDataParallelV2]) -> None:
+def setup_mfsdp_v2_ep_overlap(model_chunks: Sequence["FullyShardedDataParallelV2"]) -> None:
     """Install persistent hooks for overlap-enabled MFSDP v2 chunks after wrapping."""
     for chunk in model_chunks:
         register_fsdp_module_hooks(chunk.module)
@@ -399,6 +402,9 @@ def combined_forward_backward_step(
             assert isinstance(
                 f_schedule_plan, AbstractSchedulePlan
             ), "first output of forward_step_func must be one instance of AbstractSchedulePlan"
+
+        # The FSDP adapter loads the pipeline scheduler during import.
+        from megatron.core.distributed.fsdp.mcore_adapter_v2 import FullyShardedDataParallelV2
 
         if isinstance(f_model, FullyShardedDataParallelV2):
             f_schedule_plan.register_fsdp_hooks(f_model)
