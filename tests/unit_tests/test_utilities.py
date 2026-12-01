@@ -186,6 +186,15 @@ def restore_process_state(state):
         te_distributed._ALL_ACTIVE_RNG_STATES = state["te_rng_states"]
 
 
+def _registered_process_groups():
+    """The process groups torch still holds.
+
+    A test may destroy groups itself, by walking this map or by destroying the default group,
+    which destroys them all; those groups are no longer here and can't be destroyed again.
+    """
+    return torch.distributed.distributed_c10d._world.pg_map
+
+
 def _release_cuda_graphs():
     """CUDA graphs, whose captured collectives run on the groups: the layer and inference graphs
     (reset_cuda_graph_global_state) and the full-iteration graphs FullCudaGraphWrapper keeps on
@@ -457,10 +466,11 @@ class Utils:
         if Utils.destroy_nccl_process_groups and torch.distributed.is_initialized():
             for release in PROCESS_GROUP_STATE_RELEASERS:
                 release()
+            registered = _registered_process_groups()
             Utils.released_nccl_groups.extend(
                 group
                 for group in ps._global_process_group_list or ()
-                if group is not None and torch.distributed.get_backend(group) == "nccl"
+                if group in registered and torch.distributed.get_backend(group) == "nccl"
             )
         ps.destroy_model_parallel()
 
@@ -468,8 +478,10 @@ class Utils:
     def destroy_released_process_groups():
         """Destroy the NCCL groups released during the test that just ended."""
         groups, Utils.released_nccl_groups = Utils.released_nccl_groups, []
+        registered = _registered_process_groups()
         for group in groups:
-            torch.distributed.destroy_process_group(group)
+            if group in registered:
+                torch.distributed.destroy_process_group(group)
         if groups and FP8GlobalStateManager is not None:
             # TE keeps each FP8 autocast's amax-reduction group and reduces over all of them at
             # the next autocast exit, which would reach the destroyed groups.
