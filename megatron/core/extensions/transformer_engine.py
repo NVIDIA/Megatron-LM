@@ -4105,6 +4105,8 @@ try:
             warnings.warn(
                 "transpose_output_memory is not supported by TE's fused RoPE and will be ignored."
             )
+        # TE's fused RoPE reads freqs rows from the data pointer and ignores strides.
+        freqs = freqs.contiguous()
         if is_te_min_version("2.3.0"):
             return apply_rotary_pos_emb(
                 t, freqs, tensor_format="sbhd", interleaved=interleaved, fused=True
@@ -4128,6 +4130,8 @@ try:
         """
         if interleaved:
             assert is_te_min_version("2.3.0"), "Only TE >= 2.3.0 supports interleaved fused RoPE."
+        # TE's fused RoPE reads freqs rows from the data pointer and ignores strides.
+        freqs = freqs.contiguous()
 
         if is_te_min_version("2.3.0", check_equality=True):
             return apply_rotary_pos_emb(

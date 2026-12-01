@@ -604,6 +604,49 @@ class TestYarnRopeFusionSoftmaxScale(_GpuTestFixtureBase):
         assert fused_rope.call_count == fused_calls
         _assert_matches(got, ref)
 
+    def test_strided_freqs_match_unfused(self):
+        """TE's fused RoPE reads freqs rows from the data pointer and ignores strides. A strided
+        fp32 view (positions 0, 2, 4, ...) gives the same outputs and grads as unfused RoPE."""
+        unfused = _make_yarn_self_attention(False)
+        fused = _make_yarn_self_attention(True)
+        fused.load_state_dict(unfused.state_dict())
+        seq_len, batch, head_dim = 32, 2, unfused.config.kv_channels
+        x = torch.randn(seq_len, batch, unfused.config.hidden_size, device="cuda")
+        table = torch.rand(2 * seq_len, 1, 1, head_dim, device="cuda") * 8
+        freqs = table[::2]
+        assert freqs.dtype == torch.float32 and not freqs.is_contiguous()
+
+        ref = _run(unfused, x, rotary_pos_emb=freqs)
+        with patch.object(
+            rope_utils, "fused_apply_rotary_pos_emb", wraps=rope_utils.fused_apply_rotary_pos_emb
+        ) as fused_rope:
+            got = _run(fused, x, rotary_pos_emb=freqs)
+        assert fused_rope.call_count == 2
+        _assert_matches(got, ref)
+
+    @pytest.mark.parametrize("qkv_format", ["sbhd", "thd"])
+    def test_fused_rope_wrappers_take_strided_freqs(self, qkv_format):
+        """Both fused RoPE wrappers pass TE a contiguous table, so a strided view matches unfused
+        RoPE in either layout."""
+        head_dim = 32
+        freqs = (torch.rand(16, 1, 1, head_dim, device="cuda") * 8)[::2]
+        if qkv_format == "sbhd":
+            t = torch.randn(8, 2, 4, head_dim, device="cuda")
+            kwargs = {}
+            wrapper = "fused_apply_rotary_pos_emb"
+        else:
+            # Two packed sequences; each reads the shared position table from row 0.
+            t = torch.randn(13, 4, head_dim, device="cuda")
+            cu_seqlens = torch.tensor([0, 5, 13], dtype=torch.int32, device="cuda")
+            kwargs = {"cu_seqlens": cu_seqlens, "max_seqlen": 8}
+            wrapper = "fused_apply_rotary_pos_emb_thd"
+
+        with patch.object(rope_utils, wrapper, wraps=getattr(rope_utils, wrapper)) as fused_rope:
+            fused = rope_utils.apply_rotary_pos_emb(t, freqs, config=_yarn_config(True), **kwargs)
+        assert fused_rope.call_count == 1
+        unfused = rope_utils.apply_rotary_pos_emb(t, freqs, config=_yarn_config(False), **kwargs)
+        torch.testing.assert_close(fused, unfused, rtol=0, atol=1e-3 * unfused.abs().max().item())
+
     def test_cross_attention_keeps_plain_scale(self):
         """Cross-attention gets no RoPE, so RoPE fusion leaves its scale alone."""
         unfused = _make_yarn_cross_attention(False)
