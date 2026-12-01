@@ -1622,6 +1622,11 @@ class TestHybridBlock:
     @pytest.mark.timeout(60)
     def test_hyper_connection_mhc_recompute_bitwise(self):
         """mHC selective recompute is bitwise identical to the eager path."""
+        # Both runs must run the compiled mHC helpers. The recompute run calls them under new
+        # guards (a no-grad checkpoint pass, detached replay inputs). If earlier tests in this
+        # process used up a helper's recompile limit, those calls run uncompiled and round
+        # differently. Start from an empty compile cache.
+        torch._dynamo.reset()
         seed = 123
         layer_pattern = Symbols.MAMBA + Symbols.ATTENTION + Symbols.MLP
         layer_type_list = validate_segment_layers(layer_pattern)

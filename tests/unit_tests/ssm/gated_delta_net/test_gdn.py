@@ -688,6 +688,10 @@ class TestGatedDeltaNet:
             pytest.skip("Sequence parallel is not supported for this test case.")
         if self.cp_size > 1 and self.linear_cp_mode == "chunkwise":
             pytest.skip("Chunkwise CP is not supported for this test case.")
+        # The THD and SBHD calls must both use the compiled GDN helpers. If earlier tests in this
+        # process used up a helper's recompile limit, the shape that matches no cached entry runs
+        # uncompiled and can round past these tolerances. Start from an empty compile cache.
+        torch._dynamo.reset()
 
         atol, rtol = 3e-4, 3e-4
 
@@ -734,6 +738,8 @@ class TestGatedDeltaNet:
             pytest.skip("Sequence parallel is not supported for this test case.")
         if self.cp_size > 1 and self.linear_cp_mode == "chunkwise":
             pytest.skip("Chunkwise CP is not supported for this test case.")
+        # Same compile-cache reset as in test_gpu_forward_thd_correctness.
+        torch._dynamo.reset()
 
         atol, rtol = 3e-4, 3e-4
         sequence_length = 32
