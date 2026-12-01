@@ -26,6 +26,14 @@ try:
 except ImportError:
     te_distributed = None
 
+try:
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+except ImportError:
+    try:
+        from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+    except ImportError:
+        FP8GlobalStateManager = None
+
 _NVTE_ATTN_ENV_VARS = (
     'NVTE_FLASH_ATTN',
     'NVTE_FUSED_ATTN',
@@ -374,6 +382,10 @@ class Utils:
             for group in ps._global_process_group_list or ():
                 if group is not None and torch.distributed.get_backend(group) == "nccl":
                     torch.distributed.destroy_process_group(group)
+            if FP8GlobalStateManager is not None:
+                # TE keeps each FP8 autocast's amax-reduction group and reduces over all of them
+                # at the next autocast exit, which would now reach destroyed groups.
+                FP8GlobalStateManager.reset()
         ps.destroy_model_parallel()
         Utils.inited = False
         torch.cuda.memory.empty_cache()
