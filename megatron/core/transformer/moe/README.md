@@ -342,13 +342,12 @@ selected experts to other EP ranks. The planner uses the algorithm from
 [MoonshotAI/MoonEP](https://github.com/MoonshotAI/MoonEP); the integration here combines custom
 Triton kernels, a virtual-expert dispatcher, and Transformer Engine's grouped expert computation.
 
-- **Dispatcher:** HybridEP and NCCL EP inherit the MoonEP planner. It consumes compact
-  expert IDs and probabilities, starts the weight push, and supplies each transport with
+- **Dispatcher:** The router sends compact expert IDs to the MoonEP planner on a side stream.
+  Both HybridEP and NCCL EP use its
   remapped expert IDs and a receive capacity that accounts for quantization padding.
 - **Triton kernels:** [virtual_expert_triton.py](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/moe/ops/virtual_expert_triton.py) implements planning,
-  selected-weight prefetch, and replica-gradient reduction. The planner combines histogram
-  construction, cross-rank histogram exchange, placement, and route remapping in one cooperative
-  kernel launch. Separate transport kernels push selected weights into peer virtual slots and
+  selected-weight prefetch, and replica-gradient reduction. A cooperative kernel exchanges histograms and determines placement.
+  Publishing the placement before token remapping lets the forward weight push overlap remapping. Separate transport kernels push selected weights into peer virtual slots and
   read replica gradients back into their owners' native gradients through NCCL symmetric memory.
   These kernels move expert weights and gradients; the selected dispatcher handles token movement.
 - **Expert buffers:** [virtual_expert_load_balancer.py](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/moe/virtual_expert_load_balancer.py) binds
@@ -359,9 +358,13 @@ Triton kernels, a virtual-expert dispatcher, and Transformer Engine's grouped ex
 - **Execution and backward:** Autograd hooks coordinate planning, weight prefetch, and gradient
   reduction on separate CUDA streams, with events establishing dependencies on expert compute.
   Each forward retains its placement for backward, which refreshes replica weights before the
-  expert GEMMs. FC2 replica-gradient reduction can start as soon as its wgrad is ready, followed
-  by FC1. At the MoE input-backward boundary, compute waits for both replica reductions before
-  handing gradients to DDP or expert GTP.
+  expert GEMMs. Unsharded fused experts run FC1 wgrad first, then overlap its replica-gradient
+  reduction with FC2 wgrad. At the MoE input-backward boundary, compute waits for both
+  reductions before handing gradients to DDP or expert GTP.
+  At expert-backward entry, unsharded experts launch the next layer's push into the alternate
+  arena alongside the first FC2 backward GEMM. The first layer in backward fetches its own weights.
+  For sharded experts, the weight bridge joins placement with both FC all-gathers on the push
+  stream. Expert compute waits for replicas at FC1 in forward and FC2 in backward.
 
 The router's logical expert selections and probabilities are preserved; remapping changes where
 the selected experts execute. Replica gradients return to the original parameters, which retain

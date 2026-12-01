@@ -503,18 +503,19 @@ def test_virtual_expert_routing_adapter_replay(dtype, compiled):
         (ids, full_probs),
     ):
         with pytest.raises(ValueError, match="expert IDs and probabilities"):
-            manager.setup_metadata(invalid_ids, invalid_probs)
+            manager.plan_router_output(invalid_ids, invalid_probs)
         assert not planned, "invalid metadata must not reach the planner"
 
     def adapt(probs):
         planned.clear()
+        manager.plan_router_output(ids, probs)
         manager.setup_metadata(ids, probs, padding_mask)
         return planned[0], manager.token_probs
 
     if compiled:
         adapt = torch.compile(adapt)
     indices, selected_probs = adapt(probs)
-    torch.testing.assert_close(indices, ids.long(), rtol=0, atol=0)
+    torch.testing.assert_close(indices, ids, rtol=0, atol=0)
     expected_probs = probs.masked_fill(flat_padding[:, None], 0)
     torch.testing.assert_close(selected_probs, expected_probs, rtol=0, atol=0)
     (gradient,) = torch.autograd.grad(selected_probs.sum(), probs)

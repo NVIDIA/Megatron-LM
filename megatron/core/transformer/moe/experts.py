@@ -259,31 +259,25 @@ def _te_grouped_tensor_supports_sharded_weights() -> bool:
     return "is_dist_weight" in signature.parameters
 
 
-class _VirtualExpertFC2WgradStore:
-    """Start the FC2 virtual-expert gradient reduction when TE enqueues FC2's wgrad GEMM.
-
-    Installed on the executing FC2 GroupedLinear module or op. TE's delayed-wgrad
-    protocol hands the wgrad GEMM to ``put`` instead of launching it; this store
-    runs the GEMM at once and starts the reduction behind FC1's dgrad and wgrad GEMMs
-    instead of the dispatch-backward all-to-all. The queue stays empty, so TE's
-    ``backward_dw`` has nothing to run.
-    """
+class _VirtualExpertWgradStore:
+    """Route TE's wgrad callback to the MoonEP reduction schedule."""
 
     context = None
 
-    def __init__(self, load_balancer) -> None:
-        # TE's backward context retains this store; the manager holds routing tensors.
+    def __init__(self, load_balancer, fc_layer: int, *, defer: bool = False):
         self._load_balancer = weakref.proxy(load_balancer)
+        self._fc_layer = fc_layer
+        self._defer = defer
 
     @staticmethod
     def delay_wgrad_compute() -> bool:
-        """TE routes the wgrad GEMM through :meth:`put` when this is true."""
+        """Ask TE to deliver the GEMM and its live operands to put()."""
         return True
 
     def put(self, tensors, wgrad_gemm) -> None:
-        """Run the wgrad GEMM now and start FC2's virtual-expert reduction behind it."""
-        wgrad_gemm(*tensors)
-        self._load_balancer.start_fc2_grad_reduce()
+        self._load_balancer.submit_wgrad(
+            self._fc_layer, functools.partial(wgrad_gemm, *tensors), defer=self._defer
+        )
 
 
 class TEGroupedMLP(MegatronModule):
@@ -499,9 +493,13 @@ class TEGroupedMLP(MegatronModule):
             # and checkpointing don't pick them up.
             for index, weight in enumerate(runtime_weights):
                 object.__setattr__(linear, f"weight{index}", weight)
-        # For non GTP, trigger the virtual expert reduce scatter on TE's 'wgrad_store'
         if not getattr(self.linear_fc2.weight0, "is_distributed_weight", False):
-            self.linear_fc2.wgrad_store = _VirtualExpertFC2WgradStore(load_balancer)
+            reorder = self._with_fused_impl and not getattr(
+                self.linear_fc1.weight0, "is_distributed_weight", False
+            )
+            if reorder:
+                self.linear_fc1.wgrad_store = _VirtualExpertWgradStore(load_balancer, 0)
+            self.linear_fc2.wgrad_store = _VirtualExpertWgradStore(load_balancer, 1, defer=reorder)
 
     def _apply_packed_bias(
         self, intermediate_parallel, packed_bias, tokens_per_expert, permuted_probs
@@ -730,6 +728,8 @@ class TEGroupedMLP(MegatronModule):
         register_grouped_linear_params(
             op, self.linear_fc1, fc1_single_grouped_weight, fc1_single_grouped_bias
         )
+        if isinstance(self.linear_fc1.wgrad_store, _VirtualExpertWgradStore):
+            op.wgrad_store = self.linear_fc1.wgrad_store
         ops.append(op)
 
         # Activation and post-multiply probs (SwiGLU, clamped GLU, or SReLU).

@@ -1057,7 +1057,7 @@ class _VirtualExpertManager(VirtualExpertLoadBalancer, _DispatchManager):
         self.num_local_experts = num_local_experts
         self.num_experts = num_experts
 
-    def plan_metadata(self, routing_map, probs, padding_mask=None):
+    def plan_router_output(self, routing_map, probs):
         if (
             routing_map.dtype not in (torch.int16, torch.int32, torch.int64)
             or routing_map.ndim != 2
@@ -1065,11 +1065,12 @@ class _VirtualExpertManager(VirtualExpertLoadBalancer, _DispatchManager):
             or probs.shape != routing_map.shape
         ):
             raise ValueError("MoonEP requires expert IDs and probabilities shaped [tokens, topk].")
-        top_indices = routing_map.long()
+        self.plan_dispatch(routing_map)
+
+    def set_router_probs(self, probs, padding_mask=None):
         if padding_mask is not None:
             probs = probs.masked_fill(padding_mask.transpose(0, 1).reshape(-1, 1), 0)
         self.token_probs = probs
-        self.plan_dispatch(top_indices)
 
 
 class _HybridEPManager(_VirtualExpertManager):
@@ -1160,7 +1161,7 @@ class _HybridEPManager(_VirtualExpertManager):
         packed_seq_params: Optional[PackedSeqParams] = None,
     ):
         if self.moon_enabled:
-            return self.plan_metadata(routing_map, probs, padding_mask)
+            return self.set_router_probs(probs, padding_mask)
         self._setup_transport_metadata(routing_map, probs, padding_mask)
 
     def _setup_transport_metadata(self, routing_map, probs, padding_mask=None):
@@ -1913,7 +1914,7 @@ class _NCCLEPManager(_VirtualExpertManager):
             and packed_seq_params.tokens_per_sample is None
         )
         if self.moon_enabled:
-            return self.plan_metadata(routing_map, probs, padding_mask)
+            return self.set_router_probs(probs, padding_mask)
         num_tokens = routing_map.shape[0]
         probs = probs.reshape(num_tokens, -1)
         padding_rows = None

@@ -125,7 +125,6 @@ def _prefix_maximum(a, b):
 @triton.jit(do_not_specialize=["source_rank"])
 def _plan_virtual_expert_routes_kernel(
     top_indices,
-    virtual_experts,
     experts_to_copy,
     scratch,
     counts_sym_mem,
@@ -138,26 +137,23 @@ def _plan_virtual_expert_routes_kernel(
     NUM_EXPERTS: tl.constexpr,
     ALIGNMENT: tl.constexpr = 1,
 ):
-    """Plan histogram, placement, and stable route remapping in one 32-block launch.
+    """Compute the distributed histogram and replica placement.
 
     Up to 32 programs exchange histograms and place experts, striding over EP ranks when the
-    group is larger than the grid. HybridEP dispatch orders successive plans across ranks, so a new
+    group is larger than the grid. Dispatch orders successive plans across ranks, so a new
     histogram cannot overwrite rows still consumed by the prior plan. Contiguous route tiles avoid
-    padding top-k to a power of two. Remapping sorts each tile by (expert, original position), scans
-    equal-expert runs to recover stable ordinals, and scatters runtime IDs back to their original
-    positions. Alignment 1 retains the original quotas. Aligned placement balances rounded
+    padding top-k to a power of two. Alignment 1 retains the original quotas. Aligned placement balances rounded
     expert blocks, assigning remainder blocks to lower ranks. Tie breaks, router scores, and
     per-expert real-route order are unchanged.
     """
+
     PLACEMENT_PROGRAMS: tl.constexpr = min(EP_SIZE, _PLANNER_PROGRAMS)
     RANKS_PER_PROGRAM: tl.constexpr = tl.cdiv(EP_SIZE, _PLANNER_PROGRAMS)
     ROUTE_TILE: tl.constexpr = _ROUTE_TILE
-    GATHER_RUNNING: tl.constexpr = NUM_EXPERTS <= 512
     NUM_EXPERTS_PER_GPU: tl.constexpr = NUM_EXPERTS // EP_SIZE
     BLOCK_EP_SIZE: tl.constexpr = 1 << (EP_SIZE - 1).bit_length()
     BLOCK_NUM_EXPERTS_PER_GPU: tl.constexpr = 1 << (NUM_EXPERTS_PER_GPU - 1).bit_length()
     BLOCK_NUM_EXPERTS: tl.constexpr = 1 << (NUM_EXPERTS - 1).bit_length()
-    HISTOGRAM_TILE: tl.constexpr = min(16, 8192 // BLOCK_NUM_EXPERTS)
     # Keep cooperative barrier words on separate cache lines, apart from their data.
     placement_sync = scratch
     grid_sync = scratch + _FLAG_STRIDE
@@ -356,8 +352,34 @@ def _plan_virtual_expert_routes_kernel(
                     "virtual-expert placement needs more virtual-expert slots than experts",
                 )
 
-    _grid_sync(grid_sync, _GRID_SYNC_TAG, _PLANNER_PROGRAMS)
 
+@triton.jit
+def _remap_virtual_expert_routes_kernel(
+    top_indices,
+    virtual_experts,
+    boundaries,
+    NUM_TOKENS: tl.constexpr,
+    ROUTER_TOPK: tl.constexpr,
+    EP_SIZE: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+):
+    """Remap routes after placement, independently of weight transport."""
+    ROUTE_TILE: tl.constexpr = _ROUTE_TILE
+    GATHER_RUNNING: tl.constexpr = NUM_EXPERTS <= 512
+    NUM_EXPERTS_PER_GPU: tl.constexpr = NUM_EXPERTS // EP_SIZE
+    BLOCK_EP_SIZE: tl.constexpr = 1 << (EP_SIZE - 1).bit_length()
+    BLOCK_NUM_EXPERTS: tl.constexpr = 1 << (NUM_EXPERTS - 1).bit_length()
+    HISTOGRAM_TILE: tl.constexpr = min(16, 8192 // BLOCK_NUM_EXPERTS)
+    slots = boundaries + NUM_EXPERTS * BLOCK_EP_SIZE
+    histogram_rows = slots + NUM_EXPERTS * EP_SIZE
+    running_counts = histogram_rows + _PLANNER_PROGRAMS * NUM_EXPERTS
+    program = tl.program_id(0)
+    TOKENS_PER_PROGRAM: tl.constexpr = tl.cdiv(NUM_TOKENS, _PLANNER_PROGRAMS)
+    program_start = program * TOKENS_PER_PROGRAM * ROUTER_TOPK
+    program_end = tl.minimum((program + 1) * TOKENS_PER_PROGRAM, NUM_TOKENS) * ROUTER_TOPK
+    experts = tl.arange(0, BLOCK_NUM_EXPERTS)
+    valid_experts = experts < NUM_EXPERTS
+    flat = tl.arange(0, ROUTE_TILE)
     # Phase 3: map this program's routes. Routes of the same expert issued by earlier programs
     # come first in the ordinal space.
     running = tl.zeros((BLOCK_NUM_EXPERTS,), dtype=tl.int32)
@@ -474,6 +496,7 @@ class VirtualExpertPlannerWorkspace:
         self.scratch = torch.zeros(
             _scratch_layout(num_experts, ep_size)[1], dtype=torch.int32, device=device
         )
+        self.boundaries = self.field("destination_boundaries")
 
     def field(self, name: str) -> torch.Tensor:
         """View one field of the scratch arena."""
@@ -489,9 +512,9 @@ class VirtualExpertPlannerWorkspace:
 
 
 def launch_virtual_expert_planner(
-    top_indices: torch.Tensor, workspace, alignment: int = 1
+    top_indices: torch.Tensor, workspace, alignment: int = 1, placement_done=None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Plan one layer's routes in a fused 32-block cooperative launch.
+    """Plan one layer and publish its copy table before remapping its tokens.
 
     ``top_indices`` are the router's ``[num_tokens, topk]`` expert ids, ``workspace`` the planner
     scratch (``VirtualExpertPlannerWorkspace``) whose ``gathered_counts`` is this rank's symmetric
@@ -513,9 +536,8 @@ def launch_virtual_expert_planner(
         top_indices.dtype,
         top_indices.data_ptr() % 16,
     )
-    arguments = (
+    placement_args = (
         top_indices,
-        virtual_experts,
         experts_to_copy,
         workspace.scratch,
         workspace.gathered_counts,
@@ -523,20 +545,25 @@ def launch_virtual_expert_planner(
         int(workspace.histogram_handle.buffer_ptrs_dev),
         int(workspace.histogram_handle.signal_pad_ptrs_dev),
     )
-    kernel = workspace.planner_kernels.get(kernel_key)
-    if kernel is not None:
-        kernel[(PLANNER_PROGRAMS, 1, 1)](*arguments)
-        return virtual_experts, experts_to_copy
-    workspace.planner_kernels[kernel_key] = _plan_virtual_expert_routes_kernel[(PLANNER_PROGRAMS,)](
-        *arguments,
-        NUM_TOKENS=num_tokens,
-        ROUTER_TOPK=router_topk,
-        EP_SIZE=ep_size,
-        NUM_EXPERTS=num_experts,
-        ALIGNMENT=alignment,
-        launch_cooperative_grid=True,
-        num_warps=4,
-    )
+    remap_args = (top_indices, virtual_experts, workspace.boundaries)
+    grid = (PLANNER_PROGRAMS, 1, 1)
+    kernels = workspace.planner_kernels.get(kernel_key)
+    if kernels is None:
+        shape = dict(
+            NUM_TOKENS=num_tokens, ROUTER_TOPK=router_topk, EP_SIZE=ep_size, NUM_EXPERTS=num_experts
+        )
+        placement = _plan_virtual_expert_routes_kernel[grid](
+            *placement_args, **shape, ALIGNMENT=alignment, launch_cooperative_grid=True, num_warps=4
+        )
+    else:
+        kernels[0][grid](*placement_args)
+    if placement_done is not None:
+        placement_done.record()
+    if kernels is None:
+        remap = _remap_virtual_expert_routes_kernel[grid](*remap_args, **shape, num_warps=4)
+        workspace.planner_kernels[kernel_key] = placement, remap
+    else:
+        kernels[1][grid](*remap_args)
     return virtual_experts, experts_to_copy
 
 

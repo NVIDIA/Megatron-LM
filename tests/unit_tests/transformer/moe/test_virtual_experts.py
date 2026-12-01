@@ -1300,8 +1300,9 @@ def test_virtual_expert_upstream_router_formats(monkeypatch, mode, compact_suppo
                 manager.router_topk = config.moe_router_topk
                 planned = []
                 monkeypatch.setattr(manager, "plan_dispatch", planned.append)
-                manager.plan_metadata(ids, probs)
+                manager.plan_router_output(ids, probs)
                 (ids,) = planned
+                manager.set_router_probs(probs)
                 probs = manager.token_probs
             else:
                 assert probs.shape == (256, 512)
@@ -1329,7 +1330,8 @@ def test_virtual_expert_upstream_router_formats(monkeypatch, mode, compact_suppo
                 # gradients. Quantile beta accumulation is checked separately below.
                 def route(logits):
                     scores, indices = router.routing(logits, **routing_kwargs)
-                    manager.plan_metadata(indices, scores)
+                    manager.plan_router_output(indices, scores)
+                    manager.set_router_probs(scores)
                     return manager.token_probs, indices
 
                 router.eval()

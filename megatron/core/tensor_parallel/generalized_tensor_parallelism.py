@@ -1949,6 +1949,23 @@ class GTPShardedParam(torch.nn.Parameter):
         result = [r.detach().requires_grad_(w.requires_grad) for r, w in zip(result, self._weights)]
         return result if self.is_routed_expert else result[0]
 
+    def _issue_weight_prefetch(self, fwd, nvtx_label=None):
+        """Publish the handle and completion event before notifying a replica consumer."""
+        _, self._prefetch_handle = self._all_gather_weight(
+            async_op=True, fwd=fwd, nvtx_label=nvtx_label
+        )
+        listener = getattr(self, "_weight_prefetch_listener", None)
+        if listener is not None:
+            callback = listener()
+            if callback is not None:
+                callback(fwd)
+
+    def ensure_group_prefetch(self, fwd):
+        """Issue a missing gather for the current consume without advancing the chain."""
+        if GTP_CONFIG.weight_prefetch and not self._prefetch_available():
+            label = self._debug_name + (".fwd" if fwd else ".bwd") + ".peek"
+            self._issue_weight_prefetch(fwd, label)
+
     def _peek_gathered_weight(self, fwd: bool):
         """Return this weight's gathered tensor(s) WITHOUT consuming it in the prefetch chain.
 
@@ -1979,10 +1996,7 @@ class GTPShardedParam(torch.nn.Parameter):
             )
         if not GTP_CONFIG.weight_prefetch:
             return self._all_gather_weight_on_demand(fwd)
-        if not self._prefetch_available():
-            nvtx_label = self._debug_name + (".fwd" if fwd else ".bwd") + ".peek"
-            _, handle = self._all_gather_weight(async_op=True, fwd=fwd, nvtx_label=nvtx_label)
-            self._prefetch_handle = handle
+        self.ensure_group_prefetch(fwd)
         if self._prefetch_handle is not None:
             self._wait_param_gather()
         self._already_ag_drained = True
@@ -2060,10 +2074,7 @@ class GTPShardedParam(torch.nn.Parameter):
         ):
             # Pre-AG work (quantize, ticket lookup) runs on caller's stream; the NCCL collective
             # is wrapped on ag_stream inside _all_gather_weight (see its async/sync gate).
-            _, handle = self.prev_w._all_gather_weight(
-                async_op=True, fwd=False, nvtx_label=nvtx_label
-            )
-            self.prev_w._prefetch_handle = handle
+            self.prev_w._issue_weight_prefetch(False, nvtx_label)
 
         # The unsharded tensor has been returned, no pending work so reset state to NONE
         if GTP_CONFIG.check_param_states:
@@ -2137,10 +2148,7 @@ class GTPShardedParam(torch.nn.Parameter):
         ):
             # Pre-AG work on caller; NCCL wrap lives at the collective site
             # inside _all_gather_weight. See all_gather_and_prefetch_bwd.
-            _, handle = self.next_w._all_gather_weight(
-                async_op=True, fwd=fwd, nvtx_label=nvtx_label
-            )
-            self.next_w._prefetch_handle = handle
+            self.next_w._issue_weight_prefetch(fwd, nvtx_label)
 
         # Unsharded tensor returned, no pending work → reset state to NONE. Skip during recompute:
         # a bwd-chain prefetch may hold an in-flight AG state this weight's later dgrad needs.

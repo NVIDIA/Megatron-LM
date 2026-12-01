@@ -598,6 +598,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 input_ids=input_ids,
                 packed_seq_params=packed_seq_params,
             )
+        if self.config.moe_virtual_expert_load_balance:
+            self.token_dispatcher._comm_manager.plan_router_output(routing_map, probs)
         return probs, routing_map
 
     @maybe_skip_or_early_return_by_te_cuda_graph("preprocess")

@@ -13,7 +13,7 @@ import gc
 import math
 import weakref
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -69,7 +69,7 @@ def _is_gtp(parameter) -> bool:
 # ---- Planning --------------------------------------------------------------------------------
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, weakref_slot=True)
 class VirtualExpertPlan:
     """One forward's routes and in-flight state, retained until its backward finishes.
 
@@ -84,10 +84,13 @@ class VirtualExpertPlan:
     # The FC layers whose reduction was launched in the backward.
     started: set = field(default_factory=set)
     ready: torch.cuda.Event | None = None
+    # Follow forward execution order without retaining discarded graphs.
+    predecessor: tuple[weakref.ReferenceType, weakref.ReferenceType] | None = None
+    fc2_wgrad: partial | None = None
 
 
 def plan_virtual_expert_routes(
-    top_indices: torch.Tensor, workspace, alignment: int = 1
+    top_indices: torch.Tensor, workspace, alignment: int = 1, placement_done=None
 ) -> VirtualExpertPlan:
     """Plan deterministic virtual-expert placement for one EP group and map this rank's routes.
 
@@ -102,7 +105,9 @@ def plan_virtual_expert_routes(
     if not isinstance(alignment, int) or alignment < 1:
         raise ValueError("Virtual-expert alignment must be a positive integer.")
     return VirtualExpertPlan(
-        *launch_virtual_expert_planner(top_indices.contiguous(), workspace, alignment)
+        *launch_virtual_expert_planner(
+            top_indices.contiguous(), workspace, alignment, placement_done
+        )
     )
 
 
@@ -122,6 +127,7 @@ class _VirtualExpertConfig:
     grad_dtype: torch.dtype
     num_sms: int
     gtp: tuple[bool, ...] = (False, False)
+    bank: int = 0
 
 
 class _VirtualExpertStorage:
@@ -131,17 +137,17 @@ class _VirtualExpertStorage:
     across forwards; its NCCL registrations are released before the process group is destroyed.
     """
 
-    def __init__(self, group, config: _VirtualExpertConfig, templates) -> None:
+    def __init__(self, group, config: _VirtualExpertConfig, templates, shared=None) -> None:
         self.config = config
         self.weight_arena = self.grad_arena = self.weight_handle = self.grad_handle = None
         self.slot_weights = ()
         try:
-            self._allocate(group, config, templates)
+            self._allocate(group, config, templates, shared)
         except Exception:
             self.destroy()
             raise
 
-    def _allocate(self, group, config: _VirtualExpertConfig, templates) -> None:
+    def _allocate(self, group, config: _VirtualExpertConfig, templates, shared=None) -> None:
         import torch.distributed._symmetric_memory as symm_mem
 
         device, count, bits = config.device, config.num_local_experts, config.weight_bits
@@ -168,10 +174,13 @@ class _VirtualExpertStorage:
                 device=device,
             )
             self.weight_handle = symm_mem.rendezvous(self.weight_arena, group)
-            self.grad_arena = symm_mem.empty(
-                sum(self._grad_sections), dtype=config.grad_dtype, device=device
-            )
-            self.grad_handle = symm_mem.rendezvous(self.grad_arena, group)
+            if shared is None:
+                self.grad_arena = symm_mem.empty(
+                    sum(self._grad_sections), dtype=config.grad_dtype, device=device
+                )
+                self.grad_handle = symm_mem.rendezvous(self.grad_arena, group)
+            else:
+                self.grad_arena, self.grad_handle = shared.grad_arena, shared.grad_handle
         except RuntimeError as exc:
             raise RuntimeError(
                 "Virtual-expert weights could not allocate NCCL symmetric memory for the EP group; "
@@ -305,6 +314,36 @@ class _GTPTEWeightBridge:
             weights = (torch.empty(0, dtype=torch.bfloat16, device=config.device),) * len(weights)
         return weights, (self.placeholder,) * len(weights)
 
+    def request_weight_push(self, direction, plan, *, speculative=False):
+        """Join the routing plan with both GTP gathers, in either arrival order."""
+        if not any(self.config.gtp):
+            self.owner._start_weight_push(direction, plan)
+            return
+        self.pending_push = direction, plan
+        fwd = direction == WeightDirection.FORWARD
+        if not speculative:
+            # Chain heads and repeated consumes can lack a predecessor-issued gather.
+            for leader in self.gtp_leaders:
+                if leader is not None:
+                    leader.ensure_group_prefetch(fwd)
+        self.on_weight_prefetch(fwd)
+        if not speculative and self.pending_push is not None:
+            # GTP prefetch disabled: peek performs a synchronous on-demand gather.
+            self.pending_push = None
+            self.owner._start_weight_push(direction, plan)
+
+    def on_weight_prefetch(self, fwd):
+        """Called at gather issue; the push stream waits on each gather's own event."""
+        if self.pending_push is None:
+            return
+        direction, plan = self.pending_push
+        if fwd != (direction == WeightDirection.FORWARD) or any(
+            w is not None and not w._prefetch_available() for w in self.gtp_leaders
+        ):
+            return
+        self.pending_push = None
+        self.owner._start_weight_push(direction, plan)
+
     def _peek_gtp_weights(self, fc_layer: int, direction: WeightDirection):
         """Peek gathered weights and bind runtime shells without advancing GTP's prefetch chain."""
         leader = self.gtp_leaders[fc_layer]
@@ -331,6 +370,9 @@ class _GTPTEWeightBridge:
         num_native = len(self.parameters[fc_layer])
         # Bind unbound methods to a weak proxy: TE-held weights must not retain this layer.
         owner = weakref.proxy(self)
+        self.gtp_leaders[fc_layer]._weight_prefetch_listener = weakref.WeakMethod(
+            self.on_weight_prefetch
+        )
         leader = weights[0]
         leader.is_distributed_weight = True
         # Older TE fused GroupedMLP also checks these grouped-weight attributes.
@@ -353,6 +395,8 @@ class _GTPTEWeightBridge:
     def materialize(self, fc_layer: int, direction: WeightDirection):
         """TE API: consume GTP natives for forward/backward and append ready virtual slots."""
         leader = self.gtp_leaders[fc_layer]
+        if fc_layer == (0 if direction == WeightDirection.FORWARD else 1):
+            self.owner._wait_weight_push()
         initializing = direction == WeightDirection.FORWARD and not leader.prefetch_initialized
         sources = _as_tuple(
             leader.materialize_group_for_forward()
@@ -402,8 +446,8 @@ class _GTPTEWeightBridge:
         for grad, target in zip(wgrads, expected):
             if grad.data_ptr() != target.data_ptr():
                 target.copy_(grad)
-        if fc_layer == 1 and self._start_grad_reduce is not None:
-            self._start_grad_reduce()(fc_layer)
+        if fc_layer == 1:
+            self.owner._start_grad_reduce(fc_layer)
         return (None,) * len(expected)
 
     def _bind_gtp_grads(self, fc_layer: int, grads) -> None:
@@ -435,14 +479,13 @@ class _GTPTEWeightBridge:
 class _VirtualExperts(_GTPTEWeightBridge):
     """One layer's runtime weights, GTP bindings and pointer tables over shared storage."""
 
-    def __init__(self, storage: _VirtualExpertStorage, parameters, start_grad_reduce=None) -> None:
+    def __init__(self, storage: _VirtualExpertStorage, parameters, owner) -> None:
         self.storage = storage
         self.config = config = storage.config
         self.parameters = parameters
         self.source_parameters = tuple(parameter for group in parameters for parameter in group)
-        self._start_grad_reduce = (
-            weakref.WeakMethod(start_grad_reduce) if start_grad_reduce is not None else None
-        )
+        self.owner = weakref.proxy(owner)
+        self.pending_push = None
         self.gtp_leaders = tuple(p[0] if _is_gtp(p[0]) else None for p in parameters)
         self.native_grads = [None] * len(parameters)
         self.placeholder = torch.empty(0, dtype=config.grad_dtype, device=config.device)
@@ -593,6 +636,8 @@ class VirtualExpertLoadBalancer:
     storages: dict[_VirtualExpertConfig, _VirtualExpertStorage] = {}
     weight_streams: tuple[torch.cuda.Stream, torch.cuda.Stream] | None = None
     grad_stream: torch.cuda.Stream | None = None
+    last_forward = None
+    next_bank = 0
 
     def initialize_virtual_expert_load_balancer(
         self,
@@ -638,7 +683,13 @@ class VirtualExpertLoadBalancer:
         self.prefetch_done = torch.cuda.Event()
         self.grad_reduce_done = torch.cuda.Event()
         self.planner_done = torch.cuda.Event()
-        for event in (self.prefetch_done, self.grad_reduce_done, self.planner_done):
+        self.placement_done = torch.cuda.Event()
+        for event in (
+            self.prefetch_done,
+            self.grad_reduce_done,
+            self.planner_done,
+            self.placement_done,
+        ):
             event.record(torch.cuda.current_stream(self.device))
         # Bound at the first forward, once DDP has built the main gradients whose dtype the arenas
         # take.
@@ -697,6 +748,7 @@ class VirtualExpertLoadBalancer:
             )
         grad_dtype = grad_dtypes.pop()
         num_sms = self.config.moe_flex_dispatcher_num_sms
+        cls = VirtualExpertLoadBalancer
         template = parameters[0][0]
         config = _VirtualExpertConfig(
             group_name=self.group.group_name,
@@ -706,12 +758,13 @@ class VirtualExpertLoadBalancer:
             member_shapes=tuple(
                 (int(linear.out_features), int(linear.in_features)) for linear in linears
             ),
+            bank=cls.next_bank,
             weight_bits=4 if is_nvfp4tensor(template) else 8 if is_mxfp8tensor(template) else 16,
             grad_dtype=grad_dtype,
             num_sms=min(32 if num_sms is None else int(num_sms), MAX_VIRTUAL_EXPERT_WEIGHT_SMS),
             gtp=tuple(_is_gtp(p[0]) for p in parameters),
         )
-        cls = VirtualExpertLoadBalancer
+        cls.next_bank ^= 1
         if cls.storages:
             bound = next(iter(cls.storages))
             if (bound.group_name, bound.device, bound.ep_size, bound.num_local_experts) != (
@@ -740,14 +793,18 @@ class VirtualExpertLoadBalancer:
             cls.grad_stream = torch.cuda.Stream(device=self.device)
         storage = cls.storages.get(config)
         if storage is None:
-            storage = _VirtualExpertStorage(self.group, config, tuple(p[0] for p in parameters))
+            peer_bank = cls.storages.get(replace(config, bank=1 - config.bank))
+            storage = _VirtualExpertStorage(
+                self.group, config, tuple(p[0] for p in parameters), peer_bank
+            )
             cls.storages[config] = storage
-        self.virtual_experts = _VirtualExperts(storage, parameters, self._start_grad_reduce)
+        self.virtual_experts = _VirtualExperts(storage, parameters, self)
         experts.bind_virtual_experts(self)
         # The fused MLP replays FC1's pre-hooks, so this covers both execution paths.
-        experts.linear_fc1.register_forward_pre_hook(
-            partial(type(self)._wait_weight_push, weakref.proxy(self))
-        )
+        if self.virtual_experts.gtp_leaders[0] is None:
+            experts.linear_fc1.register_forward_pre_hook(
+                partial(type(self)._wait_weight_push, weakref.proxy(self))
+            )
 
     @classmethod
     def finalize(cls) -> None:
@@ -766,6 +823,8 @@ class VirtualExpertLoadBalancer:
         for storage in cls.storages.values():
             storage.destroy()
         cls.storages.clear()
+        cls.last_forward = None
+        cls.next_bank = 0
         if cls.planner is not None:
             cls.planner.destroy()
         cls.planner = cls.planner_stream = cls.weight_streams = cls.grad_stream = None
@@ -818,18 +877,18 @@ class VirtualExpertLoadBalancer:
             hidden_states, self._finish_grad_reduce, (), *self.source_parameters
         )
 
-    # Called from the dispatcher's jit-fused preprocessing: the planner must launch eagerly
-    # (Inductor re-emits user Triton kernels and drops their device asserts), so dynamo breaks
-    # the graph around this call instead of tracing into it.
+    # Keep the cooperative planner outside Inductor so its device asserts are preserved.
     @torch.compiler.disable
     @nvtx_decorator(message="virtual_expert_plan")
     def plan_dispatch(self, top_indices: torch.Tensor) -> None:
-        """Overlap planning with independent shared-expert or paired-attention compute."""
+        """Launch placement and route remapping immediately after routing."""
         with self._on_side_stream(self.planner_stream, self.planner_done):
             top_indices.record_stream(self.planner_stream)
-            self._plan = plan_virtual_expert_routes(top_indices, self.planner, self._alignment)
+            self._plan = plan_virtual_expert_routes(
+                top_indices.long(), self.planner, self._alignment, self.placement_done
+            )
         self._plan.ready = self.planner_done
-        self._start_weight_push(WeightDirection.FORWARD)
+        self.virtual_experts.request_weight_push(WeightDirection.FORWARD, self._plan)
 
     def prepare_virtual_expert_dispatch(
         self, hidden_states: torch.Tensor
@@ -855,30 +914,37 @@ class VirtualExpertLoadBalancer:
         """Close the forward; the layer output's backward hook hands the plan back for its
         backward and starts the backward weight push."""
         plan, self._plan = self._plan, None
+        if torch.is_grad_enabled():
+            cls = VirtualExpertLoadBalancer
+            plan.predecessor = cls.last_forward
+            cls.last_forward = weakref.ref(self), weakref.ref(plan)
         return _VirtualExpertHook.apply(output, self._start_backward, (plan,))
 
     # ---- weight push -------------------------------------------------------------------------
 
     @torch.no_grad()
     @nvtx_decorator(message="virtual_expert_weight_push_start")
-    def _start_weight_push(self, direction: WeightDirection) -> None:
+    def _start_weight_push(self, direction: WeightDirection, plan: VirtualExpertPlan) -> None:
         """Push both FCs' weights; GTP consumes them and advances prefetch at the GEMMs."""
-        if self._plan.push_in_flight:
+        if plan.push_in_flight:
             raise RuntimeError("Virtual-expert weight prefetch is already outstanding.")
         virtual_experts = self.virtual_experts
-        sources, *metadata = virtual_experts.weight_tables(direction)
         with self._on_side_stream(self.weight_streams, self.prefetch_done) as weight_stream:
-            if direction == WeightDirection.FORWARD and self._plan.ready is not None:
-                weight_stream.wait_event(self._plan.ready)
-                self._plan.experts_to_copy.record_stream(weight_stream)
+            sources, *metadata = virtual_experts.weight_tables(direction)
+            if plan.ready is not None:
+                weight_stream.wait_event(
+                    self.placement_done if direction == WeightDirection.FORWARD else plan.ready
+                )
+                plan.experts_to_copy.record_stream(weight_stream)
             launch_virtual_expert_weight_prefetch(
                 virtual_experts.storage,
                 sources=sources,
                 scale_sources=metadata[0] if metadata else None,
                 amax_sources=metadata[1] if len(metadata) == 2 else None,
-                experts_to_copy=self._plan.experts_to_copy,
+                experts_to_copy=plan.experts_to_copy,
             )
-        self._plan.push_in_flight = True
+        plan.push_in_flight = True
+        virtual_experts.storage.last_push_id = id(plan)
 
     @torch.no_grad()
     @nvtx_decorator(message="virtual_expert_weight_push_wait")
@@ -895,13 +961,39 @@ class VirtualExpertLoadBalancer:
         if self._plan is not None:
             raise RuntimeError("Virtual-expert backward started while another pass is outstanding.")
         self._plan = plan
-        self._start_weight_push(WeightDirection.BACKWARD)
+        VirtualExpertLoadBalancer.last_forward = None
+        # Recompute or interleaving may have filled this bank since speculative prefetch.
+        if plan.push_in_flight and self.virtual_experts.storage.last_push_id == id(plan):
+            return
+        plan.push_in_flight = False
+        self.virtual_experts.request_weight_push(WeightDirection.BACKWARD, plan)
 
     @torch.no_grad()
     def _prepare_expert_backward(self) -> None:
         """Wait for the backward push and prepare accumulating gradients before TE's backward."""
-        self._wait_weight_push()
+        if self.virtual_experts.gtp_leaders[1] is None:
+            self._wait_weight_push()
         self.virtual_experts.prepare_backward()
+        self._prefetch_next_backward()
+
+    def _prefetch_next_backward(self) -> None:
+        """Queue the next layer's weights alongside this layer's first FC2 backward GEMM."""
+        plan = self._plan
+        if plan.predecessor is None:
+            return
+        layer, next_plan = (ref() for ref in plan.predecessor)
+        if (
+            layer is not None
+            and next_plan is not None
+            and not next_plan.push_in_flight
+            and layer._plan is None
+            and not next_plan.started
+            and layer.virtual_experts.storage is not self.virtual_experts.storage
+        ):
+            layer.virtual_experts.request_weight_push(
+                WeightDirection.BACKWARD, next_plan, speculative=True
+            )
+        plan.predecessor = None
 
     # ---- gradient reduction ------------------------------------------------------------------
 
@@ -917,8 +1009,11 @@ class VirtualExpertLoadBalancer:
             raise RuntimeError(
                 f"Virtual-expert gradient reduction of FC{fc_layer + 1} started twice."
             )
+        if fc_layer == 1 and plan.fc2_wgrad is not None:
+            plan.fc2_wgrad()
+            plan.fc2_wgrad = None
         native_grads = self.virtual_experts.grad_table(fc_layer)
-        # Both reductions run in order, FC2 first, so the last completion event covers both.
+        # Both reductions share a stream, so the last completion event covers both.
         with self._on_side_stream(self.grad_stream, self.grad_reduce_done):
             launch_virtual_expert_grad_reduce(
                 self.virtual_experts.storage,
@@ -930,13 +1025,20 @@ class VirtualExpertLoadBalancer:
             )
         plan.started.add(fc_layer)
 
-    def start_fc2_grad_reduce(self) -> None:
-        """Start FC2's reduction from the expert backward, right behind FC2's wgrad GEMM."""
-        self._start_grad_reduce(1)
+    def submit_wgrad(self, fc_layer: int, wgrad: partial, *, defer: bool) -> None:
+        """For unsharded fused experts, overlap FC1 reduction with the deferred FC2 wgrad."""
+        if defer:
+            if self._plan.fc2_wgrad is not None:
+                raise RuntimeError("FC2 wgrad is already pending for this backward.")
+            self._plan.fc2_wgrad = wgrad
+            return
+        wgrad()
+        self._start_grad_reduce(fc_layer)
+        if fc_layer == 0 and self._plan.fc2_wgrad is not None:
+            self._start_grad_reduce(1)
 
     def _start_pending_grad_reduces(self) -> None:
-        """Start pending reductions FC2 first. TE normally starts FC2 at its wgrad GEMM;
-        FC1 starts here after dispatch, overlapping latent/shared-expert/router backward."""
+        """Finish any wgrad and reductions that TE did not trigger during expert backward."""
         for fc_layer in (1, 0):
             if fc_layer not in self._plan.started:
                 self._start_grad_reduce(fc_layer)
