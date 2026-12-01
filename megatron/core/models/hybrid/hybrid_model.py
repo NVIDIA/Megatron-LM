@@ -28,7 +28,7 @@ from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
-from megatron.core.transformer.module import GraphableMegatronModule
+from megatron.core.transformer.module import GraphableMegatronModule, estimate_layer_flops
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
@@ -626,6 +626,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
         include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
         compute_mtp_loss: bool = True,
         has_mtp_targets: bool = True,
         num_output_tokens: int | None = None,
@@ -635,18 +636,25 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         Pass the same compute_mtp_loss flag as forward. Set has_mtp_targets to False
         when neither labels nor input IDs are available for MTP. num_output_tokens
         counts the rows sent to the main vocabulary head and defaults to all real tokens.
-        A forward-only estimate uses the caller's grad mode. Including backward models
-        a grad-enabled forward even when the estimate itself is requested under no_grad.
+        A forward-only estimate defaults to the model's training mode. Set forward_grad_enabled
+        to model a different forward. Including backward implies a grad-enabled forward.
+        A frozen MTP decoder always runs without gradients.
         """
         batch_stats = dict(
             total_real_tokens_in_batch=total_real_tokens_in_batch,
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
         )
-        grad_enabled = include_backward or torch.is_grad_enabled()
+        if forward_grad_enabled is None:
+            forward_grad_enabled = self.training
+        forward_grad_enabled = include_backward or forward_grad_enabled
         frozen_decoder = self.training and self.config.freeze_base_model_for_mtp
         decoder_backward = include_backward and not frozen_decoder
-        with torch.set_grad_enabled(grad_enabled and not frozen_decoder):
-            flops = self.decoder.estimate_flops(**batch_stats, include_backward=decoder_backward)
+        flops = estimate_layer_flops(
+            self.decoder,
+            **batch_stats,
+            include_backward=decoder_backward,
+            forward_grad_enabled=forward_grad_enabled and not frozen_decoder,
+        )
         run_mtp = self.mtp_process and compute_mtp_loss and not InferenceMode.is_active()
         process_mtp_targets = run_mtp and has_mtp_targets
         if run_mtp:
@@ -655,8 +663,12 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 not self.post_process
                 or (has_mtp_targets and (self.training or self.config.mtp_ce_loss_weight > 0))
             )
-            with torch.set_grad_enabled(grad_enabled):
-                flops += self.mtp.estimate_flops(**batch_stats, include_backward=mtp_backward)
+            flops += estimate_layer_flops(
+                self.mtp,
+                **batch_stats,
+                include_backward=mtp_backward,
+                forward_grad_enabled=forward_grad_enabled,
+            )
         if self.post_process:
             # Each projection has a forward matmul and up to two gradient matmuls.
             head_matmuls = 1

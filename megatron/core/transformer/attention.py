@@ -1960,6 +1960,7 @@ class SelfAttention(Attention):
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
         include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
     ) -> float:
         """Estimate QKV/output projections and causal attention, including FMA x2."""
         multiplier = 3 if include_backward else 1
@@ -1972,7 +1973,10 @@ class SelfAttention(Attention):
         if core_estimate is not MegatronModule.estimate_flops:
             projections = _self_attention_projection_flops(self.config, total_real_tokens_in_batch)
             return multiplier * projections + estimate_layer_flops(
-                core, include_backward=include_backward, **batch_stats
+                core,
+                include_backward=include_backward,
+                forward_grad_enabled=forward_grad_enabled,
+                **batch_stats,
             )
         return multiplier * self_attention_flops(
             self.config, layer_number=getattr(self, "layer_number", None), **batch_stats

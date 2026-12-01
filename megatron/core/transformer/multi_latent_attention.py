@@ -44,6 +44,7 @@ from megatron.core.tensor_parallel.mappings import (
 from megatron.core.transformer.attention import Attention, LinearProjBuilder
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
+from megatron.core.transformer.module import estimate_layer_flops
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module, not_none
@@ -741,11 +742,21 @@ class MLASelfAttention(MultiLatentAttention):
     and returns output of the same size.
     """
 
-    def estimate_flops(self, *, include_backward: bool = False, **batch_stats: float) -> float:
+    def estimate_flops(
+        self,
+        *,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
+        **batch_stats: float,
+    ) -> float:
         """Include the constructed sparse core's indexer and optional backward work."""
         if getattr(self.core_attention, "requires_dsa_inputs", False):
-            return getattr(self.core_attention, "estimate_flops")(
-                absorbed_mla=False, include_backward=include_backward, **batch_stats
+            return estimate_layer_flops(
+                self.core_attention,
+                absorbed_mla=False,
+                include_backward=include_backward,
+                forward_grad_enabled=forward_grad_enabled,
+                **batch_stats,
             )
         forward = mla_attention_flops(self.config, absorbed_mla=False, **batch_stats)
         return (3 if include_backward else 1) * forward

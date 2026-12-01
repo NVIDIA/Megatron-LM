@@ -364,6 +364,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
         include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
     ) -> float:
         """Compose the computational sublayers without counting their children twice."""
         return sum(
@@ -372,6 +373,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 total_real_tokens_in_batch=total_real_tokens_in_batch,
                 seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
                 include_backward=include_backward,
+                forward_grad_enabled=forward_grad_enabled,
             )
             for layer in (self.self_attention, self.cross_attention, self.mlp)
         )

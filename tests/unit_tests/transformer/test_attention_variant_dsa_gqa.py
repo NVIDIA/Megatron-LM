@@ -99,15 +99,17 @@ def test_grouped_dsa_estimates_constructed_core(
 
     # QKV/output cost 3072. For L=8, top-k=2 retains ~14 causal pairs, full
     # causal attention uses ~32, and dense KL computes all 64 (1024 teacher FLOPs).
-    with torch.set_grad_enabled(mode == "train"):
-        assert (
-            attention.estimate_flops(
-                total_real_tokens_in_batch=8,
-                seqlen_squared_sum_in_batch=64,
-                include_backward=include_backward,
+    for ambient_grad_enabled in (False, True):
+        with torch.set_grad_enabled(ambient_grad_enabled):
+            assert (
+                attention.estimate_flops(
+                    total_real_tokens_in_batch=8,
+                    seqlen_squared_sum_in_batch=64,
+                    include_backward=include_backward,
+                    forward_grad_enabled=False if mode == "no_grad" else None,
+                )
+                == expected
             )
-            == expected
-        )
 
 
 @pytest.mark.parametrize("layer_number, expected", [(1, 3520), (2, 4096)])

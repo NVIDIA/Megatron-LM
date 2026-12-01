@@ -85,9 +85,9 @@ def test_legacy_external_layer_reports_forward_flops(wrap):
         layer = make_flops_test_layer(HyperConnectionHybridLayer, config, inner_layer=layer)
     stack = make_flops_test_layer(HybridStack, config, layers=torch.nn.ModuleList([layer]))
     stats = dict(total_real_tokens_in_batch=7, seqlen_squared_sum_in_batch=49)
-    assert stack.estimate_flops(**stats, include_backward=False) == 7 * config.hidden_size
+    assert stack.estimate_flops(**stats, forward_grad_enabled=False) == 7 * config.hidden_size
     with pytest.raises(NotImplementedError, match="LegacyGainLayer.*include_backward"):
-        stack.estimate_flops(**stats, include_backward=True)
+        stack.estimate_flops(**stats, include_backward=True, forward_grad_enabled=True)
 
 
 def test_external_config_initializes_new_defaults_and_clones_mutable_fields():

@@ -564,6 +564,7 @@ class DSGQACoreAttention(MegatronModule):
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
         include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
     ) -> float:
         """Count attention, indexer and auxiliary-loss matmuls, excluding kernel recomputation."""
         config = self.config
@@ -587,8 +588,11 @@ class DSGQACoreAttention(MegatronModule):
         attention = 4 * pairs * head_width * support
         flops = (3 if include_backward else 1) * attention
         # A frozen MTP backbone stays in training mode but skips the indexer loss.
-        grad_enabled = include_backward or torch.is_grad_enabled()
-        train_indexer = self.training and grad_enabled and (config.dsa_indexer_loss_coeff or 0) > 0
+        train_indexer = (
+            self.training
+            and (include_backward or forward_grad_enabled is not False)
+            and (config.dsa_indexer_loss_coeff or 0) > 0
+        )
         if warmup and not train_indexer:
             return flops
 

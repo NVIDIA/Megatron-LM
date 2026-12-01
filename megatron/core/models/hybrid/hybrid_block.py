@@ -547,9 +547,12 @@ class HybridStack(MegatronModule):
         forward_step_func"""
         self.input_tensor = input_tensor
 
-    def estimate_flops(self, **kwargs) -> float:
+    def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
         """Sum the layers executed on this pipeline chunk, including shortcut pairs."""
-        return sum(estimate_layer_flops(layer, **kwargs) for layer in self.physical_layers())
+        return sum(
+            estimate_layer_flops(layer, forward_grad_enabled=forward_grad_enabled, **kwargs)
+            for layer in self.physical_layers()
+        )
 
     def physical_layers(self) -> tuple[nn.Module, ...]:
         """Return one layer per layer_type_list entry, in execution order.

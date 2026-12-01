@@ -33,7 +33,7 @@ from megatron.core.transformer.experimental_attention_variant import (
     dsa_layout,
     dsa_masking,
 )
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.module import MegatronModule, estimate_layer_flops, mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.core.transformer.utils import (
@@ -2911,14 +2911,24 @@ class DSAttention(MegatronModule):
     """
 
     def estimate_flops(
-        self, *, include_backward: bool = False, absorbed_mla: bool = True, **batch_stats: float
+        self,
+        *,
+        include_backward: bool = False,
+        absorbed_mla: bool = True,
+        forward_grad_enabled: bool | None = None,
+        **batch_stats: float,
     ) -> float:
         """Compose attention and the indexer actually executed by this layer."""
         flops = (3 if include_backward else 1) * dsa_attention_flops(
             self.config, absorbed_mla=absorbed_mla, **batch_stats
         )
         if self.indexer is not None:
-            flops += self.indexer.estimate_flops(include_backward=include_backward, **batch_stats)
+            flops += estimate_layer_flops(
+                self.indexer,
+                include_backward=include_backward,
+                forward_grad_enabled=forward_grad_enabled,
+                **batch_stats,
+            )
         return flops
 
     consumes_absorbed_v_up_projection = True
