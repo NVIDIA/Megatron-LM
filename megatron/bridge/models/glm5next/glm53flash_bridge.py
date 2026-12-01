@@ -141,6 +141,27 @@ def _glm5next_hybrid_layout(hf_config) -> tuple[str, list[int]]:
     return "".join(pattern_chars), moe_layer_freq
 
 
+def _glm5next_hf_layer_types(hybrid_layer_pattern: str) -> tuple[list[str], list[str]]:
+    """Return the HF ``layer_types`` and ``mlp_layer_types`` of a main-decoder Hybrid pattern.
+
+    The inverse of :func:`_glm5next_hybrid_layout`: each attention layer (KDA or DSA) and the FFN
+    layer after it (dense MLP or MoE) form one HF block. Pipeline separators are skipped, and the
+    MTP depths after the first MTP separator are not decoder blocks.
+    """
+    attn_types = {Symbols.KDA: "linear_attention", Symbols.DS_ATTENTION: "indexed_attention"}
+    mlp_types = {Symbols.MLP: "dense", Symbols.MOE: "sparse"}
+    main_pattern = hybrid_layer_pattern.split(Symbols.MTP_SEPARATOR)[0].replace(Symbols.PIPE, "")
+    attn_layers, ffn_layers = main_pattern[0::2], main_pattern[1::2]
+    if len(attn_layers) != len(ffn_layers) or not all(
+        attn in attn_types and ffn in mlp_types for attn, ffn in zip(attn_layers, ffn_layers)
+    ):
+        raise ValueError(
+            "A GLM-5.3-Flash decoder pattern alternates attention layers (KDA or DSA) with FFN layers "
+            f"(MLP or MoE); got {hybrid_layer_pattern!r}."
+        )
+    return [attn_types[attn] for attn in attn_layers], [mlp_types[ffn] for ffn in ffn_layers]
+
+
 def _glm5next_router_score_function(text_config) -> str:
     """Return the router score function, which is a sigmoid in Transformers' GLM-5.3-Flash router.
 
@@ -171,6 +192,41 @@ def _glm5next_kda_lower_bound(text_config) -> float:
             "text_config.linear_lower_bound is None."
         )
     return float(lower_bound)
+
+
+def _glm5next_hf_kda_fields(model_config) -> dict[str, Any]:
+    """Return the HF ``text_config`` KDA fields of a GLM-5.3-Flash model config.
+
+    Transformers reads a ``linear_attn_config`` dictionary over the native fields when it builds the
+    config, so the dictionary is written with the same values; export keeps it only where the
+    reference config has one.
+    """
+    num_heads, head_dim = model_config.linear_num_key_heads, model_config.linear_key_head_dim
+    value_heads, value_head_dim = (
+        model_config.linear_num_value_heads,
+        model_config.linear_value_head_dim,
+    )
+    if (value_heads, value_head_dim) != (num_heads, head_dim):
+        raise ValueError(
+            "GLM-5.3-Flash KDA layers use one head geometry for keys and values; got "
+            f"{num_heads} key heads of {head_dim} and {value_heads} value heads of {value_head_dim}."
+        )
+    if not model_config.kda_safe_gate:
+        raise ValueError(
+            "GLM-5.3-Flash conversion supports the bounded KDA forget gate only; kda_safe_gate is False."
+        )
+    return {
+        "linear_num_heads": num_heads,
+        "linear_head_dim": head_dim,
+        "linear_conv_kernel_dim": model_config.linear_conv_kernel_dim,
+        "linear_lower_bound": model_config.kda_lower_bound,
+        "linear_attn_config": {
+            "num_heads": num_heads,
+            "head_dim": head_dim,
+            "short_conv_kernel_size": model_config.linear_conv_kernel_dim,
+            "gate_lower_bound": model_config.kda_lower_bound,
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -864,15 +920,80 @@ class GLM53FlashBridge(MegatronModelBridge):
             config_kwargs["mtp_loss_scaling_factor"] = 0.1
         return config_kwargs
 
+    # Multimodal token IDs, which ``Glm5NextConfig`` keeps at the top level.
+    MULTIMODAL_TOKEN_FIELDS = (
+        "image_token_id",
+        "video_token_id",
+        "image_start_token_id",
+        "image_end_token_id",
+        "video_start_token_id",
+        "video_end_token_id",
+    )
+
     @classmethod
     def megatron_to_hf_config(cls, provider) -> dict:
-        hf_config = super().megatron_to_hf_config(provider)
-        pattern = getattr(provider, "hybrid_layer_pattern", None)
-        if pattern:
-            main_pattern = pattern.split(Symbols.MTP_SEPARATOR)[0]
-            hf_config["num_hidden_layers"] = sum(
-                1 for c in main_pattern if c in (Symbols.KDA, Symbols.DS_ATTENTION)
+        """Return the HF config of a GLM-5.3-Flash model config.
+
+        ``Glm5NextConfig`` keeps the language model's settings in ``text_config``, and export keeps only
+        the keys the reference config has. So the language settings the import reads are written under
+        ``text_config``; the vision config, the multimodal token IDs and ``tie_word_embeddings`` stay at
+        the top level.
+
+        Args:
+            provider: GLM-5.3-Flash model config.
+
+        Returns:
+            HF config dict.
+
+        Raises:
+            ValueError: If the model config sets a KDA, shared-expert or DSA indexer layout that the HF
+                config cannot describe.
+        """
+        text_config = super().megatron_to_hf_config(provider)
+        # The outer config names the model. Transformers derives head_dim (the RoPE head dim, 0 here).
+        for key in ("architectures", "model_type", "head_dim"):
+            text_config.pop(key, None)
+        layer_types, mlp_layer_types = _glm5next_hf_layer_types(provider.hybrid_layer_pattern)
+        if provider.dsa_indexer_topk_freq != 1:
+            raise ValueError(
+                "GLM-5.3-Flash export describes DSA layers that each compute their own indexer top-k; "
+                f"got dsa_indexer_topk_freq={provider.dsa_indexer_topk_freq}."
             )
+        n_shared_experts, remainder = divmod(
+            provider.moe_shared_expert_intermediate_size, provider.moe_ffn_hidden_size
+        )
+        if remainder:
+            raise ValueError(
+                "The shared-expert width must be a multiple of the routed-expert width; got "
+                f"{provider.moe_shared_expert_intermediate_size} and {provider.moe_ffn_hidden_size}."
+            )
+        text_config.update(
+            num_hidden_layers=len(layer_types),
+            layer_types=layer_types,
+            mlp_layer_types=mlp_layer_types,
+            indexer_types=["full"] * len(layer_types),
+            qk_head_dim=provider.qk_head_dim + provider.qk_pos_emb_head_dim,
+            n_shared_experts=n_shared_experts,
+            swiglu_limit=provider.activation_func_clamp_value,
+            index_head_dim=provider.dsa_indexer_head_dim,
+            index_n_heads=provider.dsa_indexer_n_heads,
+            index_topk=provider.dsa_indexer_topk,
+            index_kpool=provider.dsa_indexer_kpool,
+            index_kpool_always_select_tail=provider.dsa_indexer_kpool_always_select_tail,
+            indexer_rope_interleave=provider.dsa_indexer_rope_interleaved,
+            hc_mult=provider.mhc_num_residual_streams,
+            hc_sinkhorn_iters=provider.mhc_sinkhorn_iterations,
+            **_glm5next_hf_kda_fields(provider),
+        )
+        hf_config = {
+            "architectures": [cls.SOURCE_NAME],
+            "model_type": cls.MODEL_TYPE,
+            "text_config": text_config,
+            "tie_word_embeddings": provider.share_embeddings_and_output_weights,
+            **{name: getattr(provider, name) for name in cls.MULTIMODAL_TOKEN_FIELDS},
+        }
+        if provider.vision_config is not None:
+            hf_config["vision_config"] = provider.vision_config.to_dict()
         return hf_config
 
     # ------------------------------------------------------------------

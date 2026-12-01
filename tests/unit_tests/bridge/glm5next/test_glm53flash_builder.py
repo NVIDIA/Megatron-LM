@@ -6,6 +6,7 @@
 """Unit tests for the builder-backed GLM-5.3-Flash config and builder."""
 
 import dataclasses
+import json
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -13,6 +14,8 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+from megatron.bridge.models.conversion.auto_bridge import AutoBridge
 from megatron.bridge.models.glm5next import glm53flash_builder
 from megatron.bridge.models.glm5next.glm53flash_bridge import (
     GLM53FlashBridge,
@@ -89,11 +92,8 @@ def _model_config(**hf_kwargs) -> GLM53FlashModelConfig:
     return GLM53FlashBridge().hf_config_to_model_config(_hf_config(**hf_kwargs))
 
 
-def _write_and_load_run_config(model_config, path):
-    """Write ``model_config`` to run_config.yaml as MLM's checkpoint saver does, then load it back."""
-    from unittest.mock import patch
-
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+def _write_run_config(model_config, path):
+    """Write ``model_config`` to run_config.yaml as MLM's checkpoint saver does."""
     from megatron.training.config import (
         CheckpointConfig,
         InferenceConfigContainer,
@@ -106,12 +106,95 @@ def _write_and_load_run_config(model_config, path):
         checkpoint=CheckpointConfig(save=str(path), save_optim=False, save_rng=False),
     )
     run_config.to_yaml(checkpoint_module.get_checkpoint_run_config_filename(str(path)))
+
+
+def _write_and_load_run_config(model_config, path):
+    """Write ``model_config`` to run_config.yaml as MLM's checkpoint saver does, then load it back."""
+    _write_run_config(model_config, path)
     # The loader expects a torch_dist checkpoint; this test only exercises its config path.
     with patch.object(
         checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
     ):
         loaded, _ = checkpoint_module.load_model_config(path)
     return loaded
+
+
+# The released checkpoints declare the KDA geometry in a linear_attn_config dictionary.
+_RELEASED_KDA_KEYS = {
+    "linear_num_heads": "num_heads",
+    "linear_head_dim": "head_dim",
+    "linear_conv_kernel_dim": "short_conv_kernel_size",
+    "linear_lower_bound": "gate_lower_bound",
+}
+
+# Language settings the import reads from fields every Glm5NextTextConfig has.
+_IMPORTED_TEXT_FIELDS = (
+    "hidden_size",
+    "intermediate_size",
+    "num_hidden_layers",
+    "layer_types",
+    "mlp_layer_types",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "q_lora_rank",
+    "kv_lora_rank",
+    "qk_nope_head_dim",
+    "qk_rope_head_dim",
+    "v_head_dim",
+    "index_head_dim",
+    "index_n_heads",
+    "index_topk",
+    "index_kpool",
+    "index_kpool_always_select_tail",
+    "linear_num_heads",
+    "linear_head_dim",
+    "linear_conv_kernel_dim",
+    "linear_lower_bound",
+    "n_routed_experts",
+    "num_experts_per_tok",
+    "moe_intermediate_size",
+    "n_shared_experts",
+    "routed_scaling_factor",
+    "router_aux_loss_coef",
+    "swiglu_limit",
+    "hc_mult",
+    "hc_sinkhorn_iters",
+    "rms_norm_eps",
+)
+
+
+def _save_reference(config, path, *, released_form: bool):
+    """Save ``config`` as a checkpoint's config.json, which names its architecture.
+
+    The released checkpoints declare the KDA geometry in ``linear_attn_config`` and the router's
+    ``scoring_func``; native Transformers configs have the ``linear_*`` fields instead.
+    """
+    config.save_pretrained(path)
+    config_file = path / "config.json"
+    data = json.loads(config_file.read_text())
+    data["architectures"] = [GLM53FlashBridge.SOURCE_NAME]
+    text_config = data["text_config"]
+    text_config.pop("linear_attn_config", None)
+    text_config.pop("scoring_func", None)
+    if released_form:
+        text_config["linear_attn_config"] = {
+            released: text_config.pop(native) for native, released in _RELEASED_KDA_KEYS.items()
+        }
+        text_config["scoring_func"] = "sigmoid"
+    config_file.write_text(json.dumps(data))
+    return path
+
+
+def _export_config(model_config, reference_path, checkpoint_path):
+    """Return the HF config export synthesizes for ``model_config`` from a saved reference config."""
+    checkpoint_path.mkdir()
+    _write_run_config(model_config, checkpoint_path)
+    # The loader expects a torch_dist checkpoint; this test only exercises its config path.
+    with patch.object(
+        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
+    ):
+        bridge = AutoBridge.from_auto_config(str(checkpoint_path), str(reference_path))
+    return bridge.hf_pretrained
 
 
 class TestGLM53FlashModelConfig:
@@ -221,6 +304,53 @@ class TestGLM53FlashModelConfig:
         ) == GLM53FlashBridge.megatron_to_hf_config(model_config)
         # Serialization leaves the live config untouched.
         assert model_config.vision_config is not None
+
+    @pytest.mark.parametrize("released_form", [False, True], ids=["native", "released"])
+    def test_export_config_describes_the_checkpoint_not_the_reference(
+        self, tmp_path, released_form
+    ):
+        """Export against another model's config writes this checkpoint's settings."""
+        source = _hf_config(num_nextn_predict_layers=1)
+        model_config = GLM53FlashBridge().hf_config_to_model_config(source)
+        model_config.vocab_size = 3840
+        model_config.seq_length = 1024
+        model_config.image_token_id = 71
+        # Another model's config: the default 45-layer GLM-5.3-Flash geometry, without MTP.
+        reference = type(source)(text_config={"num_nextn_predict_layers": 0})
+        reference_path = _save_reference(
+            reference, tmp_path / "reference", released_form=released_form
+        )
+
+        exported = _export_config(model_config, reference_path, tmp_path / "checkpoint")
+
+        text_config = exported.text_config
+        assert text_config.vocab_size == 3840
+        assert text_config.max_position_embeddings == 1024
+        assert exported.image_token_id == 71
+        for field in _IMPORTED_TEXT_FIELDS:
+            assert getattr(text_config, field) == getattr(source.text_config, field), field
+        assert text_config.indexer_types == ["full"] * source.text_config.num_hidden_layers
+        assert text_config.num_nextn_predict_layers == 1
+        for field in GLM53FlashBridge.MULTIMODAL_TOKEN_FIELDS[1:] + ("tie_word_embeddings",):
+            assert getattr(exported, field) == getattr(source, field), field
+        assert exported.vision_config.to_dict() == source.vision_config.to_dict()
+
+    @pytest.mark.parametrize("released_form", [False, True], ids=["native", "released"])
+    def test_export_config_round_trips_an_unchanged_reference(self, tmp_path, released_form):
+        """Exporting an unchanged model against its own config reproduces that config."""
+        from transformers import AutoConfig
+
+        reference_path = _save_reference(
+            _hf_config(num_nextn_predict_layers=1),
+            tmp_path / "reference",
+            released_form=released_form,
+        )
+        reference = AutoConfig.from_pretrained(reference_path)
+        model_config = GLM53FlashBridge().hf_config_to_model_config(reference)
+
+        exported = _export_config(model_config, reference_path, tmp_path / "checkpoint")
+
+        assert exported.to_dict() == reference.to_dict()
 
 
 class _FakeGroup:
