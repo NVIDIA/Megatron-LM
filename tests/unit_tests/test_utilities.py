@@ -381,15 +381,23 @@ class Utils:
         except Exception:
             Utils.inited = False
             return
+        nccl_groups = []
         if Utils.destroy_nccl_process_groups:
-            for group in ps._global_process_group_list or ():
-                if group is not None and torch.distributed.get_backend(group) == "nccl":
-                    torch.distributed.destroy_process_group(group)
-            if FP8GlobalStateManager is not None:
-                # TE keeps each FP8 autocast's amax-reduction group and reduces over all of them
-                # at the next autocast exit, which would now reach destroyed groups.
-                FP8GlobalStateManager.reset()
+            nccl_groups = [
+                group
+                for group in ps._global_process_group_list or ()
+                if group is not None and torch.distributed.get_backend(group) == "nccl"
+            ]
+        # parallel_state first releases what is built on the groups while they are alive: the
+        # NCCL EP context, MoonEP's and the symmetric-memory manager's windows, and the Gloo
+        # groups it destroys. It never destroys an NCCL group, so these are then destroyed here.
         ps.destroy_model_parallel()
+        for group in nccl_groups:
+            torch.distributed.destroy_process_group(group)
+        if Utils.destroy_nccl_process_groups and FP8GlobalStateManager is not None:
+            # TE keeps each FP8 autocast's amax-reduction group and reduces over all of them at
+            # the next autocast exit, which would now reach destroyed groups.
+            FP8GlobalStateManager.reset()
         Utils.inited = False
         torch.cuda.memory.empty_cache()
 
