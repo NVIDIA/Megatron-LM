@@ -2828,20 +2828,28 @@ class MultiTokenPredictionLayer(MegatronModule):
             with (forward_replay() if replay else nullcontext()), (
                 mtp_repeated_depth_scope(layer_number, repeated_depth)
             ), bind_sharing_carrier():
-                return layer_forward(
-                    hidden_states,
-                    decoder_input,
-                    input_ids,
-                    attention_mask,
-                    padding_mask,
-                    context,
-                    context_mask,
-                    rotary_pos_emb,
-                    rotary_pos_cos,
-                    rotary_pos_sin,
-                    sequence_len_offset,
-                    shared_tensors,
-                )
+                try:
+                    return layer_forward(
+                        hidden_states,
+                        decoder_input,
+                        input_ids,
+                        attention_mask,
+                        padding_mask,
+                        context,
+                        context_mask,
+                        rotary_pos_emb,
+                        rotary_pos_cos,
+                        rotary_pos_sin,
+                        sequence_len_offset,
+                        shared_tensors,
+                    )
+                finally:
+                    if replay and shared_attention is not None:
+                        # Consumers already own their explicit checkpoint inputs. Keeping
+                        # a replay KV on its carrier would retain its checkpoint graph.
+                        shared_attention.release_mtp_checkpoint_latent(
+                            packed_seq_params, attention_mask
+                        )
 
         def layer_forward(
             hidden_states,
