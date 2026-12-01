@@ -469,7 +469,7 @@ if __name__ == "__main__":
             run_eval=run_eval,
             # --rl-rollout-only iterates the loop collecting rollouts without optimizer updates.
             run_train_loop_without_updates=rl_cfg.rl_rollout_only,
-            suppress_microbatch_rampup_handling=rl_cfg.rl_use_sequence_packing,
+            suppress_microbatch_rampup_handling=True,
             callbacks=[
                 rl_setup,
                 RLLoggingCallback(

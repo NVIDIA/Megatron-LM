@@ -2262,7 +2262,7 @@ def test_rl_entrypoint_leaves_runtime_setup_to_pretrain(
         RLCheckpointCallback,
     ]
     assert kwargs["run_train_loop_without_updates"] is rollout_only
-    assert kwargs["suppress_microbatch_rampup_handling"] is False
+    assert kwargs["suppress_microbatch_rampup_handling"] is True
     assert callable(kwargs["next_train_iterator"]) and callable(kwargs["run_eval"])
     assert global_vars.get_run_config() is cfg
     assert global_vars._GLOBAL_TOKENIZER is None
