@@ -56,16 +56,25 @@ def _config(**kw):
 
 
 def _distributed_context():
-    """Single-rank process group and model-parallel state; returns a teardown callable."""
+    """1x1 model-parallel state; returns a teardown callable.
+
+    On GPU the harness's ``Utils`` sets it up on every launched rank and clears the NVTE attention
+    variables the root conftest pins. On CPU it is a single-process gloo group, destroyed on teardown
+    only if this call created it.
+    """
     from megatron.core import parallel_state
+
+    if torch.cuda.is_available():
+        from tests.unit_tests.test_utilities import Utils
+
+        Utils.initialize_model_parallel(1, 1)
+        return Utils.destroy_model_parallel
 
     created = False
     if not torch.distributed.is_initialized():
         os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
         os.environ.setdefault("MASTER_PORT", "29517")
-        torch.distributed.init_process_group(
-            "nccl" if torch.cuda.is_available() else "gloo", rank=0, world_size=1
-        )
+        torch.distributed.init_process_group("gloo", rank=0, world_size=1)
         created = True
     parallel_state.initialize_model_parallel(1, 1)
 

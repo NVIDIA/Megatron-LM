@@ -68,14 +68,24 @@ def _cfg(num_heads=8, num_query_groups=2, head_size=4, hidden=16):
 
 
 def _model_parallel_context():
-    """Initialize a 1x1 model-parallel state (NCCL under torchrun on GPU, single-process gloo on CPU)."""
+    """Initialize a 1x1 model-parallel state; returns a teardown callable.
+
+    On GPU the harness's ``Utils`` does it on every launched rank and clears the NVTE attention
+    variables the root conftest pins, so built models can select their attention backend. On CPU it
+    is a single-process gloo group, destroyed on teardown only if this call created it.
+    """
     from megatron.core import parallel_state
+
+    if torch.cuda.is_available():
+        from tests.unit_tests.test_utilities import Utils
+
+        Utils.initialize_model_parallel(1, 1)
+        return Utils.destroy_model_parallel
 
     created = not torch.distributed.is_initialized()
     if created:
-        backend = "nccl" if torch.cuda.is_available() else "gloo"
         torch.distributed.init_process_group(
-            backend, init_method="tcp://127.0.0.1:29521", rank=0, world_size=1
+            "gloo", init_method="tcp://127.0.0.1:29521", rank=0, world_size=1
         )
     parallel_state.initialize_model_parallel(1, 1)
 
