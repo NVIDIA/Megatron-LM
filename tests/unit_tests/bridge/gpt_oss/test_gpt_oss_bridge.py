@@ -193,8 +193,9 @@ class TestGPTOSSBridgeMegatronToHFConfig:
         assert hf_config["rope_scaling"] == _EXPECTED_YARN_ROPE_SCALING
         assert hf_config["torch_dtype"] == "bfloat16"
 
-    def test_exported_config_reloads_as_the_source_architecture(self):
-        source = _gpt_oss_config()
+    @pytest.mark.parametrize("sliding_window", [1, 32])
+    def test_exported_config_reloads_as_the_source_architecture(self, sliding_window):
+        source = _gpt_oss_config(sliding_window=sliding_window)
         hf_config = GPTOSSBridge.megatron_to_hf_config(
             GPTOSSBridge().hf_config_to_model_config(source)
         )
@@ -215,6 +216,7 @@ class TestGPTOSSBridgeMegatronToHFConfig:
             "rms_norm_eps",
             "tie_word_embeddings",
             "attention_bias",
+            "sliding_window",
         ):
             assert getattr(reloaded, name) == getattr(source, name), name
         assert rope_theta_from_hf(reloaded) == rope_theta_from_hf(source)

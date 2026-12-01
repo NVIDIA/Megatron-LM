@@ -33,7 +33,10 @@ from megatron.bridge.models.conversion.param_mapping import (
     _LooseGatedMLPMapping,
 )
 from megatron.bridge.models.conversion.quantization_utils import dequantize_mxfp4
-from megatron.bridge.models.conversion.utils import get_module_and_param_from_name
+from megatron.bridge.models.conversion.utils import (
+    get_module_and_param_from_name,
+    mcore_to_hf_window_size,
+)
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
 from megatron.bridge.utils.common import extract_expert_number_from_param
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
@@ -106,6 +109,9 @@ class GPTOSSBridge(MegatronModelBridge):
         """Convert a Megatron GPT-OSS model config to a Hugging Face GPT-OSS config dict."""
         hf_config = super().megatron_to_hf_config(model_config)
         hf_config["attention_bias"] = True
+        sliding_window = mcore_to_hf_window_size(model_config.window_size)
+        if sliding_window is not None and sliding_window > 0:
+            hf_config["sliding_window"] = sliding_window
         return hf_config
 
     def maybe_modify_loaded_hf_weight(
