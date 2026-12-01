@@ -248,10 +248,8 @@ class FsdpModule:
             yield from group.fsdp_parameters
 
     @staticmethod
-    def _plan_cuda_graph_weight_slots(
-        modules: list[FsdpModule],
-    ) -> list[tuple[FsdpModule, list[tuple[FsdpParameterGroup, int, int]], int]]:
-        """Validate idle units and size their group slices without acquiring storage."""
+    def _prepare_cuda_graph_weight_slots(modules: list[FsdpModule]) -> Callable[[], None] | None:
+        """Validate the slot layout now and return a binder for capture setup."""
         if len(set(modules)) != len(modules) or any(
             module.phase is not Phase.RESTING
             or any(group._unshard_events for group in module.parameter_groups)
@@ -276,28 +274,27 @@ class FsdpModule:
             raise ValueError(
                 "FSDP CUDA graph weight slots require non-nested units in one context."
             )
-        return layouts
+        if not layouts:
+            return None
 
-    @staticmethod
-    def _share_cuda_graph_weights(
-        layouts: list[tuple[FsdpModule, list[tuple[FsdpParameterGroup, int, int]], int]],
-    ) -> None:
-        """Assign disjoint group slices within alternating per-module BF16 slots."""
-        slots = [
-            _CudaGraphWeightSlot(
-                torch.empty(
-                    max(size for _, _, size in layouts[index::2]),
-                    device=layouts[0][0].context.allgather_stream.device,
-                    dtype=torch.bfloat16,
+        def bind_slots() -> None:
+            slots = [
+                _CudaGraphWeightSlot(
+                    torch.empty(
+                        max(size for _, _, size in layouts[index::2]),
+                        device=layouts[0][0].context.allgather_stream.device,
+                        dtype=torch.bfloat16,
+                    )
                 )
-            )
-            for index in range(min(2, len(layouts)))
-        ]
-        for index, (module, slices, _) in enumerate(layouts):
-            slot = slots[index % 2]
-            module._cuda_graph_weight_slot = slot
-            for group, offset, elements in slices:
-                group.bind_cuda_graph_weight_slot(slot.buffer.narrow(0, offset, elements))
+                for index in range(min(2, len(layouts)))
+            ]
+            for index, (module, slices, _) in enumerate(layouts):
+                slot = slots[index % 2]
+                module._cuda_graph_weight_slot = slot
+                for group, offset, elements in slices:
+                    group.bind_cuda_graph_weight_slot(slot.buffer.narrow(0, offset, elements))
+
+        return bind_slots
 
     def _cuda_graph_weight_capture_hooks(
         self,
@@ -326,7 +323,6 @@ class FsdpModule:
             if group.dtype != torch.bfloat16 or self.context.use_symmetric_memory:
                 raise ValueError("FSDP partial CUDA graphs require BF16 without symmetric memory.")
         saved_hooks = {}
-        capture_error = None
         self._fsdp_cuda_graph_capturing = True
         try:
             for group in self._parameter_groups:
@@ -344,22 +340,12 @@ class FsdpModule:
                     setattr(self, name, saved_hooks[name].copy())
                 getattr(self, name).pop(hook_id, None)
             yield
-        except BaseException as error:
-            capture_error = error
-            raise
         finally:
             for name, hooks in saved_hooks.items():
                 setattr(self, name, hooks)
             self._fsdp_cuda_graph_capturing = False
-            # The graph owner releases retained storage after resetting failed graphs.
-            try:
-                self.reshard()
-            except BaseException as error:
-                if capture_error is None:
-                    raise
-                capture_error.add_note(
-                    f"FSDP CUDA graph capture-exit reshard also failed: {error!r}"
-                )
+        # On failure the graph helper reshards after draining work and resetting graphs.
+        self.reshard()
 
     def release_cuda_graph_buffers(self) -> None:
         """Release captured compute-weight storage after the graphs have been deleted."""

@@ -30,8 +30,6 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import (
     CudaRNGStatesTracker,
-    _get_all_rng_states,
-    _set_all_rng_states,
     cudagraph_needs_generator_registration,
     get_all_rng_states,
     get_cuda_rng_tracker,
@@ -3545,6 +3543,13 @@ class TECudaGraphHelper:
 
     def _validate_fsdp_capture(self):
         """Reject unsupported v2 compositions before changing global capture state."""
+        if not any(
+            hasattr(module, "fsdp_cuda_graph_capture")
+            for chunk in self.model
+            for module in chunk.modules()
+        ):
+            return
+
         partial_modules = {
             CudaGraphModule.attn,
             CudaGraphModule.mlp,
@@ -3552,18 +3557,11 @@ class TECudaGraphHelper:
             CudaGraphModule.moe_preprocess,
         }
         requested_modules = set(self.config.cuda_graph_modules or [])
-        uses_fsdp_v2 = any(
-            hasattr(module, "fsdp_cuda_graph_capture")
-            for chunk in self.model
-            for module in chunk.modules()
-        )
-        if uses_fsdp_v2 and any(
-            isinstance(layer, _TECudaGraphLayerPair) for layer in self.flattened_callables
-        ):
+        if any(isinstance(layer, _TECudaGraphLayerPair) for layer in self.flattened_callables):
             raise ValueError("MFSDP v2 partial CUDA graphs do not support Hybrid layer pairing.")
-        if uses_fsdp_v2 and not is_te_min_version("2.10.0"):
+        if not is_te_min_version("2.10.0"):
             raise ValueError("MFSDP v2 partial CUDA graphs require TE >= 2.10 for graph reset.")
-        if uses_fsdp_v2 and (
+        if (
             not self.config.bf16
             or self.config.fp8
             or self.config.fp4
@@ -3609,24 +3607,11 @@ class TECudaGraphHelper:
             raise RuntimeError("FSDP CUDA graph capture must be serialized.")
         if any(layer.te_cuda_graphs or layer._cuda_graph_weight_slot for layer in fsdp_modules):
             raise RuntimeError("Delete existing CUDA graphs before recapturing FSDP modules.")
-        slot_layouts = (
-            fsdp_modules[0]._plan_cuda_graph_weight_slots(fsdp_modules)
+        bind_slots = (
+            fsdp_modules[0]._prepare_cuda_graph_weight_slots(fsdp_modules)
             if use_fsdp_weight_slots
-            else []
+            else None
         )
-        rng_states = None
-        if fsdp_modules:
-            # Graph-safe RNG states are mutable Generators. A shallow snapshot
-            # advances with TE warmup and cannot restore a failed capture.
-            def clone_rng_state(state):
-                return state.clone_state() if isinstance(state, torch.Generator) else state.clone()
-
-            cpu_rng, cuda_rng, tracker_rng = _get_all_rng_states()
-            rng_states = (
-                cpu_rng,
-                clone_rng_state(cuda_rng),
-                {name: clone_rng_state(state) for name, state in tracker_rng.items()},
-            )
         graphs = ()
         te_capture_started = False
         try:
@@ -3644,8 +3629,8 @@ class TECudaGraphHelper:
                     rng_context = get_cuda_rng_tracker().fork()
                 else:
                     rng_context = nullcontext()
-                if slot_layouts:
-                    fsdp_modules[0]._share_cuda_graph_weights(slot_layouts)
+                if bind_slots is not None:
+                    bind_slots()
                     kwargs["capture_time_hooks"] = [
                         layer._cuda_graph_weight_capture_hooks() if layer in fsdp_modules else None
                         for layer in self.flattened_callables
@@ -3695,31 +3680,23 @@ class TECudaGraphHelper:
             self._finish_capturing(start_time)
         except BaseException as error:
             if fsdp_modules:
+                _set_capture_end()
                 try:
-                    with ExitStack() as cleanup:
-                        # Restore global/RNG state even if resource cleanup raises.
-                        cleanup.callback(_set_all_rng_states, *rng_states)
-                        cleanup.callback(self._reset_after_capture)
-                        cleanup.callback(_set_capture_end)
-                        if te_capture_started:
-                            te_set_capture_end()
-                        # TE warmup may have submitted work on its private stream.
-                        torch.cuda.synchronize()
-                        # If reset fails, leave graph-referenced storage alive.
-                        for graph in graphs:
-                            graph.reset()
-                            release_capture_constants(graph)
-                        for layer in fsdp_modules:
-                            layer.te_cuda_graphs = []
-                            layer._after_te_cuda_graphs_deleted()
-                            layer.release_cuda_graph_buffers()
-                        release_capture_constants(self)
-                        self._graphs_created = False
+                    if te_capture_started:
+                        te_set_capture_end()
+                    torch.cuda.synchronize()
+                    # If reset fails, leave graph-referenced storage alive.
+                    for graph in graphs:
+                        graph.reset()
+                        release_capture_constants(graph)
+                    for layer in fsdp_modules:
+                        layer.te_cuda_graphs = []
+                        layer._after_te_cuda_graphs_deleted()
+                        layer.release_cuda_graph_buffers()
+                    release_capture_constants(self)
+                    self._graphs_created = False
                 except BaseException as cleanup_error:
-                    error.add_note(
-                        f"FSDP CUDA graph cleanup also failed: {cleanup_error!r}. "
-                        "Restart the process before continuing."
-                    )
+                    error.add_note(f"FSDP CUDA graph cleanup also failed: {cleanup_error!r}")
             raise
 
     def cuda_graph_set_manual_hooks(self):

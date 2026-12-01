@@ -190,72 +190,22 @@ Use explicit partial capture scopes with Megatron FSDP v2:
 --cuda-graph-modules attn moe_router moe_preprocess
 ```
 
-The initial integration requires TE >= 2.10 (explicit graph reset), fixed shapes,
-and TP=PP=CP=1. Supported regions are
-attention, dense MLP, MoE router, and MoE preprocess; preprocess requires router capture.
-Dynamic dispatch, routed-expert computation, and combine remain eager. FP8/FP4,
-recomputation, activation offloading, mHC, MTP, sequence-packing scheduling, delayed
-weight gradients, symmetric-memory buffers, and the separate MoE expert-overlap
-schedule are outside this integration. Hybrid layer pairing is also unsupported for FSDP v2.
+This path requires fixed-shape BF16, TP=PP=CP=1, and TE >= 2.10 for graph reset.
+It supports explicit capture of attention, dense MLP, the MoE router, and its
+preprocessing when the router is captured. Dispatch, routed experts, and combine stay eager. FP8/FP4,
+recomputation, activation offloading, mHC, MTP, sequence packing, delayed weight
+gradients, symmetric memory, EP-overlap scheduling, and Hybrid layer pairing are
+not supported.
 
-Capture temporarily suspends the captured units' FSDP execution hooks. Replay restores
-the ordinary module call so the existing hooks gather parameters, release completed
-weights, and reduce accumulated gradients outside the graph. This preserves the existing
-FSDP prefetch and reduction streams: a successor's all-gather can overlap the current
-unit's graph, and completed gradient reductions can overlap independent backward compute.
-Actual overlap and step-time improvements depend on the workload and require GPU traces
-and separate timing measurements. This path does not enable dispatch/combine all-to-all
-overlap with graph computation.
+Replay runs the normal FSDP hooks outside the graph. By default, each captured unit
+keeps its full gathered weight buffer, including weights used only by eager operations.
+For BF16 ZeRO-3, `--cuda-graph-fsdp-weight-slots` lets non-nested captured units in one
+FSDP context share up to two buffers. It requires TE capture-time hooks, available
+in TE 2.20.2. Prefetch stops when the next unit needs a busy slot.
 
-Captured units retain their gathered BF16 weight buffers until graph deletion to preserve
-device addresses. Reshard still clears readiness: the next unshard refreshes current weights
-in the same allocation before compute waits on its new readiness event. This costs a full
-compute-weight copy for each captured FSDP unit
-on every rank, in addition to the configured training-state shards. GPT's unit is a whole
-TransformerLayer, including its eager MLP weights; HybridModel uses its existing separate
-attention and MLP/MoE layers. Routed-expert units outside capture retain their ordinary
-storage lifecycle. The integration adds no second parameter store.
-
-For BF16 ZeRO-3 training, `--cuda-graph-fsdp-weight-slots` opts into one or two
-fixed gathered-weight allocations shared by the captured, non-nested units in one
-FSDP context. Replicated and uncaptured weights are unchanged. This requires
-TE's `capture_time_hooks` (available in TE 2.20.2) to load real weights outside
-each capture phase. Prefetch stops when the next unit's slot is still in use,
-so the memory savings can come at the cost of shorter prefetch lookahead.
-
-Delete graphs with `TECudaGraphHelper.delete_cuda_graphs()` before releasing retained
-weight storage. Recapture uses a new helper for the existing model and optimizer, after
-deletion. Capture is serialized; nested capture or recapture over live graphs is rejected.
-Failed capture restores MCore-owned FSDP hooks, capture state and RNG contents. A secondary
-cleanup failure is attached to the original exception and requires process restart; buffers
-are not released if graph reset fails. Fatal CUDA or NCCL failures also require restart.
-
-Normal training works with stock TE 2.20.2, which can leave temporary hooks after a
-warmup exception. Same-process retry for that boundary requires the cleanup in
-[TE #3862](https://github.com/NVIDIA/TransformerEngine/pull/3862), now merged into TE main.
-MCore does not own or remove those TE hooks.
-
-#### Focused validation and prerequisites
-
-The focused suite checks MoE training parity, communication stream policies, graph
-deletion and recapture, and MCore capture failure recovery:
-
-```bash
-python -m torch.distributed.run --standalone --nproc-per-node=2 -m pytest -q --experimental \
-  tests/unit_tests/distributed/mfsdp_v2/test_mcore_partial_cuda_graph.py
-```
-
-Evaluation uses the prefetch fix in [#9372](https://github.com/NVIDIA/Megatron-LM/pull/9372),
-already merged into main. Native v2 SwiGLU checkpoint restore requires
-[#9374](https://github.com/NVIDIA/Megatron-LM/pull/9374), which is still open. The
-[recorded composition tests](https://github.com/WEIXILIN0307/Megatron-LM/tree/db2c35aa762f7956aecffe43a7b896dd2a8737d3/mfsdp-v2-core-split-20261112/review-20261115)
-pin the revisions that were used to validate those paths.
-
-Use four ranks to also exercise EP=2 with expert-DP=2. These tests use small real
-GPT/Hybrid MoE modules and synthetic tokens; real-text timing/trace evidence is linked
-from [RFC #9113](https://github.com/NVIDIA/Megatron-LM/issues/9113). The existing MFSDP v2
-unit-test recipe discovers this file; a stock-trainer functional recipe and its CI golden
-values remain pending.
+Use `TECudaGraphHelper.delete_cuda_graphs()` before recapturing with a new helper.
+The helper resets each graph before releasing its retained weights. Restart training
+after capture fails rather than retrying in the same process.
 
 ---
 
