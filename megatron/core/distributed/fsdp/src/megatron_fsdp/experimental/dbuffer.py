@@ -222,6 +222,26 @@ class DBuffer:
             for peer_range in peer_ranges
         ]
 
+    def _uneven_all_gather_plan(
+        self, buffer: "DBuffer", placements: Iterable[Placement], mesh_axis: int
+    ) -> "_UnevenAllGatherPlan":
+        """Return the cached plan for an unequal all-gather into ``buffer``.
+
+        The destination is usually a persistent gathered buffer, so its per-peer views,
+        the padded staging buffers and their row views are built once. Views follow
+        ``buffer``'s Storage when it is released and reallocated, and the plan is rebuilt
+        when ``buffer`` is backed by another Storage.
+        """
+        placements = tuple(placements)
+        key = (id(self.layout), id(self.mesh), _placements_key(placements), mesh_axis)
+        storage = buffer.local_buffer.untyped_storage()._cdata
+        plans = buffer.__dict__.setdefault("_uneven_all_gather_plans", {})
+        plan = plans.get(key)
+        if plan is None or plan.storage != storage:
+            chunks = self._peer_chunks(buffer, placements, mesh_axis)
+            plan = plans[key] = _UnevenAllGatherPlan(chunks, storage)
+        return plan
+
     def _get_owned_range(self, tensor_index: int) -> _OwnedRange | None:
         """Return this buffer's owned range for logical tensor ``tensor_index``."""
         tensor_range = self.layout.get_tensor_range(tensor_index)
@@ -548,8 +568,9 @@ class DBuffer:
                     raise NotImplementedError(
                         "Symmetric-memory allgather() requires equal shard sizes."
                     )
-                chunks = self._peer_chunks(view, input_placements, axis)
-                _uneven_all_gather(chunks, inp.local_buffer, group)
+                self._uneven_all_gather_plan(view, input_placements, axis).run(
+                    inp.local_buffer, group
+                )
             inp = view
         return out
 
@@ -668,12 +689,7 @@ def _peer_ranges(
     needs all peer ranges; each lookup scans the mesh, so compute them once. DBuffer
     placements define ``__eq__`` without ``__hash__``, so the key uses their type and repr.
     """
-    key = (
-        id(layout),
-        id(mesh),
-        tuple((type(placement).__name__, repr(placement)) for placement in placements),
-        mesh_axis,
-    )
+    key = (id(layout), id(mesh), _placements_key(placements), mesh_axis)
     cached = _PEER_RANGES.get(key)
     if cached is None:
         ranges = tuple(
@@ -684,34 +700,57 @@ def _peer_ranges(
     return cached[2]
 
 
-def _uneven_all_gather(
-    chunks: list[torch.Tensor], local_buffer: torch.Tensor, group: dist.ProcessGroup
-) -> None:
-    """All-gather unequal shards into ``chunks`` with one equal-size all-gather.
+def _placements_key(placements: tuple[Placement, ...]) -> tuple:
+    """Hashable key for placements, which define ``__eq__`` without ``__hash__``."""
+    return tuple((type(placement).__name__, repr(placement)) for placement in placements)
+
+
+class _UnevenAllGatherPlan:
+    """All-gather unequal shards into fixed per-peer chunks with one equal-size all-gather.
 
     PyTorch implements a list all-gather with unequal sizes as one NCCL broadcast per
     peer. Unpadded shards differ by at most a row or block, so padding every shard to
     the largest one in a staging buffer costs little and keeps a single all-gather.
+    The staging buffers keep their Storage between calls with no memory attached, so
+    their row views are built once.
     """
-    width = max(chunk.numel() for chunk in chunks)
-    if width == 0:
-        return
-    send = local_buffer.new_empty(width)
-    send[: local_buffer.numel()].copy_(local_buffer)
-    staging = local_buffer.new_empty(width * len(chunks))
-    dist.all_gather_into_tensor(staging, send, group=group)
-    rows = staging.view(len(chunks), width)
-    pairs = [
-        (chunk, rows[peer, : chunk.numel()]) for peer, chunk in enumerate(chunks) if chunk.numel()
-    ]
-    torch._foreach_copy_([chunk for chunk, _ in pairs], [row for _, row in pairs])
+
+    def __init__(self, chunks: list[torch.Tensor], storage: int) -> None:
+        self.storage = storage
+        self.width = max(chunk.numel() for chunk in chunks)
+        reference = chunks[0]
+        self.send = reference.new_empty(self.width)
+        self.staging = reference.new_empty(self.width * len(chunks))
+        rows = self.staging.view(len(chunks), self.width)
+        pairs = [
+            (chunk, rows[peer, : chunk.numel()])
+            for peer, chunk in enumerate(chunks)
+            if chunk.numel()
+        ]
+        self.destinations = [chunk for chunk, _ in pairs]
+        self.sources = [row for _, row in pairs]
+        self._release()
+
+    def _release(self) -> None:
+        for tensor in (self.send, self.staging):
+            tensor.untyped_storage().resize_(0)
+
+    def run(self, local_buffer: torch.Tensor, group: dist.ProcessGroup) -> None:
+        """Gather ``local_buffer`` from every peer into the destination chunks."""
+        if self.width == 0:
+            return
+        for tensor in (self.send, self.staging):
+            tensor.untyped_storage().resize_(tensor.numel() * tensor.element_size())
+        self.send[: local_buffer.numel()].copy_(local_buffer)
+        dist.all_gather_into_tensor(self.staging, self.send, group=group)
+        torch._foreach_copy_(self.destinations, self.sources)
+        # Like dropping temporaries: the caching allocator keeps the memory until the
+        # collective that recorded these buffers on its stream completes.
+        self._release()
 
 
 def _uneven_reduce_scatter(
-    output: torch.Tensor,
-    chunks: list[torch.Tensor],
-    op: dist.ReduceOp,
-    group: dist.ProcessGroup,
+    output: torch.Tensor, chunks: list[torch.Tensor], op: dist.ReduceOp, group: dist.ProcessGroup
 ) -> None:
     """Reduce-scatter unequal ``chunks`` into ``output`` with one equal-size reduce-scatter.
 
