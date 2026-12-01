@@ -1544,6 +1544,14 @@ class AutoBridge(Generic[MegatronModelT]):
                     + tuple(getattr(type(bridge), "DEQUANTIZED_SOURCE_KEY_SUFFIXES", ()))
                 )
             )
+            extra_key_suffixes = getattr(type(bridge), "HF_EXPORT_EXTRA_KEY_SUFFIXES", ())
+            if not isinstance(extra_key_suffixes, tuple) or any(
+                not isinstance(suffix, str) or len(suffix) < 2 or not suffix.startswith(".")
+                for suffix in extra_key_suffixes
+            ):
+                raise ValueError(
+                    "HF_EXPORT_EXTRA_KEY_SUFFIXES must contain key suffixes that start with '.'."
+                )
             saved_filenames = source.save_generator(
                 generator,
                 path,
@@ -1552,6 +1560,7 @@ class AutoBridge(Generic[MegatronModelT]):
                 save_every_n_ranks=save_every_n_ranks,
                 ignored_source_key_prefixes=ignored_source_key_prefixes,
                 ignored_source_key_suffixes=ignored_source_key_suffixes or None,
+                extra_key_suffixes=extra_key_suffixes or None,
             )
         else:
             # Config-only path: shard and write safetensors directly

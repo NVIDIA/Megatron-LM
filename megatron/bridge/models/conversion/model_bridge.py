@@ -565,6 +565,12 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
     # these source keys instead of reporting them as missing.
     DEQUANTIZED_SOURCE_KEY_SUFFIXES: ClassVar[tuple[str, ...]] = ()
 
+    # Key suffixes this bridge may export although the source checkpoint has no such key, such as a
+    # buffer that import synthesizes when the source omits it and training then updates. Saving
+    # writes those keys to an extra shard listed in the index; other keys the source lacks are still
+    # rejected. Each suffix starts with a dot, so it names whole key components.
+    HF_EXPORT_EXTRA_KEY_SUFFIXES: ClassVar[tuple[str, ...]] = ()
+
     def postprocess_hf_export_artifacts(self, path: Path) -> None:
         """Apply model-specific fixes after Hugging Face artifacts are saved.
 

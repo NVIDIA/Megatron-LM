@@ -32,6 +32,10 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+# Output shard for tensors that ``save_generator`` accepts through ``extra_key_suffixes``: the source
+# checkpoint has no shard for them.
+EXTRA_KEYS_SHARD_FILENAME = "model-extra-keys.safetensors"
+
 
 def _validate_safetensors_shard_filename(
     filename: object, *, tensor_key: str, index_file: Path
@@ -890,6 +894,7 @@ class SafeTensorsStateSource(StateSource):
         save_every_n_ranks: int = 1,
         ignored_source_key_prefixes: Iterable[str] | None = None,
         ignored_source_key_suffixes: Iterable[str] | None = None,
+        extra_key_suffixes: Iterable[str] | None = None,
     ) -> Set[str]:
         """
         Saves tensors from a generator to `.safetensors` files, preserving the
@@ -920,6 +925,11 @@ class SafeTensorsStateSource(StateSource):
                 source sharding map when saving.
             ignored_source_key_suffixes: Source tensor key suffixes to omit from the expected
                 source sharding map when saving.
+            extra_key_suffixes: Suffixes of tensor names the generator may yield although the
+                source checkpoint has no such key, such as a buffer that import synthesizes and
+                training updates. Those tensors are written to ``EXTRA_KEYS_SHARD_FILENAME``,
+                which the new index lists; a single-file source then gains an index. Other names
+                missing from the source are still rejected (strict) or skipped.
 
         Returns:
             Relative paths of safetensors artifacts written by this call.
@@ -933,6 +943,7 @@ class SafeTensorsStateSource(StateSource):
                 save_every_n_ranks=save_every_n_ranks,
                 ignored_source_key_prefixes=ignored_source_key_prefixes,
                 ignored_source_key_suffixes=ignored_source_key_suffixes,
+                extra_key_suffixes=extra_key_suffixes,
             )
 
         # In a distributed environment, only rank 0 should write to disk.
@@ -969,10 +980,16 @@ class SafeTensorsStateSource(StateSource):
         filename_to_keys_map = defaultdict(set)
         for key, filename in key_to_filename_map.items():
             filename_to_keys_map[filename].add(key)
+        extra_suffixes = tuple(extra_key_suffixes or ())
+        if extra_suffixes and EXTRA_KEYS_SHARD_FILENAME in filename_to_keys_map:
+            raise ValueError(
+                f"The source checkpoint already has a shard named {EXTRA_KEYS_SHARD_FILENAME!r}."
+            )
 
         files_to_save = dict(filename_to_keys_map)
         remaining_keys_by_file = {filename: set(keys) for filename, keys in files_to_save.items()}
         buffered_tensors = {}
+        extra_tensors: Dict[str, torch.Tensor] = {}
         all_yielded_keys = set()
         all_saved_keys = set()
         saved_filenames = set()
@@ -981,6 +998,9 @@ class SafeTensorsStateSource(StateSource):
         for name, tensor in generator:
             all_yielded_keys.add(name)
             if name not in all_expected_keys:
+                if extra_suffixes and name.endswith(extra_suffixes):
+                    extra_tensors[name] = tensor
+                    continue
                 if strict:
                     raise KeyError(
                         f"Tensor '{name}' from generator not found in the original model structure. "
@@ -1090,7 +1110,7 @@ class SafeTensorsStateSource(StateSource):
                 "Re-run with strict=False to save the partial checkpoint instead of failing."
             )
         if not unsaved_keys:
-            extra_keys = all_yielded_keys - all_expected_keys
+            extra_keys = all_yielded_keys - all_expected_keys - extra_tensors.keys()
             if extra_keys:
                 print(
                     f"\nSuccess: All tensors from the original checkpoint were written. "
@@ -1103,13 +1123,34 @@ class SafeTensorsStateSource(StateSource):
                 f"\nError: {len(unsaved_keys)} tensors from the original checkpoint were not written. See warnings above for details."
             )
 
-        # Create index file for the saved shards.
+        extra_weight_map: Dict[str, str] = {}
+        if extra_tensors:
+            save_file(
+                _contiguous_safetensors(extra_tensors),
+                _resolve_output_shard_path(output_path, EXTRA_KEYS_SHARD_FILENAME),
+            )
+            saved_filenames.add(EXTRA_KEYS_SHARD_FILENAME)
+            total_saved_tensor_bytes += sum(
+                tensor.numel() * tensor.element_size() for tensor in extra_tensors.values()
+            )
+            extra_weight_map = dict.fromkeys(extra_tensors, EXTRA_KEYS_SHARD_FILENAME)
+            logger.info(
+                "Saved %d tensors that the original checkpoint lacks to %s.",
+                len(extra_tensors),
+                EXTRA_KEYS_SHARD_FILENAME,
+            )
+
+        # Create index file for the saved shards. A single-file source gains one when extra
+        # tensors need their own shard.
         original_index_file = self.path / "model.safetensors.index.json"
-        if original_index_file.exists():
-            with open(original_index_file, "r") as f:
-                original_index_data = json.load(f)
+        if original_index_file.exists() or extra_weight_map:
+            original_index_data = {}
+            if original_index_file.exists():
+                with open(original_index_file, "r") as f:
+                    original_index_data = json.load(f)
 
             new_weight_map = {key: key_to_filename_map[key] for key in all_saved_keys}
+            new_weight_map.update(extra_weight_map)
 
             metadata = dict(original_index_data.get("metadata", {}))
             metadata["total_size"] = total_saved_tensor_bytes
@@ -1153,6 +1194,7 @@ class SafeTensorsStateSource(StateSource):
         save_every_n_ranks: int = 1,
         ignored_source_key_prefixes: Iterable[str] | None = None,
         ignored_source_key_suffixes: Iterable[str] | None = None,
+        extra_key_suffixes: Iterable[str] | None = None,
     ) -> Set[str]:
         is_distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
         if is_distributed:
@@ -1201,6 +1243,16 @@ class SafeTensorsStateSource(StateSource):
             if is_distributed:
                 torch.distributed.barrier()
             return saved_filenames
+
+        extra_suffixes = tuple(extra_key_suffixes or ())
+        if extra_suffixes and EXTRA_KEYS_SHARD_FILENAME in set(key_to_filename_map.values()):
+            raise ValueError(
+                f"The source checkpoint already has a shard named {EXTRA_KEYS_SHARD_FILENAME!r}."
+            )
+        # The first saver (rank 0, which also writes the index) writes the extra-key shard.
+        writes_extra_keys = is_saver_rank and saver_index == 0
+        extra_tensors: Dict[str, torch.Tensor] = {}
+        extra_weight_map: Dict[str, str] = {}
 
         if is_saver_rank:
             all_filenames = sorted(set(key_to_filename_map.values()))
@@ -1260,6 +1312,10 @@ class SafeTensorsStateSource(StateSource):
 
         for name, tensor in generator:
             if name not in key_to_filename_map:
+                if extra_suffixes and name.endswith(extra_suffixes):
+                    if writes_extra_keys:
+                        extra_tensors[name] = tensor
+                    continue
                 if strict:
                     raise KeyError(
                         f"Tensor '{name}' from generator not found in the original model structure. "
@@ -1327,6 +1383,11 @@ class SafeTensorsStateSource(StateSource):
                     del tensors_to_save
                     if local_export_error is not None:
                         break
+
+        if extra_tensors and local_export_error is None:
+            if write_shard(EXTRA_KEYS_SHARD_FILENAME, extra_tensors):
+                extra_weight_map = dict.fromkeys(extra_tensors, EXTRA_KEYS_SHARD_FILENAME)
+            extra_tensors.clear()
 
         if buffered_tensors:
             print(
@@ -1432,9 +1493,12 @@ class SafeTensorsStateSource(StateSource):
 
         if rank == 0:
             original_index_file = self.path / "model.safetensors.index.json"
-            if original_index_file.exists():
-                with open(original_index_file, "r") as f:
-                    original_index_data = json.load(f)
+            # A single-file source gains an index when extra tensors need their own shard.
+            if original_index_file.exists() or extra_weight_map:
+                original_index_data = {}
+                if original_index_file.exists():
+                    with open(original_index_file, "r") as f:
+                        original_index_data = json.load(f)
 
                 # Build weight_map only from actually saved keys, like the non-distributed path
                 new_weight_map = {
@@ -1442,6 +1506,13 @@ class SafeTensorsStateSource(StateSource):
                     for key in key_to_filename_map
                     if key in all_saved_keys_aggregated
                 }
+                new_weight_map.update(
+                    {
+                        key: fname
+                        for key, fname in extra_weight_map.items()
+                        if key in all_saved_keys_aggregated
+                    }
+                )
 
                 metadata = dict(original_index_data.get("metadata", {}))
                 metadata["total_size"] = total_saved_tensor_bytes
