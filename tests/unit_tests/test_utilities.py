@@ -306,10 +306,13 @@ class Utils:
     # TCP rendezvous to create and a blocking teardown to destroy.
     create_gloo_process_groups = True
     # Whether destroy_model_parallel also destroys the NCCL groups model-parallel init created.
-    # parallel_state drops its references but torch keeps every group registered until
-    # destroy_process_group(), which then spends ~27 ms on each: 14-35 s at the end of a
-    # multi-rank test process. Destroying a test's groups when it tears down costs less.
-    destroy_nccl_process_groups = False
+    # parallel_state drops its references, but torch keeps every group, and the threads it
+    # starts, until destroy_process_group(). A test process that initializes model parallelism
+    # in thousands of tests would hold thousands of groups and run out of threads ("Process
+    # group watchdog thread terminated with exception: Resource temporarily unavailable"), so
+    # each test's groups are destroyed when it tears down. A test that must keep its groups past
+    # destroy_model_parallel turns this off in a fixture, with a comment saying why.
+    destroy_nccl_process_groups = True
 
     @staticmethod
     def initialize_distributed():
@@ -396,15 +399,23 @@ class Utils:
         except Exception:
             Utils.inited = False
             return
+        nccl_groups = []
         if Utils.destroy_nccl_process_groups:
-            for group in ps._global_process_group_list or ():
-                if group is not None and torch.distributed.get_backend(group) == "nccl":
-                    torch.distributed.destroy_process_group(group)
-            if FP8GlobalStateManager is not None:
-                # TE keeps each FP8 autocast's amax-reduction group and reduces over all of them
-                # at the next autocast exit, which would now reach destroyed groups.
-                FP8GlobalStateManager.reset()
+            nccl_groups = [
+                group
+                for group in ps._global_process_group_list or ()
+                if group is not None and torch.distributed.get_backend(group) == "nccl"
+            ]
+        # parallel_state first releases what is built on the groups while they are alive: the
+        # NCCL EP context, MoonEP's and the symmetric-memory manager's windows, and the Gloo
+        # groups it destroys. It never destroys an NCCL group, so these are then destroyed here.
         ps.destroy_model_parallel()
+        for group in nccl_groups:
+            torch.distributed.destroy_process_group(group)
+        if Utils.destroy_nccl_process_groups and FP8GlobalStateManager is not None:
+            # TE keeps each FP8 autocast's amax-reduction group and reduces over all of them at
+            # the next autocast exit, which would now reach destroyed groups.
+            FP8GlobalStateManager.reset()
         Utils.inited = False
         torch.cuda.memory.empty_cache()
 
