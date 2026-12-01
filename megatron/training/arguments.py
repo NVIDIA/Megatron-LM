@@ -982,7 +982,19 @@ def validate_args(args, defaults={}):
     ):
         raise ValueError("MXFP8 with inference optimized layers requires FlashInfer >= 0.6.4")
 
-    if args.moe_megakernel_backend == "mok" and (args.use_megatron_fsdp or args.use_torch_fsdp2):
+    mok_with_mfsdp_v2 = (args.moe_megakernel_backend_config or {}).get("mfsdp_v2_eager") is True
+    if mok_with_mfsdp_v2 and not (
+        args.moe_megakernel_backend == "mok"
+        and args.use_megatron_fsdp
+        and args.megatron_fsdp_version == 2
+        and not args.use_torch_fsdp2
+    ):
+        raise ValueError("MOK option mfsdp_v2_eager requires Megatron-FSDP v2 and the MOK backend")
+    if (
+        args.moe_megakernel_backend == "mok"
+        and (args.use_megatron_fsdp or args.use_torch_fsdp2)
+        and not mok_with_mfsdp_v2
+    ):
         raise ValueError("MOK has not been validated with Megatron-FSDP or Torch FSDP2")
 
     if args.use_megatron_fsdp:

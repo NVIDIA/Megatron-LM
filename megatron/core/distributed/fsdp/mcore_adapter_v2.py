@@ -258,6 +258,10 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         expert_dp_mesh, expert_placements = _build_expert_mesh_and_placements(
             config, ddp_config, pg_collection, device_type
         )
+        mok_main_grads_dtype = self.mp_policy.main_grads_dtype
+        if config.moe_megakernel_backend == "mok" and mok_main_grads_dtype != torch.float32:
+            # MoK writes FP32 weight gradients that the reduction consumes directly.
+            raise ValueError("MoK with Megatron-FSDP v2 requires FP32 main gradients.")
         dense_grad_scale, expert_grad_scale = _get_grad_scales(config, dp_mesh, expert_dp_mesh)
 
         # NCCL symmetric memory requires UB. MFSDP v2 intentionally does not support UB
@@ -307,7 +311,13 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     grad_scale=expert_grad_scale if is_expert else dense_grad_scale,
                     schedule_policy=replace(
                         schedule_policy,
-                        unshard_all_planes_in_backward=collector.is_partially_recomputed(submodule),
+                        unshard_all_planes_in_backward=(
+                            collector.is_partially_recomputed(submodule)
+                            or any(
+                                getattr(child, "needs_all_weight_planes_in_backward", False)
+                                for child in submodule.modules()
+                            )
+                        ),
                         unshard_all_planes_in_forward=any(
                             getattr(child, "needs_all_weight_planes_in_forward", False)
                             for child in submodule.modules()

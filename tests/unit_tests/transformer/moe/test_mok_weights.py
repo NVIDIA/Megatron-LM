@@ -140,6 +140,46 @@ def test_mok_rejects_key_incompatible_configurations(overrides, error):
         _mok_transformer_config(**overrides)
 
 
+_MFSDP_V2_EAGER = {"moe_megakernel_backend_config": {"mfsdp_v2_eager": True}}
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"gradient_accumulation_fusion": True}, "without fused TE wgrad accumulation"),
+        ({"recompute_granularity": "selective", "recompute_modules": ["moe"]}, "MoE recompute"),
+        ({"cuda_graph_impl": "full_iteration"}, "capture only other scopes"),
+        (
+            {
+                "cuda_graph_impl": "transformer_engine",
+                "cuda_graph_modules": [CudaGraphModule.attn, CudaGraphModule.moe],
+            },
+            "capture only other scopes",
+        ),
+        (
+            {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": []},
+            "capture only other scopes",
+        ),
+    ],
+    ids=["fused_wgrad", "moe_recompute", "full_iteration", "moe_scope", "whole_layer"],
+)
+def test_mok_with_mfsdp_v2_rejects_fused_wgrad_moe_recompute_and_moe_graphs(overrides, error):
+    # With Megatron-FSDP v2, MOK runs eagerly inside the routed experts' FSDP unit.
+    values = {"gradient_accumulation_fusion": False, **_MFSDP_V2_EAGER, **overrides}
+    with pytest.raises(ValueError, match=error):
+        _mok_transformer_config(**values)
+
+
+def test_mok_with_mfsdp_v2_accepts_attention_graphs():
+    config = _mok_transformer_config(
+        gradient_accumulation_fusion=False,
+        cuda_graph_impl="transformer_engine",
+        cuda_graph_modules=[CudaGraphModule.attn],
+        **_MFSDP_V2_EAGER,
+    )
+    assert config.cuda_graph_modules == [CudaGraphModule.attn]
+
+
 @pytest.mark.parametrize("cuda_graph_impl", ["local", "transformer_engine"])
 @pytest.mark.parametrize(
     "cuda_graph_modules, error",
