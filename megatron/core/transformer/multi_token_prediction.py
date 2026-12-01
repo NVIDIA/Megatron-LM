@@ -2903,6 +2903,24 @@ class MultiTokenPredictionLayer(MegatronModule):
         else:
             outer_quantization_context = nullcontext()
 
+        # A reentrant checkpoint starts one autograd graph per draft depth. With
+        # sharded gradients, those graphs may finish a shared parameter's reduction
+        # before the other depths have contributed. Keep all depths in the same
+        # backward graph while still replaying each /DE block.
+        checkpoint_options = {}
+        if (
+            repeated_depth is not None
+            and self.is_hybrid_mtp
+            and self.config.fp8
+            and self.config.fp8_recipe == Fp8Recipe.mxfp8
+            and self.config.moe_megakernel_backend == "mok"
+            and not self.config.distribute_saved_activations
+        ):
+            from megatron.core.transformer.loop.guards import fixed_glm_standard
+
+            if fixed_glm_standard(self.config):
+                checkpoint_options["use_reentrant"] = False
+
         def checkpoint_handler():
             """Checkpoint ``custom_forward`` with the implementation its precision requires."""
             # tensor_parallel.checkpoint stashes args via autograd's
@@ -2926,6 +2944,7 @@ class MultiTokenPredictionLayer(MegatronModule):
                 sequence_len_offset,
                 *shared_inputs,
                 distribute_saved_activations=self.config.distribute_saved_activations,
+                **checkpoint_options,
             )
 
         if self.config.recompute_method == 'uniform' or (
