@@ -771,16 +771,18 @@ class TestNVLSAllGatherVDispatcher:
             "activation_clamp_scale",
             "mxfp8_swiglu",
             "grouped_tensor",
+            "shared_expert_overlap",
         ),
         [
-            pytest.param("torch", None, False, False, id="torch"),
-            pytest.param("torch", 0.5, False, False, id="torch-clamped"),
-            pytest.param("vllm", None, False, False, id="vllm"),
-            pytest.param("vllm", 0.5, False, False, id="vllm-clamped"),
-            pytest.param("torch", None, True, False, id="torch-mxfp8-swiglu"),
-            pytest.param("vllm", None, True, False, id="vllm-mxfp8-swiglu"),
-            pytest.param("torch", None, True, True, id="torch-mxfp8-device-metadata"),
-            pytest.param("vllm", None, True, True, id="vllm-mxfp8-device-metadata"),
+            pytest.param("torch", None, False, False, False, id="torch"),
+            pytest.param("torch", 0.5, False, False, False, id="torch-clamped"),
+            # The vLLM case also overlaps a shared expert with dispatch.
+            pytest.param("vllm", None, False, False, True, id="vllm"),
+            pytest.param("vllm", 0.5, False, False, False, id="vllm-clamped"),
+            pytest.param("torch", None, True, False, False, id="torch-mxfp8-swiglu"),
+            pytest.param("vllm", None, True, False, False, id="vllm-mxfp8-swiglu"),
+            pytest.param("torch", None, True, True, False, id="torch-mxfp8-device-metadata"),
+            pytest.param("vllm", None, True, True, False, id="vllm-mxfp8-device-metadata"),
         ],
     )
     def test_batch_invariant_moe_matches_training(
@@ -789,11 +791,11 @@ class TestNVLSAllGatherVDispatcher:
         activation_clamp_scale,
         mxfp8_swiglu,
         grouped_tensor,
+        shared_expert_overlap,
         config_overrides=None,
         base_local_tokens=17,
         outlier_tokens=False,
         collect_inference_evidence=False,
-        shared_expert_overlap=False,
         bf16_swiglu=False,
         dispatcher_type="nvls",
     ):
@@ -805,7 +807,6 @@ class TestNVLSAllGatherVDispatcher:
         relative to this layer's pre-activations so the tanh saturates rather than
         staying in its near-linear region, where the two paths agree more easily.
         """
-        from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
         from megatron.core.models.gpt.moe_module_specs import get_inference_optimized_moe_spec
         from megatron.core.parallel_state import get_expert_model_parallel_group
         from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
@@ -876,11 +877,9 @@ class TestNVLSAllGatherVDispatcher:
             batch_invariant_backend="te_native",
         )
         if dispatcher_type == "nvls":
-            # Symmetric buffers are cached by name and sized on first use, so a buffer
-            # left by a smaller-hidden case cannot hold this case's tokens.
+            # The class's symmetric buffers serve every case: SymmetricMemoryManager.get_buffer
+            # grows a buffer when a case (e.g. a wider hidden size) needs more room.
             NVLSAllGatherVDispatcher._delete_buffers()
-            for key in ("ep_agv_h", "ep_agv_r", "ep_agv_p", "ep_rsv", "ep_meta"):
-                SymmetricMemoryManager.destroy(key)
             NVLSAllGatherVDispatcher.allocate_buffers(
                 per_rank_worst_case_token_count=_NVLS_ENGINE_MAX_TOKENS,
                 topk=config.moe_router_topk,
@@ -955,6 +954,8 @@ class TestNVLSAllGatherVDispatcher:
         original_shared_forward = None
         original_token_dispatch = None
         original_token_combine = None
+        # The shared-expert overlap run checks where the shared expert ran.
+        collect_inference_evidence = collect_inference_evidence or shared_expert_overlap
         if collect_inference_evidence:
             dispatcher = layer._inference_token_dispatcher
             evidence = {
@@ -1148,12 +1149,29 @@ class TestNVLSAllGatherVDispatcher:
             )
         if evidence is not None:
             evidence["shared_cleanup"] = getattr(dispatcher, "_shared_expert_output", None) is None
+        if shared_expert_overlap:
+            assert len(evidence["dispatch"]) == 2
+            assert len(evidence["expert"]) == 2
+            assert len(evidence["shared"]) == 2
+            assert {receipt["overlap_stream"] for receipt in evidence["shared"]} == {False, True}
+            assert all(
+                receipt["input_rows"] == evidence["dispatch"][0]["local_rows"]
+                for receipt in evidence["shared"]
+            )
+            assert len(evidence["combine"]) == 2
+            assert evidence["shared_cleanup"]
         return evidence
 
     @pytest.mark.parametrize("backend", ["torch", "vllm"])
     def test_batch_invariant_bf16_swiglu_matches_training(self, backend):
         evidence = self.test_batch_invariant_moe_matches_training(
-            backend, None, False, False, collect_inference_evidence=True, bf16_swiglu=True
+            backend,
+            None,
+            False,
+            False,
+            shared_expert_overlap=False,
+            collect_inference_evidence=True,
+            bf16_swiglu=True,
         )
         assert evidence["expert_backend"] == ["mcore" if backend == "torch" else "vllm"]
 
@@ -1195,6 +1213,7 @@ class TestNVLSAllGatherVDispatcher:
             None,
             mxfp8_swiglu,
             False,
+            shared_expert_overlap=False,
             config_overrides={"moe_ep_invariant_combine": True},
         )
         expected = {"torch": "tree_combine_forward", "vllm": "tree_combine_topk_forward"}[
@@ -1413,6 +1432,7 @@ class TestNVLSAllGatherVDispatcher:
             None,
             True,
             False,
+            shared_expert_overlap=False,
             config_overrides=_QWEN3_30B_A3B_MOE,
             base_local_tokens=500,
             outlier_tokens=True,
@@ -1424,6 +1444,7 @@ class TestNVLSAllGatherVDispatcher:
             None,
             True,
             False,
+            shared_expert_overlap=False,
             config_overrides={"inference_moe_disable_fused_quant_kernels": True},
             collect_inference_evidence=True,
         )
@@ -1447,6 +1468,7 @@ class TestNVLSAllGatherVDispatcher:
             None,
             False,
             False,
+            shared_expert_overlap=False,
             base_local_tokens=base_local_tokens,
             collect_inference_evidence=True,
             dispatcher_type=dispatcher_type,
@@ -1467,7 +1489,6 @@ class TestNVLSAllGatherVDispatcher:
         assert evidence["combine"][0]["local_output_rows"] == expected_local_rows
 
     def test_nvls_cuda_graph_replay_masks_changed_zero_rank_work(self):
-        from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
         from megatron.core.models.gpt.moe_module_specs import get_inference_optimized_moe_spec
         from megatron.core.parallel_state import get_expert_model_parallel_group
         from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
@@ -1494,8 +1515,6 @@ class TestNVLSAllGatherVDispatcher:
             moe_shared_expert_intermediate_size=None,
         )
         NVLSAllGatherVDispatcher._delete_buffers()
-        for key in ("ep_agv_h", "ep_agv_r", "ep_agv_p", "ep_rsv", "ep_meta"):
-            SymmetricMemoryManager.destroy(key)
         NVLSAllGatherVDispatcher.allocate_buffers(
             per_rank_worst_case_token_count=_NVLS_ENGINE_MAX_TOKENS,
             topk=config.moe_router_topk,
@@ -1571,22 +1590,6 @@ class TestNVLSAllGatherVDispatcher:
                     assert torch.all(peer_routes[peer_count:] == -1)
 
         assert scenario_counts[0][0] == 0 and sum(scenario_counts[0]) > 0
-
-    def test_nvls_shared_expert_overlap_matches_synchronous_inference_output(self):
-        evidence = self.test_batch_invariant_moe_matches_training(
-            "vllm", None, False, False, collect_inference_evidence=True, shared_expert_overlap=True
-        )
-
-        assert len(evidence["dispatch"]) == 2
-        assert len(evidence["expert"]) == 2
-        assert len(evidence["shared"]) == 2
-        assert {receipt["overlap_stream"] for receipt in evidence["shared"]} == {False, True}
-        assert all(
-            receipt["input_rows"] == evidence["dispatch"][0]["local_rows"]
-            for receipt in evidence["shared"]
-        )
-        assert len(evidence["combine"]) == 2
-        assert evidence["shared_cleanup"]
 
 
 # ──────────────────────────────────────────────────────────────────────

@@ -916,6 +916,7 @@ class TestFlashMLASoftcapRejected:
             )
 
 
+@pytest.mark.single_rank
 class TestFlashAttention4NumSplits:
     """FA4 is asked to split the KV sequence only where it can.
 
@@ -924,13 +925,19 @@ class TestFlashAttention4NumSplits:
     under CUDA graphs.
     """
 
+    @classmethod
+    def setup_class(cls):
+        # Attention needs real tensor- and context-parallel groups; a single rank's suffice.
+        Utils.initialize_model_parallel(1, 1)
+
+    @classmethod
+    def teardown_class(cls):
+        Utils.destroy_model_parallel()
+
     @pytest.fixture(autouse=True)
     def _fresh_device_cache(self):
         _fa4_can_split_kv.cache_clear()
-        # Attention needs real tensor- and context-parallel groups; a single rank's suffice.
-        Utils.initialize_model_parallel(1, 1)
         yield
-        Utils.destroy_model_parallel()
         _fa4_can_split_kv.cache_clear()
 
     def test_cpu_initialization_does_not_query_the_device(self):

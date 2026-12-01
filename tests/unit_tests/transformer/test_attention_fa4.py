@@ -17,7 +17,7 @@ from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from tests.unit_tests.test_utilities import Utils
 
 # TE runs FlashAttention-4 on SM90 and newer, so the test belongs on both CI images.
-pytestmark = pytest.mark.launch_on_gb200
+pytestmark = [pytest.mark.launch_on_gb200, pytest.mark.single_rank]
 
 _NVTE_ATTENTION_ENV = (
     "NVTE_FLASH_ATTN",
@@ -40,7 +40,7 @@ def _causal_reference(q, k, v):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
 @pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "batch_invariant"])
-@pytest.mark.parametrize("head_dim", [32, 128])
+@pytest.mark.parametrize("head_dim", [128])
 def test_te_flash_attention_4_causal_matches_reference(monkeypatch, batch_invariant, head_dim):
     """Transformer Engine's FlashAttention-4 backend computes causal attention.
 

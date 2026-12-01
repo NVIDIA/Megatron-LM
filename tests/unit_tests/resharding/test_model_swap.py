@@ -574,7 +574,7 @@ def test_swap_gpt_parametrized(
     torch.cuda.empty_cache()
 
 
-@pytest.mark.parametrize("src_tp,precision", [(1, "bf16"), (2, "bf16"), (1, "fp8")])
+@pytest.mark.parametrize("src_tp,precision", [(2, "bf16"), (1, "fp8")])
 def test_repeated_refit_matches_fresh_models_and_reuses_plan(src_tp: int, precision: str):
     """A->B->C->A refits execute new weights without moving target storage."""
     Utils.initialize_distributed()

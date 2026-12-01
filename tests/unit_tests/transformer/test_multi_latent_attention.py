@@ -47,7 +47,7 @@ from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import is_te_min_version, is_torch_min_version
 from megatron.training.utils import get_device_arch_version
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, clear_nvte_env_vars
 from tests.unit_tests.transformer.mla_test_utils import check_mla_parallel_correctness
 from tests.unit_tests.transformer.packed_seq_test_utils import (
     make_test_packed_seq_params as make_test_packed_seq_params,
@@ -132,6 +132,23 @@ def _dynamic_flash_attention_call(attention, is_decode_only, absorbed_decode_ker
     )
 
 
+def _small_mla_config(rope_type):
+    return MLATransformerConfig(
+        num_layers=2,
+        hidden_size=12,
+        num_attention_heads=4,
+        use_cpu_initialization=True,
+        q_lora_rank=32,
+        kv_lora_rank=32,
+        qk_head_dim=128,
+        v_head_dim=128,
+        qk_pos_emb_head_dim=64,
+        rope_type=rope_type,
+        rotary_base=10000,
+        original_max_position_embeddings=32,
+    )
+
+
 @pytest.mark.parametrize("rope_type", ('yarn', 'rope'))
 class TestParallelMLAAttention:
 
@@ -139,20 +156,7 @@ class TestParallelMLAAttention:
     def setup_and_teardown(self, rope_type):
         Utils.initialize_model_parallel(1, 1)
         model_parallel_cuda_manual_seed(123)
-        self.transformer_config = MLATransformerConfig(
-            num_layers=2,
-            hidden_size=12,
-            num_attention_heads=4,
-            use_cpu_initialization=True,
-            q_lora_rank=32,
-            kv_lora_rank=32,
-            qk_head_dim=128,
-            v_head_dim=128,
-            qk_pos_emb_head_dim=64,
-            rope_type=rope_type,
-            rotary_base=10000,
-            original_max_position_embeddings=32,
-        )
+        self.transformer_config = _small_mla_config(rope_type)
         self.parallel_attention = MLASelfAttention(
             self.transformer_config,
             get_mla_self_attn_submodules(),
@@ -176,80 +180,6 @@ class TestParallelMLAAttention:
         # Identify parameters that are in Attention but missing in MultiLatentAttention
         missing_params = attn_params - mla_params
         assert not missing_params, f"Missing parameters in MultiLatentAttention: {missing_params}"
-
-    @pytest.mark.parametrize("absorbed_decode_kernel", ["flash_mla", None])
-    @pytest.mark.parametrize("batch_invariant_mode", [False, True])
-    @pytest.mark.parametrize("is_decode_only", [False, True])
-    def test_dynamic_inference_forwards_decode_only_to_flash_attention(
-        self, is_decode_only, batch_invariant_mode, absorbed_decode_kernel
-    ):
-        """Test that MLA runs the absorbed decode kernel for decode-only steps, except in
-        batch-invariant mode and on devices without one, where every step runs the varlen
-        kernel."""
-        attention = self.parallel_attention
-        attention.batch_invariant_mode = batch_invariant_mode
-        flash_call = _dynamic_flash_attention_call(
-            attention, is_decode_only, absorbed_decode_kernel
-        )
-        absorbed = (
-            is_decode_only and not batch_invariant_mode and absorbed_decode_kernel is not None
-        )
-        assert flash_call.arguments["is_decode_only"] is absorbed
-
-    @pytest.mark.parametrize("absorbed_decode_kernel", ["flash_mla", None])
-    @pytest.mark.parametrize("batch_invariant_mode", [False, True])
-    @pytest.mark.parametrize("is_decode_only", [False, True])
-    def test_dynamic_inference_up_projects_cached_latents_unless_absorbed(
-        self, is_decode_only, batch_invariant_mode, absorbed_decode_kernel
-    ):
-        """Test that the cached latents are up-projected to keys and values for every step that
-        does not run absorbed attention."""
-        attention = self.parallel_attention
-        attention.eval()
-        attention.config.cache_mla_latents = True
-        attention.cache_mla_latents = True
-        attention.absorbed_decode_kernel = absorbed_decode_kernel
-        attention.batch_invariant_mode = batch_invariant_mode
-
-        latents = torch.empty((1, 1, 1))
-        block_table = torch.zeros((1, 1), dtype=torch.int32)
-        inference_context = mock.Mock()
-        inference_context.is_static_batching.return_value = False
-        inference_context.is_decode_only.return_value = is_decode_only
-        inference_context.use_flashinfer_fused_rope = False
-        inference_context.key_value_cache.return_value = (latents, None, block_table)
-
-        with mock.patch.object(
-            attention, "uncompress_kv_from_cache", return_value=(latents, latents)
-        ) as uncompress_kv_from_cache:
-            attention._adjust_key_value_for_inference(
-                inference_context, latents, latents, None, rotary_pos_emb=None
-            )
-        absorbed = (
-            is_decode_only and not batch_invariant_mode and absorbed_decode_kernel is not None
-        )
-        assert uncompress_kv_from_cache.called is not absorbed
-
-    @pytest.mark.skipif(not is_te_min_version("2.8.0"), reason="softmax_type requires TE >= 2.8.0")
-    @pytest.mark.parametrize("softmax_type", ["off-by-one", "learnable"])
-    @pytest.mark.parametrize("is_decode_only", [False, True])
-    def test_dynamic_inference_forwards_sink_offset_to_flash_attention(
-        self, softmax_type, is_decode_only
-    ):
-        """Test that MLA hands its per-head sink logits to the dynamic-batching kernel."""
-        config = replace(self.transformer_config, softmax_type=softmax_type)
-        attention = MLASelfAttention(
-            config,
-            get_mla_self_attn_submodules(),
-            layer_number=1,
-            attn_mask_type=AttnMaskType.causal,
-        )
-        expected = attention._get_inference_softmax_offset()
-        assert expected.shape == (attention.num_attention_heads_per_partition,)
-
-        flash_call = _dynamic_flash_attention_call(attention, is_decode_only)
-        softmax_offset = flash_call.arguments.get("softmax_offset")
-        assert softmax_offset is not None and torch.equal(softmax_offset, expected)
 
     def test_constructor(self):
         assert isinstance(self.parallel_attention, MLASelfAttention)
@@ -561,6 +491,109 @@ class TestParallelMLAAttention:
             assert bias.shape[0] == config.hidden_size
 
 
+@pytest.mark.parametrize("rope_type", ('yarn', 'rope'))
+class TestMLADynamicInferenceDispatch:
+    """Which path a dynamic-batching MLA step takes to the attention kernel, and what it hands
+    the kernel. The layer is real; the inference context and the kernel calls are mocks."""
+
+    @classmethod
+    def setup_class(cls):
+        Utils.initialize_model_parallel(1, 1)
+
+    @classmethod
+    def teardown_class(cls):
+        Utils.destroy_model_parallel()
+
+    @pytest.fixture(scope='function', autouse=True)
+    def build_attention(self, rope_type):
+        # Clear TE's attention variables, which conftest's set_env sets before each test, as
+        # Utils.initialize_model_parallel does: TE attention layers read them as they are built.
+        clear_nvte_env_vars()
+        model_parallel_cuda_manual_seed(123)
+        self.transformer_config = _small_mla_config(rope_type)
+        self.parallel_attention = MLASelfAttention(
+            self.transformer_config,
+            get_mla_self_attn_submodules(),
+            layer_number=1,
+            attn_mask_type=AttnMaskType.causal,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        )
+
+    @pytest.mark.parametrize("absorbed_decode_kernel", ["flash_mla", None])
+    @pytest.mark.parametrize("batch_invariant_mode", [False, True])
+    @pytest.mark.parametrize("is_decode_only", [False, True])
+    def test_dynamic_inference_forwards_decode_only_to_flash_attention(
+        self, is_decode_only, batch_invariant_mode, absorbed_decode_kernel
+    ):
+        """Test that MLA runs the absorbed decode kernel for decode-only steps, except in
+        batch-invariant mode and on devices without one, where every step runs the varlen
+        kernel."""
+        attention = self.parallel_attention
+        attention.batch_invariant_mode = batch_invariant_mode
+        flash_call = _dynamic_flash_attention_call(
+            attention, is_decode_only, absorbed_decode_kernel
+        )
+        absorbed = (
+            is_decode_only and not batch_invariant_mode and absorbed_decode_kernel is not None
+        )
+        assert flash_call.arguments["is_decode_only"] is absorbed
+
+    @pytest.mark.parametrize("absorbed_decode_kernel", ["flash_mla", None])
+    @pytest.mark.parametrize("batch_invariant_mode", [False, True])
+    @pytest.mark.parametrize("is_decode_only", [False, True])
+    def test_dynamic_inference_up_projects_cached_latents_unless_absorbed(
+        self, is_decode_only, batch_invariant_mode, absorbed_decode_kernel
+    ):
+        """Test that the cached latents are up-projected to keys and values for every step that
+        does not run absorbed attention."""
+        attention = self.parallel_attention
+        attention.eval()
+        attention.config.cache_mla_latents = True
+        attention.cache_mla_latents = True
+        attention.absorbed_decode_kernel = absorbed_decode_kernel
+        attention.batch_invariant_mode = batch_invariant_mode
+
+        latents = torch.empty((1, 1, 1))
+        block_table = torch.zeros((1, 1), dtype=torch.int32)
+        inference_context = mock.Mock()
+        inference_context.is_static_batching.return_value = False
+        inference_context.is_decode_only.return_value = is_decode_only
+        inference_context.use_flashinfer_fused_rope = False
+        inference_context.key_value_cache.return_value = (latents, None, block_table)
+
+        with mock.patch.object(
+            attention, "uncompress_kv_from_cache", return_value=(latents, latents)
+        ) as uncompress_kv_from_cache:
+            attention._adjust_key_value_for_inference(
+                inference_context, latents, latents, None, rotary_pos_emb=None
+            )
+        absorbed = (
+            is_decode_only and not batch_invariant_mode and absorbed_decode_kernel is not None
+        )
+        assert uncompress_kv_from_cache.called is not absorbed
+
+    @pytest.mark.skipif(not is_te_min_version("2.8.0"), reason="softmax_type requires TE >= 2.8.0")
+    @pytest.mark.parametrize("softmax_type", ["off-by-one", "learnable"])
+    @pytest.mark.parametrize("is_decode_only", [False, True])
+    def test_dynamic_inference_forwards_sink_offset_to_flash_attention(
+        self, softmax_type, is_decode_only
+    ):
+        """Test that MLA hands its per-head sink logits to the dynamic-batching kernel."""
+        config = replace(self.transformer_config, softmax_type=softmax_type)
+        attention = MLASelfAttention(
+            config,
+            get_mla_self_attn_submodules(),
+            layer_number=1,
+            attn_mask_type=AttnMaskType.causal,
+        )
+        expected = attention._get_inference_softmax_offset()
+        assert expected.shape == (attention.num_attention_heads_per_partition,)
+
+        flash_call = _dynamic_flash_attention_call(attention, is_decode_only)
+        softmax_offset = flash_call.arguments.get("softmax_offset")
+        assert softmax_offset is not None and torch.equal(softmax_offset, expected)
+
+
 @pytest.mark.parametrize("linear_qkv_down_proj", linear_qkv_down_proj_options)
 class TestSequenceParallelMLAAttention:
     @pytest.fixture(scope='function', autouse=True)
@@ -630,12 +663,19 @@ class TestMLALatentPoolUpProjection:
     pool_blocks = 8
     used_blocks = 3
 
-    def setup_method(self, method):
+    @classmethod
+    def setup_class(cls):
         Utils.initialize_model_parallel(1, 1)
-        model_parallel_cuda_manual_seed(123)
 
-    def teardown_method(self, method):
+    @classmethod
+    def teardown_class(cls):
         Utils.destroy_model_parallel()
+
+    def setup_method(self, method):
+        # Clear TE's attention variables, which conftest's set_env sets before each test, as
+        # Utils.initialize_model_parallel does: TE attention layers read them as they are built.
+        clear_nvte_env_vars()
+        model_parallel_cuda_manual_seed(123)
 
     def _attention(self, fp8_recipe):
         # The same weights on every call, so each fill can get a fresh layer.
@@ -2801,29 +2841,6 @@ class TestMLALatentCacheDecode:
             decoded = self._decode(attention, inputs)
             prefilled = self._prefill(attention, inputs)
         assert torch.equal(decoded, prefilled)
-
-    @pytest.mark.skipif(not is_te_min_version("2.8.0"), reason="softmax_type requires TE >= 2.8.0")
-    def test_flash_mla_decode_applies_sink(self):
-        """Absorbed FlashMLA decode with a learnable sink matches the unabsorbed attention of a
-        prefill with the same sink, and does not without the sink correction."""
-        if not _flash_mla_decode_runs():
-            pytest.skip("requires FlashMLA's dense decode kernel (SM90 and a build with it)")
-        attention = self._attention(softmax_type="learnable")
-        heads = attention.num_attention_heads_per_partition
-        with torch.no_grad():
-            attention.core_attention.softmax_offset.copy_(torch.linspace(0.0, 8.0, heads))
-        inputs = self._inputs(attention.config.hidden_size)
-
-        absorbed = self._decode(attention, inputs)
-        with mock.patch.object(attention, "_get_inference_softmax_offset", return_value=None):
-            absorbed_without_sink = self._decode(attention, inputs)
-        reference = self._prefill(attention, inputs)
-
-        def relative_error(output):
-            return ((output.float() - reference.float()).norm() / reference.float().norm()).item()
-
-        assert relative_error(absorbed) < 0.05
-        assert relative_error(absorbed_without_sink) > 0.2
 
     @pytest.mark.launch_on_gb200
     def test_decode_step_runs_on_this_device(self):

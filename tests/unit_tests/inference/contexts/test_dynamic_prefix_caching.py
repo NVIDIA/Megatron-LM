@@ -3229,7 +3229,9 @@ class TestPrefixCachePolicyStressMatrix(PrefixCachingTestBase):
         self._run_feature_probe(feature, policy)
 
 
-# The TP=PP=EP=1 rows build one full model and need no other rank.
+# The TP=PP=EP=1 rows build one full model and need no other rank. The optimized-MoE row runs
+# at one expert-parallel pair in
+# tests/unit_tests/inference/isolated/two_rank/test_prefix_cache_ep2_pairwise.py.
 PREFIX_CACHE_ENGINE_CASES = [
     pytest.param(
         dict(name="tp4-ref-zero", feature="tp", tp=4, policy=PrefixCachingEvictionPolicy.REF_ZERO),
@@ -3242,16 +3244,6 @@ PREFIX_CACHE_ENGINE_CASES = [
     pytest.param(
         dict(name="ep4-moe-lru", feature="moe", ep=4, policy=PrefixCachingEvictionPolicy.LRU),
         id="ep4-moe-lru",
-    ),
-    pytest.param(
-        dict(
-            name="ep4-optimized-moe-lru",
-            feature="moe",
-            ep=4,
-            optimized=True,
-            policy=PrefixCachingEvictionPolicy.LRU,
-        ),
-        id="ep4-optimized-moe-lru",
     ),
     pytest.param(
         dict(name="gpt-chunked-lru", feature="chunked", policy=PrefixCachingEvictionPolicy.LRU),

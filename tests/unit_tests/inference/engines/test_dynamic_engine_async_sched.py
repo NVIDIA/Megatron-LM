@@ -1209,6 +1209,8 @@ _CUDA_GRAPH_VARIANT_SCENARIOS = (
 )
 
 
+# Cases whose checks are host-side (plain sampling, stop sequences, BOS, lengths, skipped prompt
+# logprobs) or repeat a kept graph case (MTP depth one) are compared only by their owned pairs.
 _CUDA_GRAPH_DIFFERENTIAL_SCENARIOS = (
     tuple(
         scenario
@@ -1219,17 +1221,9 @@ _CUDA_GRAPH_DIFFERENTIAL_SCENARIOS = (
             "prefix-ref-zero",
             "chunked-capacity",
             "graph-bounded-mixed-prefill",
-            "sampling-top-p",
             "sampling-top-k-top-p",
             "raw-prompt-top-n-logprobs",
-            "processed-skip-prompt-logprobs",
-            "flashinfer-sampling",
-            "length-zero-and-total",
-            "string-prompt-bos",
             "termination-values",
-            "stop-sequence-keep",
-            "stop-sequence-strip",
-            "mtp-depth-one",
             "mtp-repeated-all-accept",
             "mtp-graph-heterogeneous-logprobs",
             "vlm-precomputed-media",
@@ -1250,10 +1244,12 @@ _CUDA_GRAPH_DIFFERENTIAL_SCENARIOS = (
 )
 
 
-# Main's plain EP2 NCCL case and the all-gather ETP case run eagerly here. So do three NCCL
-# cases: a block graph replays a later pipeline stage's capture-time input buffer (PP2), the
-# hash-route check synchronizes during capture, and EP graphs are decode-only, so no chunked
-# step replays one.
+# Main's plain EP2 NCCL case replays only as the routing-replay case below, and the all-gather
+# ETP case runs eagerly. So do three NCCL cases: a block graph replays a later pipeline stage's
+# capture-time input buffer (PP2), the hash-route check synchronizes during capture, and EP
+# graphs are decode-only, so no chunked step replays one. The EP2 SWA/sink case is not replayed
+# either: the differential's alternating-swa-learnable-sink case and the routing-replay case
+# cover its parts.
 _ASYNC_PARALLEL_GRAPH_SCENARIOS = tuple(
     scenario
     for scenario in _ASYNC_PARALLEL_SCENARIOS
@@ -1264,6 +1260,7 @@ _ASYNC_PARALLEL_GRAPH_SCENARIOS = tuple(
         "moe-ep2-etp2-local-allgather",
         "moe-ep2-pp2-nccl",
         "hybrid-gdn-moe-ep2-nccl",
+        "moe-ep2-swa-sink-nccl",
         "moe-ep2-chunked-nccl",
     }
 ) + (
@@ -1273,6 +1270,43 @@ _ASYNC_PARALLEL_GRAPH_SCENARIOS = tuple(
         config={"moe_grouped_gemm": True, "moe_enable_routing_replay": True},
         signals=("routing-replay",),
     ),
+)
+
+
+def _needs_one_expert_pair(scenario):
+    """EP2 with no other model parallelism and no data-parallel check: one expert-parallel pair
+    makes every assertion, so the owner runs at two ranks."""
+    config = scenario.config
+    return (
+        config.get("expert_model_parallel_size", 1) == 2
+        and all(
+            config.get(size, 1) == 1
+            for size in (
+                "tensor_model_parallel_size",
+                "pipeline_model_parallel_size",
+                "expert_tensor_parallel_size",
+            )
+        )
+        and not {"dp-offset", "shared-seed"} & set(scenario.signals)
+    )
+
+
+# Main's plain EP2 NCCL case is defined for the routing-replay case and other files, but owns no
+# async-vs-legacy pair: the EP2 SWA/sink and chunked NCCL owners make the same checks on its
+# config.
+_ASYNC_EP2_PAIR_SCENARIOS = tuple(
+    scenario
+    for scenario in _ASYNC_PARALLEL_SCENARIOS
+    if _needs_one_expert_pair(scenario) and scenario.name != "moe-ep2-nccl"
+)
+_ASYNC_EP2_PAIR_GRAPH_SCENARIOS = tuple(
+    filter(_needs_one_expert_pair, _ASYNC_PARALLEL_GRAPH_SCENARIOS)
+)
+_ASYNC_WIDE_PARALLEL_SCENARIOS = tuple(
+    scenario for scenario in _ASYNC_PARALLEL_SCENARIOS if not _needs_one_expert_pair(scenario)
+)
+_ASYNC_WIDE_PARALLEL_GRAPH_SCENARIOS = tuple(
+    scenario for scenario in _ASYNC_PARALLEL_GRAPH_SCENARIOS if not _needs_one_expert_pair(scenario)
 )
 
 _PROMPT_LENGTHS = (9, 5, 12, 7, 10, 6, 11)
@@ -3723,6 +3757,7 @@ class TestCudaGraphDifferential(_AsyncPairwiseHarness):
         finally:
             cls._release_graphs()
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "scenario", _CUDA_GRAPH_DIFFERENTIAL_SCENARIOS, ids=lambda case: case.name
     )
@@ -3732,22 +3767,11 @@ class TestCudaGraphDifferential(_AsyncPairwiseHarness):
         self._assert_graph_pair(scenario)
 
 
-@pytest.mark.internal
-@pytest.mark.skipif(
-    not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
-)
-class TestAsyncSchedulePairwiseParallel(_AsyncPairwiseHarness):
-    """Pair owners that require a non-default distributed topology."""
+class _AsyncParallelPairHarness(_AsyncPairwiseHarness):
+    """Runs a parallel pair owner inside its own model-parallel topology."""
 
-    @pytest.mark.parametrize("scenario", _ASYNC_PARALLEL_SCENARIOS, ids=lambda case: case.name)
-    @torch.inference_mode()
-    def test_async_matches_legacy_for_parallel_pair(self, scenario):
-        world_size = int(os.environ.get("WORLD_SIZE", "1"))
-        if scenario.name == "tp2-pp2-sp-dp2" and world_size != 8:
-            pytest.skip("the TP2/PP2/DP2 owner requires exactly eight GPUs")
-        if world_size < 4:
-            pytest.skip("parallel async pair owners require at least four GPUs")
-        _check_scenario_prerequisite(scenario)
+    @staticmethod
+    def _initialize_topology(scenario):
         config = scenario.config
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=config.get("tensor_model_parallel_size", 1),
@@ -3755,6 +3779,12 @@ class TestAsyncSchedulePairwiseParallel(_AsyncPairwiseHarness):
             expert_model_parallel_size=config.get("expert_model_parallel_size", 1),
             expert_tensor_parallel_size=config.get("expert_tensor_parallel_size", 1),
         )
+
+    @classmethod
+    def _assert_parallel_async_pair(cls, scenario, world_size):
+        _check_scenario_prerequisite(scenario)
+        config = scenario.config
+        cls._initialize_topology(scenario)
         try:
             assert parallel_state.get_tensor_model_parallel_world_size() == config.get(
                 "tensor_model_parallel_size", 1
@@ -3770,7 +3800,7 @@ class TestAsyncSchedulePairwiseParallel(_AsyncPairwiseHarness):
             if scenario.name == "moe-ep2-ddp4-edp2-nccl":
                 assert parallel_state.get_data_parallel_world_size() == world_size
                 assert parallel_state.get_expert_data_parallel_world_size() == world_size // 2
-            self._assert_scenario_pair(scenario)
+            cls._assert_scenario_pair(scenario)
         finally:
             gc.collect()
             delete_cuda_graphs()
@@ -3778,22 +3808,10 @@ class TestAsyncSchedulePairwiseParallel(_AsyncPairwiseHarness):
             _reset_rounder()
             Utils.destroy_model_parallel()
 
-    @pytest.mark.parametrize(
-        "scenario", _ASYNC_PARALLEL_GRAPH_SCENARIOS, ids=lambda case: case.name
-    )
-    @torch.inference_mode()
-    def test_eager_matches_actual_replay_for_parallel_pair(self, scenario):
-        world_size = int(os.environ.get("WORLD_SIZE", "1"))
-        if world_size < 4:
-            pytest.skip("parallel CUDA-graph pair owners require at least four GPUs")
+    @classmethod
+    def _assert_parallel_graph_pair(cls, scenario):
         _check_scenario_prerequisite(scenario)
-        config = scenario.config
-        Utils.initialize_model_parallel(
-            tensor_model_parallel_size=config.get("tensor_model_parallel_size", 1),
-            pipeline_model_parallel_size=config.get("pipeline_model_parallel_size", 1),
-            expert_model_parallel_size=config.get("expert_model_parallel_size", 1),
-            expert_tensor_parallel_size=config.get("expert_tensor_parallel_size", 1),
-        )
+        cls._initialize_topology(scenario)
         try:
             TestCudaGraphDifferential._assert_graph_pair(scenario)
         finally:
@@ -3806,6 +3824,36 @@ class TestAsyncSchedulePairwiseParallel(_AsyncPairwiseHarness):
 @pytest.mark.skipif(
     not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
 )
+class TestAsyncSchedulePairwiseParallel(_AsyncParallelPairHarness):
+    """Pair owners that need more than one expert-parallel pair; the rest run at two ranks in
+    tests/unit_tests/inference/isolated/two_rank/test_async_sched_ep2_pairwise.py."""
+
+    @pytest.mark.parametrize("scenario", _ASYNC_WIDE_PARALLEL_SCENARIOS, ids=lambda case: case.name)
+    @torch.inference_mode()
+    def test_async_matches_legacy_for_parallel_pair(self, scenario):
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        if scenario.name == "tp2-pp2-sp-dp2" and world_size != 8:
+            pytest.skip("the TP2/PP2/DP2 owner requires exactly eight GPUs")
+        if world_size < 4:
+            pytest.skip("parallel async pair owners require at least four GPUs")
+        self._assert_parallel_async_pair(scenario, world_size)
+
+    @pytest.mark.parametrize(
+        "scenario", _ASYNC_WIDE_PARALLEL_GRAPH_SCENARIOS, ids=lambda case: case.name
+    )
+    @torch.inference_mode()
+    def test_eager_matches_actual_replay_for_parallel_pair(self, scenario):
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        if world_size < 4:
+            pytest.skip("parallel CUDA-graph pair owners require at least four GPUs")
+        self._assert_parallel_graph_pair(scenario)
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(
+    not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+)
+@pytest.mark.single_rank
 class TestAsyncScheduleOverlapPrepareHostSync(_DynamicInferenceEngineTestBase):
     """The overlap prepare runs while the previous forward is in flight, so it must never
     wait on the GPU, including when a decode row acquires a new KV block."""

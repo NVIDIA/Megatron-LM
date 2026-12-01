@@ -7,6 +7,8 @@ import torch
 
 from megatron.core.inference.sampling.torch_sampling import TorchSampling
 
+pytestmark = pytest.mark.single_rank
+
 
 def _make_context(temperature, top_k, top_p, *, is_greedy=None, paused_request_count=0):
     """Minimal stand-in for `DynamicInferenceContext` covering the fields

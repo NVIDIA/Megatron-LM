@@ -23,6 +23,8 @@ from megatron.core.inference.sampling.torch_sampling import TorchSampling
 from megatron.core.inference.sampling_params import SamplingParams
 from tests.unit_tests.inference.sampling.sampling_reference import reference_probs
 
+pytestmark = pytest.mark.single_rank
+
 try:
     import flashinfer  # noqa: F401
 

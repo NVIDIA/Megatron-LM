@@ -19,6 +19,8 @@ from tests.unit_tests.inference.engines.request_lifecycle_test_utils import (
     _collect_finished,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 class _ReorderedMetadataRequest(DynamicInferenceRequest):
     """Exercise a supported non-default schema without changing field semantics."""

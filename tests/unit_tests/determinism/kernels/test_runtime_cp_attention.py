@@ -558,6 +558,7 @@ def test_mla_flash_prefill_dispatch_sink_offset_replays(softmax_type):
 
 
 @pytest.mark.launch_on_gb200
+@pytest.mark.single_rank
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and flash-attn")
 def test_mla_decode_step_without_absorbed_kernel_replays():
     """A decode-only step of an MLA layer that caches latents but has no absorbed decode kernel

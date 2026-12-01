@@ -1181,6 +1181,7 @@ class TestMoEModules:
             what=f"TopKRouter[{balancing}, hash={hash_routing}]",
         )
 
+    @pytest.mark.single_rank
     def test_inference_topk1_router_preserves_route_axis(self):
         from megatron.core.inference.utils import InferenceMode
         from megatron.core.transformer.moe.router import InferenceTopKRouter

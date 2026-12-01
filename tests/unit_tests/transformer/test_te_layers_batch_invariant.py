@@ -1,8 +1,11 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+import contextlib
 import importlib
 import os
 import subprocess
 import sys
+import tempfile
+import time
 import warnings
 
 import pytest
@@ -1051,33 +1054,46 @@ with set_batch_invariant_mode(True, backend=backend):
 """
 
 
-@pytest.mark.parametrize(
-    "backend, enable",
-    [
-        ("te_native", "first"),
-        ("triton", "first"),
-        pytest.param(
-            "te_native",
-            "late",
-            marks=pytest.mark.skipif(
-                not hasattr(torch.backends.cuda, "cublaslt_workspace_size"),
-                reason="Enabling after the first GEMM needs PyTorch's cublaslt_workspace_size",
-            ),
-        ),
-    ],
-)
-def test_native_aten_gemms_batch_invariant(backend, enable):
+def _kill_if_running(proc):
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+
+
+def test_native_aten_gemms_batch_invariant():
     """Row slices of aten::mm and aten::bmm outputs give the full batch's bits, whether the
     backend replaces the GEMM or leaves it native on cuBLASLt. With hidden size 512 and 50 output
     columns (the GPT output layer for a 100-token vocabulary at TP=2), cuBLAS picks split-K by
-    row count."""
-    result = subprocess.run(
-        [sys.executable, "-c", _ATEN_GEMMS_ROW_INVARIANT, backend, enable],
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
-    assert result.returncode == 0, result.stderr[-4000:]
+    row count.
+
+    Each (backend, enable) scenario needs a fresh process, and most of a process's time is its
+    imports, so the scenarios' processes run at the same time."""
+    scenarios = [("te_native", "first"), ("triton", "first")]
+    # Enabling after the first GEMM needs PyTorch's cublaslt_workspace_size.
+    if hasattr(torch.backends.cuda, "cublaslt_workspace_size"):
+        scenarios.append(("te_native", "late"))
+    deadline = time.monotonic() + 600
+    with contextlib.ExitStack() as stack:
+        runs = []
+        for backend, enable in scenarios:
+            # A file rather than a pipe, so no process stalls on a full pipe while another is
+            # waited on.
+            stderr = stack.enter_context(tempfile.TemporaryFile())
+            proc = subprocess.Popen(
+                [sys.executable, "-c", _ATEN_GEMMS_ROW_INVARIANT, backend, enable],
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+            )
+            stack.callback(_kill_if_running, proc)
+            runs.append((f"{backend}-{enable}", proc, stderr))
+        failures = []
+        for scenario, proc, stderr in runs:
+            returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            if returncode != 0:
+                stderr.seek(0)
+                message = stderr.read().decode(errors="replace")[-4000:]
+                failures.append(f"{scenario} exited with {returncode}:\n{message}")
+    assert not failures, "\n\n".join(failures)
 
 
 # ============================================================================

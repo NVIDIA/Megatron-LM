@@ -321,15 +321,21 @@ class TestFP8PaddingSequenceParallel:
     # Padding alignments: the recipe's, and the 32 rows of MXFP8 (which itself needs Blackwell).
     ALIGNMENTS = [pytest.param(None, id="recipe_alignment"), pytest.param(32, id="mxfp8_alignment")]
 
+    @classmethod
+    def setup_class(cls):
+        if Utils.world_size % cls.TP != 0:
+            pytest.skip(f"requires a world size divisible by TP={cls.TP}")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=cls.TP)
+
+    @classmethod
+    def teardown_class(cls):
+        Utils.destroy_model_parallel()
+
     def setup_method(self, method):
-        if Utils.world_size % self.TP != 0:
-            pytest.skip(f"requires a world size divisible by TP={self.TP}")
-        Utils.initialize_model_parallel(tensor_model_parallel_size=self.TP)
         model_parallel_cuda_manual_seed(123)
         fp8_utils._fp8_inference_wrapped_modules.clear()
 
     def teardown_method(self, method):
-        Utils.destroy_model_parallel()
         fp8_utils._fp8_inference_wrapped_modules.clear()
 
     def _config(self):

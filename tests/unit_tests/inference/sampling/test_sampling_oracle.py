@@ -15,6 +15,8 @@ from tests.unit_tests.inference.sampling.sampling_reference import (
     reference_probs,
 )
 
+pytestmark = pytest.mark.single_rank
+
 _SAMPLING_COLUMNS = ("temperature", "top_k", "top_p", "is_greedy")
 
 
