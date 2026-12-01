@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import os
+import sys
 from argparse import Namespace
 from contextlib import contextmanager
 from datetime import timedelta
@@ -183,6 +184,35 @@ def restore_process_state(state):
     _restore_torch_settings(state["torch"])
     if "te_rng_states" in state:
         te_distributed._ALL_ACTIVE_RNG_STATES = state["te_rng_states"]
+
+
+def _release_moe_all_to_all_buffers():
+    """The MoE all-to-all buffers bound to an expert-parallel group (fused_a2a). DeepEP's two
+    buffers are rebuilt when the group changes, which would free the old one after its group is
+    destroyed; HybridEP's is reused whatever group it was built on."""
+    fused_a2a = sys.modules.get("megatron.core.transformer.moe.fused_a2a")
+    if fused_a2a is not None:
+        fused_a2a._buffer = None
+        fused_a2a._elastic_buffer = None
+        fused_a2a.reset_hybrid_ep_buffer()
+
+
+def _release_gtp_symmetric_memory_pools():
+    """The GTP symmetric-memory pools, registered on their groups by group name."""
+    gtp_symmetric_memory = sys.modules.get("megatron.core.tensor_parallel.gtp_symmetric_memory")
+    if gtp_symmetric_memory is not None:
+        gtp_symmetric_memory.deregister_and_clear_gtp_symm_pools()
+
+
+# Process-wide state built on model-parallel NCCL groups that would outlive the test that made
+# it. Utils.release_model_parallel runs each entry while the groups are still alive, before they
+# are destroyed when the test ends. parallel_state's own teardown already releases the NCCL EP
+# context, MoonEP's windows and the symmetric-memory manager. New state of this kind registers
+# here.
+PROCESS_GROUP_STATE_RELEASERS = [
+    _release_moe_all_to_all_buffers,
+    _release_gtp_symmetric_memory_pools,
+]
 
 
 def reset_transient_process_state():
@@ -393,11 +423,14 @@ class Utils:
     def release_model_parallel():
         """Tear down parallel_state and keep its NCCL groups for destroy_released_process_groups.
 
-        parallel_state releases what is built on the groups while they are alive: the NCCL EP
-        context, MoonEP's and the symmetric-memory manager's windows, and the Gloo groups it
-        destroys. It never destroys an NCCL group.
+        What is built on the groups is released while they are alive: the state registered in
+        PROCESS_GROUP_STATE_RELEASERS, then parallel_state's own (the NCCL EP context, MoonEP's and
+        the symmetric-memory manager's windows, and the Gloo groups it destroys). parallel_state
+        never destroys an NCCL group.
         """
         if Utils.destroy_nccl_process_groups and torch.distributed.is_initialized():
+            for release in PROCESS_GROUP_STATE_RELEASERS:
+                release()
             Utils.released_nccl_groups.extend(
                 group
                 for group in ps._global_process_group_list or ()
