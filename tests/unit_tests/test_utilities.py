@@ -282,6 +282,30 @@ def _reset_te_quantization_state():
         FP8GlobalStateManager.reset()
 
 
+def _clear_dtensor_sharding_caches():
+    """Drop DTensor's cached sharding results before the process groups are destroyed.
+
+    DTensor caches sharding propagation results, keyed by specs that compare device meshes by
+    rank layout and dimension names, not by process group. A later test whose mesh has the same
+    layout then gets back an output that holds an earlier test's mesh, whose groups are
+    destroyed, and the group lookup by name fails.
+    """
+    try:
+        from torch.distributed.tensor import DTensor
+    except ImportError:
+        return
+    propagator = getattr(getattr(DTensor, "_op_dispatcher", None), "sharding_propagator", None)
+    for cache in (
+        getattr(propagator, "propagate_op_sharding", None),
+        getattr(propagator, "_propagate_tensor_meta_cached", None),
+    ):
+        if hasattr(cache, "cache_clear"):
+            cache.cache_clear()
+    clear_native = getattr(torch._C, "_clear_DTensor_sharding_propagator_cache", None)
+    if clear_native is not None:
+        clear_native()
+
+
 class Utils:
 
     world_size = int(os.environ.get('WORLD_SIZE', '1'))
@@ -420,12 +444,12 @@ class Utils:
             return
         groups, Utils.retired_process_groups = Utils.retired_process_groups, []
         current = set(ps._tracked_process_groups())
-        try:
-            torch.cuda.synchronize()
-            torch.distributed.barrier()
-        except Exception:
-            return
+        # No collective here: destroy_model_parallel already synchronized and passed a world
+        # barrier before it retired these groups. A test that fails on only some ranks skips its
+        # teardown there, and a barrier here would then hang the ranks that did tear down.
+        torch.cuda.synchronize()
         _reset_te_quantization_state()
+        _clear_dtensor_sharding_caches()
         ps._release_process_groups([g for g in groups if g not in current])
         torch.cuda.memory.empty_cache()
 
