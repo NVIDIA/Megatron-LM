@@ -57,7 +57,7 @@ def validate_optimizer_checkpoint_topology(
     unsupported = layouts - DistributedOptimizer.checkpoint_fully_reshardable_formats
     if unsupported:
         raise RuntimeError(
-            f"Cannot restore DistributedOptimizer state from (TP, PP) {saved_tp_pp} "
+            f"(TP, PP) mismatch: cannot restore DistributedOptimizer state from {saved_tp_pp} "
             f"to {current_tp_pp} with sharding type {', '.join(sorted(unsupported))}. "
             "Resume with the original TP/PP and re-save with "
             "checkpoint.dist_ckpt_optim_fully_reshardable=True "
