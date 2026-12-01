@@ -414,23 +414,43 @@ def test_vision_config_reads_the_keys_transformers_writes():
     }
 
 
-def test_model_without_the_image_encoder_exports_no_vision_config():
+def _without_image_encoder(model_config: Inkling2ModelConfig) -> Inkling2ModelConfig:
+    model_config.vision_config = {}
+    model_config.image_token_id = None
+    return model_config
+
+
+def test_model_without_the_image_encoder_is_not_exported():
+    """Transformers' Inkling2Config always builds an image encoder, so a model without one has no export."""
     config = Inkling2Config.from_dict(dict(text_config=dict(TEXT), vision_config=dict(VISION)))
     bridge = Inkling2Bridge()
     bridge.hf_config = config
+    model_config = _without_image_encoder(bridge.hf_config_to_model_config(config))
 
-    model_config = bridge.hf_config_to_model_config(config)
-    model_config.vision_config = {}
-    model_config.image_token_id = None
-    exported = Inkling2Bridge.megatron_to_hf_config(model_config)
+    with pytest.raises(ValueError, match="image encoder"):
+        Inkling2Bridge.megatron_to_hf_config(model_config)
 
-    assert exported["vision_config"] is None and "image_token_id" not in exported
+
+def test_checkpoint_without_the_image_encoder_is_not_rebuilt(
+    tmp_path, release_dir, config_only_checkpoint
+):
+    """Rebuilding the Hugging Face config of such a checkpoint, the first step of its export, fails instead."""
+    original = AutoBridge.from_hf_config(AutoConfig.from_pretrained(release_dir)).get_model_config()
+    _save_run_config(tmp_path / "checkpoint", _without_image_encoder(original))
+
+    with pytest.raises(ValueError, match="image encoder"):
+        AutoBridge.from_auto_config(str(tmp_path / "checkpoint"), str(release_dir))
+
+
+def test_plain_export_writes_only_dtypes_the_precision_config_lists():
+    assert Inkling2Bridge.PLAIN_EXPORT_WEIGHT_DTYPES == (torch.bfloat16, torch.float32)
 
 
 @pytest.mark.parametrize(
     "field, value, message",
     [
         ("hierarchical_context_parallel_sizes", [2, 2], "hierarchical CP"),
+        ("dynamic_context_parallel", True, "dynamic context parallelism"),
         ("virtual_pipeline_model_parallel_size", 2, "virtual pipeline"),
         ("expert_tensor_parallel_size", 2, "expert_tensor_parallel_size=1"),
     ],
@@ -441,6 +461,18 @@ def test_finalize_rejects_unvalidated_parallelism(bridge, hf_config, field, valu
         raise ValueError(f"Inkling2 transformer config has no field {field!r}")
     setattr(config.transformer, field, value)
     with pytest.raises(ValueError, match=message):
+        config.finalize()
+
+
+@pytest.mark.parametrize("field", ["attention_cp_layout", "linear_cp_layout"])
+def test_finalize_rejects_contiguous_context_parallel_layouts(bridge, hf_config, field):
+    """The CP halo and K/V gather index tokens in the zigzag split that HybridStack's default layouts use."""
+    config = bridge.hf_config_to_model_config(hf_config)
+    for name, value in (("context_parallel_size", 2), (field, "contiguous")):
+        if not hasattr(config.transformer, name):
+            raise ValueError(f"Inkling2 transformer config has no field {name!r}")
+        setattr(config.transformer, name, value)
+    with pytest.raises(ValueError, match="zigzag"):
         config.finalize()
 
 

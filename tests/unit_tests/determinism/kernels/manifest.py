@@ -1313,6 +1313,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "block masks, and the sink applied through the returned log-normalizer; with and without "
         "context parallelism. The backward also produces the relative-logit and sink gradients.",
     ),
+    KernelEntry(
+        name="inkling2_vision_attention",
+        sources=("megatron/bridge/models/inkling/modeling_inkling2/vision.py",),
+        tests=(K + "test_inkling2_kernels.py",),
+        kind="dispatch",
+        notes="The image encoder calls F.scaled_dot_product_attention once per image (BF16, head width "
+        "64), which PyTorch dispatches to its flash or memory-efficient kernels. The replay covers "
+        "several images with the input and parameter gradients under "
+        "torch.use_deterministic_algorithms(True), as --deterministic-mode sets it.",
+    ),
 )
 
 

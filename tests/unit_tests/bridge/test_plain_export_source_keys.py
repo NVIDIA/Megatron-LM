@@ -104,3 +104,42 @@ def test_plain_export_rejects_empty_suffixes(tmp_path):
         _ignored_source_key_suffixes(
             tmp_path, weight_dtype=torch.bfloat16, model_bridge_cls=_MisconfiguredBridge
         )
+
+
+class _Bf16Fp32Bridge(Mock):
+    """A bridge whose exported metadata can state BF16 and FP32 tensors only."""
+
+    PLAIN_EXPORT_WEIGHT_DTYPES = (torch.bfloat16, torch.float32)
+
+
+def test_plain_export_writes_any_dtype_by_default(tmp_path):
+    assert MegatronModelBridge.PLAIN_EXPORT_WEIGHT_DTYPES is None
+    assert _ignored_source_key_suffixes(tmp_path, weight_dtype=torch.float16) == ("_scale_inv",)
+
+
+def test_plain_export_rejects_a_dtype_the_bridge_cannot_write(tmp_path):
+    suffixes = _ignored_source_key_suffixes(
+        tmp_path, weight_dtype=torch.bfloat16, model_bridge_cls=_Bf16Fp32Bridge
+    )
+    assert suffixes == ("_scale_inv",)
+    with pytest.raises(ValueError, match="exports plain weights only in"):
+        _ignored_source_key_suffixes(
+            tmp_path, weight_dtype=torch.float16, model_bridge_cls=_Bf16Fp32Bridge
+        )
+
+
+def test_save_hf_pretrained_rejects_the_dtype_before_writing_anything(tmp_path):
+    bridge = object.__new__(AutoBridge)
+    with (
+        patch.object(
+            AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=_Bf16Fp32Bridge()
+        ),
+        patch.object(AutoBridge, "_save_hf_artifacts") as save_artifacts,
+        patch.object(AutoBridge, "save_hf_weights") as save_weights,
+        pytest.raises(ValueError, match="exports plain weights only in"),
+    ):
+        bridge.save_hf_pretrained([Mock()], tmp_path / "out", weight_dtype=torch.float16)
+
+    save_artifacts.assert_not_called()
+    save_weights.assert_not_called()
+    assert not (tmp_path / "out").exists()

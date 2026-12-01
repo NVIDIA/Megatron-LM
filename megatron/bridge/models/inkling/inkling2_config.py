@@ -107,6 +107,18 @@ class Inkling2ModelConfig(BridgeHybridModelConfig):
             raise ValueError(
                 "Inkling2 gathers K and V over one CP group; hierarchical CP is not supported."
             )
+        if config.dynamic_context_parallel:
+            raise ValueError(
+                "Inkling2 attention and short convolutions use the static CP group; "
+                "dynamic context parallelism is not supported."
+            )
+        if config.context_parallel_size > 1 and (
+            config.attention_cp_layout != "zigzag" or config.linear_cp_layout != "zigzag"
+        ):
+            raise ValueError(
+                "Inkling2 context parallelism indexes tokens in the zigzag split; set attention_cp_layout "
+                "and linear_cp_layout to 'zigzag'."
+            )
         if config.virtual_pipeline_model_parallel_size is not None:
             raise ValueError("Inkling2 does not support virtual pipeline parallelism yet.")
         if config.expert_tensor_parallel_size != 1:

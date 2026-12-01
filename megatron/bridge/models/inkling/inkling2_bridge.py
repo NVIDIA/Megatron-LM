@@ -189,6 +189,8 @@ class Inkling2Bridge(MegatronModelBridge):
         MegatronModelBridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES
         + tuple(f"{expert}{scale}" for expert in _EXPERT_SUFFIXES for scale in _SCALE_SUFFIXES)
     )
+    # The exported hf_quant_config.json lists plain tensors in BF16 or FP32 groups only (align_precision_config).
+    PLAIN_EXPORT_WEIGHT_DTYPES = (torch.bfloat16, torch.float32)
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Map the nested Inkling2 text configuration onto ``Inkling2ModelConfig`` kwargs."""
@@ -277,9 +279,18 @@ class Inkling2Bridge(MegatronModelBridge):
         This inverts ``hf_config_to_model_config_kwargs``. ``AutoBridge.from_auto_config`` projects the
         result onto the reference config and takes what the Megatron model does not hold from it: the
         draft model's ``mtp_config``, ``model_max_length``, ``dtype``, and ``eos_token_id``.
+
+        Raises:
+            ValueError: If the model was built without the image encoder. Transformers' ``Inkling2Config``
+                always builds one, so such a model has no release-format config.
         """
         if not isinstance(model_config, Inkling2ModelConfig):
             raise TypeError(f"Expected Inkling2ModelConfig, got {type(model_config).__name__}.")
+        if not model_config.vision_config:
+            raise ValueError(
+                "Inkling2 exports need the image encoder: Transformers' Inkling2Config always builds one, so a "
+                "model converted without it has no release-format config."
+            )
         transformer = model_config.transformer
         n_floor = transformer.inkling2_log_scaling_n_floor
         num_blocks = transformer.num_layers // 2
@@ -334,19 +345,17 @@ class Inkling2Bridge(MegatronModelBridge):
                 for layer in range(num_blocks)
             ],
         }
-        # A model built without the image encoder exports without one.
-        vision_config = dict(model_config.vision_config) if model_config.vision_config else None
-        if vision_config is not None:
-            # The same for the image encoder: Transformers' layout renames two keys, derives the MLP width, and
-            # records the decoder width, which it checks against the decoder.
-            for key, alias in _VISION_KEY_ALIASES.items():
-                if key in vision_config:
-                    vision_config[alias] = vision_config[key]
-            if "hidden_size" in vision_config and "mlp_ratio" in vision_config:
-                vision_config["intermediate_size"] = int(
-                    vision_config["hidden_size"] * vision_config["mlp_ratio"]
-                )
-            vision_config["text_hidden_size"] = transformer.hidden_size
+        # The same for the image encoder: Transformers' layout renames two keys, derives the MLP width, and
+        # records the decoder width, which it checks against the decoder.
+        vision_config = dict(model_config.vision_config)
+        for key, alias in _VISION_KEY_ALIASES.items():
+            if key in vision_config:
+                vision_config[alias] = vision_config[key]
+        if "hidden_size" in vision_config and "mlp_ratio" in vision_config:
+            vision_config["intermediate_size"] = int(
+                vision_config["hidden_size"] * vision_config["mlp_ratio"]
+            )
+        vision_config["text_hidden_size"] = transformer.hidden_size
         hf_config = {
             "architectures": ["Inkling2ForConditionalGeneration"],
             "model_type": "inkling2",

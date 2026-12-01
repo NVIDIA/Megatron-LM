@@ -570,6 +570,11 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
     # default export writes these keys there, so strict saving ignores them for plain exports only.
     PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES: ClassVar[tuple[str, ...]] = ("_scale_inv",)
 
+    # The dtypes a plain export can write, or None for any. A bridge whose exported metadata states each
+    # tensor's dtype, such as a precision config copied from the source, lists the dtypes it can state;
+    # an export in another dtype then fails before anything is written.
+    PLAIN_EXPORT_WEIGHT_DTYPES: ClassVar[tuple[torch.dtype, ...] | None] = None
+
     def postprocess_hf_export_artifacts(self, path: Path) -> None:
         """Apply model-specific fixes after Hugging Face artifacts are saved.
 
