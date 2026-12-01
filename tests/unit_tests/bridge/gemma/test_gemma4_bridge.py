@@ -508,6 +508,33 @@ class TestMaybeModifyLoadedHFWeight:
         assert isinstance(result, dict)
         torch.testing.assert_close(result["v"], result["k"])
 
+    def test_shared_kv_layer_without_k_norm_loads_a_unit_norm(self, bridge, mock_hf_config_dense):
+        # Layers 42-61 share KV in the 62-layer fixture.
+        bridge.hf_config = mock_hf_config_dense
+        q_norm = torch.randn(256, dtype=torch.bfloat16)
+        sd = {"model.layers.42.self_attn.q_norm.weight": q_norm}
+
+        result = bridge.maybe_modify_loaded_hf_weight("model.layers.42.self_attn.k_norm.weight", sd)
+
+        assert result.dtype == torch.bfloat16
+        torch.testing.assert_close(result, torch.ones_like(q_norm), rtol=0, atol=0)
+
+    def test_shared_kv_layer_keeps_a_saved_k_norm(self, bridge, mock_hf_config_dense):
+        bridge.hf_config = mock_hf_config_dense
+        k_norm = torch.randn(256)
+        sd = {"model.layers.42.self_attn.k_norm.weight": k_norm}
+
+        result = bridge.maybe_modify_loaded_hf_weight("model.layers.42.self_attn.k_norm.weight", sd)
+
+        torch.testing.assert_close(result, k_norm, rtol=0, atol=0)
+
+    def test_unshared_layer_without_k_norm_raises(self, bridge, mock_hf_config_dense):
+        bridge.hf_config = mock_hf_config_dense
+        sd = {"model.layers.41.self_attn.q_norm.weight": torch.ones(256)}
+
+        with pytest.raises(ValueError, match="only shared-KV layers may omit"):
+            bridge.maybe_modify_loaded_hf_weight("model.layers.41.self_attn.k_norm.weight", sd)
+
     def test_kv_synthesis_uses_dense_config_head_metadata(self, bridge, mock_pretrained_dense):
         bridge.hf_config_to_model_config(mock_pretrained_dense.config)
         q_weight = torch.randn(16, 8)
@@ -708,6 +735,33 @@ class TestMaybeModifyConvertedHFWeight:
             "model.layers.42.self_attn.q_proj.weight",
         }
 
+    def test_config_only_export_drops_shared_kv_k_norm(self, bridge, mock_hf_config_dense):
+        bridge.hf_config = mock_hf_config_dense
+        converted = {
+            "model.layers.41.self_attn.k_norm.weight": torch.ones(256),
+            "model.layers.42.self_attn.q_norm.weight": torch.ones(256),
+            "model.layers.42.self_attn.k_norm.weight": torch.ones(256),
+        }
+
+        result = bridge.maybe_modify_converted_hf_weight(None, converted, None)
+
+        assert set(result) == {
+            "model.layers.41.self_attn.k_norm.weight",
+            "model.layers.42.self_attn.q_norm.weight",
+        }
+
+    def test_export_keeps_a_shared_kv_k_norm_the_source_stores(self, bridge, mock_hf_config_dense):
+        bridge.hf_config = mock_hf_config_dense
+        converted = {
+            "model.layers.42.self_attn.q_norm.weight": torch.ones(256),
+            "model.layers.42.self_attn.k_norm.weight": torch.ones(256),
+        }
+        source = {name: torch.zeros(256) for name in converted}
+
+        result = bridge.maybe_modify_converted_hf_weight(None, converted, source)
+
+        assert set(result) == set(converted)
+
     def test_empty_hf_state_dict_passthrough(self, bridge):
         converted = {"some.weight": torch.randn(4, 4)}
         result = bridge.maybe_modify_converted_hf_weight(None, converted, {})
@@ -760,6 +814,18 @@ class TestGemma4BridgeMappingRegistry:
     def test_has_final_norm_mapping(self, bridge):
         names = self._collect_names(bridge.mapping_registry())
         assert any("norm" in n for n in names)
+
+    def test_dense_k_norm_mapping_tolerates_shared_kv_layers_without_it(
+        self, bridge, mock_hf_config_dense
+    ):
+        bridge.hf_config = mock_hf_config_dense
+
+        mapping = bridge.mapping_registry().megatron_to_hf_lookup(
+            "decoder.layers.42.self_attention.k_layernorm.weight"
+        )
+
+        assert mapping.hf_param == "model.layers.42.self_attn.k_norm.weight"
+        assert mapping.allow_hf_name_mismatch is True
 
     def test_has_qkv_mapping(self, bridge):
         names = self._collect_names(bridge.mapping_registry())
@@ -865,9 +931,7 @@ _TEXT_TOY_CONFIG = dict(
     dtype="bfloat16",
 )
 _TEXT_TOY_VARIANTS = {
-    # Dense with per-layer embeddings, like the E2B/E4B checkpoints. No KV sharing: Transformers
-    # saves KV-shared layers without their K/V projections and k_norm, while the released E2B/E4B
-    # checkpoints store them; the real-checkpoint checks cover KV sharing.
+    # Dense with per-layer embeddings, like the E2B/E4B checkpoints.
     "dense": dict(
         num_hidden_layers=4,
         layer_types=["sliding_attention", "full_attention"] * 2,
@@ -875,6 +939,16 @@ _TEXT_TOY_VARIANTS = {
         hidden_size_per_layer_input=8,
         vocab_size_per_layer_input=512,
         num_kv_shared_layers=0,
+    ),
+    # The same with the last two layers reusing the KV of earlier layers, as in E2B/E4B.
+    # Transformers saves those layers without their K/V projections and K norm.
+    "dense-shared-kv": dict(
+        num_hidden_layers=4,
+        layer_types=["sliding_attention", "full_attention"] * 2,
+        enable_moe_block=False,
+        hidden_size_per_layer_input=8,
+        vocab_size_per_layer_input=512,
+        num_kv_shared_layers=2,
     ),
     # MoE, like the 26B-A4B checkpoint.
     "moe": dict(
@@ -901,6 +975,31 @@ def _saved_tensors(path):
     return tensors
 
 
+def _add_dormant_shared_kv_weights(path, config):
+    """Store K/V projections and K norms on the shared-KV layers, as the released E2B/E4B do."""
+    from pathlib import Path
+
+    from safetensors.torch import load_file, save_file
+
+    (shard,) = Path(path).glob("*.safetensors")
+    tensors = load_file(shard)
+    first_shared = config.num_hidden_layers - config.num_kv_shared_layers
+    generator = torch.Generator().manual_seed(0)
+    for layer in range(first_shared, config.num_hidden_layers):
+        source = max(
+            index
+            for index in range(first_shared)
+            if config.layer_types[index] == config.layer_types[layer]
+        )
+        for name in ("k_proj", "v_proj", "k_norm"):
+            reference = tensors.get(f"model.layers.{source}.self_attn.{name}.weight")
+            if reference is not None:
+                tensors[f"model.layers.{layer}.self_attn.{name}.weight"] = torch.randn(
+                    reference.shape, generator=generator
+                ).to(reference.dtype)
+    save_file(tensors, shard, metadata={"format": "pt"})
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
 class TestGemma4WeightRoundTrip:
     """HF -> Megatron -> HF weight round trip through the Gemma 4 builders."""
@@ -909,9 +1008,19 @@ class TestGemma4WeightRoundTrip:
         Utils.destroy_model_parallel()
 
     @pytest.mark.parametrize(
-        ("variant", "tp"), [("dense", 1), ("moe", 1), ("moe", 2)], ids=["dense", "moe", "moe-tp2"]
+        ("variant", "tp", "dormant_shared_kv"),
+        [
+            ("dense", 1, False),
+            ("dense-shared-kv", 1, False),
+            ("dense-shared-kv", 1, True),
+            ("moe", 1, False),
+            ("moe", 2, False),
+        ],
+        ids=["dense", "dense-shared-kv", "dense-shared-kv-dormant", "moe", "moe-tp2"],
     )
-    def test_hf_weights_round_trip_exactly(self, tmp_path_dist_ckpt, variant, tp):
+    def test_hf_weights_round_trip_exactly(
+        self, tmp_path_dist_ckpt, variant, tp, dormant_shared_kv
+    ):
         from transformers import Gemma4ForCausalLM
 
         from megatron.bridge.models import AutoBridge
@@ -930,9 +1039,12 @@ class TestGemma4WeightRoundTrip:
 
         # Transformers saves only on rank 0 once torch.distributed is initialized, so every rank
         # reads the checkpoint from one shared directory.
-        with TempNamedDir(tmp_path_dist_ckpt / f"gemma4_{variant}_tp{tp}_round_trip") as hf_path:
+        name = f"gemma4_{variant}{'_dormant' if dormant_shared_kv else ''}_tp{tp}_round_trip"
+        with TempNamedDir(tmp_path_dist_ckpt / name) as hf_path:
             if torch.distributed.get_rank() == 0:
                 hf_model.save_pretrained(hf_path)
+                if dormant_shared_kv:
+                    _add_dormant_shared_kv_weights(hf_path, config)
             torch.distributed.barrier()
             expected = _saved_tensors(hf_path)
             bridge = AutoBridge.from_hf_pretrained(hf_path)
@@ -944,7 +1056,11 @@ class TestGemma4WeightRoundTrip:
                 for name, tensor in bridge.export_hf_weights(models, cpu=True, show_progress=False)
             }
 
-        expected_config_class = Gemma4DenseModelConfig if variant == "dense" else Gemma4ModelConfig
+        if config.num_kv_shared_layers:
+            # The shared layers' K norm is present only when the checkpoint stores it.
+            assert ("model.layers.2.self_attn.k_norm.weight" in expected) is dormant_shared_kv
+        is_dense = variant.startswith("dense")
+        expected_config_class = Gemma4DenseModelConfig if is_dense else Gemma4ModelConfig
         assert type(models[0].model_config) is expected_config_class
         assert set(exported) == set(expected)
         for name, tensor in exported.items():

@@ -1126,8 +1126,13 @@ class TestGemma4VLBridgeEdgeCases:
 # ===========================================================================
 
 
-def _vl_toy_config(enable_moe_block: bool) -> dict:
-    """Tiny Gemma 4 vision-language configs, after Megatron Bridge's functional conversion test."""
+def _vl_toy_config(enable_moe_block: bool, shared_kv: bool = False) -> dict:
+    """Tiny Gemma 4 vision-language configs, after Megatron Bridge's functional conversion test.
+
+    With ``shared_kv``, the dense language model has four layers and the last two reuse the KV of
+    earlier layers, as in E2B/E4B. Transformers saves those layers without their K/V projections
+    and K norm.
+    """
     text_config = {
         "model_type": "gemma4_text",
         "hidden_size": 256,
@@ -1160,6 +1165,12 @@ def _vl_toy_config(enable_moe_block: bool) -> dict:
     }
     if enable_moe_block:
         text_config.update(moe_intermediate_size=64, num_experts=4, top_k_experts=2)
+    if shared_kv:
+        text_config.update(
+            num_hidden_layers=4,
+            layer_types=["sliding_attention", "full_attention"] * 2,
+            num_kv_shared_layers=2,
+        )
     return {
         "dtype": "bfloat16",
         "bos_token_id": 2,
@@ -1205,14 +1216,18 @@ class TestGemma4VLWeightRoundTrip:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
-    @pytest.mark.parametrize("enable_moe_block", [True, False], ids=["moe", "dense"])
-    def test_hf_weights_round_trip_exactly(self, tmp_path_dist_ckpt, enable_moe_block):
+    @pytest.mark.parametrize(
+        ("enable_moe_block", "shared_kv"),
+        [(True, False), (False, False), (False, True)],
+        ids=["moe", "dense", "dense-shared-kv"],
+    )
+    def test_hf_weights_round_trip_exactly(self, tmp_path_dist_ckpt, enable_moe_block, shared_kv):
         from transformers import Gemma4Config, Gemma4ForConditionalGeneration
 
         from megatron.bridge.models import AutoBridge
         from tests.unit_tests.dist_checkpointing import TempNamedDir
 
-        config = Gemma4Config(**_vl_toy_config(enable_moe_block))
+        config = Gemma4Config(**_vl_toy_config(enable_moe_block, shared_kv=shared_kv))
         # The toy vision tower may not declare FlashAttention support.
         for sub_config in (config, config.text_config, config.vision_config):
             sub_config._attn_implementation = "eager"
@@ -1221,7 +1236,7 @@ class TestGemma4VLWeightRoundTrip:
 
         # Transformers saves only on rank 0 once torch.distributed is initialized, so every rank
         # reads the checkpoint from one shared directory.
-        variant = "moe" if enable_moe_block else "dense"
+        variant = "moe" if enable_moe_block else "dense-shared-kv" if shared_kv else "dense"
         with TempNamedDir(tmp_path_dist_ckpt / f"gemma4_vl_{variant}_round_trip") as hf_path:
             if torch.distributed.get_rank() == 0:
                 hf_model.save_pretrained(hf_path)
@@ -1234,6 +1249,8 @@ class TestGemma4VLWeightRoundTrip:
                 for name, tensor in bridge.export_hf_weights(models, cpu=True, show_progress=False)
             }
 
+        if shared_kv:
+            assert "model.language_model.layers.2.self_attn.k_norm.weight" not in expected
         expected_config_class = (
             Gemma4VLModelConfig if enable_moe_block else Gemma4DenseVLModelConfig
         )
