@@ -2552,7 +2552,7 @@ def compute_logprobs_batch(
 
 def prepare_data_for_update(
     model: list[LanguageModule],
-    ref_state_dict: Dict[str, Any],
+    ref_state_dict: Dict[str, Any] | None,
     rollouts: GroupedRollouts,
     tokenizer: MegatronTokenizer,
     sequence_packing: bool,
@@ -2561,9 +2561,12 @@ def prepare_data_for_update(
 ) -> tuple[RerunDataIterator, RolloutStats, dict]:
     """Extract data for the update from raw rollouts.
 
+    Under rl_skip_trainer_logprobs the batches carry no log-probs and the statistics that compare
+    them with the inference log-probs stay None.
+
     Args:
         model: Current policy as the zero-eth element.
-        ref_state_dict: Reference policy state dict.
+        ref_state_dict: Reference policy state dict; None under rl_skip_trainer_logprobs.
         rollouts: Rollouts to extract the data from.
         tokenizer: Tokenizer to pad/tokenize data.
         sequence_packing: Use sequence packing if True.
@@ -2713,6 +2716,43 @@ def prepare_data_for_update(
                 )
                 logprobs_batch_size = cfg.train.micro_batch_size
 
+        def create_loader(*logprob_columns):
+            """Reconfigure the microbatch calculator and build the loader over the batch."""
+            with nvtx_range("rl/create-dataloader", time=True):
+                if sequence_packing:
+                    # @vitalyk: This function also reconfigures the data loader to count the
+                    # global_batch_size in the bins frame of reference.
+                    # I think it will be a better design if we split the data loader creating and logic
+                    # that reconfigures the microbatch calculator.
+
+                    update_microbatch_calculator(
+                        samples_ratio_per_step=samples_ratio_per_step,
+                        num_bins_this_rank = len(packing_context.packed_trajs),
+                        bin_seq_indices = packing_context.packing_info.bin_seq_indices,
+                        global_batch_size=cfg.train.global_batch_size,
+                        micro_batch_size=cfg.train.micro_batch_size,
+                        decrease_batch_size_if_needed=cfg.train.decrease_batch_size_if_needed,
+                   )
+                    return get_microbatch_dataloader(len(packing_context.packed_trajs), cfg.train.micro_batch_size)
+                # Because of multiturn, our batch sizes for non-sequence packed trajectories are not fixed anymore.
+                # As in sequence packing above, we need to reconfigure it too.
+                runtime_state.packing_context = None
+
+                reconfigure_num_microbatches_calculator(
+                    rank=torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
+                    global_batch_size=math.ceil(samples_ratio_per_step*total_rows),
+                    micro_batch_size=cfg.train.micro_batch_size,
+                    decrease_batch_size_if_needed=cfg.train.decrease_batch_size_if_needed,
+                    data_parallel_size=mpu.get_data_parallel_world_size(),
+                )
+                data = TensorDataset(
+                    compute_trajs, advantages, original_loss_mask, original_position_ids, *logprob_columns
+                )
+                return DataLoader(data, batch_size=cfg.train.micro_batch_size)
+
+        if cfg.rl.rl_skip_trainer_logprobs:
+            # No passes: the batch carries no log-probs.
+            return RerunDataIterator(itertools.cycle(create_loader())), group_stats, example_groups
 
         with torch.no_grad(), nvtx_range("rl/compute-logprobs", time=True):
             # Before we can update the model, we need to get the logprobs for the \pi_{old} model.
@@ -2808,21 +2848,7 @@ def prepare_data_for_update(
 
                     # Store packed inference logprobs in packing context
                     packing_context.packed_inference_logprobs = packed_inference_logprobs.cuda()
-            with nvtx_range("rl/create-dataloader", time=True):
-                # @vitalyk: This function also reconfigures the data loader to count the
-                # global_batch_size in the bins frame of reference.
-                # I think it will be a better design if we split the data loader creating and logic
-                # that reconfigures the microbatch calculator.
-
-                update_microbatch_calculator(
-                    samples_ratio_per_step=samples_ratio_per_step,
-                    num_bins_this_rank = len(packing_context.packed_trajs),
-                    bin_seq_indices = packing_context.packing_info.bin_seq_indices,
-                    global_batch_size=cfg.train.global_batch_size,
-                    micro_batch_size=cfg.train.micro_batch_size,
-                    decrease_batch_size_if_needed=cfg.train.decrease_batch_size_if_needed,
-               )
-                loader = get_microbatch_dataloader(len(packing_context.packed_trajs), cfg.train.micro_batch_size)
+            loader = create_loader()
         else:
             with nvtx_range("rl/align-inference-logprobs", time=True):
                 if inference_logprobs is not None:
@@ -2837,33 +2863,9 @@ def prepare_data_for_update(
                     # Nullify logprobs if not used in IS correction,
                     if not cfg.rl.rl_inference_logprobs_is_correction:
                         inference_logprobs = None
-            with nvtx_range("rl/create-dataloader", time=True):
-                # Because of multiturn, our batch sizes for non-sequence packed trajectories are not fixed anymore.
-                # As in sequence packing above, we need to reconfigure it too.
-                runtime_state.packing_context = None
-
-                reconfigure_num_microbatches_calculator(
-                    rank=torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
-                    global_batch_size=math.ceil(samples_ratio_per_step*total_rows),
-                    micro_batch_size=cfg.train.micro_batch_size,
-                    decrease_batch_size_if_needed=cfg.train.decrease_batch_size_if_needed,
-                    data_parallel_size=mpu.get_data_parallel_world_size(),
-                )
-
-                dataset_tensors = [
-                    compute_trajs,
-                    advantages,
-                    old_logprobs,
-                    original_loss_mask,
-                    original_position_ids,
-                    ref_logprobs,
-                ]
-                if is_correction and inference_logprobs is not None:
-                    dataset_tensors.append(inference_logprobs)
-                else:
-                    dataset_tensors.append(torch.zeros_like(old_logprobs))
-                data = TensorDataset(*dataset_tensors)
-                loader = DataLoader(data, batch_size=cfg.train.micro_batch_size)
+            if not is_correction or inference_logprobs is None:
+                inference_logprobs = torch.zeros_like(old_logprobs)
+            loader = create_loader(old_logprobs, ref_logprobs, inference_logprobs)
 
     return RerunDataIterator(itertools.cycle(loader)), group_stats, example_groups
 
@@ -2873,7 +2875,7 @@ def get_grpo_data_iterator(
     inference_model: LanguageModule | None,
     optimizer: MegatronOptimizer,
     iteration: int,
-    ref_state_dict: Dict[str, torch.Tensor],
+    ref_state_dict: Dict[str, torch.Tensor] | None,
     grpo_iterations: int,
     grpo_prompts_per_step: int,
     grpo_group_size: int,
@@ -2893,7 +2895,7 @@ def get_grpo_data_iterator(
         model: The language model
         optimizer: The Megatron optimizer
         iteration: Current training iteration
-        ref_state_dict: Reference model state dict for GRPO
+        ref_state_dict: Reference model state dict for GRPO; None under rl_skip_trainer_logprobs.
         grpo_iterations: How many steps we reuse the sampled data for.
         grpo_prompts_per_step: How many prompts we sample per data collection.
         grpo_group_size: How many samples we do per prompt.

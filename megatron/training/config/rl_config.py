@@ -20,8 +20,15 @@ class RLConfig:
     """Use the RL training step."""
 
     rl_rollout_only: bool = False
-    """Iterate the RL loop collecting rollouts without optimizer updates.
-    The optimizer stays resident unless --no-load-optim is also set, which skips optimizer build."""
+    """Iterate the RL loop collecting rollouts without optimizer updates. The optimizer and the
+    trainer's log-prob passes stay unless rl_skip_optimizer or rl_skip_trainer_logprobs is set."""
+
+    rl_skip_optimizer: bool = False
+    """Do not build the optimizer or wrap the model in DDP. Requires rl_rollout_only."""
+
+    rl_skip_trainer_logprobs: bool = False
+    """Do not run the trainer's old-policy and reference log-prob passes over each collected
+    batch, and keep no reference copy of the weights. Requires rl_rollout_only."""
 
     rl_prompts_per_eval: int = 32
     """Number of prompts to evaluate for each RL task. This evaluation can be very expensive when
@@ -340,11 +347,28 @@ class RLConfig:
                 "--skip-train only evaluates: drop --train-iters/--train-samples; "
                 "--rl-rollout-only collects rollouts without updates."
             )
-        if self.rl_offload_optimizer_during_inference and (
-            skip_train or (self.rl_rollout_only and not load_optim)
-        ):
+        # Only a loop without updates can do without the optimizer or the trainer's log-probs.
+        if self.rl_skip_optimizer and not self.rl_rollout_only:
             raise ValueError(
-                "--skip-train and --rl-rollout-only --no-load-optim build no optimizer; "
+                "--rl-skip-optimizer requires --rl-rollout-only: a run that takes optimizer "
+                "updates needs the optimizer."
+            )
+        if self.rl_skip_trainer_logprobs and not self.rl_rollout_only:
+            raise ValueError(
+                "--rl-skip-trainer-logprobs requires --rl-rollout-only: a GRPO update needs the "
+                "trainer's old-policy and reference log-probs."
+            )
+        if self.rl_rollout_only and not (load_optim or self.rl_skip_optimizer):
+            # This spelling used to leave the optimizer out; building one instead would change a
+            # launch's meaning silently.
+            raise ValueError(
+                "--rl-rollout-only --no-load-optim: add --rl-skip-optimizer to build no optimizer; "
+                "to keep one, drop --no-load-optim (--finetune starts it without the checkpoint's "
+                "state). --moe-use-upcycling enables --no-load-optim."
+            )
+        if self.rl_offload_optimizer_during_inference and (skip_train or self.rl_skip_optimizer):
+            raise ValueError(
+                "--skip-train and --rl-skip-optimizer build no optimizer; "
                 "--rl-offload-optimizer-during-inference has nothing to offload."
             )
 
