@@ -43,6 +43,7 @@ from megatron.core.tensor_parallel.inference_layers import (
     inference_all_gather_from_tensor_model_parallel_region,
     is_inference_column_parallel_linear,
 )
+from megatron.core.transformer.loop.recompute_plan import replay_mtp_depth
 from megatron.core.transformer.attention_residual import AttentionResidual
 from megatron.core.transformer.enums import AttnMaskType, LayerType
 from megatron.core.transformer.experimental_attention_variant.dsa_masking import (
@@ -1289,11 +1290,9 @@ def _process_mtp_e2e_tv_loss(
     original_num_tokens = original_loss_mask.sum() if config.calculate_per_token_loss else None
     chain_valid = torch.ones_like(loss_mask, dtype=torch.bool)
     tv_distances = []
-    recompute_draft = is_training and torch.is_grad_enabled() and getattr(
-        config, "mtp_recompute_tv_heads", False
-    )
+    can_recompute = is_training and torch.is_grad_enabled()
     teacher = None
-    if recompute_draft and getattr(config, "mtp_offload_tv_teacher", False):
+    if can_recompute and getattr(config, "mtp_offload_tv_teacher", False):
         if not use_prepared_roll_rows:
             raise ValueError("mtp_offload_tv_teacher requires addressed MTP target rows")
         teacher = _OffloadedTVTeacher(tv_roll_context.address("target_logits", 1).source)
@@ -1338,8 +1337,8 @@ def _process_mtp_e2e_tv_loss(
             target_halo_logits=halo,
         )
 
-    def compare(draft_hidden, target, *args):
-        if recompute_draft:
+    def compare(recompute, draft_hidden, target, *args):
+        if recompute:
             return torch_checkpoint(
                 draft_distance,
                 draft_hidden,
@@ -1350,11 +1349,11 @@ def _process_mtp_e2e_tv_loss(
             )
         return draft_distance(draft_hidden, target, *args)
 
-    def compare_depth(draft_hidden, target, row_indices, valid_rows, halo):
+    def compare_depth(recompute, draft_hidden, target, row_indices, valid_rows, halo):
         chunk_size = getattr(config, "mtp_tv_head_chunk_size", 0)
         local_length = draft_hidden.size(0)
         if not chunk_size or chunk_size >= local_length:
-            return compare(draft_hidden, target, row_indices, valid_rows, halo)
+            return compare(recompute, draft_hidden, target, row_indices, valid_rows, halo)
         # The full teacher projection already assembled all sequence-parallel
         # shards. Apply the same rank ordering to addresses and scalar distances.
         shards = target.size(0) // local_length
@@ -1363,7 +1362,7 @@ def _process_mtp_e2e_tv_loss(
             hidden_chunk = draft_hidden[start : start + chunk_size]
             width = hidden_chunk.size(0)
             distance = compare(
-                hidden_chunk,
+                recompute, hidden_chunk,
                 target,
                 row_indices,
                 valid_rows,
@@ -1433,7 +1432,8 @@ def _process_mtp_e2e_tv_loss(
                 None,
                 None,
             )
-        tv_distances.append(compare_depth(*args))
+        replay = can_recompute and replay_mtp_depth(config, mtp_layer_number, tv=True)
+        tv_distances.append(compare_depth(replay, *args))
 
     if teacher is not None:
         # All original draft forwards have consumed the same GPU tensor. The
@@ -3086,7 +3086,7 @@ class MultiTokenPredictionLayer(MegatronModule):
         # layer. An ordinary hybrid MTP delegates full recompute to its nested HybridStack.
         # A sharing /DE depth checkpoints the enclosing depth to export source KV to consumers.
         use_outer_recompute = (
-            self.config.recompute_granularity == 'full'
+            replay_mtp_depth(self.config, roll_depth)
             and self.training
             and (not self.is_hybrid_mtp or self.config.mtp_repeated_layer_shared_components)
         )

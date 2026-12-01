@@ -281,6 +281,9 @@ class LoopHybridStack(HybridStack):
             layer_config_list=layer_config_list,
             boundary_layout=boundary_layout,
         )
+        from megatron.core.transformer.loop.recompute_plan import visit_spans
+
+        self._standard_recompute_spans = visit_spans(config)
         self._online_exit_records = []
         # Without Shortcut MoE (guarded) self.layers is indexed by the physical sublayer.
         assert self._execution_layer_indices == list(range(len(self.layers)))
@@ -588,8 +591,8 @@ class LoopHybridStack(HybridStack):
         tokens = sequence * hidden_states.shape[1]
         squared_lengths = tokens * sequence
         with loop_range(label):
-            self._record_range(
-                0,
+            self._record_standard_visit(
+                0, 0,
                 roles.core_start,
                 tokens,
                 squared_lengths,
@@ -638,8 +641,8 @@ class LoopHybridStack(HybridStack):
             state = self._huginn(embedding, ctx, label, depths)
         else:
             state = self._mor(embedding, ctx, label)
-        self._record_range(
-            roles.core_end,
+        self._record_standard_visit(
+            self.config.loop_iterations + 1, roles.core_end,
             len(self.layers),
             tokens,
             squared_lengths,
@@ -1143,12 +1146,40 @@ class LoopHybridStack(HybridStack):
                 ), f"sublayer {index} replayed a grouped CUDA graph inside the hybrid loop"
         return x
 
+    def _record_standard_visit(self, visit, start, end, *args, recompute, extra=0, **kwargs):
+        if self._standard_recompute_spans is None:
+            self._record_range(start, end, *args, recompute=recompute, extra=extra, **kwargs)
+            return
+        for first, last, replay in self._standard_recompute_spans[visit]:
+            self._record_range(first, last, *args, recompute=replay, **kwargs)
+        self._add_work(extra, backward=kwargs.get("backward", True),
+                       recompute=self.config.loop_recompute_ring_gates)
+
+    def _run_standard_visit(self, x, ctx, label, visit, cross_loop_pass=None):
+        """Re-enter the same visit and its original index holder on each selected replay."""
+        stride = (self.config.loop_recompute_block_stride or 2)
+        if _local_glm_full_recompute(self.config):
+            stride = _local_glm_visit_stride(self.config, visit)
+        with cross_loop_pass.activate() if cross_loop_pass is not None else nullcontext():
+            for first, last, replay in self._standard_recompute_spans[visit]:
+                if replay and torch.is_grad_enabled():
+                    x = self._checkpointed_blocks(
+                        x, None, first, last, ctx, label,
+                        cross_loop_pass=cross_loop_pass, block_stride=stride,
+                    )
+                else:
+                    x = self._run_range(x, first, last, ctx, label)
+        return x
+
     def _run_edge(self, x, start, end, ctx, label, *, retain_sublayers=0):
         """The prelude or the coda (sublayers ``[start, end)``): block checkpoints with
         ``loop_recompute_edges`` in grad mode (``_checkpointed_blocks``), else ``_run_range``.
         A retained suffix executes with its ordinary autograd graph until this item's backward.
         Inside the profiler / NVTX range ``label`` (``loop_range``)."""
         with loop_range(label):
+            if self._standard_recompute_spans is not None:
+                visit = 0 if label.endswith("/prelude") else self.config.loop_iterations + 1
+                return self._run_standard_visit(x, ctx, label, visit)
             full = _local_glm_full_recompute(self.config)
             checkpoint_edges = (
                 self.config.loop_recompute or self.config.loop_schedule == "rsbf"
@@ -1543,7 +1574,8 @@ class LoopHybridStack(HybridStack):
         sequence, batch = embedding.shape[:2]
         full = _local_glm_full_recompute(self.config)
         separate_gate = fixed_glm_standard(self.config) and (
-            full or getattr(self.config, "loop_recompute_ring_gates", False)
+            self._standard_recompute_spans is not None or full
+            or getattr(self.config, "loop_recompute_ring_gates", False)
         )
         online = getattr(self.config, "loop_exit_criterion", None) == "online"
         if online and (batch != 1 or depths is not None):
@@ -1591,8 +1623,8 @@ class LoopHybridStack(HybridStack):
                     break
                 continue
             pass_scope = CrossLoopPass(step, saved_attention) if reuse_attention else None
-            self._record_range(
-                core_start,
+            self._record_standard_visit(
+                step + 1, core_start,
                 core_end,
                 tokens,
                 tokens * sequence,
@@ -1656,7 +1688,13 @@ class LoopHybridStack(HybridStack):
             rounds = self.config.loop_iterations
             binned = forward_statistics_round(step + 1, rounds) if step < rounds else nullcontext()
             with context, binned:
-                if (
+                if self._standard_recompute_spans is not None:
+                    round_label = f"{label}/loop={step + 1}"
+                    with loop_range(round_label):
+                        updated = self._run_standard_visit(state, round_ctx, round_label, step + 1, pass_scope)
+                    if self._diagnostics_active():
+                        self._note_state_rms(f"loop state rms r{step + 1}", updated, round_ctx.padding_mask)
+                elif (
                     full or (self.config.loop_recompute and self.config.loop_recompute_block_stride)
                 ) and torch.is_grad_enabled():
                     # Block checkpoints: the round body cut into blocks of the stride.

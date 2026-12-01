@@ -283,6 +283,17 @@ class TransformerConfig(ModelParallelConfig):
     """Start the core on the last rank of the first sweep. The penultimate rank produces
     the trunk and draft hidden states, and the last rank computes their projections/loss."""
 
+    loop_standard_recompute_blocks: Optional[str] = None
+    """Fixed two-pass standard GLM checkpoint ranges. Slash-separated pre/core1/core2/coda
+    sections select one-based phase-local DSA/FFN blocks, e.g. '-/1-4/3,7/*'.
+    The independent gate flag controls both recurrent gates when this field is specified."""
+
+    mtp_recompute_block_depths: Optional[str] = None
+    """One-based complete repeated-MTP depths to checkpoint on fixed standard GLM."""
+
+    mtp_recompute_tv_depths: Optional[str] = None
+    """One-based draft depths whose vocabulary projection and TV distance are checkpointed."""
+
     loop_recompute_ring_gates: bool = False
     """Checkpoint each GLM loop residual gate independently of the local layers."""
 
@@ -3588,6 +3599,31 @@ class TransformerConfig(ModelParallelConfig):
             ]
             if rsbf_only:
                 raise ValueError(f"{', '.join(rsbf_only)} require loop_schedule='rsbf'")
+        if any(value is not None for value in (
+            self.loop_standard_recompute_blocks, self.mtp_recompute_block_depths,
+            self.mtp_recompute_tv_depths,
+        )):
+            from megatron.core.transformer.loop.recompute_plan import selected_depths, visit_spans
+
+            if not standard_glm or self.loop_iterations != 2:
+                raise ValueError("Explicit loop checkpoints require fixed standard two-pass GLM")
+            if self.loop_standard_recompute_blocks is not None:
+                if self.recompute_granularity == "selective":
+                    raise ValueError("Explicit loop block ranges cannot wrap selective recompute")
+                visit_spans(self)
+            for subset in (self.mtp_recompute_block_depths, self.mtp_recompute_tv_depths):
+                if subset is not None:
+                    if not self.mtp_num_layers or not self.mtp_repeated_layer_shared_components:
+                        raise ValueError("Explicit MTP checkpoints require shared repeated MTP")
+                    selected_depths(subset, self.mtp_num_layers)
+            if self.mtp_recompute_tv_depths is not None:
+                if self.mtp_loss_type != "e2e_tv":
+                    raise ValueError("Explicit TV depth checkpoints need e2e_tv")
+                if self.mtp_offload_tv_teacher and len(selected_depths(
+                    self.mtp_recompute_tv_depths, self.mtp_num_layers
+                )) != self.mtp_num_layers:
+                    raise ValueError("Offloading the shared TV teacher requires all draft heads checkpointed")
+
         if self.loop_recompute_ring_gates and not standard_glm and not (
             self.loop_schedule == "ring"
             and self.loop_ring_separate_edges

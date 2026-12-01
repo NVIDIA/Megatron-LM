@@ -294,6 +294,11 @@ def head_schedule_work(stack, tokens, squared_lengths, sequence):
             and getattr(config, "mtp_ce_loss_weight", 1.0) > 0
             and getattr(config, "mtp_kl_loss_weight", 0.0) == 0
         )
+    if head is not None and any(getattr(config, name, None) is not None for name in (
+        "loop_standard_recompute_blocks", "mtp_recompute_block_depths", "mtp_recompute_tv_depths",
+    )):
+        yield from _selected_glm_head_work(stack, tokens, squared_lengths, sequence, linear_ce)
+        return
     for index, (work, backward_factor) in enumerate(terms):
         # The first term is the LM projection. With MTP the final term is the
         # sum of all draft projections. LinearCE recreates each vocab split once.
@@ -301,6 +306,54 @@ def head_schedule_work(stack, tokens, squared_lengths, sequence):
             replay_drafts and head is not None and head[2] > 0 and index == len(terms) - 1
         )
         yield work, backward_factor, replay
+
+
+def _selected_glm_head_work(stack, tokens, squared_lengths, sequence, linear_ce):
+    """Charge the shared /DE draft source and its consumers at their actual depths."""
+    from megatron.core.transformer.loop.recompute_plan import replay_mtp_depth
+
+    config = stack.config
+    vocab, symbols, depths = stack._loop_head
+    logits = logits_forward_flops(tokens, config.hidden_size, vocab)
+    yield logits, 2, linear_ce
+    if not depths:
+        return
+    tv = config.mtp_loss_type == "e2e_tv"
+    if tv:
+        yield logits, 0, False
+    shared = set(config.mtp_repeated_layer_shared_components or ())
+    for depth in range(depths):
+        replay = replay_mtp_depth(config, depth)
+        work = mtp_depth_extra_forward_flops(tokens, config.hidden_size)
+        for symbol in symbols:
+            if symbol != Symbols.DS_ATTENTION:
+                work += sublayer_forward_flops(symbol, config, tokens, squared_lengths, sequence)
+                continue
+            attention, indexer = native_dsa_forward_work(
+                config, tokens, stack._ring_global_sequence(sequence),
+                project_kv=depth == 0 or "latent_kv" not in shared,
+                select=depth == 0 or "sparse_attention_index" not in shared,
+            )
+            yield attention, 2, replay
+            if indexer:
+                factor = 2 if config.dsa_indexer_loss_coeff else 0
+                if replay and config.dsa_indexer_reuse_checkpoint_topk:
+                    # Only the BF16 indexer projections needed for the KL are replayed.
+                    projection = 0
+                    if factor:
+                        dim, heads = config.dsa_indexer_head_dim, config.dsa_indexer_n_heads
+                        projection = 2 * tokens * (
+                            config.q_lora_rank * heads * dim + config.hidden_size * (dim + heads)
+                        )
+                    yield projection, factor, True
+                    yield indexer - projection, factor, False
+                else:
+                    yield indexer, factor, replay
+        yield work, 2, replay
+        draft_replay = replay_mtp_depth(config, depth, tv=True) if tv else (
+            linear_ce and config.mtp_ce_loss_weight > 0 and config.mtp_kl_loss_weight == 0
+        )
+        yield logits, 1 if config.mtp_detach_heads else 2, draft_replay
 
 
 def logits_forward_flops(tokens, hidden_size, vocab_size):
