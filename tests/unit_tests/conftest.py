@@ -50,24 +50,53 @@ def pytest_addoption(parser):
     )
 
 
+def _selected_by(nodeid, selection):
+    """Whether a selection entry names this item: its node id, or a function (all its
+    parametrizations), class, file or directory that contains it."""
+    name = nodeid.split("[", 1)[0]
+    if nodeid in selection or name in selection:
+        return True
+    parts = name.split("::")
+    if any("::".join(parts[:end]) in selection for end in range(1, len(parts))):
+        return True
+    path = Path(parts[0]).parent
+    while str(path) != ".":
+        if str(path) in selection:
+            return True
+        path = path.parent
+    return False
+
+
+def _deselect(config, items, keep):
+    kept = [item for position, item in enumerate(items) if keep(position, item)]
+    if len(kept) < len(items):
+        kept_ids = {id(item) for item in kept}
+        config.hook.pytest_deselected(items=[item for item in items if id(item) not in kept_ids])
+        items[:] = kept
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    """Keep this shard's share of the selected tests when run_ci_test.sh packs shards.
+    """Narrow the collected tests to run_ci_test.sh's selection and to this shard's share.
 
-    UNIT_TEST_SHARD="<index>/<count>" keeps every count-th selected test, starting at
-    index. It runs after marker and keyword deselection, and every rank of a shard
+    UNIT_TEST_SELECTION names a file of selection entries, one per line: node ids, or
+    the functions, classes, files or directories that contain them. Only the items they
+    name stay. run_ci_test.sh's one-GPU lane collects whole files and narrows them this way,
+    because a node id selected at a larger world size need not exist at one rank.
+
+    UNIT_TEST_SHARD="<index>/<count>" then keeps every count-th remaining test, starting at
+    index. Both run after marker and keyword deselection, and every rank of a shard
     collects the same items in the same order, so the shards split the selection
     without overlap and each test still runs on all ranks of its shard.
     """
+    selection_file = os.environ.get("UNIT_TEST_SELECTION")
+    if selection_file:
+        selection = set(Path(selection_file).read_text().split("\n")) - {""}
+        _deselect(config, items, lambda _, item: _selected_by(item.nodeid, selection))
     shard = os.environ.get("UNIT_TEST_SHARD")
-    if not shard:
-        return
-    index, count = (int(part) for part in shard.split("/"))
-    kept = [item for position, item in enumerate(items) if position % count == index]
-    dropped = [item for position, item in enumerate(items) if position % count != index]
-    if dropped:
-        config.hook.pytest_deselected(items=dropped)
-        items[:] = kept
+    if shard:
+        index, count = (int(part) for part in shard.split("/"))
+        _deselect(config, items, lambda position, _: position % count == index)
 
 
 def pytest_runtest_logreport(report):
