@@ -566,17 +566,30 @@ class HybridStack(MegatronModule):
         """
         Returns the recurrent mixer's conv and SSM state shapes per input sequence
         if this block contains Mamba or GDN layers (this may not be the case with PP > 1).
+        The inference cache sizes every layer from these shapes, so all layers must agree.
         """
-        for layer_config, layer in zip(self.layer_config_list, self.physical_layers(), strict=True):
+        shapes = first_layer_idx = None
+        for layer_idx, (layer_config, layer) in enumerate(
+            zip(self.layer_config_list, self.physical_layers(), strict=True)
+        ):
             if type(layer_config) is layer_utils.MambaLayerConfig:
-                return layer.mamba_state_shapes_per_request()
-            if type(layer_config) is layer_utils.GDNLayerConfig:
+                layer_shapes = layer.mamba_state_shapes_per_request()
+            elif type(layer_config) is layer_utils.GDNLayerConfig:
+                layer_shapes = None
                 if hasattr(layer, 'mamba_state_shapes_per_request'):
-                    state_shapes = layer.mamba_state_shapes_per_request()
-                    if state_shapes is not None:
-                        return state_shapes
-                return layer.self_attention.mamba_state_shapes_per_request()
-        return None
+                    layer_shapes = layer.mamba_state_shapes_per_request()
+                if layer_shapes is None:
+                    layer_shapes = layer.self_attention.mamba_state_shapes_per_request()
+            else:
+                continue
+            if shapes is None:
+                shapes, first_layer_idx = layer_shapes, layer_idx
+            elif layer_shapes != shapes:
+                raise ValueError(
+                    f"Recurrent layers must share one inference state shape; layer "
+                    f"{first_layer_idx} has {shapes} but layer {layer_idx} has {layer_shapes}"
+                )
+        return shapes
 
     def _compute_mhc_block_end_plan(self) -> Tuple[bool, ...]:
         """Compute deterministic per-layer mHC recompute block boundaries."""

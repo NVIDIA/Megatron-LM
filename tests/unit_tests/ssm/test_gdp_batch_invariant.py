@@ -509,6 +509,20 @@ def test_hybrid_dynamic_packed_prefill_and_graph(canonical_mixer):
             exact(torch.log_softmax(decoded.float(), -1), torch.log_softmax(reference.float(), -1))
 
 
+def test_dynamic_state_config_rejects_mixed_block_sizes(canonical_mixer):
+    """One allocator serves every recurrent layer, so their cache layouts must agree."""
+    from dataclasses import replace
+
+    from megatron.core.inference.config import MambaInferenceStateConfig
+
+    model = build_hybrid(canonical_mixer, "M*M")
+    second = model.decoder.layers[2].mixer
+    other = 48 - second.config.gdp_batch_invariant_block_size
+    second.config = replace(second.config, gdp_batch_invariant_block_size=other)
+    with pytest.raises(ValueError, match="must share one inference state shape"):
+        MambaInferenceStateConfig.from_model(model)
+
+
 @pytest.mark.parametrize(
     "tp_size, num_householder, block_size, layout",
     [(2, 1, 32, "dense"), (2, 3, 16, "packed"), (4, 3, 32, "padded")],
