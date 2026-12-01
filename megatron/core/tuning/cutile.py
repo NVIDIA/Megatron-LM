@@ -34,7 +34,8 @@ logger = logging.getLogger(__name__)
 
 HOOKS = ("select_hints", "record_hint")
 _unhookable_warned = False
-# Per hook, what this adapter displaced (a host's callback, or None), put back when the policy lets go.
+# Per hook, what this adapter displaced (a host's callback, or None), put back when the policy
+# lets go.
 _previous: dict = {name: None for name in HOOKS}
 
 
@@ -90,6 +91,7 @@ def config_data(config) -> dict:
 
 
 def config_signature(config) -> str:
+    """Stable text form of one candidate, for the choice log and the cross-rank comparison."""
     import json
 
     return json.dumps(config_data(config), sort_keys=True)
@@ -158,7 +160,9 @@ def record(kernel, cache_key, config):
 
 
 def apply(policy: AutotunePolicy, *, drop_cache: bool = False) -> bool:
-    """Take the hooks for an intercepting ``policy``, or give back what was displaced; ``True`` when held.
+    """Take the hooks for an intercepting ``policy``, or give back what was displaced.
+
+    Returns ``True`` when the policy holds the hooks.
 
     Ownership is tracked per hook: a host that replaces one of them while the policy holds
     both keeps that one, and the other is still restored. Taking a hook over drops the launch
