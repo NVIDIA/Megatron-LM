@@ -1158,8 +1158,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # Extract 'step', for non-Apex/TE support.
         if not HAVE_APEX_OR_TE:
             steps = list(set([s["step"].item() for s in inner_state_dict["state"].values()]))
-            assert len(steps) == 1
-            step = steps[0]
+            assert len(steps) <= 1, f"steps: {steps}"
+            step = steps[0] if steps else 0
         elif isinstance(self.optimizer, HybridDeviceOptimizer):
             step = None
             for optimizer in self.optimizer.sub_optimizers:

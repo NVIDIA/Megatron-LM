@@ -525,6 +525,18 @@ class TestDistributedOptimizer:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
+    def test_empty_native_optimizer_state_dict(self):
+        """Loading metadata can be built before the native optimizer is initialized."""
+        optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
+        optimizer.optimizer = torch.optim.AdamW([torch.nn.Parameter(torch.tensor(1.0))])
+        optimizer.grad_scaler = None
+        assert not optimizer.optimizer.state
+
+        with mock.patch('megatron.core.optimizer.distrib_optimizer.HAVE_APEX_OR_TE', False):
+            state_dict = optimizer.state_dict()
+
+        assert state_dict['optimizer']['param_groups'][0]['step'] == 0
+
     @pytest.mark.skipif(
         not is_torch_min_version("2.6a0"),
         reason="distributed optimizer torch_dist formats require PyTorch 2.6a0 or later",
