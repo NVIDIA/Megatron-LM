@@ -1527,6 +1527,13 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
 
         # Whether RoPE from rotary_pos_emb runs in this forward (flash decode uses cos/sin instead).
         rope_from_freqs = not self.config.flash_decode or inference_context is None
+        # Packed THD RoPE gets max_seqlen only if both are set. Shared by the YaRN fold and RoPE.
+        packed_thd = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
+        thd_rope_max_seqlen_known = (
+            packed_thd
+            and packed_seq_params.max_seqlen_q is not None
+            and packed_seq_params.max_seqlen_kv is not None
+        )
 
         # The softmax scale carries the YaRN factor squared, for RoPE on both q and k. For each
         # side that gets no RoPE in this call, take one factor back out of q.
@@ -1538,11 +1545,12 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 emb is not None and emb.shape[-1] != self.hidden_size_per_attention_head
                 for emb in rotary_pos_emb
             )
-            if yarn_partial_rope or inference_context is not None:
-                # Partial RoPE scales only the rotated dims, which the softmax scale can't express.
-                # Inference can cache keys after RoPE, and they must carry the factor as without
-                # RoPE fusion, whatever later steps or another worker do. So keep the factor in
-                # RoPE (unfused, as without RoPE fusion) and take the whole square back out of q.
+            # Keep the factor in RoPE (as without RoPE fusion) and take the square back out of q
+            # when RoPE covers part of the head, keys may be cached after RoPE (inference), or
+            # packed THD lacks max_seqlen (unfused RoPE then reads one frequency row per token;
+            # TE's fused THD kernel restarts each sequence at row 0).
+            yarn_thd_without_max_seqlen = packed_thd and not thd_rope_max_seqlen_known
+            if yarn_partial_rope or inference_context is not None or yarn_thd_without_max_seqlen:
                 rope_mscale = self._yarn_concentration_factor
                 yarn_q_rescale = self._yarn_concentration_factor**-2
             else:
@@ -1685,7 +1693,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         if rotary_pos_emb is not None and rope_from_freqs:
             q_pos_emb, k_pos_emb = rotary_pos_emb
 
-            if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
+            if packed_thd:
                 if packed_seq_params.cu_seqlens_q_padded is not None:
                     cu_seqlens_q = packed_seq_params.cu_seqlens_q_padded
                 else:
@@ -1694,11 +1702,9 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     cu_seqlens_kv = packed_seq_params.cu_seqlens_kv_padded
                 else:
                     cu_seqlens_kv = packed_seq_params.cu_seqlens_kv
-                rope_max_seqlen_q = packed_seq_params.max_seqlen_q
-                rope_max_seqlen_kv = packed_seq_params.max_seqlen_kv
                 rope_freqs_max_seqlen = (
-                    max(rope_max_seqlen_q, rope_max_seqlen_kv)
-                    if rope_max_seqlen_q is not None and rope_max_seqlen_kv is not None
+                    max(packed_seq_params.max_seqlen_q, packed_seq_params.max_seqlen_kv)
+                    if thd_rope_max_seqlen_known
                     else None
                 )
             else:

@@ -48,6 +48,7 @@ from megatron.core.transformer.multi_latent_attention import (
     MLASelfAttentionSubmodules,
 )
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
+from megatron.core.utils import is_te_min_version
 from tests.unit_tests.test_utilities import Utils, nan_filled_uninitialized_memory
 
 _ATTN_MODULE = 'megatron.core.transformer.attention'
@@ -729,6 +730,56 @@ class TestYarnRopeFusionSoftmaxScale(_GpuTestFixtureBase):
         ) as fused_rope:
             got = _run(fused, x, rotary_pos_emb=rotary_pos_emb)
         assert fused_rope.call_count == 0
+        _assert_matches(got, ref)
+
+    @pytest.mark.skipif(not is_te_min_version("2.11.0"), reason="FP32 THD attention needs TE 2.11")
+    @pytest.mark.parametrize(
+        ("freq_rows", "max_seqlen", "fused_calls", "fused_thd_calls"),
+        [
+            ("per_token", (None, None), 0, 0),
+            # TE fills an unset THD max_seqlen with the longest sequence rounded up to 64, so
+            # max_seqlen_q=64 keeps the two attention masks the same size.
+            ("per_token", (64, None), 0, 0),
+            ("per_token", (10, 10), 2, 0),
+            ("per_position", (10, 10), 0, 2),
+        ],
+    )
+    def test_packed_thd_matches_unfused(self, freq_rows, max_seqlen, fused_calls, fused_thd_calls):
+        """Two packed sequences, tokens 0-5 and 6-15, with random frequency rows: same outputs
+        and grads (fp32) as the unfused RoPE. With one row per token, the second sequence uses
+        rows 6-15. Without max_seqlen only the unfused RoPE does that, so the factor stays there."""
+        unfused = _make_yarn_self_attention(False)
+        fused = _make_yarn_self_attention(True)
+        fused.load_state_dict(unfused.state_dict())
+        cu_seqlens = torch.tensor([0, 6, 16], dtype=torch.int32, device="cuda")
+        packed_seq_params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_kv=cu_seqlens,
+            max_seqlen_q=max_seqlen[0],
+            max_seqlen_kv=max_seqlen[1],
+        )
+        num_tokens, head_dim = 16, unfused.config.kv_channels
+        x = torch.randn(num_tokens, 1, unfused.config.hidden_size, device="cuda")
+        num_rows = num_tokens if freq_rows == "per_token" else 10
+        freqs = torch.rand(num_rows, 1, 1, head_dim, device="cuda") * 8
+        kwargs = dict(rotary_pos_emb=freqs, packed_seq_params=packed_seq_params)
+
+        ref = _run(unfused, x, **kwargs)
+        with (
+            patch.object(
+                rope_utils,
+                "fused_apply_rotary_pos_emb",
+                wraps=rope_utils.fused_apply_rotary_pos_emb,
+            ) as fused_rope,
+            patch.object(
+                rope_utils,
+                "fused_apply_rotary_pos_emb_thd",
+                wraps=rope_utils.fused_apply_rotary_pos_emb_thd,
+            ) as fused_rope_thd,
+        ):
+            got = _run(fused, x, **kwargs)
+        assert (fused_rope.call_count, fused_rope_thd.call_count) == (fused_calls, fused_thd_calls)
         _assert_matches(got, ref)
 
     @pytest.mark.skipif(not HAVE_FUSED_QKV_ROPE, reason="needs TE's fused QKV RoPE")
