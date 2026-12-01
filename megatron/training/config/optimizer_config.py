@@ -95,33 +95,40 @@ def validate_lora_plus_warmup(
     """
     if not overrides or initial_lr == 0:
         return
-    named = [
+    selectors = [
         (selector, (selector.name,) if isinstance(selector.name, str) else selector.name, value)
         for selector, value in overrides.items()
-        if selector.name
     ]
     if require_adapter_selector and not any(
         pattern.endswith(("linear_in.weight", "linear_out.weight"))
-        for selector, patterns, _ in named
+        for selector, patterns, _ in selectors
         if not (selector.attr or selector.predicate or selector.with_name_predicate)
         for pattern in patterns
     ):
         return
-    bounds = []
-    for name in ("adapter.linear_in.weight", "adapter.linear_out.weight"):
-        matched = [
-            value
-            for _, patterns, value in named
-            if any(fnmatchcase(name, pattern) for pattern in patterns)
-        ]
+
+    def possible_bounds(name):
+        matched = []
+        optional = []
+        for selector, patterns, value in selectors:
+            if any(fnmatchcase(name, pattern) for pattern in patterns):
+                matched.append(value)
+            elif selector.attr or selector.predicate or selector.with_name_predicate:
+                # Core matches selector components with OR. A name miss leaves
+                # these contributions unknown until Core sees the actual parameter.
+                optional.append(value)
         policy = combine_param_group_overrides(matched)
-        bounds.append(
-            (
-                policy.get("max_lr", optimizer_config.lr),
-                policy.get("min_lr", optimizer_config.min_lr),
+        return [
+            {policy[key]} if key in policy else {default, *(v[key] for v in optional if key in v)}
+            for key, default in (
+                ("max_lr", optimizer_config.lr),
+                ("min_lr", optimizer_config.min_lr),
             )
-        )
-    if bounds[0] != bounds[1]:
+        ]
+
+    adapter_a = possible_bounds("adapter.linear_in.weight")
+    adapter_b = possible_bounds("adapter.linear_out.weight")
+    if any(a.isdisjoint(b) for a, b in zip(adapter_a, adapter_b)):
         raise ValueError("LoRA+ with unequal A/B LR bounds requires lr_warmup_init=0.")
 
 

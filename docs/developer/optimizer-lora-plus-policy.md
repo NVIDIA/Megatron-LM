@@ -24,8 +24,10 @@ the same checkpoint identity as other trainable base weights.
 
 MLM setup rejects unequal A/B bounds selected by exact, name-only standard adapter
 globs with a nonzero initial warmup LR. This includes hand-written mappings using
-those exact selectors. General globs and selectors combined with attributes or
-predicates require validation by their policy; they do not imply LoRA intent.
+those exact selectors. Overlapping name rules contribute their bounds. A predicate or attribute can also
+match an adapter whose name misses the same selector. Setup rejects a mismatch
+only when these possible contributions cannot equalize the bounds. Core checks
+conflicting overrides against the actual parameters during grouping.
 The check does not depend on rank-local adapter presence. The callable serializes through the existing recipe target mechanism. Its ratio
 can be changed through recipe CLI/YAML overrides. Bridge accepts this same
 callable through its mapping/callable interface.

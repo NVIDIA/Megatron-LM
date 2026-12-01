@@ -385,6 +385,26 @@ def test_warmup_does_not_infer_lora_from_general_selectors(mixed):
     validate_lora_plus_warmup({selector: {"max_lr": 0.016}}, OptimizerConfig(lr=0.001), 1e-5)
 
 
+@pytest.mark.parametrize("include_name", [False, True])
+def test_predicate_can_equalize_adapter_warmup_bounds(distributed_groups, include_name):
+    config = OptimizerConfig(lr=0.001, min_lr=0.0001)
+    adapter_b = "*.linear_out.weight"
+    matrix = ParamPredicate("matrix", lambda p: p.ndim == 2)
+    selector = (
+        ParamKey(name=adapter_b, predicate=matrix) if include_name else ParamKey(predicate=matrix)
+    )
+    bounds = {"min_lr": 0.0002, "max_lr": 0.002}
+    policy = {ParamKey(name=adapter_b): bounds, selector: bounds}
+    validate_lora_plus_warmup(policy, config, 1e-5)
+    model = torch.nn.Module()
+    model.adapter = torch.nn.Module()
+    model.adapter.linear_in = torch.nn.Linear(4, 4, bias=False)
+    model.adapter.linear_out = torch.nn.Linear(4, 4, bias=False)
+    groups = _get_param_groups([model], config, policy)
+    assert {id(p) for g in groups for p in g["params"]} == {id(p) for p in model.parameters()}
+    assert all((g["min_lr"], g["max_lr"]) == (bounds["min_lr"], bounds["max_lr"]) for g in groups)
+
+
 def test_lora_b_and_decoupled_embedding_share_a_safe_group(distributed_groups):
     config = OptimizerConfig(lr=0.001, min_lr=0.0, decoupled_lr=0.016)
     model = torch.nn.Module()
