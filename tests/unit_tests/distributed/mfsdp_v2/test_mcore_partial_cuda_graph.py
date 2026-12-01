@@ -254,6 +254,17 @@ def test_partial_cuda_graph_moe_matches_eager(
         try:
             for step, batch in enumerate(batches):
                 if graphs and (step == 3 or (recapture and step == 6)):
+                    if hybrid:
+                        with monkeypatch.context() as patch:
+                            patch.setattr(model.config, "cuda_graph_pair_hybrid_layers", True)
+                            paired = TECudaGraphHelper(
+                                [model], model.config, 16, 1, [optimizer], process_groups
+                            )
+                            with pytest.raises(
+                                ValueError, match="do not support Hybrid layer pairing"
+                            ):
+                                paired.create_cudagraphs()
+                        assert not cuda_graphs.is_graph_capturing()
                     helper = TECudaGraphHelper(
                         [model], model.config, 16, 1, [optimizer], process_groups
                     )
