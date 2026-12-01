@@ -1,7 +1,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Register the supported DeepSeek-V3, GPT-OSS, Llama, Nemotron and Qwen conversion families."""
+"""Register the supported Beam, DeepSeek-V3, GPT-OSS, Llama, Nemotron and Qwen conversion families."""
 
+from megatron.bridge.models.beam.beam_bridge import BeamBridge
 from megatron.bridge.models.conversion.auto_bridge import AutoBridge
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
