@@ -478,6 +478,7 @@ class MTPContextMixin:
                 padded_rows=padded,
                 padded_requests=padded,
                 block_table=mha.state_data["block_table"],
+                dummy_block=self.kv_block_allocator.dummy_block_idx,
             )
 
     def _mtp_setup_commit_graphed(
@@ -538,6 +539,7 @@ class MTPContextMixin:
                 padded_rows=padded_count * num_slots,
                 padded_requests=padded_count,
                 block_table=mha.state_data["block_table"],
+                dummy_block=self.kv_block_allocator.dummy_block_idx,
             )
 
     def _mtp_setup_prefill_step(
