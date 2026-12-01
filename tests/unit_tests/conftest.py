@@ -228,6 +228,14 @@ def cleanup():
         torch.distributed.destroy_process_group()
 
 
+@pytest.fixture(autouse=True)
+def destroy_released_process_groups():
+    """Destroy the NCCL groups the test released (Utils.destroy_nccl_process_groups) once it has
+    ended, when nothing it built can still use them."""
+    yield
+    Utils.destroy_released_process_groups()
+
+
 @pytest.fixture(scope="function", autouse=True)
 def set_env():
     if is_te_min_version("1.3"):
