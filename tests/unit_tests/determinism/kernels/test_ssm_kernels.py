@@ -1162,10 +1162,11 @@ def test_te_gated_delta_net_replays_fwd_bwd(packed):
     ).cuda()
 
     def fn(q, k, v, g, beta):
-        # the same call ``GatedDeltaNet.forward_pre_attn_and_core_attn`` makes
+        # the same call ``GatedDeltaNet.forward_pre_attn_and_core_attn`` makes; q/k are normalised
+        # outside so the recurrence stays finite (bytes_equal would accept matching NaNs)
         o, _ = module(
-            q,
-            k,
+            torch.nn.functional.normalize(q, dim=-1),
+            torch.nn.functional.normalize(k, dim=-1),
             v,
             g,
             beta,
@@ -1174,6 +1175,7 @@ def test_te_gated_delta_net_replays_fwd_bwd(packed):
             use_qk_l2norm_in_kernel=False,
             cu_seqlens=cu_seqlens,
         )
+        assert torch.isfinite(o).all(), "TE GDN output is not finite"
         return o
 
     with deterministic_algorithms(True):
