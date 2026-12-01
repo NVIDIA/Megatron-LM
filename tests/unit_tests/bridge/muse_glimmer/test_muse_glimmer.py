@@ -612,6 +612,39 @@ def test_checkpoint_schema_rejects_stateful_backend_norm_state(
         tiny_hybrid_model.sharded_state_dict()
 
 
+def test_strict_load_accepts_only_the_norm_extra_state_saving_omits(
+    tiny_hybrid_model: MuseGlimmerModel,
+) -> None:
+    model = tiny_hybrid_model
+    state = model.state_dict()
+    omitted = [
+        key for key in state if key.endswith(MuseGlimmerModel._EMPTY_NORM_EXTRA_STATE_SUFFIXES)
+    ]
+    assert {"decoder.final_norm._extra_state", "vision_tower.layers.0.norm1._extra_state"} <= set(
+        omitted
+    )
+    for key in omitted:
+        del state[key]
+
+    model.load_state_dict(state, strict=True)
+    wrapper = torch.nn.Module()
+    wrapper.module = model
+    wrapper.load_state_dict({f"module.{key}": value for key, value in state.items()}, strict=True)
+
+    without_weight = {
+        key: value for key, value in state.items() if key != "decoder.final_norm.weight"
+    }
+    with pytest.raises(RuntimeError, match=r"decoder\.final_norm\.weight"):
+        model.load_state_dict(without_weight, strict=True)
+
+    norm = model.decoder.layers[0].input_layernorm
+    with (
+        patch.object(norm, "get_extra_state", return_value=torch.ones(1)),
+        pytest.raises(RuntimeError, match=r"layers\.0\.input_layernorm\._extra_state"),
+    ):
+        model.load_state_dict(state, strict=True)
+
+
 def test_qkvg_mapping_executes_against_hybrid_qkv_module(
     tiny_hybrid_model: MuseGlimmerModel,
 ) -> None:

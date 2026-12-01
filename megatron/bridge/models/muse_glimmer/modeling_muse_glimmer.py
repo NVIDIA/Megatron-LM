@@ -524,6 +524,13 @@ class MuseGlimmerVisionAdapter(nn.Module):
         return F.gelu(self.fc2(F.gelu(self.fc1(hidden_states))))
 
 
+def _has_extra_state(extra_state: Any) -> bool:
+    """Return whether a module's extra state holds anything a checkpoint must keep."""
+    if isinstance(extra_state, Tensor):
+        return extra_state.numel() > 0
+    return extra_state is not None and bool(extra_state)
+
+
 class MuseGlimmerModel(HybridModel):
     """Native MCore Hybrid model with the Muse vision modules attached."""
 
@@ -594,6 +601,37 @@ class MuseGlimmerModel(HybridModel):
             freeze_vision_model=config.freeze_vision_model,
             freeze_vision_projection=config.freeze_vision_projection,
         )
+        self.register_load_state_dict_post_hook(self._accept_omitted_norm_extra_state)
+
+    @staticmethod
+    def _accept_omitted_norm_extra_state(module: nn.Module, incompatible_keys: Any) -> None:
+        """Let strict loading accept the empty norm extra states that saving omits.
+
+        ``sharded_state_dict`` leaves these norms' ``_extra_state`` out of checkpoints while it
+        is empty, so a missing key is accepted only under that same condition. Keys may carry
+        a wrapper's prefix.
+        """
+        suffixes = MuseGlimmerModel._EMPTY_NORM_EXTRA_STATE_SUFFIXES
+        missing = incompatible_keys.missing_keys
+        if not any(key.endswith(suffixes) for key in missing):
+            return
+        norms = {
+            f"{name}._extra_state": submodule
+            for name, submodule in module.named_modules()
+            if f"{name}._extra_state".endswith(suffixes)
+        }
+
+        def omitted_on_save(key: str) -> bool:
+            parts = key.split(".")
+            for start in range(len(parts)):
+                norm = norms.get(".".join(parts[start:]))
+                if norm is not None:
+                    return not _has_extra_state(norm.get_extra_state())
+            return False
+
+        missing[:] = [
+            key for key in missing if not (key.endswith(suffixes) and omitted_on_save(key))
+        ]
 
     def sharded_state_dict(
         self,
@@ -616,13 +654,7 @@ class MuseGlimmerModel(HybridModel):
                 sharded_state_dict[key].replica_id = replica_id
             elif key.endswith(self._EMPTY_NORM_EXTRA_STATE_SUFFIXES):
                 extra_state = sharded_state_dict.pop(key)
-                extra_state_data = getattr(extra_state, "data", None)
-                has_extra_state = (
-                    extra_state_data.numel() > 0
-                    if isinstance(extra_state_data, Tensor)
-                    else extra_state_data is not None and bool(extra_state_data)
-                )
-                if has_extra_state:
+                if _has_extra_state(getattr(extra_state, "data", None)):
                     raise ValueError(
                         f"Muse Transformer Engine norm extra state must be empty: {key}."
                     )
