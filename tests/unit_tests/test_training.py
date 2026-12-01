@@ -684,9 +684,8 @@ class TestStepBatchSizeScheduleIterationHorizon:
         )
         run_config.optimizer.lr = self.MAX_LR
         run_config.optimizer.min_lr = self.MIN_LR
+        monkeypatch.setattr(run_config, "get_batch_parallel_size", lambda: data_parallel_size)
         args = SimpleNamespace(
-            batch_parallel_size=data_parallel_size,
-            seq_length=None,
             lr_warmup_init=0.0,
             lr_decay_style="cosine",
             lr_wsd_decay_style="linear",
@@ -829,23 +828,35 @@ class TestStepBatchSizeScheduleIterationHorizon:
 
         assert horizons[1] == horizons[0]
 
-    @pytest.mark.parametrize(
-        "schedule,seq_length",
-        [("0:8 400:16", None), ("0:8 51200:16", 128)],
-        ids=["sample_thresholds", "token_thresholds"],
-    )
+    @pytest.mark.parametrize("sft", [False, True], ids=["sample_thresholds", "sft_tokens"])
     def test_finalize_resolves_horizons_before_calculator_exists(
-        self, monkeypatch, run_config, schedule, seq_length
+        self, monkeypatch, run_config, sft
     ):
         from megatron.core import num_microbatches_calculator as calculator
-        from megatron.training import global_vars
+        from megatron.training.config import DataConfig
+        from megatron.training.datasets.sft_dataset import MockSFTDataset, SFTDatasetConfig
 
+        schedule = "0:8 400:16"
+        if sft:
+            # finalize() sets the pack width to max_seq_length_per_sample (32), so the
+            # 12800-token threshold is 400 samples. The 16-token sequence_length would give 800.
+            schedule = "0:8 12800:16"
+            run_config.model.seq_length = 64
+            run_config.model.transformer.max_seq_length_per_sample = 32
+            run_config.data = DataConfig(
+                dataset=SFTDatasetConfig(
+                    random_seed=1234,
+                    sequence_length=16,
+                    reset_position_ids=False,
+                    reset_attention_mask=False,
+                    eod_mask_loss=False,
+                ),
+                dataset_type=MockSFTDataset,
+            )
         run_config.train.micro_batch_size = 1
         run_config.train.train_iters = self.TRAIN_ITERS
         run_config.train.step_batch_size_schedule = schedule
         run_config.scheduler.lr_warmup_iters = 10
-        args = SimpleNamespace(batch_parallel_size=1, seq_length=seq_length)
-        monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
         # initialize_megatron finalizes the config before the runtime services create the
         # global calculator.
         monkeypatch.setattr(calculator, "_GLOBAL_NUM_MICROBATCHES_CALCULATOR", None)
@@ -858,18 +869,14 @@ class TestStepBatchSizeScheduleIterationHorizon:
         assert run_config.scheduler.wd_incr_steps == 50 * 8 + 50 * 16
         assert calculator._GLOBAL_NUM_MICROBATCHES_CALCULATOR is None
 
-    def test_max_steps_horizon_uses_scheduled_batches(self, monkeypatch, run_config):
+    def test_max_steps_horizon_uses_scheduled_batches(self, run_config):
         # scheduler.max_steps sets the LR, WSD and weight decay horizon to 120 iterations.
         # Iterations 51 to 120 run at 16 samples under the schedule.
-        from megatron.training import global_vars
-
         run_config.train.micro_batch_size = 1
         run_config.train.train_iters = self.TRAIN_ITERS
         run_config.train.step_batch_size_schedule = "0:8 400:16"
         run_config.scheduler.max_steps = 120
         run_config.scheduler.lr_decay_style = "WSD"
-        args = SimpleNamespace(batch_parallel_size=1, seq_length=None)
-        monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
 
         run_config._resolve_scheduler_step_fields()
 

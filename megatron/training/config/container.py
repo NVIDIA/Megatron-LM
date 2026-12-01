@@ -59,6 +59,7 @@ from megatron.training.config.utils import (
 )
 from megatron.training.config.yaml_utils import safe_yaml_representers
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
+from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import (
     BertModelConfig,
     LLaVAModelConfig,
@@ -447,7 +448,7 @@ class PretrainConfigContainer(ConfigContainerBase):
                 # Each step advances the scheduler by the scheduled global batch size, so convert
                 # iteration counts into the samples the schedule consumes over those iterations.
                 # finalize() runs before the global calculator exists, so walk a private one.
-                calculator = _build_step_batch_size_calculator(self.train)
+                calculator = _build_step_batch_size_calculator(self)
                 self.scheduler.lr_decay_steps = _get_samples_for_iterations(
                     calculator, self.scheduler.lr_decay_iters
                 )
@@ -1123,7 +1124,6 @@ class PretrainConfigContainer(ConfigContainerBase):
                 iteration for iteration in skipped if iteration not in self.train.iterations_to_skip
             ]
         self.scheduler.finalize_scheduler_config(self.optimizer.weight_decay)
-        self._resolve_scheduler_step_fields()
         if dataset is not None:
             # Fields other sections own (CONTAINER_WRITTEN_FIELDS): the validation flags
             # from the validation config, the layout from the required model config.
@@ -1141,6 +1141,8 @@ class PretrainConfigContainer(ConfigContainerBase):
             dataset.dynamic_context_parallel = bool(
                 getattr(transformer, "dynamic_context_parallel", False)
             )
+        # After the dataset fields: a token-based batch size schedule reads the SFT pack width.
+        self._resolve_scheduler_step_fields()
         self.data.finalize()
         if self.rl.requires_grad_buffer_offload:
             self.ddp.grad_buffer_offload = True
@@ -1148,27 +1150,22 @@ class PretrainConfigContainer(ConfigContainerBase):
 
 
 def _build_step_batch_size_calculator(
-    train: TrainingConfig,
+    cfg: PretrainConfigContainer,
 ) -> StepBatchsizeNumMicroBatchesCalculator:
-    """Build a private calculator for ``train.step_batch_size_schedule``.
+    """Build a private calculator for ``cfg.train.step_batch_size_schedule``.
 
     ``finalize()`` runs before ``initialize_training_runtime_services`` creates the global
     calculator. This one takes the same inputs.
     """
-    from megatron.core.tensor_parallel.gtp_parallel_layout import get_batch_parallel_size
-
-    # Imported lazily: megatron.training imports megatron.training.config.
-    from megatron.training import get_args
-
-    args = get_args()
+    train = cfg.train
     return StepBatchsizeNumMicroBatchesCalculator(
         micro_batch_size=train.micro_batch_size,
-        data_parallel_size=get_batch_parallel_size(args),
+        data_parallel_size=cfg.get_batch_parallel_size(),
         decrease_batch_size_if_needed=train.decrease_batch_size_if_needed,
         # Rank 0 logs the schedule. The global calculator does that at startup.
         rank=-1,
         schedule=train.step_batch_size_schedule,
-        seq_length=args.seq_length,
+        seq_length=get_training_data_sequence_length(cfg),
     )
 
 
