@@ -644,7 +644,17 @@ class PretrainConfigContainer(ConfigContainerBase):
                 raise ValueError("FSDP requires CUDA_DEVICE_MAX_CONNECTIONS > 1 or unset.")
             if transformer is not None and transformer.moe_shortcut_connection:
                 raise ValueError("FSDP does not support MoE shortcut connections.")
-            if transformer is not None and transformer.moe_megakernel_backend == "mok":
+            mok_with_mfsdp_v2 = (
+                transformer is not None
+                and (transformer.moe_megakernel_backend_config or {}).get("mfsdp_v2_eager") is True
+                and self.ddp.use_megatron_fsdp
+                and self.ddp.megatron_fsdp_version == 2
+            )
+            if (
+                transformer is not None
+                and transformer.moe_megakernel_backend == "mok"
+                and not mok_with_mfsdp_v2
+            ):
                 raise ValueError("MOK has not been validated with FSDP.")
         if transformer is not None:
             if self.ddp.fp8_param_gather and not transformer.fp8:

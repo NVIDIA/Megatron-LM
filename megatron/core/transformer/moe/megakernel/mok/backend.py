@@ -12,6 +12,7 @@ import operator
 from dataclasses import dataclass
 from types import MethodType
 from typing import TYPE_CHECKING, Optional
+from weakref import ref
 
 import torch
 from torch import nn
@@ -30,7 +31,13 @@ from megatron.core.transformer.moe.megakernel.mok.weights import (
     _native_split_weight_view,
 )
 from megatron.core.transformer.moe.megakernel.parameter_bridge import (
+    dummy_weight_gradient as _dummy_weight_gradient,
+)
+from megatron.core.transformer.moe.megakernel.parameter_bridge import (
     dummy_weight_gradient_buffer as _dummy_weight_gradient_buffer,
+)
+from megatron.core.transformer.moe.megakernel.parameter_bridge import (
+    finish_weight_gradient as _finish_weight_gradient,
 )
 from megatron.core.transformer.moe.megakernel.parameter_bridge import (
     main_grad_buffer as _main_grad_buffer,
@@ -68,6 +75,9 @@ class _MainGradArguments:
 class MoKMegakernel(MegakernelBackend):
     """Execute MOK using trainable parameters owned by native MCore modules."""
 
+    # Whether MOK runs inside the routed experts' Megatron-FSDP v2 unit; set in __init__.
+    runs_in_routed_experts = False
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -89,7 +99,19 @@ class MoKMegakernel(MegakernelBackend):
                 "megatron/core/transformer/moe/README.md"
             ) from exc
 
-        if not config.gradient_accumulation_fusion:
+        mok_options = dict(config.moe_megakernel_backend_config or {})
+        # With Megatron-FSDP v2 the routed experts module owns and shards the routed weights.
+        # MOK then runs inside that module's call (see TEGroupedMLP.forward), reads the weights
+        # FSDP gathered for the current phase, and writes FP32 weight gradients to buffers the
+        # FSDP reduction consumes instead of fused-accumulation main_grad.
+        self.runs_in_routed_experts = mok_options.pop("mfsdp_v2_eager", False) is True
+        if self.runs_in_routed_experts:
+            if config.gradient_accumulation_fusion:
+                raise ValueError(
+                    "MOK with Megatron-FSDP v2 reduces FSDP-owned gradients and does not use "
+                    "fused TE wgrad accumulation; set gradient_accumulation_fusion=False"
+                )
+        elif not config.gradient_accumulation_fusion:
             raise ValueError("MOK currently requires gradient_accumulation_fusion=True")
         if config.moe_mlp_glu_interleave_size is not None:
             raise ValueError("MOK requires non-interleaved native MCore routed FC1 weights")
@@ -118,7 +140,7 @@ class MoKMegakernel(MegakernelBackend):
         )
         self.native_single_grouped_weights = bool(config.moe_single_grouped_weight)
         try:
-            self.mok_config = MoKConfig(**(config.moe_megakernel_backend_config or {}))
+            self.mok_config = MoKConfig(**mok_options)
         except TypeError as exc:
             raise ValueError(f"Invalid MOK option in moe_megakernel_backend_config: {exc}") from exc
 
@@ -137,7 +159,17 @@ class MoKMegakernel(MegakernelBackend):
                 "MOK routed weight layout does not match config.moe_single_grouped_weight"
             )
 
-        if self.native_single_grouped_weights:
+        if self.runs_in_routed_experts:
+            if self.native_single_grouped_weights:
+                raise ValueError("MOK with Megatron-FSDP v2 requires split routed weights")
+            # Megatron-FSDP swaps the routed experts' Parameter objects between their sharded
+            # and gathered forms, and a parameter has one owning FSDP unit, so keep no aliases.
+            self._routed_experts_ref = ref(routed_experts)
+            # A split MXFP8 weight view needs both planes when MOK builds it, in forward and
+            # again in backward after FSDP regathers the weights.
+            routed_experts.needs_all_weight_planes_in_forward = True
+            routed_experts.needs_all_weight_planes_in_backward = True
+        elif self.native_single_grouped_weights:
             # Register aliases of the same Parameter objects so DDP's MOK forward
             # pre-hook waits for their overlap-param-gather buckets. named_parameters
             # deduplicates them; no additional payload storage is allocated.
@@ -193,6 +225,20 @@ class MoKMegakernel(MegakernelBackend):
 
     def _routed_parameter_groups(self) -> tuple[tuple[nn.Parameter, ...], ...]:
         """Return the (FC1, FC2, FC1 + FC2) routed parameter aliases, resolved once."""
+        if self.runs_in_routed_experts:
+            # Resolved on every call: FSDP binds different Parameter objects per phase.
+            routed_experts = self._routed_experts_ref()
+            if routed_experts is None:
+                raise RuntimeError("MOK's routed experts module has been released")
+            fc1 = tuple(
+                routed_experts.linear_fc1.get_parameter(f"weight{index}")
+                for index in range(self.num_local_experts)
+            )
+            fc2 = tuple(
+                routed_experts.linear_fc2.get_parameter(f"weight{index}")
+                for index in range(self.num_local_experts)
+            )
+            return (fc1, fc2, fc1 + fc2)
         groups = self._routed_parameter_cache
         if groups is None:
             if self.native_single_grouped_weights:
@@ -237,14 +283,38 @@ class MoKMegakernel(MegakernelBackend):
         """
         return self._current_main_grad_arguments().mok_arguments
 
+    def weight_grad_buffer(self, param: nn.Parameter) -> torch.Tensor:
+        """Return the buffer MOK accumulates ``param``'s weight gradient into.
+
+        DDP exposes a persistent ``main_grad``. Megatron-FSDP v2 instead allocates one FP32
+        gradient per backward, which its reduction reads in place of the autograd gradient.
+        """
+        if not self.runs_in_routed_experts:
+            return _main_grad_buffer(param)
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+            get_containing_parameter_group,
+        )
+
+        group = get_containing_parameter_group(param)
+        if group is None:
+            raise RuntimeError("MOK with Megatron-FSDP v2 expected an FSDP-owned parameter")
+        return group.allocate_external_wgrad(param)
+
+    def finish_weight_gradient(self, param: nn.Parameter) -> torch.Tensor:
+        """Return the autograd placeholder after MOK has written ``param``'s gradient."""
+        if self.runs_in_routed_experts:
+            return _dummy_weight_gradient(param)
+        return _finish_weight_gradient(param)
+
     def _current_main_grad_arguments(self) -> _MainGradArguments:
         cached = self._main_grad_arguments_cache
-        if cached is not None and cached.is_current():
+        if not self.runs_in_routed_experts and cached is not None and cached.is_current():
             return cached
 
         routed = self.autograd_routed_parameters
         parameters = (self.shared_fc1_weight, self.shared_fc2_weight, *routed)
-        main_grads = tuple(_main_grad_buffer(param) for param in parameters)
+        # With FSDP each call allocates this backward's gradients; call it once per backward.
+        main_grads = tuple(self.weight_grad_buffer(param) for param in parameters)
         num_routed_fc1 = len(self.routed_fc1_parameters)
         fc1_main_grads = main_grads[2 : 2 + num_routed_fc1]
         fc2_main_grads = main_grads[2 + num_routed_fc1 :]
@@ -264,7 +334,8 @@ class MoKMegakernel(MegakernelBackend):
             arguments=arguments,
             mok_arguments=_gate_up_main_grad_arguments(*arguments, self.intermediate_size),
         )
-        self._main_grad_arguments_cache = cached
+        if not self.runs_in_routed_experts:
+            self._main_grad_arguments_cache = cached
         return cached
 
     def shared_fc1_gate_up(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -289,6 +360,8 @@ class MoKMegakernel(MegakernelBackend):
         gradient-sentinel buffer looked up once rather than on every backward.
         """
         parameters = self.autograd_routed_parameters
+        if self.runs_in_routed_experts:
+            return tuple(map(_dummy_weight_gradient, parameters))
         buffers = self._routed_dummy_gradient_buffers
         if buffers is None:
             buffers = tuple(_dummy_weight_gradient_buffer(param) for param in parameters)
@@ -386,6 +459,21 @@ class MoKMegakernel(MegakernelBackend):
         Scale conversion still needs to run after each optimizer update, in place
         so descriptors keep their addresses. It does not requantize the weights.
         """
+        if self.runs_in_routed_experts:
+            # FSDP gathers the routed weights into new storage for each forward and backward.
+            fc1_weight_view = self._routed_weight_view(
+                self.routed_fc1_parameters,
+                rows=2 * self.intermediate_size,
+                columns=self.hidden_size,
+                cached_view=None,
+            )
+            fc2_weight_view = self._routed_weight_view(
+                self.routed_fc2_parameters,
+                rows=self.hidden_size,
+                columns=self.intermediate_size,
+                cached_view=None,
+            )
+            return fc1_weight_view, fc2_weight_view
         if (
             getattr(self, "_weight_views_refreshed_outside_graph", False)
             and torch.cuda.is_current_stream_capturing()

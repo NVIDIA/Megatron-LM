@@ -828,9 +828,19 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
                 # Like dropless HybridEP, the megakernel gives padding tokens no routes and skips
                 # them.
-                return apply_module(self.megakernel_experts)(
-                    hidden_states, probs, routing_map, padding_mask
-                )
+                megakernel = apply_module(self.megakernel_experts)
+                if getattr(self.megakernel_experts, "runs_in_routed_experts", False):
+                    # Megatron-FSDP v2 shards the routed weights with the experts module, so
+                    # run the megakernel inside that module's call to get its unshard and
+                    # gradient-reduction hooks.
+                    output, _ = self.experts(
+                        hidden_states,
+                        probs,
+                        routing_map,
+                        megakernel=lambda h, p, r: megakernel(h, p, r, padding_mask),
+                    )
+                    return output
+                return megakernel(hidden_states, probs, routing_map, padding_mask)
 
             if self.moe_layer_recompute and self.training:
                 output = precision_aware_checkpoint(
