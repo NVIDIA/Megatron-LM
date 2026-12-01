@@ -176,6 +176,13 @@ class DynamicInferenceEngine(
     # Instances created without __init__ run in the default gc mode whatever the config default
     # is, so their suspend, resume, step and idle hooks leave Python GC unchanged.
     gc_mode: str = "default"
+    # How long the coordinator loop must see no work on any EP rank before it runs the full
+    # collection `defer_full` deferred. A client that sends its next batch as soon as the
+    # previous one returns leaves the engine idle for only a few milliseconds; a full collection
+    # started in that gap takes hundreds of milliseconds, and the next batch waits behind it.
+    GC_IDLE_GRACE_SECONDS: float = 1.0
+    # `time.monotonic()` of when the coordinator loop last ran out of work; None while it has any.
+    _gc_idle_since: Optional[float] = None
 
     @deprecate_args(
         *DEPRECATED_ARGS,
@@ -811,10 +818,24 @@ class DynamicInferenceEngine(
         if self.gc_mode == "defer_full":
             DeferredFullGC.set_active()
 
-    def _collect_gc_while_idle(self) -> None:
-        """Run the full collection `gc_mode` deferred, if one is due, while the engine is idle."""
-        if self.gc_mode == "defer_full":
-            DeferredFullGC.collect_if_due()
+    def _collect_gc_while_idle(self, wait_for_grace: bool = False) -> None:
+        """Run the full collection `gc_mode` deferred, if one is due, while the engine is idle.
+
+        Args:
+            wait_for_grace: Collect only once the engine has been idle for
+                `GC_IDLE_GRACE_SECONDS`. The coordinator loop passes True and calls this on every
+                idle poll, so that a collection does not start in the short gap between two
+                batches of a client that is still sending.
+        """
+        if self.gc_mode != "defer_full":
+            return
+        if wait_for_grace:
+            now = time.monotonic()
+            if self._gc_idle_since is None:
+                self._gc_idle_since = now
+            if now - self._gc_idle_since < self.GC_IDLE_GRACE_SECONDS:
+                return
+        DeferredFullGC.collect_if_due()
 
     def _exit_custom_gc_mode(self) -> None:
         """Restore CPython's automatic full collections and run the one `gc_mode` deferred."""

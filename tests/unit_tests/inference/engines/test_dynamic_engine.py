@@ -2544,6 +2544,40 @@ def test_gc_mode_defers_full_collections_until_idle_or_shutdown():
         DeferredFullGC.unset_active()
 
 
+def test_gc_mode_defer_full_waits_for_idle_grace_in_coordinator_loop():
+    """The coordinator loop's idle poll runs a due full collection only after the engine has
+    been idle for the grace period, and work arriving in between restarts the wait."""
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.gc_mode = "defer_full"
+    grace = engine.GC_IDLE_GRACE_SECONDS
+    thresholds = gc.get_threshold()
+    try:
+        engine._enter_custom_gc_mode()
+        with (
+            mock.patch.object(gc, "collect", return_value=0) as collect,
+            mock.patch.object(gc, "get_count", return_value=(0, 0, thresholds[2] + 1)),
+            mock.patch("megatron.core.inference.engines.dynamic.engine.time.monotonic") as now,
+        ):
+            # The first idle poll starts the wait; polls inside the grace period do not collect.
+            now.return_value = 100.0
+            engine._collect_gc_while_idle(wait_for_grace=True)
+            now.return_value = 100.0 + grace / 2
+            engine._collect_gc_while_idle(wait_for_grace=True)
+            collect.assert_not_called()
+
+            # Work arrived (the coordinator loop clears the idle start): the wait starts over.
+            engine._gc_idle_since = None
+            now.return_value = 100.0 + grace
+            engine._collect_gc_while_idle(wait_for_grace=True)
+            collect.assert_not_called()
+
+            now.return_value = 100.0 + 2 * grace
+            engine._collect_gc_while_idle(wait_for_grace=True)
+            collect.assert_called_once_with()
+    finally:
+        DeferredFullGC.unset_active()
+
+
 def test_add_request_defaults_sampling_params():
     """The public optional sampling argument constructs a fresh default before token handling."""
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)

@@ -780,6 +780,7 @@ class EngineLoopMixin:
                         self._state_events[EngineState.PAUSED].set()
                     elif global_work > 0:
                         # At least one EP peer has work: all must participate.
+                        self._gc_idle_since = None
                         if local_schedulable > 0:
                             await self.async_step()
                         else:
@@ -793,8 +794,10 @@ class EngineLoopMixin:
                             self.context.step_count += 1
                             self.context.prefix_cache_lru_clock += 1
                     else:
-                        # No work, but not all pausing means the engine has drained.
-                        self._collect_gc_while_idle()
+                        # No work, but not all pausing means the engine has drained. The next
+                        # batch may be milliseconds away, so the deferred collection waits until
+                        # the engine has stayed idle for a while.
+                        self._collect_gc_while_idle(wait_for_grace=True)
                         await asyncio.sleep(0.001 if local_pending_transfers > 0 else 0.02)
 
                 elif self.state == EngineState.PAUSED:
