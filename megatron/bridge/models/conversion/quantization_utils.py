@@ -158,15 +158,19 @@ def dequantize_fp8_e4m3fn_with_scale(
     name: str = "",
     block_size: int = FP8_BLOCK_SIZE,
     dtype: torch.dtype = torch.bfloat16,
+    block_scales: bool = False,
 ) -> torch.Tensor:
     """Dequantize FP8 E4M3 weights with a companion scale tensor.
 
     Supports three common HF checkpoint scale layouts:
     1-D per-row or row-block scales, 2-D per-row K tiles, and 2-D block scales.
+    A 2-D scale with one row per weight row is read as per-row K tiles. That is also the
+    shape of a one-row weight's block grid, so callers whose checkpoint declares square
+    ``block_size`` blocks set ``block_scales``, which reads every scale as that grid.
     """
     weight_f32 = weight.to(torch.float32)
     scale_f32 = scale.to(torch.float32)
-    if scale_f32.dim() == 1:
+    if scale_f32.dim() == 1 and not block_scales:
         if scale_f32.shape[0] == weight_f32.shape[0]:
             scale_exp = scale_f32.unsqueeze(1)
         else:
@@ -175,10 +179,22 @@ def dequantize_fp8_e4m3fn_with_scale(
     elif scale_f32.dim() != 2:
         label = f" for {name!r}" if name else ""
         raise RuntimeError(f"Unsupported FP8 scale rank{label}: scale={tuple(scale.shape)}")
-    elif scale_f32.shape[0] == weight_f32.shape[0]:
+    elif scale_f32.shape[0] == weight_f32.shape[0] and not block_scales:
         tile_k = weight_f32.shape[1] // scale_f32.shape[1]
         scale_exp = scale_f32.repeat_interleave(tile_k, dim=1)[:, : weight_f32.shape[1]]
     else:
+        if block_scales:
+            rows, cols = weight_f32.shape
+            expected_shape = (
+                (rows + block_size - 1) // block_size,
+                (cols + block_size - 1) // block_size,
+            )
+            if tuple(scale_f32.shape) != expected_shape:
+                label = f" for {name!r}" if name else ""
+                raise RuntimeError(
+                    f"Unsupported FP8 block scale geometry{label}: weight={tuple(weight.shape)} "
+                    f"scale={tuple(scale.shape)} expected={expected_shape}"
+                )
         scale_exp = scale_f32.repeat_interleave(block_size, dim=0)[: weight_f32.shape[0]]
         scale_exp = scale_exp.repeat_interleave(block_size, dim=1)[:, : weight_f32.shape[1]]
     if scale_exp.shape != weight_f32.shape:
@@ -286,20 +302,25 @@ def quantize_fp8_e4m3fn_like_scale(
     *,
     name: str = "",
     block_size: int = FP8_BLOCK_SIZE,
+    block_scales: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a 2-D weight to FP8 E4M3 using ``source_scale`` geometry and dtype."""
+    """Quantize a 2-D weight to FP8 E4M3 using ``source_scale`` geometry and dtype.
+
+    ``block_scales`` declares square ``block_size`` blocks, as in
+    :func:`dequantize_fp8_e4m3fn_with_scale`.
+    """
     if weight.ndim != 2:
         label = f" for {name!r}" if name else ""
         raise RuntimeError(f"FP8 quantized export expects a 2-D weight{label}, got {weight.ndim}D")
 
-    if source_scale.ndim == 1:
+    if source_scale.ndim == 1 and not block_scales:
         return _quantize_fp8_1d_scale(weight, source_scale, name=name, block_size=block_size)
 
     if source_scale.ndim != 2:
         label = f" for {name!r}" if name else ""
         raise RuntimeError(f"Unsupported FP8 scale rank{label}: scale={tuple(source_scale.shape)}")
 
-    if source_scale.shape[0] == weight.shape[0]:
+    if source_scale.shape[0] == weight.shape[0] and not block_scales:
         return _quantize_fp8_per_row_tiles(weight, source_scale, name=name)
 
     return _quantize_fp8_2d_blocks(weight, source_scale, name=name, block_size=block_size)
@@ -492,11 +513,18 @@ def maybe_dequantize_hf_quantized_weight(
     hf_state_dict: Mapping[str, torch.Tensor],
     *,
     dtype: torch.dtype = torch.bfloat16,
+    fp8_block_scales: bool = False,
 ) -> torch.Tensor | dict[str, torch.Tensor]:
-    """Load and dequantize HF ``*.weight`` tensors that carry sibling ``*.scale`` tensors."""
+    """Load and dequantize HF ``*.weight`` tensors that carry sibling ``*.scale`` tensors.
+
+    ``fp8_block_scales`` declares that FP8 ``*.scale`` tensors hold square blocks; see
+    :func:`dequantize_fp8_e4m3fn_with_scale`.
+    """
     if isinstance(hf_param, dict):
         return {
-            k: maybe_dequantize_hf_quantized_weight(v, hf_state_dict, dtype=dtype)
+            k: maybe_dequantize_hf_quantized_weight(
+                v, hf_state_dict, dtype=dtype, fp8_block_scales=fp8_block_scales
+            )
             for k, v in hf_param.items()
         }
 
@@ -519,7 +547,7 @@ def maybe_dequantize_hf_quantized_weight(
         return weight.to(dtype)
 
     return dequantize_fp8_e4m3fn_with_scale(
-        weight, hf_state_dict[scale_key], name=hf_param, dtype=dtype
+        weight, hf_state_dict[scale_key], name=hf_param, dtype=dtype, block_scales=fp8_block_scales
     )
 
 
@@ -528,11 +556,13 @@ def requantize_hf_weight_scale_pairs(
     hf_state_dict: Mapping[str, torch.Tensor],
     *,
     use_mxfp4: Callable[[str, torch.Tensor, torch.Tensor], bool] | None = None,
+    fp8_block_scales: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Recreate quantized HF ``*.weight``/``*.scale`` pairs using source scale layout.
 
     ``use_mxfp4`` lets model bridges opt specific parameters into packed MXFP4
-    output. Other scaled weights are emitted as FP8 E4M3.
+    output. Other scaled weights are emitted as FP8 E4M3, over square blocks when
+    ``fp8_block_scales`` is set (see :func:`dequantize_fp8_e4m3fn_with_scale`).
     """
     result: dict[str, torch.Tensor] = {}
     for hf_param, weight in converted_weights_dict.items():
@@ -553,7 +583,9 @@ def requantize_hf_weight_scale_pairs(
         if use_mxfp4 is not None and use_mxfp4(hf_param, weight, source_scale):
             q_weight, q_scale = quantize_mxfp4_e2m1_like_scale(weight, source_scale, name=hf_param)
         else:
-            q_weight, q_scale = quantize_fp8_e4m3fn_like_scale(weight, source_scale, name=hf_param)
+            q_weight, q_scale = quantize_fp8_e4m3fn_like_scale(
+                weight, source_scale, name=hf_param, block_scales=fp8_block_scales
+            )
 
         result[hf_param] = q_weight
         result[scale_key] = q_scale

@@ -239,6 +239,60 @@ def test_dequantize_fp8_e4m3fn_with_scale_rejects_unsupported_geometry():
         dequantize_fp8_e4m3fn_with_scale(fp8_weight, torch.ones(2, 2))
 
 
+def _one_row_block_weight():
+    """A 1x192 weight with 128x128 block scales [[2**-4, 2**-2]], a partial final block."""
+    weight = torch.full((1, 192), 7.0)
+    weight[:, 96:128] = 28.0
+    weight[:, 128:] = 112.0
+    return weight
+
+
+def test_fp8_e4m3fn_scale_helpers_read_declared_blocks_for_a_one_row_weight():
+    # A one-row weight's 128x128 block grid has the same shape as per-row K tiles.
+    weight = _one_row_block_weight()
+    codes, scale = _quantize_fp8_blocks(weight, (128, 128))
+    assert torch.equal(scale, torch.tensor([[2.0**-4, 2.0**-2]]))
+
+    decoded = dequantize_fp8_e4m3fn_with_scale(codes, scale, dtype=torch.float32, block_scales=True)
+    q_weight, q_scale = quantize_fp8_e4m3fn_like_scale(weight, torch.ones(1, 2), block_scales=True)
+
+    torch.testing.assert_close(decoded, weight, rtol=0, atol=0)
+    torch.testing.assert_close(q_scale, scale, rtol=0, atol=0)
+    torch.testing.assert_close(
+        _dequantize_fp8_blocks_reference(q_weight, q_scale, (128, 128)), weight, rtol=0, atol=0
+    )
+
+    # Undeclared, the grid is read as two 96-column tiles on import and on export.
+    tiles = dequantize_fp8_e4m3fn_with_scale(codes, scale, dtype=torch.float32)
+    _, tile_scale = quantize_fp8_e4m3fn_like_scale(weight, torch.ones(1, 2))
+    assert torch.equal(tiles[:, 96:128], torch.full((1, 32), 112.0))
+    assert torch.equal(tile_scale, torch.tensor([[2.0**-6, 2.0**-2]]))
+
+
+def test_fp8_e4m3fn_scale_helpers_keep_per_row_tiles_unless_blocks_are_declared():
+    weight = torch.full((2, 192), 7.0)
+    weight[:, 96:] = 112.0
+
+    q_weight, q_scale = quantize_fp8_e4m3fn_like_scale(weight, torch.ones(2, 2))
+
+    assert torch.equal(q_scale, torch.tensor([[2.0**-6, 2.0**-2]] * 2))
+    torch.testing.assert_close(
+        dequantize_fp8_e4m3fn_with_scale(q_weight, q_scale, dtype=torch.float32),
+        weight,
+        rtol=0,
+        atol=0,
+    )
+    # Declared 128x128 blocks need a (1, 2) grid for this weight.
+    with pytest.raises(RuntimeError, match=r"block scale geometry.*expected=\(1, 2\)"):
+        dequantize_fp8_e4m3fn_with_scale(q_weight, q_scale, block_scales=True)
+    with pytest.raises(RuntimeError, match=r"FP8 scale geometry.*expected=\(1, 2\)"):
+        quantize_fp8_e4m3fn_like_scale(weight, q_scale, block_scales=True)
+    with pytest.raises(RuntimeError, match="Unsupported FP8 scale rank"):
+        dequantize_fp8_e4m3fn_with_scale(q_weight, torch.ones(2), block_scales=True)
+    with pytest.raises(RuntimeError, match="Unsupported FP8 scale rank"):
+        quantize_fp8_e4m3fn_like_scale(weight, torch.ones(2), block_scales=True)
+
+
 def test_quantize_dequantize_mxfp4_e2m1_packed_roundtrips_representable_values():
     values = torch.tensor(
         [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
@@ -374,3 +428,20 @@ def test_requantize_hf_weight_scale_pairs_preserves_unscaled_weights_and_stale_s
     assert scaled_scale_key in result
     assert result[scaled_weight_key].dtype == torch.float8_e4m3fn
     assert result[scaled_scale_key].shape == source_scale.shape
+
+
+def test_hf_weight_scale_pair_helpers_pass_declared_fp8_blocks_through():
+    weight_key = "layers.0.attn.wq_a.weight"
+    scale_key = "layers.0.attn.wq_a.scale"
+    weight = _one_row_block_weight()
+    _, block_scale = _quantize_fp8_blocks(weight, (128, 128))
+
+    exported = requantize_hf_weight_scale_pairs(
+        {weight_key: weight}, {scale_key: torch.ones(1, 2)}, fp8_block_scales=True
+    )
+    restored = maybe_dequantize_hf_quantized_weight(
+        {"q": weight_key}, exported, dtype=torch.float32, fp8_block_scales=True
+    )
+
+    torch.testing.assert_close(exported[scale_key], block_scale, rtol=0, atol=0)
+    torch.testing.assert_close(restored["q"], weight, rtol=0, atol=0)
