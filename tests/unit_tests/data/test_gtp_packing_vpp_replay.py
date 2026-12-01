@@ -87,9 +87,19 @@ def test_gtp_vpp_packing_replay(mtp_num_layers):
         assert len(packed) == 2 and packed[0] is not packed[1]
         originals = [[next(iterator) for _ in range(rounds)] for iterator in packed]
         expected = [[_snapshot(sample) for sample in chunk] for chunk in originals]
-        metadata_keys = {'cu_seqlens', 'cu_seqlens_padded', 'max_seqlen', 'local_cp_size'}
+        metadata_keys = {
+            'cu_seqlens', 'cu_seqlens_padded', 'max_seqlen', 'local_cp_size',
+            'zigzag_cp_min_chunk_size',
+        }
         for vp in range(2):
             for sample in originals[vp]:
+                # Every fixture sequence divides evenly into the two zigzag
+                # slices assigned to each rank in its runtime CP group.
+                padded_lengths = sample['cu_seqlens_padded'].flatten().diff()
+                divisor = 2 * int(sample['local_cp_size'])
+                assert torch.all(padded_lengths % divisor == 0)
+                expected_halo = int(padded_lengths.min()) // divisor
+                assert int(sample['zigzag_cp_min_chunk_size']) == expected_halo
                 if vp == data_vp:
                     assert ('tokens' if pg.pp.rank() == 0 else 'labels') in sample
                 else:
