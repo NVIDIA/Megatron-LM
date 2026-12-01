@@ -718,10 +718,13 @@ def _mtp_commit_step_metadata_kernel(
 
     Request r owns token rows r*SLOTS .. r*SLOTS+SLOTS-1. Request r accepted a_r drafts, so its
     refreshed run starts at MTP position `start_r = base_r - 1 - a_r`; slot j writes position
-    start_r + j when j < a_r and the dummy block otherwise. Every real request attends with SLOTS
-    query rows over `start_r + SLOTS` keys, so causal (bottom-right aligned) masking lets slot j
-    see keys up to start_r + j. Requests at or past active_request_count are padding:
-    dummy-block writes, zero lengths, and a -1 block table.
+    start_r + j when j < a_r and the dummy block otherwise. A request that accepted drafts
+    attends with SLOTS query rows over `start_r + SLOTS` keys, so causal (bottom-right aligned)
+    masking lets slot j see keys up to start_r + j. A request that accepted none writes only the
+    dummy block and its attention output is discarded, so it reads just SLOTS keys rather than
+    its whole context. Requests at or past active_request_count are padding: dummy-block
+    writes and zero lengths. Block-table entries that are padding or unused (-1) read the dummy
+    block, as on the main path: the decode kernel treats -1 as a page index.
 
     Grid: (cdiv(padded_count, BLOCK_R), cdiv(num_block_columns, BLOCK_C)), so the work per
     program is bounded whatever the batch and table width.
@@ -736,7 +739,8 @@ def _mtp_commit_step_metadata_kernel(
     real = rows < active_request_count
     padded = rows < padded_count
 
-    # --- Block table tile: real rows copy the source table, padding rows get -1 ---
+    # --- Block table tile: real rows copy the source table; padding rows and unused (-1)
+    # entries point at the dummy block ---
     cols = (pid_c * BLOCK_C + tl.arange(0, BLOCK_C))[None, :]
     col_mask = cols < num_block_columns
     real_2d = real[:, None]
@@ -745,7 +749,7 @@ def _mtp_commit_step_metadata_kernel(
         mask=real_2d & col_mask,
         other=0,
     )
-    values = tl.where(real_2d, values, -1)
+    values = tl.where(real_2d & (values >= 0), values, dummy_block_idx)
     tl.store(
         MHA_BLOCK_TABLE_PTR + rows.to(tl.int64)[:, None] * mha_block_table_stride + cols,
         values.to(MHA_BLOCK_TABLE_PTR.dtype.element_ty),
@@ -786,7 +790,8 @@ def _mtp_commit_step_metadata_kernel(
 
         # --- Per-request lengths ---
         tl.store(MHA_QUERY_LENGTHS_PTR + rows, tl.where(real, SLOTS, 0), mask=padded)
-        tl.store(MHA_KV_LENGTHS_PTR + rows, tl.where(real, starts + SLOTS, 0), mask=padded)
+        kv_lengths = tl.where(accepted > 0, starts + SLOTS, SLOTS)
+        tl.store(MHA_KV_LENGTHS_PTR + rows, tl.where(real, kv_lengths, 0), mask=padded)
 
     if (pid_r == 0) & (pid_c == 0):
         # --- Cumulative lengths: entry 0 is 0, entry r + 1 sums requests 0..r. Padding requests
@@ -803,8 +808,11 @@ def _mtp_commit_step_metadata_kernel(
             scan_base = tl.load(BASE_POSITIONS_PTR + scan_rows, mask=scan_real, other=1)
             scan_query = tl.where(scan_real, SLOTS, 0)
             scan_kv = tl.where(
-                scan_real, scan_base.to(tl.int32) - 1 - scan_accepted.to(tl.int32) + SLOTS, 0
+                scan_accepted > 0,
+                scan_base.to(tl.int32) - 1 - scan_accepted.to(tl.int32) + SLOTS,
+                SLOTS,
             )
+            scan_kv = tl.where(scan_real, scan_kv, 0)
             tl.store(
                 MHA_CU_QUERY_PTR + 1 + scan_rows,
                 query_total + tl.cumsum(scan_query, axis=0),
@@ -869,7 +877,8 @@ def mtp_commit_step_metadata(
         padded_count: Request slots the forward launches over, including padding.
         num_slots: Commit rows per request (`num_speculative_tokens`).
         block_size_tokens: KV block size, in tokens.
-        dummy_block_idx: Scratch block that unused and padding rows write to.
+        dummy_block_idx: Scratch block that unused and padding rows write to, and that padding
+            and unused block-table entries read.
     """
     if padded_count == 0:
         return
