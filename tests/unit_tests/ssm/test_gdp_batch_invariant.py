@@ -46,7 +46,14 @@ def canonical_mixer(request, monkeypatch):
 
 
 def _make_canonical_mixer(
-    num_householder, block_size, *, tp_size=1, sequence_parallel=False, submodules=None
+    num_householder,
+    block_size,
+    *,
+    tp_size=1,
+    sequence_parallel=False,
+    submodules=None,
+    num_heads=4,
+    num_groups=4,
 ):
     cfg = TransformerConfig(
         num_layers=1,
@@ -58,8 +65,8 @@ def _make_canonical_mixer(
         normalization='RMSNorm',
         bf16=True,
         params_dtype=torch.bfloat16,
-        mamba_num_heads=4,
-        mamba_num_groups=4,
+        mamba_num_heads=num_heads,
+        mamba_num_groups=num_groups,
         mamba_head_dim=16,
         mamba_state_dim=32,
         gdp_num_householder=num_householder,
@@ -116,6 +123,36 @@ def test_training_static_decode(canonical_mixer):
         assert not isolated_input.is_contiguous()
         alone = mixer(isolated_input, inference_context=isolated)[0]
         exact(expected[:, 1:2], alone)
+
+
+def test_one_token_static_prefill(monkeypatch):
+    """A one-token projection slice needs compact strides for the channel-last convolution."""
+    monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
+    monkeypatch.setattr(tuning_policy, "_deterministic_override", True)
+    Utils.initialize_model_parallel()
+    model_parallel_cuda_manual_seed(123)
+    enable_batch_invariant_mode(backend='te_native')
+    try:
+        # One head and group, key width 32, value width 16 and one update: the input
+        # projection row is 98 elements wide, which is not a multiple of eight.
+        mixer = _make_canonical_mixer(1, 16, num_heads=1, num_groups=1)
+        x = torch.randn(2, 1, 64, device='cuda', dtype=torch.bfloat16)
+        mixer.train()
+        first = x[:1].clone().requires_grad_()
+        mixer(first)[0].float().sum().backward()
+        assert torch.isfinite(first.grad).all()
+        with torch.no_grad():
+            expected = mixer(x)[0]
+        mixer.eval()
+        context = StaticInferenceContext(max_batch_size=1, max_sequence_length=8)
+        with torch.no_grad():
+            parts = [mixer(x[:1], inference_context=context)[0]]
+            context.sequence_len_offset = 1
+            parts.append(mixer(x[1:], inference_context=context)[0])
+        exact(expected, torch.cat(parts))
+    finally:
+        disable_batch_invariant_mode()
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize(

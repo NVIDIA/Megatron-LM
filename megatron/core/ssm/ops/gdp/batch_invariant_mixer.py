@@ -141,7 +141,9 @@ def _prepare(
             mixer.d_conv,
         )
     x = _causal_conv(
-        x.contiguous(),
+        # A one-token slice can count as contiguous while keeping the projection's
+        # row stride. The channel-last convolution needs compact outer strides.
+        x.clone(memory_format=torch.contiguous_format),
         runtime_cp.helper.get_conv1d_weight(),
         runtime_cp.helper.get_conv1d_bias(),
         state=conv_state,
