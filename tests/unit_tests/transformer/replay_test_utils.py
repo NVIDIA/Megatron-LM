@@ -4,19 +4,28 @@
 import gc
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import NamedTuple
 
 import torch
 
 
+class _CudaMemorySample(NamedTuple):
+    """Allocated bytes for one run. End-of-forward and peak values are above resting."""
+
+    recompute: bool
+    resting: int
+    end_forward: int
+    peak: int
+    after_cleanup: int
+
+
 @contextmanager
-def _measure_cuda_peak(device: int) -> Iterator[dict[str, int]]:
-    """Record the peak allocated bytes above the resting allocation for this block."""
+def _cuda_memory_window(device: int) -> Iterator[int]:
+    """Yield the resting allocation and synchronize the measured work on exit."""
     resting = torch.cuda.memory_allocated(device)
     torch.cuda.reset_peak_memory_stats(device)
-    memory = {"resting": resting}
-    yield memory
+    yield resting
     torch.cuda.synchronize(device)
-    memory["peak"] = torch.cuda.max_memory_allocated(device) - resting
 
 
 def _training_step(model: torch.nn.Module, hidden_states: torch.Tensor, device: int) -> int:
@@ -38,23 +47,28 @@ def _clear_gradients(model: torch.nn.Module, hidden_states: torch.Tensor, device
 
 
 def _measure_training_loop(
-    model: torch.nn.Module, hidden_states: torch.Tensor, *, device: int
-) -> dict[str, int]:
+    model: torch.nn.Module, hidden_states: torch.Tensor, *, device: int, recompute: bool
+) -> _CudaMemorySample:
     # Warm up kernels and library workspaces before resetting the peak counter.
     for _ in range(2):
         _training_step(model, hidden_states, device)
         _clear_gradients(model, hidden_states, device)
 
-    with _measure_cuda_peak(device) as memory:
+    with _cuda_memory_window(device) as resting:
         forward_allocated = _training_step(model, hidden_states, device)
-        memory["end_forward"] = forward_allocated - memory["resting"]
+    peak = torch.cuda.max_memory_allocated(device) - resting
 
     _clear_gradients(model, hidden_states, device)
-    memory["after_cleanup"] = torch.cuda.memory_allocated(device)
-    return memory
+    return _CudaMemorySample(
+        recompute=recompute,
+        resting=resting,
+        end_forward=forward_allocated - resting,
+        peak=peak,
+        after_cleanup=torch.cuda.memory_allocated(device),
+    )
 
 
-def measure_replay_peak_memory(build_model_and_input):
+def measure_replay_peak_memory(build_model_and_input) -> list[_CudaMemorySample]:
     """Measure eager and replay in both orders, with one fresh model/input per sample."""
     device = torch.cuda.current_device()
     measurements = []
@@ -62,19 +76,23 @@ def measure_replay_peak_memory(build_model_and_input):
         # Collect the previous sample before building the next model and input.
         gc.collect()
         torch.cuda.synchronize(device)
-        memory = _measure_training_loop(*build_model_and_input(recompute), device=device)
-        measurements.append({"recompute": recompute, **memory})
+        sample = _measure_training_loop(
+            *build_model_and_input(recompute), device=device, recompute=recompute
+        )
+        measurements.append(sample)
     return measurements
 
 
-def assert_replay_peak_memory_saving(measurements, *, block_size, min_saving_bytes):
+def assert_replay_peak_memory_saving(
+    measurements: list[_CudaMemorySample], *, block_size: int, min_saving_bytes: int
+) -> None:
     """Compare the best eager peak with the worst replay peak above equal resting baselines."""
     diagnostics = f"block_size={block_size}, CUDA allocated bytes: {measurements}"
     for measurement in measurements:
-        assert measurement["after_cleanup"] == measurement["resting"], diagnostics
+        assert measurement.after_cleanup == measurement.resting, diagnostics
     # Subtracting a larger replay baseline must not conceal retained activation storage.
-    assert len({measurement["resting"] for measurement in measurements}) == 1, diagnostics
+    assert len({measurement.resting for measurement in measurements}) == 1, diagnostics
 
-    eager_peaks = [m["peak"] for m in measurements if not m["recompute"]]
-    replay_peaks = [m["peak"] for m in measurements if m["recompute"]]
+    eager_peaks = [m.peak for m in measurements if not m.recompute]
+    replay_peaks = [m.peak for m in measurements if m.recompute]
     assert min(eager_peaks) - max(replay_peaks) >= min_saving_bytes, diagnostics
