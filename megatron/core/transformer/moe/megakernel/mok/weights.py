@@ -264,17 +264,21 @@ def _native_split_weight_view(
     columns: int,
     use_mxfp8: bool,
     cached_view=None,
+    rowwise: bool = True,
     columnwise: bool = True,
 ):
     """Build or refresh one MOK view over independent per-expert parameters.
 
-    With ``columnwise=False`` an MXFP8 view holds only the rowwise payloads and scales, which
-    is all MOK's forward reads, so the parameters need no columnwise planes.
+    ``rowwise`` and ``columnwise`` select the MXFP8 planes the view reads, so the parameters
+    need only those: MOK's forward reads rowwise planes, its backward FC1's two planes and
+    FC2's columnwise ones. BF16 weights have one plane and ignore them.
     """
     from mok import functional, ops
 
     if not params:
         raise RuntimeError("MOK split routed weight list must not be empty")
+    if not (rowwise or columnwise):
+        raise ValueError("MOK split weight views need at least one plane")
     if cached_view is not None:
         if not use_mxfp8:
             raise RuntimeError("MOK BF16 split weights do not require refresh")
@@ -346,18 +350,12 @@ def _native_split_weight_view(
                 "MOK MXFP8 split weights require every per-expert parameter "
                 "to use native TE MXFP8 storage"
             )
-        row_payload = _parameter_storage_attr(param, "rowwise_data")
-        row_scale = _parameter_storage_attr(param, "_rowwise_scale_inv")
+        names = ("rowwise_data", "_rowwise_scale_inv") if rowwise else ()
         if columnwise:
-            column_payload = _parameter_storage_attr(param, "columnwise_data")
-            column_scale = _parameter_storage_attr(param, "_columnwise_scale_inv")
-        else:
-            column_payload = column_scale = None
-        planes = [("rowwise_data", row_payload), ("_rowwise_scale_inv", row_scale)]
-        if columnwise:
-            planes += [("columnwise_data", column_payload), ("_columnwise_scale_inv", column_scale)]
-        if any(value is None for _, value in planes):
-            missing = [name for name, value in planes if value is None]
+            names += ("columnwise_data", "_columnwise_scale_inv")
+        storage = {name: _parameter_storage_attr(param, name) for name in names}
+        if any(value is None for value in storage.values()):
+            missing = [name for name, value in storage.items() if value is None]
             data = getattr(param, "data", None)
             quantizer = None
             get_quantizer = getattr(data, "_get_quantizer", None)
@@ -370,30 +368,39 @@ def _native_split_weight_view(
                 f"{type(quantizer).__name__ if quantizer is not None else None}, "
                 f"param_shape={tuple(param.shape)}"
             )
-        row_payloads.append(
-            _storage_view(row_payload, shape, dtype=torch.float8_e4m3fn, name="split MXFP8 rowwise")
-        )
+        if rowwise:
+            row_payloads.append(
+                _storage_view(
+                    storage["rowwise_data"],
+                    shape,
+                    dtype=torch.float8_e4m3fn,
+                    name="split MXFP8 rowwise",
+                )
+            )
+            row_scale = storage["_rowwise_scale_inv"]
+            if tuple(row_scale.shape) != (rows, columns // 32):
+                raise RuntimeError(
+                    "MOK split MXFP8 rowwise scale shape mismatch: "
+                    f"got {tuple(row_scale.shape)}, expected {(rows, columns // 32)}"
+                )
+            row_scales.append(row_scale)
         if columnwise:
             column_payloads.append(
                 _storage_view(
-                    column_payload, shape, dtype=torch.float8_e4m3fn, name="split MXFP8 columnwise"
+                    storage["columnwise_data"],
+                    shape,
+                    dtype=torch.float8_e4m3fn,
+                    name="split MXFP8 columnwise",
                 )
             )
-        if tuple(row_scale.shape) != (rows, columns // 32):
-            raise RuntimeError(
-                "MOK split MXFP8 rowwise scale shape mismatch: "
-                f"got {tuple(row_scale.shape)}, expected {(rows, columns // 32)}"
-            )
-        row_scales.append(row_scale)
-        if not columnwise:
-            continue
-        if tuple(column_scale.shape) != (rows // 32, columns):
-            raise RuntimeError(
-                "MOK split MXFP8 columnwise scale shape mismatch: "
-                f"got {tuple(column_scale.shape)}, expected {(rows // 32, columns)}"
-            )
-        # MOK dgrad views [M, K] as [K, M], so its logical scale shape is [K, M/32].
-        column_scales.append(column_scale.transpose(-2, -1))
+            column_scale = storage["_columnwise_scale_inv"]
+            if tuple(column_scale.shape) != (rows // 32, columns):
+                raise RuntimeError(
+                    "MOK split MXFP8 columnwise scale shape mismatch: "
+                    f"got {tuple(column_scale.shape)}, expected {(rows // 32, columns)}"
+                )
+            # MOK dgrad views [M, K] as [K, M], so its logical scale shape is [K, M/32].
+            column_scales.append(column_scale.transpose(-2, -1))
 
     # Keep expert scales in independent allocations just like the native TE
     # parameters. MOK's descriptor table selects the expert; only each
@@ -405,26 +412,32 @@ def _native_split_weight_view(
         _swizzle_mxfp8_scale(scale.unsqueeze(0), rows=columns, columns=rows)
         for scale in column_scales
     ]
-    row_storage_table = ops.make_routed_weight_storage_table_mxfp8(row_payloads)
-    if not columnwise:
-        return functional.SplitRoutedWeight(
+    if rowwise:
+        row_fields = dict(
             data=row_payloads[0],  # Representative rowwise payload tensor.
-            storage_table=row_storage_table,
+            storage_table=ops.make_routed_weight_storage_table_mxfp8(row_payloads),
             scale=row_scale_tensors[0],  # Representative rowwise scale tensor.
             scale_storage_table=ops.make_routed_scale_storage_table(row_scale_tensors),
             scale_tensors=tuple(row_scale_tensors),
         )
-    column_storage_table = ops.make_routed_weight_storage_table_mxfp8(column_payloads)
-    return functional.SplitRoutedWeight(
-        data=row_payloads[0],  # Representative rowwise payload tensor.
-        storage_table=row_storage_table,
-        scale=row_scale_tensors[0],  # Representative rowwise scale tensor.
-        scale_storage_table=ops.make_routed_scale_storage_table(row_scale_tensors),
-        scale_tensors=tuple(row_scale_tensors),
+    if not columnwise:
+        return functional.SplitRoutedWeight(**row_fields)
+    column_fields = dict(
         transposed_data=column_payloads[0],  # Representative columnwise payload tensor.
         transposed_scale=column_scale_tensors[0],  # Representative columnwise scale tensor.
-        transposed_storage_table=column_storage_table,
+        transposed_storage_table=ops.make_routed_weight_storage_table_mxfp8(column_payloads),
         transposed_scale_storage_table=ops.make_routed_scale_storage_table(column_scale_tensors),
         transposed_scale_tensors=tuple(column_scale_tensors),
         native_columnwise=True,
     )
+    if not rowwise:
+        # MOK's backward reads only FC2's columnwise fields but requires every rowwise field
+        # to be set, so the rowwise fields repeat the columnwise ones.
+        row_fields = dict(
+            data=column_fields["transposed_data"],
+            storage_table=column_fields["transposed_storage_table"],
+            scale=column_fields["transposed_scale"],
+            scale_storage_table=column_fields["transposed_scale_storage_table"],
+            scale_tensors=column_fields["transposed_scale_tensors"],
+        )
+    return functional.SplitRoutedWeight(**row_fields, **column_fields)

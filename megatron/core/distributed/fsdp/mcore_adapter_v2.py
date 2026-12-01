@@ -54,6 +54,7 @@ try:
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.fully_shard import (
         current_fully_shard_context,
     )
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module_utils import (
         copy_parameter_attributes,
     )
@@ -116,6 +117,24 @@ def _materialize_owned_meta_modules(module: nn.Module, device: torch.device | No
     """
     for submodule in module.modules():
         _materialize_meta_module(submodule, device)
+
+
+def _all_planes_in_backward_parameters(unit: nn.Module) -> frozenset[str]:
+    """Name, relative to ``unit``, the parameters whose backward needs every MXFP8 plane.
+
+    Modules list them in ``parameters_needing_all_weight_planes_in_backward``. Units are
+    sharded children first, so nested units are FsdpModules by now and keep their own.
+    """
+    names = set()
+    stack = [("", unit)]
+    while stack:
+        prefix, module = stack.pop()
+        for name in getattr(module, "parameters_needing_all_weight_planes_in_backward", ()):
+            names.add(prefix + name)
+        for child_name, child in module.named_children():
+            if not isinstance(child, FsdpModule):
+                stack.append((f"{prefix}{child_name}.", child))
+    return frozenset(names)
 
 
 def _initialize_symmetric_memory_communicators(
@@ -321,6 +340,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                         unshard_all_planes_in_forward=any(
                             getattr(child, "needs_all_weight_planes_in_forward", False)
                             for child in submodule.modules()
+                        ),
+                        all_planes_in_backward_parameters=_all_planes_in_backward_parameters(
+                            submodule
                         ),
                     ),
                     **common_fully_shard_kwargs,
