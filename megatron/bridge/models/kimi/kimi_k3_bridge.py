@@ -462,11 +462,16 @@ class KimiK3Bridge(MegatronModelBridge):
         exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
         exclude_param_patterns: tuple[str, ...] = (),
     ) -> list[WeightConversionTask]:
-        """Expose virtual BF16 expert weights for MXFP4 packed/scale pairs."""
+        """Expose virtual BF16 expert weights for MXFP4 packed/scale pairs.
+
+        Raises:
+            ValueError: If ``weight_dtype`` is set and the source stores routed experts as
+                MXFP4. Their source tensors are the packed codes and scales, so a plain
+                expert weight has no source tensor to be saved under.
+        """
         original_get_all_keys = hf_pretrained.state.source.get_all_keys
 
-        def _get_all_keys_with_virtual() -> list[str]:
-            keys = original_get_all_keys()
+        def _virtual_expert_keys(keys: list[str]) -> list[str]:
             all_keys = set(keys)
             virtual_keys = []
             for key in keys:
@@ -474,7 +479,21 @@ class KimiK3Bridge(MegatronModelBridge):
                     virtual_key = key[: -len("_packed")]
                     if f"{virtual_key}_scale" in all_keys:
                         virtual_keys.append(virtual_key)
-            return keys + virtual_keys
+            return virtual_keys
+
+        if weight_dtype is not None:
+            mxfp4_experts = _virtual_expert_keys(original_get_all_keys())
+            if mxfp4_experts:
+                raise ValueError(
+                    f"Kimi K3 cannot export its MXFP4 routed experts as plain {weight_dtype} "
+                    f"weights: the source stores them as packed codes and scales, such as "
+                    f"{mxfp4_experts[0]}_packed. Omit --export-weight-dtype to export them in "
+                    "the source MXFP4 layout."
+                )
+
+        def _get_all_keys_with_virtual() -> list[str]:
+            keys = original_get_all_keys()
+            return keys + _virtual_expert_keys(keys)
 
         hf_pretrained.state.source.get_all_keys = _get_all_keys_with_virtual
         try:

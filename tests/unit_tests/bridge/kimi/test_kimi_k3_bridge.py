@@ -348,25 +348,46 @@ def test_stage_boundary_pack_unpack_and_bank_schedule() -> None:
 
 
 def test_latent_moe_normalizes_after_combine_and_before_up_projection() -> None:
-    """K3's routed-expert norm is applied to the weighted expert output."""
+    """K3's routed-expert norm is applied to the weighted expert output.
+
+    The dispatcher then finalizes the completed output once, and its transform and
+    backward hook both stay on the returned tensor.
+    """
 
     class _Dispatcher:
+        def __init__(self) -> None:
+            self.finalized: list[torch.Tensor] = []
+            self.backward_grads: list[torch.Tensor] = []
+
         @staticmethod
         def combine_postprocess(output: torch.Tensor) -> torch.Tensor:
             return output + 1
 
+        def finalize_layer_output(self, output: torch.Tensor) -> torch.Tensor:
+            self.finalized.append(output.detach().clone())
+            output = output * 10
+            output.register_hook(self.backward_grads.append)
+            return output
+
+    dispatcher = _Dispatcher()
     layer = SimpleNamespace(
-        token_dispatcher=_Dispatcher(),
+        token_dispatcher=dispatcher,
         routed_expert_norm=lambda output: output * 2,
         fc2_latent_proj=lambda output: (output + 3, None),
         _latent_shared_expert_output=None,
     )
-    routed_output = torch.tensor([1.0])
+    routed_output = torch.tensor([1.0], requires_grad=True)
     shared_output = torch.tensor([5.0])
 
     output = KimiK3MoELayer.postprocess(layer, routed_output, shared_output)
 
-    assert torch.equal(output, torch.tensor([12.0]))
+    assert len(dispatcher.finalized) == 1
+    assert torch.equal(dispatcher.finalized[0], torch.tensor([12.0]))
+    assert torch.equal(output, torch.tensor([120.0]))
+    output.backward()
+    assert len(dispatcher.backward_grads) == 1
+    assert torch.equal(dispatcher.backward_grads[0], torch.tensor([1.0]))
+    assert torch.equal(routed_output.grad, torch.tensor([20.0]))
 
 
 @pytest.mark.parametrize("layer_number, is_kda", [(1, True), (2, False)])

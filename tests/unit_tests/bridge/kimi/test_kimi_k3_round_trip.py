@@ -229,3 +229,25 @@ class TestKimiK3WeightRoundTrip:
         for name, tensor in exported.items():
             assert tensor.dtype == expected[name].dtype, name
             torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0, msg=name)
+
+    def test_plain_dtype_save_fails_before_writing_weights(self, tmp_path_dist_ckpt):
+        """Saving MXFP4 experts with an explicit export dtype fails before any weight file is written."""
+        Utils.initialize_model_parallel(1, 1)
+
+        with TempNamedDir(tmp_path_dist_ckpt / "kimi_k3_plain_dtype_source") as hf_path:
+            with TempNamedDir(tmp_path_dist_ckpt / "kimi_k3_plain_dtype_export") as export_path:
+                if torch.distributed.get_rank() == 0:
+                    save_file(_toy_state_dict(), hf_path / "model.safetensors")
+                torch.distributed.barrier()
+                pretrained = PreTrainedCausalLM(hf_path)
+                pretrained.config = _toy_config()
+                bridge = AutoBridge(pretrained)
+                models = bridge.get_model(bridge.get_model_config(), wrap_with_ddp=False)
+                with pytest.raises(ValueError, match="--export-weight-dtype"):
+                    bridge.save_hf_weights(
+                        models, export_path, show_progress=False, weight_dtype=torch.bfloat16
+                    )
+                torch.distributed.barrier()
+                written = sorted(path.name for path in export_path.iterdir())
+
+        assert written == []

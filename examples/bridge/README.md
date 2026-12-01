@@ -19,7 +19,8 @@ Kimi K3 converts the language model of `KimiK3ForConditionalGeneration` into a H
 Kimi Delta Attention layers need `flash-linear-attention` (the `ssm` extra). Imports dequantize
 the MXFP4 routed experts to BF16. Exports requantize them into the source checkpoint's MXFP4
 layout: the decoded values match the source, but the bytes can differ, since each block gets the
-smallest scale that represents it and zeros lose their sign. Exports also copy the vision tower
+smallest scale that represents it and zeros lose their sign. A Kimi K3 export from an MXFP4
+checkpoint therefore rejects `--export-weight-dtype`. Exports also copy the vision tower
 and projector unchanged from `--hf-model`. The checkpoint's FP32 KDA `o_norm` weights are held
 and exported in BF16.
 When comparing Nemotron 3.5 Lightning outputs with Transformers 5.23, note that Transformers

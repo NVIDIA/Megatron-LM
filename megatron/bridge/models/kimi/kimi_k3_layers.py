@@ -430,7 +430,11 @@ class KimiK3MoELayer(MoELayer):
     def postprocess(
         self, output: torch.Tensor, shared_expert_output: torch.Tensor | None
     ) -> torch.Tensor:
-        """Normalize the combined routed-expert output before projecting up."""
+        """Normalize the combined routed-expert output before projecting up.
+
+        The completed layer output then goes through the dispatcher's finalizer, as in
+        ``MoELayer.postprocess``.
+        """
         output = self.token_dispatcher.combine_postprocess(output)
         output = self.routed_expert_norm(output)
         output, _ = self.fc2_latent_proj(output)
@@ -439,4 +443,4 @@ class KimiK3MoELayer(MoELayer):
             output = output + shared_expert_output
         elif self._latent_shared_expert_output is not None:
             raise ValueError("Kimi K3 does not support latent shared-expert overlap")
-        return output
+        return self.token_dispatcher.finalize_layer_output(output)
