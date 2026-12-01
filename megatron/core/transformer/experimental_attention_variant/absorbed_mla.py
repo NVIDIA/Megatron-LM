@@ -481,6 +481,16 @@ class AbsorbedMLASelfAttention(Attention):
         kv_up_proj_config = copy.copy(self.config)
         kv_up_proj_config.delay_wgrad_compute = False
 
+        # Both K absorption and V expansion read weight views directly. They never enter
+        # Linear.forward, where GTP gathers its shards and registers the gradient reduction.
+        # Keep these TP-local parameters replicated over dense GTP. finalize_model_grads
+        # reduces their ordinary parameter gradients over the GTP group.
+        kv_up_group_kwargs = {}
+        if self.config.gtp_weight_remat_size > 1:
+            kv_up_groups = copy.copy(pg_collection)
+            kv_up_groups.gtp_remat = None
+            kv_up_group_kwargs["pg_collection"] = kv_up_groups
+
         self._uses_combined_kv_up_projection = submodules.linear_kv_up_proj is not None
         if submodules.linear_kv_up_proj is not None and (
             submodules.linear_k_up_proj is not None or submodules.linear_v_up_proj is not None
@@ -507,6 +517,7 @@ class AbsorbedMLASelfAttention(Attention):
                     tp_comm_buffer_name='kv_up_proj',
                     tp_group=pg_collection.tp,
                     name=(name + ".linear_kv_up_proj") if name is not None else None,
+                    **kv_up_group_kwargs,
                 )
             else:
                 self.linear_k_up_proj = build_module(
@@ -522,6 +533,7 @@ class AbsorbedMLASelfAttention(Attention):
                     tp_comm_buffer_name='k_up_proj',
                     tp_group=pg_collection.tp,
                     name=(name + ".linear_k_up_proj") if name is not None else None,
+                    **kv_up_group_kwargs,
                 )
                 self.linear_v_up_proj = build_module(
                     submodules.linear_v_up_proj,
@@ -536,6 +548,7 @@ class AbsorbedMLASelfAttention(Attention):
                     tp_comm_buffer_name='v_up_proj',
                     tp_group=pg_collection.tp,
                     name=(name + ".linear_v_up_proj") if name is not None else None,
+                    **kv_up_group_kwargs,
                 )
 
         q_up_proj = self.linear_q_proj if self.config.q_lora_rank is None else self.linear_q_up_proj
