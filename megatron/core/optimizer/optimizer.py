@@ -39,7 +39,7 @@ except ImportError:
 
 from .. import parallel_state, tensor_parallel
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
-from ..dist_checkpointing.mapping import ShardedStateDict
+from ..dist_checkpointing.mapping import LocalNonpersistentObject, ShardedStateDict
 from ..dist_checkpointing.optimizer import (
     get_param_id_to_sharded_param_map,
     make_sharded_optimizer_tensor,
@@ -1520,19 +1520,22 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                     if id(param) in main_param_id_to_model_param
                 ]
             )
-        state_dict['fp32_from_fp16_params'] = [
-            [
+        # The common/sharded split compacts lists independently. Use group indices
+        # so an empty group cannot shift the positions of sharded masters or factories.
+        master_groups = {}
+        for group_idx, (fp32_group, param_ids) in enumerate(
+            zip(state_dict.pop('fp32_from_fp16_params'), float16_param_ids_per_group, strict=True)
+        ):
+            sharded_group = [
                 make_sharded_optimizer_tensor(
                     id_to_sharded_param_map[param_id],
                     fp32_param,
-                    prefix=f'optimizer.state.fp32_param',
+                    prefix='optimizer.state.fp32_param',
                 )
                 for param_id, fp32_param in zip(param_ids, fp32_group, strict=True)
             ]
-            for fp32_group, param_ids in zip(
-                state_dict['fp32_from_fp16_params'], float16_param_ids_per_group, strict=True
-            )
-        ]
+            master_groups[group_idx] = sharded_group or LocalNonpersistentObject([])
+        state_dict['fp32_from_fp16_params_by_group'] = master_groups or LocalNonpersistentObject({})
 
         step = self._extract_common_per_param_step(state_dict['optimizer'])
 
@@ -1579,15 +1582,26 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
                     'Skipping loading grad scaler ...'
                 )
 
-        # Copy data for the main params.
-        fp32_from_float16_params_key = 'fp32_from_fp16_params'
-        if fp32_from_float16_params_key not in state_dict:
-            fp32_from_float16_params_key = 'fp32_from_fp16'
+        # Prefer the indexed sharded representation, even if loading left legacy
+        # empty lists in the common state. Plain torch checkpoints keep the full
+        # group list; they do not split common and sharded state.
+        if 'fp32_from_fp16_params_by_group' in state_dict:
+            saved_groups = state_dict['fp32_from_fp16_params_by_group']
+        elif 'fp32_from_fp16_params' in state_dict:
+            saved_groups = state_dict['fp32_from_fp16_params']
+        else:
+            saved_groups = state_dict['fp32_from_fp16']
+        if isinstance(saved_groups, dict):
+            # Also accept indexed groups under the old key (LayerWise checkpoints).
+            indices = range(len(self.fp32_from_float16_groups))
+            if saved_groups.keys() != set(indices):
+                raise ValueError('Checkpoint FP32 master group indices do not match the optimizer')
+            saved_groups = [saved_groups[i] for i in indices]
         for group_index, (current_group, saved_group) in enumerate(
-            zip(self.fp32_from_float16_groups, state_dict[fp32_from_float16_params_key])
+            zip(self.fp32_from_float16_groups, saved_groups, strict=True)
         ):
             if len(saved_group) == len(current_group):
-                for current_param, saved_param in zip(current_group, saved_group):
+                for current_param, saved_param in zip(current_group, saved_group, strict=True):
                     current_param.data.copy_(saved_param.data)
             else:
                 self._load_main_params_saved_before_fp32_marking(group_index, saved_group)
