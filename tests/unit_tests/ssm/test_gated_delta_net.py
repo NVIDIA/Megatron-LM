@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import importlib.metadata
 import importlib.util
 from types import SimpleNamespace
 
@@ -168,30 +169,26 @@ class _FakeTEGatedDeltaNetAttention:
         self.kwargs = kwargs
 
 
-def _inside_frost_envelope(monkeypatch, *, capability=(10, 0), cutlass_installed=True):
-    """Make the build-time envelope check see an SM100-class device, with or without CuTe DSL."""
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args, **kwargs: capability)
-    real_find_spec = importlib.util.find_spec
-    if not cutlass_installed:
-        stub = None
-    elif real_find_spec("cutlass") is None:
-        stub = object()  # hermetic: the envelope check only tests for presence
-    else:
-        return
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name, *args: stub if name == "cutlass" else real_find_spec(name, *args),
-    )
+def _cudnn_frontend_version(monkeypatch, version):
+    """Make the build-time check see a given nvidia-cudnn-frontend version (None: not installed)."""
+    real_version = importlib.metadata.version
+
+    def fake_version(name):
+        if name != "nvidia-cudnn-frontend":
+            return real_version(name)
+        if version is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return version
+
+    monkeypatch.setattr(importlib.metadata, "version", fake_version)
 
 
 def test_gdn_accepts_te_backend_in_deterministic_mode(monkeypatch):
-    """Inside the FROST envelope the cuDNN fused kernel behind TE replays bit-exactly, so
+    """With cudnn-frontend >= 1.33.0 the cuDNN fused kernel behind TE replays bit-exactly, so
     deterministic mode keeps it."""
     monkeypatch.setattr(gdn_module, "HAVE_TE_GDN", True)
     monkeypatch.setattr(gdn_module, "TEGatedDeltaNetAttention", _FakeTEGatedDeltaNetAttention)
-    _inside_frost_envelope(monkeypatch)
+    _cudnn_frontend_version(monkeypatch, "1.33.0")
     gdn = _make_gdn_variant_stub("transformer_engine", deterministic_mode=True)
 
     GatedDeltaNet._setup_variant_attrs(gdn)
@@ -201,25 +198,15 @@ def test_gdn_accepts_te_backend_in_deterministic_mode(monkeypatch):
     assert config.gdn_kernel_backend == "transformer_engine"
 
 
-@pytest.mark.parametrize("reason", ["head_dims", "compute_capability", "cutlass_missing"])
-def test_gdn_rejects_te_backend_outside_frost_envelope(monkeypatch, reason):
-    """Outside the FROST envelope cuDNN would fall back to its cuTile engine, which is not verified
-    deterministic; the TE backend is rejected with the torch backend as the way out."""
-    if reason == "head_dims":
-        with pytest.raises(ValueError, match="cuTile"):
-            _make_te_gdn_config(
-                deterministic_mode=True, linear_key_head_dim=256, linear_value_head_dim=128
-            )
-        return
-
+@pytest.mark.parametrize(
+    "version, expected", [("1.32.0", "1.32.0 is installed"), (None, "not installed")]
+)
+def test_gdn_rejects_te_backend_with_old_cudnn_frontend(monkeypatch, version, expected):
+    """Before cudnn-frontend 1.33.0 the GDN autotune pick is not deterministic; the TE backend is
+    rejected with the torch backend as the way out."""
     monkeypatch.setattr(gdn_module, "HAVE_TE_GDN", True)
     monkeypatch.setattr(gdn_module, "TEGatedDeltaNetAttention", _FakeTEGatedDeltaNetAttention)
-    if reason == "compute_capability":
-        _inside_frost_envelope(monkeypatch, capability=(9, 0))
-        expected = "compute capability"
-    else:
-        _inside_frost_envelope(monkeypatch, cutlass_installed=False)
-        expected = "nvidia-cutlass-dsl"
+    _cudnn_frontend_version(monkeypatch, version)
     gdn = _make_gdn_variant_stub("transformer_engine", deterministic_mode=True)
 
     with pytest.raises(ValueError, match=expected):
@@ -1297,8 +1284,6 @@ def test_te_gdn_deterministic_mode_replays_bit_exact():
     """deterministic_mode keeps the TE fused kernel and the whole GDN layer replays bit-exactly."""
     if not gdn_module.HAVE_TE_GDN:
         pytest.skip("Transformer Engine GatedDeltaNetAttention is unavailable")
-    if torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("FROST envelope: deterministic TE GDN is verified on SM100/103/107 only")
     from tests.unit_tests.determinism.kernels.harness import (
         assert_module_replays_bit_exact,
         deterministic_algorithms,

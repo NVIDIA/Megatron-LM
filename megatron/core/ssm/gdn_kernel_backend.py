@@ -6,40 +6,31 @@ Kept free of torch imports at module level so ``TransformerConfig`` can validate
 time and the GDN module can validate again at build time (``deterministic_mode`` may be set after
 ``__post_init__``, as Megatron-Bridge's determinism overrides do).
 
-The ``transformer_engine`` backend is deterministic only inside the envelope where cuDNN serves
-Gated DeltaNet from its FROST engine: q/k and v head dims of 64 or 128, an SM100 / SM103 / SM107
-device and the CuTe DSL (``nvidia-cutlass-dsl``) installed. Outside it cuDNN falls back to its
-cuTile engine, whose autotune pick moves bits until NVIDIA/cudnn-frontend#1735 lands. The head
-dims are known from the config; the device and the DSL are checked at build time only, because
-configs are routinely constructed on CPU hosts.
+The ``transformer_engine`` backend runs cuDNN's Gated DeltaNet kernels. Their autotune pick moved
+bits until NVIDIA/cudnn-frontend#1735, which ships in nvidia-cudnn-frontend 1.33.0. The backend is
+therefore accepted when that version or a newer one is installed; the install is checked at build
+time only, because configs are routinely constructed on hosts without the package.
 """
 
-import importlib.util
+import importlib.metadata
+
+from packaging.version import Version
 
 DETERMINISTIC_GDN_BACKENDS = frozenset({"torch", "transformer_engine"})
-"""Backends whose kernels replay bit-exactly: the torch reference and TE over cuDNN (FROST)."""
+"""Backends whose kernels replay bit-exactly: the torch reference and TE over cuDNN."""
 
-FROST_GDN_HEAD_DIMS = frozenset({64, 128})
-"""q/k and v head dims cuDNN's FROST GDN engine serves; other dims go to the cuTile engine."""
-
-FROST_COMPUTE_CAPABILITY_MAJOR = 10
-"""FROST runs on SM100 / SM103 / SM107; Hopper and earlier go to the cuTile engine."""
-
-_CUTILE_GUIDANCE = (
-    "cuDNN would serve Gated DeltaNet from its cuTile engine, whose autotune pick is not verified "
-    "deterministic (NVIDIA/cudnn-frontend#1735). Use gdn_kernel_backend='torch' instead."
-)
+MIN_CUDNN_FRONTEND_VERSION = Version("1.33.0")
+"""First nvidia-cudnn-frontend release with deterministic GDN autotune (cudnn-frontend#1735)."""
 
 
 def check_deterministic_gdn_backend(config, *, check_device: bool = False) -> None:
     """Raise when ``config`` pairs ``deterministic_mode`` with a GDN kernel that may not replay.
 
     Args:
-        config: A ``TransformerConfig`` (or a stand-in with ``deterministic_mode``,
-            ``gdn_kernel_backend``, ``linear_key_head_dim`` and ``linear_value_head_dim``).
-        check_device: Also require the current CUDA device and the CuTe DSL to be inside the
-            FROST envelope. Set at module build time, where a device is at hand; the config-time
-            check covers the head dims only.
+        config: A ``TransformerConfig`` (or a stand-in with ``deterministic_mode`` and
+            ``gdn_kernel_backend``).
+        check_device: Also require the installed nvidia-cudnn-frontend to be new enough. Set at
+            module build time, where the runtime environment is at hand.
     """
     if not config.deterministic_mode:
         return
@@ -50,33 +41,18 @@ def check_deterministic_gdn_backend(config, *, check_device: bool = False) -> No
             f"deterministic_mode=True requires gdn_kernel_backend in {{{accepted}}} for "
             f"Gated DeltaNet; got {backend!r}, whose kernel is not deterministic."
         )
-    if backend != "transformer_engine":
+    if backend != "transformer_engine" or not check_device:
         return
 
-    head_dims = (config.linear_key_head_dim, config.linear_value_head_dim)
-    if any(dim not in FROST_GDN_HEAD_DIMS for dim in head_dims):
-        allowed = sorted(FROST_GDN_HEAD_DIMS)
+    try:
+        installed = Version(importlib.metadata.version("nvidia-cudnn-frontend"))
+    except importlib.metadata.PackageNotFoundError:
+        installed = None
+    if installed is None or installed < MIN_CUDNN_FRONTEND_VERSION:
+        found = "not installed" if installed is None else f"{installed} is installed"
         raise ValueError(
             "deterministic_mode=True with gdn_kernel_backend='transformer_engine' requires "
-            f"linear_key_head_dim and linear_value_head_dim in {allowed}; got {head_dims}. "
-            f"For these dims {_CUTILE_GUIDANCE}"
-        )
-    if not check_device:
-        return
-
-    import torch
-
-    if torch.cuda.is_available():
-        capability = torch.cuda.get_device_capability()
-        if capability[0] != FROST_COMPUTE_CAPABILITY_MAJOR:
-            raise ValueError(
-                "deterministic_mode=True with gdn_kernel_backend='transformer_engine' requires "
-                f"an SM100 / SM103 / SM107 device; found compute capability "
-                f"{capability[0]}.{capability[1]}. On this device {_CUTILE_GUIDANCE}"
-            )
-    if importlib.util.find_spec("cutlass") is None:
-        raise ValueError(
-            "deterministic_mode=True with gdn_kernel_backend='transformer_engine' requires the "
-            "CuTe DSL (nvidia-cutlass-dsl), which cuDNN's FROST GDN engine is built with; without "
-            f"it {_CUTILE_GUIDANCE}"
+            f"nvidia-cudnn-frontend {MIN_CUDNN_FRONTEND_VERSION} or newer, whose GDN autotune is "
+            f"deterministic (NVIDIA/cudnn-frontend#1735); {found}. Upgrade it, or use "
+            "gdn_kernel_backend='torch'."
         )
