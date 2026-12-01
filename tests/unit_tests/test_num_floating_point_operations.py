@@ -608,6 +608,56 @@ class TestAccumulatorDistributed:
         assert total_real_tokens == 100 + 200
         assert seqlen_squared_sum == 100**2 + 200**2
 
+    @pytest.mark.launch_on_gb200
+    def test_hybrid_sft_flops_use_document_lengths_before_padding(self, run_config, monkeypatch):
+        from unittest.mock import Mock
+
+        import pretrain_hybrid
+        from megatron.core.datasets.data_schedule import wrap_data_iterator
+        from megatron.core.process_groups_config import ProcessGroupCollection
+        from megatron.training.datasets.sft_dataset import SFTDataset, SFTDatasetConfig
+        from tests.unit_tests.test_utilities import Utils
+
+        if Utils.world_size < 2 or Utils.world_size % 2:
+            pytest.skip("requires pairs of tensor-parallel ranks")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        run_config.train.micro_batch_size = 1
+        config = run_config.model.transformer
+        config.tensor_model_parallel_size = 2
+        config.max_seqlen_per_dp_cp_rank = 8
+        tokenizer = Mock(pad=0, eod=99)
+        documents = [torch.arange(1, 4), torch.arange(1, 5)]
+        tokenizer.tokenize_conversation.side_effect = [(doc, doc) for doc in documents]
+        dataset = object.__new__(SFTDataset)
+        dataset.config = run_config.data.dataset = SFTDatasetConfig(
+            sequence_length=12,
+            random_seed=1,
+            tokenizer=tokenizer,
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
+            create_attention_mask=False,
+        )
+        dataset.dataset = [[{"role": "system"}, {"role": "system"}]]
+        dataset.indices = [0]
+        dataset.padding_divisor = 4
+        sample = torch.utils.data.default_collate([dataset[0]])
+        # The two documents occupy 4 and 8 physical positions after padding.
+        assert sample["cu_seqlens"][0, :3].tolist() == [0, 4, 12]
+        model = Mock(vp_stage=None, pg_collection=pg, training=True)
+        monkeypatch.setattr(pretrain_hybrid, "get_timers", Mock())
+        for scheduler in (None, "dp_balanced"):
+            config.sequence_packing_scheduler = scheduler
+            iterator = iter([sample.copy()]) if pg.tp.rank() == 0 else None
+            count = 1
+            if scheduler is not None:
+                iterator, count, tokens, squares = wrap_data_iterator(iterator, config, count, pg)
+                training_module.set_seqlen_stats_in_iteration(tokens, squares)
+            for _ in range(count):
+                pretrain_hybrid.forward_step(iterator, model)
+            assert consume_seqlen_stats_in_iteration() == (7 * pg.dp.size(), 25 * pg.dp.size())
+
     def test_bshd_path_skips_collective(self):
         """If no rank ever calls ``update_*``, ``consume_*`` must return
         ``(None, None)`` *without* issuing any collective. A spy on
