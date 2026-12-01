@@ -548,7 +548,16 @@ def get_dsv4_zigzag_cp_layout(
     cache = getattr(packed_seq_params, _ZIGZAG_LAYOUT_CACHE_ATTR, None) if use_cache else None
     if cache is not None and key in cache:
         return cache[key]
-    if cu_seqlens.ndim == 1 and cu_seqlens.numel() > 2:
+    d_window = dsv4_cp_window_rows(compress_ratio, csa_window_size)
+    segment_rows = local_rows // 2
+    # A single document can also need a multi-peer halo or a compression block spanning
+    # chunk boundaries. Use the general layout for both cases.
+    needs_packed_layout = (
+        cu_seqlens.numel() > 2
+        or segment_rows < d_window
+        or (compress_ratio > 1 and segment_rows % compress_ratio != 0)
+    )
+    if cu_seqlens.ndim == 1 and cu_seqlens.numel() >= 2 and needs_packed_layout:
         if capturing:
             raise ValueError(
                 "Packed DSv4 zigzag needs eager mode to select its halo exchange splits."
@@ -559,13 +568,7 @@ def get_dsv4_zigzag_cp_layout(
         if bounds is None or len(bounds) != cu_seqlens.numel():
             bounds = cu_seqlens.detach().cpu().tolist()
         layout = build_packed_zigzag_layout(
-            bounds,
-            cp_rank,
-            cp_size,
-            local_rows,
-            int(compress_ratio),
-            dsv4_cp_window_rows(compress_ratio, csa_window_size),
-            cu_seqlens.device,
+            bounds, cp_rank, cp_size, local_rows, int(compress_ratio), d_window, cu_seqlens.device
         )
     else:
         layout = build_dsv4_zigzag_cp_layout(

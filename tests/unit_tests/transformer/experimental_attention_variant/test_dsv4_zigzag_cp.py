@@ -156,6 +156,29 @@ def test_zigzag_layout_positions(cpu_layout_kernels, cp_size, compress_ratio, wi
         assert (layout.compressor_layout is None) == (compress_ratio <= 1)
 
 
+@pytest.mark.parametrize("cp_size,segment_rows,ratio", [(4, 260, 128), (16, 32, 0)])
+def test_single_document_zigzag_falls_back_to_packed_layout(cp_size, segment_rows, ratio):
+    """An unused metadata slot must not change how a valid document is partitioned."""
+    local_rows = 2 * segment_rows
+    total = local_rows * cp_size
+    for rank in range(cp_size):
+        group = SimpleNamespace(size=lambda: cp_size, rank=lambda: rank)
+        layouts = [
+            cp_utils.get_dsv4_zigzag_cp_layout(
+                None, torch.tensor(bounds, dtype=torch.int32), group, local_rows, ratio, 128, None
+            )
+            for bounds in ([0, total], [0, total, total])
+        ]
+        single, padded = layouts
+        assert isinstance(single, cp_utils.PackedZigzagLayout)
+        assert torch.equal(single.q_position_ids.long(), _zigzag_rows(rank, cp_size, segment_rows))
+        assert torch.equal(single.kv_position_ids, padded.kv_position_ids)
+        assert torch.equal(single.row_geometry, padded.row_geometry)
+        assert single.send_splits == padded.send_splits and single.recv_splits == padded.recv_splits
+        assert torch.equal(single.send_indices, padded.send_indices)
+        assert torch.equal(single.recv_order, padded.recv_order)
+
+
 def test_zigzag_layout_is_cached_per_microbatch(cpu_layout_kernels):
     """Layers of one microbatch share one layout; graphs and new microbatches rebuild it."""
     group = SimpleNamespace(size=lambda: 4, rank=lambda: 1)
@@ -166,6 +189,7 @@ def test_zigzag_layout_is_cached_per_microbatch(cpu_layout_kernels):
     again = cp_utils.get_dsv4_zigzag_cp_layout(packed, cu, group, 512, 128, 128, eager)
     window_only = cp_utils.get_dsv4_zigzag_cp_layout(packed, cu, group, 512, 0, 128, eager)
     assert again is first
+    assert isinstance(first, cp_utils.DSv4ZigzagCpLayout)
     assert window_only is not first and window_only.compressor_layout is None
     assert first.q_position_ids._do_not_offload
     other_microbatch = cp_utils.get_dsv4_zigzag_cp_layout(
@@ -1202,10 +1226,14 @@ class TestDSv4ZigzagCPDistributed:
             expected_grad[peer_halo[valid].cuda()] += halo_grads[peer][valid.cuda()]
         assert torch.equal(local.grad.squeeze(1), expected_grad[rows])
 
-    @pytest.mark.parametrize("layer_number", [1, 2], ids=["window_only", "ratio_128"])
+    @pytest.mark.parametrize(
+        "layer_number,segment_rows",
+        [(1, 512), (2, 512), (1, 64), (2, 260)],
+        ids=["window_only", "ratio_128", "short_window", "misaligned_ratio_128"],
+    )
     @pytest.mark.parametrize("apply_rope_fusion", [True, False], ids=["fused_rope", "unfused_rope"])
     def test_zigzag_matches_contiguous_and_cp1(
-        self, model_parallel, layer_number, apply_rope_fusion
+        self, model_parallel, layer_number, apply_rope_fusion, segment_rows
     ):
         """Zigzag output and gradients match the CP1 reference and the contiguous partition."""
         from megatron.core.extensions.transformer_engine import HAVE_TE
@@ -1230,7 +1258,6 @@ class TestDSv4ZigzagCPDistributed:
         ref_pg = ProcessGroupCollection.use_mpu_process_groups()
         ref_pg.cp = _ReferenceCPGroup()
         cp_rank = pg.cp.rank()
-        segment_rows = 512
         total = 2 * cp_size * segment_rows
         use_fused = _dsv4_cp_fused_kernels_available()
         common = dict(
