@@ -203,7 +203,15 @@ def cleanup():
 # root files and the packages that create the most groups in their CI buckets. Elsewhere the
 # groups stay until the test process exits.
 DESTROY_NCCL_GROUPS_PATHS = frozenset(
-    {"transformer", "training", "tensor_parallel", "distributed", "fusions", "optimizer"}
+    {
+        "distributed",
+        "fusions",
+        "inference",
+        "optimizer",
+        "tensor_parallel",
+        "training",
+        "transformer",
+    }
 )
 
 
