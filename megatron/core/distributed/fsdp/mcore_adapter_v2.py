@@ -60,6 +60,7 @@ try:
         sync_model_weights_from_main_weights,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import get_sharding_strategy
+    from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import register_fsdp_module_hooks
 
     HAVE_MEGATRON_FSDP = True
 except ImportError as import_megatron_fsdp_error:
@@ -313,10 +314,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
 
         super().__init__(config=config, module=module)
         if config.overlap_moe_expert_parallel_comm:
-            from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import (
-                register_fsdp_module_hooks,
-            )
-
             register_fsdp_module_hooks(self.module)
 
     def load_state_dict(self, state_dict, strict=True):
