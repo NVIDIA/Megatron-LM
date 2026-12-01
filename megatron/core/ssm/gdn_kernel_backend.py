@@ -7,9 +7,9 @@ time and the GDN module can validate again at build time (``deterministic_mode``
 ``__post_init__``, as Megatron-Bridge's determinism overrides do).
 
 The ``transformer_engine`` backend runs cuDNN's Gated DeltaNet kernels. Their autotune pick moved
-bits until NVIDIA/cudnn-frontend#1735, which ships in nvidia-cudnn-frontend 1.33.0. The backend is
-therefore accepted when that version or a newer one is installed; the install is checked at build
-time only, because configs are routinely constructed on hosts without the package.
+bits before nvidia-cudnn-frontend 1.33.0. The backend is therefore accepted when that version or a
+newer one is installed; the install is checked at build time only, because configs are routinely
+constructed on hosts without the package.
 """
 
 import importlib.metadata
@@ -20,7 +20,7 @@ DETERMINISTIC_GDN_BACKENDS = frozenset({"torch", "transformer_engine"})
 """Backends whose kernels replay bit-exactly: the torch reference and TE over cuDNN."""
 
 MIN_CUDNN_FRONTEND_VERSION = Version("1.33.0")
-"""First nvidia-cudnn-frontend release with deterministic GDN autotune (cudnn-frontend#1735)."""
+"""First nvidia-cudnn-frontend release with deterministic GDN autotune."""
 
 
 def check_deterministic_gdn_backend(config, *, check_device: bool = False) -> None:
@@ -53,6 +53,6 @@ def check_deterministic_gdn_backend(config, *, check_device: bool = False) -> No
         raise ValueError(
             "deterministic_mode=True with gdn_kernel_backend='transformer_engine' requires "
             f"nvidia-cudnn-frontend {MIN_CUDNN_FRONTEND_VERSION} or newer, whose GDN autotune is "
-            f"deterministic (NVIDIA/cudnn-frontend#1735); {found}. Upgrade it, or use "
+            f"deterministic; {found}. Upgrade it, or use "
             "gdn_kernel_backend='torch'."
         )
