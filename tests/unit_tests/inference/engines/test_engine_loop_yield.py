@@ -121,8 +121,7 @@ class _WaitingRequestEngine(EngineLoopMixin):
         if self.admits:
             self.waiting_request_ids.clear()
 
-    def _collect_gc_while_idle(self, drained):
-        assert drained == self.admits, "only an emptied queue is a drained engine"
+    def _collect_gc_while_idle(self):
         self.idle_passes += 1
 
     async def _world_barrier(self):
@@ -390,7 +389,7 @@ class _ExpertParallelRank(_WaitingRequestEngine):
     def _dummy_forward(self):
         self.entered.append("forward")
 
-    def _collect_gc_while_idle(self, drained):
+    def _collect_gc_while_idle(self):
         self.idle_passes += 1
 
     async def async_step(self):
