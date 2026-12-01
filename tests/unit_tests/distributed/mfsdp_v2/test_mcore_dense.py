@@ -342,6 +342,54 @@ def test_wraps_fsdp_unit_modules_before_root(process_group_collection):
     assert root_parameter_names == {"1.weight", "1.bias"}
 
 
+def test_small_units_keep_replicated_weights(process_group_collection):
+    """Dense units below megatron_fsdp_min_sharded_unit_size are not all-gathered.
+
+    The root owns only a 16x16 Linear (272 elements); the TransformerLayer unit is larger. With
+    the threshold between them, the root's compute weights are replicated (ZeRO-2) while its
+    gradients and optimizer state stay sharded, and the layer stays ZeRO-3.
+    """
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=16,
+        num_attention_heads=4,
+        ffn_hidden_size=32,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+    )
+    model = torch.nn.Sequential(
+        _build_layer(config), torch.nn.Linear(config.hidden_size, config.hidden_size)
+    ).to(device="cuda", dtype=config.params_dtype)
+    wrapped = FullyShardedDataParallel(
+        config=config,
+        ddp_config=DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            use_distributed_optimizer=False,
+            data_parallel_sharding_strategy="optim_grads_params",
+            megatron_fsdp_min_sharded_unit_size=1000,
+        ),
+        module=model,
+        fsdp_unit_modules=[TransformerLayer],
+        pg_collection=process_group_collection,
+    )
+    root_groups = wrapped.module.parameter_groups
+    layer_groups = wrapped.module[0].parameter_groups
+    assert sum(p.unsharded.numel() for g in root_groups for p in g.fsdp_parameters) < 1000
+    assert sum(p.unsharded.numel() for g in layer_groups for p in g.fsdp_parameters) >= 1000
+    for group in root_groups:
+        assert all(placement.is_replicate() for placement in group.model_weight.placements)
+        assert not any(placement.is_replicate() for placement in group.main_grad.placements)
+    if dist.get_world_size() > 1:
+        for group in layer_groups:
+            assert not any(placement.is_replicate() for placement in group.model_weight.placements)
+
+    with pytest.raises(ValueError, match="min_sharded_unit_size"):
+        DistributedDataParallelConfig(megatron_fsdp_min_sharded_unit_size=1000).validate()
+
+
 def test_nccl_ub_enables_symmetric_memory(process_group_collection, monkeypatch):
     config = TransformerConfig(
         num_layers=1,

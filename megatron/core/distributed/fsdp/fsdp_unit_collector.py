@@ -98,6 +98,10 @@ class FsdpUnitCollector:
         """
         return unit in self._partially_recomputed_units
 
+    def owned_parameter_numel(self, unit: nn.Module) -> int:
+        """Number of parameter elements this unit owns, excluding nested FSDP units."""
+        return sum(parameter.numel() for parameter in self._collect_owned_parameters(unit))
+
     def _collect_owned_parameters(self, unit: nn.Module) -> set[nn.Parameter]:
         """Collect this unit's parameters, excluding nested FSDP units."""
         parameters = set()

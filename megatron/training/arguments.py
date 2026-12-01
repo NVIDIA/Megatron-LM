@@ -3539,6 +3539,9 @@ def _add_experimental_args(parser):
                        "rank gets an equal shard. If set, pack each group without padding and split "
                        "it into generally unequal per-rank shards at row boundaries (32-row block "
                        "boundaries for MXFP8).")
+    group.add_argument("--megatron-fsdp-min-sharded-unit-size", type=int, default=0,
+                       help="Megatron-FSDP v2 only. Dense FSDP units with fewer parameter elements "
+                       "keep replicated compute weights and are never all-gathered.")
     group.add_argument(
             '--megatron-fsdp-enable-fine-grained-param-gather',
             action='store_true',
