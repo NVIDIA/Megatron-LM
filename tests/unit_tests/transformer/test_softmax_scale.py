@@ -32,6 +32,7 @@ from megatron.core.models.common.embeddings import _yarn_get_mscale, rope_utils
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_submodules,
 )
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention import (
     HAVE_FUSED_QKV_ROPE,
@@ -45,7 +46,7 @@ from megatron.core.transformer.multi_latent_attention import (
     MLASelfAttentionSubmodules,
 )
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, nan_filled_uninitialized_memory
 
 _ATTN_MODULE = 'megatron.core.transformer.attention'
 
@@ -470,6 +471,7 @@ def _yarn_config(
     softmax_type="vanilla",
     no_rope_freq=None,
     fused_single_qkv_rope=False,
+    bf16=False,
 ):
     config = TransformerConfig(
         num_layers=2,
@@ -482,6 +484,8 @@ def _yarn_config(
         attention_dropout=0.0,
         no_rope_freq=no_rope_freq,
         fused_single_qkv_rope=fused_single_qkv_rope,
+        bf16=bf16,
+        params_dtype=torch.bfloat16 if bf16 else torch.float32,
     )
     # gpt-oss YaRN settings: concentration factor 0.1 * ln(32) + 1.
     config.yarn_rotary_scaling_factor = 32.0
@@ -496,9 +500,10 @@ def _make_yarn_self_attention(
     softmax_type="vanilla",
     no_rope_freq=None,
     fused_single_qkv_rope=False,
+    bf16=False,
 ):
     config = _yarn_config(
-        apply_rope_fusion, softmax_scale, softmax_type, no_rope_freq, fused_single_qkv_rope
+        apply_rope_fusion, softmax_scale, softmax_type, no_rope_freq, fused_single_qkv_rope, bf16
     )
     submodules = get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules
     attn = SelfAttention(config, submodules, layer_number=1, attn_mask_type=AttnMaskType.causal)
@@ -521,13 +526,13 @@ def _make_yarn_cross_attention(apply_rope_fusion):
     return attn.cuda()
 
 
-def _assert_matches(got_all, ref_all):
+def _assert_matches(got_all, ref_all, tol=1e-3):
     (out, dx, dw), (ref_out, ref_dx, ref_dw) = got_all, ref_all
     assert dw.keys() == ref_dw.keys()
     # Bound relative to each tensor's largest value. The paths round differently (TF32 GEMMs)
     # by well under it; dropping the factor squared from the softmax scale exceeds it >10x.
     for got, ref in [(out, ref_out), (dx, ref_dx)] + [(dw[n], ref_dw[n]) for n in dw]:
-        torch.testing.assert_close(got, ref, rtol=0, atol=1e-3 * ref.abs().max().item())
+        torch.testing.assert_close(got, ref, rtol=0, atol=tol * ref.abs().max().item())
 
 
 def _run(attn, x, **kwargs):
@@ -701,3 +706,56 @@ class TestYarnRopeFusionSoftmaxScale(_GpuTestFixtureBase):
             _assert_matches(
                 _run(fused, x, rotary_pos_emb=freqs), _run(unfused, x, rotary_pos_emb=freqs)
             )
+
+    def test_packed_rows_past_last_sequence_get_zero_grads(self, monkeypatch):
+        """10 packed rows, padded sequence boundaries [0, 4, 8], nonzero hidden states in the last
+        two. TE's attention gives those rows zero gradients. TE's fused THD RoPE skips them in
+        backward, leaving their gradient uninitialized (NaN-filled here); that must not reach the
+        QKV projection's gradients, which must match the path without RoPE fusion."""
+        te_rope = pytest.importorskip("transformer_engine.pytorch.attention.rope")
+        te_rope_backward = te_rope.FusedRoPEFunc.backward
+
+        def nan_filled_rope_backward(ctx, grad_output):
+            # Only the RoPE backward's allocation is under test.
+            with nan_filled_uninitialized_memory():
+                return te_rope_backward(ctx, grad_output)
+
+        monkeypatch.setattr(
+            te_rope.FusedRoPEFunc, "backward", staticmethod(nan_filled_rope_backward)
+        )
+
+        # Attention on THD input needs BF16.
+        unfused = _make_yarn_self_attention(False, bf16=True)
+        fused = _make_yarn_self_attention(True, bf16=True)
+        fused.load_state_dict(unfused.state_dict())
+        num_rows, max_seqlen, head_dim = 10, 4, unfused.config.kv_channels
+
+        def boundaries():
+            return torch.tensor([0, 4, 8], dtype=torch.int32, device="cuda")
+
+        packed_seq_params = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=boundaries(),
+            cu_seqlens_kv=boundaries(),
+            cu_seqlens_q_padded=boundaries(),
+            cu_seqlens_kv_padded=boundaries(),
+            max_seqlen_q=max_seqlen,
+            max_seqlen_kv=max_seqlen,
+        )
+        hidden_size = unfused.config.hidden_size
+        x = torch.randn(num_rows, 1, hidden_size, device="cuda", dtype=torch.bfloat16)
+        freqs = torch.rand(max_seqlen, 1, 1, head_dim, device="cuda") * 8
+        kwargs = dict(rotary_pos_emb=freqs, packed_seq_params=packed_seq_params)
+
+        ref = _run(unfused, x, **kwargs)
+        with patch.object(
+            rope_utils,
+            "fused_apply_rotary_pos_emb_thd",
+            wraps=rope_utils.fused_apply_rotary_pos_emb_thd,
+        ) as fused_rope:
+            got = _run(fused, x, **kwargs)
+        assert fused_rope.call_count == 2  # q and k use TE's fused THD RoPE.
+        dx = got[1]
+        assert torch.equal(dx[8:], torch.zeros_like(dx[8:]))
+        # The paths round q and k differently in BF16. A leaked NaN fails at any bound.
+        _assert_matches(got, ref, tol=5e-2)

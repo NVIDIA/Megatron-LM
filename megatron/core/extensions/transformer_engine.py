@@ -4117,6 +4117,29 @@ try:
 
             return apply_rotary_pos_emb(t, freqs, tensor_format="sbhd", fused=True)
 
+    class _ZeroGradPastLastSequence(torch.autograd.Function):
+        """Identity whose backward zeroes the rows at or past cu_seqlens[-1] // cp_size.
+
+        TE's fused THD RoPE backward skips those rows of its torch.empty gradient.
+        """
+
+        @staticmethod
+        def forward(ctx, t, cu_seqlens, cp_size):
+            """Return t unchanged."""
+            ctx.save_for_backward(cu_seqlens)
+            ctx.cp_size = cp_size
+            return t
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            """Zero the gradient of the rows past the last sequence."""
+            (cu_seqlens,) = ctx.saved_tensors
+            # A device-side mask, so no host sync and CUDA graphs can capture it.
+            rows = torch.arange(grad_output.shape[0], device=grad_output.device)
+            past_last = rows >= cu_seqlens[-1] // ctx.cp_size
+            past_last = past_last.view(-1, *([1] * (grad_output.dim() - 1)))
+            return grad_output.masked_fill(past_last, 0), None, None
+
     def fused_apply_rotary_pos_emb_thd(
         t: torch.Tensor,
         cu_seqlens: torch.Tensor,
@@ -4132,6 +4155,11 @@ try:
             assert is_te_min_version("2.3.0"), "Only TE >= 2.3.0 supports interleaved fused RoPE."
         # TE's fused RoPE reads freqs rows from the data pointer and ignores strides.
         freqs = freqs.contiguous()
+
+        if torch.is_grad_enabled() and t.requires_grad:
+            # TE leaves the gradient of rows past the last sequence (tail padding) unwritten. Give
+            # them zero gradient, as attention and unfused RoPE do.
+            t = _ZeroGradPastLastSequence.apply(t, cu_seqlens, cp_size)
 
         if is_te_min_version("2.3.0", check_equality=True):
             return apply_rotary_pos_emb(

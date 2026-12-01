@@ -14,7 +14,7 @@ from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import Yar
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_torch_min_version
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, nan_filled_uninitialized_memory
 
 try:
     import triton
@@ -217,6 +217,44 @@ class TestApplyRotaryPosEmbTHD:
 
         torch.testing.assert_close(outputs[1][0], outputs[0][0], **dtype_tols(torch.bfloat16))
         torch.testing.assert_close(outputs[1][1], outputs[0][1], **dtype_tols(torch.bfloat16))
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.skipif(
+        rope_utils_module.fused_apply_rotary_pos_emb_thd is None,
+        reason="TE fused RoPE not available",
+    )
+    @pytest.mark.parametrize("cp_size", [1, 2])
+    def test_fused_rows_past_last_sequence_get_zero_grad(self, cp_size):
+        """10 rows, sequence boundaries [0, 4, 8] per CP rank. TE's fused THD RoPE skips the last
+        two rows in backward and leaves their gradient uninitialized (NaN-filled here). Attention
+        gives those rows zero gradients, and with them unfused RoPE does too; so must fused RoPE."""
+        cp_group = FakeCPGroup(size=cp_size, rank=0)
+        cu_seqlens = torch.tensor([0, 4, 8], dtype=torch.int32, device="cuda") * cp_size
+        t = torch.randn(10, 2, 8, device="cuda")
+        freqs = torch.randn(4 * cp_size, 1, 1, 8, device="cuda")
+        grad = torch.randn_like(t)
+        grad[8:] = 0
+        outputs = []
+        for fused in (False, True):
+            config = TransformerConfig(num_attention_heads=2, num_layers=1, apply_rope_fusion=fused)
+            x = t.clone().requires_grad_(True)
+            with nan_filled_uninitialized_memory():
+                y = apply_rotary_pos_emb(
+                    x,
+                    freqs,
+                    config,
+                    cu_seqlens=cu_seqlens,
+                    cp_group=cp_group,
+                    max_seqlen=4 * cp_size,
+                )
+                y.backward(grad)
+            # Fused RoPE leaves the last two output rows unwritten too; attention never reads them.
+            outputs.append((y[:8], x.grad))
+
+        (ref_out, ref_grad), (out, x_grad) = outputs
+        torch.testing.assert_close(out, ref_out)
+        torch.testing.assert_close(x_grad, ref_grad)
+        assert torch.equal(x_grad[8:], torch.zeros_like(x_grad[8:]))
 
     def test_packed_freqs_returns_offset_mapped_output_for_context_parallel(self):
         cp_group = FakeCPGroup(size=2, rank=0)

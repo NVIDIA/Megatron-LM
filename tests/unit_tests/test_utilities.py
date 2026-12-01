@@ -1,4 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+import contextlib
 import gc
 import os
 from argparse import Namespace
@@ -119,6 +120,21 @@ def _restore_torch_settings(settings):
         torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
         torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,
     ) = settings["matmul"]
+
+
+@contextlib.contextmanager
+def nan_filled_uninitialized_memory():
+    """Fill torch.empty memory with NaN, so memory a kernel leaves unwritten shows."""
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    fill = torch.utils.deterministic.fill_uninitialized_memory
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.utils.deterministic.fill_uninitialized_memory = True
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+        torch.utils.deterministic.fill_uninitialized_memory = fill
 
 
 def test_restore_torch_settings_with_frozen_backend_flags():
