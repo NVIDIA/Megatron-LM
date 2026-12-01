@@ -293,6 +293,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     runtime_policy=RuntimePolicy(
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
+                        max_inflight_reductions=ddp_config.megatron_fsdp_max_inflight_reductions,
                     ),
                 )
             )

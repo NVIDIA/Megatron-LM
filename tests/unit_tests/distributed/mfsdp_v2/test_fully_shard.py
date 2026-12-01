@@ -471,6 +471,65 @@ def test_losses_match_baseline(
     )
 
 
+@pytest.mark.parametrize("max_inflight_reductions", [2, None], ids=["two", "unbounded"])
+def test_inflight_reductions_match_baseline(distributed_setup, max_inflight_reductions):
+    """HFSDP losses match single-rank SGD when backward runs ahead of gradient reductions.
+
+    Gradients are packed on the reduction stream, so compute only waits for the reduction
+    ``max_inflight_reductions`` groups back. That changes when reductions run, not what
+    they compute.
+    """
+    world_size = distributed_setup.world_size
+    device = distributed_setup.device
+    if world_size % 2 != 0:
+        pytest.skip("This test requires an even number of ranks for a 2-D DP mesh.")
+
+    mesh = init_device_mesh(
+        device.type, (2, world_size // 2), mesh_dim_names=("dp_outer", "dp_inner")
+    )
+    placements = _hfsdp_placements()
+    torch.manual_seed(1234)
+    dim, num_microbatches = 8, 3
+    baseline = MultiChildModel(dim=dim, num_children=4).to(device)
+    model = MultiChildModel(dim=dim, num_children=4).to(device)
+    model.load_state_dict(baseline.state_dict())
+
+    runtime_policy = RuntimePolicy(max_inflight_reductions=max_inflight_reductions)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)) as context:
+        for layer in model.layers:
+            fully_shard(layer, mesh=mesh, placements=placements)
+        fully_shard(model, mesh=mesh, placements=placements)
+    baseline_optimizer = torch.optim.SGD(baseline.parameters(), lr=0.05)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+    fully_shard_optimizer(optimizer)
+
+    x = torch.randn(num_microbatches, 2, dim, device=device)
+    target = torch.randn(num_microbatches, 2, dim, device=device)
+
+    def train(model, optimizer) -> list[torch.Tensor]:
+        losses = []
+        for _ in range(3):
+            optimizer.zero_grad()
+            for index in range(num_microbatches):
+                mode = (
+                    GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+                    if index == num_microbatches - 1
+                    else GradientFinalizationMode.SKIP_OUTER
+                )
+                with context.finalize_gradients(mode=mode):
+                    loss = torch.nn.functional.mse_loss(model(x[index]), target[index])
+                    (loss / num_microbatches).backward()
+                losses.append(loss.detach())
+            optimizer.step()
+        return losses
+
+    torch.testing.assert_close(
+        torch.stack(train(model, optimizer)), torch.stack(train(baseline, baseline_optimizer))
+    )
+    with pytest.raises(ValueError, match="max_inflight_reductions"):
+        RuntimePolicy(max_inflight_reductions=0)
+
+
 def test_hsdp_defers_dp_outer_allreduce_to_last_microbatch(distributed_setup):
     """HSDP reduce-scatters DP-inner every microbatch but all-reduces DP-outer once.
 

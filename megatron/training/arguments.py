@@ -3024,6 +3024,9 @@ def _add_distributed_args(parser):
     group.add_argument('--overlap-outer-communication', action='store_true',
                        help="Overlap outer-DP and inner-DP gradient reductions "
                             "with Megatron-FSDP v2.")
+    group.add_argument('--megatron-fsdp-max-inflight-reductions', type=int, default=1,
+                       help="With Megatron-FSDP v2, how many parameter groups' gradient "
+                            "reductions backward compute may run ahead of.")
     group.add_argument('--no-use-layer-wise-param-layout',
                        action='store_false',
                        dest='use_layer_wise_param_layout',

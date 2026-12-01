@@ -14,6 +14,7 @@
 
 """Shared runtime state for Megatron-FSDP modules."""
 
+import collections
 import enum
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -131,6 +132,9 @@ class FsdpContext:
         # Outer all-gather separation is not implemented yet; the outer option
         # currently affects only reduction.
         self.inner_reduction_stream = torch.cuda.Stream(device)
+        self._max_inflight_reductions = runtime_policy.max_inflight_reductions
+        # Completion events of the reductions compute has not waited for, oldest first.
+        self._inflight_reductions: collections.deque[torch.cuda.Event] = collections.deque()
         self.allgather_stream = (
             torch.cuda.Stream(device)
             if overlap_allgather_reduction
@@ -260,6 +264,31 @@ class FsdpContext:
             "delayed weight-gradient computation, before consuming gradients."
         )
 
+    @property
+    def max_inflight_reductions(self) -> int | None:
+        """How many groups' gradient reductions backward compute may run ahead of."""
+        return self._max_inflight_reductions
+
+    def wait_for_inflight_reductions(self) -> None:
+        """Make compute wait until fewer than ``max_inflight_reductions`` remain in flight.
+
+        Call before handing another group's gradients to the inner reduction stream.
+        """
+        limit = self._max_inflight_reductions
+        if limit is None:
+            return
+        event = None
+        while len(self._inflight_reductions) >= limit:
+            event = self._inflight_reductions.popleft()
+        if event is not None:
+            # Events on one stream complete in order, so the newest one covers the rest.
+            self.current_stream().wait_event(event)
+
+    def record_inflight_reduction(self) -> None:
+        """Record the reduction just queued on the inner reduction stream."""
+        if self._max_inflight_reductions is not None:
+            self._inflight_reductions.append(self.inner_reduction_stream.record_event())
+
     def finish_grad_sync(self) -> None:
         """Reshard remaining weights and wait on submitted gradient reductions.
 
@@ -277,6 +306,7 @@ class FsdpContext:
         for module in self._module_names:
             module.reshard()
         self.current_stream().wait_stream(self.inner_reduction_stream)
+        self._inflight_reductions.clear()
         if self.outer_reduction_stream is not self.inner_reduction_stream:
             self.current_stream().wait_stream(self.outer_reduction_stream)
 

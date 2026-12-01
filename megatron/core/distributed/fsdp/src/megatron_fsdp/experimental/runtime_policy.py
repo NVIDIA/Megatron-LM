@@ -42,6 +42,24 @@ class RuntimePolicy:
     overlap_outer_communication: bool = False
     """Run DP-outer reduction on a separate stream, independently of all-gather overlap."""
 
+    max_inflight_reductions: int | None = 1
+    """How many parameter groups' gradient reductions backward compute may run ahead of.
+
+    ``1`` packs each group's gradients on compute once the queued reductions are done.
+    Larger values pack on the reduction stream instead, so compute does not wait for the
+    reductions queued before them: before handing over another group, it waits only for
+    the reduction this many groups earlier. Each group in flight keeps its unsharded
+    gradients and packed reduction input alive. ``None`` never waits.
+    """
+
+    def __post_init__(self) -> None:
+        """Validate the in-flight reduction bound."""
+        if self.max_inflight_reductions is not None and self.max_inflight_reductions < 1:
+            raise ValueError(
+                f"max_inflight_reductions must be positive or None, got "
+                f"{self.max_inflight_reductions}."
+            )
+
     prefetch_order: PrefetchOrder = PrefetchOrder.REGISTRATION
     """``REGISTRATION`` expects a forward/backward pass matching module
     registration order. ``RECORDED`` gathers parameters on demand and records
