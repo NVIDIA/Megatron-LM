@@ -331,8 +331,8 @@ class FsdpModule:
         try:
             for group in self._parameter_groups:
                 group._retain_unsharded_storage = True
+            self.context.allgather_stream.wait_stream(self.context.current_stream())
             if self._cuda_graph_weight_slot is None:
-                self.context.allgather_stream.wait_stream(self.context.current_stream())
                 self.unshard(Phase.FORWARD)
             else:
                 # TE enumerates Parameter objects before running any capture-time hooks.

@@ -230,10 +230,10 @@ Failed capture restores MCore-owned FSDP hooks, capture state and RNG contents. 
 cleanup failure is attached to the original exception and requires process restart; buffers
 are not released if graph reset fails. Fatal CUDA or NCCL failures also require restart.
 
-Normal training works with unmodified TE 2.20.2. Its warmup exceptions can leave temporary
-hooks: same-process retry for that boundary requires the separate
-[TE cleanup fix](https://github.com/NVIDIA/TransformerEngine/pull/3862). MCore does not own or
-remove those TE hooks.
+Normal training works with stock TE 2.20.2, which can leave temporary hooks after a
+warmup exception. Same-process retry for that boundary requires the cleanup in
+[TE #3862](https://github.com/NVIDIA/TransformerEngine/pull/3862), now merged into TE main.
+MCore does not own or remove those TE hooks.
 
 #### Focused validation and prerequisites
 
@@ -245,9 +245,9 @@ python -m torch.distributed.run --standalone --nproc-per-node=2 -m pytest -q --e
   tests/unit_tests/distributed/mfsdp_v2/test_mcore_partial_cuda_graph.py
 ```
 
-Training across evaluation and native SwiGLU checkpoint restore rely on the separate
-fixes in [#9372](https://github.com/NVIDIA/Megatron-LM/pull/9372) and
-[#9374](https://github.com/NVIDIA/Megatron-LM/pull/9374), respectively. The
+Evaluation uses the prefetch fix in [#9372](https://github.com/NVIDIA/Megatron-LM/pull/9372),
+already merged into main. Native v2 SwiGLU checkpoint restore requires
+[#9374](https://github.com/NVIDIA/Megatron-LM/pull/9374), which is still open. The
 [recorded composition tests](https://github.com/WEIXILIN0307/Megatron-LM/tree/db2c35aa762f7956aecffe43a7b896dd2a8737d3/mfsdp-v2-core-split-20261112/review-20261115)
 pin the revisions that were used to validate those paths.
 

@@ -147,8 +147,9 @@ def _build_moe_model(
         .to(torch.bfloat16)
     )
     if not hybrid:
-        assert not model.decoder.layers[0].is_moe_layer
-        assert model.decoder.layers[1].is_moe_layer
+        assert [layer.is_moe_layer for layer in model.decoder.layers] == [
+            bool(is_moe) for is_moe in config.moe_layer_freq
+        ]
     model = FullyShardedDataParallel(
         config=model_config,
         ddp_config=DistributedDataParallelConfig(
@@ -247,8 +248,8 @@ def test_partial_cuda_graph_moe_matches_eager(
     if weight_slots:
         if process_groups.dp.size() < 2:
             pytest.skip("Shared weight slots require actually sharded weights.")
-        # The first and third captured layers reuse one slot; the middle layer is MoE.
-        config = replace(config, num_layers=3, moe_layer_freq=[0, 1, 0])
+        # The first dense layer and the MoE layer reuse the same slot.
+        config = replace(config, num_layers=3, moe_layer_freq=[0, 0, 1])
     recapture = strategy == "optim_grads_params"
     torch.manual_seed(4321 + torch.distributed.get_rank())
     batches = [
