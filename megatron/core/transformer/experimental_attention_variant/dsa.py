@@ -5088,7 +5088,7 @@ class DSAttention(MegatronModule):
 
     def release_mtp_checkpoint_latent(self, packed_seq_params, attention_mask):
         """Drop the repeated layer's temporary graph reference after replay."""
-        payload = self._get_mtp_sharing_payload(packed_seq_params, attention_mask)
+        payload = self._get_mtp_sharing_payload(packed_seq_params, attention_mask, create=False)
         if payload is not None:
             payload.latent_kv_by_layer.pop(self.layer_number, None)
 
