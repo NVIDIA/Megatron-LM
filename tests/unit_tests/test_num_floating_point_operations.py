@@ -718,7 +718,7 @@ class TestAccumulatorTopology:
         import pretrain_hybrid
         from megatron.core.datasets.data_schedule import wrap_data_iterator
         from megatron.core.process_groups_config import ProcessGroupCollection
-        from megatron.training.datasets.sft_dataset import SFTDataset, SFTDatasetConfig
+        from megatron.training.datasets.sft_dataset import SFTDatasetConfig
         from tests.unit_tests.test_utilities import Utils
 
         if Utils.world_size != 4:
@@ -739,13 +739,9 @@ class TestAccumulatorTopology:
         config.virtual_pipeline_model_parallel_size = vpp
         config.context_parallel_size = cp
         config.max_seqlen_per_dp_cp_rank = 8
-        documents = [torch.arange(1, 4), torch.arange(1, 5)]
-        tokenizer = Mock(pad=0, eod=99)
-        tokenizer.tokenize_conversation.side_effect = [(doc, doc) for doc in documents]
         run_config.data.dataset = SFTDatasetConfig(
             sequence_length=12,
             random_seed=1,
-            tokenizer=tokenizer,
             reset_position_ids=False,
             reset_attention_mask=False,
             eod_mask_loss=False,
@@ -753,15 +749,20 @@ class TestAccumulatorTopology:
         )
         monkeypatch.setattr(pretrain_hybrid, "get_timers", Mock())
 
-        dataset = object.__new__(SFTDataset)
-        dataset.config = run_config.data.dataset
-        dataset.dataset = [[{"role": "system"}, {"role": "system"}]]
-        dataset.indices = [0]
-        dataset.padding_divisor = 4
-        sample = torch.utils.data.default_collate([dataset[0]])
+        tokens = torch.arange(12, device="cuda").unsqueeze(0)
+        cu = torch.tensor([[0, 4, 12]], dtype=torch.int32, device="cuda")
+        sample = dict(
+            tokens=tokens,
+            labels=tokens,
+            position_ids=tokens,
+            loss_mask=torch.ones_like(tokens).float(),
+            cu_seqlens=cu,
+            cu_seqlens_padded=cu,
+            max_seqlen=cu.diff().max().reshape(1),
+        )
         stages = range(vpp) if vpp else (None,)
-        # The three- and four-token documents occupy four and eight physical positions.
-        expected = (7 * pg.dp.size(), 25 * pg.dp.size())
+        # Each DP replica contributes one copy of the two documents.
+        expected = ((4 + 8) * pg.dp.size(), (4**2 + 8**2) * pg.dp.size())
         for scheduler in (None, "dp_balanced"):
             config.sequence_packing_scheduler = scheduler
             iterators = [iter([sample.copy()]) if pg.tp.rank() == 0 else None for _ in stages]
