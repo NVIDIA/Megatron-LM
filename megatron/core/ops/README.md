@@ -244,6 +244,16 @@ Say DSA gains a third fused backend, `flashinfer`, next to `tilelang` and `cudnn
    `reference.py` for the new hooks, and run the existing DSA suites with the new
    backend name.
 
+## Liger dense SwiGLU
+
+`--swiglu --disable-bias-linear --swiglu-impl liger` selects the optional
+`liger-kernel>=0.8.5` implementation for a dense `MLP` with SwiGLU fusion enabled.
+It consumes the per-rank concatenated gate/up projection directly, does not overwrite
+that tensor during backward, and adds no parameters or collectives. Bias, clamping,
+MoE, FP8 activation storage, and activation offload are outside this backend's contract.
+The default `native` uses Megatron's own fused path. This setting does not select
+Liger for any other operation.
+
 ## Liger vocab-parallel cross entropy
 
 Install `liger-kernel>=0.8.5` (the dev image has it) and select

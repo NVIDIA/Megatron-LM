@@ -361,6 +361,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "rotary_interleaved": False,
     "sequence_parallel": True,
     "softmax_scale": None,
+    "swiglu_impl": "native",
     "softmax_type": "vanilla",
     "symmetric_ar_type": None,
     "tensor_model_parallel_size": 2,

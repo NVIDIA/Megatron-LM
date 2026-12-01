@@ -333,6 +333,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     # ---------------------------------------------------------------- apex CUDA extensions and local TP layers
     KernelEntry(
+        name="liger_dense_swiglu",
+        sources=("megatron/core/ops/activation/backends.py",),
+        tests=(K + "test_liger_swiglu.py",),
+        kind="external-lib",
+    ),
+    KernelEntry(
         name="liger_rmsnorm",
         sources=("megatron/core/ops/norm/liger_norm.py",),
         tests=(K + "test_liger_norm.py",),

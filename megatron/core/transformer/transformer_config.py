@@ -661,6 +661,9 @@ class TransformerConfig(ModelParallelConfig):
     bias_activation_fusion: bool = False
     """If True, fuses bias addition and the activation function when possible."""
 
+    swiglu_impl: Literal["native", "liger"] = "native"
+    """Implementation of dense, fused SwiGLU. Liger supports plain bias-free gated SiLU."""
+
     masked_softmax_fusion: bool = False
     """If True, uses softmax fusion."""
 
@@ -1922,6 +1925,42 @@ class TransformerConfig(ModelParallelConfig):
                 )
             setattr(new_config, name, value)
         return new_config
+
+    def validate_liger_swiglu(self, *, is_expert: bool = False) -> None:
+        """Check the effective MLP config, including copies specialized by model builders."""
+        if not (
+            self.bias_activation_fusion
+            and self.gated_linear_unit
+            and self.activation_func is F.silu
+        ):
+            raise ValueError("Liger SwiGLU requires fused, gated SiLU activation")
+        if (
+            self.add_bias_linear
+            or self.glu_linear_offset
+            or self.activation_func_clamp_value is not None
+            or self.activation_func_tanh_clamp_scale is not None
+            or self.activation_func_tanh_clamp_scale_linear is not None
+        ):
+            raise ValueError("Liger SwiGLU requires bias-free, unclamped gate/up projections")
+        if (
+            self.activation_func_fp8_input_store
+            or self.cpu_offloading
+            or self.fine_grained_activation_offloading
+        ):
+            raise ValueError(
+                "Liger SwiGLU does not support FP8 input storage or activation offloading"
+            )
+        if (
+            is_expert
+            or self.num_moe_experts is not None
+            or self.use_te_activation_func
+            or self.use_transformer_engine_op_fuser
+            or self.use_kitchen
+            or self.transformer_impl == "inference_optimized"
+        ):
+            raise ValueError(
+                "Liger SwiGLU requires a dense MLP without alternate activation fusers"
+            )
 
     def _validate_cp_layouts(self) -> None:
         """Validate context-parallel layout settings."""
@@ -3898,6 +3937,11 @@ class TransformerConfig(ModelParallelConfig):
                 "Shared expert GLU interleave is not supported with GTP weight sharding. "
                 "Disable shared expert GLU interleave or GTP weight sharding."
             )
+
+        if self.swiglu_impl not in ("native", "liger"):
+            raise ValueError("swiglu_impl must be 'native' or 'liger'")
+        if self.swiglu_impl == "liger":
+            self.validate_liger_swiglu()
 
         if self.bias_activation_fusion:
             if self.activation_func not in [F.gelu, F.silu, quick_gelu]:

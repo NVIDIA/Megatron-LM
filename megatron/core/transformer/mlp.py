@@ -25,6 +25,7 @@ from megatron.core.fusions.fused_bias_geglu import (
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl, weighted_bias_swiglu_impl
 from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
+from megatron.core.ops.activation.backends import select_dense_swiglu
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -207,6 +208,9 @@ class MLP(MegatronModule):
         super().__init__(config=config)
 
         self.config: TransformerConfig = config
+        if config.swiglu_impl == "liger":
+            config.validate_liger_swiglu(is_expert=is_expert)
+        self._dense_swiglu = select_dense_swiglu(config.swiglu_impl)
 
         self.input_size = input_size if input_size != None else self.config.hidden_size
 
@@ -292,6 +296,10 @@ class MLP(MegatronModule):
                 original_dtype = intermediate_parallel.dtype
                 intermediate_parallel = intermediate_parallel * per_token_scale.unsqueeze(-1)
                 intermediate_parallel = intermediate_parallel.to(original_dtype)
+        elif self._dense_swiglu is not None:
+            if per_token_scale is not None:
+                raise ValueError("Liger dense SwiGLU does not accept per-token expert weights")
+            intermediate_parallel = self._dense_swiglu(intermediate_parallel, bias_parallel)
         elif self.config.bias_activation_fusion:
             if per_token_scale is not None:
                 if self.activation_func == F.silu and self.config.gated_linear_unit:
