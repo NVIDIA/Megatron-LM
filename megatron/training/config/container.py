@@ -571,7 +571,17 @@ class PretrainConfigContainer(ConfigContainerBase):
             if transformer is not None and transformer.moe_shortcut_connection:
                 raise ValueError("FSDP does not support MoE shortcut connections.")
             if transformer is not None and transformer.moe_megakernel_backend == "mok":
-                raise ValueError("MOK has not been validated with FSDP.")
+                from megatron.core.transformer.loop.guards import (
+                    fixed_glm_mok_zero3,
+                    lockstep_rsbf_mok_zero2,
+                )
+
+                if isinstance(self.ddp, TorchFullyShardedDataParallelConfig) or not (
+                    fixed_glm_mok_zero3(transformer, self.ddp)
+                    or lockstep_rsbf_mok_zero2(transformer, self.ddp)
+                ):
+                    raise ValueError("MoK requires fixed-depth BF16 RSBF ZeRO-2 or fixed two-pass "
+                                     "standard GLM owner-only MXFP8 ZeRO-3")
         if transformer is not None:
             if self.ddp.fp8_param_gather and not transformer.fp8:
                 raise ValueError("FP8 parameter gathering requires FP8 compute.")

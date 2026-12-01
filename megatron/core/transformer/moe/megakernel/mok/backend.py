@@ -41,6 +41,7 @@ class MoKMegakernel(MegakernelBackend):
 
     virtual_layout: MoKVirtualLayout | None = None
     checkpoint_forward_context: bool = False
+    fsdp_sharded_weights: bool = False
 
     def __init__(
         self,
@@ -156,7 +157,6 @@ class MoKMegakernel(MegakernelBackend):
         # MegatronModule.set_is_first_microbatch discovers this attribute and resets it
         # once per optimizer iteration, matching TE's weight-cache lifecycle.
         self.is_first_microbatch = True
-        self.fsdp_sharded_weights = False
         # Cached MOK-consumable views, not weight copies: payloads alias MCore/TE
         # storage. BF16 weights update in place; MXFP8 converted scales refresh
         # once per optimizer iteration while retaining graph-captured addresses.
