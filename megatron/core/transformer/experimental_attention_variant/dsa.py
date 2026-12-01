@@ -4103,12 +4103,13 @@ def current_dsa_checkpoint_phase() -> CheckpointPhase:
     return CheckpointPhase.NONE if call is None else call.phase
 
 
-def dsa_checkpoint_phase_wrapper(function):
-    """Mark a reentrant checkpoint function's original call and its backward replay.
+def dsa_checkpoint_phase_wrapper(function, *, nonreentrant=False):
+    """Mark the original checkpoint call and its backward replay.
 
     A reentrant checkpoint runs its original call without grad, so a replay can follow only
     when the wrapper is built with grad enabled (outside the checkpoint), the call itself runs
-    without grad, and an argument requires grad. Every later call is a replay.
+    without grad, and an argument requires grad. An explicitly non-reentrant checkpoint
+    keeps grad enabled during the original call. Every later call is a replay.
     """
     replay_expected = torch.is_grad_enabled()
     called = False
@@ -4122,7 +4123,7 @@ def dsa_checkpoint_phase_wrapper(function):
             phase = CheckpointPhase.REPLAY
         elif (
             replay_expected
-            and not torch.is_grad_enabled()
+            and (nonreentrant or not torch.is_grad_enabled())
             and any(isinstance(arg, torch.Tensor) and arg.requires_grad for arg in args)
         ):
             phase = CheckpointPhase.FIRST_FORWARD

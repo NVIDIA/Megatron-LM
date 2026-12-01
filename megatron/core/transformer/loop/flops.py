@@ -275,7 +275,6 @@ def mor_router_forward_flops(tokens, hidden_size, loop_iterations):
 
 def head_schedule_work(stack, tokens, squared_lengths, sequence):
     """Charge replay to the vocabulary projections that training reconstructs in backward."""
-    terms = stack.head_work_terms(tokens, squared_lengths, sequence)
     head = getattr(stack, "_loop_head", None)
     config = getattr(stack, "config", None)
     linear_ce = (
@@ -299,6 +298,7 @@ def head_schedule_work(stack, tokens, squared_lengths, sequence):
     )):
         yield from _selected_glm_head_work(stack, tokens, squared_lengths, sequence, linear_ce)
         return
+    terms = stack.head_work_terms(tokens, squared_lengths, sequence)
     for index, (work, backward_factor) in enumerate(terms):
         # The first term is the LM projection. With MTP the final term is the
         # sum of all draft projections. LinearCE recreates each vocab split once.
