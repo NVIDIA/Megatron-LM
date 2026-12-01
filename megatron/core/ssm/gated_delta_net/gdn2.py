@@ -342,7 +342,7 @@ class GatedDeltaNet2(_GDNBase):
         gate = kernel_inputs.pop("gate")
         nvtx_range_pop(suffix="prepare_input_for_gated_delta_rule")
 
-        if self.offload_gdn_core_attention and self.training:
+        if self.offload_gdn_core_attention and self.training and torch.is_grad_enabled():
             # Sigmoid backward retains these unexpanded gates outside the recurrence.
             if kernel_inputs["w"].requires_grad:
                 off_interface.mark_not_offload(kernel_inputs["w"])
