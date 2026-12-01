@@ -349,10 +349,10 @@ class Utils:
     # in thousands of tests would hold thousands of groups and run out of threads ("Process
     # group watchdog thread terminated with exception: Resource temporarily unavailable").
     # destroy_model_parallel and a re-initialization release the groups, and they are destroyed
-    # when the test ends (tests/unit_tests/conftest.py): a test may still use objects built on
-    # them after a re-initialization, such as a checkpoint's device mesh. A test that must keep
-    # its groups longer turns this off in a fixture, with a comment saying why.
-    destroy_nccl_process_groups = True
+    # when the test ends: a test may still use objects built on them after a re-initialization,
+    # such as a checkpoint's device mesh. The root conftest.py turns this on for each test under
+    # DESTROY_NCCL_GROUPS_PATHS, unless its class sets keep_nccl_process_groups.
+    destroy_nccl_process_groups = False
     # NCCL groups released during the current test, destroyed when it ends.
     released_nccl_groups = []
 
