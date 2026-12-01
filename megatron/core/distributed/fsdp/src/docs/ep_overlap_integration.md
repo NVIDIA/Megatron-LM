@@ -17,7 +17,7 @@ The EP overlap schedule (implemented by the combined 1F1B scheduler and enabled 
 
 | Registration | Lifetime | Responsibility |
 | --- | --- | --- |
-| `setup_mfsdp_v2_ep_overlap()` calls `register_fsdp_module_hooks()` after wrapping | Persistent hooks on the model | Gather an owning unit before a parameter-bearing submodule's forward or backward; release gathered parameters after evaluation forwards. |
+| The MFSDP v2 adapter constructor calls `register_fsdp_module_hooks()` after sharding | Persistent hooks on the model | Gather an owning unit before a parameter-bearing submodule's forward or backward; release gathered parameters after evaluation forwards. |
 | Schedule callbacks bound by `register_fsdp_hooks()` | One microbatch's schedule plan | Release layer parameters after forward; complete each unit at its last backward use; complete the remaining units at the chunk boundary. |
 
 The adapter sets `SchedulePolicy.register_hooks=False` for EP overlap, so the ordinary FSDP module hooks and the per-unit gradient countdown do not duplicate these operations. The persistent hooks stay registered across microbatches, while schedule callbacks are bound per plan and dropped by `release_state()`.

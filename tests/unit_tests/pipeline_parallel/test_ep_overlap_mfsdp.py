@@ -35,10 +35,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_mtp_block_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
-from megatron.core.pipeline_parallel.combined_1f1b import (
-    combined_forward_backward_step,
-    setup_mfsdp_v2_ep_overlap,
-)
+from megatron.core.pipeline_parallel.combined_1f1b import combined_forward_backward_step
 from megatron.core.pipeline_parallel.utils import set_streams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -147,7 +144,6 @@ def test_ep_overlap_mtp(distributed_setup, monkeypatch, delay_wgrad, mtp_num_lay
             module=Float16Module(config, model),
             pg_collection=pg_collection,
         )
-        setup_mfsdp_v2_ep_overlap([wrapped])
         units = [module for module in wrapped.modules() if isinstance(module, FsdpModule)]
         expected_completions = dict.fromkeys(units, 1)
         completions = Counter()

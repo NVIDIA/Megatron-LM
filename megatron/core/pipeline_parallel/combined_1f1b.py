@@ -1,9 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import contextlib
-from collections.abc import Sequence
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, List, Union
+from typing import List, Union
 
 import torch
 
@@ -13,7 +12,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import (
 )
 from megatron.core.enums import Fp8Recipe
 from megatron.core.fp8_utils import get_fp8_context
-from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import register_fsdp_module_hooks
 from megatron.core.pipeline_parallel.utils import (
     AbstractSchedulePlan,
     ScheduleNode,
@@ -21,10 +19,6 @@ from megatron.core.pipeline_parallel.utils import (
     set_streams,
 )
 from megatron.core.utils import get_attr_wrapped_model
-
-if TYPE_CHECKING:
-    from megatron.core.distributed.fsdp.mcore_adapter_v2 import FullyShardedDataParallelV2
-
 
 # Types
 Shape = Union[List[int], torch.Size]
@@ -39,12 +33,6 @@ def _release_tensor_storage(tensors):
         if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
             tensor.record_stream(torch.cuda.current_stream())
             tensor.untyped_storage().resize_(0)
-
-
-def setup_mfsdp_v2_ep_overlap(model_chunks: Sequence["FullyShardedDataParallelV2"]) -> None:
-    """Install persistent hooks for overlap-enabled MFSDP v2 chunks after wrapping."""
-    for chunk in model_chunks:
-        register_fsdp_module_hooks(chunk.module)
 
 
 def combined_1f1b_schedule_for_no_pipelining(
