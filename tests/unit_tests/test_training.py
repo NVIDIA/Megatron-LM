@@ -116,20 +116,28 @@ def test_entrypoint_loss_checks_read_rerun_config(
 ):
     with patch("logging.basicConfig"):
         entrypoint = importlib.import_module(module_name)
-    # Unmigrated application inputs only; there are no rerun fields in args.
-    monkeypatch.setattr(
-        entrypoint, "get_args", lambda: SimpleNamespace(logits_load_dir=None, loss_alpha=1)
-    )
-    if hasattr(entrypoint, "has_nvidia_modelopt"):
-        monkeypatch.setattr(entrypoint, "has_nvidia_modelopt", False)
+    if module_name in ("pretrain_gpt", "pretrain_hybrid"):
+        # GPT and Hybrid inject a configured callback; the shared module owns its checks.
+        from megatron.training import losses as loss_owner
+    else:
+        loss_owner = entrypoint
+        # Unmigrated application inputs only; there are no rerun fields in args.
+        monkeypatch.setattr(
+            entrypoint, "get_args", lambda: SimpleNamespace(logits_load_dir=None, loss_alpha=1)
+        )
+        if hasattr(entrypoint, "has_nvidia_modelopt"):
+            monkeypatch.setattr(entrypoint, "has_nvidia_modelopt", False)
     machine = Mock()
-    monkeypatch.setattr(entrypoint, "get_rerun_state_machine", lambda: machine)
+    monkeypatch.setattr(loss_owner, "get_rerun_state_machine", lambda: machine)
     run_config.rerun_state_machine.check_for_nan_in_loss = nan_check
     run_config.rerun_state_machine.check_for_spiky_loss = spiky_check
     if loss_factor is not None:
         run_config.rerun_state_machine.spiky_loss_factor = loss_factor
     values = torch.ones(2, device="cuda")
-    if module_name == "train_rl":
+    if module_name in ("pretrain_gpt", "pretrain_hybrid"):
+        result = entrypoint.build_loss_func(run_config)(values, values)
+        expected_nan_checks = 2
+    elif module_name == "train_rl":
         result = entrypoint.loss_func(values, values, values, values, values, values, 1, values)
         expected_nan_checks = 1
     else:
@@ -656,6 +664,234 @@ class TestPackedSampleAccounting:
         run_config.train = TrainingConfig(train_iters=39, train_samples=10_000)
 
         assert _get_optimizer_param_scheduler_increment(args, 3342) == 3342
+
+
+class TestStepBatchSizeScheduleIterationHorizon:
+    """Iteration-based LR and weight decay phases end on the configured iterations when a
+    step batch size schedule changes the number of samples per iteration."""
+
+    TRAIN_ITERS = 100
+    MAX_LR = 1e-3
+    MIN_LR = 1e-4
+    END_WD = 0.1
+
+    def _build_scheduler(self, monkeypatch, run_config, schedule, data_parallel_size, **lr_args):
+        from megatron.core import num_microbatches_calculator as calculator
+        from megatron.training import global_vars
+        from megatron.training.config.container import PretrainConfigContainer
+        from megatron.training.config.training_config import SchedulerConfig
+
+        # The schedule uses 8 samples per iteration for the first 400 samples (50 iterations),
+        # then 16. Without --global-batch-size, validate_args sets it to mbs * dp size.
+        global_batch_size = 8 if schedule is None else data_parallel_size
+        run_config.train = TrainingConfig(
+            micro_batch_size=1,
+            global_batch_size=global_batch_size,
+            train_iters=self.TRAIN_ITERS,
+            step_batch_size_schedule=schedule,
+        )
+        run_config.optimizer.lr = self.MAX_LR
+        run_config.optimizer.min_lr = self.MIN_LR
+        monkeypatch.setattr(run_config, "get_batch_parallel_size", lambda: data_parallel_size)
+        args = SimpleNamespace(
+            lr_warmup_init=0.0,
+            lr_decay_style="cosine",
+            lr_wsd_decay_style="linear",
+            lr_decay_iters=None,
+            lr_wsd_decay_iters=None,
+            lr_warmup_fraction=None,
+            lr_warmup_iters=0,
+            start_weight_decay=0.0,
+            end_weight_decay=self.END_WD,
+            weight_decay_incr_style="linear",
+            use_checkpoint_opt_param_scheduler=False,
+            override_opt_param_scheduler=False,
+        )
+        vars(args).update(lr_args)
+        monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
+        run_config.scheduler = SchedulerConfig()
+        for key, value in vars(args).items():
+            if hasattr(run_config.scheduler, key):
+                setattr(run_config.scheduler, key, value)
+        # Startup order: finalize() resolves the horizons, then the runtime services create
+        # the global calculator.
+        monkeypatch.setattr(calculator, "_GLOBAL_NUM_MICROBATCHES_CALCULATOR", None)
+        PretrainConfigContainer._resolve_scheduler_step_fields(run_config)
+        assert calculator._GLOBAL_NUM_MICROBATCHES_CALCULATOR is None
+        calculator.init_num_microbatches_calculator(
+            rank=0,
+            global_batch_size=global_batch_size,
+            micro_batch_size=1,
+            data_parallel_size=data_parallel_size,
+            step_batch_size_schedule=schedule,
+        )
+        optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=0.0)
+        scheduler = training.get_optimizer_param_scheduler(optimizer)
+        return args, optimizer, scheduler
+
+    @staticmethod
+    def _first_iteration(values, predicate, start=1):
+        """1-based iteration of the first value at or after ``start`` matching ``predicate``."""
+        return next((i for i, v in enumerate(values, 1) if i >= start and predicate(v)), None)
+
+    @pytest.mark.parametrize("data_parallel_size", [1, 2])
+    @pytest.mark.parametrize("schedule", [None, "0:8 400:16"], ids=["constant", "schedule"])
+    @pytest.mark.parametrize(
+        "lr_args,warmup_end,anneal_start,decay_end",
+        [
+            ({"lr_warmup_iters": 10}, 10, None, 100),
+            ({"lr_warmup_fraction": 0.1, "lr_decay_iters": 80}, 8, None, 80),
+            (
+                {"lr_warmup_iters": 10, "lr_decay_style": "WSD", "lr_wsd_decay_iters": 20},
+                10,
+                81,
+                100,
+            ),
+        ],
+        ids=["cosine", "warmup_fraction", "wsd"],
+    )
+    def test_phases_end_on_configured_iterations(
+        self,
+        monkeypatch,
+        run_config,
+        data_parallel_size,
+        schedule,
+        lr_args,
+        warmup_end,
+        anneal_start,
+        decay_end,
+    ):
+        from megatron.core import num_microbatches_calculator as calculator
+
+        args, optimizer, scheduler = self._build_scheduler(
+            monkeypatch, run_config, schedule, data_parallel_size, **lr_args
+        )
+
+        # Step the scheduler the way train_step does.
+        lrs, wds = [], []
+        consumed_samples = 0
+        for _ in range(self.TRAIN_ITERS):
+            calculator.update_num_microbatches(consumed_samples, consistency_check=True)
+            scheduler.step(increment=_get_optimizer_param_scheduler_increment(args, None))
+            consumed_samples += calculator.get_current_global_batch_size()
+            lrs.append(optimizer.param_groups[0]["lr"])
+            wds.append(optimizer.param_groups[0]["weight_decay"])
+
+        first = self._first_iteration
+        after_warmup = warmup_end + 1
+        assert first(lrs, lambda lr: lr == pytest.approx(self.MAX_LR)) == warmup_end
+        if anneal_start is not None:
+            anneal_at = first(lrs, lambda lr: lr != pytest.approx(self.MAX_LR), start=after_warmup)
+            assert anneal_at == anneal_start
+        min_lr_at = first(lrs, lambda lr: lr == pytest.approx(self.MIN_LR), start=after_warmup)
+        assert min_lr_at == decay_end
+        assert first(wds, lambda wd: wd == pytest.approx(self.END_WD)) == self.TRAIN_ITERS
+
+    @pytest.mark.parametrize(
+        "schedule,expected",
+        [(None, 50.5 * 8), ("0:8 400:16", 400 + 0.5 * 16)],
+        ids=["constant", "schedule"],
+    )
+    def test_fractional_warmup_iterations(self, monkeypatch, run_config, schedule, expected):
+        # 0.5 * 101 = 50.5 warmup iterations. Under the schedule the half iteration uses the
+        # batch of iteration 51, the first one at 16 samples.
+        _, _, scheduler = self._build_scheduler(
+            monkeypatch,
+            run_config,
+            schedule,
+            data_parallel_size=1,
+            lr_warmup_fraction=0.5,
+            lr_decay_iters=101,
+        )
+
+        assert scheduler.lr_warmup_steps == pytest.approx(expected)
+
+    @pytest.mark.parametrize("data_parallel_size", [1, 2])
+    @pytest.mark.parametrize(
+        "lr_args",
+        [
+            {"lr_warmup_iters": 10},
+            {"lr_warmup_fraction": 0.125, "lr_decay_iters": 80},
+            {"lr_decay_style": "WSD", "lr_wsd_decay_iters": 20},
+            {"lr_decay_style": "WSD", "lr_wsd_decay_iters": 150},
+        ],
+        ids=["warmup_iters", "warmup_fraction", "wsd", "wsd_longer_than_decay"],
+    )
+    def test_one_entry_schedule_matches_constant_batch(
+        self, monkeypatch, run_config, data_parallel_size, lr_args
+    ):
+        horizons = []
+        for schedule in (None, "0:8"):
+            _, _, scheduler = self._build_scheduler(
+                monkeypatch, run_config, schedule, data_parallel_size, **lr_args
+            )
+            horizons.append(
+                (
+                    scheduler.lr_warmup_steps,
+                    scheduler.lr_decay_steps,
+                    scheduler.wsd_decay_steps,
+                    scheduler.wd_incr_steps,
+                )
+            )
+
+        assert horizons[1] == horizons[0]
+
+    @pytest.mark.parametrize("sft", [False, True], ids=["sample_thresholds", "sft_tokens"])
+    def test_finalize_resolves_horizons_before_calculator_exists(
+        self, monkeypatch, run_config, sft
+    ):
+        from megatron.core import num_microbatches_calculator as calculator
+        from megatron.training.config import DataConfig
+        from megatron.training.datasets.sft_dataset import MockSFTDataset, SFTDatasetConfig
+
+        schedule = "0:8 400:16"
+        if sft:
+            # finalize() sets the pack width to max_seq_length_per_sample (32), so the
+            # 12800-token threshold is 400 samples. The 16-token sequence_length would give 800.
+            schedule = "0:8 12800:16"
+            run_config.model.seq_length = 64
+            run_config.model.transformer.max_seq_length_per_sample = 32
+            run_config.data = DataConfig(
+                dataset=SFTDatasetConfig(
+                    random_seed=1234,
+                    sequence_length=16,
+                    reset_position_ids=False,
+                    reset_attention_mask=False,
+                    eod_mask_loss=False,
+                ),
+                dataset_type=MockSFTDataset,
+            )
+        run_config.train.micro_batch_size = 1
+        run_config.train.train_iters = self.TRAIN_ITERS
+        run_config.train.step_batch_size_schedule = schedule
+        run_config.scheduler.lr_warmup_iters = 10
+        # initialize_megatron finalizes the config before the runtime services create the
+        # global calculator.
+        monkeypatch.setattr(calculator, "_GLOBAL_NUM_MICROBATCHES_CALCULATOR", None)
+
+        run_config.finalize()
+
+        # 50 iterations at 8 samples, then 50 at 16.
+        assert run_config.scheduler.lr_warmup_steps == 10 * 8
+        assert run_config.scheduler.lr_decay_steps == 50 * 8 + 50 * 16
+        assert run_config.scheduler.wd_incr_steps == 50 * 8 + 50 * 16
+        assert calculator._GLOBAL_NUM_MICROBATCHES_CALCULATOR is None
+
+    def test_max_steps_horizon_uses_scheduled_batches(self, run_config):
+        # scheduler.max_steps sets the LR, WSD and weight decay horizon to 120 iterations.
+        # Iterations 51 to 120 run at 16 samples under the schedule.
+        run_config.train.micro_batch_size = 1
+        run_config.train.train_iters = self.TRAIN_ITERS
+        run_config.train.step_batch_size_schedule = "0:8 400:16"
+        run_config.scheduler.max_steps = 120
+        run_config.scheduler.lr_decay_style = "WSD"
+
+        run_config._resolve_scheduler_step_fields()
+
+        horizon_samples = 50 * 8 + 70 * 16
+        assert run_config.scheduler.lr_decay_steps == horizon_samples
+        assert run_config.scheduler.wsd_decay_steps == horizon_samples
+        assert run_config.scheduler.wd_incr_steps == horizon_samples
 
 
 class TestSaveGrads:
