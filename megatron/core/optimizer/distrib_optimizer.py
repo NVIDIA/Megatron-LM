@@ -76,16 +76,7 @@ from .optimizer import (
 )
 from .optimizer_config import OptimizerConfig
 from .param_layout import FullParamLayout, PerBufferParamLayout, pad_bucket_end, pad_param_start
-from .param_norm_constraints import (
-    EmbeddingMinNorm,
-    EmbeddingMinNormStats,
-    ParamNormCheck,
-    ParamNormPlan,
-    ParamNormRecipe,
-    bind_param_norm_constraint,
-    collect_param_norm_constraints,
-    get_param_norm_recipe,
-)
+from .param_norm_constraints import ParamNormCheck, ParamNormPlan, get_param_norm_recipe
 
 logger = getLogger(__name__)
 
@@ -830,7 +821,6 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             assert self.ddp_config == model_chunk.ddp_config
         self.distributed_optimizer_instance_id = distributed_optimizer_instance_id
         self._param_norm_plan = None
-        self._embedding_min_norm_stats = None
         # Retained only between loading-template creation and load_state_dict().
         self._checkpoint_version_for_load = None
 
@@ -974,7 +964,21 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     raise ValueError(
                         "embedding_min_norm requires optimizer-managed FP32 master parameters"
                     )
-                self._build_norm_plan_for_owned_params(recipe)
+                buffered = {param for buffer in self.buffers for param in buffer.params}
+                owned = [
+                    p
+                    for group in self.optimizer.param_groups
+                    for p in group["params"]
+                    if p in buffered
+                ]
+                self._param_norm_plan = ParamNormPlan.build(
+                    recipe,
+                    self.model_chunks,
+                    owned,
+                    local_range=self._local_param_range,
+                    data_parallel_group=self.data_parallel_group,
+                    report_metrics=self.distributed_optimizer_instance_id == 0,
+                )
             except Exception as error:  # Peers wait for this rank in the factory's check.
                 if param_norm_check is None:
                     raise
@@ -983,40 +987,6 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             param_norm_check.record_distributed_optimizer(
                 self._param_norm_plan, self.data_parallel_group, stub=False
             )
-
-    def _build_norm_plan_for_owned_params(self, recipe: ParamNormRecipe) -> None:
-        """Build and store one plan for the recipe-selected parameters this optimizer owns.
-
-        Bind parameters present in both the optimizer's parameter groups and its buffers in
-        parameter-name order. Only optimizer instance 0 reports embedding metrics, on rank 0
-        of every reduction and replica group. Tied copies marked ``shared`` skip reporting.
-        """
-        buffered = {param for buffer in self.buffers for param in buffer.params}
-        owned = [
-            p for group in self.optimizer.param_groups for p in group["params"] if p in buffered
-        ]
-        chunk_of = {p: chunk for chunk in reversed(self.model_chunks) for p in chunk.parameters()}
-        entries, stats = [], None
-        for constraint in collect_param_norm_constraints(self.model_chunks, recipe, owned):
-            entry = bind_param_norm_constraint(
-                constraint,
-                chunk=chunk_of.get(constraint.parameter, self.model_chunks[0]),
-                local_range=self._local_param_range,
-                data_parallel_group=self.data_parallel_group,
-            )
-            reports = (
-                self.distributed_optimizer_instance_id == 0
-                and not getattr(constraint.parameter, "shared", False)
-                and all(g.rank() == 0 for g in entry.reduction_groups + entry.replica_groups)
-            )
-            if reports and isinstance(constraint.rule, EmbeddingMinNorm):
-                if stats is None:
-                    stats = EmbeddingMinNormStats()
-                rule = replace(constraint.rule, stats=stats)
-                entry = replace(entry, constraint=replace(constraint, rule=rule))
-            entries.append(entry)
-        self._param_norm_plan = ParamNormPlan(tuple(entries))
-        self._embedding_min_norm_stats = stats
 
     @torch.no_grad()
     def _post_optimizer_step(self) -> None:
@@ -1027,9 +997,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
     @torch.no_grad()
     def _consume_embedding_min_norm_stats(self) -> Optional[torch.Tensor]:
         """Return and clear ``[scaled, checked, delta squared, zero]`` interval stats."""
-        if self._embedding_min_norm_stats is None:
+        if self._param_norm_plan is None:
             return None
-        return self._embedding_min_norm_stats.consume()
+        return self._param_norm_plan.consume_stats()
 
     def get_grad_stats_parallel_group(self) -> torch.distributed.ProcessGroup:
         """

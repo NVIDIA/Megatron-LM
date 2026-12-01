@@ -2,7 +2,7 @@
 
 """Post-step L2 norm constraints on vectors of trainable parameters.
 
-DistributedOptimizer applies bound constraints with ParamNormPlan.
+DistributedOptimizer uses ParamNormPlan to bind and apply constraints.
 get_megatron_optimizer uses ParamNormCheck to validate setup across ranks.
 """
 
@@ -306,9 +306,53 @@ class _ParamNormPlanEntry:
 
 @dataclass(frozen=True, eq=False)
 class ParamNormPlan:
-    """Apply one optimizer's constraints, in parameter-name order, after each successful step."""
+    """Bind one optimizer's constraints and apply them after each successful step."""
 
     entries: tuple[_ParamNormPlanEntry, ...]
+    _stats: EmbeddingMinNormStats = field(default_factory=EmbeddingMinNormStats, repr=False)
+
+    @classmethod
+    def build(
+        cls,
+        recipe: ParamNormRecipe,
+        model_chunks: Sequence[torch.nn.Module],
+        params: Sequence[torch.nn.Parameter],
+        *,
+        local_range: Callable[[torch.nn.Parameter], tuple[int, int]],
+        data_parallel_group: torch.distributed.ProcessGroup,
+        report_metrics: bool,
+    ) -> "ParamNormPlan":
+        """Bind the recipe to the optimizer's parameters in name order.
+
+        When the optimizer reports metrics, each embedding partition contributes once, from
+        rank zero of its reduction and replica groups. Tied copies marked ``shared`` skip reporting.
+        """
+        chunk_of = {p: chunk for chunk in reversed(model_chunks) for p in chunk.parameters()}
+        entries = []
+        stats = EmbeddingMinNormStats()
+        for constraint in collect_param_norm_constraints(model_chunks, recipe, params):
+            entry = _bind_param_norm_constraint(
+                constraint,
+                chunk=chunk_of.get(constraint.parameter, model_chunks[0]),
+                local_range=local_range,
+                data_parallel_group=data_parallel_group,
+            )
+            if (
+                report_metrics
+                and isinstance(constraint.rule, EmbeddingMinNorm)
+                and not getattr(constraint.parameter, "shared", False)
+                and all(
+                    group.rank() == 0 for group in entry.reduction_groups + entry.replica_groups
+                )
+            ):
+                rule = replace(constraint.rule, stats=stats)
+                entry = replace(entry, constraint=replace(constraint, rule=rule))
+            entries.append(entry)
+        return cls(tuple(entries), _stats=stats)
+
+    def consume_stats(self) -> torch.Tensor | None:
+        """Return and clear this plan's embedding floor totals for the logging interval."""
+        return self._stats.consume()
 
     @torch.no_grad()
     def apply_(self) -> None:
@@ -374,7 +418,7 @@ def _model_parallel_placements(parameter: torch.nn.Parameter, chunk, name: str) 
     return (("TP", tp, tp_group), ("GTP", gtp, gtp_group))
 
 
-def bind_param_norm_constraint(
+def _bind_param_norm_constraint(
     constraint: ParamNormConstraint,
     *,
     chunk,

@@ -23,7 +23,8 @@ from megatron.core.optimizer.param_norm_constraints import (
     EmbeddingMinNormRecipe,
     ParamNormCheck,
     ParamNormConstraint,
-    bind_param_norm_constraint,
+    ParamNormPlan,
+    _bind_param_norm_constraint,
     collect_param_norm_constraints,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -57,12 +58,13 @@ def _fake_distributed_optimizer(
     param_range = SimpleNamespace(start=start, end=end)
     embedding.is_word_embedding_parameter = True
     return SimpleNamespace(
-        config=SimpleNamespace(embedding_min_norm=min_norm),
+        config=SimpleNamespace(
+            embedding_min_norm=min_norm, use_precision_aware_optimizer_no_fp8_or_ds_fp8=False
+        ),
         optimizer=SimpleNamespace(param_groups=[{"params": [embedding]}]),
         buffers=[SimpleNamespace(params=[embedding])],
         model_chunks=[_chunk(embedding) if registered else _chunk()],
         _param_norm_plan=None,
-        _embedding_min_norm_stats=None,
         model_param_gbuf_map={embedding: object()} if owns_shard else {},
         data_parallel_group=SimpleNamespace(rank=lambda: data_parallel_rank),
         distributed_optimizer_instance_id=optimizer_instance_id,
@@ -74,8 +76,7 @@ def _initialize_embedding_min_norm(optimizer):
     optimizer._local_param_range = lambda param: DistributedOptimizer._local_param_range(
         optimizer, param
     )
-    recipe = EmbeddingMinNormRecipe(optimizer.config.embedding_min_norm)
-    DistributedOptimizer._build_norm_plan_for_owned_params(optimizer, recipe)
+    DistributedOptimizer._configure_param_norm_constraints(optimizer, None)
 
 
 def test_embedding_min_norm_projects_split_master_shard(monkeypatch):
@@ -189,7 +190,9 @@ def test_embedding_min_norm_projects_every_owned_copy_and_reports_once(
     chunk enumerates it.
     """
     embedding = torch.nn.Parameter(torch.zeros(1, 2, dtype=torch.bfloat16))
-    embedding.main_param = torch.tensor([0.25, 0.0])
+    embedding.main_param = torch.tensor([0.21, 0.0])
+    # At 0.21, deriving the delta from the rounded multiplier changes the FP32 result.
+    expected_squared_delta = (2.0 - embedding.main_param[0]).square().item()
     embedding.shared = shared
     optimizer = _fake_distributed_optimizer(
         embedding,
@@ -210,7 +213,10 @@ def test_embedding_min_norm_projects_every_owned_copy_and_reports_once(
     torch.testing.assert_close(embedding.main_param, torch.tensor([2.0, 0.0]))
     stats = DistributedOptimizer._consume_embedding_min_norm_stats(optimizer)
     reports = data_parallel_rank == 0 == optimizer_instance_id and not shared
-    assert (stats is not None) == reports
+    if reports:
+        assert stats.tolist() == [1, 1, expected_squared_delta, 0]
+    else:
+        assert stats is None
 
 
 def test_embedding_min_norm_excludes_complete_gtp_padding_rows(monkeypatch):
@@ -290,7 +296,7 @@ def test_binder_rejects_unimplemented_layouts_and_invalid_inputs(
     )
     constraint = ParamNormConstraint(weight, EmbeddingMinNorm(1.0), vector_axis="rows", name="w")
     with pytest.raises(error, match=match):
-        bind_param_norm_constraint(
+        _bind_param_norm_constraint(
             constraint,
             chunk=_chunk(),
             local_range=lambda _: local_range or (0, 0),
@@ -312,6 +318,15 @@ def test_embedding_min_norm_disabled_is_noop(monkeypatch):
     DistributedOptimizer._post_optimizer_step(optimizer)
 
     torch.testing.assert_close(embedding.main_param, torch.tensor([0.25, 0.0]))
+    assert DistributedOptimizer._consume_embedding_min_norm_stats(optimizer) is None
+
+
+def test_precision_aware_optimizer_rejects_floor_before_binding():
+    # The one-dimensional parameter would raise a different error if binding ran first.
+    optimizer = _fake_distributed_optimizer(torch.nn.Parameter(torch.ones(2)), min_norm=1.0)
+    optimizer.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8 = True
+    with pytest.raises(ValueError, match="^embedding_min_norm requires optimizer-managed FP32"):
+        _initialize_embedding_min_norm(optimizer)
 
 
 def test_post_optimizer_transform_runs_before_model_copy():
@@ -590,22 +605,19 @@ def test_embedding_floor_through_optimizer_builder(
         config_logger_dir=str(tmp_path),
     )
     calls = []
-    for owner, method in [
-        (DistributedOptimizer, "_build_norm_plan_for_owned_params"),
-        (ParamNormCheck, "validate"),
-    ]:
+    for owner, method in [(ParamNormPlan, "build"), (ParamNormCheck, "validate")]:
         original = getattr(owner, method)
         monkeypatch.setattr(
-            owner, method, lambda *a, _f=original, _m=method: calls.append(_m) or _f(*a)
+            owner,
+            method,
+            lambda *args, _f=original, _m=method, **kwargs: calls.append(_m) or _f(*args, **kwargs),
         )
     optimizer = get_megatron_optimizer(
         config,
         [ddp_embedding],
         param_group_process_group=ddp_embedding.dp_cp_group if use_dp_group else None,
     )
-    assert calls == (
-        ["validate"] if threshold is None else ["_build_norm_plan_for_owned_params", "validate"]
-    )
+    assert calls == (["validate"] if threshold is None else ["build", "validate"])
     log_path = tmp_path / f"DistributedOptimizer.rank_{parallel_state.get_all_ranks()}.iter0.json"
     assert json.loads(log_path.read_text())
     [distributed_optimizer] = optimizer.chained_optimizers

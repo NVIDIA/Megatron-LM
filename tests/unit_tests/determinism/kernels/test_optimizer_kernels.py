@@ -21,13 +21,7 @@ from megatron.core.optimizer import (
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-from megatron.core.optimizer.param_norm_constraints import (
-    EmbeddingMinNorm,
-    EmbeddingMinNormStats,
-    ParamNormConstraint,
-    ParamNormPlan,
-    bind_param_norm_constraint,
-)
+from megatron.core.optimizer.param_norm_constraints import EmbeddingMinNormRecipe, ParamNormPlan
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
 from megatron.training.utils.common_utils import _get_param_data
@@ -314,23 +308,23 @@ def test_embedding_min_norm_projection_replays(monkeypatch, end_in_padding):
     shard = full_master.flatten()[start:end].clone()
 
     embedding = torch.nn.Parameter(torch.zeros_like(full_master, dtype=torch.bfloat16))
-    collector = EmbeddingMinNormStats()
     # Replay the local shard with an identity reduction across data-parallel ranks.
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
+    embedding.is_word_embedding_parameter = True
     embedding.is_gtp_weight_remat = True
     embedding.group = Mock(spec=torch.distributed.ProcessGroup, rank=lambda: 1, size=lambda: 2)
     embedding.pad_length = padding_rows
-    entry = bind_param_norm_constraint(
-        ParamNormConstraint(
-            embedding, vector_axis="rows", rule=EmbeddingMinNorm(min_norm, stats=collector)
-        ),
+    chunk = torch.nn.ParameterList([embedding])
+    chunk.config = SimpleNamespace(tensor_model_parallel_size=1, gtp_weight_remat_size=2)
+    plan = ParamNormPlan.build(
+        EmbeddingMinNormRecipe(min_norm),
+        [chunk],
+        [embedding],
         local_range=lambda _: (start, end),
-        data_parallel_group=Mock(spec=torch.distributed.ProcessGroup),
-        chunk=SimpleNamespace(tp_group=None, config=SimpleNamespace(tensor_model_parallel_size=1)),
+        data_parallel_group=Mock(spec=torch.distributed.ProcessGroup, rank=lambda: 0),
+        report_metrics=True,
     )
-    optimizer = SimpleNamespace(
-        _param_norm_plan=ParamNormPlan((entry,)), _embedding_min_norm_stats=collector
-    )
+    optimizer = SimpleNamespace(_param_norm_plan=plan)
 
     def fn(master):
         embedding.main_param = master.clone()

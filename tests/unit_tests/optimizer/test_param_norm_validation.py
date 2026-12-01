@@ -89,7 +89,6 @@ def _optimizer(chunk, config, dp, local_range=None):
         distributed_optimizer_instance_id=0,
         _local_param_range=local_range or (lambda param: (0, param.numel())),
         _param_norm_plan=None,
-        _embedding_min_norm_stats=None,
     )
     return optimizer
 
@@ -145,6 +144,11 @@ def test_dp_table_order_with_split_and_empty_shards(groups):
         start, end = owned(p)
         expected[p].flatten()[start:end] = torch.tensor(projected)[start:end]
         torch.testing.assert_close(p, expected[p])
+    totals = optimizer._consume_embedding_min_norm_stats()
+    if peers.rank() == 0:
+        assert totals.tolist() == [3, 4, 1.5**2 + 2 * 1.75**2, 0]
+    else:
+        assert totals is None
 
 
 def _raises(error):
@@ -222,6 +226,23 @@ def test_dp_peers_fail_together_at_setup(groups, mismatch, error, match, monkeyp
     if mismatch in injected:  # E.g. torch.OutOfMemoryError reaches every peer as RuntimeError.
         assert type(raised.value) is error
         assert (raised.value.__cause__ is not None) == (peers.rank() == 1)
+
+
+def test_precision_aware_optimizer_error_reaches_construction_peers(groups):
+    peers, _ = groups
+    chunk = _chunk([("weight", _marked([[0.25]]))])
+    config = OptimizerConfig(
+        use_distributed_optimizer=True,
+        embedding_min_norm=1.0,
+        use_precision_aware_optimizer=peers.rank() == 0,
+    )
+    check = ParamNormCheck([chunk], get_param_norm_recipe(config), ProcessGroupCollection(), peers)
+    _get_param_groups([chunk], config, {}, peers, check)
+    _optimizer(chunk, config, peers)._configure_param_norm_constraints(check)
+    with pytest.raises(
+        ValueError, match="setup failed on rank 0: .*requires optimizer-managed FP32"
+    ):
+        check.validate()
 
 
 def test_reduction_group_outside_the_construction_group_fails_at_setup(groups):
