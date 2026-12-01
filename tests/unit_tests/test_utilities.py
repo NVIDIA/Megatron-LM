@@ -1,5 +1,4 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-import gc
 import os
 from argparse import Namespace
 from contextlib import contextmanager
@@ -12,7 +11,7 @@ from torch.distributed import rendezvous
 
 import megatron.core.parallel_state as ps
 from megatron.core.inference import utils as inference_utils
-from megatron.core.inference.utils import InferenceMode
+from megatron.core.inference.utils import DeferredFullGC, InferenceMode
 from megatron.core.tensor_parallel import random as tp_random
 from megatron.core.transformer import cuda_graphs, multi_token_prediction
 from megatron.core.utils import is_te_min_version
@@ -143,10 +142,9 @@ def snapshot_process_state():
     state = {
         # Set by every engine, cleared only by suspend(); breaks TestInferenceTopKRouter.
         "inference_mode": (InferenceMode._is_active, InferenceMode._use_bounded_mxfp8_rows),
-        # Engines freeze the heap in the freeze gc modes and disable automatic collection in
-        # freeze_overlap; only suspend() or shutdown() undoes it, so a test that stops short
-        # leaves gc disabled and its frozen garbage unreclaimable for every later test.
-        "gc": (gc.isenabled(), gc.get_freeze_count()),
+        # Engines stop automatic full collections in the defer_full gc mode; only suspend() or
+        # shutdown() undoes it, so a test that stops short leaves them off for every later test.
+        "gc": DeferredFullGC.is_active(),
         # The first init fixes the tracker type;
         # TestPartialCudaGraph forces TE, TestMTPCudaGraphInference the no-op one.
         "rng_tracker": (
@@ -167,13 +165,10 @@ def snapshot_process_state():
 def restore_process_state(state):
     """Return every item captured by `snapshot_process_state` to its captured value."""
     InferenceMode._is_active, InferenceMode._use_bounded_mxfp8_rows = state["inference_mode"]
-    gc_enabled, frozen = state["gc"]
-    (gc.enable if gc_enabled else gc.disable)()
-    if gc.get_freeze_count() != frozen:
-        # Unfrozen garbage is only reclaimed by a collection; run it now rather than leave it
-        # for CPython's deferred full collection.
-        gc.unfreeze()
-        gc.collect()
+    if DeferredFullGC.is_active() and not state["gc"]:
+        # The garbage whose collection was deferred is only reclaimed by a full collection,
+        # which this runs rather than leave it for CPython's next one.
+        DeferredFullGC.unset_active()
     tp_random._CUDA_RNG_STATE_TRACKER, tp_random._CUDA_RNG_STATE_TRACKER_INITIALIZED = state[
         "rng_tracker"
     ]
@@ -280,6 +275,15 @@ class Utils:
     local_rank = int(os.environ.get('LOCAL_RANK', '0'))
     inited = False
     store = None
+    # Default for initialize_model_parallel's create_gloo_process_groups. A package whose
+    # tests never use Gloo groups can turn it off in its conftest.py: each group costs a
+    # TCP rendezvous to create and a blocking teardown to destroy.
+    create_gloo_process_groups = True
+    # Whether destroy_model_parallel also destroys the NCCL groups model-parallel init created.
+    # parallel_state drops its references but torch keeps every group registered until
+    # destroy_process_group(), which then spends ~27 ms on each: 14-35 s at the end of a
+    # multi-rank test process. Destroying a test's groups when it tears down costs less.
+    destroy_nccl_process_groups = False
 
     @staticmethod
     def initialize_distributed():
@@ -366,6 +370,10 @@ class Utils:
         except Exception:
             Utils.inited = False
             return
+        if Utils.destroy_nccl_process_groups:
+            for group in ps._global_process_group_list or ():
+                if group is not None and torch.distributed.get_backend(group) == "nccl":
+                    torch.distributed.destroy_process_group(group)
         ps.destroy_model_parallel()
         Utils.inited = False
         torch.cuda.memory.empty_cache()
@@ -390,6 +398,7 @@ class Utils:
             torch.distributed.barrier()
         ps.destroy_model_parallel()
         Utils.initialize_distributed()
+        kwargs.setdefault("create_gloo_process_groups", Utils.create_gloo_process_groups)
         ag_groups = ps.initialize_model_parallel(
             tensor_model_parallel_size,
             pipeline_model_parallel_size,

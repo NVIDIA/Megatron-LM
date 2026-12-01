@@ -684,7 +684,8 @@ class TransformerConfig(ModelParallelConfig):
     activation_func_tanh_clamp_scale is set."""
 
     fused_single_qkv_rope: bool = False
-    """If set, avoid splitting QKV before ROPE forward and avoid concatenating ROPE dgrads."""
+    """If set, avoid splitting QKV before ROPE forward and avoid concatenating ROPE dgrads.
+    With qk_layernorm (TE RMSNorm), the Q/K norm is fused into the same Triton kernel."""
 
     fused_residual_rmsnorm: bool = False
     """If True, fuses residual connection and RMSNorm backward pass when TE is used."""
@@ -1533,6 +1534,11 @@ class TransformerConfig(ModelParallelConfig):
 
     ``None`` places all local layers in one block. This setting requires selective
     recomputation with ``"residual_stream"`` in ``recompute_modules``.
+
+    In HybridStack, ``1`` finalizes replay inside each execution layer's call so
+    its FSDP backward-pre hook can gather weights before replay. A Shortcut-MoE
+    pair stays in one region and must share an FSDP owner for replayed parameters.
+    Shorter regions retain more residual-stream boundary activations.
     """
 
     ####################
@@ -1757,17 +1763,14 @@ class TransformerConfig(ModelParallelConfig):
     available; there is no automatic fallback. Inference and the non-memory-efficient path
     always use the Triton kernels."""
 
-    gdp_cutedsl_kernel: bool = False
-    """Whether to use the CuTeDSL kernel for the GatedDeltaProduct mixer."""
+    gdp_backend: Literal["cudnn", "fla"] = "cudnn"
+    """GDP training kernel provider, defaulting to cuDNN Frontend.
+    The selected backend must be installed and does not fall back."""
 
-    gdp_num_chunk_states_to_recompute: int = 2
-    """Checkpoint-coarsening ratio N in [0, 64] for the CuTeDSL GatedDeltaProduct kernel.
-    N=0 checkpoints every chunk state for the backward pass (dense, no recompute). N>=1
-    stores one checkpoint per group of N+1 chunks (1/(N+1) the checkpoint memory) and the
-    backward recomputes each group's N missing chunk states, trading recompute time for
-    activation memory monotonically in N (sweet spot N=2..3). Only honored by kernel
-    builds that expose ``recompute_chunk_num`` or the legacy
-    ``num_chunk_states_to_recompute`` argument."""
+    gdp_checkpoint_every_n_tokens: int = 192
+    """cuDNN FE GDP checkpoint interval in expanded sub-token rows, a positive multiple of 64.
+    Checkpoints use FP32 at every interval. Larger intervals save fewer states and
+    require more backward recomputation. Only used when cuDNN Frontend is selected."""
 
     mlp_chunks_for_prefill: int = 1
     """The number of chunks along the sequence dimension to use for MLP computation
@@ -3633,10 +3636,15 @@ class TransformerConfig(ModelParallelConfig):
                         f"with expert_fc1 or moe_act. Remove: {moe_partial_offload}"
                     )
 
-        if self.gdp_cutedsl_kernel:
-            assert 0 <= self.gdp_num_chunk_states_to_recompute <= 64, (
-                "gdp_num_chunk_states_to_recompute must be in range [0, 64], got "
-                f"{self.gdp_num_chunk_states_to_recompute}."
+        if self.gdp_backend not in ("cudnn", "fla"):
+            raise ValueError(f"Unsupported GDP backend: {self.gdp_backend!r}.")
+        if self.gdp_backend == "cudnn":
+            assert (
+                self.gdp_checkpoint_every_n_tokens > 0
+                and self.gdp_checkpoint_every_n_tokens % 64 == 0
+            ), (
+                "gdp_checkpoint_every_n_tokens must be a positive multiple of 64, got "
+                f"{self.gdp_checkpoint_every_n_tokens}."
             )
 
         if self.gtp_remat_opt_in_modules:
@@ -5203,11 +5211,23 @@ class TransformerConfig(ModelParallelConfig):
                     "shape. Setting it after import has no effect; relaunch with it set."
                 )
 
-            # Context parallelism routes through TE's FA2 fwd/bwd kernels directly, which
-            # cannot be pinned to another version; dropout is not batch-invariant.
-            assert (
-                self.context_parallel_size == 1
-            ), "Batch invariant mode does not support context parallelism"
+            # Batch-invariant CP must give each query row the same FlashAttention call as CP=1.
+            # Under all-gather CP, TE runs one FA4 call per local query chunk on the gathered
+            # K/V prefix. P2P merges partial outputs through their LSE, so it is not invariant.
+            # Dropout is not batch-invariant.
+            if self.context_parallel_size > 1:
+                cp_comm_types = (
+                    self.cp_comm_type
+                    if isinstance(self.cp_comm_type, list)
+                    else [self.cp_comm_type]
+                )
+                assert all(cp_comm_type == "all_gather" for cp_comm_type in cp_comm_types), (
+                    "Batch invariant mode supports context parallelism only with "
+                    f"cp_comm_type='all_gather' (got {self.cp_comm_type!r})."
+                )
+                assert (
+                    self.hierarchical_context_parallel_sizes is None
+                ), "Batch invariant mode does not support hierarchical context parallelism."
             assert (
                 self.attention_dropout == 0.0
             ), "Batch invariant mode does not support attention dropout"
@@ -5356,7 +5376,23 @@ class MLATransformerConfig(TransformerConfig):
     at run time; custom recipes use the unfused path), zero attention
     dropout and qk_head_dim=128, qk_pos_emb_head_dim=64, v_head_dim=128; layers with TP or CP
     above 1, THD inputs, FP16 inputs, recomputed up-projections or checkpointed core attention,
-    NVTE_FP8_DPA_BWD=0 and evaluation use the unfused path."""
+    NVTE_FP8_DPA_BWD=0 and evaluation use the unfused path.
+
+    When Transformer Engine provides the kernels, the query RoPE and its quantization also run in
+    one kernel, and the query and key/value kernels write the MXFP8 scales in the layout attention
+    consumes (BHSD-permuted, GEMM-swizzled), so that the separate scale permute and swizzle
+    (mxfp8_transpose_swizzle) does not run. Also bitwise identical. It needs BF16 RoPE tables and a
+    BF16 key/value up-projection output below 2 GiB, and is not combined with
+    use_fused_mla_q_uproj, whose query is already quantized; otherwise only the key/value kernel
+    is fused.
+
+    On that path, when Transformer Engine provides the kernels and both up-projections are TE
+    linears whose backward quantizes grad_output to MXFP8 E4M3 (an MXFP8 recipe with fp8_format
+    E4M3, outside TE debug iterations), the query RoPE backward and the key/value split backward
+    also write the gradients of the query and key/value up-projection outputs already quantized
+    to MXFP8 (row-wise and column-wise, GEMM-swizzled scales), which the projections' backward uses
+    as its grad_output, instead of BF16 gradients that the projections then quantize. Also bitwise
+    identical."""
 
     q_lora_rank: int = 512
     """Rank of Query tensor's low rank representation."""
