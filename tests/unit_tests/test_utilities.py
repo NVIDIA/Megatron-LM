@@ -291,6 +291,10 @@ class Utils:
     rank = int(os.environ.get('RANK', os.environ.get('LOCAL_RANK', '0')))
     local_rank = int(os.environ.get('LOCAL_RANK', '0'))
     inited = False
+    # Groups of earlier model-parallel initializations in the current test. A test may keep using
+    # them after it initializes again (for example through a ProcessGroupCollection it built
+    # first), so they are destroyed only when the test ends (release_retired_process_groups).
+    retired_process_groups = []
     store = None
 
     @staticmethod
@@ -378,11 +382,38 @@ class Utils:
         except Exception:
             Utils.inited = False
             return
-        # Free the communicators too: the suite runs many tests in one process, and groups that
-        # are only dropped keep their NCCL buffers until it exits (NCCL OOM on GB200).
-        _reset_te_quantization_state()
-        ps.destroy_model_parallel(release_process_groups=True)
+        Utils.retire_process_groups()
+        ps.destroy_model_parallel()
         Utils.inited = False
+        torch.cuda.memory.empty_cache()
+
+    @staticmethod
+    def retire_process_groups():
+        """Remember the groups of the current initialization for release_retired_process_groups."""
+        Utils.retired_process_groups.extend(
+            g for g in ps._tracked_process_groups() if g not in Utils.retired_process_groups
+        )
+
+    @staticmethod
+    def release_retired_process_groups():
+        """Destroy the retired groups, which frees their NCCL communicators.
+
+        The suite runs many tests in one process. Groups that are only dropped keep their NCCL
+        buffers until the process exits, and on GB200 the suite then runs NCCL out of device
+        memory. Call this only when no code still uses the groups, i.e. after a test.
+        """
+        if not Utils.retired_process_groups or not torch.distributed.is_initialized():
+            Utils.retired_process_groups = []
+            return
+        groups, Utils.retired_process_groups = Utils.retired_process_groups, []
+        current = set(ps._tracked_process_groups())
+        try:
+            torch.cuda.synchronize()
+            torch.distributed.barrier()
+        except Exception:
+            return
+        _reset_te_quantization_state()
+        ps._release_process_groups([g for g in groups if g not in current])
         torch.cuda.memory.empty_cache()
 
     @staticmethod
@@ -403,9 +434,8 @@ class Utils:
             # by peer", and the ranks fall out of step.
             torch.cuda.synchronize()
             torch.distributed.barrier()
-        if torch.distributed.is_initialized():
-            _reset_te_quantization_state()
-        ps.destroy_model_parallel(release_process_groups=torch.distributed.is_initialized())
+        Utils.retire_process_groups()
+        ps.destroy_model_parallel()
         Utils.initialize_distributed()
         ag_groups = ps.initialize_model_parallel(
             tensor_model_parallel_size,
