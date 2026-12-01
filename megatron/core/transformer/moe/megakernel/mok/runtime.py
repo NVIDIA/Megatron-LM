@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
-
 if TYPE_CHECKING:
     from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
 
@@ -130,7 +129,11 @@ class _MoKAutograd(torch.autograd.Function):
         schedule = functional.build_schedule(
             workspace, module.mok_config, top_experts, num_local_experts=module.num_local_experts
         )
-        fc1_weight_view, fc2_weight_view = module.quantized_routed_weights()
+        # With FSDP, backward rebuilds the views from the weights it regathers, so the forward
+        # views need only the rowwise planes; otherwise backward reuses these views.
+        fc1_weight_view, fc2_weight_view = module.quantized_routed_weights(
+            columnwise=not module.runs_in_routed_experts
+        )
         if module.use_mxfp8_weights and module.native_single_grouped_weights:
             # Single-weight MXFP8 forward consumes only rowwise data and scale.
             fc1_forward = fc1_weight_view[:2]
