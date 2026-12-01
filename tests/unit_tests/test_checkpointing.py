@@ -20,6 +20,7 @@ from megatron.core.num_microbatches_calculator import (
     init_num_microbatches_calculator,
     unset_num_microbatches_calculator,
 )
+from megatron.core.optimizer import ChainedOptimizer, DistributedOptimizer
 from megatron.core.parallel_state import get_data_parallel_world_size
 from megatron.core.rerun_state_machine import RerunMode, RerunState, RerunStateMachine
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -1794,6 +1795,41 @@ class TestBuildShardedStateDictMetadata:
         _describe_metadata_run(run_config)
         metadata = _build_sharded_state_dict_metadata(dp_cp_group=self.DUMMY_GROUP)
         assert 'distrib_optim_sharding_type' not in metadata
+
+
+@pytest.mark.parametrize(
+    "fully_reshardable,expected_layout", [(False, "dp_reshardable"), (True, "fully_reshardable")]
+)
+def test_save_passes_sharding_layout_to_nested_distributed_optimizer(
+    init_model_parallel,
+    create_ckpt_load_args,
+    tmp_path_dist_ckpt,
+    run_config,
+    fully_reshardable,
+    expected_layout,
+):
+    args = create_ckpt_load_args
+    args.ckpt_format = "torch_dist"
+    args.use_dist_ckpt = True
+    args.dist_ckpt_optim_fully_reshardable = fully_reshardable
+    args.no_save_rng = True
+    args.save_tokenizer_assets = False
+    run_config.optimizer.use_distributed_optimizer = False
+    run_config.optimizer.use_layer_wise_distributed_optimizer = False
+    leaf = mock.Mock(spec=DistributedOptimizer, is_stub_optimizer=False)
+    leaf.sharded_state_dict.return_value = {"step": 1}
+    optimizer = ChainedOptimizer([ChainedOptimizer([leaf])])
+    model = MockModel(TransformerConfig(num_layers=1, kv_channels=1))
+
+    with TempNamedDir(tmp_path_dist_ckpt / "nested_optimizer_save", sync=True) as save_dir:
+        args.save = save_dir
+        set_args(args)
+        sync_checkpoint_config(args)
+        save_checkpoint(1, [model], optimizer, None, 0)
+
+    leaf.sharded_state_dict.assert_called_once()
+    metadata = leaf.sharded_state_dict.call_args.kwargs["metadata"]
+    assert metadata["distrib_optim_sharding_type"] == expected_layout
 
 
 def test_save_follows_the_section_not_the_namespace(
