@@ -14,9 +14,10 @@
 
 """Bit-exact replay of the attention modes Gemma 4's Transformer Engine core attention selects.
 
-Sliding layers of text models pass Gemma's left window to TE causal attention. Sliding layers of
-vision models attend inside image blocks through an arbitrary mask with the window composed in.
-Global layers use plain TE causal attention, which ``test_te_wrappers.py`` replays.
+Sliding layers pass Gemma's left window to TE causal attention, and global layers use plain TE
+causal attention, which ``test_te_wrappers.py`` replays. Explicit masks run as TE arbitrary masks,
+which TE runs only in its unfused attention: a vision-language model's sliding layers open image
+blocks with the window composed in, and a caller's padding reaches global layers the same way.
 """
 
 from types import SimpleNamespace
@@ -25,7 +26,10 @@ import pytest
 import torch
 
 from megatron.bridge.models.gemma.gemma4_config import Gemma4TransformerConfig
-from megatron.bridge.models.gemma.modeling_gemma4 import Gemma4TEDotProductAttention
+from megatron.bridge.models.gemma.modeling_gemma4 import (
+    Gemma4TEDotProductAttention,
+    stack_gemma4_layer_masks,
+)
 from megatron.bridge.models.gemma_vl.gemma4_vl_config import Gemma4VLTransformerConfig
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -135,28 +139,39 @@ def test_sliding_window_attention_replays(monkeypatch, backend):
     )
 
 
-@pytest.mark.parametrize("backend", ["unfused", "fused"])
-def test_image_block_attention_replays(monkeypatch, backend):
-    """A vision model's sliding layer: an arbitrary mask opening an image block, window composed in."""
-    seeded()
-    _select_deterministic_backend(monkeypatch, backend)
-    config = _config(
-        Gemma4VLTransformerConfig, text_config=SimpleNamespace(use_bidirectional_attention="vision")
-    )
-    module = Gemma4TEDotProductAttention(
-        config, layer_number=1, attn_mask_type=AttnMaskType.causal, attention_type="self"
-    ).cuda()
-    assert module.config.window_size is None
-    # The mask the vision-language model passes: causal, except that the image tokens attend to
-    # each other in both directions. The layer adds the left window itself.
+def _image_block_mask():
+    """The mask a vision-language model passes: causal, except inside the image block."""
     positions = torch.arange(SEQ, device="cuda")
     image = torch.zeros(SEQ, dtype=torch.bool, device="cuda")
     image[IMAGE_TOKENS] = True
     blocked = (positions[None, :] > positions[:, None]) & ~(image[:, None] & image[None, :])
-    mask = blocked[None, None].repeat(BATCH, 1, 1, 1)
+    return blocked[None, None].repeat(BATCH, 1, 1, 1)
+
+
+@pytest.mark.parametrize("kind, layer_number", [("sliding", 1), ("global", 6)])
+def test_vision_language_attention_replays(monkeypatch, kind, layer_number):
+    """A vision-language model's layer under an explicit mask, which TE runs unfused.
+
+    Sliding layers apply the image-block mask with the window composed in. Global layers apply a
+    mask only when the caller restricts attention, here by left-padding the second sequence.
+    """
+    seeded()
+    _select_deterministic_backend(monkeypatch, "unfused")
+    config = _config(
+        Gemma4VLTransformerConfig, text_config=SimpleNamespace(use_bidirectional_attention="vision")
+    )
+    module = Gemma4TEDotProductAttention(
+        config, layer_number=layer_number, attn_mask_type=AttnMaskType.causal, attention_type="self"
+    ).cuda()
+    mask = _image_block_mask()
+    if kind == "global":
+        positions = torch.arange(SEQ, device="cuda")
+        padding = torch.zeros(BATCH, 1, SEQ, SEQ, dtype=torch.bool, device="cuda")
+        padding[1, 0] = (positions < 64)[None, :] & ~torch.eye(SEQ, dtype=torch.bool, device="cuda")
+        mask = stack_gemma4_layer_masks(mask, padding)
 
     _replay_or_skip(
         lambda q, k, v: module(q, k, v, mask, AttnMaskType.causal),
         _qkv(),
-        f"Gemma4TEDotProductAttention[image-block,{backend}]",
+        f"Gemma4TEDotProductAttention[vision-language,{kind}]",
     )

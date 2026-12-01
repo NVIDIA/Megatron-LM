@@ -17,6 +17,7 @@
 
 """CPU-only unit tests for Gemma 4 modeling helpers."""
 
+import importlib.util
 import types
 import weakref
 from contextlib import nullcontext
@@ -55,6 +56,7 @@ from megatron.bridge.models.gemma.modeling_gemma4 import (
     _patch_ple_block_threading,
     gemma4_block_spec,
     get_gemma4_layer_spec,
+    stack_gemma4_layer_masks,
     wire_gemma4_kv_sharing,
 )
 from megatron.core import parallel_state, tensor_parallel
@@ -735,6 +737,8 @@ class TestGemma4DotProductAttention:
 
         def fake_init(self, **kwargs):
             calls.append(kwargs)
+            self.attn_mask_type = kwargs["attn_mask_type"]
+            self.scale_mask_softmax = SimpleNamespace(attn_mask_type=kwargs["attn_mask_type"])
 
         monkeypatch.setattr(
             "megatron.bridge.models.gemma.modeling_gemma4.DotProductAttention.__init__", fake_init
@@ -848,6 +852,114 @@ class TestGemma4DotProductAttention:
             calls["mask"][0, 0], torch.ones(3, 3, dtype=torch.bool).triu(diagonal=1)
         )
         assert calls["mask_type"] == AttnMaskType.causal
+
+    @pytest.mark.parametrize("bidirectional", ["vision", None])
+    def test_global_layer_uses_the_masked_softmax_only_for_callers_restrictions(
+        self, monkeypatch, bidirectional
+    ):
+        self._capture_init(monkeypatch)
+        attention = Gemma4DotProductAttention(
+            config=_config(text_config=SimpleNamespace(use_bidirectional_attention=bidirectional)),
+            layer_number=2,
+            attn_mask_type=AttnMaskType.causal,
+            attention_type="self",
+        )
+        calls = self._capture_forward(monkeypatch)
+        value = torch.ones(3, 1, 1, 4)
+        # Tokens 1 and 2 are an image block, open both ways; the caller blocks key 0 for query 2.
+        image_mask = torch.tensor(
+            [[[[False, True, True], [False, False, False], [False, False, False]]]]
+        )
+        restrictions = torch.zeros(1, 1, 3, 3, dtype=torch.bool)
+        restrictions[0, 0, 2, 0] = True
+
+        attention.forward(value, value, value, stack_gemma4_layer_masks(image_mask, restrictions))
+
+        assert calls["mask"][0, 0].tolist() == [
+            [False, True, True],
+            [False, False, True],
+            [True, False, False],
+        ]
+        assert attention.scale_mask_softmax.attn_mask_type == AttnMaskType.arbitrary
+
+        attention.forward(value, value, value, image_mask)
+
+        # Without the caller's restrictions the layer keeps the causal softmax.
+        assert attention.scale_mask_softmax.attn_mask_type == AttnMaskType.causal
+
+    def test_sliding_image_layer_takes_the_image_block_mask(self, monkeypatch):
+        self._capture_init(monkeypatch)
+        attention = Gemma4DotProductAttention(
+            config=self._vision_config(window_size=(2, 0)),
+            layer_number=1,
+            attn_mask_type=AttnMaskType.causal,
+            attention_type="self",
+        )
+        calls = self._capture_forward(monkeypatch)
+        value = torch.ones(3, 1, 1, 4)
+        image_mask = torch.tensor(
+            [[[[False, True, True], [False, False, False], [False, False, False]]]]
+        )
+        restrictions = torch.zeros(1, 1, 3, 3, dtype=torch.bool)
+        restrictions[0, 0, 2, 0] = True
+
+        attention.forward(value, value, value, stack_gemma4_layer_masks(image_mask, restrictions))
+
+        # The image block stays open and the caller's blocked key stays blocked.
+        assert calls["mask"][0, 0].tolist() == [
+            [False, True, True],
+            [False, False, False],
+            [True, False, False],
+        ]
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    @pytest.mark.parametrize("bidirectional", ["vision", None])
+    def test_fused_softmax_keeps_the_callers_padding_in_global_layers(self, bidirectional):
+        if importlib.util.find_spec("scaled_masked_softmax_cuda") is None:
+            pytest.skip("Megatron Core's fused masked softmax kernel is not installed")
+        from megatron.core.transformer.transformer_config import TransformerConfig
+
+        cfg = TransformerConfig(
+            num_layers=2,
+            hidden_size=8,
+            num_attention_heads=4,
+            window_size=(1, 0),
+            window_attn_skip_freq=[1, 0],
+            masked_softmax_fusion=True,
+            bf16=True,
+        )
+        cfg.text_config = SimpleNamespace(use_bidirectional_attention=bidirectional)
+        attention = Gemma4DotProductAttention(
+            config=cfg,
+            layer_number=2,
+            attn_mask_type=AttnMaskType.causal,
+            attention_type="self",
+            pg_collection=SimpleNamespace(tp=SimpleNamespace(size=lambda: 1)),
+        )
+        seq, pad = 32, 4
+        positions = torch.arange(seq, device="cuda")
+        causal = (positions[None, :] > positions[:, None])[None, None]
+        # Left padding as the VL model blocks it; a padded query still sees itself.
+        padding = (positions < pad)[None, :] & ~torch.eye(seq, dtype=torch.bool, device="cuda")
+        qkv = torch.zeros(seq, 1, 4, 2, device="cuda", dtype=torch.bfloat16)
+        captured = {}
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(
+                "megatron.bridge.models.gemma.modeling_gemma4.DotProductAttention.forward",
+                lambda self, q, k, v, mask, *args, **kwargs: captured.setdefault("mask", mask),
+            )
+            attention.forward(qkv, qkv, qkv, stack_gemma4_layer_masks(causal, padding[None, None]))
+        softmax = attention.scale_mask_softmax
+        scores = torch.zeros(1, 4, seq, seq, device="cuda", dtype=torch.bfloat16)
+
+        # These shapes take the fused kernel, where the causal one would drop the padding.
+        assert softmax.is_kernel_available(captured["mask"], 1, 4, seq, seq)
+        probs = softmax(scores, captured["mask"])[0, 0].float()
+
+        query = 10
+        expected = torch.zeros(seq, device="cuda")
+        expected[pad : query + 1] = 1 / (query + 1 - pad)
+        torch.testing.assert_close(probs[query], expected, atol=1e-3, rtol=0)
 
     def test_decode_step_offsets_query_positions(self, monkeypatch):
         self._capture_init(monkeypatch)
@@ -1191,7 +1303,7 @@ class TestGemma4TEDotProductAttention:
         )
         attention = object.__new__(Gemma4TEDotProductAttention)
         attention._image_bidirectional_attention = image_bidirectional
-        attention._image_attention_window = 512 if image_bidirectional else None
+        attention._left_window = 512 if image_bidirectional else None
         mask = torch.tensor([[[[False, False], [False, False]]]])
         value = torch.ones(2, 1, 1, 4)
 
@@ -1224,7 +1336,7 @@ class TestGemma4TEDotProductAttention:
         )
         attention = object.__new__(Gemma4TEDotProductAttention)
         attention._image_bidirectional_attention = True
-        attention._image_attention_window = 2
+        attention._left_window = 2
         value = torch.ones(4, 1, 1, 4)
         mask = torch.zeros(1, 1, 4, 4, dtype=torch.bool) if with_image_mask else None
 
@@ -1233,6 +1345,60 @@ class TestGemma4TEDotProductAttention:
         assert calls["mask"][0, 0, 3, 0].item() is True
         assert calls["mask"][0, 0, 3, 2].item() is False
         assert calls["mask"][0, 0, 0, 1].item() is (not with_image_mask)
+
+    @pytest.mark.parametrize(
+        "image_bidirectional, window, expected",
+        [
+            # A global layer: causal again over the image block, with the caller's blocked key.
+            (False, None, [[False, True, True], [False, False, True], [True, False, False]]),
+            # A sliding layer with image attention: the block stays open; the window closes key 0.
+            (True, 2, [[False, True, True], [False, False, False], [True, False, False]]),
+            # A sliding layer without image attention: causal and windowed.
+            (False, 2, [[False, True, True], [False, False, True], [True, False, False]]),
+        ],
+        ids=["global", "sliding-image", "sliding-text"],
+    )
+    def test_callers_restrictions_reach_every_layer(
+        self, monkeypatch, image_bidirectional, window, expected
+    ):
+        calls = {}
+
+        def fake_forward(self, query, key, value, attention_mask, attn_mask_type, **kwargs):
+            calls.update(mask=attention_mask, mask_type=attn_mask_type)
+            return value
+
+        monkeypatch.setattr(
+            "megatron.bridge.models.gemma.modeling_gemma4.TEDotProductAttention.forward",
+            fake_forward,
+        )
+        attention = object.__new__(Gemma4TEDotProductAttention)
+        attention._image_bidirectional_attention = image_bidirectional
+        attention._left_window = window
+        value = torch.ones(3, 1, 1, 4)
+        # Tokens 1 and 2 are an image block, open both ways; the caller blocks key 0 for query 2.
+        image_mask = torch.tensor(
+            [[[[False, True, True], [False, False, False], [False, False, False]]]]
+        )
+        restrictions = torch.zeros(1, 1, 3, 3, dtype=torch.bool)
+        restrictions[0, 0, 2, 0] = True
+
+        attention.forward(
+            value,
+            value,
+            value,
+            stack_gemma4_layer_masks(image_mask, restrictions),
+            AttnMaskType.causal,
+        )
+
+        assert calls["mask"][0, 0].tolist() == expected
+        assert calls["mask_type"] == AttnMaskType.arbitrary
+
+        attention.forward(value, value, value, image_mask, AttnMaskType.causal)
+
+        # Without the caller's restrictions only image layers use an explicit mask.
+        assert calls["mask_type"] == (
+            AttnMaskType.arbitrary if image_bidirectional else AttnMaskType.causal
+        )
 
     def test_init_sets_local_window_size(self, monkeypatch):
         calls = []
@@ -1275,6 +1441,74 @@ class TestGemma4TEDotProductAttention:
         )
 
         assert calls[0]["config"].window_size is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+class TestGemma4TEDotProductAttentionOnGPU:
+    def setup_method(self):
+        Utils.initialize_model_parallel(1, 1)
+        tensor_parallel.model_parallel_cuda_manual_seed(0)
+
+    def teardown_method(self):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("layer_number", [1, 2], ids=["sliding", "global"])
+    def test_left_padding_matches_the_unpadded_sequence(self, layer_number):
+        from megatron.bridge.models.gemma_vl.gemma4_vl_config import Gemma4VLTransformerConfig
+
+        config = Gemma4VLTransformerConfig(
+            num_layers=2,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_query_groups=2,
+            kv_channels=16,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            window_size=8,
+            interleaved_attn_pattern=(1, 1),
+            text_config=SimpleNamespace(use_bidirectional_attention="vision"),
+        )
+        attention = Gemma4TEDotProductAttention(
+            config,
+            layer_number=layer_number,
+            attn_mask_type=AttnMaskType.causal,
+            attention_type="self",
+        ).cuda()
+        seq, pad = 20, 4
+        query, key, value = (
+            torch.randn(seq, 1, heads, 16, device="cuda", dtype=torch.bfloat16)
+            for heads in (4, 2, 2)
+        )
+        positions = torch.arange(seq, device="cuda")
+        causal = (positions[None, :] > positions[:, None])[None, None]
+        # Left padding as the VL model blocks it; a padded query still sees itself.
+        padding = (positions < pad)[None, :] & ~torch.eye(seq, dtype=torch.bool, device="cuda")
+
+        padded = attention(
+            query,
+            key,
+            value,
+            stack_gemma4_layer_masks(causal, padding[None, None]),
+            AttnMaskType.causal,
+        )
+        # The unpadded reference takes the same explicit-mask path, with nothing restricted; TE's
+        # causal attention could run a different kernel. Fresh tensors: TE's layout check rejects
+        # views that start inside a larger buffer.
+        unpadded_causal = causal[..., pad:, pad:].contiguous()
+        unpadded = attention(
+            query[pad:].clone(),
+            key[pad:].clone(),
+            value[pad:].clone(),
+            stack_gemma4_layer_masks(unpadded_causal, torch.zeros_like(unpadded_causal)),
+            AttnMaskType.causal,
+        )
+        with_padding_keys = attention(query, key, value, causal, AttnMaskType.causal)
+
+        torch.testing.assert_close(padded[pad:], unpadded)
+        # Attending to the padding changes the output, so the comparison above can fail.
+        assert not torch.allclose(with_padding_keys[pad:], unpadded, atol=1e-2)
 
 
 class TestGemma4RotaryEmbeddings:

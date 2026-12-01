@@ -247,14 +247,18 @@ class TestCallerAttentionMask:
         input_ids = torch.tensor([[self.PAD, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, self.TEXT]])
         padding = torch.tensor([[0, 1, 1, 1]])
 
-        mask = self._mask_reaching_language_model(input_ids, padding)[0, 0]
+        masks = self._mask_reaching_language_model(input_ids, padding)[0]
 
-        # No real token sees the padding; the padded query still attends to itself.
-        assert mask[1:, 0].all()
-        assert not mask[0, 0]
-        # The image tokens attend to each other in both directions, and text stays causal.
-        assert not mask[1, 2] and not mask[2, 1]
-        assert not mask[3, 1:].any()
+        # One mask per attention pattern: image blocks open, then causal.
+        image, causal = masks
+        for mask in (image, causal):
+            # No real token sees the padding; the padded query still attends to itself.
+            assert mask[1:, 0].all()
+            assert not mask[0, 0]
+            assert not mask[3, 1:].any()
+        # The image tokens attend to each other in both directions, except in causal layers.
+        assert not image[1, 2] and not image[2, 1]
+        assert causal[1, 2] and not causal[2, 1]
 
     def test_explicit_mask_keeps_document_boundaries_and_blocked_keys(self):
         # Document A: text, image, image. Document B: text, text.
@@ -267,12 +271,39 @@ class TestCallerAttentionMask:
         blocked = (k > q) | (document[:, None] != document[None, :])
         blocked[2, 1] = True  # the caller also blocks one key inside the image block
 
-        mask = self._mask_reaching_language_model(input_ids, blocked[None, None])[0, 0]
+        image, causal = self._mask_reaching_language_model(input_ids, blocked[None, None])[0]
 
-        assert mask[3:, :3].all()  # document B never sees document A
-        assert not mask[1, 2]  # same-image future attention stays open
-        assert mask[2, 1]  # the image block never reopens a blocked key
-        assert not mask[4, 3]  # attention within document B is unchanged
+        for mask in (image, causal):
+            assert mask[3:, :3].all()  # document B never sees document A
+            assert mask[2, 1]  # the image block never reopens a blocked key
+            assert not mask[4, 3]  # attention within document B is unchanged
+        assert not image[1, 2]  # same-image future attention stays open
+        assert causal[1, 2]  # but not in causal layers
+
+    def test_without_a_callers_mask_the_layers_get_the_image_block_mask_alone(self):
+        input_ids = torch.tensor([[self.TEXT, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, self.TEXT]])
+
+        mask = self._mask_reaching_language_model(input_ids, None)
+
+        assert mask.shape == (1, 1, 4, 4)
+        assert not mask[0, 0, 1, 2]  # the image block is open
+
+    @pytest.mark.parametrize(
+        "attention_mask",
+        [
+            torch.ones(1, 5, dtype=torch.long),
+            torch.tensor([[1, 1, 1, 1, 0]]),
+            torch.ones(5, 5, dtype=torch.bool).triu(diagonal=1)[None, None],
+        ],
+        ids=["all-ones", "right-padding", "causal"],
+    )
+    def test_a_mask_restricting_no_earlier_key_keeps_the_default_mask(self, attention_mask):
+        input_ids = torch.tensor([[self.TEXT, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, self.TEXT, self.PAD]])
+
+        mask = self._mask_reaching_language_model(input_ids, attention_mask)
+
+        # The layers keep their default kernels: the image-block mask alone, as without a mask.
+        torch.testing.assert_close(mask, self._mask_reaching_language_model(input_ids, None))
 
     @pytest.mark.parametrize(
         "attention_mask",
@@ -294,7 +325,10 @@ class TestDenseAttentionImageMasks:
     def test_dense_core_attention_matches_hf_per_layer_mask(
         self, monkeypatch, layer_number, padded_first_key
     ):
-        from megatron.bridge.models.gemma.modeling_gemma4 import Gemma4DotProductAttention
+        from megatron.bridge.models.gemma.modeling_gemma4 import (
+            Gemma4DotProductAttention,
+            stack_gemma4_layer_masks,
+        )
         from megatron.core.transformer.enums import AttnMaskType
 
         sliding_window = 3
@@ -304,16 +338,20 @@ class TestDenseAttentionImageMasks:
         )
         block_ids = torch.tensor([-1, -1, 0, 0, 0, 0, -1, -1, 1, 1, -1])
         vl_mask = _make_model()._compute_attention_mask(input_ids)
-        # A caller restriction in the VL mask, such as left padding, survives both layer types.
+        # A caller restriction, such as left padding, survives both layer types.
         padding = torch.zeros(input_ids.shape[1], input_ids.shape[1], dtype=torch.bool)
         if padded_first_key:
             padding[1:, 0] = True
-            vl_mask = vl_mask | padding
+            vl_mask = stack_gemma4_layer_masks(vl_mask, padding[None, None])
 
         captured = {}
+
+        def fake_init(self, **kwargs):
+            self.attn_mask_type = kwargs["attn_mask_type"]
+            self.scale_mask_softmax = SimpleNamespace(attn_mask_type=kwargs["attn_mask_type"])
+
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.DotProductAttention.__init__",
-            lambda self, **kwargs: None,
+            "megatron.bridge.models.gemma.modeling_gemma4.DotProductAttention.__init__", fake_init
         )
         monkeypatch.setattr(
             "megatron.bridge.models.gemma.modeling_gemma4.DotProductAttention.forward",

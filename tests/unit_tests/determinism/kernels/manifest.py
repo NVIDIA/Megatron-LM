@@ -432,10 +432,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/bridge/models/gemma/modeling_gemma4.py",),
         tests=(K + "test_gemma4_attention.py",),
         kind="te-wrapper",
-        notes="Gemma 4's TE core attention gives a text model's sliding layers TE's left window "
-        "with causal attention, and a vision model's sliding layers an arbitrary mask that opens "
-        "image blocks with the window composed in; both replay forward and backward per backend. "
-        "Global layers use plain TE causal attention, covered by transformer_engine_wrappers.",
+        notes="Gemma 4's TE core attention gives sliding layers TE's left window with causal "
+        "attention (replayed per backend); global layers use plain TE causal attention, covered by "
+        "transformer_engine_wrappers. Explicit masks run as TE arbitrary masks, which TE runs "
+        "unfused: a vision model's sliding layers open image blocks with the window composed in, "
+        "and a caller's padding reaches global layers the same way.",
     ),
     # ---------------------------------------------------------------- MoE
     KernelEntry(

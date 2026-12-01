@@ -457,6 +457,47 @@ class Gemma4DenseSelfAttention(SelfAttention):
         return super().forward(hidden_states, attention_mask=attention_mask, *args, **kwargs)
 
 
+def stack_gemma4_layer_masks(image_block_mask: Tensor, caller_restrictions: Tensor) -> Tensor:
+    """Stack a vision-language model's per-pattern attention masks with the caller's restrictions.
+
+    Layers with bidirectional image attention take the first mask, which keeps the image blocks
+    open; every other layer takes the second, which is causal. The caller's restrictions apply to
+    past and present keys only, so the image blocks never reopen padding or a document boundary.
+    Causal layers otherwise run kernels that ignore an explicit mask, so only a mask stacked this
+    way makes them apply one.
+
+    Args:
+        image_block_mask: [batch, 1, seq, seq] causal mask with the image blocks open, True where
+            attention is blocked.
+        caller_restrictions: [batch or 1, 1, seq, seq] keys the caller blocks, True where blocked.
+
+    Returns:
+        [batch, 2, seq, seq] masks, True where blocked: image blocks open, then causal.
+    """
+    seq_len = image_block_mask.size(-1)
+    future = torch.ones(seq_len, seq_len, dtype=torch.bool, device=image_block_mask.device).triu(
+        diagonal=1
+    )
+    restrictions = caller_restrictions & ~future
+    causal = (future | restrictions).expand_as(image_block_mask)
+    return torch.cat([image_block_mask | restrictions, causal], dim=1)
+
+
+def _gemma4_layer_mask(
+    attention_mask: Tensor | None, image_bidirectional: bool
+) -> tuple[Tensor | None, bool]:
+    """Return this layer's mask, and whether it carries the caller's restrictions.
+
+    A mask from ``stack_gemma4_layer_masks`` holds one mask per attention pattern; any other mask
+    is returned unchanged.
+    """
+    if attention_mask is not None and attention_mask.dim() == 4 and attention_mask.size(1) == 2:
+        index = 0 if image_bidirectional else 1
+        # Megatron Core's fused masked softmax reads the mask as a contiguous buffer.
+        return attention_mask[:, index : index + 1].contiguous(), True
+    return attention_mask, False
+
+
 class Gemma4DotProductAttention(DotProductAttention):
     """Gemma 4 dense core attention with Hugging Face's per-layer image masks.
 
@@ -465,6 +506,9 @@ class Gemma4DotProductAttention(DotProductAttention):
     causal. The VL model passes one mask that opens every image block, so global layers restore
     causality here. Sliding layers apply the left window to that mask themselves, because
     Megatron Core's softmax would OR its causal sliding-window mask into it and close the block.
+    When the caller restricts attention, the VL model passes per-pattern masks (see
+    ``stack_gemma4_layer_masks``); global layers then use the masked softmax for that call,
+    because the fused causal softmax would ignore the restrictions.
     """
 
     def __init__(
@@ -481,6 +525,7 @@ class Gemma4DotProductAttention(DotProductAttention):
             getattr(text_config, "use_bidirectional_attention", None) == "vision"
         )
         is_sliding = _is_gemma4_sliding_layer(config, layer_number)
+        self._is_sliding = is_sliding
         self._image_bidirectional_attention = uses_vision_bidirectional and is_sliding
         self._causal_image_attention = uses_vision_bidirectional and not is_sliding
         # window_size is (sliding_window - 1, 0); HF keeps keys with kv_idx > q_idx - sliding_window.
@@ -510,8 +555,11 @@ class Gemma4DotProductAttention(DotProductAttention):
         attn_mask_type: AttnMaskType | None = None,
         **kwargs,
     ) -> Tensor:
-        """Apply the layer's image mask: windowed image blocks in sliding layers, causal in global layers."""
-        if self._image_bidirectional_attention or self._causal_image_attention:
+        """Apply this layer's mask: windowed image blocks when sliding, causal when global."""
+        attention_mask, caller_restricted = _gemma4_layer_mask(
+            attention_mask, self._image_bidirectional_attention
+        )
+        if self._image_bidirectional_attention or self._causal_image_attention or caller_restricted:
             query_positions = (
                 torch.arange(query.size(0), device=query.device) + key.size(0) - query.size(0)
             )
@@ -519,14 +567,19 @@ class Gemma4DotProductAttention(DotProductAttention):
             future = (key_positions[None, :] > query_positions[:, None])[None, None]
             if attention_mask is None:
                 attention_mask = future
-            if self._causal_image_attention:
-                attention_mask = attention_mask | future
-            else:
+            if self._image_bidirectional_attention:
                 outside_window = (
                     key_positions[None, :]
                     <= query_positions[:, None] - self._image_attention_window
                 )
                 attention_mask = attention_mask | outside_window[None, None]
+            else:
+                attention_mask = attention_mask | future
+        if not self._is_sliding:
+            # The fused causal softmax ignores the mask; caller restrictions need the masked one.
+            self.scale_mask_softmax.attn_mask_type = (
+                AttnMaskType.arbitrary if caller_restricted else self.attn_mask_type
+            )
         return super().forward(query, key, value, attention_mask, attn_mask_type, **kwargs)
 
 
@@ -1841,7 +1894,15 @@ class Gemma4SelfAttention(SelfAttention):
 
 
 class Gemma4TEDotProductAttention(TEDotProductAttention):
-    """Gemma 4 MoE core attention — switches between sliding and global window."""
+    """Gemma 4 MoE core attention — switches between sliding and global window.
+
+    Layers use TE's causal attention, with Gemma's left window in sliding layers; global layers
+    stay causal over image tokens, as in Hugging Face. Sliding layers with bidirectional image
+    attention apply the vision-language model's mask through TE's arbitrary-mask attention, with
+    the window composed in. When the caller restricts attention, the VL model passes per-pattern
+    masks (see ``stack_gemma4_layer_masks``), and every layer applies its own that way, because
+    TE's causal attention ignores an explicit mask.
+    """
 
     def __init__(
         self,
@@ -1864,9 +1925,7 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
         # Image bidirectionality also applies to DiffusionGemma's global layers,
         # but only local layers have a finite left window. Keeping a window on a
         # global layer silently drops distant prompt context once S > window.
-        self._image_attention_window = (
-            config.window_size if is_local and self._image_bidirectional_attention else None
-        )
+        self._left_window = config.window_size if is_local else None
         if is_local:
             if self._image_bidirectional_attention:
                 # Compose the left window into the explicit mask. TE cannot express
@@ -1899,8 +1958,11 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
         attn_mask_type: AttnMaskType,
         **kwargs,
     ) -> Tensor:
-        """Honor the image mask in sliding layers while keeping global layers causal."""
-        if self._image_bidirectional_attention:
+        """Apply the image mask in sliding layers, and a caller's restrictions in every layer."""
+        attention_mask, caller_restricted = _gemma4_layer_mask(
+            attention_mask, self._image_bidirectional_attention
+        )
+        if self._image_bidirectional_attention or caller_restricted:
             # TE ignores explicit masks in causal mode. Global Gemma 4 attention
             # remains causal, including image tokens, as in the HF implementation.
             query_positions = (
@@ -1909,10 +1971,9 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
             key_positions = torch.arange(key.size(0), device=key.device)
             if attention_mask is None:
                 attention_mask = key_positions[None, :] > query_positions[:, None]
-            if self._image_attention_window is not None:
+            if self._left_window is not None:
                 outside_window = (
-                    key_positions[None, :]
-                    <= query_positions[:, None] - self._image_attention_window
+                    key_positions[None, :] <= query_positions[:, None] - self._left_window
                 )
                 attention_mask = attention_mask | outside_window[None, None, :, :]
             attn_mask_type = AttnMaskType.arbitrary
