@@ -146,6 +146,16 @@ def test_non_preprocess_stage_constructs_and_forwards_without_vision_or_embeddin
     torch.testing.assert_close(packed_loss_mask, torch.ones(1, 5))
 
 
+def test_dense_rows_reject_masks_other_than_a_keep_mask():
+    """The KDA layers cannot apply an arbitrary mask, so a 4-D mask fails instead of being dropped."""
+    model = _model()
+    input_ids, attention_mask, _, _ = _dense_batch()
+    four_d_mask = attention_mask[:, None, None, :].expand(-1, 1, input_ids.size(1), -1)
+    with pytest.raises(ValueError, match=r"\[batch, seq\] keep mask"):
+        model(input_ids=input_ids, attention_mask=four_d_mask)
+    assert model.language_model.calls == []
+
+
 def test_builder_supplies_language_model_and_process_groups():
     model = _model(tp=2)
     assert model._process_groups() is model.pg_collection

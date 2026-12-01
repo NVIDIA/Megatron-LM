@@ -468,9 +468,9 @@ class GLM53FlashModel(MegatronModule):
 
         * Dense rows without ``packed_seq_params`` (Bridge BSHD training, generation).
           ``attention_mask`` is an optional ``[batch, seq]`` keep mask; every token is
-          kept when it is omitted. Token IDs, embeddings, labels and the loss mask are
-          packed with the same layout, so padding has zero loss, and the packed loss
-          mask is returned with the output.
+          kept when it is omitted, and other masks are rejected. Token IDs, embeddings,
+          labels and the loss mask are packed with the same layout, so padding has zero
+          loss, and the packed loss mask is returned with the output.
         * A ``[1, total_tokens]`` stream that is already packed, with ``packed_seq_params``
           and ``attention_mask=None`` (Bridge collate-time packing). Its boundaries are
           kept and only this context-parallel rank's tokens are selected.
@@ -514,10 +514,16 @@ class GLM53FlashModel(MegatronModule):
                     loss_mask = _select_tokens(loss_mask, cp_index)
                     return_loss_mask = True
         else:
-            if _is_keep_mask(attention_mask, input_ids):
+            if attention_mask is None:
+                keep_mask = torch.ones(input_ids.shape, dtype=torch.bool, device=input_ids.device)
+            elif _is_keep_mask(attention_mask, input_ids):
                 keep_mask = attention_mask.bool()
             else:
-                keep_mask = torch.ones(input_ids.shape, dtype=torch.bool, device=input_ids.device)
+                raise ValueError(
+                    "Dense GLM-5.3-Flash rows take a [batch, seq] keep mask or attention_mask=None; the KDA "
+                    f"layers cannot apply another mask. Got attention_mask of shape {tuple(attention_mask.shape)} "
+                    f"for input_ids of shape {tuple(input_ids.shape)}."
+                )
             lm_input_ids, packed_seq_params = self._pack_rows(input_ids, keep_mask)
             row_positions = (keep_mask.long().cumsum(dim=-1) - 1).clamp(min=0)
             lm_position_ids = self._pack_rows(row_positions, keep_mask)[0]
