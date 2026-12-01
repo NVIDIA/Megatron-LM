@@ -242,7 +242,7 @@ class TeacherTarDataset(torch.utils.data.IterableDataset):
     ):
         self.logprobs_dir = logprobs_dir
         self.cp_layout = cp_layout
-        self.cp_sequence_balancing = uses_row_cp_partition(get_run_config())
+        self.cp_sequence_balancing = cp_size > 1 and uses_row_cp_partition(get_run_config())
         self.cp_rank = cp_rank
         self.cp_size = cp_size
         self.dp_rank = dp_rank

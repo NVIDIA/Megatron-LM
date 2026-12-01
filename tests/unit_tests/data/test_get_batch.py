@@ -799,9 +799,11 @@ def test_get_batch_on_this_cp_rank_contiguous_keeps_attention_mask_zigzag(cp_siz
         (3, [3, -1, 13, 14, 15, -1, -1, -1], [6, 7, 8, 9]),
     ],
 )
-@pytest.mark.parametrize("with_contiguous_layout", [False, True])
+@pytest.mark.parametrize(
+    "with_contiguous_layout,row_balancing", [(False, True), (True, True), (True, False)]
+)
 def test_get_batch_on_this_cp_rank_zigzag_packed(
-    cp_rank, expected_indices, fixed_indices, with_contiguous_layout
+    cp_rank, expected_indices, fixed_indices, with_contiguous_layout, row_balancing
 ):
     tokens = torch.arange(1, 17).view(1, 16)
     loss_mask = torch.tensor([[1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]])
@@ -850,7 +852,7 @@ def test_get_batch_on_this_cp_rank_zigzag_packed(
             dynamic_cp=False,
             cp_group=cp_group,
             additional_layouts=("zigzag",) if with_contiguous_layout else (),
-            use_per_sequence_balancing=True,
+            use_per_sequence_balancing=row_balancing,
             sequence_parallel=True,
             tp_group=tp_group,
             tp_cp_group=MagicMock(),
@@ -858,12 +860,13 @@ def test_get_batch_on_this_cp_rank_zigzag_packed(
         )
         result = cp_batch.get_batch("zigzag")
 
-    # The converted compute view pads documents for TE. A same-layout fixed-row
-    # producer preserves the original positions (including already masked padding).
-    indices = torch.tensor(expected_indices if with_contiguous_layout else fixed_indices)
+    # IDM preserves the public row even when another layout is requested. SFT's
+    # public zigzag view is per-document and retains its existing padding checks.
+    padded_view = not row_balancing
+    indices = torch.tensor(expected_indices if padded_view else fixed_indices)
     padding = indices < 0
     gathered_indices = indices.clamp_min(0)
-    if with_contiguous_layout:
+    if padded_view:
         padding = padding | (gathered_indices == 3) | (gathered_indices >= 14)
     expected_tokens = tokens.index_select(1, gathered_indices).masked_fill(padding.view(1, -1), 0)
     expected_loss_mask = loss_mask.index_select(1, gathered_indices).masked_fill(
@@ -884,14 +887,12 @@ def test_get_batch_on_this_cp_rank_zigzag_packed(
     torch.testing.assert_close(result["mtp_input_mask"], expected_mtp_input_mask)
     torch.testing.assert_close(result["padding_mask"], expected_padding_mask)
     expected_cu = (
-        torch.tensor([[0, 8, 32]], dtype=torch.int32)
-        if with_contiguous_layout
-        else cu_seqlens_padded
+        torch.tensor([[0, 8, 32]], dtype=torch.int32) if padded_view else cu_seqlens_padded
     )
-    expected_max = 24 if with_contiguous_layout else 12
+    expected_max = 24 if padded_view else 12
     torch.testing.assert_close(result["cu_seqlens_padded"], expected_cu)
     assert result["max_seqlen"].item() == expected_max
-    assert (cp_batch.thd_plan is not None) == with_contiguous_layout
+    assert (cp_batch.thd_plan is not None) == padded_view
     assert set(cp_batch.batches_by_layout) == (
         {"contiguous", "zigzag"} if with_contiguous_layout else {"zigzag"}
     )
@@ -900,17 +901,27 @@ def test_get_batch_on_this_cp_rank_zigzag_packed(
     torch.testing.assert_close(
         zigzag_packed_seq_params.cu_seqlens_q_padded, result["cu_seqlens_padded"].squeeze(0)
     )
-    expected_logical = cu_seqlens if with_contiguous_layout else cu_seqlens_padded
+    expected_logical = cu_seqlens if padded_view else cu_seqlens_padded
     torch.testing.assert_close(zigzag_packed_seq_params.cu_seqlens_q, expected_logical.squeeze(0))
     assert zigzag_packed_seq_params.max_seqlen_q == expected_max
-    assert zigzag_packed_seq_params.pad_between_seqs is (True if with_contiguous_layout else None)
-    assert zigzag_packed_seq_params.total_tokens == (32 if with_contiguous_layout else 16)
+    assert zigzag_packed_seq_params.pad_between_seqs is (True if padded_view else None)
+    assert zigzag_packed_seq_params.total_tokens == (32 if padded_view else 16)
+    assert zigzag_packed_seq_params.cp_sequence_balancing is row_balancing
     torch.testing.assert_close(
         zigzag_packed_seq_params.seq_idx,
-        torch.tensor(
-            [[0] * (8 if with_contiguous_layout else 4) + [1] * expected_max], dtype=torch.int32
-        ),
+        torch.tensor([[0] * (8 if padded_view else 4) + [1] * expected_max], dtype=torch.int32),
     )
+    if row_balancing:
+        views = zigzag_packed_seq_params.cp_layout_views
+        torch.testing.assert_close(views.zigzag.cu_seqlens_q, cu_seqlens.squeeze(0))
+        torch.testing.assert_close(
+            views.zigzag.cu_seqlens_q_padded, torch.tensor([0, 8, 32], dtype=torch.int32)
+        )
+        assert views.zigzag.max_seqlen_q == 24
+        assert views.zigzag.pad_between_seqs
+        assert not views.zigzag.cp_sequence_balancing
+        assert views.row_zigzag_plan.contiguous_local_token_count == 1
+        assert views.row_zigzag_plan.zigzag_local_token_count == 2
 
 
 def test_metadata_only_cp_batch_skips_sharding():
