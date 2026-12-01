@@ -17,6 +17,7 @@
 
 """Toy DeepSeek-V4 checkpoints in the released format, converted through Megatron-LM's Hybrid builder."""
 
+import json
 import math
 import re
 from types import SimpleNamespace
@@ -248,21 +249,46 @@ def _quantize(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return quantized
 
 
-def _toy_checkpoint(directory, *, quantized: bool):
+def _toy_checkpoint(directory, *, quantized: bool, drop_suffixes: tuple[str, ...] = ()):
     """Save a released-format toy checkpoint and return the path.
 
     Saving needs no Transformers model, so every rank could write it; tests still let rank 0 write
-    one shared copy.
+    one shared copy. ``drop_suffixes`` leaves out the tensors whose names end with them.
     """
     config = _toy_hf_config()
     state = _released_state(config)
     if quantized:
         state = _quantize(state)
         config.quantization_config = dict(_FP8_QUANTIZATION_CONFIG)
+    state = {name: tensor for name, tensor in state.items() if not name.endswith(drop_suffixes)}
     checkpoint = directory / "checkpoint"
     config.save_pretrained(checkpoint)
     save_file(state, checkpoint / "model.safetensors")
     return checkpoint
+
+
+def _hf_router_bias_key(megatron_name: str) -> str:
+    """The released checkpoint's name for a Megatron router expert-bias buffer."""
+    mtp = re.match(r"mtp\.layers\.(\d+)\.", megatron_name)
+    if mtp:
+        return f"mtp.{mtp.group(1)}.ffn.gate.bias"
+    # Logical layer i is an attention layer at hybrid position 2i and its MoE layer at 2i + 1.
+    layer = int(re.match(r"decoder\.layers\.(\d+)\.", megatron_name).group(1))
+    return f"layers.{(layer - 1) // 2}.ffn.gate.bias"
+
+
+def _train_router_biases(models) -> dict[str, torch.Tensor]:
+    """Give every learned router a nonzero expert bias, as training does; keyed by released name."""
+    generator = torch.Generator().manual_seed(7)
+    trained = {}
+    for model in models:
+        for name, buffer in model.named_buffers():
+            if name.endswith("router.expert_bias"):
+                # Multiples of 1/8 in [-1, 1], which BF16 stores exactly.
+                values = torch.randint(-8, 9, buffer.shape, generator=generator).float() / 8
+                buffer.copy_(values)
+                trained[_hf_router_bias_key(name)] = values
+    return trained
 
 
 def _dequantized(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -374,6 +400,63 @@ class TestDeepSeekV4WeightRoundTrip:
             exported = self._export(*self._import(directory))
 
         self._assert_same(exported, source)
+
+    @pytest.mark.parametrize(
+        ("quantized", "weight_dtype", "strict", "distributed_save"),
+        [
+            (False, None, True, False),
+            (True, torch.bfloat16, False, False),
+            (False, None, True, True),
+        ],
+        ids=["default-strict", "bf16-not-strict", "default-strict-distributed-save"],
+    )
+    def test_trained_router_bias_absent_from_source_is_saved(
+        self, tmp_path_dist_ckpt, quantized, weight_dtype, strict, distributed_save
+    ):
+        """Import gives routers a zero bias when the source has none; saving keeps trained ones."""
+        name = "deepseek_v4_trained_router_bias_" + ("quantized" if quantized else "bf16")
+        name += "_distributed_save" if distributed_save else ""
+        with TempNamedDir(tmp_path_dist_ckpt / name) as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory, quantized=quantized, drop_suffixes=(".ffn.gate.bias",))
+            torch.distributed.barrier()
+            bridge, models = self._import(directory)
+            trained = _train_router_biases(models)
+            export = directory / "export"
+            bridge.save_hf_weights(
+                models,
+                export,
+                show_progress=False,
+                strict=strict,
+                distributed_save=distributed_save,
+                weight_dtype=weight_dtype,
+            )
+            weight_map = json.loads((export / "model.safetensors.index.json").read_text())[
+                "weight_map"
+            ]
+            saved = {
+                key: load_file(export / filename)[key]
+                for key, filename in weight_map.items()
+                if key.endswith(".ffn.gate.bias")
+            }
+
+        # Layers 2 and 3 and the MTP layer route by learned scores; the hash layers have no bias.
+        assert set(trained) == {
+            "layers.2.ffn.gate.bias",
+            "layers.3.ffn.gate.bias",
+            "mtp.0.ffn.gate.bias",
+        }
+        assert saved.keys() == trained.keys()
+        scores = torch.rand(
+            64, _TOY_HF_CONFIG["n_routed_experts"], generator=torch.Generator().manual_seed(0)
+        )
+        top_k = _TOY_HF_CONFIG["num_experts_per_tok"]
+        for key, bias in trained.items():
+            assert torch.equal(saved[key].float(), bias), key
+            selected = torch.topk(scores + bias, top_k).indices
+            assert torch.equal(
+                torch.topk(scores + saved[key].float(), top_k).indices, selected
+            ), key
 
     def test_quantized_checkpoint_round_trips_exactly(self, tmp_path_dist_ckpt):
         with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v4_quantized_round_trip") as directory:

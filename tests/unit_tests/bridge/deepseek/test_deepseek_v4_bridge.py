@@ -29,6 +29,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import yaml
+from safetensors.torch import save_file
 from transformers import DeepseekV4Config
 
 from megatron.bridge.models.common.base import ModelConfig
@@ -49,6 +50,7 @@ from megatron.bridge.models.deepseek.deepseek_v4_bridge import (
     set_deepseek_v4_pipeline_model_parallel_layout,
 )
 from megatron.bridge.models.deepseek.deepseek_v4_config import DeepSeekV4ModelConfig
+from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.hybrid import BridgeHybridModelBuilder
 from megatron.bridge.models.hybrid.hybrid_builder import transformer_engine_hybrid_stack_spec
 from megatron.bridge.models.transformer_config import MLATransformerConfig
@@ -253,6 +255,62 @@ class TestDeepSeekV4RouterExpertBias:
         selected = torch.topk(scores + trained, k=2).indices
         assert torch.equal(torch.topk(scores + reloaded, k=2).indices, selected)
         assert not torch.equal(torch.topk(scores, k=2).indices, selected)
+
+    @pytest.mark.parametrize(
+        ("weight_dtype", "strict"),
+        [(None, True), (torch.bfloat16, False)],
+        ids=["requantized-strict", "bf16-not-strict"],
+    )
+    def test_trained_bias_absent_from_source_survives_saving(
+        self, tmp_path, monkeypatch, weight_dtype, strict
+    ):
+        """Through the checkpoint writer, the trained bias reloads with the same expert selection."""
+        # The writer saves from rank 0 only; run it as one process under a distributed launch too.
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+        routers = {
+            "layers.3.ffn.gate.weight": torch.full((8, 4), 0.5),
+            "layers.5.ffn.gate.weight": torch.full((8, 4), 0.25),
+        }
+        present = torch.arange(8, dtype=torch.float32) / 8
+        (tmp_path / "source").mkdir()
+        save_file(
+            {**routers, "layers.5.ffn.gate.bias": present},
+            tmp_path / "source" / "model.safetensors",
+        )
+        reference = SafeTensorsStateSource(tmp_path / "source")
+        hf_state = reference.load_tensors(reference.get_all_keys())
+        bridge = DeepSeekV4Bridge()
+        bridge.hf_config = SimpleNamespace(n_routed_experts=8)
+        # BF16 stores these values exactly, so both export dtypes keep the trained bias.
+        trained = (torch.arange(8, dtype=torch.float32) - 4) / 8
+        exported = {}
+        for name, tensor in {
+            **routers,
+            "layers.3.ffn.gate.bias": trained,
+            "layers.4.ffn.gate.bias": torch.zeros(8),
+            "layers.5.ffn.gate.bias": present,
+        }.items():
+            converted = bridge.maybe_modify_converted_hf_weight(
+                _dummy_task(weight_dtype=weight_dtype), {name: tensor}, hf_state
+            )
+            exported.update(MegatronModelBridge._cast_export_weight_dtype(converted, weight_dtype))
+
+        reference.save_generator(
+            iter(exported.items()),
+            tmp_path / "export",
+            strict=strict,
+            extra_key_suffixes=DeepSeekV4Bridge.HF_EXPORT_EXTRA_KEY_SUFFIXES,
+        )
+
+        saved_source = SafeTensorsStateSource(tmp_path / "export")
+        saved = saved_source.load_tensors(saved_source.get_all_keys())
+        assert set(saved) == {*hf_state, "layers.3.ffn.gate.bias"}
+        reloaded = bridge.maybe_modify_loaded_hf_weight("layers.3.ffn.gate.bias", saved)
+        assert torch.equal(reloaded.float(), trained)
+        assert torch.equal(saved["layers.5.ffn.gate.bias"].float(), present)
+        scores = torch.rand(64, 8, generator=torch.Generator().manual_seed(0))
+        selected = torch.topk(scores + trained, k=2).indices
+        assert torch.equal(torch.topk(scores + reloaded.float(), k=2).indices, selected)
 
 
 class TestDeepSeekV4QuantizedExport:

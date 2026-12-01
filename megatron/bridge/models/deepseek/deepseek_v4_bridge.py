@@ -450,6 +450,9 @@ class DeepSeekV4Bridge(MegatronModelBridge):
     """
 
     MODEL_CONFIG_CLASS = DeepSeekV4ModelConfig
+    # Import gives a learned router whose source checkpoint has no bias a zero one. Once training
+    # moves it, export keeps it, and saving writes it to an extra shard.
+    HF_EXPORT_EXTRA_KEY_SUFFIXES = (".ffn.gate.bias",)
 
     # ------------------------------------------------------------------
     # Model configuration
@@ -971,10 +974,10 @@ class DeepSeekV4Bridge(MegatronModelBridge):
 
         Import synthesizes a zero expert bias for a learned router whose source checkpoint
         has none, and export omits that bias again while it is still zero. A bias that
-        training changed decides expert selection, so it is kept: a strict save against
-        a reference without the key then fails instead of dropping it. When
-        ``task.weight_dtype`` is set, skip requantization and return the weights
-        unchanged — the generic export path casts the dtype.
+        training changed decides expert selection, so it is kept, and saving writes it to an
+        extra shard (``HF_EXPORT_EXTRA_KEY_SUFFIXES``). When ``task.weight_dtype`` is set,
+        skip requantization and return the weights unchanged — the generic export path
+        casts the dtype.
         """
         omitted_expert_biases = {
             key
