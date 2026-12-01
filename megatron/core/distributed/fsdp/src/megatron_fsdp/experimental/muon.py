@@ -28,27 +28,27 @@ from .dbuffer import DBuffer
 from .gather_scatter import gather, get_sorted_rank_ranges, scatter
 from .owner_planning import assign_owner_work
 from .parameter_group import FsdpParameterGroup, get_containing_parameter_group
-from .range import Range, intersect_ranges
+from .range import intersect_ranges
 
 
 @dataclass(frozen=True)
 class _FsdpGroupAssignment:
-    """An FSDP group and its cached optimizer-group and owner-rank assignments and rank ranges."""
+    """An FSDP group and its cached optimizer-group and owner-rank assignments."""
 
     fsdp_group: FsdpParameterGroup
     tensor_to_optimizer_group_index: dict[int, int]
     tensor_to_owner_rank: dict[int, int]
-    # The layout is fixed, so the ranges are computed once instead of on every gather and scatter.
-    rank_ranges: dict[int, Range]
 
     @cached_property
     def requires_communication(self) -> bool:
         """Whether any of the optimized tensors has shards on several ranks."""
-        layout = self.fsdp_group.main_weight.layout
+        buffer = self.fsdp_group.main_weight
+        layout = buffer.layout
+        rank_ranges = get_sorted_rank_ranges(layout, buffer.mesh, buffer.placements)
         return any(
             sum(
                 intersect_ranges(layout.get_tensor_range(i), rank_range).numel > 0
-                for rank_range in self.rank_ranges.values()
+                for rank_range in rank_ranges.values()
             )
             > 1
             for i in self.tensor_to_optimizer_group_index
@@ -151,10 +151,7 @@ class _GroupPipeline:
                 for i in owned
             }
             self._gather_works = gather(
-                self._momentum_inputs,
-                self._full_inputs,
-                tensor_to_owner=owners,
-                rank_ranges=self.assignment.rank_ranges,
+                self._momentum_inputs, self._full_inputs, tensor_to_owner=owners
             )
         else:
             self._full_inputs = {i: self._momentum_inputs.get_tensor_view(i) for i in owned}
@@ -186,10 +183,7 @@ class _GroupPipeline:
                 buffer.mesh, buffer.placements, buffer.layout, torch.float32, buffer.device
             )
             self._scatter_works = scatter(
-                self._full_updates,
-                self._local_updates,
-                tensor_to_owner=self._active_owners(),
-                rank_ranges=self.assignment.rank_ranges,
+                self._full_updates, self._local_updates, tensor_to_owner=self._active_owners()
             )
         self._stage = _PipelineStage.SCATTER_POSTED
 
@@ -300,7 +294,6 @@ class FsdpMuon(Muon):
                         if fp.sharded in param_to_optimizer_group_index
                     },
                     tensor_to_owner_rank=tensor_to_owner_rank,
-                    rank_ranges=get_sorted_rank_ranges(fsdp_group.main_weight),
                 )
             )
         self._validate_parameter_groups()
@@ -351,38 +344,50 @@ class FsdpMuon(Muon):
         momentum_inputs: DBuffer = DBuffer(
             buffer.mesh, buffer.placements, buffer.layout, buffer.dtype, buffer.device
         )
+        # Batch tensors by optimizer group to reduce GPU kernel-launch overhead.
+        tensor_indices_by_optimizer_group: dict[int, list[int]] = {}
         for i, group_index in tensor_to_optimizer_group_index.items():
+            tensor_indices_by_optimizer_group.setdefault(group_index, []).append(i)
+        for group_index, indices in tensor_indices_by_optimizer_group.items():
             group: dict[str, Any] = self.param_groups[group_index]
-            param: DTensor = cast(DTensor, fsdp_group.fsdp_parameters[i].sharded)
-            assert isinstance(param.grad, DTensor)
-            state: dict[str, Any] = self.state[param]
-            if not state:
-                state["momentum_buffer"] = torch.zeros_like(param)
-            local_input: torch.Tensor = momentum_inputs.get_tensor_view(i)
-            momentum: torch.Tensor = state["momentum_buffer"].to_local()
-            grad: torch.Tensor = param.grad.to_local().to(momentum.dtype).reshape(momentum.shape)
+            weights: list[torch.Tensor] = []
+            momenta: list[torch.Tensor] = []
+            grads: list[torch.Tensor] = []
+            local_inputs: list[torch.Tensor] = []
+            for i in indices:
+                param: DTensor = cast(DTensor, fsdp_group.fsdp_parameters[i].sharded)
+                assert isinstance(param.grad, DTensor)
+                state: dict[str, Any] = self.state[param]
+                if not state:
+                    state["momentum_buffer"] = torch.zeros_like(param)
+                momentum: torch.Tensor = state["momentum_buffer"].to_local()
+                momenta.append(momentum)
+                grads.append(param.grad.to_local().to(momentum.dtype))
+                weights.append(param.to_local())
+                local_inputs.append(momentum_inputs.get_tensor_view(i))
             # Match EO's decay before momentum without calling its private helper.
             weight_decay: float = group["weight_decay"]
             if weight_decay != 0:
-                weight: torch.Tensor = param.to_local()
                 lr: float = group["lr"]
                 match self.weight_decay_method:
                     case "decoupled":
-                        weight.add_(weight, alpha=-(weight_decay * lr))
+                        torch._foreach_add_(weights, weights, alpha=-(weight_decay * lr))
                     case "independent":
-                        weight.add_(weight, alpha=-weight_decay)
+                        torch._foreach_add_(weights, weights, alpha=-weight_decay)
                     case "l2":
-                        grad.add_(weight, alpha=weight_decay)
+                        torch._foreach_add_(grads, weights, alpha=weight_decay)
                     case "palm":
-                        weight.add_(weight, alpha=-(weight_decay * lr * lr))
+                        torch._foreach_add_(weights, weights, alpha=-(weight_decay * lr * lr))
                     case _:
                         raise ValueError(f"Invalid weight decay method: {self.weight_decay_method}")
             # EO's OrthogonalizedOptimizer.step implements momentum inline, without a helper.
-            momentum.lerp_(grad, 1 - group["momentum"])
+            torch._foreach_lerp_(momenta, grads, 1 - group["momentum"])
             if self.nesterov:
-                torch.lerp(grad, momentum, group["momentum"], out=local_input.view_as(momentum))
+                # lerp(grad, momentum, momentum coefficient), written in place.
+                torch._foreach_copy_(local_inputs, grads)
+                torch._foreach_lerp_(local_inputs, momenta, group["momentum"])
             else:
-                local_input.copy_(momentum.reshape(local_input.shape))
+                torch._foreach_copy_(local_inputs, momenta)
         return momentum_inputs
 
     def _orthogonalize_updates(
@@ -419,13 +424,15 @@ class FsdpMuon(Muon):
             if i in full_updates:
                 # Scatter writes only remote-owned shards; owners keep their full result.
                 offset: int = max(buffer.offset - buffer.layout.get_tensor_range(i).start, 0)
-                update: torch.Tensor = full_updates[i].view(-1).narrow(0, offset, weight.numel())
+                update: torch.Tensor = (
+                    full_updates[i].view(-1).narrow(0, offset, weight.numel()).view_as(weight)
+                )
             elif local_updates is not None:
                 update = local_updates.get_tensor_view(i)
             else:
                 # In a group without communication, only the owner holds the tensor.
                 continue
-            update = update.reshape(weight.shape).to(weight.dtype)
+            update = update.to(weight.dtype)
             # These hooks are inherited from EO's OrthogonalizedOptimizer, via Muon.
             self.pre_weight_update_fn_inplace(weight, update)
             weight.add_(update, alpha=-self.param_groups[group_index]["lr"])
