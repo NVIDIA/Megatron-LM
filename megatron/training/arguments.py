@@ -954,6 +954,7 @@ def validate_args(args, defaults={}):
     args.megatron_fsdp_main_params_dtype = map_dtype(args.megatron_fsdp_main_params_dtype)
     args.megatron_fsdp_main_grads_dtype = map_dtype(args.megatron_fsdp_main_grads_dtype)
     args.megatron_fsdp_grad_comm_dtype = map_dtype(args.megatron_fsdp_grad_comm_dtype)
+    args.megatron_fsdp_expert_grad_comm_dtype = map_dtype(args.megatron_fsdp_expert_grad_comm_dtype)
 
     if args.fp8_param_gather:
         assert args.use_distributed_optimizer or args.use_torch_fsdp2 or args.use_megatron_fsdp or not torch.is_grad_enabled(), \
@@ -3533,6 +3534,10 @@ def _add_experimental_args(parser):
                              "model gradients during FSDP. If 'auto', then the main gradient data-type will "
                              "be used for the gradient communication / reduction data-type. When using NCCL "
                              "v2.27+, reduction is always computed in FP32 if using NCCL Symmetric kernels.")
+    group.add_argument("--megatron-fsdp-expert-grad-comm-dtype", default='auto', choices=['fp32', 'fp16', 'bf16', 'auto'],
+                        help="Megatron-FSDP v2 only. Data type of the gradient communication of expert "
+                             "parameters. If 'auto', experts use --megatron-fsdp-grad-comm-dtype. Main "
+                             "gradients still accumulate in --megatron-fsdp-main-grads-dtype.")
     group.add_argument("--no-megatron-fsdp-padded-shards", action="store_false",
                        dest="megatron_fsdp_padded_shards",
                        help="Megatron-FSDP v2 only. If not set, pad every parameter group so each "

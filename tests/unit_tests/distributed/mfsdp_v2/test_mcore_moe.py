@@ -353,3 +353,100 @@ def _train(model, optimizer, input_ids, position_ids, targets):
         losses.append(loss)
         norms.append(float(pre_clip_norm))
     return torch.stack(losses), torch.tensor(norms)
+
+
+def test_expert_grad_comm_dtype(process_group_collections, distributed_setup):
+    """Experts reduce gradients in their own dtype; dense groups keep the main-gradient dtype."""
+    process_group_collection, _ = process_group_collections
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=64,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        expert_model_parallel_size=2,
+        moe_layer_freq=[0, 1],
+        moe_token_dispatcher_type="alltoall",
+        moe_router_topk=2,
+        moe_grouped_gemm=True,
+        moe_ffn_hidden_size=128,
+        moe_shared_expert_intermediate_size=128,
+        add_bias_linear=False,
+        use_cpu_initialization=True,
+        params_dtype=torch.float32,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        gradient_accumulation_fusion=False,
+        attention_backend=AttnBackend.unfused,
+    )
+    stack_spec = deepcopy(hybrid_stack_spec)
+    stack_spec.submodules.moe_layer.submodules.mlp = get_moe_module_spec(
+        use_te=True, num_experts=config.num_moe_experts, moe_grouped_gemm=True
+    )
+    world_size = distributed_setup.world_size
+    torch.manual_seed(4321)
+    input_ids = torch.randint(0, 128, (world_size * 2, 8), device="cuda")
+    position_ids = torch.arange(8, device="cuda").repeat(world_size * 2, 1)
+    targets = torch.randn(world_size * 2, 8, 128, device="cuda")
+    rank_slice = slice(torch.distributed.get_rank() * 2, (torch.distributed.get_rank() + 1) * 2)
+
+    losses = {}
+    for expert_grad_comm_dtype in (None, torch.bfloat16):
+        torch.manual_seed(123)
+        model = HybridModel(
+            config=config,
+            hybrid_stack_spec=stack_spec,
+            vocab_size=128,
+            max_sequence_length=8,
+            hybrid_layer_pattern="*E",
+            pg_collection=process_group_collection,
+        ).cuda()
+        model = FullyShardedDataParallel(
+            config=model.config,
+            ddp_config=DistributedDataParallelConfig(
+                use_megatron_fsdp=True,
+                megatron_fsdp_version=2,
+                use_distributed_optimizer=False,
+                data_parallel_sharding_strategy="optim_grads_params",
+                megatron_fsdp_main_grads_dtype=torch.float32,
+                megatron_fsdp_expert_grad_comm_dtype=expert_grad_comm_dtype,
+            ),
+            module=model,
+            pg_collection=process_group_collection,
+        )
+        layer = model.module.decoder.layers[-1]
+        for unit, expected in (
+            (layer.mlp.experts, expert_grad_comm_dtype or torch.float32),
+            (layer, torch.float32),
+        ):
+            assert all(
+                group.grad_comm_dtype == expected for group in unit.parameter_groups
+            ), expected
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(
+                lr=1.0e-3, weight_decay=0.0, use_distributed_optimizer=False, clip_grad=0.0
+            ),
+            [model],
+            pg_collection=process_group_collection,
+            use_gloo_process_groups=False,
+        )
+        optimizer.reload_model_params()
+        step_losses = []
+        for _ in range(5):
+            optimizer.zero_grad(set_to_none=True)
+
+            def forward():
+                output = model(
+                    input_ids=input_ids[rank_slice],
+                    position_ids=position_ids[rank_slice],
+                    attention_mask=None,
+                )
+                return torch.nn.functional.mse_loss(output, targets[rank_slice])
+
+            (loss,) = run_forward_backward_on_microbatches(model, forward)
+            success, _, _ = optimizer.step()
+            assert success
+            step_losses.append(loss)
+        losses[expert_grad_comm_dtype] = torch.stack(step_losses)
+    assert torch.isfinite(losses[torch.bfloat16]).all()
+    # BF16 expert-gradient communication rounds each reduced expert gradient.
+    torch.testing.assert_close(losses[torch.bfloat16], losses[None], rtol=1e-2, atol=1e-3)

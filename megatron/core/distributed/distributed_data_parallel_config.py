@@ -264,6 +264,14 @@ class DistributedDataParallelConfig:
       No additional memory is allocated when `grad_comm_dtype == main_grads_dtype`.
     """
 
+    megatron_fsdp_expert_grad_comm_dtype: Optional[torch.dtype] = None
+    """Megatron-FSDP v2 only. Data type of the gradient communication of expert parameters.
+      If set to None, experts use megatron_fsdp_grad_comm_dtype like dense parameters. Expert
+      gradients often reduce over a data-parallel group that spans network domains, so a
+      narrower dtype there halves the slow traffic while dense gradients keep their precision.
+      Main gradients still accumulate in megatron_fsdp_main_grads_dtype.
+    """
+
     megatron_fsdp_use_decoupled_grad: bool = False
     """If true, Megatron-FSDP's ParamAndGradBuffer uses the precision-aware optimizer
       gradient path (e.g. `decoupled_grad` on optimizer parameters) instead of casting
@@ -425,6 +433,12 @@ class DistributedDataParallelConfig:
                 )
         if self.megatron_fsdp_version not in (1, 2):
             raise ValueError("megatron_fsdp_version must be either 1 or 2")
+        # An explicit expert gradient-communication dtype overrides grad_reduce_in_fp32 for
+        # expert gradients only; dense gradients still follow it.
+        if self.megatron_fsdp_expert_grad_comm_dtype is not None and not (
+            self.use_megatron_fsdp and self.megatron_fsdp_version == 2
+        ):
+            raise ValueError("megatron_fsdp_expert_grad_comm_dtype requires MFSDP v2.")
         if self.overlap_outer_communication:
             if not self.use_megatron_fsdp:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP.")
