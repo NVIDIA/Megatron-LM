@@ -25,7 +25,6 @@ import triton
 import triton.language as tl
 from packaging.version import Version
 
-MAX_VIRTUAL_EXPERT_WEIGHT_SMS = 32
 MAX_VIRTUAL_EXPERT_EP_SIZE = 64
 
 
@@ -40,12 +39,12 @@ def _check_triton_version() -> None:
 # A tiled TMA descriptor caps its innermost box at 256 elements, so a flat stream is
 # addressed as ``[rows, _ROW]``: uint64 words for the push, gradient elements for reduction.
 _ROW = tl.constexpr(256)
-# GB300 transport tiles: four pipeline stages sustain peer bandwidth at 32 blocks.
+# Separate tile sizes for the local-weight reads and peer-gradient reads.
 # Weight pushes keep local TMA reads but use ordinary peer stores to avoid a second descriptor.
-_MAX_TILE_BYTES = 32768
-_MAX_SCALE_TILE_BYTES = 8192
+_GRAD_TILE_BYTES = 32768
+_PUSH_TILE_BYTES = 16384
 _NUM_STAGES = tl.constexpr(4)
-_PUSH_NUM_WARPS = 4
+_PUSH_NUM_WARPS = 8
 _GRAD_NUM_WARPS = 8
 
 # The grid barrier toggles one high bit, so a block detects completion from its own
@@ -629,7 +628,7 @@ def _cross_rank_barrier(
     signal_bases, grid_barrier, dummy_signal, rank, WORLD: tl.constexpr, NUM_SMS: tl.constexpr
 ):
     """Publish ordinary stores and acquire peer writes before subsequent TMA reads."""
-    # Both transports use ordinary stores. The grid release/acquire publishes all blocks'
+    # The grid release/acquire publishes all blocks'
     # writes to block 0, whose system-scope handshake publishes them to the peers.
     _grid_sync(grid_barrier, _GRID_SYNC_TAG, NUM_SMS)
     if tl.program_id(0) == 0:
@@ -656,63 +655,28 @@ def _cross_rank_barrier(
 
 
 @triton.jit
-def _push_fc_layer(
-    bases,
-    plan,
-    peer_bases,
-    entry,
-    mine,
-    ordinal,
-    active,
-    block,
-    rank,
+def _push_section(
+    base,
+    arena,
+    slot,
+    start,
+    stop,
     MEMBER_BYTES: tl.constexpr,
     ARENA_BYTES: tl.constexpr,
     TILE_BYTES: tl.constexpr,
-    NUM_LOCAL_EXPERTS: tl.constexpr,
-    NUM_SMS: tl.constexpr,
 ):
-    """Push this block's share of one component into every virtual-expert slot.
-
-    TMA reads feed coalesced uint64 stores to the peer without converting BF16/MXFP8
-    bytes. Build the source descriptor outside the pipeline: Triton cannot predicate
-    descriptor construction. Four stages balance bandwidth and shared-memory use.
-    """
+    """Copy this segment’s tiles of one data or scale section into a peer slot."""
     ROW: tl.constexpr = min(_ROW, TILE_BYTES // 8)
     ROWS: tl.constexpr = MEMBER_BYTES // 8 // ROW
     TILE_ROWS: tl.constexpr = TILE_BYTES // 8 // ROW
-    TILES: tl.constexpr = ROWS // TILE_ROWS
-    # Cut each virtual-expert into as many segments as it takes to occupy the grid, and
-    # give every block one contiguous run. Striping every virtual-expert across every
-    # block instead would refill the copy pipeline once per virtual-expert, which costs
-    # more than it saves once a member is small - as the MXFP8 scales are.
-    segments = tl.maximum(NUM_SMS // tl.maximum(active, 1), 1)
-    for unit in tl.range(block, active * segments, NUM_SMS, num_stages=1):
-        # Vary the virtual-expert fastest. Consecutive virtual experts have different
-        # destinations, so this keeps the blocks running at any instant spread
-        # over the peers instead of queued behind the one peer being swept.
-        virtual_expert = unit % active
-        segment = unit // active
-        chosen = tl.sum(tl.where(mine & (ordinal == virtual_expert), entry, 0), 0)
-        destination = chosen // NUM_LOCAL_EXPERTS
-        slot = (chosen - destination * NUM_LOCAL_EXPERTS).to(tl.int64)
-        expert = tl.load(plan + chosen) - rank * NUM_LOCAL_EXPERTS
-        arena = tl.load(peer_bases.to(tl.pointer_type(tl.int64)) + destination)
+    if start < stop:
         source = tl.make_tensor_descriptor(
-            tl.load(bases + expert).to(tl.pointer_type(tl.uint64)),
-            [ROWS, ROW],
-            [ROW, 1],
-            [TILE_ROWS, ROW],
+            base.to(tl.pointer_type(tl.uint64)), [ROWS, ROW], [ROW, 1], [TILE_ROWS, ROW]
         )
         destination_base = tl.multiple_of(arena + ARENA_BYTES + slot * MEMBER_BYTES, 16).to(
             tl.pointer_type(tl.uint64)
         )
-        for tile in tl.range(
-            segment * TILES // segments,
-            (segment + 1) * TILES // segments,
-            1,
-            num_stages=_NUM_STAGES,
-        ):
+        for tile in tl.range(start, stop, num_stages=_NUM_STAGES):
             row = tile * TILE_ROWS
             values = source.load([row, 0])
             offsets = (row + tl.arange(0, TILE_ROWS)[:, None]).to(tl.int64) * ROW + tl.arange(
@@ -768,7 +732,7 @@ def _virtual_expert_weight_push_kernel(
     active = tl.sum(mine.to(tl.int32), 0)
     block = tl.program_id(0)
 
-    # Unroll data first, then scales: small scale transfers must not compete with data.
+    # Partition a slot as one tile range. A CTA usually streams only one section.
     bases = (fc1_bases, fc2_bases, fc1_scale_bases, fc2_scale_bases)
     # (member bytes, arena byte offset, tile bytes); keep geometry compile-time.
     components: tl.constexpr = (
@@ -777,30 +741,48 @@ def _virtual_expert_weight_push_kernel(
         (FC1_SCALE_BYTES, FC1_SCALE_ARENA, SCALE_TILE_BYTES),
         (FC2_SCALE_BYTES, FC2_SCALE_ARENA, SCALE_TILE_BYTES),
     )
-    for component in tl.static_range(len(components)):
-        if components[component][0] > 0:
-            # fmt: off
-            _push_fc_layer(
-                bases[component], plan, peer_bases, entry, mine, ordinal, active, block, rank,
-                components[component][0], components[component][1], components[component][2],
-                NUM_LOCAL_EXPERTS, NUM_SMS,
+    segments = tl.maximum(NUM_SMS // tl.maximum(active, 1), 1)
+    for unit in tl.range(block, active * segments, NUM_SMS, num_stages=1):
+        virtual_expert = unit % active
+        segment = unit // active
+        chosen = tl.sum(tl.where(mine & (ordinal == virtual_expert), entry, 0), 0)
+        destination = chosen // NUM_LOCAL_EXPERTS
+        slot = (chosen % NUM_LOCAL_EXPERTS).to(tl.int64)
+        expert = tl.load(plan + chosen) - rank * NUM_LOCAL_EXPERTS
+        arena = tl.load(peer_bases.to(tl.pointer_type(tl.int64)) + destination)
+        total: tl.constexpr = (FC1_BYTES + FC2_BYTES) // TILE_BYTES + (
+            FC1_SCALE_BYTES + FC2_SCALE_BYTES
+        ) // max(SCALE_TILE_BYTES, 1)
+        first = segment * total // segments
+        last = (segment + 1) * total // segments
+        offset = 0
+        for c in tl.static_range(len(components)):
+            if components[c][0] > 0:
+                tiles = components[c][0] // components[c][2]
+                lo = tl.maximum(first - offset, 0)
+                hi = tl.minimum(last - offset, tiles)
+                offset += tiles
+                _push_section(
+                    tl.load(bases[c] + expert),
+                    arena,
+                    slot,
+                    lo,
+                    hi,
+                    components[c][0],
+                    components[c][1],
+                    components[c][2],
+                )
+        if NVFP4 and segment == 0:
+            # One scalar per FC shares the destination lookup and completion barrier.
+            maxima = (arena + FC2_SCALE_ARENA + NUM_LOCAL_EXPERTS * FC2_SCALE_BYTES).to(
+                tl.pointer_type(tl.float32)
             )
-            # fmt: on
-    if NVFP4:
-        # One scalar per destination slot. Use regular stores, below TMA granularity.
-        valid = mine & (entry % NUM_SMS == block)
-        dest = entry // NUM_LOCAL_EXPERTS
-        slot = entry % NUM_LOCAL_EXPERTS
-        peer = tl.load(peer_bases.to(tl.pointer_type(tl.int64)) + dest, mask=valid, other=0)
-        offset = FC2_SCALE_ARENA + NUM_LOCAL_EXPERTS * FC2_SCALE_BYTES
-        for fc in tl.static_range(2):
-            src = tl.load((fc1_amax_bases, fc2_amax_bases)[fc] + owner_expert, mask=valid, other=0)
-            value = tl.load(src.to(tl.pointer_type(tl.float32)), mask=valid, other=0)
-            tl.store(
-                (peer + offset).to(tl.pointer_type(tl.float32)) + fc * NUM_LOCAL_EXPERTS + slot,
-                value,
-                mask=valid,
-            )
+            for fc in tl.static_range(2):
+                ptr = tl.load((fc1_amax_bases, fc2_amax_bases)[fc] + expert)
+                tl.store(
+                    maxima + fc * NUM_LOCAL_EXPERTS + slot,
+                    tl.load(ptr.to(tl.pointer_type(tl.float32))),
+                )
     _cross_rank_barrier(signal_bases, grid_barrier, dummy_signal, rank, WORLD, NUM_SMS)
 
 
@@ -815,6 +797,42 @@ def _staging_pointer(arena, address, ELEMENT_BYTES: tl.constexpr):
     """
     offset = (tl.load(address) - arena.to(tl.int64)) // ELEMENT_BYTES
     return arena + tl.multiple_of(offset, 16 // ELEMENT_BYTES)
+
+
+@triton.jit
+def _grad_source(source, fc_base, rows, NUM_LOCAL_EXPERTS: tl.constexpr):
+    slot = tl.load(source)
+    return slot // NUM_LOCAL_EXPERTS, fc_base + slot % NUM_LOCAL_EXPERTS * rows
+
+
+@triton.jit
+def _reduce_fixed_sources(
+    window,
+    native,
+    sources,
+    fc_base,
+    rows,
+    low,
+    high,
+    NUM_LOCAL_EXPERTS: tl.constexpr,
+    TILE_ROWS: tl.constexpr,
+    COUNT: tl.constexpr,
+):
+    """Keep the peer addresses in registers for small replica counts."""
+    locations = ()
+    for j in tl.static_range(COUNT):
+        locations += (_grad_source(sources + j, fc_base, rows, NUM_LOCAL_EXPERTS),)
+    # Pipeline one native tile and COUNT peer tiles per iteration in 224 KiB of shared memory.
+    for tile in tl.range(low, high, num_stages=1 + 28 // (COUNT + 1)):
+        row = tile * TILE_ROWS
+        offset = (row + tl.arange(0, TILE_ROWS)[None, :, None]).to(tl.int64) * _ROW + tl.arange(
+            0, _ROW
+        )
+        value = tl.load(native + offset).to(tl.float32)
+        for j in tl.static_range(COUNT):
+            peer, first = locations[j]
+            value += window.load([peer, first + row, 0]).to(tl.float32)
+        tl.store(native + offset, value)
 
 
 @triton.jit(do_not_specialize=["rank"])
@@ -833,17 +851,15 @@ def _virtual_expert_grad_reduce_kernel(
     FC2_ROWS: tl.constexpr,
     TILE_ROWS: tl.constexpr,
     ELEMENT_BYTES: tl.constexpr,
-    TILE_BEGIN: tl.constexpr,
-    TILE_END: tl.constexpr,
+    FC_LAYERS: tl.constexpr,
+    FIXED_SOURCES: tl.constexpr,
     NUM_LOCAL_EXPERTS: tl.constexpr,
     WORLD: tl.constexpr,
     NUM_SMS: tl.constexpr,
 ):
     """Reduce every peer's virtual-expert gradients into native wgrad staging.
 
-    ``[TILE_BEGIN, TILE_END)`` selects the transport tiles of one launch: the FC1 members, the FC2
-    members, or both. The host launches the FC layers separately so each can start as soon as
-    its wgrad GEMM has finished.
+    The host selects FC1 and FC2 separately so that each reduction can start at its wgrad.
 
     ``plan`` holds the destination-major ``[world, num_local_experts]`` table of globally numbered
     experts the planner materialized, so the sources of one owner-local expert are the entries
@@ -855,7 +871,6 @@ def _virtual_expert_grad_reduce_kernel(
     The entry rendezvous proves every peer's wgrad GEMM has finished writing; the exit rendezvous
     proves every owner has read, so a peer may rewrite its slots on the next backward.
     """
-    FC1_TILES: tl.constexpr = FC1_ROWS // TILE_ROWS
     FC2_BASE_ROW: tl.constexpr = NUM_LOCAL_EXPERTS * FC1_ROWS
     ARENA_ROWS: tl.constexpr = NUM_LOCAL_EXPERTS * (FC1_ROWS + FC2_ROWS)
     block = tl.program_id(0)
@@ -879,8 +894,9 @@ def _virtual_expert_grad_reduce_kernel(
             tl.store(
                 sources + expert * WORLD + tl.cumsum(source.to(tl.int32), 0) - 1, entry, mask=source
             )
-            tl.store(virtual_experts + found, expert)
-            found += tl.minimum(tl.sum(source.to(tl.int32), 0), 1)
+            count = tl.sum(source.to(tl.int32), 0)
+            tl.store(virtual_experts + found, expert * WORLD + count - 1)
+            found += (count != 0).to(tl.int32)
         tl.store(virtual_experts + NUM_LOCAL_EXPERTS, found)
 
     # One descriptor whose outermost index selects the peer: the source loop sits inside the
@@ -898,39 +914,55 @@ def _virtual_expert_grad_reduce_kernel(
     _cross_rank_barrier(signal_bases, grid_barrier, dummy_signal, rank, WORLD, NUM_SMS)
     materialized = tl.load(virtual_experts + NUM_LOCAL_EXPERTS)
 
-    low = TILE_BEGIN + block * (TILE_END - TILE_BEGIN) // NUM_SMS
-    high = TILE_BEGIN + (block + 1) * (TILE_END - TILE_BEGIN) // NUM_SMS
-    for step in tl.range(0, materialized, num_stages=1):
-        expert = tl.load(virtual_experts + (step + block) % tl.maximum(materialized, 1))
-        count = tl.sum((mine & (owner_expert == expert)).to(tl.int32), 0)
-        fc1 = _staging_pointer(arena, fc1_bases + expert, ELEMENT_BYTES)
-        fc2 = _staging_pointer(arena, fc2_bases + expert, ELEMENT_BYTES)
-        partial = tl.zeros([1, TILE_ROWS, _ROW], tl.float32)
-        for work in tl.range(0, (high - low) * count, num_stages=_NUM_STAGES):
-            tile = low + work // count
-            index = work - (tile - low) * count
-            chosen = tl.load(sources + expert * WORLD + index)
-            peer = chosen // NUM_LOCAL_EXPERTS
-            second = tile >= FC1_TILES
-            tile_row = (tile - tl.where(second, FC1_TILES, 0)) * TILE_ROWS
-            # The peer's arena stores every FC1 member first, then every FC2 member.
-            row = (
-                tl.where(second, FC2_BASE_ROW, 0)
-                + (chosen - peer * NUM_LOCAL_EXPERTS) * tl.where(second, FC2_ROWS, FC1_ROWS)
-                + tile_row
-            )
-            native = tl.where(second, fc2, fc1) + tile_row * _ROW
-            # Peer traffic and persistent storage stay in the gradient dtype while the partials are
-            # summed in FP32, so a BF16 gradient rounds once, on the last source. The staging is
-            # read on every source and written only on the last: a load inside a conditional is one
-            # the pipeliner will not prefetch, and seeding the accumulator with it keeps the
-            # summation order ``native + s0 + s1 + ...``.
-            offset = tl.arange(0, TILE_ROWS)[None, :, None].to(tl.int64) * _ROW + tl.arange(0, _ROW)
-            staged = tl.load(native + offset).to(tl.float32)
-            partial = tl.where(index == 0, staged, partial) + window.load([peer, row, 0]).to(
-                tl.float32
-            )
-            tl.store(native + offset, partial.to(arena.dtype.element_ty), mask=index == count - 1)
+    for fc in tl.static_range(2):
+        if FC_LAYERS[fc]:
+            rows = (FC1_ROWS, FC2_ROWS)[fc]
+            tiles = rows // TILE_ROWS
+            low = block * tiles // NUM_SMS
+            high = (block + 1) * tiles // NUM_SMS
+            for step in tl.range(0, materialized, num_stages=1):
+                packed = tl.load(virtual_experts + (step + block) % tl.maximum(materialized, 1))
+                expert = packed // WORLD
+                count = packed % WORLD + 1
+                native = _staging_pointer(arena, (fc1_bases, fc2_bases)[fc] + expert, ELEMENT_BYTES)
+                expert_sources = sources + expert * WORLD
+                fc_base = (0, FC2_BASE_ROW)[fc]
+                if FIXED_SOURCES and count <= 4:
+                    for num in tl.static_range(1, min(WORLD, 4) + 1):
+                        if count == num:
+                            _reduce_fixed_sources(
+                                window,
+                                native,
+                                expert_sources,
+                                fc_base,
+                                rows,
+                                low,
+                                high,
+                                NUM_LOCAL_EXPERTS,
+                                TILE_ROWS,
+                                num,
+                            )
+                else:
+                    partial = tl.zeros([1, TILE_ROWS, _ROW], tl.float32)
+                    for work in tl.range(
+                        (high - low) * count, num_stages=7 if FIXED_SOURCES else _NUM_STAGES
+                    ):
+                        tile_row = (low + work // count) * TILE_ROWS
+                        index = work % count
+                        peer, first = _grad_source(
+                            expert_sources + index, fc_base, rows, NUM_LOCAL_EXPERTS
+                        )
+                        replica = window.load([peer, first + tile_row, 0])
+                        offset = (tile_row + tl.arange(0, TILE_ROWS)[None, :, None]).to(
+                            tl.int64
+                        ) * _ROW + tl.arange(0, _ROW)
+                        staged = tl.load(native + offset).to(tl.float32)
+                        partial = tl.where(index == 0, staged, partial) + replica.to(tl.float32)
+                        tl.store(
+                            native + offset,
+                            partial.to(arena.dtype.element_ty),
+                            mask=index == count - 1,
+                        )
     _cross_rank_barrier(signal_bases, grid_barrier, dummy_signal, rank, WORLD, NUM_SMS)
 
 
@@ -1025,8 +1057,8 @@ def launch_virtual_expert_weight_prefetch(
         FC2_BYTES=member_bytes[1],
         FC1_SCALE_BYTES=scale_bytes[0],
         FC2_SCALE_BYTES=scale_bytes[1],
-        TILE_BYTES=_transport_tile(_MAX_TILE_BYTES, *member_bytes),
-        SCALE_TILE_BYTES=(_transport_tile(_MAX_SCALE_TILE_BYTES, *scale_bytes) if quantized else 0),
+        TILE_BYTES=_transport_tile(_PUSH_TILE_BYTES, *member_bytes),
+        SCALE_TILE_BYTES=(_transport_tile(_PUSH_TILE_BYTES, *scale_bytes) if quantized else 0),
         NUM_LOCAL_EXPERTS=num_local_experts,
         WORLD=world_size,
         NUM_SMS=num_sms,
@@ -1059,8 +1091,9 @@ def launch_virtual_expert_grad_reduce(
             f"Virtual-expert gradients must use torch.float32 or torch.bfloat16, got {arena.dtype}."
         )
     device_index = arena.device.index
-    tile = _transport_tile(_MAX_TILE_BYTES // arena.dtype.itemsize, *member_numels)
-    fc1_tiles, fc2_tiles = (numel // tile for numel in member_numels)
+    fixed_sources = torch.cuda.get_device_capability(arena.device) == (10, 3)
+    tile_bytes = 8192 if fixed_sources else _GRAD_TILE_BYTES
+    tile = _transport_tile(tile_bytes // arena.dtype.itemsize, *member_numels)
     _launch_with_descriptor_allocator(
         _virtual_expert_grad_reduce_kernel[(num_sms,)],
         arena,
@@ -1079,8 +1112,8 @@ def launch_virtual_expert_grad_reduce(
         FC2_ROWS=member_numels[1] // _ROW.value,
         TILE_ROWS=tile // _ROW.value,
         ELEMENT_BYTES=arena.dtype.itemsize,
-        TILE_BEGIN=0 if 0 in fc_layers else fc1_tiles,
-        TILE_END=fc1_tiles + fc2_tiles if 1 in fc_layers else fc1_tiles,
+        FC_LAYERS=(0 in fc_layers, 1 in fc_layers),
+        FIXED_SOURCES=fixed_sources,
         NUM_LOCAL_EXPERTS=num_local_experts,
         WORLD=world_size,
         NUM_SMS=num_sms,

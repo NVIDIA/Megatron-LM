@@ -27,7 +27,6 @@ from megatron.core.transformer.moe.moe_utils import get_align_size_for_quantizat
 
 try:
     from megatron.core.transformer.moe.ops.virtual_expert_triton import (
-        MAX_VIRTUAL_EXPERT_WEIGHT_SMS,
         VirtualExpertPlannerWorkspace,
         launch_virtual_expert_grad_reduce,
         launch_virtual_expert_planner,
@@ -37,7 +36,7 @@ try:
     _TRITON_AVAILABLE = True
 except ImportError:
     _TRITON_AVAILABLE = False
-    MAX_VIRTUAL_EXPERT_WEIGHT_SMS = VirtualExpertPlannerWorkspace = None
+    VirtualExpertPlannerWorkspace = None
     launch_virtual_expert_planner = launch_virtual_expert_weight_prefetch = None
     launch_virtual_expert_grad_reduce = None
 from megatron.core.utils import ensure_params_ready, nvtx_decorator
@@ -747,7 +746,6 @@ class VirtualExpertLoadBalancer:
                 f"expert weight, got {grad_dtypes}."
             )
         grad_dtype = grad_dtypes.pop()
-        num_sms = self.config.moe_flex_dispatcher_num_sms
         cls = VirtualExpertLoadBalancer
         template = parameters[0][0]
         config = _VirtualExpertConfig(
@@ -761,7 +759,7 @@ class VirtualExpertLoadBalancer:
             bank=cls.next_bank,
             weight_bits=4 if is_nvfp4tensor(template) else 8 if is_mxfp8tensor(template) else 16,
             grad_dtype=grad_dtype,
-            num_sms=min(32 if num_sms is None else int(num_sms), MAX_VIRTUAL_EXPERT_WEIGHT_SMS),
+            num_sms=self.config.moe_virtual_expert_num_sms,
             gtp=tuple(_is_gtp(p[0]) for p in parameters),
         )
         cls.next_bank ^= 1

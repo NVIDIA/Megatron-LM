@@ -1181,6 +1181,19 @@ class TransformerConfig(ModelParallelConfig):
     moe_virtual_expert_load_balance: bool = False
     """Balance MoE routes by materializing virtual experts with a supported flex dispatcher."""
 
+    moe_virtual_expert_num_sms: int = field(
+        default=16,
+        metadata={
+            "argparse_meta": {
+                "arg_names": [
+                    "--moe-virtual-expert-num-sms",
+                    "--moe-virtual-expert-grad-reduce-num-sms",
+                ]
+            }
+        },
+    )
+    """SM budget for MoonEP forward and backward weight pushes and gradient reductions."""
+
     moe_permute_fusion_into_hybridep: bool = False
     """Fuse token rearrangement ops during token dispatching for HybridEP."""
 
@@ -2988,6 +3001,10 @@ class TransformerConfig(ModelParallelConfig):
             require(
                 not self.moe_router_padding_for_quantization or mxfp8 or nvfp4,
                 "moe_router_padding_for_quantization=False unless using native MXFP8 or NVFP4",
+            )
+            require(
+                1 <= self.moe_virtual_expert_num_sms <= 32,
+                "moe_virtual_expert_num_sms in [1, 32]",
             )
             require(
                 self.moe_flex_dispatcher_num_sms is None or self.moe_flex_dispatcher_num_sms > 0,

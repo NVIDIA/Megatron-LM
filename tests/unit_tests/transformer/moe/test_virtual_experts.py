@@ -269,6 +269,21 @@ def test_virtual_expert_transport_allocator_replay(monkeypatch, caller_allocator
                     native, torch.full_like(native, rank + following + 2 + 2 * step), rtol=0, atol=0
                 )
                 dist.barrier()
+        # Replay different fan-ins on the same captured kernel. The third replica
+        # cancels the native 256, exposing any intermediate BF16 rounding.
+        contributions = (1, 1, -256, 4)
+        for copies in range(2, min(world, 5)):
+            plan.fill_(-1)
+            plan[1 : copies + 1, 0] = 0
+            w.grad_arena.fill_(contributions[(rank - 1) % len(contributions)])
+            native.fill_(256)
+            dist.barrier()
+            graphs[1].replay()
+            expected = torch.full_like(native, 256)
+            if rank == 0:
+                expected[:, 0] += sum(contributions[:copies])
+            torch.testing.assert_close(native, expected, rtol=0, atol=0)
+            dist.barrier()
     finally:
         torch.cuda.synchronize()
         graphs.clear()

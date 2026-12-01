@@ -365,6 +365,8 @@ Triton kernels, a virtual-expert dispatcher, and Transformer Engine's grouped ex
   arena alongside the first FC2 backward GEMM. The first layer in backward fetches its own weights.
   For sharded experts, the weight bridge joins placement with both FC all-gathers on the push
   stream. Expert compute waits for replicas at FC1 in forward and FC2 in backward.
+  Set `--moe-virtual-expert-num-sms` (default 16) to size both weight pushes and gradient
+  reductions. Token dispatch uses its own SM budget.
 
 The router's logical expert selections and probabilities are preserved; remapping changes where
 the selected experts execute. Replica gradients return to the original parameters, which retain
