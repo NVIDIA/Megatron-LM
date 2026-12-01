@@ -196,6 +196,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_fused_activations.py",
             K + "test_runtime_cp_attention.py",
             K + "test_fused_triton_kernels.py",
+            K + "test_liger_rope.py",
         ),
         kind="dispatch",
         notes="Attention._apply_output_gate is replayed in test_fused_activations.py. "
@@ -220,6 +221,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="external-lib",
         notes="Replays TE's overwrite_input path when supported, and the MXFP8 gradient "
         "output (cross_entropy_mxfp8_grad) when TE supports grad_quantizer.",
+    ),
+    KernelEntry(
+        name="liger_paired_rope",
+        sources=(
+            "megatron/core/ops/attention/rope/backends.py",
+            "megatron/core/ops/attention/rope/liger_rope.py",
+        ),
+        tests=(K + "test_liger_rope.py",),
+        kind="external-lib",
     ),
     KernelEntry(
         name="liger_cross_entropy",

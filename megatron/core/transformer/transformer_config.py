@@ -678,6 +678,9 @@ class TransformerConfig(ModelParallelConfig):
     apply_rope_fusion: bool = False
     """If True, use fused RoPE kernel."""
 
+    use_liger_rope: bool = False
+    """Use Liger paired Q/K RoPE for dense self-attention without an inference context."""
+
     use_fused_weighted_squared_relu: bool = False
     """If True, uses the fused squared relu kernel: for MoE experts, the per-token
     weighted variant; for the dense MLP, the tanh soft-clamped variant when
@@ -4024,6 +4027,20 @@ class TransformerConfig(ModelParallelConfig):
                     "when activation_func_clamp_value is not None for SwiGLU"
                 )
 
+        if self.use_liger_rope and (
+            self.apply_rope_fusion
+            or self.fused_single_qkv_rope
+            or self.rotary_interleaved
+            or self.multi_latent_attention
+            or self.context_parallel_size != 1
+            or self.experimental_attention_variant is not None
+            or self.flash_decode
+            or self.transformer_impl == "inference_optimized"
+        ):
+            raise ValueError(
+                "Liger paired RoPE requires standard split-half self-attention, CP=1, "
+                "and no competing RoPE or inference fusion"
+            )
         if self.apply_rope_fusion:
             if self.multi_latent_attention:
                 warnings.warn(

@@ -19,6 +19,7 @@ from megatron.core.models.common.embeddings.rope_utils import (
     apply_rotary_pos_emb,
     apply_rotary_pos_emb_with_cos_sin,
 )
+from megatron.core.ops.attention.rope.backends import select_paired_rope
 from megatron.core.ops.norm.torch_norm import L2Norm, LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
@@ -323,6 +324,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
 
         self.attn_mask_type = attn_mask_type
         self.attention_type = attention_type
+        self._paired_rope = select_paired_rope(config.use_liger_rope and attention_type == "self")
         self.batch_invariant_mode = config.batch_invariant_mode
         self.flash_attention_version = config.flash_attention_version
 
@@ -1507,6 +1509,10 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
+        if self._paired_rope is not None and (
+            packed_seq_params is not None or inference_context is not None
+        ):
+            raise ValueError("Liger paired RoPE does not support packed sequences or KV caches")
         if inference_context and inference_context.is_dynamic_batching():
             assert (
                 HAVE_FA4 or HAVE_FA3 or is_fa_min_version("2.7.3")
@@ -1680,7 +1686,13 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 cu_seqlens_q = cu_seqlens_kv = None
                 rope_freqs_max_seqlen = None
 
-            if split_qkv:
+            if self._paired_rope is not None:
+                if q_pos_emb is None or k_pos_emb is not q_pos_emb:
+                    raise ValueError("Liger paired RoPE requires a shared Q/K angle table")
+                query, key = self._paired_rope(
+                    query, key, q_pos_emb, self._yarn_concentration_factor
+                )
+            elif split_qkv:
                 if q_pos_emb is not None:
                     # TODO VIJAY: simplify
                     if inference_context is None or inference_context.is_static_batching():
