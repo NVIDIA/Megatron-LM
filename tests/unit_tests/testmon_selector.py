@@ -20,7 +20,14 @@ class _SelectionOutput:
         self.output = output
 
     def pytest_collection_finish(self, session) -> None:
-        selected_tests = sorted({item.nodeid for item in session.items})
+        # " single_rank" after a node id tells run_ci_test.sh which selected tests have that
+        # marker: its one-GPU shards get those ids only.
+        selected_tests = sorted(
+            {
+                item.nodeid + (" single_rank" if item.get_closest_marker("single_rank") else "")
+                for item in session.items
+            }
+        )
         self.output.write_text("".join(f"{nodeid}\n" for nodeid in selected_tests))
 
 
