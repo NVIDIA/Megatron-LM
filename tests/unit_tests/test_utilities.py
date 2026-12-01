@@ -210,6 +210,16 @@ def _release_moe_all_to_all_buffers():
         fused_a2a.reset_hybrid_ep_buffer()
 
 
+def _release_generalized_tensor_parallel_state():
+    """GTP's process-wide weight-gradient state (reset_gtp_state): the parameters whose
+    accumulated weight gradients wait for a reduce-scatter on their group, and the prefetch-chain
+    and wgrad-ring state. A later test's gradient fence would otherwise flush an earlier test's
+    pending parameters on that test's group."""
+    gtp = sys.modules.get("megatron.core.tensor_parallel.generalized_tensor_parallelism")
+    if gtp is not None:
+        gtp.reset_gtp_state()
+
+
 def _release_gtp_symmetric_memory_pools():
     """The GTP symmetric-memory pools, registered on their groups by group name."""
     gtp_symmetric_memory = sys.modules.get("megatron.core.tensor_parallel.gtp_symmetric_memory")
@@ -219,13 +229,15 @@ def _release_gtp_symmetric_memory_pools():
 
 # Process-wide state built on model-parallel NCCL groups that would outlive the test that made
 # it. Utils.release_model_parallel runs each entry while the groups are still alive, before they
-# are destroyed when the test ends; CUDA graphs go first, since their captures can use the others. parallel_state's own teardown already releases the NCCL EP
-# context, MoonEP's windows and the symmetric-memory manager. New state of this kind registers
-# here.
+# are destroyed when the test ends; CUDA graphs go first, since their captures can use the
+# others. parallel_state's own teardown already releases the NCCL EP context, MoonEP's windows
+# and the symmetric-memory manager. New state of this kind registers here.
 PROCESS_GROUP_STATE_RELEASERS = [
     _release_cuda_graphs,
     _release_moe_all_to_all_buffers,
+    # The pools are deregistered while the GTP state's wgrad rings, allocated from them, are alive.
     _release_gtp_symmetric_memory_pools,
+    _release_generalized_tensor_parallel_state,
 ]
 
 
