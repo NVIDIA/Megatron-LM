@@ -531,6 +531,26 @@ pack_plan() {
     fi
 }
 
+# run_single_rank_lane ARGS...: the main launch's single_rank tests among ARGS (the bucket
+# directory, or the node ids Testmon selected, and MAIN_ARGS) as NODE_GPUS one-GPU shards.
+# Testmon selects at GPUS_PER_NODE ranks, and a test can parametrize by world size, so a
+# selected node id need not exist at one rank. The shards therefore collect the targets'
+# files and keep the selected items (UNIT_TEST_SELECTION, tests/unit_tests/conftest.py): an
+# id absent at one rank drops out, as it does in a full run, instead of failing collection.
+run_single_rank_lane() {
+    local selection="$LOG_DIR/single-rank-selection"
+    local -a options=() targets=() files=()
+    local arg
+    for arg; do
+        if [[ "$arg" == -* ]]; then options+=("$arg"); else targets+=("$arg"); fi
+    done
+    printf '%s\n' "${targets[@]}" > "$selection" || return
+    mapfile -t files < <(printf '%s\n' "${targets[@]%%::*}" | awk '!seen[$0]++')
+    echo "Running single_rank prod tests as $NODE_GPUS one-GPU shards."
+    UNIT_TEST_SELECTION="$selection" run_sharded 1 "$NODE_GPUS" -vs "${IGNORE_ARGS[@]}" \
+        -m "not experimental and single_rank and ${MARKER_ARG}" "${options[@]}" "${files[@]}"
+}
+
 # run_prod_tests ARGS...: the main launch's prod phase over ARGS (the bucket directory, or the
 # node ids Testmon selected, and MAIN_ARGS), packed as pack_plan decided.
 run_prod_tests() {
@@ -543,9 +563,7 @@ run_prod_tests() {
         return
     fi
     if [[ "$PACK_SINGLE_RANK" == true ]]; then
-        echo "Running single_rank prod tests as $NODE_GPUS one-GPU shards."
-        run_sharded 1 "$NODE_GPUS" "${args[@]}" \
-            -m "not experimental and single_rank and ${MARKER_ARG}" "$@" || return
+        run_single_rank_lane "$@" || return
         args+=(-m "not experimental and not single_rank and ${MARKER_ARG}")
     else
         args+=(-m "not experimental and ${MARKER_ARG}")
