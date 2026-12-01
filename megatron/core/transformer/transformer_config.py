@@ -1534,6 +1534,11 @@ class TransformerConfig(ModelParallelConfig):
 
     ``None`` places all local layers in one block. This setting requires selective
     recomputation with ``"residual_stream"`` in ``recompute_modules``.
+
+    In HybridStack, ``1`` finalizes replay inside each execution layer's call so
+    its FSDP backward-pre hook can gather weights before replay. A Shortcut-MoE
+    pair stays in one region and must share an FSDP owner for replayed parameters.
+    Shorter regions retain more residual-stream boundary activations.
     """
 
     ####################
@@ -5394,7 +5399,23 @@ class MLATransformerConfig(TransformerConfig):
     at run time; custom recipes use the unfused path), zero attention
     dropout and qk_head_dim=128, qk_pos_emb_head_dim=64, v_head_dim=128; layers with TP or CP
     above 1, THD inputs, FP16 inputs, recomputed up-projections or checkpointed core attention,
-    NVTE_FP8_DPA_BWD=0 and evaluation use the unfused path."""
+    NVTE_FP8_DPA_BWD=0 and evaluation use the unfused path.
+
+    When Transformer Engine provides the kernels, the query RoPE and its quantization also run in
+    one kernel, and the query and key/value kernels write the MXFP8 scales in the layout attention
+    consumes (BHSD-permuted, GEMM-swizzled), so that the separate scale permute and swizzle
+    (mxfp8_transpose_swizzle) does not run. Also bitwise identical. It needs BF16 RoPE tables and a
+    BF16 key/value up-projection output below 2 GiB, and is not combined with
+    use_fused_mla_q_uproj, whose query is already quantized; otherwise only the key/value kernel
+    is fused.
+
+    On that path, when Transformer Engine provides the kernels and both up-projections are TE
+    linears whose backward quantizes grad_output to MXFP8 E4M3 (an MXFP8 recipe with fp8_format
+    E4M3, outside TE debug iterations), the query RoPE backward and the key/value split backward
+    also write the gradients of the query and key/value up-projection outputs already quantized
+    to MXFP8 (row-wise and column-wise, GEMM-swizzled scales), which the projections' backward uses
+    as its grad_output, instead of BF16 gradients that the projections then quantize. Also bitwise
+    identical."""
 
     q_lora_rank: int = 512
     """Rank of Query tensor's low rank representation."""
