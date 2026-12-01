@@ -402,6 +402,16 @@ def alloc_tensor_from_graph_mempool(meta: ArgMetadata):
     return out
 
 
+def _packed_seq_params(args, kwargs):
+    """Yield (position, PackedSeqParams) for packed-sequence arguments of a call."""
+    for i, arg in enumerate(args):
+        if isinstance(arg, PackedSeqParams):
+            yield f"args[{i}]", arg
+    for name, arg in kwargs.items():
+        if isinstance(arg, PackedSeqParams):
+            yield f"kwargs['{name}']", arg
+
+
 def tree_map(func, tree, *, keep_packed_layout=False):
     """Map tensor leaves and dataclass fields.
 
@@ -1162,6 +1172,8 @@ class _CudaGraphRunner(torch.nn.Module):
         self.bwd_graph_recorded = False
         self.cudagraph_created = False
         self.status = _GraphStatus.FWD_READY
+        # Packed GDP layouts baked into the captured graph, keyed by argument position.
+        self.packed_layouts = []
 
         self.backward_retain_grad = False
         self.fp8_enabled = False
@@ -1853,6 +1865,11 @@ class _CudaGraphRunner(torch.nn.Module):
             logger.debug(f"Recording forward graph creation...")
 
             self.apply_cudagraph_record_metadata(args, kwargs, out)
+            self.packed_layouts = [
+                (key, params._gdp_packed_plan)
+                for key, params in _packed_seq_params(args, kwargs)
+                if params._gdp_packed_plan is not None
+            ]
 
             # Sequence metadata (cu_seqlens) must hold real values until TransfomerEngine#3205.
             warmup_value_ids = {
@@ -1983,6 +2000,16 @@ class _CudaGraphRunner(torch.nn.Module):
 
         for k in kwargs_keys & graph_keys:
             check(ArgMetadata(kwargs[k]), self.fwd_graph_input_kwarg_metas[k], f"kwargs['{k}']")
+
+        if self.fwd_graph is not None and self.packed_layouts:
+            # Captured packed GDP graphs index by the recorded offsets. Equal shapes are
+            # not enough, so compare values here rather than fail an assert on device.
+            current = dict(_packed_seq_params(args, kwargs))
+            for key, plan in self.packed_layouts:
+                if key not in current or not plan.matches(current[key]):
+                    add_error(
+                        f"Packed GDP sequence offsets at {key} differ from the captured layout"
+                    )
 
         return errors
 
@@ -2191,10 +2218,15 @@ class CudaGraphManager(torch.nn.Module):
 
             if runner is None:
                 if _CudagraphGlobalRecord.cudagraph_created:
+                    mismatches = dict.fromkeys(
+                        error
+                        for r in self.cudagraph_runners
+                        for error in r.get_mismatch_errors(args, kwargs)
+                    )
                     assert False, (
                         f"`cudagraph_created` is set to True but no matching cudagraph "
                         f"runners were found. This module has {len(self.cudagraph_runners)} "
-                        f"existing runners. Use `get_mismatch_errors` to debug mismatches."
+                        "existing runners. Mismatches:\n" + "\n".join(mismatches)
                     )
                 else:
                     runner = _CudaGraphRunner(

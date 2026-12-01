@@ -181,7 +181,8 @@ class GDPPackedTrainingPlan:
 
     Each bucket pads sequences by less than 2x. Preparation synchronizes offsets
     once; later layers reuse the device indices. Warm up before CUDA capture.
-    Graph replay requires unchanged offsets, checked on device during capture.
+    Graph replay requires unchanged offsets: the graph runner checks them on the
+    host before launch, and the captured graph keeps a device-side guard.
     """
 
     source: torch.Tensor
@@ -205,6 +206,40 @@ class GDPPackedTrainingPlan:
             if isinstance(source, torch.Tensor)
             else self
         )
+
+    def matches(self, params) -> bool:
+        """Check on the host, before graph launch, that params carry the recorded offsets.
+
+        A match binds this plan to params, so later layers sharing the same offset
+        tensor skip the device-to-host comparison.
+        """
+        source = get_cu_seqlens(params)
+        if not isinstance(source, torch.Tensor):
+            return False
+        try:
+            version = source._version
+        except RuntimeError:
+            version = None
+        bound = params._gdp_packed_plan
+        if (
+            bound is not None
+            and version is not None
+            and bound.source_values is self.source_values
+            and bound.source is source
+            and bound.version == version
+        ):
+            return True
+        expected = self.source_values
+        if (
+            source.shape != expected.shape
+            or source.dtype != expected.dtype
+            or source.device != expected.device
+            or not torch.equal(source, expected)
+        ):
+            return False
+        if version is not None:
+            params._gdp_packed_plan = replace(self, source=source, version=version)
+        return True
 
 
 def _packed_plan(params, total):

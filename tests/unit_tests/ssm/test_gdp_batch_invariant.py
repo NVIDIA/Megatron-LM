@@ -253,7 +253,8 @@ def test_packed_training_local_graph(canonical_mixer, monkeypatch):
     model_parallel_cuda_manual_seed(123)
     config = replace(mixer.config, cuda_graph_impl="local", inference_cuda_graph_scope=None)
     CudaGraphManager(config, base_module=mixer, function_name="forward", num_warmup_steps=0)
-    cu = torch.tensor([0, 5, 74], device="cuda", dtype=torch.int32)
+    cu_options = dict(device="cuda", dtype=torch.int32)
+    cu = torch.tensor([0, 5, 74], **cu_options)
     params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=cu, max_seqlen_q=69)
     x = torch.randn(74, 1, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     dy = torch.randn_like(x)
@@ -269,6 +270,16 @@ def test_packed_training_local_graph(canonical_mixer, monkeypatch):
         actual.backward(dy)
         exact(actual, expected)
         exact(replay_x.grad, expected_grad)
+        # Same shapes and maximum length, but swapped lengths: reject before launch.
+        swapped = replace(params, cu_seqlens_q=torch.tensor([0, 69, 74], **cu_options))
+        with pytest.raises(AssertionError, match="Packed GDP sequence offsets"):
+            mixer(replay_x.detach().requires_grad_(), packed_seq_params=swapped)
+        torch.cuda.synchronize()
+        # The device is still usable, and the captured layout still replays.
+        again = mixer(replay_x, packed_seq_params=replace(params, cu_seqlens_q=cu.clone()))[0]
+        exact(again, expected)
+        again.backward(dy)
+        torch.cuda.synchronize()
     finally:
         delete_cuda_graphs()
 
