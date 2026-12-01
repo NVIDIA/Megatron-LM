@@ -2010,7 +2010,8 @@ def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
         and config.activation_func is torch.nn.functional.silu
     ):
         apply(handle_swiglu_in_state_dict)
-    # Keep the existing layout for fused MLA q/kv down-projections.
+    # Split a fused MLA q/kv down-projection (mla_down_proj_fusion) back into the unfused
+    # layout used on disk. No-op for unfused models.
     apply(handle_mla_down_proj_in_state_dict)
     if config.num_moe_experts:
         state_dict['model'] = handle_experts_in_state_dict(
