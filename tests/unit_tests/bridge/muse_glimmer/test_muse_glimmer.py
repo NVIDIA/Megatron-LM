@@ -442,6 +442,12 @@ def test_vision_layer_recomputation_is_training_only() -> None:
 
 @pytest.fixture(scope="module")
 def tiny_hybrid_model() -> Iterator[MuseGlimmerModel]:
+    from megatron.core import parallel_state
+
+    # Under a launched run the process group and the model-parallel state belong to the
+    # harness; tear down only what get_model() creates here.
+    creates_process_group = not torch.distributed.is_initialized()
+    creates_model_parallel = not parallel_state.is_initialized()
     auto_bridge = AutoBridge.from_hf_config(_tiny_hf_config())
     model_config = auto_bridge.get_model_config()
     model_config.use_cpu_initialization = True
@@ -464,11 +470,9 @@ def tiny_hybrid_model() -> Iterator[MuseGlimmerModel]:
     try:
         yield model
     finally:
-        from megatron.core import parallel_state
-
-        if parallel_state.is_initialized():
+        if creates_model_parallel and parallel_state.is_initialized():
             parallel_state.destroy_model_parallel()
-        if torch.distributed.is_initialized():
+        if creates_process_group and torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
 
 
