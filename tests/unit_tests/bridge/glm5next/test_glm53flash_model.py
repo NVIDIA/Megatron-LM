@@ -14,6 +14,7 @@ import torch
 
 from megatron.bridge.models.glm5next import glm53flash_bridge
 from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashBridge, GLM53FlashModel
+from megatron.core import utils as core_utils
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.packed_seq_params import PackedSeqParams
 
@@ -210,6 +211,78 @@ def test_freezing_vision_model_and_projection_freezes_the_whole_hf_vision_tower(
         freeze_language_model=False, freeze_vision_model=False, freeze_vision_projection=True
     )
     assert not any(p.requires_grad for p in model.visual.parameters())
+
+
+def _thd_partitioned_indices(cu_seqlens, total_tokens, cp_size, cp_rank):
+    """CPU stand-in for Transformer Engine's ``thd_get_partitioned_indices`` CUDA kernel.
+
+    Each sequence splits into ``2 * cp_size`` equal chunks, and rank ``r`` keeps chunks ``r`` and
+    ``2 * cp_size - 1 - r``.
+    """
+    bounds = cu_seqlens.tolist()
+    pieces = []
+    for start, end in zip(bounds[:-1], bounds[1:]):
+        chunk = (end - start) // (2 * cp_size)
+        for index in (cp_rank, 2 * cp_size - 1 - cp_rank):
+            pieces.append(torch.arange(start + index * chunk, start + (index + 1) * chunk))
+    return torch.cat(pieces)
+
+
+@pytest.mark.parametrize(
+    ("cp_rank", "expected"), [(0, [0, 1, 6, 7, 8, 9, 14, 15]), (1, [2, 3, 4, 5, 10, 11, 12, 13])]
+)
+def test_packed_cp2_stream_reaches_the_language_model_through_core_partitioning(
+    cp_rank, expected, monkeypatch
+):
+    """An already-packed CP2 stream is split by Megatron-Core's THD partitioning.
+
+    Only Transformer Engine's CUDA index kernel and the process-group queries are replaced.
+    """
+    monkeypatch.setattr(
+        core_utils, "tex", SimpleNamespace(thd_get_partitioned_indices=_thd_partitioned_indices)
+    )
+    get_world_size, get_rank = torch.distributed.get_world_size, torch.distributed.get_rank
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_world_size",
+        lambda group=None: group.size() if isinstance(group, _Group) else get_world_size(group),
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_rank",
+        lambda group=None: group.rank() if isinstance(group, _Group) else get_rank(group),
+    )
+    model = _model(cp=2, cp_rank=cp_rank)
+    # Two eight-token documents; each splits into four two-token chunks for CP2.
+    input_ids = torch.arange(11, 27).unsqueeze(0)
+    labels = input_ids + LABEL_OFFSET
+    loss_mask = (input_ids % 3 != 0).float()
+    cu_seqlens = torch.tensor([0, 8, 16], dtype=torch.int32)
+    packed_seq_params = PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_kv=cu_seqlens,
+        cu_seqlens_q_padded=cu_seqlens,
+        cu_seqlens_kv_padded=cu_seqlens,
+        max_seqlen_q=8,
+        max_seqlen_kv=8,
+    )
+
+    _, cp_loss_mask = model(
+        input_ids=input_ids, labels=labels, loss_mask=loss_mask, packed_seq_params=packed_seq_params
+    )
+
+    index = torch.tensor(expected)
+    call = model.language_model.calls[0]
+    torch.testing.assert_close(call["input_ids"], input_ids[:, index])
+    # Embeddings are [tokens, 1, hidden] and encode each selected token ID.
+    torch.testing.assert_close(call["decoder_input"][:, 0, 0], input_ids[0, index].float())
+    torch.testing.assert_close(call["labels"], labels[:, index])
+    torch.testing.assert_close(call["loss_mask"], loss_mask[:, index])
+    torch.testing.assert_close(cp_loss_mask, loss_mask[:, index])
+    # Positions restart at each document start.
+    torch.testing.assert_close(call["position_ids"], (torch.arange(16) % 8)[index].unsqueeze(0))
+    assert call["packed_seq_params"] is packed_seq_params
 
 
 def test_builder_supplies_language_model_and_process_groups():
