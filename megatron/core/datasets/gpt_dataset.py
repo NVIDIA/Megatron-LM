@@ -102,6 +102,9 @@ class GPTDatasetConfig(BlendedMegatronDatasetConfig):
     used by the ``--use-varlen-dataset`` path; kept separate so the varlen path
     does not implicitly inherit SFT-specific knobs."""
 
+    packed_document_padding_multiple: int = 1
+    """Additional physical alignment for each packed SFT/varlen document before scheduling."""
+
     varlen_sbhd_validation: bool = False
     """When True, :class:`VarlenDataset.__getitem__` emits SBHD samples padded
     to ``sequence_length`` (no ``cu_seqlens`` / ``original_seq_len`` /
@@ -157,6 +160,9 @@ class GPTDatasetConfig(BlendedMegatronDatasetConfig):
         assert self.reset_position_ids is not None, "reset_position_ids must be defined."
         assert self.reset_attention_mask is not None, "reset_attention_mask must be defined."
         assert self.eod_mask_loss is not None, "eod_mask_loss must be defined."
+
+        if self.packed_document_padding_multiple < 1:
+            raise ValueError("packed_document_padding_multiple must be positive")
 
         if self.varlen_sbhd_validation:
             assert not self.dynamic_context_parallel, (

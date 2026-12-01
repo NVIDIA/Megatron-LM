@@ -15,6 +15,7 @@ from packaging.version import Version as PkgVersion
 
 from megatron.core.activations import situlu, squared_relu
 from megatron.core.config import set_experimental_flag
+from megatron.core.datasets.utils import packed_document_padding_divisor
 from megatron.core.dist_checkpointing.validation import StrictHandling
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.model_parallel_config import (
@@ -2362,13 +2363,12 @@ def validate_args(args, defaults={}):
             total_cp_ranks = args.data_parallel_size * args.context_parallel_size
         # Match SFTDataset's CP/SP alignment: schedulers pack padded lengths,
         # which can exceed seq_length even for a single truncated sample.
-        cp_divisor = (
-            args.data_parallel_size * args.context_parallel_size * 2
-            if args.dynamic_context_parallel
-            else (args.context_parallel_size * 2 if args.context_parallel_size > 1 else 1)
+        padding_divisor = packed_document_padding_divisor(
+            args.context_parallel_size,
+            args.tensor_model_parallel_size if args.sequence_parallel else 1,
+            args.data_parallel_size if args.dynamic_context_parallel else None,
+            getattr(args, "packed_document_padding_multiple", 1),
         )
-        sp_divisor = args.tensor_model_parallel_size if args.sequence_parallel else 1
-        padding_divisor = cp_divisor * sp_divisor
         max_padded_length = (
             (args.seq_length + padding_divisor - 1) // padding_divisor * padding_divisor
         )
@@ -6329,6 +6329,13 @@ def _add_varlen_dataset_args(parser):
         'be compared against the THD path to validate correctness. '
         'Incompatible with --dynamic-context-parallel and '
         '--sequence-packing-scheduler.',
+    )
+    group.add_argument(
+        '--packed-document-padding-multiple',
+        type=int,
+        default=1,
+        help='Align each SFT/varlen document before THD packing to this token multiple '
+        'in addition to the layout required by CP and sequence parallelism.',
     )
     group.add_argument(
         '--varlen-mock-dataset-config-json',

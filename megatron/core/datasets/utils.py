@@ -2,6 +2,7 @@
 
 import logging
 from enum import Enum
+from math import lcm
 from typing import List, Optional, Tuple
 
 import numpy
@@ -15,6 +16,16 @@ class Split(Enum):
     train = 0
     valid = 1
     test = 2
+
+
+def packed_document_padding_divisor(
+    cp_size: int, sp_size: int, dynamic_cp_dp_size: Optional[int], document_multiple: int = 1
+) -> int:
+    """Align document boundaries for CP zigzag chunks, SP, and the requested dataset layout."""
+    if document_multiple < 1:
+        raise ValueError("packed_document_padding_multiple must be positive")
+    cp_divisor = 2 * cp_size if cp_size > 1 or dynamic_cp_dp_size is not None else 1
+    return lcm(cp_divisor * (dynamic_cp_dp_size or 1) * max(1, sp_size), document_multiple)
 
 
 def compile_helpers():

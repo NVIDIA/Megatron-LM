@@ -12,7 +12,7 @@ import torch
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
 from megatron.core.datasets.indexed_dataset import IndexedDataset
 from megatron.core.datasets.megatron_dataset import LowLevelDataset, MegatronDataset
-from megatron.core.datasets.utils import Split
+from megatron.core.datasets.utils import Split, packed_document_padding_divisor
 from megatron.training.datasets.utils import load_json_arg
 
 IGNORE_INDEX = -100
@@ -93,28 +93,13 @@ class SFTDataset(MegatronDataset):
         return split_conversations
 
     def _calculate_padding_divisor(self) -> int:
-        """
-        Calculate the divisor used for sequence padding.
-        tp_pad = tp_size * 2 if tp_size > 1 else 1
-        cp_pad = cp_size * 2 if cp_size > 1 else 1
-        cp_pad = cp_pad * dp_size if dynamic_cp else cp_pad
-        divisor = cp_pad * tp_pad
-        """
-        if self.config.dynamic_context_parallel:
-            # Dynamic CP: consider both CP and DP
-            cp_pad = self.config.data_parallel_size * self.config.context_parallel_size * 2
-        else:
-            # Standard CP: only consider CP
-            cp_pad = (
-                self.config.context_parallel_size * 2
-                if self.config.context_parallel_size > 1
-                else 1
-            )
-        tp_pad = self.config.sequence_parallel_size if self.config.sequence_parallel_size > 0 else 1
-        divisor = cp_pad * tp_pad
-        # TODO(tailaim): do we need to pad for FP8 execution?
-        # divisor = ((divisor + 15) // 16) * 16
-        return divisor
+        """Return the per-document alignment used before batch packing."""
+        return packed_document_padding_divisor(
+            self.config.context_parallel_size or 1,
+            self.config.sequence_parallel_size,
+            self.config.data_parallel_size if self.config.dynamic_context_parallel else None,
+            getattr(self.config, "packed_document_padding_multiple", 1),
+        )
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
 

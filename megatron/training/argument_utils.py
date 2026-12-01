@@ -1213,6 +1213,7 @@ def gpt_data_config_from_args(args: Namespace, *, standalone: bool = False) -> D
         field_name: deepcopy(getattr(args, source))
         for field_name, source in _DATASET_FIELD_SOURCES.items()
     }
+    kwargs["packed_document_padding_multiple"] = getattr(args, "packed_document_padding_multiple", 1)
     kwargs["sbhd_document_packing"] = getattr(args, "sbhd_document_packing", False)
     kwargs["sbhd_packing_open_rows"] = getattr(args, "sbhd_packing_open_rows", 64)
     kwargs["blend"] = blend

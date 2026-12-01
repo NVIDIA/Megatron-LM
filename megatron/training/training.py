@@ -9117,16 +9117,15 @@ def _get_thd_sequence_length_upper_bound(args):
     if getattr(args, "seq_length", None) is not None:
         max_sequence_length = min(int(max_sequence_length), int(args.seq_length))
 
-    cp_size = int(getattr(args, "context_parallel_size", 1) or 1)
-    if getattr(args, "dynamic_context_parallel", False):
-        cp_pad = int(getattr(args, "data_parallel_size", 1) or 1) * cp_size * 2
-    else:
-        cp_pad = cp_size * 2 if cp_size > 1 else 1
+    from megatron.core.datasets.utils import packed_document_padding_divisor
 
-    sp_pad = (
-        int(getattr(args, "tensor_model_parallel_size", 1) or 1)
+    dp_size = getattr(args, "data_parallel_size", 1) or 1
+    pad_granularity = packed_document_padding_divisor(
+        getattr(args, "context_parallel_size", 1) or 1,
+        (getattr(args, "tensor_model_parallel_size", 1) or 1)
         if getattr(args, "sequence_parallel", False)
-        else 1
+        else 1,
+        dp_size if getattr(args, "dynamic_context_parallel", False) else None,
+        getattr(args, "packed_document_padding_multiple", 1),
     )
-    pad_granularity = cp_pad * sp_pad
     return int(math.ceil(max_sequence_length / pad_granularity) * pad_granularity)
