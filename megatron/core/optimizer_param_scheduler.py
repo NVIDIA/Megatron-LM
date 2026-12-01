@@ -511,7 +511,8 @@ class OptimizerParamScheduler:
             num_steps = state_dict['num_iters']
         else:
             num_steps = state_dict['num_steps']
-        self.step(increment=num_steps)
+        self.num_steps = num_steps
+        self.step(increment=0)
 
         if 'start_wd' in state_dict:
             self.start_wd = self._check_and_set(
