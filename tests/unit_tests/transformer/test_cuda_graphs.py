@@ -1564,8 +1564,9 @@ class TestTECudaGraphHelper:
             data_parallel_size=1,
             decrease_batch_size_if_needed=False,
         )
+        seq_length = 32
         config = TransformerConfig(
-            num_layers=2,
+            num_layers=1,
             hidden_size=64,
             num_attention_heads=4,
             bf16=True,
@@ -1586,7 +1587,7 @@ class TestTECudaGraphHelper:
                 config=config,
                 transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
                 vocab_size=128,
-                max_sequence_length=128,
+                max_sequence_length=seq_length,
                 position_embedding_type="mrope",
             ).cuda()
             model = DistributedDataParallel(
@@ -1595,9 +1596,9 @@ class TestTECudaGraphHelper:
         current_stream.wait_stream(init_stream)
 
         def text_batch(document_break):
-            sequence = torch.arange(129, device="cuda").remainder(127).unsqueeze(0)
+            sequence = torch.arange(seq_length + 1, device="cuda").unsqueeze(0)
             if document_break:
-                sequence[:, 63] = 127
+                sequence[:, seq_length // 2 - 1] = 127
             tokens = sequence[:, :-1].contiguous()
             labels = sequence[:, 1:].contiguous()
             _, _, positions = get_ltor_masks_and_position_ids(
@@ -1629,7 +1630,7 @@ class TestTECudaGraphHelper:
 
         eager = [train_step(batch) for batch in batches]
         helper = TECudaGraphHelper(
-            model=[model], config=config, seq_length=128, micro_batch_size=1, optimizers=[]
+            model=[model], config=config, seq_length=seq_length, micro_batch_size=1, optimizers=[]
         )
         try:
             helper.create_cudagraphs()
@@ -1677,8 +1678,10 @@ class TestTECudaGraphHelper:
         rotary = model.rotary_pos_emb(positions, config.mrope_section, packed_seq=True)
         helper = TECudaGraphHelper([model], config, 32, 1, optimizers=[])
         _, capture_kwargs = helper._get_cuda_graph_input_data()
-        for inputs in capture_kwargs["sample_kwargs"]:
-            assert inputs["rotary_pos_emb"].shape == rotary.shape
+        captured = [inputs["rotary_pos_emb"] for inputs in capture_kwargs["sample_kwargs"]]
+        assert len(captured) == 2
+        assert all(emb.shape == rotary.shape for emb in captured)
+        assert captured[0] is captured[1]
 
     @pytest.mark.parametrize("num_microbatches", [16, 64, 256])
     @pytest.mark.parametrize("pp_size", [1, 2, 4])
