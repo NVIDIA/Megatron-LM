@@ -167,6 +167,35 @@ def test_model_config_owns_transformer_type_and_routes_flat_overrides() -> None:
         model_config.tesnor_model_parallel_size = 4
 
 
+def test_dynamic_context_parallelism_fails_before_allocation() -> None:
+    model_config = MuseGlimmerBridge().hf_config_to_model_config(_tiny_hf_config())
+    model_config.transformer.dynamic_context_parallel = True
+    with patch.object(HybridModelConfig, "finalize"):
+        with pytest.raises(ValueError, match="dynamic context parallelism"):
+            model_config.finalize()
+
+
+@pytest.mark.parametrize("field", ["attention_cp_layout", "linear_cp_layout"])
+def test_contiguous_context_parallel_layouts_fail_before_allocation(field: str) -> None:
+    """The model selects each CP rank's tokens in the zigzag split."""
+    model_config = MuseGlimmerBridge().hf_config_to_model_config(_tiny_hf_config())
+    for name, value in (("context_parallel_size", 2), (field, "contiguous")):
+        if not hasattr(model_config.transformer, name):
+            raise ValueError(f"Muse Glimmer transformer config has no field {name!r}")
+        setattr(model_config.transformer, name, value)
+    with patch.object(HybridModelConfig, "finalize"):
+        with pytest.raises(ValueError, match="zigzag"):
+            model_config.finalize()
+
+
+def test_zigzag_context_parallelism_reaches_hybrid_finalize() -> None:
+    model_config = MuseGlimmerBridge().hf_config_to_model_config(_tiny_hf_config())
+    model_config.transformer.context_parallel_size = 2
+    with patch.object(HybridModelConfig, "finalize") as hybrid_finalize:
+        model_config.finalize()
+    hybrid_finalize.assert_called_once()
+
+
 def test_config_conversion_uses_top_level_embedding_sharing_contract() -> None:
     """The VLM config, not its nested text config, owns HF weight tying."""
     hf_config = _tiny_hf_config()

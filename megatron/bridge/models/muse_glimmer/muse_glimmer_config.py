@@ -101,6 +101,30 @@ class MuseGlimmerModelConfig(ModelConfigOverrideMixin, HybridModelConfig):
         """Return media token IDs used by multimodal data pipelines."""
         return {"images": self.image_token_id, "videos": self.video_token_id}
 
+    def finalize(self) -> None:
+        """Check the context-parallel mode, then finalize the Hybrid config.
+
+        ``MuseGlimmerModel`` selects each context-parallel rank's tokens in the zigzag split of
+        the static CP group, so the Hybrid stack must take its input in that layout.
+
+        Raises:
+            ValueError: If dynamic context parallelism or a CP layout other than zigzag is set.
+        """
+        transformer = self.transformer
+        if transformer.dynamic_context_parallel:
+            raise ValueError(
+                "Muse Glimmer splits tokens over the static context-parallel group; "
+                "dynamic context parallelism is not supported."
+            )
+        if transformer.context_parallel_size > 1 and (
+            transformer.linear_cp_layout != "zigzag" or transformer.attention_cp_layout != "zigzag"
+        ):
+            raise ValueError(
+                "Muse Glimmer splits tokens for context parallelism in the zigzag layout; set "
+                "linear_cp_layout and attention_cp_layout to 'zigzag'."
+            )
+        super().finalize()
+
     def get_builder_cls(self) -> type:
         """Resolve the Muse builder through Bridge's target allowlist."""
         builder_cls = _resolve_target(self.builder, full_key="_builder_")

@@ -62,6 +62,18 @@ class MuseSparkModelConfig(BridgeHybridModelConfig):
     def finalize(self) -> None:
         """Validate the first supported execution path before model allocation."""
         config = self.transformer
+        if config.dynamic_context_parallel:
+            raise ValueError(
+                "Muse Spark Open splits tokens over the static context-parallel group; "
+                "dynamic context parallelism is not supported."
+            )
+        if config.context_parallel_size > 1 and (
+            config.linear_cp_layout != "zigzag" or config.attention_cp_layout != "zigzag"
+        ):
+            raise ValueError(
+                "Muse Spark Open splits tokens for context parallelism in the zigzag layout; set "
+                "linear_cp_layout and attention_cp_layout to 'zigzag'."
+            )
         if config.expert_tensor_parallel_size != 1:
             raise ValueError("Muse Spark Open currently requires expert_tensor_parallel_size=1.")
         if config.transformer_impl != "transformer_engine":

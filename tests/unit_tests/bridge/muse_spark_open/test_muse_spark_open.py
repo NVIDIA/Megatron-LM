@@ -172,6 +172,25 @@ def test_unsupported_execution_modes_fail_before_allocation(hf_config, field, va
         config.finalize()
 
 
+def test_dynamic_context_parallelism_fails_before_allocation(hf_config):
+    config = MuseSparkBridge().hf_config_to_model_config(hf_config)
+    config.transformer.dynamic_context_parallel = True
+    with pytest.raises(ValueError, match="dynamic context parallelism"):
+        config.finalize()
+
+
+@pytest.mark.parametrize("field", ["attention_cp_layout", "linear_cp_layout"])
+def test_contiguous_context_parallel_layouts_fail_before_allocation(hf_config, field):
+    """The wrapper selects each CP rank's tokens in the zigzag split."""
+    config = MuseSparkBridge().hf_config_to_model_config(hf_config)
+    for name, value in (("context_parallel_size", 2), (field, "contiguous")):
+        if not hasattr(config.transformer, name):
+            raise ValueError(f"Muse Spark Open transformer config has no field {name!r}")
+        setattr(config.transformer, name, value)
+    with pytest.raises(ValueError, match="zigzag"):
+        config.finalize()
+
+
 def test_bad_decoder_schedule_is_rejected(hf_config):
     hf_config.text_config.layer_types.pop()
     with pytest.raises(ValueError, match="schedules"):
