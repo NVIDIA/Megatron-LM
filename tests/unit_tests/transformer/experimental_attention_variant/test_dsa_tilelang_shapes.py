@@ -9,6 +9,8 @@ import torch
 
 from megatron.core.transformer.experimental_attention_variant.ops import tilelang_dsa
 
+pytestmark = pytest.mark.single_rank
+
 
 @pytest.mark.parametrize("dim", [512, 576])
 @pytest.mark.parametrize("topk", [64, 65, 127])

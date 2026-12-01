@@ -39,6 +39,7 @@ except ImportError:
     HAVE_FUSED_QKV_ROPE = False
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("output_gate", [False, True])
 class TestParallelAttention:
 
@@ -233,6 +234,7 @@ class TestParallelAttention:
         assert bias.shape[0] == config.hidden_size
 
 
+@pytest.mark.single_rank
 @pytest.mark.skipif(not is_te_min_version("2.9.0"), reason="QK clipping requires TE >= 2.9.0")
 class TestClipQK:
 
@@ -624,6 +626,7 @@ def test_parallel_attention_correctness_num_query_groups_less_than_tp_size(
     )
 
 
+@pytest.mark.single_rank
 def test_qk_layernorm_from_config_fallback():
     """config.qk_layernorm=True with spec q/k_layernorm=None builds TENorm."""
     te_pytorch = pytest.importorskip("transformer_engine.pytorch")
@@ -655,6 +658,7 @@ def test_qk_layernorm_from_config_fallback():
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 def test_qk_l2_norm_from_config_fallback():
     """config.qk_l2_norm=True with spec q/k_layernorm=None builds L2Norm."""
     pytest.importorskip("transformer_engine.pytorch")
@@ -688,6 +692,7 @@ def test_qk_l2_norm_from_config_fallback():
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 def test_qk_layernorm_spec_config_mismatch_raises():
     """Spec sets a concrete norm but config disables qk_layernorm/qk_l2_norm -> ValueError."""
     pytest.importorskip("transformer_engine")
@@ -716,6 +721,7 @@ def test_qk_layernorm_spec_config_mismatch_raises():
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 class TestFlashDecodeSoftcapPlumbing:
     """The direct flash-attention paths bypass core_attention, so the cap must be passed there.
 
@@ -759,6 +765,7 @@ class TestFlashDecodeSoftcapPlumbing:
         assert "softcap" not in kwargs
 
 
+@pytest.mark.single_rank
 class TestFlashAttention3SoftcapWrapper:
     """The FA3 wrapper filters kwargs against the runtime signature, which can drop the cap.
 
@@ -814,6 +821,7 @@ class TestFlashAttention3SoftcapWrapper:
         self._wrapper(None, fake_forward)
 
 
+@pytest.mark.single_rank
 class TestFlashDecodeAndPrefillSoftcap:
     """The cap must reach every kernel flash_decode_and_prefill can dispatch to.
 
@@ -880,6 +888,7 @@ class TestFlashDecodeAndPrefillSoftcap:
         assert "softcap" not in self._drive(site, None)
 
 
+@pytest.mark.single_rank
 class TestFlashMLASoftcapRejected:
     """FlashMLA has no softcap support, so the combination must fail rather than half-apply.
 

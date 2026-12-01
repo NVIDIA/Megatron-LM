@@ -8,7 +8,10 @@ import torch
 from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = [
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"),
+    pytest.mark.single_rank,
+]
 
 
 @pytest.mark.parametrize("padded", [False, True])

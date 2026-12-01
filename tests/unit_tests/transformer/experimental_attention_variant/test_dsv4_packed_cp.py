@@ -38,6 +38,7 @@ def fresh_packed_compile_cache():
     torch.compiler.reset()
 
 
+@pytest.mark.single_rank
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires compiled CUDA metadata")
 @pytest.mark.parametrize("cu_values", [(0, 128, 256), (0, 0, 128, 128, 256), (0, 96, 256)])
 @pytest.mark.parametrize("ratio", [4, 128])
@@ -107,6 +108,7 @@ class _CP1:
         return 0
 
 
+@pytest.mark.single_rank
 def test_packed_deterministic_mode_is_rejected():
     """Do not silently run external nondeterministic backward for an explicit mode request."""
     cu = torch.tensor([0, 4], dtype=torch.int32)
@@ -348,6 +350,7 @@ def test_packed_cp_matches_full_attention_and_gradients(
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("rotate", [False, True])
 def test_packed_output_rope_backward_contract(monkeypatch, rotate):
     """Packed autograd restores backend inputs without changing the saved output or dO."""

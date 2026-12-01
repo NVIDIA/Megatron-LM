@@ -122,6 +122,8 @@ try:
 except ImportError:
     HAVE_TORCH_MEMORY_SAVER = False
 
+pytestmark = pytest.mark.single_rank
+
 
 class _ImageOnlyCapabilityWrapper:
     supports_text = True

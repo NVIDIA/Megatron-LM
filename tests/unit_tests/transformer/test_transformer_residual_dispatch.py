@@ -20,6 +20,8 @@ from megatron.core.transformer.residual_recompute import ResidualStreamRecompute
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from tests.unit_tests.test_utilities import Utils
 
+pytestmark = pytest.mark.single_rank
+
 
 class _OffloadContext(nullcontext):
     def group_offload(self, value, **kwargs):

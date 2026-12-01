@@ -48,6 +48,7 @@ def _attention_config(**overrides):
     return TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=4, **overrides)
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("backend", [*AttnBackend, "unfused"])
 def test_set_attention_backend_accepts_all_enums_and_string(backend, isolated_nvte_attention_env):
     set_attention_backend(_attention_config(attention_backend=backend))
@@ -60,6 +61,7 @@ def test_set_attention_backend_accepts_all_enums_and_string(backend, isolated_nv
     assert all(name not in os.environ for name in _NVTE_FLASH_VERSION_ENV_VARS)
 
 
+@pytest.mark.single_rank
 def test_set_attention_backend_rejects_process_wide_conflicts(isolated_nvte_attention_env):
     set_attention_backend(
         _attention_config(attention_backend=AttnBackend.flash, flash_attention_version=3)
@@ -212,6 +214,7 @@ class _ConfigModule(torch.nn.Module):
         self.config = config
 
 
+@pytest.mark.single_rank
 def test_set_model_config_attribute_updates_distinct_configs_once():
     root_config = _TrackingConfig("original")
     child_config = _TrackingConfig("original")
@@ -321,6 +324,7 @@ class TestGPTModel:
                 assert getattr(module, attribute) == False
 
 
+@pytest.mark.single_rank
 class TestIsLayerWindowAttention:
     """Comprehensive tests for is_layer_window_attention function."""
 
@@ -593,6 +597,7 @@ class TestIsLayerWindowAttention:
                 ), f"Scenario {i+1}, Layer {layer_number}: expected {expected_result}, got {result}"
 
 
+@pytest.mark.single_rank
 class TestIsLayerWindowAttentionIntegration:
     """Integration tests for is_layer_window_attention with other components."""
 
@@ -646,6 +651,7 @@ def _unexpected_checkpoint(*args, **kwargs):
     raise AssertionError("used the checkpoint implementation for the other precision")
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("precision", [{"fp8": "e4m3"}, {"fp4": "nvfp4"}])
 def test_precision_aware_checkpoint_uses_te_checkpoint_for_fp8_and_fp4(precision, monkeypatch):
     calls = []
@@ -679,6 +685,7 @@ def test_precision_aware_checkpoint_uses_te_checkpoint_for_fp8_and_fp4(precision
     ]
 
 
+@pytest.mark.single_rank
 def test_precision_aware_checkpoint_binds_kwargs_for_tensor_parallel_checkpoint(monkeypatch):
     calls = []
 

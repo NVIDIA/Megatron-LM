@@ -8,6 +8,8 @@ from megatron.core.models.common.embeddings.relative_pos_embedding import Relati
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from tests.unit_tests.test_utilities import Utils
 
+pytestmark = pytest.mark.single_rank
+
 
 class TestRelativePositionEmbedding:
     def setup_method(self):

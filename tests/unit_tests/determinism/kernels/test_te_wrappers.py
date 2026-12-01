@@ -81,6 +81,7 @@ _IS_BLACKWELL = torch.cuda.is_available() and torch.cuda.get_device_capability()
 
 
 @pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
+@pytest.mark.single_rank
 def test_te_gemm_batched_operands_match_flattened_replay(layout):
     """TE flattens sequence and batch before its NT weight-gradient transpose."""
     seeded()
@@ -118,6 +119,7 @@ def test_te_gemm_batched_operands_match_flattened_replay(layout):
         )
 
 
+@pytest.mark.single_rank
 def test_te_wgrad_preserves_fp32_main_grad_accumulation():
     """Two NT backward GEMMs must preserve TE's FP32 accumulator semantics."""
     from transformer_engine.pytorch import cpp_extensions as te_cpp
@@ -164,6 +166,7 @@ def aux_loss_capability_cache():
         pytest.param(lambda deterministic=False, /: None, False, id="positional_only"),
     ],
 )
+@pytest.mark.single_rank
 def test_moe_aux_loss_deterministic_capability(
     monkeypatch, aux_loss_capability_cache, api, expected
 ):
@@ -173,6 +176,7 @@ def test_moe_aux_loss_deterministic_capability(
 
 @pytest.mark.internal
 @pytest.mark.parametrize("error", [TypeError, ValueError])
+@pytest.mark.single_rank
 def test_moe_aux_loss_uninspectable_api(monkeypatch, aux_loss_capability_cache, error):
     def unavailable_signature():
         raise error("signature unavailable")
@@ -340,6 +344,7 @@ def test_te_grouped_linear_virtual_expert_checkpoint(
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 class TestTEWrappers:
     def setup_method(self, method):
         Utils.initialize_model_parallel()
@@ -1466,6 +1471,7 @@ def test_te_linear_fp8_inference_padding_sequence_parallel_replays(parallel_mode
 
 @pytest.mark.parametrize("layout", ["sbhd", "thd", "thd_per_token"])
 @pytest.mark.parametrize("rotary_interleaved", [False, True])
+@pytest.mark.single_rank
 def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
     from megatron.core.models.common.embeddings import rope_utils
     from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
@@ -1521,6 +1527,7 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 def test_te_fused_mla_kv_rope_mxfp8_replays():
     """The fused MLA key/value split + key RoPE + MXFP8 quantization that MLA dispatches with
     use_fused_mla_kv_rope_quant (its backward is the replayed Triton key/value split RoPE)."""
@@ -1560,6 +1567,7 @@ def test_te_fused_mla_kv_rope_mxfp8_replays():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.single_rank
 def test_te_quantile_balancing_histogram_replays(dtype):
     """Exercise the QB-capable TE dispatch, including its atomic histogram output."""
     from megatron.core.extensions.transformer_engine import (
@@ -1613,6 +1621,7 @@ def test_te_quantile_balancing_histogram_replays(dtype):
 
 
 @pytest.mark.parametrize("indices_dtype", [torch.int64, torch.int16], ids=["int64", "int16"])
+@pytest.mark.single_rank
 def test_te_fused_topk_dense_indices_replays(indices_dtype):
     """The fused router wrapper can write dense [tokens, topk] expert ids into a caller-provided
     tensor (flex deepep/ncclep: int64, HybridEP: int16) instead of the bool routing map."""
