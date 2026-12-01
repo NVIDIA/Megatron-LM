@@ -65,6 +65,8 @@ Whole-GDN selective recomputation (`--recompute-modules gdn`), full recomputatio
 FP8/NVFP4, other recurrence backends, and non-TE CUDA graphs are rejected.
 Set `NVTE_CPU_OFFLOAD_V1=1` with Transformer Engine 2.10 or newer.
 For TE graphs, use PyTorch 2.9+, TE 2.14+, positive warmup and attention or whole-layer capture.
+Graphs that include the GDN recurrence replay on the caller stream to order subsequent offload
+work after the launch. Copy dependencies recorded inside the graph still apply.
 
 ### Tuning Parameters
 

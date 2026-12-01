@@ -293,6 +293,8 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             not self.config.cuda_graph_modules
             or CudaGraphModule.attn in self.config.cuda_graph_modules
         ):
+            # Replay on the caller stream so subsequent scope work and delayed commits
+            # follow the graph launch. Capture still records its internal copy dependencies.
             cudagraph_kwargs.pop("cuda_graph_stream", None)
             cudagraph_kwargs.pop("cuda_graph_event", None)
 

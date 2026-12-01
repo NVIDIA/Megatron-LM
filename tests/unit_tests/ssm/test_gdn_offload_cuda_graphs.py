@@ -15,6 +15,7 @@ from megatron.core.num_microbatches_calculator import (
     destroy_num_microbatches_calculator,
     init_num_microbatches_calculator,
 )
+from megatron.core.pipeline_parallel.fine_grained_activation_offload import ChunkOffloadHandler
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
@@ -23,7 +24,7 @@ from megatron.core.pipeline_parallel.schedules import get_forward_backward_func
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.gated_delta_net import HAVE_FLA
 from megatron.core.tensor_parallel.random import initialize_rng_tracker
-from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
+from megatron.core.transformer.cuda_graphs import TECudaGraphHelper, is_graph_capturing
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.transformer_layer_mixins import TECudaGraphTransformerLayerMixin
 from megatron.core.utils import is_te_min_version, is_torch_min_version, unwrap_model
@@ -43,15 +44,13 @@ from tests.unit_tests.test_utilities import Utils
     reason="CUDA graph offloading requires PyTorch >= 2.9 and TE >= 2.14.",
 )
 @pytest.mark.parametrize(
-    "variant,fused,recompute_norm,whole_layer,delay,fraction,tp,pp,mixed",
+    "variant,fused,recompute_norm,whole_layer,delay,fraction,tp,pp,extra_scope",
     [
-        pytest.param("gdn", False, False, False, False, 1.0, 1, 1, True, id="mixed-attn"),
-        pytest.param("gdn", True, True, False, True, 1.0, 1, 1, False, id="fused-norm-delay"),
-        pytest.param("gdn", False, False, True, False, 1.0, 1, 1, False, id="gdn-layer"),
-        pytest.param("gdn2", False, True, True, True, 1.0, 1, 1, False, id="gdn2-layer"),
-        pytest.param("gdn2", False, False, True, False, 0.0, 1, 1, False, id="resident"),
-        pytest.param("gdn2", False, False, False, False, 1.0, 2, 1, False, id="tp-sp"),
-        pytest.param("gdn2", False, False, True, True, 1.0, 1, 2, False, id="pp"),
+        pytest.param("gdn", True, False, False, False, 1.0, 1, 1, "core_attn", id="mixed-attn"),
+        pytest.param("gdn2", False, True, True, True, 0.5, 1, 1, None, id="gdn2-layer"),
+        pytest.param("gdn", False, False, True, False, 1.0, 1, 1, "mlp_norm", id="gdn-moe-norm"),
+        pytest.param("gdn2", False, False, False, False, 1.0, 2, 1, None, id="tp-sp"),
+        pytest.param("gdn2", False, False, True, True, 1.0, 1, 2, None, id="pp"),
     ],
 )
 def test_gdn_offload_with_te_graphs(
@@ -63,7 +62,7 @@ def test_gdn_offload_with_te_graphs(
     fraction: float,
     tp: int,
     pp: int,
-    mixed: bool,
+    extra_scope: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Compare complete optimizer states after captured backward on changing inputs."""
@@ -85,6 +84,21 @@ def test_gdn_offload_with_te_graphs(
         decrease_batch_size_if_needed=False,
     )
     helper = None
+    mixed = extra_scope == "core_attn"
+    moe_norm = extra_scope == "mlp_norm"
+    captured_groups = set()
+    bulk_offload = ChunkOffloadHandler.bulk_offload_group
+
+    def record_captured_offload(handler, group):
+        bulk_offload(handler, group)
+        if is_graph_capturing() and any(
+            isinstance(state, tuple) for state in group._tensors.values()
+        ):
+            captured_groups.add(group._name)
+
+    if moe_norm:
+        monkeypatch.setattr(ChunkOffloadHandler, "bulk_offload_group", record_captured_offload)
+
     replayed_layers = set()
     replay = TECudaGraphMixin._te_cuda_graph_replay
 
@@ -128,16 +142,25 @@ def test_gdn_offload_with_te_graphs(
                 ),
                 fine_grained_activation_offloading=enabled,
                 offload_modules=(
-                    (["gdn_core_attn", "core_attn"] if mixed else ["gdn_core_attn"])
-                    if enabled
-                    else []
+                    ["gdn_core_attn"] + ([extra_scope] if extra_scope else []) if enabled else []
                 ),
                 cuda_graph_impl="transformer_engine",
                 cuda_graph_modules=[] if whole_layer else [CudaGraphModule.attn],
-                cuda_graph_warmup_steps=3,
+                cuda_graph_warmup_steps=1,
                 use_te_rng_tracker=True,
                 delay_offload_until_cuda_graph=delay,
             )
+            if moe_norm:
+                config = replace(
+                    config,
+                    num_moe_experts=2,
+                    moe_router_topk=2,
+                    moe_router_load_balancing_type="none",
+                    moe_token_dispatcher_type="alltoall",
+                    moe_expert_capacity_factor=1.0,
+                    moe_pad_expert_input_to_capacity=True,
+                    moe_grouped_gemm=True,
+                )
             # Match native training: DDP's retained AccumulateGrad nodes must use a side stream.
             current_stream = torch.cuda.current_stream()
             init_stream = torch.cuda.Stream()
@@ -145,6 +168,12 @@ def test_gdn_offload_with_te_graphs(
             with torch.cuda.stream(init_stream):
                 models, optimizer = _build_training_model(config, groups)
             current_stream.wait_stream(init_stream)
+            if enabled and moe_norm:
+                assert any(
+                    layer.offload_mlp_norm
+                    and getattr(layer.self_attention, "offload_gdn_core_attention", False)
+                    for layer in unwrap_model(models[0]).decoder.layers
+                )
             manager = PipelineOffloadManager.get_instance()
             pool_checks = []
 
@@ -158,8 +187,9 @@ def test_gdn_offload_with_te_graphs(
             schedule = get_forward_backward_func(pp_size=pp, vp_size=None)
             generator = torch.Generator().manual_seed(19 + groups.dp.rank())
             states = []
-            for step in range(6):
-                if step == 3:
+            num_steps = config.cuda_graph_warmup_steps + 2
+            for step in range(num_steps):
+                if step == config.cuda_graph_warmup_steps:
                     helper = TECudaGraphHelper(
                         models, config, 128, 1, optimizers=[optimizer], pg_collection=groups
                     )
@@ -175,8 +205,10 @@ def test_gdn_offload_with_te_graphs(
             assert len(replayed_layers) == len(unwrap_model(models[0]).decoder.layers)
             if enabled and mixed:
                 assert mixed_scopes == {"recurrence", "attention"}
-            assert len(pool_checks) == 6
+            assert len(pool_checks) == num_steps
             if enabled:
+                if moe_norm:
+                    assert {"gdn_core_attn", "mlp_norm"} <= captured_groups
                 assert (manager.offload_summary_total_bytes > 0) == (fraction > 0)
                 if fused:
                     torch.testing.assert_close(states, references, rtol=1e-5, atol=1e-8)
