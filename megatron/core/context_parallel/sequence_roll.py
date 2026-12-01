@@ -1,6 +1,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Contiguous packed sequence rolls with explicit groups and differentiable boundary exchange."""
 
+from typing import List, Optional, Sequence
+
 import torch
 import torch.distributed as dist
 
@@ -25,7 +27,13 @@ def _continuation_mask(tensor, packed_seq_params, cp_group, dims, sp_group=None)
     return valid
 
 
-def exchange_neighbor_tokens(tokens, group, directions, *, wrap=False):
+def exchange_neighbor_tokens(
+    tokens: Sequence[torch.Tensor],
+    group: Optional[torch.distributed.ProcessGroup],
+    directions: Sequence[int],
+    *,
+    wrap: bool = False,
+) -> List[Optional[torch.Tensor]]:
     """Exchange boundary tokens with neighbors, preserving each token's shape and dtype.
 
     Each direction is -1 (send left, receive right) or +1 (send right, receive left).
