@@ -145,6 +145,17 @@ def validate_beam_config(config) -> None:
             raise ValueError(
                 f"ssmax is not implemented for experimental_attention_variant {config.experimental_attention_variant!r}."
             )
+        # SSMax derives each query's position from the zigzag split of the static CP group.
+        if config.dynamic_context_parallel:
+            raise ValueError(
+                "ssmax computes query positions over the static context-parallel group; "
+                "dynamic_context_parallel is not supported."
+            )
+        if config.context_parallel_size > 1 and config.attention_cp_layout != "zigzag":
+            raise ValueError(
+                "ssmax computes query positions for the zigzag context-parallel split; set "
+                f"attention_cp_layout='zigzag', got {config.attention_cp_layout!r}."
+            )
 
     if config.post_self_attn_layernorm or config.post_mlp_layernorm or config.depth_scaled_residual:
         what = "post_self_attn_layernorm / post_mlp_layernorm / depth_scaled_residual"

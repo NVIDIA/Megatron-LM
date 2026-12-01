@@ -105,6 +105,32 @@ class TestConfigValidation:
         with pytest.raises((ValueError, AssertionError), match=option):
             _config(**ATTN, no_rope_freq=[1], ssmax=True, **{option: True})
 
+    def test_ssmax_rejects_dynamic_context_parallel(self):
+        # The two extra settings are Megatron-Core's own requirements for dynamic CP.
+        dynamic_cp = dict(
+            dynamic_context_parallel=True,
+            max_seqlen_per_dp_cp_rank=64,
+            calculate_per_token_loss=True,
+        )
+        with pytest.raises(ValueError, match="dynamic_context_parallel is not supported"):
+            _config(**ATTN, no_rope_freq=[1], ssmax=True, **dynamic_cp)
+        _config(**ATTN, no_rope_freq=[1], **dynamic_cp)
+
+    def test_ssmax_rejects_a_contiguous_attention_cp_layout(self):
+        with pytest.raises(ValueError, match="attention_cp_layout='zigzag'"):
+            _config(
+                **ATTN,
+                no_rope_freq=[1],
+                ssmax=True,
+                context_parallel_size=2,
+                attention_cp_layout="contiguous",
+            )
+
+    def test_ssmax_accepts_zigzag_context_parallel(self):
+        _config(**ATTN, no_rope_freq=[1], ssmax=True, context_parallel_size=2)
+        # Without context parallelism the attention CP layout does not matter.
+        _config(**ATTN, no_rope_freq=[1], ssmax=True, attention_cp_layout="contiguous")
+
     def test_gate_bias_requires_gate(self):
         with pytest.raises(ValueError, match="attention_output_gate_bias requires"):
             _config(**ATTN, attention_output_gate_bias=True)
