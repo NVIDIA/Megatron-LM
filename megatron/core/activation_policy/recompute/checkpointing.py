@@ -13,7 +13,8 @@ import contextlib
 import enum
 import functools
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
 
 import torch
@@ -151,6 +152,24 @@ def is_checkpointing():
     return IS_CHECKPOINTING
 
 
+_ACTIVATION_RECOMPUTE = ContextVar("activation_recompute", default=False)
+
+
+@contextlib.contextmanager
+def activation_recompute_context() -> Iterator[None]:
+    """Mark MCore activation replay independently of quantization, preserving nested scopes."""
+    token = _ACTIVATION_RECOMPUTE.set(True)
+    try:
+        yield
+    finally:
+        _ACTIVATION_RECOMPUTE.reset(token)
+
+
+def is_activation_recomputing() -> bool:
+    """Return whether execution is inside a checkpoint's replayed forward."""
+    return _ACTIVATION_RECOMPUTE.get()
+
+
 _R = TypeVar('_R')
 _Ts = TypeVarTuple('_Ts')
 
@@ -235,7 +254,12 @@ class CheckpointFunction(torch.autograd.Function):
                 enabled=ctx.autocast_enabled,
                 cache_enabled=ctx.autocast_cache_enabled,
             )
-            with torch.enable_grad(), autocast_context, suspend_tensor_observations():
+            with (
+                torch.enable_grad(),
+                autocast_context,
+                activation_recompute_context(),
+                suspend_tensor_observations(),
+            ):
                 outputs = ctx.run_function(*detached_inputs)
 
         if isinstance(outputs, torch.Tensor):
@@ -451,7 +475,12 @@ class _RecomputeRegion:
 
         leaves = self._unstash_inputs()
         with _tp_random()._replay_rng_states(self._rng_states, self._rng_contents):
-            with torch.enable_grad(), self._te_context.second_pass(), suspend_tensor_observations():
+            with (
+                torch.enable_grad(),
+                self._te_context.second_pass(),
+                activation_recompute_context(),
+                suspend_tensor_observations(),
+            ):
                 outputs = _as_tuple(self._function(*self._layout.rebuild(leaves)))
 
         self._share_rebuilt_storages(outputs)

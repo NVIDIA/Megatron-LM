@@ -5,6 +5,10 @@ import contextlib
 import pytest
 import torch
 
+from megatron.core.activation_policy.recompute.checkpointing import (
+    activation_recompute_context,
+    is_activation_recomputing,
+)
 from megatron.core.tensor_parallel.random import (
     CheckpointWithoutOutput,
     CheckpointWithoutOutputManager,
@@ -213,6 +217,18 @@ def test_model_parallel_cuda_manual_seed():
     rng_tracker = get_cuda_rng_tracker()
     assert rng_tracker.get_states()['model-parallel-rng'] is not None
     Utils.destroy_model_parallel()
+
+
+def test_activation_recompute_context():
+    assert not is_activation_recomputing()
+    with activation_recompute_context():
+        assert is_activation_recomputing()
+        with pytest.raises(RuntimeError, match="replay failed"):
+            with activation_recompute_context():
+                assert is_activation_recomputing()
+                raise RuntimeError("replay failed")
+        assert is_activation_recomputing()
+    assert not is_activation_recomputing()
 
 
 def test_checkpoint():

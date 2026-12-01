@@ -36,6 +36,7 @@ from typing import Callable, Dict, Iterable, List, NamedTuple, Optional
 import torch
 from packaging.version import Version
 
+from megatron.core.activation_policy.recompute.checkpointing import is_activation_recomputing
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.tensor_parallel.gtp_cuda_graphs import (
     allocate_graph_wgrad_rings,
@@ -120,9 +121,19 @@ except (ImportError, ModuleNotFoundError):
     nvtx_range_pop = nvtx_range_push = round_up_to_nearest_multiple = MagicMock()
     HAVE_TE = False
 
-# TE's name says fp8, but the flag it returns is set for BF16 activation recompute too (the
-# FP8-gated helper is `is_fp8_activation_recompute_enabled`). Alias it so call sites read right.
-in_activation_recompute_phase = in_fp8_activation_recompute_phase
+
+def in_activation_recompute_phase() -> bool:
+    """Recognize activation replay through either the MCore or TE checkpoint path.
+
+    MCore's marker covers native checkpointing and CheckpointWithoutOutput(fp8=None),
+    which do not enter TE's recompute context. It also preserves outer replay across
+    nested checkpoint contexts.
+
+    TE's in_fp8_activation_recompute_phase is set for BF16 replay too, despite its name;
+    is_fp8_activation_recompute_enabled is the FP8-gated helper. Keep the TE flag for
+    checkpoints invoked directly through TE.
+    """
+    return is_activation_recomputing() or in_fp8_activation_recompute_phase()
 
 
 class GTPChain(str, Enum):
