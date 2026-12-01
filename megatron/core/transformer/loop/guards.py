@@ -1228,6 +1228,9 @@ def fixed_glm_mok_zero3(config, ddp_config):
     return (
         fixed_glm_standard(config)
         and getattr(config, "loop_iterations", 0) == 2
+        and not getattr(config, "loop_untie_core", False)
+        and getattr(config, "gtp_weight_remat_size", 1) == 1
+        and getattr(config, "expert_gtp_weight_remat_size", 1) == 1
         and getattr(config, "tensor_model_parallel_size", 1) == 1
         and getattr(config, "expert_tensor_parallel_size", 1) in (None, 1)
         and not getattr(config, "dynamic_context_parallel", False)

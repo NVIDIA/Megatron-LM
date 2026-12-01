@@ -1540,6 +1540,37 @@ def _fsdp_ddp_config(**fields):
     return _violating(DistributedDataParallelConfig(**_FSDP_DDP), **fields)
 
 
+@pytest.mark.parametrize(
+    "model_change,ddp_change,expected",
+    [
+        ({}, {}, True),
+        ({"loop_iterations": 3}, {}, False),
+        ({"loop_schedule": "rsbf"}, {}, False),
+        ({"moe_virtual_expert_load_balance": True}, {}, False),
+        ({"moe_single_grouped_weight": True}, {}, False),
+        ({"gtp_weight_remat_size": 2}, {}, False),
+        ({"fp8": None}, {}, False),
+        ({}, {"expert_data_parallel_sharding_strategy": "optim_grads"}, False),
+        ({}, {"megatron_fsdp_version": 2}, False),
+    ],
+)
+def test_fixed_glm_mok_zero3_gate(model_change, ddp_change, expected):
+    config = _violating(_native_dsa_config(), moe_megakernel_backend="mok", bf16=True,
+                        fp8="e4m3", fp8_recipe="mxfp8", expert_tensor_parallel_size=1)
+    ddp = _fsdp_ddp_config(data_parallel_sharding_strategy="optim_grads_params",
+                           expert_data_parallel_sharding_strategy="optim_grads_params",
+                           fp8_param_gather=True)
+    config = _violating(config, **model_change)
+    ddp = _violating(ddp, **ddp_change)
+    assert guards.fixed_glm_mok_zero3(config, ddp) == expected
+    if expected:
+        guards.validate_loop_fsdp_config(config, ddp)
+        with pytest.raises(ValueError, match="fine-grained"):
+            guards.validate_loop_fsdp_config(
+                config, _violating(ddp, megatron_fsdp_enable_fine_grained_param_gather=True)
+            )
+
+
 def _args_namespace(config, ddp_config, **fields):
     """The argument namespace validate_loop_fsdp_config sees in argument validation: the model
     and DDP fields side by side (duck-typed), plus ``fields``."""
