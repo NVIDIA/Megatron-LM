@@ -724,6 +724,100 @@ class TestDistributedOptimizer:
                 isinstance(key, (str, int)) for _, key in iter_state_dict_keys(resaved_optim_sd)
             )
 
+    @pytest.mark.parametrize('num_chained', [1, 2])
+    @pytest.mark.parametrize('legacy_keys', [False, True])
+    def test_parameter_state_file_key_compatibility(
+        self, tmp_path_dist_ckpt, legacy_keys, num_chained
+    ):
+        """Parameter-state files of `--ckpt-format torch` load with string and tuple keys.
+
+        `save_parameter_state` writes the distributed optimizer state to its own file, which
+        spelled each buffer key as the `(param_dtype, grad_dtype)` tuple before version 3.1.
+        With two chained optimizers (e.g. a separate expert optimizer), ChainedOptimizer reads
+        the file itself and calls `load_parameter_state_from_dp_zero` for each one.
+        """
+        # PP=2 keeps DP at world_size / 2 (see test_torch_dist_optimizer_state_dict_key_types).
+        Utils.initialize_model_parallel(1, 2)
+        checkpoint_version = 3.0 if legacy_keys else 3.1
+
+        def setup_chained_optimizer(seed, **kwargs):
+            optimizers = []
+            for idx in range(num_chained):
+                _, optimizer = setup_model_and_optimizer(
+                    seed=seed + idx,
+                    tp=1,
+                    pp=2,
+                    bf16=True,
+                    dist_opt=True,
+                    initialize_fn=initialize_pp_agnostic_model,
+                    **kwargs,
+                )
+                optimizers.extend(optimizer.chained_optimizers)
+            return ChainedOptimizer(optimizers)
+
+        def get_param_states_dp_zero(optimizer):
+            return [
+                distributed_optimizer.get_parameter_state_dp_zero(use_gloo_comm=False)
+                for distributed_optimizer in optimizer.chained_optimizers
+            ]
+
+        with TempNamedDir(
+            tmp_path_dist_ckpt / f'test_parameter_state_file_{legacy_keys}_{num_chained}', sync=True
+        ) as ckpt_dir:
+            # One file per model-parallel rank, like `distrib_optim.pt` in torch checkpoints.
+            pp_rank = parallel_state.get_pipeline_model_parallel_rank()
+            filename = ckpt_dir / f'distrib_optim_pp_rank_{pp_rank}.pt'
+            # Legacy (pre-3.1) keys carried the grad dtype of the saving run (bf16 here).
+            dtype_key_context = (
+                mock.patch(
+                    'megatron.core.optimizer.distrib_optimizer._get_dtype_key',
+                    side_effect=lambda param_dtype: (param_dtype, torch.bfloat16),
+                )
+                if legacy_keys
+                else nullcontext()
+            )
+            with dtype_key_context:
+                optimizer_A = setup_chained_optimizer(seed=2)
+            optimizer_A.save_parameter_state(filename)
+            torch.distributed.barrier()
+            if parallel_state.get_data_parallel_rank(with_context_parallel=True) == 0:
+                saved_states = torch.load(filename)
+                saved_states = saved_states if num_chained > 1 else [saved_states]
+                assert all(
+                    isinstance(dtype, tuple) == legacy_keys
+                    for saved_state in saved_states
+                    for gbuf_idx, dtype_state in saved_state.items()
+                    if isinstance(gbuf_idx, int)
+                    for dtype in dtype_state
+                )
+            optim_param_states_A = get_param_states_dp_zero(optimizer_A)
+            for distributed_optimizer, optim_param_state in zip(
+                optimizer_A.chained_optimizers, optim_param_states_A
+            ):
+                distributed_optimizer._back_compat_normalize_loaded_dtype_keys(
+                    optim_param_state, checkpoint_version
+                )
+
+            # Load with fp32 main grads: the grad dtype spelled in the old keys must not matter.
+            optimizer_B = setup_chained_optimizer(seed=5, grad_reduce_in_fp32=True)
+            for optim_param_state_A, optim_param_state_B in zip(
+                optim_param_states_A, get_param_states_dp_zero(optimizer_B)
+            ):
+                assert not self.check_equal_dp_zero_state(
+                    optim_param_state_A, optim_param_state_B, same_dp_group=True
+                )
+
+            optimizer_B.load_parameter_state(filename)
+            for optim_param_state_A, optim_param_state_B in zip(
+                optim_param_states_A, get_param_states_dp_zero(optimizer_B)
+            ):
+                assert self.check_equal_dp_zero_state(
+                    optim_param_state_A,
+                    optim_param_state_B,
+                    same_dp_group=True,
+                    raise_if_different=True,
+                )
+
     def test_optimizer_load_template_without_checkpoint_version_warns(self, caplog):
         """A loading template built without metadata['checkpoint_version'] says so loudly.
 
