@@ -248,11 +248,21 @@ class Gemma4VLModel(MegatronModule):
         )
         return self.embed_vision(vision_outputs.last_hidden_state)
 
-    def get_audio_features(self, input_features, **kwargs):
-        """Extract and project audio features using HF audio tower + embedder."""
+    def get_audio_features(self, input_features, input_features_mask=None, **kwargs):
+        """Extract and project audio features using HF audio tower + embedder.
+
+        With ``input_features_mask`` (the processor's mask, True for real frames), the encoder
+        masks the padding and only the soft tokens it marks valid are returned, flattened, as
+        Hugging Face does.
+        """
         _keep_hf_precision_buffers_in_fp32(self.audio_tower)
-        audio_outputs = self.audio_tower(input_features=input_features, **kwargs)
-        return self.embed_audio(audio_outputs.last_hidden_state)
+        audio_outputs = self.audio_tower(
+            input_features=input_features, attention_mask=input_features_mask, **kwargs
+        )
+        audio_features = self.embed_audio(audio_outputs.last_hidden_state)
+        if input_features_mask is None:
+            return audio_features
+        return audio_features[audio_outputs.attention_mask.to(audio_features.device)]
 
     def _scatter_modality_features(
         self,
@@ -292,8 +302,13 @@ class Gemma4VLModel(MegatronModule):
         packed_seq_params: Optional["PackedSeqParams"] = None,
         *,
         loss_mask: Optional[Tensor] = None,
+        input_features_mask: Optional[Tensor] = None,
     ) -> Tensor | tuple[Tensor, Tensor | None]:
-        """Forward pass combining HF vision/audio encoders with Megatron language model."""
+        """Forward pass combining HF vision/audio encoders with Megatron language model.
+
+        ``input_features_mask`` is the processor's audio mask (True for real frames); without it,
+        every encoder output is an audio soft token.
+        """
         lm_input_ids = input_ids
         if self.pre_process:
             if input_ids is not None:
@@ -324,7 +339,9 @@ class Gemma4VLModel(MegatronModule):
 
             # Audio: scatter audio features at audio_token_id positions
             if input_features is not None and hasattr(self, "audio_tower"):
-                audio_features = self.get_audio_features(input_features)
+                audio_features = self.get_audio_features(
+                    input_features, input_features_mask=input_features_mask
+                )
                 inputs_embeds = self._scatter_modality_features(
                     inputs_embeds, input_ids, audio_features, self.config.audio_token_id, "audio"
                 )

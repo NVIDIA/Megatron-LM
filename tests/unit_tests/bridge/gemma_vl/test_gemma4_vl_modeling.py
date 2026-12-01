@@ -65,6 +65,27 @@ def _make_model(image_token_id=IMAGE_TOKEN_ID, use_bidirectional_attention="visi
     return model
 
 
+def _tiny_audio_tower():
+    """A tiny Transformers Gemma 4 audio encoder: 16 frames become 4 soft tokens."""
+    from transformers import AutoModel
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4AudioConfig
+
+    config = Gemma4AudioConfig(
+        hidden_size=32, num_hidden_layers=1, num_attention_heads=2, output_proj_dims=16
+    )
+    config._attn_implementation = "eager"
+    torch.manual_seed(0)
+    return AutoModel.from_config(config).eval()
+
+
+def _padded_audio_batch():
+    """Two clips of 8 and 16 valid frames padded to 16, as the processor returns them."""
+    torch.manual_seed(1)
+    input_features = torch.randn(2, 16, 128)
+    input_features_mask = torch.tensor([[True] * 8 + [False] * 8, [True] * 16])
+    return input_features, input_features_mask
+
+
 # ---------------------------------------------------------------------------
 # _compute_attention_mask
 # ---------------------------------------------------------------------------
@@ -360,6 +381,41 @@ class TestScatterModalityFeatures:
         torch.testing.assert_close(decoder_input[:2], torch.full((2, 1, 4), 9.0))
         torch.testing.assert_close(decoder_input[2], torch.zeros(1, 4))
 
+    def test_forward_fills_audio_placeholders_with_valid_soft_tokens_only(self):
+        model = _make_model()
+        model.config.audio_token_id = 258_881
+        model.config.text_config.pad_token_id = 0
+        model.language_model = Mock()
+        model.language_model.config = SimpleNamespace(
+            scale_embeddings_by_hidden_size=False, hidden_size=4
+        )
+        model.language_model.embedding.return_value = torch.zeros(7, 1, 4)
+        model.language_model.forward.return_value = torch.zeros(7, 1, 8)
+        object.__setattr__(model, "audio_tower", _tiny_audio_tower())
+        object.__setattr__(
+            model, "embed_audio", _SimpleAudioEmbedder(audio_proj_dim=16, text_hidden=4, eps=1e-6)
+        )
+        input_features, input_features_mask = _padded_audio_batch()
+        # The clips keep 2 and 4 of their 4 soft tokens each: six placeholders.
+        input_ids = torch.tensor([[model.config.audio_token_id] * 6 + [5]])
+
+        with torch.no_grad():
+            Gemma4VLModel.forward(
+                model,
+                input_ids=input_ids,
+                input_features=input_features,
+                input_features_mask=input_features_mask,
+            )
+            encoded = model.audio_tower(
+                input_features=input_features, attention_mask=input_features_mask
+            )
+            valid = model.embed_audio(encoded.last_hidden_state)[encoded.attention_mask]
+
+        decoder_input = model.language_model.forward.call_args.kwargs["decoder_input"]
+        assert valid.shape == (6, 4)
+        torch.testing.assert_close(decoder_input[:6, 0], valid, rtol=0, atol=0)
+        torch.testing.assert_close(decoder_input[6], torch.zeros(1, 4))
+
     def test_forward_scatters_sequence_parallel_decoder_input(self):
         model = _make_model()
         model.config.sequence_parallel = True
@@ -441,6 +497,29 @@ class TestFeatureExtractionAndFreeze:
 
         torch.testing.assert_close(out, hidden + 3.0)
         assert model.audio_tower.calls[-1]["input_features"] is input_features
+        assert model.audio_tower.calls[-1]["attention_mask"] is None
+
+    def test_get_audio_features_keeps_only_valid_soft_tokens(self):
+        model = _make_model()
+        object.__setattr__(model, "audio_tower", _tiny_audio_tower())
+        object.__setattr__(
+            model, "embed_audio", _SimpleAudioEmbedder(audio_proj_dim=16, text_hidden=8, eps=1e-6)
+        )
+        input_features, input_features_mask = _padded_audio_batch()
+
+        with torch.no_grad():
+            out = Gemma4VLModel.get_audio_features(
+                model, input_features, input_features_mask=input_features_mask
+            )
+            encoded = model.audio_tower(
+                input_features=input_features, attention_mask=input_features_mask
+            )
+            projected = model.embed_audio(encoded.last_hidden_state)
+
+        # Each clip has 4 soft tokens; the encoder marks 2 and 4 of them valid.
+        assert encoded.attention_mask.sum(dim=-1).tolist() == [2, 4]
+        assert out.shape == (6, 8)
+        torch.testing.assert_close(out, projected[encoded.attention_mask], rtol=0, atol=0)
 
     def test_freeze_updates_requested_modules_only(self):
         model = SimpleNamespace(
