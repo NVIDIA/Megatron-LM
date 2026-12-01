@@ -113,26 +113,36 @@ def test_precision_aware_checkpoint_state_cpu_staging():
     )
     parameter.decoupled_grad = torch.randn(16, dtype=torch.float32, device='cuda')
     fused_adam.step()
-    optimizer = SimpleNamespace(
-        config=SimpleNamespace(use_precision_aware_optimizer_no_fp8_or_ds_fp8=True),
-        model_param_group_index_map={parameter: (0, 0)},
-        optimizer=fused_adam,
-    )
+    optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
+    optimizer.config = SimpleNamespace(use_precision_aware_optimizer_no_fp8_or_ds_fp8=True)
+    optimizer.model_param_group_index_map = {parameter: (0, 0)}
+    optimizer.optimizer = fused_adam
+    # One local parameter fills one DP checkpoint shard.
+    dtype = (parameter.dtype, torch.float32)
+    numel = parameter.numel()
+    optimizer.gbuf_ranges = [{dtype: [{'param_map': {parameter: {'gbuf_local': Range(0, numel)}}}]}]
+    optimizer.data_parallel_group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+    optimizer.data_parallel_group_idx = optimizer.distributed_optimizer_instance_id = 0
+    optimizer.per_bucket_numel = optimizer.per_bucket_numel_unpadded = [{dtype: [numel]}]
+    optimizer.buffers = [
+        SimpleNamespace(
+            buckets=[SimpleNamespace(numel_unpadded=numel, grad_data=parameter.decoupled_grad)]
+        )
+    ]
 
-    on_gpu = DistributedOptimizer._get_main_param_and_optimizer_states(optimizer, parameter)
-    staged = DistributedOptimizer._get_main_param_and_optimizer_states(
-        optimizer, parameter, stage_expanded_state_on_cpu=True
-    )
-
-    assert on_gpu.keys() == staged.keys() == {'param', 'exp_avg', 'exp_avg_sq'}
-    assert on_gpu['exp_avg'].is_cuda
-    assert staged['exp_avg'].device.type == 'cpu'
-    assert staged['exp_avg'].dtype == torch.float32
-    torch.testing.assert_close(staged['exp_avg'], on_gpu['exp_avg'].cpu(), rtol=0, atol=0)
-    # States kept in FP32 are the optimizer's own tensors, which cost no extra GPU memory.
+    on_gpu = optimizer.sharded_param_state_dp_reshardable({})[0][dtype][0][0]
+    staged = optimizer.sharded_param_state_dp_reshardable(
+        {}, metadata={'distrib_optim_stage_precision_aware_state_on_cpu': True}
+    )[0][dtype][0][0]
+    expected = fused_adam.get_unscaled_state(parameter, 'exp_avg')
+    assert on_gpu['exp_avg'].data.is_cuda
+    assert staged['exp_avg'].data.device.type == 'cpu'
+    torch.testing.assert_close(on_gpu['exp_avg'].data, expected, rtol=0, atol=0)
+    torch.testing.assert_close(staged['exp_avg'].data, expected.cpu(), rtol=0, atol=0)
     state = fused_adam.state[parameter]
-    assert staged['exp_avg_sq'] is state['exp_avg_sq']
-    assert staged['param'] is state['master_param']
+    for shard in (on_gpu, staged):
+        assert shard['param'].data is state['master_param']
+        assert shard['exp_avg_sq'].data is state['exp_avg_sq']
 
 
 @pytest.mark.internal
