@@ -1,7 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """CUDA memory comparisons for residual replay tests."""
 
-import gc
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import NamedTuple
@@ -21,7 +20,8 @@ class _CudaMemorySample(NamedTuple):
 
 @contextmanager
 def _cuda_memory_window() -> Iterator[int]:
-    """Yield the resting allocation and synchronize the measured work on exit."""
+    """Measure allocations after warmup and wait for the measured step to finish."""
+    torch.cuda.synchronize()
     resting = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
     yield resting
@@ -44,8 +44,6 @@ def _clear_gradients(model: torch.nn.Module, hidden_states: torch.Tensor) -> Non
     # The first WR read needs a differentiable input to replay. Clear the reused input's
     # gradient separately because zero_grad() only clears model parameter gradients.
     hidden_states.grad = None
-    gc.collect()
-    torch.cuda.synchronize()
 
 
 def _measure_training_loop(
@@ -74,11 +72,10 @@ def measure_replay_peak_memory(build_model_and_input) -> list[_CudaMemorySample]
     """Measure fresh eager and replay models in both orders on the current CUDA device."""
     measurements = []
     for recompute in (False, True, True, False):
-        # Collect the previous sample before building the next model and input.
-        gc.collect()
-        torch.cuda.synchronize()
-        sample = _measure_training_loop(*build_model_and_input(recompute), recompute=recompute)
+        model, hidden_states = build_model_and_input(recompute)
+        sample = _measure_training_loop(model, hidden_states, recompute=recompute)
         measurements.append(sample)
+        del model, hidden_states
     return measurements
 
 
