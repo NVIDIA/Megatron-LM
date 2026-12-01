@@ -84,7 +84,7 @@ def test_quantized_dbuffer_quantization_matches_te(
     main_weight = DBuffer(mesh, placements, quantized.rowwise_data.layout, torch.float32, device)
     torch.manual_seed(1234 + distributed_setup.rank)
     main_weight.local_buffer.normal_()
-    quantized.quantize_(main_weight)
+    quantized.quantize_(main_weight, source_dtype=torch.float32)
 
     for index in range(len(shapes)):
         view = quantized.get_tensor_view(index)
@@ -125,7 +125,7 @@ def test_quantized_dbuffer_updated_tensor_supports_gemm(distributed_setup):
     )
     torch.manual_seed(1234 + distributed_setup.rank)
     main_weight.local_buffer.normal_()
-    quantized.quantize_(main_weight)
+    quantized.quantize_(main_weight, source_dtype=torch.float32)
     gathered = quantized.redistribute([Replicate()])
     gathered_main = main_weight.redistribute([Replicate()])
     quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
@@ -243,7 +243,7 @@ def test_quantized_dbuffer_partial_updated_tensor_supports_gemm(distributed_setu
     )
     torch.manual_seed(1234 + distributed_setup.rank)
     main_weight.local_buffer.normal_()
-    quantized.quantize_(main_weight)
+    quantized.quantize_(main_weight, source_dtype=torch.float32)
     gathered = QuantizedDBuffer.empty(mesh, [Replicate()], shapes, device)
     quantized.redistribute([Replicate()], out=gathered, rowwise=rowwise, columnwise=columnwise)
     # Release the unselected planes, as unsharding does, so compute tensors omit them.

@@ -289,8 +289,15 @@ class QuantizedDBuffer:
             device=data.device,
         )
 
-    def quantize_(self, main_weight: DBuffer) -> None:
-        """Quantize a local master shard with matching mesh, placements, layout, and device."""
+    def quantize_(self, main_weight: DBuffer, *, source_dtype: torch.dtype) -> None:
+        """Quantize main weights into this buffer.
+
+        Args:
+            main_weight: Main weights whose local shard is quantized into this buffer's
+                local shard. Must match this buffer's mesh, placements, layout, and device.
+            source_dtype: Dtype each main-weight tensor is cast to before MXFP8
+                quantization.
+        """
         for attribute in ("mesh", "placements", "layout", "device"):
             expected = getattr(self.rowwise_data, attribute)
             actual = getattr(main_weight, attribute)
@@ -301,6 +308,8 @@ class QuantizedDBuffer:
         ), "quantize_() requires both rowwise and columnwise planes to be allocated."
 
         for index in range(len(self.rowwise_data.layout.tensor_shapes)):
+            # Casting one tensor at a time keeps the temporary at a single tensor's shard.
+            source = main_weight.get_tensor_view(index).to(source_dtype)
             # TE's MXFP8 quantize kernel writes scale_inv in its padded physical
             # layout (see _pad_rowwise_scale and _pad_columnwise_scale) and stores
             # scales for every row of its 64-row chunk, including rows beyond the
@@ -312,11 +321,11 @@ class QuantizedDBuffer:
             # counterpart of the GEMM padding in update_mxfp8_tensor() (TE issue 3518):
             # quantize into padded scales and copy the compact region back. Once TE
             # quantizes into compact scales in bounds, this loop body reduces to:
-            #   self.get_tensor_view(index).quantize_(main_weight.get_tensor_view(index))
+            #   self.get_tensor_view(index).quantize_(source)
             tensor = self.get_tensor_view(index)
             tensor._rowwise_scale_inv = _pad_rowwise_scale(tensor._rowwise_scale_inv)
             tensor._columnwise_scale_inv = _pad_columnwise_scale(tensor._columnwise_scale_inv)
-            tensor.quantize_(main_weight.get_tensor_view(index))
+            tensor.quantize_(source)
             for plane, padded in (
                 (self.rowwise_scale, tensor._rowwise_scale_inv),
                 (self.columnwise_scale, tensor._columnwise_scale_inv),
