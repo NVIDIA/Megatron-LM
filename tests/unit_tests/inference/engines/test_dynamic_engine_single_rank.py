@@ -3,7 +3,6 @@
 """Dynamic-engine tests that need one rank, run in the engines bucket's one-GPU lane."""
 
 import gc
-from typing import Optional
 
 import pytest
 import torch
@@ -147,42 +146,43 @@ class TestDynamicInferenceEngineSingleRank(KVHandoffTestMixin, _DynamicEngineTes
     @pytest.mark.skipif(
         not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
     )
-    @pytest.mark.parametrize("flash_attention_version", [None], ids=["auto"])
-    @pytest.mark.parametrize("num_cuda_graphs", [None, 1], ids=["eager", "cuda_graphs"])
-    def test_long_context_on_hopper_with_fa4_installed(
-        self, num_cuda_graphs: Optional[int], flash_attention_version: Optional[int]
-    ) -> None:
+    def test_long_context_on_hopper_with_fa4_installed(self) -> None:
         """FlashAttention-4 cannot split the KV sequence on Hopper; inference must not ask it to.
 
         FA4's split heuristic engages once the KV sequence spans more than four 128-token
         tiles. A 1000-token prompt crosses that in prefill and decode, and under CUDA graphs
         decode runs with max_seqlen_k = max_sequence_length. The unpinned run, whose automatic
-        selection picks FA4 when it is installed, must complete and match FA2 token for token.
+        selection picks FA4 when it is installed, must complete and match FA2 token for token,
+        eagerly and under CUDA graphs. Both modes run in this one test, so one process compiles
+        FA4's kernels for them.
         """
         if not HAVE_FA4 or torch.cuda.get_device_capability()[0] != 9:
             pytest.skip("needs FlashAttention-4 on a Hopper (SM90) GPU")
-        test_kwargs = dict(
-            hidden_size=512,  # head_dim 128
-            num_requests=1,
-            min_prompt_length=1000,
-            max_prompt_length=1000,
-            num_tokens_to_generate=4,
-            num_gap_steps=0,
-            num_cuda_graphs=num_cuda_graphs,
-            force_build_cuda_graphs=num_cuda_graphs is not None,
-            use_cuda_graphs_for_non_decode_steps=False,
-        )
-        env = self._run_test(flash_attention_version=flash_attention_version, **test_kwargs)
-        attentions = [
-            module
-            for module in env.engine.controller.inference_wrapped_model.model.modules()
-            if isinstance(module, Attention)
-        ]
-        assert attentions
-        # Unpinned attention resolves to FA4 (use_fa4, not use_fa3) when it is installed.
-        assert all(attention._resolve_flash_version() == (True, False) for attention in attentions)
-        reference = self._run_test(flash_attention_version=2, **test_kwargs)
-        assert all(request.status == Status.COMPLETED for request in env.requests)
-        assert [request.generated_tokens for request in env.requests] == [
-            request.generated_tokens for request in reference.requests
-        ]
+        for num_cuda_graphs in (None, 1):
+            test_kwargs = dict(
+                hidden_size=512,  # head_dim 128
+                num_requests=1,
+                min_prompt_length=1000,
+                max_prompt_length=1000,
+                num_tokens_to_generate=4,
+                num_gap_steps=0,
+                num_cuda_graphs=num_cuda_graphs,
+                force_build_cuda_graphs=num_cuda_graphs is not None,
+                use_cuda_graphs_for_non_decode_steps=False,
+            )
+            env = self._run_test(flash_attention_version=None, **test_kwargs)
+            attentions = [
+                module
+                for module in env.engine.controller.inference_wrapped_model.model.modules()
+                if isinstance(module, Attention)
+            ]
+            assert attentions
+            # Unpinned attention resolves to FA4 (use_fa4, not use_fa3) when it is installed.
+            assert all(
+                attention._resolve_flash_version() == (True, False) for attention in attentions
+            )
+            reference = self._run_test(flash_attention_version=2, **test_kwargs)
+            assert all(request.status == Status.COMPLETED for request in env.requests)
+            assert [request.generated_tokens for request in env.requests] == [
+                request.generated_tokens for request in reference.requests
+            ], f"num_cuda_graphs={num_cuda_graphs}"

@@ -789,9 +789,16 @@ class TestSequenceParallelMLALatentCache:
     tensor_parallel_size = 2
     prompt_len = 100
 
+    @pytest.fixture(scope="class", autouse=True)
+    def tensor_parallel_groups(self):
+        """One TP=2 setup for the class: tearing down groups whose NCCL communicators ran costs
+        about 0.35 s each time."""
+        Utils.initialize_model_parallel(self.tensor_parallel_size, 1)
+        yield
+        Utils.destroy_model_parallel()
+
     @pytest.fixture(scope="function", autouse=True)
     def setup_and_teardown(self, linear_qkv_down_proj, kv_norm):
-        Utils.initialize_model_parallel(self.tensor_parallel_size, 1)
         model_parallel_cuda_manual_seed(123)
         qk_layernorm = kv_norm == "fused"
         config = MLATransformerConfig(
@@ -824,7 +831,6 @@ class TestSequenceParallelMLALatentCache:
         self.attention = build_module(spec, config=config, layer_number=1).cuda().eval()
         yield
         SymmetricMemoryManager.destroy()  # its buffer is registered on this TP group
-        Utils.destroy_model_parallel()
 
     def _context(self):
         context = DynamicInferenceContext(
@@ -2692,20 +2698,20 @@ class TestMLALatentCacheDecode:
     prompt_len = 100
 
     @pytest.fixture(scope="class", autouse=True)
-    def flash_mla_probe(self):
+    def flash_mla_probe_and_groups(self):
         """Start the FlashMLA probe with the class, so it runs while the first tests compile
-        FlashAttention 4's kernels rather than after them."""
+        FlashAttention 4's kernels rather than after them, and set up model parallelism once:
+        tearing down groups whose NCCL communicators ran costs about 0.35 s each time."""
         probe = _flash_mla_decode_probe()
+        Utils.initialize_model_parallel(1, 1)
         yield
+        Utils.destroy_model_parallel()
         if probe is not None:
             probe.wait(timeout=600)
 
     @pytest.fixture(autouse=True)
-    def setup_and_teardown(self):
-        Utils.initialize_model_parallel(1, 1)
+    def seed(self):
         model_parallel_cuda_manual_seed(123)
-        yield
-        Utils.destroy_model_parallel()
 
     @staticmethod
     def _attention(**overrides):

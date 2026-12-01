@@ -160,27 +160,27 @@ def _token_major_activations(num_rows: int, contiguous: bool = True) -> torch.Te
 CONTIGUITY = pytest.mark.parametrize("contiguous", [True, False], ids=["kernel", "fallback"])
 
 
+@pytest.mark.single_rank
 def test_dynamic_context_rejects_context_parallelism_before_allocating_cache():
-    """A real CP=2 group must be rejected instead of building a CP-unaware KV cache."""
-    if Utils.world_size < 2:
-        pytest.skip("context parallelism needs at least two ranks")
-    Utils.initialize_model_parallel(context_parallel_size=2)
-    try:
-        model_config = TransformerConfig(
-            params_dtype=torch.bfloat16,
-            num_layers=1,
-            hidden_size=32,
-            kv_channels=8,
-            num_attention_heads=4,
-            context_parallel_size=2,
-        )
+    """A model configured for CP=2 is rejected instead of building a CP-unaware KV cache.
 
-        allocated = torch.cuda.memory_allocated()
-        with pytest.raises(ValueError, match="does not support context parallelism"):
-            DynamicInferenceContext(model_config, InferenceConfig(buffer_size_gb=0.01))
-        assert torch.cuda.memory_allocated() == allocated
-    finally:
-        Utils.destroy_model_parallel()
+    Without an inference pg_collection the context reads the CP size from the model config, so
+    the check needs no CP process group: building one cost a whole model-parallel setup and
+    teardown at full width.
+    """
+    model_config = TransformerConfig(
+        params_dtype=torch.bfloat16,
+        num_layers=1,
+        hidden_size=32,
+        kv_channels=8,
+        num_attention_heads=4,
+        context_parallel_size=2,
+    )
+
+    allocated = torch.cuda.memory_allocated()
+    with pytest.raises(ValueError, match="does not support context parallelism"):
+        DynamicInferenceContext(model_config, InferenceConfig(buffer_size_gb=0.01))
+    assert torch.cuda.memory_allocated() == allocated
 
 
 def test_zero_padding_rows_module_supports_missing_triton(monkeypatch):
