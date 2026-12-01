@@ -1,14 +1,14 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-import importlib.metadata
-import importlib.util
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
+from packaging.version import Version
 
 import megatron.core.ssm.gated_delta_net.gdn as gdn_module
+import megatron.core.ssm.gdn_kernel_backend as gdn_backend_module
 from megatron.core import parallel_state
 from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
     get_experimental_attention_variant_module_spec,
@@ -171,16 +171,8 @@ class _FakeTEGatedDeltaNetAttention:
 
 def _cudnn_frontend_version(monkeypatch, version):
     """Make the build-time check see a given nvidia-cudnn-frontend version (None: not installed)."""
-    real_version = importlib.metadata.version
-
-    def fake_version(name):
-        if name != "nvidia-cudnn-frontend":
-            return real_version(name)
-        if version is None:
-            raise importlib.metadata.PackageNotFoundError(name)
-        return version
-
-    monkeypatch.setattr(importlib.metadata, "version", fake_version)
+    parsed = None if version is None else Version(version)
+    monkeypatch.setattr(gdn_backend_module, "installed_cudnn_frontend_version", lambda: parsed)
 
 
 def test_gdn_accepts_te_backend_in_deterministic_mode(monkeypatch):
@@ -1287,7 +1279,10 @@ def test_te_gdn_deterministic_mode_replays_bit_exact():
     from tests.unit_tests.determinism.kernels.harness import (
         assert_module_replays_bit_exact,
         deterministic_algorithms,
+        skip_unless_deterministic_te_gdn,
     )
+
+    skip_unless_deterministic_te_gdn()
 
     Utils.initialize_model_parallel(
         tensor_model_parallel_size=1, pipeline_model_parallel_size=1, context_parallel_size=1

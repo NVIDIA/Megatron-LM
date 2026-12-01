@@ -1141,7 +1141,12 @@ def test_te_gated_delta_net_replays_fwd_bwd(packed):
 
     if not HAVE_TE_GDN:
         pytest.skip("Transformer Engine GatedDeltaNetAttention is unavailable")
-    from tests.unit_tests.determinism.kernels.harness import deterministic_algorithms
+    from tests.unit_tests.determinism.kernels.harness import (
+        deterministic_algorithms,
+        skip_unless_deterministic_te_gdn,
+    )
+
+    skip_unless_deterministic_te_gdn()
 
     H, K, V = 16, 128, 128
     if packed:

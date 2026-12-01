@@ -12,7 +12,9 @@ newer one is installed; the install is checked at build time only, because confi
 constructed on hosts without the package.
 """
 
+import functools
 import importlib.metadata
+from typing import Optional
 
 from packaging.version import Version
 
@@ -23,14 +25,23 @@ MIN_CUDNN_FRONTEND_VERSION = Version("1.33.0")
 """First nvidia-cudnn-frontend release with deterministic GDN autotune."""
 
 
-def check_deterministic_gdn_backend(config, *, check_device: bool = False) -> None:
+@functools.lru_cache(maxsize=None)
+def installed_cudnn_frontend_version() -> Optional[Version]:
+    """Return the installed nvidia-cudnn-frontend version, or None. Cached: one lookup per process."""
+    try:
+        return Version(importlib.metadata.version("nvidia-cudnn-frontend"))
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def check_deterministic_gdn_backend(config, *, check_installed: bool = False) -> None:
     """Raise when ``config`` pairs ``deterministic_mode`` with a GDN kernel that may not replay.
 
     Args:
         config: A ``TransformerConfig`` (or a stand-in with ``deterministic_mode`` and
             ``gdn_kernel_backend``).
-        check_device: Also require the installed nvidia-cudnn-frontend to be new enough. Set at
-            module build time, where the runtime environment is at hand.
+        check_installed: Also require the installed nvidia-cudnn-frontend to be new enough. Set
+            at module build time, where the runtime environment is at hand.
     """
     if not config.deterministic_mode:
         return
@@ -41,18 +52,14 @@ def check_deterministic_gdn_backend(config, *, check_device: bool = False) -> No
             f"deterministic_mode=True requires gdn_kernel_backend in {{{accepted}}} for "
             f"Gated DeltaNet; got {backend!r}, whose kernel is not deterministic."
         )
-    if backend != "transformer_engine" or not check_device:
+    if backend != "transformer_engine" or not check_installed:
         return
 
-    try:
-        installed = Version(importlib.metadata.version("nvidia-cudnn-frontend"))
-    except importlib.metadata.PackageNotFoundError:
-        installed = None
+    installed = installed_cudnn_frontend_version()
     if installed is None or installed < MIN_CUDNN_FRONTEND_VERSION:
         found = "not installed" if installed is None else f"{installed} is installed"
         raise ValueError(
             "deterministic_mode=True with gdn_kernel_backend='transformer_engine' requires "
             f"nvidia-cudnn-frontend {MIN_CUDNN_FRONTEND_VERSION} or newer, whose GDN autotune is "
-            f"deterministic; {found}. Upgrade it, or use "
-            "gdn_kernel_backend='torch'."
+            f"deterministic; {found}. Upgrade it, or use gdn_kernel_backend='torch'."
         )
