@@ -4,6 +4,7 @@
 
 import copy
 from collections import Counter
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +37,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.pipeline_parallel.combined_1f1b import combined_forward_backward_step
+from megatron.core.pipeline_parallel.schedules import forward_backward_no_pipelining
 from megatron.core.pipeline_parallel.utils import set_streams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -90,15 +92,13 @@ def test_rejects_tied_weights_before_sharding(overlap, mtp_num_layers, error):
 @pytest.mark.parametrize("delay_wgrad", [False, True], ids=["wgrad", "delayed_wgrad"])
 @pytest.mark.parametrize("mtp_num_layers", [1, 2], ids=["mtp1", "mtp2"])
 def test_ep_overlap_mtp(distributed_setup, monkeypatch, delay_wgrad, mtp_num_layers):
-    """Complete each FSDP unit once per backward, including repeated MTP head uses."""
+    """Complete each FSDP unit once and preserve all MTP embedding and head gradients."""
     setup = distributed_setup
     if setup.world_size < 2 or setup.world_size % 2:
         pytest.skip("EP=2 requires an even world size of at least two.")
     Utils.initialize_model_parallel(1, 1, expert_model_parallel_size=2)
     try:
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-        torch.manual_seed(123)
-        model_parallel_cuda_manual_seed(123)
         config = TransformerConfig(
             num_layers=2,
             hidden_size=64,
@@ -123,26 +123,38 @@ def test_ep_overlap_mtp(distributed_setup, monkeypatch, delay_wgrad, mtp_num_lay
             hidden_dropout=0.0,
             attention_backend=AttnBackend.unfused,
         )
-        decoder_spec = get_gpt_decoder_block_spec(config, use_transformer_engine=True)
-        model = GPTModel(
-            config=config,
-            transformer_layer_spec=decoder_spec,
-            mtp_block_spec=get_gpt_mtp_block_spec(config, decoder_spec.layer_specs[-1], True),
-            vocab_size=128,
-            max_sequence_length=16,
-            share_embeddings_and_output_weights=False,
-            position_embedding_type="rope",
-            pg_collection=pg_collection,
-        ).cuda()
-        wrapped = FullyShardedDataParallel(
-            config=config,
-            ddp_config=DistributedDataParallelConfig(
-                use_megatron_fsdp=True,
-                megatron_fsdp_version=2,
-                data_parallel_sharding_strategy="optim_grads_params",
-            ),
-            module=Float16Module(config, model),
-            pg_collection=pg_collection,
+        def build_model(model_config):
+            torch.manual_seed(123)
+            model_parallel_cuda_manual_seed(123, force_reset_rng=True)
+            decoder_spec = get_gpt_decoder_block_spec(model_config, use_transformer_engine=True)
+            model = GPTModel(
+                config=model_config,
+                transformer_layer_spec=decoder_spec,
+                mtp_block_spec=get_gpt_mtp_block_spec(
+                    model_config, decoder_spec.layer_specs[-1], True
+                ),
+                vocab_size=128,
+                max_sequence_length=16,
+                share_embeddings_and_output_weights=False,
+                position_embedding_type="rope",
+                pg_collection=pg_collection,
+            ).cuda()
+            wrapped = FullyShardedDataParallel(
+                config=model_config,
+                ddp_config=DistributedDataParallelConfig(
+                    use_megatron_fsdp=True,
+                    megatron_fsdp_version=2,
+                    data_parallel_sharding_strategy="optim_grads_params",
+                ),
+                module=Float16Module(model_config, model),
+                pg_collection=pg_collection,
+            )
+            model_config.no_sync_func = wrapped.no_sync
+            return model, wrapped
+
+        model, wrapped = build_model(config)
+        reference, reference_wrapped = build_model(
+            replace(config, overlap_moe_expert_parallel_comm=False, delay_wgrad_compute=False)
         )
         units = [module for module in wrapped.modules() if isinstance(module, FsdpModule)]
         expected_completions = dict.fromkeys(units, 1)
@@ -160,23 +172,33 @@ def test_ep_overlap_mtp(distributed_setup, monkeypatch, delay_wgrad, mtp_num_lay
         )
         set_streams()
 
-        def forward_step(_iterator, inner_model, return_schedule_plan):
-            assert return_schedule_plan
-            assert inner_model is model
-            plan = inner_model.build_schedule_plan(
-                input_ids=torch.randint(0, 128, (1, 16), device=setup.device),
-                labels=torch.randint(0, 128, (1, 16), device=setup.device),
-                position_ids=torch.arange(16, device=setup.device).unsqueeze(0),
-                attention_mask=None,
+        torch.manual_seed(456 + setup.rank)
+        microbatches = [
+            {
+                "input_ids": torch.randint(0, 128, (1, 16), device=setup.device),
+                "labels": torch.randint(0, 128, (1, 16), device=setup.device),
+                "position_ids": torch.arange(16, device=setup.device).unsqueeze(0),
+                "attention_mask": None,
+            }
+            for _ in range(3)
+        ]
+        overlap_batches = iter(microbatches)
+
+        def forward_step(data_iterator, inner_model, return_schedule_plan=False):
+            batch = next(data_iterator)
+            output = (
+                inner_model.build_schedule_plan(**batch)
+                if return_schedule_plan
+                else inner_model(**batch)
             )
-            return plan, lambda output: (output.mean(), {})
+            return output, lambda output: (output.float().mean(), {})
 
         def run_step(forward, previous_loss):
             loss, _, _ = combined_forward_backward_step(
                 forward_step_func=forward_step,
-                data_iterator=None,
+                data_iterator=overlap_batches,
                 f_model=wrapped if forward else None,
-                num_microbatches=3,
+                num_microbatches=len(microbatches),
                 input_tensor=None,
                 forward_data_store=[],
                 b_model=wrapped if previous_loss is not None else None,
@@ -188,7 +210,7 @@ def test_ep_overlap_mtp(distributed_setup, monkeypatch, delay_wgrad, mtp_num_lay
             return loss
 
         previous_loss = None
-        for microbatch in range(3):
+        for microbatch in range(len(microbatches)):
             completions.clear()
             with wrapped.no_sync():
                 previous_loss = run_step(True, previous_loss)
@@ -203,6 +225,28 @@ def test_ep_overlap_mtp(distributed_setup, monkeypatch, delay_wgrad, mtp_num_lay
         run_step(False, previous_loss)
         wrapped.finish_grad_sync()
         assert completions == expected_completions
+
+        forward_backward_no_pipelining(
+            forward_step_func=forward_step,
+            data_iterator=iter(microbatches),
+            model=reference_wrapped,
+            num_microbatches=len(microbatches),
+            seq_length=16,
+            micro_batch_size=1,
+            pg_collection=pg_collection,
+        )
+        reference_wrapped.finish_grad_sync()
+        for name in ("embedding.word_embeddings.weight", "output_layer.weight"):
+            actual = model.get_parameter(name).grad
+            expected = reference.get_parameter(name).grad
+            assert actual is not None and expected is not None, name
+            torch.testing.assert_close(
+                actual.to_local(),
+                expected.to_local(),
+                rtol=2e-2,
+                atol=1e-4,
+                msg=lambda message: f"{name}: {message}",
+            )
     finally:
         destroy_model_parallel()
 
