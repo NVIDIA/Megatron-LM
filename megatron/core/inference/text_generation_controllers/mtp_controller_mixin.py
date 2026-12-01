@@ -15,6 +15,7 @@ the model -- including the chunked-prefill boundary carry, which lives on the co
 `MTPMetadata` so that it is invalidated alongside every other piece of MTP state.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import List, Optional
@@ -30,7 +31,10 @@ from megatron.core.tensor_parallel.mappings import (
     scatter_to_sequence_parallel_region,
 )
 from megatron.core.transformer.enums import InferenceCudaGraphScope
-from megatron.core.transformer.moe.token_dispatcher_inference import NVLSAllGatherVDispatcher
+from megatron.core.transformer.moe.token_dispatcher_inference import (
+    InferenceAllGatherDispatcherBase,
+    NVLSAllGatherVDispatcher,
+)
 from megatron.core.utils import (
     get_pg_size,
     nvtx_range_pop,
@@ -72,6 +76,25 @@ def build_mtp_commit_row_indices(max_requests: int, num_speculative_tokens: int,
     requests = torch.arange(max_requests, dtype=torch.int64, device=device)
     slots = torch.arange(num_speculative_tokens, dtype=torch.int64, device=device)
     return (requests[:, None] * (num_speculative_tokens + 1) + slots[None, :]).reshape(-1)
+
+
+def moe_runs_before_attention(module: torch.nn.Module) -> bool:
+    """Whether an MoE layer inside `module` runs before one of its attention layers.
+
+    Submodules are registered in execution order (a hybrid stack's layers follow its pattern, and
+    a transformer layer builds its attention before its MLP), so a pre-order walk visits them in
+    the order they run.
+    """
+    from megatron.core.transformer.attention import Attention
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+
+    seen_moe = False
+    for submodule in module.modules():
+        if isinstance(submodule, MoELayer):
+            seen_moe = True
+        elif seen_moe and isinstance(submodule, Attention):
+            return True
+    return False
 
 
 class MTPControllerMixin:
@@ -186,7 +209,78 @@ class MTPControllerMixin:
             self._mtp_resolved_padded_count is not None
             and self._mtp_commit_graph_supported()
             and context.padded_batch_dimensions.prefill_req_count == 0
+            and not self._mtp_commit_capacity_limited()
         )
+
+    def _mtp_commit_capacity_limited(self) -> bool:
+        """Whether a token-dropping MoE runs before an MTP attention layer this step.
+
+        The fixed-shape commit pass also feeds each request's unused slots (rejected drafts)
+        through the MTP block. Under a capacity limit those rows compete for expert capacity and
+        can drop accepted rows that the packed pass would keep, which changes the KV of any later
+        attention. Such models take the packed pass. The inference-optimized router never drops,
+        and a capacity factor of at least num_experts / topk (the CUDA-graph decode padding)
+        admits every token.
+        """
+        config = self.model_config
+        capacity_factor = getattr(config, "moe_expert_capacity_factor", None)
+        if (
+            capacity_factor is None
+            or not config.num_moe_experts
+            or config.transformer_impl == "inference_optimized"
+        ):
+            return False
+        if capacity_factor >= config.num_moe_experts / config.moe_router_topk:
+            return False
+        if getattr(self, "_mtp_moe_before_attention", None) is None:
+            self._mtp_moe_before_attention = moe_runs_before_attention(self._language_model.mtp)
+        return self._mtp_moe_before_attention
+
+    @contextmanager
+    def _mtp_commit_moe_metadata(self, context, unwrapped_model, hidden_states: Tensor):
+        """Give a commit-pass forward its own NVLS step metadata, restoring the main forward's.
+
+        Only the model's first MoE layer refreshes the NVLS offsets and per-rank row limit, so
+        when that layer is in the base model the MTP forwards reuse the main forward's values.
+        The draft loop fits within them, but a commit pass can hold more rows per rank than the
+        main forward (the fixed-shape pass gives every request `num_speculative_tokens` rows), and
+        the all-gather-v would then overlap ranks' rows and skip rows past the limit. The refresh
+        is a collective over the tp_ep group; every rank runs exactly one commit-pass forward per
+        step (graphed, eager, or a dummy), and each of them goes through here.
+        """
+        dispatcher = self._mtp_nvls_metadata_dispatcher(context, unwrapped_model)
+        if dispatcher is None:
+            yield
+            return
+        main_metadata = NVLSAllGatherVDispatcher._step_metadata.clone()
+        main_estimate = InferenceAllGatherDispatcherBase._host_valid_tokens_estimate
+        dispatcher.update_metadata(hidden_states.numel() // hidden_states.shape[-1])
+        try:
+            yield
+        finally:
+            # The draft loop runs on the main forward's metadata, as before.
+            NVLSAllGatherVDispatcher._step_metadata.copy_(main_metadata)
+            InferenceAllGatherDispatcherBase._host_valid_tokens_estimate = main_estimate
+
+    def _mtp_nvls_metadata_dispatcher(self, context, unwrapped_model):
+        """The MTP block's NVLS dispatcher, if MTP forwards need their metadata refreshed.
+
+        None without NVLS, without MoE in the MTP block, when the dispatch spans a single rank
+        (there is no all-gather-v), or when the MTP block's MoE refreshes the metadata itself.
+        """
+        if not context._nvls_dispatcher:
+            return None
+        if not hasattr(self, "_mtp_nvls_dispatcher"):
+            self._mtp_nvls_dispatcher = None
+            for submodule in unwrapped_model.mtp.modules():
+                dispatcher = getattr(submodule, "_inference_token_dispatcher", None)
+                if isinstance(dispatcher, NVLSAllGatherVDispatcher):
+                    if dispatcher.tp_size * dispatcher.ep_size > 1 and not (
+                        dispatcher._runs_metadata_sync
+                    ):
+                        self._mtp_nvls_dispatcher = dispatcher
+                    break
+        return self._mtp_nvls_dispatcher
 
     def _mtp_commit_row_indices(self, padded_count: int) -> Tensor:
         """[padded_count * num_speculative_tokens] main-forward rows feeding the graphed commit.
@@ -265,20 +359,23 @@ class MTPControllerMixin:
             base_positions=base_position,
             block_table_src=context.request_to_kv_block_ids[active_slice],
         )
-        if context._nvls_dispatcher:
-            NVLSAllGatherVDispatcher.modify_real_token_count_for_mtp(real_rows)
+        # Point the real token count at the commit's rows whatever the dispatcher: besides the
+        # NVLS routing mask, it bounds the padding rows zeroed ahead of FP8/FP4 GEMMs, which
+        # would otherwise carry stale attention output into the projection's amax.
+        context.gpu_view.real_token_count.fill_(real_rows)
 
         token_ids = tokens.view(1, -1)
-        unwrapped_model.compute_mtp_single_step(
-            hidden_states=hidden,
-            next_token_ids=token_ids,
-            # Positions are unused for attention (no RoPE); the write positions come from the
-            # metadata.
-            position_ids=torch.zeros_like(token_ids),
-            eager=True,
-            mtp_inference_context=context,
-            compute_logits=False,
-        )
+        with self._mtp_commit_moe_metadata(context, unwrapped_model, hidden):
+            unwrapped_model.compute_mtp_single_step(
+                hidden_states=hidden,
+                next_token_ids=token_ids,
+                # Positions are unused for attention (no RoPE); the write positions come from the
+                # metadata.
+                position_ids=torch.zeros_like(token_ids),
+                eager=True,
+                mtp_inference_context=context,
+                compute_logits=False,
+            )
         context.mtp_metadata.end_forward()
 
     def _mtp_commit_pass(
@@ -568,13 +665,14 @@ class MTPControllerMixin:
             position_ids = F.pad(position_ids, (0, padded_total - total))
 
         # Run the MTP attention to populate K/V only (output hidden discarded).
-        unwrapped_model.mtp.layers[0].forward_single_position(
-            hidden_states=packed_hidden,
-            next_token_ids=token_ids,
-            position_ids=position_ids,
-            embedding=unwrapped_model.embedding,
-            inference_context=context,
-        )
+        with self._mtp_commit_moe_metadata(context, unwrapped_model, packed_hidden):
+            unwrapped_model.mtp.layers[0].forward_single_position(
+                hidden_states=packed_hidden,
+                next_token_ids=token_ids,
+                position_ids=position_ids,
+                embedding=unwrapped_model.embedding,
+                inference_context=context,
+            )
         context.mtp_metadata.end_forward()
 
     def _mtp_dummy_prefill_forward(self, context, unwrapped_model) -> None:
@@ -600,13 +698,14 @@ class MTPControllerMixin:
         dummy_positions = torch.zeros((1, n), device=device, dtype=torch.long)
         context.mtp_metadata.begin_decode_for_capture(n, graphed=False)
         context._mtp_setup_decode_step()
-        unwrapped_model.mtp.layers[0].forward_single_position(
-            hidden_states=dummy_hidden,
-            next_token_ids=dummy_tokens,
-            position_ids=dummy_positions,
-            embedding=unwrapped_model.embedding,
-            inference_context=context,
-        )
+        with self._mtp_commit_moe_metadata(context, unwrapped_model, dummy_hidden):
+            unwrapped_model.mtp.layers[0].forward_single_position(
+                hidden_states=dummy_hidden,
+                next_token_ids=dummy_tokens,
+                position_ids=dummy_positions,
+                embedding=unwrapped_model.embedding,
+                inference_context=context,
+            )
         context.mtp_metadata.end_forward()
 
     def _compute_serial_mtp_and_sample(
@@ -892,14 +991,15 @@ class MTPControllerMixin:
             )
         dummy_tokens = torch.zeros((1, num_rows), device=dummy_hidden.device, dtype=torch.long)
         context._mtp_setup_commit_graphed(padded_count, padded_count)
-        unwrapped_model.compute_mtp_single_step(
-            hidden_states=dummy_hidden,
-            next_token_ids=dummy_tokens,
-            position_ids=torch.zeros_like(dummy_tokens),
-            eager=True,
-            mtp_inference_context=context,
-            compute_logits=False,
-        )
+        with self._mtp_commit_moe_metadata(context, unwrapped_model, dummy_hidden):
+            unwrapped_model.compute_mtp_single_step(
+                hidden_states=dummy_hidden,
+                next_token_ids=dummy_tokens,
+                position_ids=torch.zeros_like(dummy_tokens),
+                eager=True,
+                mtp_inference_context=context,
+                compute_logits=False,
+            )
         context.mtp_metadata.end_forward()
 
     def _run_dummy_serial_mtp_forward(self) -> None:
