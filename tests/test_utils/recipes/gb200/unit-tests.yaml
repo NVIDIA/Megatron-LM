@@ -111,6 +111,15 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # The MFSDP v2 fixtures clear the suite's NCCL defaults, which NCCL reads once per process,
+  # so their marked tests run in their own process, outside the catch-all bucket.
+  - test_case: [tests/unit_tests/distributed/mfsdp_v2/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   - test_case: [tests/unit_tests/**/*.py]
     products:
       - environment: [dev]
