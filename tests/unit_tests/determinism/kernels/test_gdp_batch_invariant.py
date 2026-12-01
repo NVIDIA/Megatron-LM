@@ -352,6 +352,33 @@ def test_packed_convolution_input_offsets_beyond_int32():
     exact(output[-width:], expected)
 
 
+def test_packed_convolution_more_than_65535_token_tiles():
+    """Token tiles run on grid X; 524,288 eight-token tiles exceed grid Y's limit."""
+    from megatron.core.ssm.ops.common.causal_conv1d_varlen import causal_conv1d_varlen_fn
+
+    tokens, channels, width = 524288, 16, 4
+    x = torch.randn(tokens, channels, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(channels, width, device="cuda", dtype=torch.bfloat16)
+    tail = 1000
+    cu = torch.tensor([0, tokens - tail, tokens], device="cuda", dtype=torch.int32)
+    output = causal_conv1d_varlen_fn(x, weight, None, cu)
+    # Each row depends only on its own sequence, so short launches are exact references.
+    head = torch.tensor([0, tail], device="cuda", dtype=torch.int32)
+    exact(output[:tail], causal_conv1d_varlen_fn(x[:tail].contiguous(), weight, None, head))
+    exact(output[-tail:], causal_conv1d_varlen_fn(x[-tail:].contiguous(), weight, None, head))
+    xf, wf = x.float(), weight.float()
+    acc = torch.zeros_like(xf)
+    for j in range(width):
+        shift = width - 1 - j
+        acc[shift:] += xf[: tokens - shift] * wf[:, j]
+    starts = torch.zeros(tokens, dtype=torch.bool, device="cuda")
+    starts[tokens - tail : tokens - tail + width - 1] = True
+    mask = ~starts
+    torch.testing.assert_close(
+        output[mask].float(), torch.nn.functional.silu(acc)[mask], atol=2e-2, rtol=2e-2
+    )
+
+
 def test_convolution_rejects_wrapping_offsets():
     """The pinned convolution kernel addresses elements with 32-bit unsigned offsets."""
     channels = 32768
