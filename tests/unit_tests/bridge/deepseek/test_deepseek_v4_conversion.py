@@ -30,6 +30,7 @@ from transformers import DeepseekV4Config, DeepseekV4ForCausalLM
 from megatron.bridge.models import AutoBridge
 from megatron.bridge.models.conversion import quantization_utils
 from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
+from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
@@ -346,6 +347,51 @@ class TestDeepSeekV4CheckpointCoverage:
                 assert tensor is quantized[name], name
 
 
+@pytest.mark.parametrize("distributed_save", [False, True], ids=["rank0-save", "distributed-save"])
+def test_trained_router_bias_loads_in_transformers_from_a_single_file_export(
+    tmp_path, monkeypatch, distributed_save
+):
+    """Transformers loads model.safetensors whenever it exists, so the export must not keep one."""
+    # The writer saves from rank 0 only; run it as one process under a distributed launch too.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    config = _toy_hf_config()
+    state = _released_state(config)
+    source_state = {
+        name: tensor for name, tensor in state.items() if not name.endswith(".ffn.gate.bias")
+    }
+    source = tmp_path / "source"
+    config.save_pretrained(source)
+    save_file(source_state, source / "model.safetensors")
+    # A different bias per router, in multiples of 1/8 that every export dtype stores exactly.
+    biases = sorted(name for name in state if name.endswith(".ffn.gate.bias"))
+    trained = {
+        name: (torch.arange(config.n_routed_experts, dtype=torch.float32) - 2 - index) / 8
+        for index, name in enumerate(biases)
+    }
+    export = tmp_path / "export"
+
+    SafeTensorsStateSource(source).save_generator(
+        iter({**source_state, **trained}.items()),
+        export,
+        distributed_save=distributed_save,
+        extra_key_suffixes=DeepSeekV4Bridge.HF_EXPORT_EXTRA_KEY_SUFFIXES,
+    )
+    config.save_pretrained(export)
+    model, info = DeepseekV4ForCausalLM.from_pretrained(export, output_loading_info=True)
+
+    assert [key for key in info["missing_keys"] if "e_score_correction_bias" in key] == []
+    scores = torch.rand(64, config.n_routed_experts, generator=torch.Generator().manual_seed(0))
+    for layer in (2, 3):
+        bias = trained[f"layers.{layer}.ffn.gate.bias"]
+        loaded = model.model.layers[layer].mlp.gate.e_score_correction_bias.float()
+        assert torch.equal(loaded, bias), layer
+        selected = torch.topk(scores + bias, config.num_experts_per_tok).indices
+        assert torch.equal(
+            torch.topk(scores + loaded, config.num_experts_per_tok).indices, selected
+        ), layer
+    assert not (export / "model.safetensors").exists()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
 class TestDeepSeekV4WeightRoundTrip:
     """HF -> Megatron -> HF weight round trips through Megatron-LM's Hybrid builder.
@@ -439,7 +485,22 @@ class TestDeepSeekV4WeightRoundTrip:
                 for key, filename in weight_map.items()
                 if key.endswith(".ffn.gate.bias")
             }
+            # Transformers loads model.safetensors whenever it exists and then ignores the index.
+            exported_files = sorted(path.name for path in export.glob("*.safetensors"))
+            if torch.distributed.get_rank() == 0:
+                _toy_hf_config().save_pretrained(export)
+            torch.distributed.barrier()
+            hf_model = DeepseekV4ForCausalLM.from_pretrained(export)
+            loaded = {
+                f"layers.{layer}.ffn.gate.bias": hf_model.model.layers[
+                    layer
+                ].mlp.gate.e_score_correction_bias.float()
+                for layer in (2, 3)
+            }
 
+        for key, bias in loaded.items():
+            assert torch.equal(bias, trained[key]), key
+        assert "model.safetensors" not in exported_files
         # Layers 2 and 3 and the MTP layer route by learned scores; the hash layers have no bias.
         assert set(trained) == {
             "layers.2.ffn.gate.bias",

@@ -35,6 +35,37 @@ logger = logging.getLogger(__name__)
 # Output shard for tensors that ``save_generator`` accepts through ``extra_key_suffixes``: the source
 # checkpoint has no shard for them.
 EXTRA_KEYS_SHARD_FILENAME = "model-extra-keys.safetensors"
+# Transformers loads ``model.safetensors`` whenever it exists and then ignores the index, so when extra
+# tensors join a single-file checkpoint, both output shards get standard sharded names instead.
+_SINGLE_FILE_WITH_EXTRA_KEYS = (
+    "model-00001-of-00002.safetensors",
+    "model-00002-of-00002.safetensors",
+)
+
+
+def _extra_keys_shards(source_filenames: Iterable[str]) -> tuple[str, dict[str, str]]:
+    """Name the shard for extra tensors and the output shards that must be renamed beside it.
+
+    Args:
+        source_filenames: The source checkpoint's shard names.
+
+    Returns:
+        The extra tensors' shard name, and a map from source shard names to the names their output
+        shards take when extra tensors are saved.
+
+    Raises:
+        ValueError: If one of those names is already a source shard.
+    """
+    names = set(source_filenames)
+    if "model.safetensors" in names:
+        main, extra = _SINGLE_FILE_WITH_EXTRA_KEYS
+        renames = {"model.safetensors": main}
+    else:
+        extra, renames = EXTRA_KEYS_SHARD_FILENAME, {}
+    taken = names & {extra, *renames.values()}
+    if taken:
+        raise ValueError(f"The source checkpoint already has a shard named {min(taken)!r}.")
+    return extra, renames
 
 
 def _validate_safetensors_shard_filename(
@@ -928,7 +959,10 @@ class SafeTensorsStateSource(StateSource):
             extra_key_suffixes: Suffixes of tensor names the generator may yield although the
                 source checkpoint has no such key, such as a buffer that import synthesizes and
                 training updates. Those tensors are written to ``EXTRA_KEYS_SHARD_FILENAME``,
-                which the new index lists; a single-file source then gains an index. Other names
+                which the new index lists. Transformers loads ``model.safetensors`` whenever it
+                exists and then ignores the index, so when the source is that single file, the
+                output shards are named ``model-00001-of-00002.safetensors`` and
+                ``model-00002-of-00002.safetensors`` (the extra tensors) instead. Other names
                 missing from the source are still rejected (strict) or skipped.
 
         Returns:
@@ -981,10 +1015,9 @@ class SafeTensorsStateSource(StateSource):
         for key, filename in key_to_filename_map.items():
             filename_to_keys_map[filename].add(key)
         extra_suffixes = tuple(extra_key_suffixes or ())
-        if extra_suffixes and EXTRA_KEYS_SHARD_FILENAME in filename_to_keys_map:
-            raise ValueError(
-                f"The source checkpoint already has a shard named {EXTRA_KEYS_SHARD_FILENAME!r}."
-            )
+        extra_shard, extra_renames = (
+            _extra_keys_shards(filename_to_keys_map) if extra_suffixes else (None, {})
+        )
 
         files_to_save = dict(filename_to_keys_map)
         remaining_keys_by_file = {filename: set(keys) for filename, keys in files_to_save.items()}
@@ -1124,20 +1157,30 @@ class SafeTensorsStateSource(StateSource):
             )
 
         extra_weight_map: Dict[str, str] = {}
+        output_renames: Dict[str, str] = {}
         if extra_tensors:
+            output_renames = {
+                old: new for old, new in extra_renames.items() if old in saved_filenames
+            }
+            for old, new in output_renames.items():
+                _resolve_output_shard_path(output_path, old).replace(
+                    _resolve_output_shard_path(output_path, new)
+                )
+                saved_filenames.discard(old)
+                saved_filenames.add(new)
             save_file(
                 _contiguous_safetensors(extra_tensors),
-                _resolve_output_shard_path(output_path, EXTRA_KEYS_SHARD_FILENAME),
+                _resolve_output_shard_path(output_path, extra_shard),
             )
-            saved_filenames.add(EXTRA_KEYS_SHARD_FILENAME)
+            saved_filenames.add(extra_shard)
             total_saved_tensor_bytes += sum(
                 tensor.numel() * tensor.element_size() for tensor in extra_tensors.values()
             )
-            extra_weight_map = dict.fromkeys(extra_tensors, EXTRA_KEYS_SHARD_FILENAME)
+            extra_weight_map = dict.fromkeys(extra_tensors, extra_shard)
             logger.info(
                 "Saved %d tensors that the original checkpoint lacks to %s.",
                 len(extra_tensors),
-                EXTRA_KEYS_SHARD_FILENAME,
+                extra_shard,
             )
 
         # Create index file for the saved shards. A single-file source gains one when extra
@@ -1149,7 +1192,10 @@ class SafeTensorsStateSource(StateSource):
                 with open(original_index_file, "r") as f:
                     original_index_data = json.load(f)
 
-            new_weight_map = {key: key_to_filename_map[key] for key in all_saved_keys}
+            new_weight_map = {
+                key: output_renames.get(key_to_filename_map[key], key_to_filename_map[key])
+                for key in all_saved_keys
+            }
             new_weight_map.update(extra_weight_map)
 
             metadata = dict(original_index_data.get("metadata", {}))
@@ -1245,12 +1291,13 @@ class SafeTensorsStateSource(StateSource):
             return saved_filenames
 
         extra_suffixes = tuple(extra_key_suffixes or ())
-        if extra_suffixes and EXTRA_KEYS_SHARD_FILENAME in set(key_to_filename_map.values()):
-            raise ValueError(
-                f"The source checkpoint already has a shard named {EXTRA_KEYS_SHARD_FILENAME!r}."
-            )
-        # The first saver (rank 0, which also writes the index) writes the extra-key shard.
+        extra_shard, extra_renames = (
+            _extra_keys_shards(key_to_filename_map.values()) if extra_suffixes else (None, {})
+        )
+        # The first saver (rank 0, which also writes the index) writes the extra-key shard. Every rank
+        # sees the extra keys in the stream, so each saver renames its own shards when they appear.
         writes_extra_keys = is_saver_rank and saver_index == 0
+        saw_extra_keys = False
         extra_tensors: Dict[str, torch.Tensor] = {}
         extra_weight_map: Dict[str, str] = {}
 
@@ -1313,6 +1360,7 @@ class SafeTensorsStateSource(StateSource):
         for name, tensor in generator:
             if name not in key_to_filename_map:
                 if extra_suffixes and name.endswith(extra_suffixes):
+                    saw_extra_keys = True
                     if writes_extra_keys:
                         extra_tensors[name] = tensor
                     continue
@@ -1384,9 +1432,24 @@ class SafeTensorsStateSource(StateSource):
                     if local_export_error is not None:
                         break
 
+        if saw_extra_keys and local_export_error is None:
+            for old, new in extra_renames.items():
+                if old not in local_saved_filenames:
+                    continue
+                try:
+                    _resolve_output_shard_path(output_path, old).replace(
+                        _resolve_output_shard_path(output_path, new)
+                    )
+                except OSError as error:
+                    local_export_error = (
+                        f"Rank {rank} failed to rename shard '{old}' to '{new}': {error}"
+                    )
+                    break
+                local_saved_filenames.discard(old)
+                local_saved_filenames.add(new)
         if extra_tensors and local_export_error is None:
-            if write_shard(EXTRA_KEYS_SHARD_FILENAME, extra_tensors):
-                extra_weight_map = dict.fromkeys(extra_tensors, EXTRA_KEYS_SHARD_FILENAME)
+            if write_shard(extra_shard, extra_tensors):
+                extra_weight_map = dict.fromkeys(extra_tensors, extra_shard)
             extra_tensors.clear()
 
         if buffered_tensors:
@@ -1501,8 +1564,9 @@ class SafeTensorsStateSource(StateSource):
                         original_index_data = json.load(f)
 
                 # Build weight_map only from actually saved keys, like the non-distributed path
+                output_renames = extra_renames if saw_extra_keys else {}
                 new_weight_map = {
-                    key: key_to_filename_map[key]
+                    key: output_renames.get(key_to_filename_map[key], key_to_filename_map[key])
                     for key in key_to_filename_map
                     if key in all_saved_keys_aggregated
                 }

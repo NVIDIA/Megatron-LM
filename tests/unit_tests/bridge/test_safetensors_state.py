@@ -86,11 +86,40 @@ def test_save_generator_writes_declared_extra_keys_to_their_own_shard(
     )
 
     weight_map, state = _read_output(tmp_path / "out")
-    assert EXTRA_KEYS_SHARD_FILENAME in saved
-    assert "model.safetensors.index.json" in saved
-    assert weight_map[_BIAS] == EXTRA_KEYS_SHARD_FILENAME
+    if sharded:
+        expected_shards = {"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"}
+        extra_shard = EXTRA_KEYS_SHARD_FILENAME
+    else:
+        # Transformers loads model.safetensors whenever it exists and then ignores the index.
+        expected_shards = {"model-00001-of-00002.safetensors"}
+        extra_shard = "model-00002-of-00002.safetensors"
+    assert saved == {*expected_shards, extra_shard, "model.safetensors.index.json"}
+    assert {path.name for path in (tmp_path / "out").glob("*.safetensors")} == {
+        *expected_shards,
+        extra_shard,
+    }
+    assert weight_map[_BIAS] == extra_shard
     assert set(state) == {*weights, _BIAS}
     for key, value in {**weights, _BIAS: bias}.items():
+        torch.testing.assert_close(state[key], value, rtol=0, atol=0)
+
+
+@pytest.mark.usefixtures("single_process")
+@pytest.mark.parametrize("distributed_save", [False, True], ids=["rank0-save", "distributed-save"])
+def test_save_generator_keeps_a_single_file_when_no_extra_key_arrives(tmp_path, distributed_save):
+    weights = _write_source(tmp_path / "source", sharded=False)
+
+    saved = SafeTensorsStateSource(tmp_path / "source").save_generator(
+        iter(weights.items()),
+        tmp_path / "out",
+        distributed_save=distributed_save,
+        extra_key_suffixes=(".ffn.gate.bias",),
+    )
+
+    assert saved == {"model.safetensors"}
+    assert sorted(path.name for path in (tmp_path / "out").iterdir()) == ["model.safetensors"]
+    state = load_file(tmp_path / "out" / "model.safetensors")
+    for key, value in weights.items():
         torch.testing.assert_close(state[key], value, rtol=0, atol=0)
 
 
