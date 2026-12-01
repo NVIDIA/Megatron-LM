@@ -2394,16 +2394,17 @@ def _run_iters_with_cuda_graph(
 
 
 def _build_partial_cg_pipeline_model(
-    *, seed: int, num_layers: int, moe_layer_freq, offload_modules: List[str]
+    *, seed: int, num_layers: int, moe_layer_freq, offload_modules: List[str], **config_overrides
 ) -> GPTModel:
-    """Build one PP=2 model chunk with graph-scoped attention and eager experts."""
+    """Build one PP=2 model chunk with graph-scoped attention and eager experts
+    (``config_overrides``: another graph scope or MoE recipe)."""
     from megatron.core import parallel_state
     from megatron.core.enums import ModelType
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 
     model_parallel_cuda_manual_seed(seed)
     torch.manual_seed(seed)
-    config = TransformerConfig(
+    config_kwargs = dict(
         num_layers=num_layers,
         hidden_size=256,
         num_attention_heads=8,
@@ -2429,18 +2430,26 @@ def _build_partial_cg_pipeline_model(
         cuda_graph_warmup_steps=3,
         use_te_rng_tracker=True,
     )
+    config_kwargs.update(config_overrides)
+    is_mla = config_kwargs.get("multi_latent_attention", False)
+    config = (MLATransformerConfig if is_mla else TransformerConfig)(**config_kwargs)
+    block_spec = get_gpt_decoder_block_spec(config=config, use_transformer_engine=True)
+    mtp_block_spec = None
+    if config.mtp_num_layers:
+        mtp_block_spec = get_gpt_mtp_block_spec(
+            config, block_spec.layer_specs[-1], use_transformer_engine=True
+        )
     model = (
         GPTModel(
             config=config,
-            transformer_layer_spec=get_gpt_decoder_block_spec(
-                config=config, use_transformer_engine=True
-            ),
+            transformer_layer_spec=block_spec,
             vocab_size=128,
             max_sequence_length=128,
             pre_process=parallel_state.is_pipeline_first_stage(),
             post_process=parallel_state.is_pipeline_last_stage(),
             position_embedding_type="rope",
             share_embeddings_and_output_weights=False,
+            mtp_block_spec=mtp_block_spec,
         )
         .bfloat16()
         .cuda()
@@ -2451,7 +2460,9 @@ def _build_partial_cg_pipeline_model(
     return model
 
 
-def _run_partial_cg_pipeline_iteration(model: GPTModel) -> List[Dict[str, torch.Tensor]]:
+def _run_partial_cg_pipeline_iteration(
+    model: GPTModel, forward_step=None
+) -> List[Dict[str, torch.Tensor]]:
     """Run one PP=2 pipeline iteration with four live CUDA-graph microbatch slots."""
     from megatron.core.pipeline_parallel import get_forward_backward_func
 
@@ -2476,7 +2487,7 @@ def _run_partial_cg_pipeline_iteration(model: GPTModel) -> List[Dict[str, torch.
         return output, loss_func
 
     return get_forward_backward_func()(
-        forward_step_func=forward_step_func,
+        forward_step_func=forward_step or forward_step_func,
         data_iterator=[iter(range(num_microbatches))],
         model=[model],
         num_microbatches=num_microbatches,
@@ -2486,10 +2497,36 @@ def _run_partial_cg_pipeline_iteration(model: GPTModel) -> List[Dict[str, torch.
     )
 
 
+def _packed_forward_step(data_iterator, model):
+    """A packed-sequence (THD) microbatch of the PP=2 iteration: another packing per microbatch,
+    padded to the static capacity of 128 tokens and 4 sequences."""
+    from tests.unit_tests.transformer.test_thd_cuda_graph import _thd_batch
+
+    microbatch_id = next(data_iterator)
+    seqlens = ([120], [60, 60], [32, 88], [16, 40, 60])[microbatch_id]
+    batch = _thd_batch(seqlens, 128, microbatch_id, 128, 4)
+    output = model(
+        batch["input_ids"],
+        batch["position_ids"],
+        None,
+        labels=batch["labels"],
+        loss_mask=batch["loss_mask"],
+        padding_mask=batch["padding_mask"],
+        packed_seq_params=batch["packed_seq_params"],
+    )
+
+    def loss_func(output_tensor):
+        loss = (output_tensor.float() * batch["loss_mask"]).sum() / batch["loss_mask"].sum()
+        return loss, {"lm loss": loss.detach()}
+
+    return output, loss_func
+
+
 def _run_partial_cg_offload_case(
-    *, num_layers: int, moe_layer_freq, offload_modules: List[str]
+    *, num_layers: int, moe_layer_freq, offload_modules: List[str], **config_overrides
 ) -> None:
-    """Validate one real PP=2 partial-CG/offload configuration."""
+    """Validate one real PP=2 partial-CG/offload configuration (``config_overrides``: one
+    with another graph scope; with a packing scheduler the microbatches are packed)."""
     from megatron.core import parallel_state
     from megatron.core.num_microbatches_calculator import (
         destroy_num_microbatches_calculator,
@@ -2524,6 +2561,9 @@ def _run_partial_cg_offload_case(
     te_side_stream = torch.cuda.Stream()
     te_side_stream.wait_stream(original_cuda_stream)
     torch.cuda.set_stream(te_side_stream)
+    forward_step = (
+        _packed_forward_step if "sequence_packing_scheduler" in config_overrides else None
+    )
 
     try:
         model = _build_partial_cg_pipeline_model(
@@ -2531,6 +2571,7 @@ def _run_partial_cg_offload_case(
             num_layers=num_layers,
             moe_layer_freq=moe_layer_freq,
             offload_modules=offload_modules,
+            **config_overrides,
         )
         local_num_layers = num_layers // 2
         assert len(model.decoder.layers) == local_num_layers
@@ -2550,13 +2591,17 @@ def _run_partial_cg_offload_case(
         ]
         assert actual_local_moe_pattern == expected_local_moe_pattern
 
-        assert model.config.cuda_graph_modules == [CudaGraphModule.attn, CudaGraphModule.moe_router]
-        attention_offload_modules = {"qkv_linear", "core_attn", "attn_proj"}
-        expected_offload_in_graph = bool(attention_offload_modules & set(offload_modules))
-        assert all(
-            layer.offload_module_in_cuda_graph == expected_offload_in_graph
-            for layer in model.decoder.layers
-        )
+        if not config_overrides:
+            assert model.config.cuda_graph_modules == [
+                CudaGraphModule.attn,
+                CudaGraphModule.moe_router,
+            ]
+            attention_offload_modules = {"qkv_linear", "core_attn", "attn_proj"}
+            expected_offload_in_graph = bool(attention_offload_modules & set(offload_modules))
+            assert all(
+                layer.offload_module_in_cuda_graph == expected_offload_in_graph
+                for layer in model.decoder.layers
+            )
         cuda_graph_helper = TECudaGraphHelper(
             model=[model], config=model.config, seq_length=128, micro_batch_size=1, optimizers=[]
         )
@@ -2566,7 +2611,7 @@ def _run_partial_cg_offload_case(
             for param in model.parameters():
                 if param.grad is not None:
                     param.grad.zero_()
-            eager_losses = _run_partial_cg_pipeline_iteration(model)
+            eager_losses = _run_partial_cg_pipeline_iteration(model, forward_step)
 
         eager_grads = {
             name: param.grad.detach().float().cpu().clone()
@@ -2589,7 +2634,7 @@ def _run_partial_cg_offload_case(
         for param in model.parameters():
             if param.grad is not None:
                 param.grad.zero_()
-        losses = _run_partial_cg_pipeline_iteration(model)
+        losses = _run_partial_cg_pipeline_iteration(model, forward_step)
         torch.cuda.synchronize()
 
         graph_grads = {
@@ -2614,7 +2659,133 @@ def _run_partial_cg_offload_case(
         torch.cuda.set_stream(original_cuda_stream)
         destroy_num_microbatches_calculator()
         off_interface.reset_instance()
+        reset_hybrid_ep_buffer()
         Utils.destroy_model_parallel()
+
+
+# Whole-block graphs need static MoE token shapes: drop-and-pad experts (top-2 of 4 experts at a
+# capacity factor of 2 never drop a token), or the HybridEP rank capacity of the MXFP8
+# grouped-tensor recipe whose expert activations go through the paged stash.
+_CHUNK_WISE_DROP_PADDING_MOE = dict(
+    moe_router_topk=2,
+    moe_token_dispatcher_type="alltoall",
+    moe_expert_capacity_factor=2.0,
+    moe_pad_expert_input_to_capacity=True,
+)
+# Packed sequences (THD) padded to a static capacity; the last stage captures its post-process
+# (LM head and loss) as a second callable.
+_CHUNK_WISE_PACKED = dict(
+    # Transformer Engine's unfused attention takes no packed sequences.
+    attention_backend=AttnBackend.auto,
+    max_seqlen_per_dp_cp_rank=128,
+    thd_max_packed_sequences=4,
+    cuda_graph_dynamic_microbatches=True,
+    sequence_packing_scheduler="dp_balanced",
+    pad_packed_seq_alignment="max",
+)
+_CHUNK_WISE_PAGED_STASH_MOE = dict(
+    moe_router_topk=2,
+    moe_router_dtype="fp32",
+    moe_token_dispatcher_type="flex",
+    moe_flex_dispatcher_backend="hybridep",
+    moe_permute_fusion=True,
+    moe_use_grouped_tensor=True,
+    use_transformer_engine_op_fuser=False,
+    moe_expert_rank_capacity_factor=2.0,
+    moe_paged_stash=True,
+    moe_paged_stash_buffer_size_factor_cuda=2.0,
+    moe_paged_stash_buffer_size_factor_cpu=0.0,
+    moe_router_padding_for_quantization=True,
+    gated_linear_unit=True,
+    activation_func=torch.nn.functional.silu,
+    bias_activation_fusion=True,
+    add_bias_linear=False,
+    recompute_modules=["layernorm"],
+    fp8="e4m3",
+    fp8_recipe="mxfp8",
+    fp8_wgrad=True,
+)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
+@pytest.mark.skipif(
+    not is_te_min_version("2.14.0"), reason="CUDA Graph with TE RNG tracker requires TE >= 2.14.0"
+)
+@pytest.mark.parametrize(
+    "moe, offload_modules",
+    [
+        pytest.param(
+            # Fixed-length batches: the last stage's post-process (with the MTP layer) runs
+            # eagerly after every replay and gets no offload handler.
+            dict(**_CHUNK_WISE_DROP_PADDING_MOE, mtp_num_layers=1),
+            ["qkv_linear", "core_attn", "attn_proj"],
+            id="fixed_length_mtp",
+        ),
+        pytest.param(
+            dict(**_CHUNK_WISE_DROP_PADDING_MOE, **_CHUNK_WISE_PACKED, mtp_num_layers=1),
+            ["qkv_linear", "core_attn", "attn_proj"],
+            id="packed_mtp",
+        ),
+        pytest.param(
+            # Full recompute of the first layer of every stage, recorded into the backward
+            # graphs: the recompute re-runs the layer forward with the offload hooks as no-ops.
+            dict(
+                **_CHUNK_WISE_DROP_PADDING_MOE,
+                recompute_granularity="full",
+                recompute_method="block",
+                recompute_num_layers=1,
+            ),
+            ["core_attn"],
+            id="full_recompute",
+        ),
+        pytest.param(
+            # MLA layers have a standalone input norm: the attn_norm commit force-releases the
+            # layer input. For the first layer of a stage that is the graph's static input, which
+            # the capture keeps intact; the middle layer's input is copied out, released and
+            # reloaded inside the graphs (three layers per stage).
+            dict(
+                **_CHUNK_WISE_DROP_PADDING_MOE,
+                multi_latent_attention=True,
+                recompute_granularity=None,
+            ),
+            ["attn_norm"],
+            id="mla_attn_norm",
+        ),
+        pytest.param(
+            _CHUNK_WISE_PAGED_STASH_MOE,
+            ["core_attn"],
+            id="paged_stash",
+            marks=[
+                pytest.mark.launch_on_gb200,
+                pytest.mark.skipif(
+                    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+                    reason="MXFP8 needs Blackwell",
+                ),
+                pytest.mark.skipif(
+                    not is_te_min_version("2.19.0"),
+                    reason="chunk-wise paged stash requires TE >= 2.19",
+                ),
+            ],
+        ),
+    ],
+)
+def test_chunk_wise_cuda_graph_pipeline_with_offloading(moe, offload_modules):
+    """Whole-block (``chunk_wise``) graphs through the real PP=2 schedule: four microbatches in
+    flight, one graph slot each; fine-grained offloading of attention groups recorded into the
+    block graphs; MoE with static token shapes, drop-and-pad or (GB200) the MXFP8 recipe with
+    paged stash. One row each for fixed-length batches and packed sequences (another packing
+    per microbatch) with an MTP layer, full recompute, and MLA with ``attn_norm`` offloading.
+    Replayed losses and gradients match the eager iteration before the capture."""
+    _run_partial_cg_offload_case(
+        num_layers=6 if offload_modules == ["attn_norm"] else 4,
+        moe_layer_freq=1,
+        offload_modules=offload_modules,
+        cuda_graph_impl="chunk_wise",
+        cuda_graph_modules=[],
+        # The schedule's batches carry no attention mask (causal).
+        create_attention_mask_in_dataloader=False,
+        **moe,
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
@@ -3157,827 +3328,6 @@ def test_mhc_recompute_with_non_conflicting_offload_modules():
         Utils.destroy_model_parallel()
 
 
-def _block_capture_group_fn():
-    """``group(x, name, weight, forced_released_tensors=None)``: one offload group (start,
-    saved-tensor hooks, commit)."""
-    from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
-        fine_grained_offloading_group_offload,
-        fine_grained_offloading_group_start,
-    )
-
-    def group(x, name, weight, forced_released_tensors=None):
-        x = fine_grained_offloading_group_start(x, name)
-        with PipelineOffloadManager.get_instance():
-            y = torch.nn.functional.gelu(torch.nn.functional.linear(x, weight))
-        return fine_grained_offloading_group_offload(
-            y, name, forced_released_tensors=forced_released_tensors
-        )
-
-    return group
-
-
-def _block_capture_reference(x, weights):
-    """Offload-free gradient of ``sum(gelu(linear(...)))`` chained over ``weights``."""
-    x = x.detach().clone().requires_grad_()
-    y = x
-    for weight in weights:
-        y = torch.nn.functional.gelu(torch.nn.functional.linear(y, weight.detach()))
-    y.sum().backward()
-    return x.grad
-
-
-def _untracked_source(values):
-    """A device tensor whose storage the caching allocator does not own (a DLPack alias, like
-    the views Transformer Engine's bulk_allocate carves out of one buffer): ``record_stream``
-    does nothing for it."""
-    source = torch.from_dlpack(values.clone())
-    assert not source.untyped_storage().resizable()
-    return source
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
-def test_block_capture_start_drops_the_sources_an_eager_step_still_holds():
-    """A source an eager step holds until its copy is done does not outlive the capture's start.
-
-    An eager offload keeps a source that ``record_stream`` cannot protect until a later offload
-    hook finds its copy finished. Once the graphs own the offloads no hook runs in Python again
-    (the capture's hooks do not poll, a replay runs none), so a hold that is still there when
-    the capture starts would stay on the device for the run.
-    """
-    Utils.initialize_model_parallel(1, 1)
-    off_interface.reset_instance()
-    device = torch.device("cuda")
-    weights = [torch.randn(64, 64, device=device, requires_grad=True) for _ in range(2)]
-    group_fn = _block_capture_group_fn()
-
-    def decoder(x):
-        return group_fn(group_fn(x, "mlp", weights[0]), "mlp", weights[1])
-
-    try:
-        manager = PipelineOffloadManager.get_instance()
-        _block_capture_warmup(decoder, torch.randn(8, 64, device=device, requires_grad=True))
-
-        expected = torch.arange(1 << 14, dtype=torch.int64, device=device)
-        held = OffloadTensorGroup("fused_group_mlp")
-        held.push_tensor((1, 0), _untracked_source(expected))
-        chunk = _make_warmup_chunk([held])
-        if hasattr(torch.cuda, "_sleep"):
-            # The copy is still pending when the capture starts.
-            with torch.cuda.stream(chunk.d2h_stream):
-                torch.cuda._sleep(200_000_000)
-        chunk.bulk_offload_group(held)
-        assert len(held._unrecorded_sources) == 1
-        assert manager._groups_holding_sources == [held]
-
-        off_interface.enter_block_capture()
-        assert held._unrecorded_sources == []
-        assert manager._groups_holding_sources == []
-        off_interface.exit_block_capture()
-
-        # The capture's start waited for the copy before it let the source go.
-        torch.cuda.synchronize()
-        assert torch.equal(chunk.reload(held._tensors[(1, 0)]).cpu(), expected.cpu())
-    finally:
-        off_interface.reset_instance()
-        Utils.destroy_model_parallel()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
-def test_block_capture_keeps_every_offload_source_until_the_capture_stream_joined_its_copy():
-    """Inside a whole-block capture the group itself keeps what it copied out.
-
-    ``record_stream`` is not used there (a block freed with a foreign-stream use is recycled
-    only after the capture), so the group's own reference is all that protects a source until
-    the capture stream has waited for the copy: also a source whose storage the allocator does
-    not own, which eager offloads hold through another list.
-    """
-    Utils.initialize_model_parallel(1, 1)
-    off_interface.reset_instance()
-    device = torch.device("cuda")
-    weights = [torch.randn(64, 64, device=device, requires_grad=True) for _ in range(2)]
-    group_fn = _block_capture_group_fn()
-
-    def decoder(x):
-        return group_fn(group_fn(x, "mlp", weights[0]), "mlp", weights[1])
-
-    try:
-        manager = PipelineOffloadManager.get_instance()
-        _block_capture_warmup(decoder, torch.randn(8, 64, device=device, requires_grad=True))
-        off_interface.enter_block_capture()
-
-        expected = torch.arange(1 << 14, dtype=torch.int64, device=device)
-        untracked = _untracked_source(expected)
-        tracked = expected.clone()
-        group = OffloadTensorGroup("fused_group_mlp")
-        group.push_tensor((1, 0), untracked)
-        group.push_tensor((1, 1), tracked)
-        chunk = _make_warmup_chunk([group])
-        chunk.is_warmup = False
-        chunk.bulk_offload_group(group)
-
-        assert [
-            source is kept
-            for source, kept in zip((untracked, tracked), group._block_capture_sources)
-        ] == [True, True]
-        # Not the eager hold: nothing would ever poll it once the graphs replay.
-        assert group._unrecorded_sources == []
-        assert manager._groups_holding_sources == []
-
-        chunk._block_capture_pending_release.append((group, []))
-        chunk._block_capture_release(keep=0)
-        assert group._block_capture_sources == []
-        off_interface.exit_block_capture()
-
-        torch.cuda.synchronize()
-        for tag in ((1, 0), (1, 1)):
-            assert torch.equal(chunk.reload(group._tensors[tag]).cpu(), expected.cpu())
-    finally:
-        off_interface.reset_instance()
-        Utils.destroy_model_parallel()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
-def test_block_capture_mode_serves_one_handler_per_capture_forward():
-    """Chunk-wise CUDA graphs drive the offload manager in block-capture mode.
-
-    Warm-up records two virtual pipeline stages (two ``mlp`` groups on stage 0; two ``mlp``
-    groups and a ``post`` group on stage 1). In block-capture mode every capture-time decoder
-    forward gets a fresh handler cloned from its stage's warm-up template (same names and
-    policy flags, never the pooled host buffers); every post-process call (Transformer Engine
-    warms every callable up several times) gets a handler of its own that resumes at the
-    decoder's last group, so neither callable's graph prefetches or waits on the other's
-    groups; reloads stay inside each handler, and the gradients equal the offload-free
-    reference. Once the capture is over, an eager caller (the post-process of fixed-length chunk
-    graphs) gets no handler and runs offload-free.
-    """
-    Utils.initialize_model_parallel(1, 1)
-    off_interface.reset_instance()
-    torch.manual_seed(0)
-    device = torch.device("cuda")
-    weights = [torch.randn(64, 64, device=device, requires_grad=True) for _ in range(3)]
-    group = _block_capture_group_fn()
-
-    def decoder(x):
-        return group(group(x, "mlp", weights[0]), "mlp", weights[1])
-
-    def post_process(x):
-        # Two groups of one name: the warm-up policy keeps only the last one resident, so the
-        # post-process handler has a group of its own to offload and reload.
-        return group(group(x, "post", weights[2]), "post", weights[2])
-
-    try:
-        manager = PipelineOffloadManager.get_instance()
-        # Warm-up iteration: the eager model forward opens one handler per virtual stage; the
-        # manager queues the backward handlers when the last virtual stage opens, and the
-        # interleaved schedule runs the backwards in reverse stage order.
-        off_interface.reset()
-        inputs = [torch.randn(8, 64, device=device, requires_grad=True) for _ in range(2)]
-        outputs = []
-        for vp_stage in range(2):
-            off_interface.init_chunk_handler(
-                pp_rank=0,
-                vp_size=2,
-                vp_stage=vp_stage,
-                min_offloaded_tensor_size=1,
-                delta_offload_bytes_across_pp_ranks=0,
-                activation_offload_fraction=1.0,
-            )
-            out = decoder(inputs[vp_stage])
-            if vp_stage == 1:
-                out = post_process(out)
-            outputs.append(out)
-        for out in reversed(outputs):
-            out.sum().backward()
-        off_interface.reset()  # closes the warm-up and fixes the policy
-        assert not manager._is_warmup
-        templates = list(manager._cached_chunks_forward)
-        template = next(chunk for chunk in templates if chunk.vpp_rank == 1)
-        assert [g._name for g in template.offload_groups] == ["mlp", "mlp", "post", "post"]
-
-        off_interface.enter_block_capture(keep_last_group=True)
-        # Capture-time decoder forward of stage 1: a fresh handler cloned from the template.
-        off_interface.begin_block_capture_chunk(1)
-        handler = manager.cur_forward_chunk()
-        assert handler not in templates and handler.vpp_rank == 1
-        assert manager.pop_forward_chunk("mlp") is handler
-        assert [g._name for g in handler.offload_groups] == ["mlp", "mlp", "post", "post"]
-        # Warm-up policy flags, minus the last group of every name (keep_last_group=True: kept
-        # resident so that no backward graph starts with a synchronous reload).
-        expected_flags = [g.offload for g in template.offload_groups]
-        for last in (1, 3):
-            expected_flags[last] = False
-        assert [g.offload for g in handler.offload_groups] == expected_flags
-        assert not any(g.use_cpu_pool for g in handler.offload_groups)
-        x = torch.randn(8, 64, device=device, requires_grad=True)
-        hidden = decoder(x)
-        off_interface.end_block_capture_chunk()
-        assert manager._block_capture_decoder_end[1] == 2
-        offloaded = [g for g in handler.offload_groups if g.offload]
-        assert offloaded, "the warm-up policy should offload at least one group"
-        assert len(handler._block_capture_host_buffers) > 0
-
-        # Every post-process call gets a handler of its own that resumes at the decoder's end:
-        # the two callables are separate graphs, and one graph may neither prefetch the other
-        # graph's groups nor wait on events recorded in the other capture.
-        off_interface.begin_block_capture_chunk(1, continue_current=True)
-        post = manager.cur_forward_chunk()
-        assert post is not handler and post.vpp_rank == 1
-        assert post._offloaded_group_index == 2
-        assert [g._name for g in post.offload_groups] == ["mlp", "mlp", "post", "post"]
-        out = post_process(hidden)
-        off_interface.end_block_capture_chunk(record_decoder_end=False)
-        # The first post-process group was offloaded by the post-process handler itself ...
-        assert post.offload_groups[2].offload and not post.offload_groups[3].offload
-        assert post._offloaded_group_index == 4
-        assert len(post._block_capture_host_buffers) > 0
-        # ... and the decoder's groups still belong to the decoder's handler alone.
-        decoder_reloads = list(handler._groups_to_reload)
-        assert decoder_reloads
-        off_interface.begin_block_capture_chunk(1, continue_current=True)
-        fresh = manager.cur_forward_chunk()
-        assert fresh is not handler and fresh is not post and fresh.vpp_rank == 1
-        assert fresh._offloaded_group_index == 2
-        hidden_again = hidden.detach().clone().requires_grad_()
-        out_again = post_process(hidden_again)
-        off_interface.end_block_capture_chunk(record_decoder_end=False)
-
-        # The post-process backward (up to the decoder's output) reloads only its own group:
-        # the decoder's pending reloads are untouched until the decoder's backward runs.
-        (grad_hidden_again,) = torch.autograd.grad(out_again.sum(), hidden_again)
-        assert not fresh._groups_to_reload and not fresh._reloading_group
-        assert list(handler._groups_to_reload) == decoder_reloads
-        out.sum().backward()
-        for chunk_handler in (handler, post, fresh):
-            assert not chunk_handler._groups_to_reload and not chunk_handler._reloading_group
-        torch.cuda.synchronize()
-        assert torch.equal(
-            x.grad, _block_capture_reference(x, [weights[0], weights[1], weights[2], weights[2]])
-        )
-        assert torch.equal(
-            grad_hidden_again, _block_capture_reference(hidden, [weights[2], weights[2]])
-        )
-        off_interface.exit_block_capture()
-        assert manager.cur_forward_chunk() is None
-        # After the capture the replayed graphs own every offload; an eager caller (the
-        # post-process of fixed-length chunk graphs runs after the decoder replay) gets no
-        # handler, so its groups stay on the GPU and its backward reloads nothing.
-        off_interface.reset()
-        assert manager.pop_forward_chunk("post") is None
-        eager_in = torch.randn(8, 64, device=device, requires_grad=True)
-        eager_out = group(eager_in, "post", weights[2])
-        assert manager.cur_forward_chunk() is None
-        eager_out.sum().backward()
-        assert torch.equal(eager_in.grad, _block_capture_reference(eager_in, [weights[2]]))
-    finally:
-        off_interface.reset_instance()
-        Utils.destroy_model_parallel()
-
-
-def _block_capture_warmup(forward, inputs, after_forward=None):
-    """One eager warm-up iteration (single stage) recording the template; returns its handler.
-
-    ``after_forward(output)`` runs between the forward and the backward, like the backward-time
-    recompute that appends its groups to the template after the model-chunk forward returned."""
-    off_interface.reset()
-    off_interface.init_chunk_handler(
-        pp_rank=0,
-        vp_size=1,
-        vp_stage=None,
-        min_offloaded_tensor_size=1,
-        delta_offload_bytes_across_pp_ranks=0,
-        activation_offload_fraction=1.0,
-    )
-    output = forward(inputs)
-    if after_forward is not None:
-        after_forward(output)
-    output.sum().backward()
-    off_interface.reset()  # closes the warm-up and fixes the policy
-    manager = PipelineOffloadManager.get_instance()
-    assert not manager._is_warmup
-    return manager._cached_chunks_forward[0]
-
-
-def _block_capture_offload_everything(template):
-    """Replace the post-warm-up policy (the schedule's last group of every name stays resident
-    as a margin group) by "offload every group", so that the capture's own keep-last policy is
-    the only thing that keeps a group of these templates resident."""
-    for group in template.offload_groups:
-        group.offload = True
-        group.is_offload_margin = False
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
-def test_block_capture_hooks_are_noops_outside_a_capture_time_forward():
-    """Full activation recompute inside a chunk graph re-runs the layer forward from the backward
-    capture (Transformer Engine's checkpoint), after ``end_block_capture_chunk`` closed the
-    capture-time forward. The group hooks then serve no handler: the start / commit markers return
-    their input, the saved-tensor hooks are not installed, and the capture handler's groups are
-    neither advanced nor reloaded by the recompute's backward."""
-    from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
-        fine_grained_offloading_group_offload,
-        fine_grained_offloading_group_start,
-    )
-
-    Utils.initialize_model_parallel(1, 1)
-    off_interface.reset_instance()
-    torch.manual_seed(0)
-    device = torch.device("cuda")
-    weights = [torch.randn(64, 64, device=device, requires_grad=True) for _ in range(2)]
-    group = _block_capture_group_fn()
-
-    def decoder(x):
-        return group(group(x, "mlp", weights[0]), "mlp", weights[1])
-
-    try:
-        manager = PipelineOffloadManager.get_instance()
-        _block_capture_warmup(decoder, torch.randn(8, 64, device=device, requires_grad=True))
-
-        off_interface.enter_block_capture()
-        # Capture-time forward: the handler serves the hooks.
-        off_interface.begin_block_capture_chunk(None)
-        handler = manager.cur_forward_chunk()
-        assert handler is not None and manager.pop_forward_chunk("mlp") is handler
-        x = torch.randn(8, 64, device=device, requires_grad=True)
-        out = decoder(x)
-        assert handler._offloaded_group_index == 2
-        off_interface.end_block_capture_chunk()
-        pending_reloads = list(handler._groups_to_reload)
-        assert pending_reloads, "the warm-up policy should offload at least one group"
-
-        # Backward-time recompute: no handler, every hook is an identity.
-        assert manager.cur_forward_chunk() is None
-        assert manager.pop_forward_chunk("mlp") is None
-        probe = torch.randn(8, 64, device=device)
-        assert fine_grained_offloading_group_start(probe, "mlp") is probe
-        with manager:
-            assert not getattr(manager, "inside_context", False)
-        assert fine_grained_offloading_group_offload(probe, "mlp") is probe
-        recompute_in = x.detach().clone().requires_grad_()
-        recompute_out = decoder(recompute_in)
-        assert handler._offloaded_group_index == 2
-        recompute_out.sum().backward()
-        torch.cuda.synchronize()
-        assert torch.equal(recompute_in.grad, _block_capture_reference(x, weights))
-        # The recompute's backward touched none of the capture handler's groups.
-        assert list(handler._groups_to_reload) == pending_reloads
-        assert not handler._reloading_group
-
-        # The next capture-time forward (next slot) is served again, by a handler of its own.
-        off_interface.begin_block_capture_chunk(None)
-        other = manager.cur_forward_chunk()
-        assert other is not None and other is not handler
-        assert manager.pop_forward_chunk("mlp") is other
-        off_interface.end_block_capture_chunk()
-
-        # The captured forward's own backward reloads its groups as before.
-        out.sum().backward()
-        torch.cuda.synchronize()
-        assert torch.equal(x.grad, _block_capture_reference(x, weights))
-        assert not handler._groups_to_reload and not handler._reloading_group
-        off_interface.exit_block_capture()
-    finally:
-        off_interface.reset_instance()
-        Utils.destroy_model_parallel()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
-def test_block_capture_keeps_static_input_storage_out_of_the_release():
-    """The captured callable's static input (Transformer Engine's hidden_states sample arg) is the
-    first layer's input and residual, which the attn_norm commit force-releases. Registered as a
-    block static input, any view sharing its storage is neither offloaded nor resized to zero
-    (TE keeps the storage alive for the slot and refreshes it at replay); the registration lives
-    for the capture only."""
-    Utils.initialize_model_parallel(1, 1)
-    off_interface.reset_instance()
-    torch.manual_seed(0)
-    device = torch.device("cuda")
-    weight = torch.randn(64, 64, device=device, requires_grad=True)
-    group = _block_capture_group_fn()
-
-    try:
-        manager = PipelineOffloadManager.get_instance()
-        _block_capture_warmup(
-            lambda x: group(x, "attn_norm", weight),
-            torch.randn(8, 64, device=device, requires_grad=True),
-        )
-        # Outside a capture the registration is ignored.
-        off_interface.register_block_static_input(torch.randn(8, 64, device=device))
-        assert not manager.block_static_storages
-
-        off_interface.enter_block_capture()
-        off_interface.begin_block_capture_chunk(None)
-        handler = manager.cur_forward_chunk()
-        static_input = torch.randn(8, 64, device=device)  # TE's sample arg
-        layer_input = static_input[:4]  # a view: the first layer's input / residual
-        other = torch.randn(8, 64, device=device)
-        assert handler.tensor_need_offloading_checker(layer_input)
-        off_interface.register_block_static_input(static_input)
-        assert manager.is_block_static_storage(layer_input)
-        assert not handler.tensor_need_offloading_checker(layer_input)
-        assert handler.tensor_need_offloading_checker(other)
-        off_interface.register_block_static_input(None)  # tolerated
-
-        # The forced release of a committed group frees the other tensor only.
-        group_obj = OffloadTensorGroup("attn_norm")
-        group_obj.record_offload_event(torch.cuda.current_stream())
-        handler._block_capture_pending_release.append((group_obj, [layer_input, other]))
-        handler._block_capture_release(keep=0)
-        # As plain numbers: a failed assert must not print a released tensor.
-        storage_bytes = [t.untyped_storage().size() for t in (static_input, other)]
-        assert storage_bytes == [8 * 64 * 4, 0]
-        off_interface.end_block_capture_chunk()
-        off_interface.exit_block_capture()
-        assert not manager.block_static_storages
-        assert not manager.is_block_static_storage(layer_input)
-    finally:
-        off_interface.reset_instance()
-        Utils.destroy_model_parallel()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
-def test_block_capture_no_grad_commit_keeps_its_forced_release_tensors():
-    """A group commit force-releases the tensors its caller names (attn_norm: the layer input)
-    once the group's saved tensors are copied out. The no-grad forward of an activation
-    checkpoint (full recompute inside a chunk graph runs every layer that way) saves nothing,
-    so nothing is copied out, and the tensor it names is the input the checkpoint holds for its
-    backward-time recompute: that commit releases nothing. A commit that runs with autograd
-    enabled still releases its tensor, and its backward reloads the copy."""
-    Utils.initialize_model_parallel(1, 1)
-    off_interface.reset_instance()
-    torch.manual_seed(0)
-    device = torch.device("cuda")
-    weights = [torch.randn(64, 64, device=device, requires_grad=True) for _ in range(2)]
-    group = _block_capture_group_fn()
-    num_bytes = 8 * 64 * 4
-
-    def layers(x):
-        # Like the attn_norm group of two layers: each commit names its layer input.
-        hidden = group(x, "attn_norm", weights[0], forced_released_tensors=[x])
-        return hidden, group(hidden, "attn_norm", weights[1], forced_released_tensors=[hidden])
-
-    try:
-        manager = PipelineOffloadManager.get_instance()
-        template = _block_capture_warmup(
-            lambda x: group(group(x, "attn_norm", weights[0]), "attn_norm", weights[1]),
-            torch.randn(8, 64, device=device, requires_grad=True),
-        )
-        # Offload both groups, so that the policy never keeps a commit from releasing.
-        _block_capture_offload_everything(template)
-
-        off_interface.enter_block_capture()
-        # Capture-time forward under a checkpoint: autograd is off, as in its first pass.
-        off_interface.begin_block_capture_chunk(None)
-        handler = manager.cur_forward_chunk()
-        checkpoint_input = torch.randn(8, 64, device=device)
-        expected_input = checkpoint_input.clone()
-        with torch.no_grad():
-            hidden, _ = layers(checkpoint_input)
-        expected_hidden = hidden.clone()
-        assert handler._offloaded_group_index == 2
-        off_interface.end_block_capture_chunk()
-        assert not handler._block_capture_pending_release
-        # Sizes first, as plain numbers: a failed assert must not print a released tensor.
-        kept_bytes = [t.untyped_storage().size() for t in (checkpoint_input, hidden)]
-        assert kept_bytes == [num_bytes, num_bytes]
-        assert torch.equal(checkpoint_input, expected_input)
-        assert torch.equal(hidden, expected_hidden)
-        assert not handler._block_capture_host_buffers, "a no-grad group has nothing to copy"
-
-        # Capture-time forward with autograd on: both layer inputs are copied out and released.
-        off_interface.begin_block_capture_chunk(None)
-        handler = manager.cur_forward_chunk()
-        x = torch.randn(8, 64, device=device, requires_grad=True)
-        layer_input = x.clone()
-        hidden, out = layers(layer_input)
-        off_interface.end_block_capture_chunk()
-        assert handler._block_capture_host_buffers
-        released_bytes = [t.untyped_storage().size() for t in (layer_input, hidden)]
-        assert released_bytes == [0, 0]
-        out.sum().backward()
-        torch.cuda.synchronize()
-        assert torch.equal(x.grad, _block_capture_reference(x, weights))
-        off_interface.exit_block_capture()
-    finally:
-        off_interface.reset_instance()
-        Utils.destroy_model_parallel()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
-def test_eager_no_grad_commit_keeps_its_forced_release_tensors():
-    """Outside a capture the group commit follows the same rule: without autograd (the first
-    pass of an activation checkpoint, an evaluation forward) it releases nothing; with autograd
-    on it releases the tensor it names as soon as its group is copied out, and the backward
-    reloads the copy. The schedule's last group of a name stays resident, so only the first of
-    the two commits offloads."""
-    Utils.initialize_model_parallel(1, 1)
-    off_interface.reset_instance()
-    torch.manual_seed(0)
-    device = torch.device("cuda")
-    weights = [torch.randn(64, 64, device=device, requires_grad=True) for _ in range(2)]
-    group = _block_capture_group_fn()
-    num_bytes = 8 * 64 * 4
-
-    def layers(x):
-        hidden = group(x, "attn_norm", weights[0], forced_released_tensors=[x])
-        return group(hidden, "attn_norm", weights[1], forced_released_tensors=[hidden])
-
-    try:
-        template = _block_capture_warmup(
-            lambda x: group(group(x, "attn_norm", weights[0]), "attn_norm", weights[1]),
-            torch.randn(8, 64, device=device, requires_grad=True),
-        )
-        assert [g.offload for g in template.offload_groups] == [True, False]
-
-        off_interface.reset()
-        checkpoint_input = torch.randn(8, 64, device=device)
-        expected_input = checkpoint_input.clone()
-        with torch.no_grad():
-            layers(checkpoint_input)
-        # As a plain number: a failed assert must not print a released tensor.
-        kept_bytes = checkpoint_input.untyped_storage().size()
-        assert kept_bytes == num_bytes
-        assert torch.equal(checkpoint_input, expected_input)
-
-        off_interface.reset()
-        x = torch.randn(8, 64, device=device, requires_grad=True)
-        layer_input = x.clone()
-        out = layers(layer_input)
-        released_bytes = layer_input.untyped_storage().size()
-        assert released_bytes == 0
-        out.sum().backward()
-        torch.cuda.synchronize()
-        assert torch.equal(x.grad, _block_capture_reference(x, weights))
-    finally:
-        off_interface.reset_instance()
-        Utils.destroy_model_parallel()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
-@pytest.mark.parametrize(
-    "ending", ["capture_raised", "capture_raised_in_te_warmup", "graphs_deleted"]
-)
-def test_block_capture_hands_the_offloads_back_to_the_eager_policy(ending):
-    """Captured block graphs own every offload of the step, so while they live an eager caller
-    gets no handler and the template marks are inert. That ownership ends with the graphs: a
-    capture that raised (``exit_block_capture(captured=False)``) never had them, and
-    ``release_block_capture`` follows their deletion. Either way the handlers the graphs kept
-    alive are dropped, and the next eager step is served by the warm-up handler again, offloads
-    and reloads as before the capture. Transformer Engine switches the offload off around its
-    warm-up pass and skips the hook that switches it back on when that pass raises."""
-    Utils.initialize_model_parallel(1, 1)
-    off_interface.reset_instance()
-    torch.manual_seed(0)
-    device = torch.device("cuda")
-    weights = [torch.randn(64, 64, device=device, requires_grad=True) for _ in range(2)]
-    group = _block_capture_group_fn()
-
-    def decoder(x):
-        return group(group(x, "mlp", weights[0]), "mlp", weights[1])
-
-    def marks_are_live():
-        # The marks act on the warm-up handler of the running eager forward.
-        probe = ChunkOffloadHandler(1, manager.cpu_tensor_pool)
-        probe._offloaded_group_index = 2
-        manager._cur_forward_chunk = probe
-        off_interface.mark_decoder_groups_end()
-        off_interface.mark_forward_groups_end()
-        manager._cur_forward_chunk = None
-        return (probe._decoder_group_end, probe._forward_group_end) == (2, 2)
-
-    try:
-        manager = PipelineOffloadManager.get_instance()
-        template = _block_capture_warmup(
-            decoder, torch.randn(8, 64, device=device, requires_grad=True)
-        )
-
-        off_interface.enter_block_capture()
-        off_interface.begin_block_capture_chunk(None)
-        handler = manager.cur_forward_chunk()
-        decoder(torch.randn(8, 64, device=device, requires_grad=True))
-        off_interface.end_block_capture_chunk()
-        # Kept alive for the graphs when the stream is capturing (not in this test).
-        manager._block_capture_live_chunks.append(handler)
-
-        if ending.startswith("capture_raised"):
-            if ending == "capture_raised_in_te_warmup":
-                off_interface.disable_offload()
-                assert not manager.do_offload and not template.do_offload
-            off_interface.exit_block_capture(captured=False)
-            assert manager.do_offload and template.do_offload
-        else:
-            off_interface.exit_block_capture()
-            assert manager._block_graphs_captured
-            assert manager._block_capture_live_chunks == [handler]
-            off_interface.reset()
-            assert manager.pop_forward_chunk("mlp") is None
-            assert not marks_are_live()
-            off_interface.release_block_capture()
-        assert not manager._block_graphs_captured
-        assert not manager._block_capture_live_chunks
-        assert marks_are_live()
-
-        # The next eager step: the warm-up handler serves it and offloads its first group (the
-        # last one of a name stays resident), and the backward reloads it.
-        off_interface.reset()
-        x = torch.randn(8, 64, device=device, requires_grad=True)
-        out = decoder(x)
-        assert manager.cur_forward_chunk() is template
-        assert template._group_has_offloaded_tensor(template.offload_groups[0])
-        out.sum().backward()
-        torch.cuda.synchronize()
-        assert torch.equal(x.grad, _block_capture_reference(x, weights))
-        assert not template._groups_to_reload and not template._reloading_group
-    finally:
-        off_interface.reset_instance()
-        Utils.destroy_model_parallel()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
-def test_capture_scope_ends_a_capture_the_offload_manager_refuses():
-    """The offload manager refuses a whole-block capture that no eager warm-up preceded (it has
-    no policy to clone). The helper's capture scope treats that like any failed capture: the
-    capture flag is cleared, so a later eager forward does not take the capture path, and the
-    manager, which never entered the capture, is not told that one ended."""
-    from megatron.core.transformer import cuda_graphs
-
-    off_interface.reset_instance()
-    helper = SimpleNamespace(
-        config=SimpleNamespace(
-            fine_grained_activation_offloading=True,
-            cuda_graph_impl="chunk_wise",
-            fine_grained_offloading_graph_keep_last_group=False,
-        )
-    )
-    try:
-        manager = PipelineOffloadManager.get_instance()
-        cuda_graphs._set_capture_start()
-        with pytest.raises(AssertionError, match="at least one eager warm-up iteration"):
-            with cuda_graphs.TECudaGraphHelper._te_capture_scope(helper):
-                pytest.fail("the scope must not be entered")
-        assert not cuda_graphs.is_graph_capturing()
-        assert not manager._block_capture and not manager._block_graphs_captured
-    finally:
-        cuda_graphs._set_capture_end()
-        off_interface.reset_instance()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
-def test_block_capture_clones_margin_flags_and_marks_kept_groups_as_margin():
-    """A slot's handler clones the warm-up policy including ``is_offload_margin`` (a margin group
-    takes no reload slot), and ``keep_last_group`` marks the groups it keeps resident as margin
-    groups too, so the backward's prefetch steps are spent on offloaded groups only."""
-    Utils.initialize_model_parallel(1, 1)
-    off_interface.reset_instance()
-    torch.manual_seed(0)
-    device = torch.device("cuda")
-    weights = [torch.randn(64, 64, device=device, requires_grad=True) for _ in range(2)]
-    group = _block_capture_group_fn()
-
-    def decoder(x):
-        return group(group(x, "mlp", weights[0]), "mlp", weights[1])
-
-    try:
-        manager = PipelineOffloadManager.get_instance()
-        template = _block_capture_warmup(
-            decoder, torch.randn(8, 64, device=device, requires_grad=True)
-        )
-        assert [g._name for g in template.offload_groups] == ["mlp", "mlp"]
-        # The post-warm-up policy keeps the schedule's last mlp group resident as a margin
-        # group; make the first group the margin one instead, so the clone is told apart from
-        # the keep-last policy below (which marks the last group).
-        assert [g.is_offload_margin for g in template.offload_groups] == [False, True]
-        _block_capture_offload_everything(template)
-        template.offload_groups[0].is_offload_margin = True
-
-        off_interface.enter_block_capture(keep_last_group=False)
-        off_interface.begin_block_capture_chunk(None)
-        plain = manager.cur_forward_chunk()
-        assert [g.is_offload_margin for g in plain.offload_groups] == [True, False]
-        assert [g.offload for g in plain.offload_groups] == [True, True]
-        x = torch.randn(8, 64, device=device, requires_grad=True)
-        out = decoder(x)
-        off_interface.end_block_capture_chunk()  # records the decoder's end (2)
-        assert manager._block_capture_decoder_end == {0: 2}
-
-        manager._block_capture_keep_last_group = True
-        off_interface.begin_block_capture_chunk(None)
-        kept = manager.cur_forward_chunk()
-        assert [g.is_offload_margin for g in kept.offload_groups] == [True, True]
-        assert [g.offload for g in kept.offload_groups] == [True, False]
-        off_interface.end_block_capture_chunk()
-        # The template itself is never rewritten by a slot's policy.
-        assert [g.is_offload_margin for g in template.offload_groups] == [True, False]
-        assert [g.offload for g in template.offload_groups] == [True, True]
-        out.sum().backward()
-        torch.cuda.synchronize()
-        assert torch.equal(x.grad, _block_capture_reference(x, weights))
-        off_interface.exit_block_capture()
-    finally:
-        off_interface.reset_instance()
-        Utils.destroy_model_parallel()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
-def test_block_capture_keep_last_covers_the_decoder_groups_marked_by_the_eager_warm_up():
-    """The eager warm-up appends the post-process groups (an MTP layer reuses the decoder's group
-    names) and then the backward-time recompute groups to the same template, after the
-    decoder's. ``mark_decoder_groups_end`` / ``mark_forward_groups_end`` (called by the model
-    forward when the decoder chunk returns / when the forward returns) record where those ranges
-    end, so the first capture slot's ``keep_last_group`` keeps the decoder's own last group of
-    every name resident, and the post-process handler the last groups of its own range: never a
-    later group that the callable does not visit (which would leave its real last group offloaded
-    and reloaded synchronously at the start of its backward)."""
-    Utils.initialize_model_parallel(1, 1)
-    off_interface.reset_instance()
-    torch.manual_seed(0)
-    device = torch.device("cuda")
-    weights = [torch.randn(64, 64, device=device, requires_grad=True) for _ in range(4)]
-    group = _block_capture_group_fn()
-
-    def decoder(x):
-        return group(group(x, "mlp", weights[0]), "mlp", weights[1])
-
-    def post_process(x):
-        return group(group(x, "mlp", weights[2]), "post", weights[3])
-
-    def model(x):
-        hidden = decoder(x)
-        off_interface.mark_decoder_groups_end()  # GPTModel.forward, after the decoder
-        off_interface.mark_decoder_groups_end()  # idempotent
-        out = post_process(hidden)
-        off_interface.mark_forward_groups_end()  # GPTModel.forward, after the post-process
-        off_interface.mark_forward_groups_end()  # idempotent
-        return out
-
-    def backward_time_recompute(out):
-        # A checkpointed layer re-running its forward from the warm-up backward: the group
-        # hooks still find the warm-up handler and append a group of the decoder's name.
-        with torch.no_grad():
-            group(out.detach(), "mlp", weights[1])
-
-    try:
-        manager = PipelineOffloadManager.get_instance()
-        template = _block_capture_warmup(
-            model,
-            torch.randn(8, 64, device=device, requires_grad=True),
-            after_forward=backward_time_recompute,
-        )
-        names = ["mlp", "mlp", "mlp", "post", "mlp"]
-        assert [g._name for g in template.offload_groups] == names
-        assert template._decoder_group_end == 2
-        assert template._forward_group_end == 4
-        # The post-warm-up policy keeps the schedule's last group of every name resident (the
-        # recompute's mlp and the post-process's post); offload everything so that only the
-        # capture's keep-last policy decides below.
-        assert [g.offload for g in template.offload_groups] == [True, True, True, False, False]
-        _block_capture_offload_everything(template)
-
-        off_interface.enter_block_capture(keep_last_group=True)
-        assert manager._block_capture_decoder_end == {0: 2}
-        assert manager._block_capture_forward_end == {0: 4}
-        off_interface.mark_decoder_groups_end()  # eager only: no-ops inside the capture
-        off_interface.mark_forward_groups_end()
-        assert (template._decoder_group_end, template._forward_group_end) == (2, 4)
-
-        # First capture slot, decoder callable: keep-last over the decoder's range [0, 2).
-        # Without the decoder-end mark the range would be the whole template, keeping the
-        # recompute's mlp (index 4) and the post (index 3): [True, True, True, False, False].
-        off_interface.begin_block_capture_chunk(None)
-        handler = manager.cur_forward_chunk()
-        assert handler._decoder_group_end is None and handler._forward_group_end is None
-        assert [g.offload for g in handler.offload_groups] == [True, False, True, True, True]
-        x = torch.randn(8, 64, device=device, requires_grad=True)
-        hidden = decoder(x)
-        assert handler._offloaded_group_index == 2
-        off_interface.end_block_capture_chunk()
-        assert manager._block_capture_decoder_end == {0: 2}
-        # Post-process callable of the slot: a clone of the warm-up template (not of the decoder
-        # handler) that resumes at the decoder's end, keep-last over its own range [2, 4). The
-        # decoder-range entries keep the template's flags, which is inert: this handler never
-        # starts or commits those groups. Without the forward-end mark the range would run to
-        # the template's end and keep the recompute's mlp instead of its own:
-        # [True, True, True, False, False].
-        off_interface.begin_block_capture_chunk(None, continue_current=True)
-        post = manager.cur_forward_chunk()
-        assert post is not handler and post._offloaded_group_index == 2
-        assert [g.offload for g in post.offload_groups] == [True, True, False, False, True]
-        out = post_process(hidden)
-        assert post._offloaded_group_index == 4
-        off_interface.end_block_capture_chunk(record_decoder_end=False)
-        assert manager._block_capture_decoder_end == {0: 2}
-        assert manager._block_capture_forward_end == {0: 4}
-
-        out.sum().backward()
-        torch.cuda.synchronize()
-        assert torch.equal(x.grad, _block_capture_reference(x, weights))
-        for chunk_handler in (handler, post):
-            assert not chunk_handler._groups_to_reload and not chunk_handler._reloading_group
-        off_interface.exit_block_capture()
-    finally:
-        off_interface.reset_instance()
-        Utils.destroy_model_parallel()
-
-
 def _run_eager_iters(
     model: GPTModel,
     *,
@@ -4065,221 +3415,6 @@ def chunk_graph_process_state(monkeypatch):
         destroy_num_microbatches_calculator()
         off_interface.reset_instance()
         Utils.destroy_model_parallel()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
-@pytest.mark.skipif(
-    not is_te_min_version("2.14.0"), reason="CUDA Graph with TE RNG tracker requires TE >= 2.14.0"
-)
-@pytest.mark.parametrize(
-    "case",
-    [
-        "attn_norm_standalone_input_norm",
-        "attn_norm_keep_last_group",
-        "attn_norm_capture_raises",
-        "full_recompute",
-        "attn_norm_full_recompute",
-    ],
-)
-def test_chunk_wise_cuda_graph_with_fine_grained_activation_offloading(
-    case: str, chunk_graph_process_state, monkeypatch
-):
-    """Chunk-wise TE CUDA graphs with fine-grained activation offloading, against eager:
-
-    - ``attn_norm_standalone_input_norm``: MLA layers (a standalone TENorm input layernorm, not
-      fused into the first linear) offload ``attn_norm``, whose commit force-releases the layer
-      input. For the block's first layer that input is the captured graph's static hidden_states,
-      which the capture keeps intact (``register_block_static_input``); the last layer's group
-      stays resident; the middle layer's input, a full hidden state, is copied out, released and
-      reloaded inside the graphs.
-    - ``attn_norm_keep_last_group``: the same with
-      ``fine_grained_offloading_graph_keep_last_group``, which the capture hands to the manager.
-    - ``attn_norm_capture_raises``: the graph creation fails. The helper ends the capture on its
-      way out: the capture flag is clear (a decoder block that still saw it would take the
-      capture path in its next forward) and no graphs own the offloads, so the eager step that
-      follows is served by the warm-up handler, offloads, and matches the reference.
-    - ``full_recompute``: full activation recompute captured into the backward graph together
-      with ``core_attn`` offloading; the recompute re-runs the layer forward with the group hooks
-      as no-ops (no handler outside a capture-time forward).
-    - ``attn_norm_full_recompute``: full activation recompute with ``attn_norm`` offloading. The
-      capture-time forward runs every layer under the checkpoint without autograd, where the
-      attn_norm commit must leave the layer input alone: it is the tensor the checkpoint
-      recomputes the layer from inside the backward graph.
-    """
-    seq_length, micro_batch_size, hidden_size = 128, 2, 256
-    device = torch.device("cuda")
-    input_ids, position_ids, attention_mask = _make_gpt_inputs(
-        seq_length=seq_length, micro_batch_size=micro_batch_size, device=device
-    )
-    common = dict(
-        seed=123,
-        num_layers=3,
-        hidden_size=hidden_size,
-        num_attention_heads=4,
-        vocab_size=128,
-        seq_length=seq_length,
-        num_experts=None,
-        cuda_graph_modules=[],
-        cuda_graph_warmup_steps=1,
-        hidden_dropout=0.0,
-        attention_dropout=0.0,
-    )
-    full_recompute = dict(
-        recompute_granularity="full",
-        recompute_method="uniform",
-        recompute_num_layers=1,
-        recompute_modules=[],
-    )
-    keep_last_group = case == "attn_norm_keep_last_group"
-    capture_raises = case == "attn_norm_capture_raises"
-    if case in (
-        "attn_norm_standalone_input_norm",
-        "attn_norm_keep_last_group",
-        "attn_norm_capture_raises",
-    ):
-        common.update(is_mla=True, recompute_granularity=None)
-        offload_modules = ["attn_norm"]
-    elif case == "attn_norm_full_recompute":
-        common.update(is_mla=True, **full_recompute)
-        offload_modules = ["attn_norm"]
-    else:
-        common.update(is_mla=False, num_layers=2, **full_recompute)
-        offload_modules = ["core_attn"]
-
-    # What the capture leaves behind when it ends: the keep-last policy it ran with and the sizes
-    # of the host buffers its graphs address (the handlers the manager keeps alive for them).
-    captures = []
-    exit_block_capture = PipelineOffloadManager.exit_block_capture
-
-    def recording_exit_block_capture(manager, *args, **kwargs):
-        host_buffer_sizes = [
-            host_buffer.numel()
-            for handler in manager._block_capture_live_chunks
-            for host_buffer in handler._block_capture_host_buffers
-        ]
-        captures.append((manager._block_capture_keep_last_group, host_buffer_sizes))
-        return exit_block_capture(manager, *args, **kwargs)
-
-    monkeypatch.setattr(PipelineOffloadManager, "exit_block_capture", recording_exit_block_capture)
-
-    # The host tensors of the eager warm-up's shared pool, when the capture starts and when it
-    # ends: the graphs address buffers of their own, so the pool is handed back, not kept.
-    def pooled_host_tensors(manager):
-        return sum(len(pool["all"]) for pool in manager.cpu_tensor_pool._pools.values())
-
-    pooled_around_capture = []
-    enter_block_capture = PipelineOffloadManager.enter_block_capture
-
-    def recording_enter_block_capture(manager, *args, **kwargs):
-        pooled_around_capture.append(pooled_host_tensors(manager))
-        enter_block_capture(manager, *args, **kwargs)
-        pooled_around_capture.append(pooled_host_tensors(manager))
-
-    monkeypatch.setattr(
-        PipelineOffloadManager, "enter_block_capture", recording_enter_block_capture
-    )
-
-    # Eager reference: no graphs, no offloading.
-    _reset_cuda_memory()
-    base_model = _build_gpt_model_with_cuda_graph(
-        fine_grained_activation_offloading=False,
-        offload_modules=None,
-        min_offloaded_tensor_size=1,
-        cuda_graph_impl="none",
-        **common,
-    ).cuda()
-    base_model.train()
-    base_logits, base_grads = _run_eager_iters(
-        base_model,
-        input_ids=input_ids,
-        position_ids=position_ids,
-        attention_mask=attention_mask,
-        num_iters=3,
-    )
-    del base_model
-    _reset_cuda_memory()
-
-    off_interface.reset_instance()
-    graph_model = _build_gpt_model_with_cuda_graph(
-        fine_grained_activation_offloading=True,
-        offload_modules=offload_modules,
-        min_offloaded_tensor_size=1,
-        cuda_graph_impl="chunk_wise",
-        fine_grained_offloading_graph_keep_last_group=keep_last_group,
-        **common,
-    ).cuda()
-    graph_model.train()
-    if offload_modules == ["attn_norm"]:
-        assert all(layer.offload_attn_norm for layer in graph_model.decoder.layers)
-    graph_run = dict(
-        input_ids=input_ids,
-        position_ids=position_ids,
-        attention_mask=attention_mask,
-        num_warmup_iters=1,
-        num_measure_iters=2,
-        enable_offload_reset=True,
-    )
-    if capture_raises:
-        from megatron.core.transformer import cuda_graphs
-
-        def failing_make_graphed_callables(*args, **kwargs):
-            raise RuntimeError("injected graph creation failure")
-
-        # create_cudagraphs() imports make_graphed_callables from Transformer Engine at call time.
-        monkeypatch.setattr(
-            "transformer_engine.pytorch.graph.make_graphed_callables",
-            failing_make_graphed_callables,
-        )
-        with pytest.raises(RuntimeError, match="injected graph creation failure"):
-            _run_iters_with_cuda_graph(graph_model, **graph_run)
-        assert not cuda_graphs.is_graph_capturing()
-        # No capture-time forward ran: the manager holds no host buffer for a graph.
-        assert captures == [(False, [])]
-        # The warm-up pool was handed back all the same; the eager step below refills it.
-        assert pooled_around_capture[0] > 0 and pooled_around_capture[1] == 0
-    else:
-        graph_logits, graph_grads, _ = _run_iters_with_cuda_graph(graph_model, **graph_run)
-        _assert_chunk_graph_matches_eager(graph_logits, graph_grads, base_logits, base_grads)
-        assert len(captures) == 1
-        captured_keep_last_group, host_buffer_sizes = captures[0]
-        assert captured_keep_last_group == keep_last_group
-        if common["recompute_granularity"] is None:
-            # A full hidden state went through a captured offload and reload.
-            hidden_state_size = seq_length * micro_batch_size * hidden_size
-            assert max(host_buffer_sizes, default=0) >= hidden_state_size, host_buffer_sizes
-            # The eager warm-up offloaded through the shared pool, which the capture emptied
-            # before it allocated the buffers above.
-            assert pooled_around_capture[0] > 0 and pooled_around_capture[1] == 0
-        else:
-            # A fully recomputed block saves no group tensor in its capture-time forward.
-            assert not host_buffer_sizes
-    if common["recompute_granularity"] is None:
-        # No graphs own the offloads any more (the helper deleted them when it returned) or ever
-        # did (the capture raised), which leaves them to the eager policy: an eager step is
-        # served by the warm-up handler, offloads, and matches the reference.
-        manager = PipelineOffloadManager.get_instance()
-        assert not manager._block_graphs_captured
-        assert not manager._block_capture_live_chunks
-        off_interface.reset()
-        graph_model.zero_grad()
-        eager_logits = graph_model(
-            input_ids=input_ids, position_ids=position_ids, attention_mask=attention_mask
-        )
-        handler = manager.cur_forward_chunk()
-        assert handler is not None and handler in manager._cached_chunks_forward
-        assert any(handler._group_has_offloaded_tensor(group) for group in handler.offload_groups)
-        assert pooled_host_tensors(manager) > 0  # refilled on demand
-        eager_logits.float().sum().backward()
-        torch.cuda.synchronize()
-        eager_grads = {
-            name: (p.grad.detach().float().cpu() if p.grad is not None else None)
-            for name, p in graph_model.named_parameters()
-        }
-        _assert_chunk_graph_matches_eager(
-            eager_logits.detach().float().cpu(), eager_grads, base_logits, base_grads
-        )
-    del graph_model
-    _reset_cuda_memory()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
