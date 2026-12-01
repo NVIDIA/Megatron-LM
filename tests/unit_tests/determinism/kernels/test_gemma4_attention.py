@@ -168,7 +168,8 @@ def test_vision_language_attention_replays(monkeypatch, kind, layer_number):
         positions = torch.arange(SEQ, device="cuda")
         padding = torch.zeros(BATCH, 1, SEQ, SEQ, dtype=torch.bool, device="cuda")
         padding[1, 0] = (positions < 64)[None, :] & ~torch.eye(SEQ, dtype=torch.bool, device="cuda")
-        mask = stack_gemma4_layer_masks(mask, padding)
+        future = positions[None, :] > positions[:, None]
+        mask = stack_gemma4_layer_masks(mask, future | padding)
 
     _replay_or_skip(
         lambda q, k, v: module(q, k, v, mask, AttnMaskType.causal),

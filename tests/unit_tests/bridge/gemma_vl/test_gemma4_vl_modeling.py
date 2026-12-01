@@ -287,23 +287,12 @@ class TestCallerAttentionMask:
         assert mask.shape == (1, 1, 4, 4)
         assert not mask[0, 0, 1, 2]  # the image block is open
 
-    def test_document_boundary_inside_an_image_run_stays_blocked_in_every_layer(self, monkeypatch):
+    @staticmethod
+    def _masks_through_layers(monkeypatch, masks):
+        """The masks each layer applies: dense sliding, dense global, TE sliding, TE global."""
         from megatron.bridge.models.gemma import modeling_gemma4
         from megatron.core.transformer.enums import AttnMaskType
 
-        # Document A: text, image, image. Document B: image, text. One run of image tokens, 1-3,
-        # crosses the boundary.
-        input_ids = torch.tensor(
-            [[self.TEXT, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, self.TEXT]]
-        )
-        document = torch.tensor([0, 0, 0, 1, 1])
-        q = torch.arange(5)[:, None]
-        k = torch.arange(5)[None, :]
-        blocked = (k > q) | (document[:, None] != document[None, :])
-
-        masks = self._mask_reaching_language_model(input_ids, blocked[None, None])
-
-        # Layers pick their mask the way the language model's layers do.
         captured = []
 
         def capture(self, query, key, value, attention_mask, *args, **kwargs):
@@ -322,7 +311,7 @@ class TestCallerAttentionMask:
             window_attn_skip_freq=["sliding_attention", "full_attention"],
             text_config=SimpleNamespace(use_bidirectional_attention="vision"),
         )
-        qkv = torch.zeros(5, 1, 1, 4)
+        qkv = torch.zeros(masks.shape[-1], 1, 1, 4)
         for layer_number in (1, 2):
             modeling_gemma4.Gemma4DotProductAttention(
                 config=dense_config,
@@ -335,7 +324,23 @@ class TestCallerAttentionMask:
             te_layer._image_bidirectional_attention = image_bidirectional
             te_layer._left_window = window
             te_layer.forward(qkv, qkv, qkv, masks, AttnMaskType.causal)
-        dense_sliding, dense_global, te_sliding, te_global = captured
+        return captured
+
+    def test_document_boundary_inside_an_image_run_stays_blocked_in_every_layer(self, monkeypatch):
+        # Document A: text, image, image. Document B: image, text. One run of image tokens, 1-3,
+        # crosses the boundary.
+        input_ids = torch.tensor(
+            [[self.TEXT, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, self.TEXT]]
+        )
+        document = torch.tensor([0, 0, 0, 1, 1])
+        q = torch.arange(5)[:, None]
+        k = torch.arange(5)[None, :]
+        blocked = (k > q) | (document[:, None] != document[None, :])
+
+        masks = self._mask_reaching_language_model(input_ids, blocked[None, None])
+        dense_sliding, dense_global, te_sliding, te_global = self._masks_through_layers(
+            monkeypatch, masks
+        )
 
         for sliding in (dense_sliding, te_sliding):
             # The boundary stays closed in both directions inside the image run.
@@ -345,6 +350,33 @@ class TestCallerAttentionMask:
         for global_mask in (dense_global, te_global):
             # Global layers stay causal, with the boundary blocked.
             assert global_mask[1, 2] and global_mask[3, 1]
+            assert not global_mask[2, 1]
+
+    def test_a_mask_that_places_image_attention_is_kept_in_every_layer(self, monkeypatch):
+        input_ids = torch.tensor(
+            [[self.TEXT, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, self.TEXT]]
+        )
+        q = torch.arange(5)[:, None]
+        k = torch.arange(5)[None, :]
+        # The caller places the image attention itself: image token 1 sees image token 3 but not
+        # image token 2, which may still see token 1. It also blocks key 0 for the last token.
+        blocked = (k > q).clone()
+        blocked[1, 3] = blocked[2, 3] = False
+        blocked[4, 0] = True
+
+        masks = self._mask_reaching_language_model(input_ids, blocked[None, None])
+        dense_sliding, dense_global, te_sliding, te_global = self._masks_through_layers(
+            monkeypatch, masks
+        )
+
+        for sliding in (dense_sliding, te_sliding):
+            # The blocked later image key stays blocked; the permitted one stays open.
+            assert sliding[1].tolist() == [False, False, True, False, True]
+            assert not sliding[2, 1] and not sliding[2, 3]
+            assert sliding[4, 0]
+        for global_mask in (dense_global, te_global):
+            # Global layers stay causal and keep the caller's blocked key.
+            assert global_mask[1, 2] and global_mask[1, 3] and global_mask[4, 0]
             assert not global_mask[2, 1]
 
     @pytest.mark.parametrize(
@@ -401,7 +433,8 @@ class TestDenseAttentionImageMasks:
         padding = torch.zeros(input_ids.shape[1], input_ids.shape[1], dtype=torch.bool)
         if padded_first_key:
             padding[1:, 0] = True
-            vl_mask = stack_gemma4_layer_masks(vl_mask, padding[None, None])
+            causal = torch.ones_like(padding).triu(diagonal=1)
+            vl_mask = stack_gemma4_layer_masks(vl_mask, (causal | padding)[None, None])
 
         captured = {}
 

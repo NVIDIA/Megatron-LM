@@ -100,15 +100,13 @@ def _keep_hf_precision_buffers_in_fp32(module: nn.Module) -> None:
                 submodule._buffers[name] = buffer.float()
 
 
-def _caller_attention_restrictions(
-    attention_mask: Optional[Tensor], input_ids: Tensor
-) -> Optional[Tensor]:
-    """Return the caller's attention mask as blocked positions, True where attention is prevented.
+def _caller_attention_mask(attention_mask: Optional[Tensor], input_ids: Tensor) -> Optional[Tensor]:
+    """Return the caller's attention mask as a boolean mask, True where attention is prevented.
 
     Accepts a Hugging Face padding mask of shape [batch, seq], where a nonzero entry keeps the
     key, or a Megatron boolean mask of shape [batch or 1, 1, seq, seq], where True blocks
-    attention. A padding mask keeps real tokens from seeing padding and leaves padded queries
-    alone, so no row is blocked entirely.
+    attention. A padding mask becomes causal attention in which real tokens never see padding;
+    padded queries are left alone, so no row is blocked entirely.
     """
     if attention_mask is None:
         return None
@@ -119,7 +117,10 @@ def _caller_attention_restrictions(
         and not attention_mask.is_floating_point()
     ):
         keep = attention_mask != 0
-        return ~keep[:, None, None, :] & keep[:, None, :, None]
+        future = torch.ones(
+            (seq_len, seq_len), dtype=torch.bool, device=attention_mask.device
+        ).triu(diagonal=1)
+        return future | (~keep[:, None, None, :] & keep[:, None, :, None])
     if (
         attention_mask.dim() == 4
         and attention_mask.dtype == torch.bool
@@ -385,25 +386,22 @@ class Gemma4VLModel(MegatronModule):
             inputs_embeds = inputs_embeds.transpose(1, 0).contiguous()  # [S, B, H]
 
         if input_ids is not None:
-            caller_restrictions = _caller_attention_restrictions(attention_mask, input_ids)
+            caller_mask = _caller_attention_mask(attention_mask, input_ids)
             attention_mask = self._compute_attention_mask(
                 input_ids, mm_token_type_ids=mm_token_type_ids
             )
-            if caller_restrictions is not None:
-                # Causality is the model's own, including the future attention inside an image
-                # block, so the caller's past and present restrictions decide; the stacked masks
-                # also block their mirrored future keys.
+            if caller_mask is not None:
+                caller_mask = caller_mask.to(attention_mask.device)
                 seq_len = input_ids.shape[1]
-                past_or_present = torch.ones(
+                future = torch.ones(
                     (seq_len, seq_len), dtype=torch.bool, device=attention_mask.device
-                ).tril()
-                restrictions = caller_restrictions.to(attention_mask.device) & past_or_present
-                # A mask that restricts no such key (all ones, right padding, causal) keeps every
-                # layer on its default kernels. Reading this flag synchronizes with the GPU, as the
-                # modality scatter does.
-                if restrictions.any():
-                    # One mask per attention pattern, so that causal layers apply them too.
-                    attention_mask = stack_gemma4_layer_masks(attention_mask, restrictions)
+                ).triu(diagonal=1)
+                # A mask that blocks no earlier key and opens no later one (all ones, right
+                # padding, causal) is the model's own causality, and every layer keeps its default
+                # kernels. Reading this flag syncs with the GPU, as the modality scatter does.
+                if ((caller_mask & ~future) | (~caller_mask & future)).any():
+                    # One mask per attention pattern, so that causal layers apply it too.
+                    attention_mask = stack_gemma4_layer_masks(attention_mask, caller_mask)
 
         # A builder passes the model its process groups; a provider carries them.
         pg_coll = getattr(self, "pg_collection", None)

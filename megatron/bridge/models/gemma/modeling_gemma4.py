@@ -457,33 +457,38 @@ class Gemma4DenseSelfAttention(SelfAttention):
         return super().forward(hidden_states, attention_mask=attention_mask, *args, **kwargs)
 
 
-def stack_gemma4_layer_masks(image_block_mask: Tensor, caller_restrictions: Tensor) -> Tensor:
-    """Stack a vision-language model's per-pattern attention masks with the caller's restrictions.
+def stack_gemma4_layer_masks(image_block_mask: Tensor, caller_mask: Tensor) -> Tensor:
+    """Stack a vision-language model's per-pattern attention masks under the caller's mask.
 
-    Layers with bidirectional image attention take the first mask, which keeps the image blocks
-    open; every other layer takes the second, which is causal. The caller's restrictions on past and
-    present keys apply as given, and each one also blocks the mirrored future key, so a document
-    boundary stays closed in both directions, even inside a run of image tokens. Other future
-    restrictions, such as a causal mask's, are the model's own causality, which image blocks open.
-    Causal layers otherwise run kernels that ignore an explicit mask, so only a mask stacked this
-    way makes them apply one.
+    Layers with bidirectional image attention take the first mask; every other layer takes the
+    second, the caller's mask with causality restored. For a sequence whose caller mask blocks every
+    later key (a padding, causal or document mask), the first mask is the model's image-block mask
+    with the caller's restrictions on earlier keys, each also blocking its mirrored later key: a
+    document boundary stays closed in both directions, even inside a run of image tokens. A
+    sequence whose caller mask opens some later key places its image attention itself, so the first
+    mask is the caller's, as given. Causal layers otherwise run kernels that ignore an explicit
+    mask, so only a mask stacked this way makes them apply one.
 
     Args:
         image_block_mask: [batch, 1, seq, seq] causal mask with the image blocks open, True where
             attention is blocked.
-        caller_restrictions: [batch or 1, 1, seq, seq] keys the caller blocks, True where blocked.
+        caller_mask: [batch or 1, 1, seq, seq] the caller's attention mask, True where blocked.
 
     Returns:
-        [batch, 2, seq, seq] masks, True where blocked: image blocks open, then causal.
+        [batch, 2, seq, seq] masks, True where blocked: for image-block layers, then causal.
     """
     seq_len = image_block_mask.size(-1)
     future = torch.ones(seq_len, seq_len, dtype=torch.bool, device=image_block_mask.device).triu(
         diagonal=1
     )
-    past = caller_restrictions & ~future
-    restrictions = past | past.transpose(-1, -2)
-    causal = (future | restrictions).expand_as(image_block_mask)
-    return torch.cat([image_block_mask | restrictions, causal], dim=1)
+    past = caller_mask & ~future
+    image_blocks = image_block_mask | past | past.transpose(-1, -2)
+    places_images = (~caller_mask & future).flatten(-2).any(-1)[..., None, None]
+    image_layers = torch.where(places_images, caller_mask, image_blocks)
+    causal = caller_mask | future
+    return torch.cat(
+        [image_layers.expand_as(image_block_mask), causal.expand_as(image_block_mask)], dim=1
+    )
 
 
 def _gemma4_layer_mask(

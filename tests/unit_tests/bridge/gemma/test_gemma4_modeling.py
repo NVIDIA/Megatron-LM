@@ -870,10 +870,10 @@ class TestGemma4DotProductAttention:
         image_mask = torch.tensor(
             [[[[False, True, True], [False, False, False], [False, False, False]]]]
         )
-        restrictions = torch.zeros(1, 1, 3, 3, dtype=torch.bool)
-        restrictions[0, 0, 2, 0] = True
+        caller_mask = torch.ones(3, 3, dtype=torch.bool).triu(diagonal=1)[None, None].clone()
+        caller_mask[0, 0, 2, 0] = True
 
-        attention.forward(value, value, value, stack_gemma4_layer_masks(image_mask, restrictions))
+        attention.forward(value, value, value, stack_gemma4_layer_masks(image_mask, caller_mask))
 
         assert calls["mask"][0, 0].tolist() == [
             [False, True, True],
@@ -900,10 +900,10 @@ class TestGemma4DotProductAttention:
         image_mask = torch.tensor(
             [[[[False, True, True], [False, False, False], [False, False, False]]]]
         )
-        restrictions = torch.zeros(1, 1, 3, 3, dtype=torch.bool)
-        restrictions[0, 0, 2, 0] = True
+        caller_mask = torch.ones(3, 3, dtype=torch.bool).triu(diagonal=1)[None, None].clone()
+        caller_mask[0, 0, 2, 0] = True
 
-        attention.forward(value, value, value, stack_gemma4_layer_masks(image_mask, restrictions))
+        attention.forward(value, value, value, stack_gemma4_layer_masks(image_mask, caller_mask))
 
         # The image block stays open and the caller's blocked key stays blocked.
         assert calls["mask"][0, 0].tolist() == [
@@ -948,7 +948,9 @@ class TestGemma4DotProductAttention:
                 "megatron.bridge.models.gemma.modeling_gemma4.DotProductAttention.forward",
                 lambda self, q, k, v, mask, *args, **kwargs: captured.setdefault("mask", mask),
             )
-            attention.forward(qkv, qkv, qkv, stack_gemma4_layer_masks(causal, padding[None, None]))
+            attention.forward(
+                qkv, qkv, qkv, stack_gemma4_layer_masks(causal, causal | padding[None, None])
+            )
         softmax = attention.scale_mask_softmax
         scores = torch.zeros(1, 4, seq, seq, device="cuda", dtype=torch.bfloat16)
 
@@ -1379,14 +1381,14 @@ class TestGemma4TEDotProductAttention:
         image_mask = torch.tensor(
             [[[[False, True, True], [False, False, False], [False, False, False]]]]
         )
-        restrictions = torch.zeros(1, 1, 3, 3, dtype=torch.bool)
-        restrictions[0, 0, 2, 0] = True
+        caller_mask = torch.ones(3, 3, dtype=torch.bool).triu(diagonal=1)[None, None].clone()
+        caller_mask[0, 0, 2, 0] = True
 
         attention.forward(
             value,
             value,
             value,
-            stack_gemma4_layer_masks(image_mask, restrictions),
+            stack_gemma4_layer_masks(image_mask, caller_mask),
             AttnMaskType.causal,
         )
 
@@ -1490,7 +1492,7 @@ class TestGemma4TEDotProductAttentionOnGPU:
             query,
             key,
             value,
-            stack_gemma4_layer_masks(causal, padding[None, None]),
+            stack_gemma4_layer_masks(causal, causal | padding[None, None]),
             AttnMaskType.causal,
         )
         # The unpadded reference takes the same explicit-mask path, with nothing restricted; TE's
@@ -1501,7 +1503,7 @@ class TestGemma4TEDotProductAttentionOnGPU:
             query[pad:].clone(),
             key[pad:].clone(),
             value[pad:].clone(),
-            stack_gemma4_layer_masks(unpadded_causal, torch.zeros_like(unpadded_causal)),
+            stack_gemma4_layer_masks(unpadded_causal, unpadded_causal),
             AttnMaskType.causal,
         )
         with_padding_keys = attention(query, key, value, causal, AttnMaskType.causal)
