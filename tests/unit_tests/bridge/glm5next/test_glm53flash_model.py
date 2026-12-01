@@ -156,6 +156,62 @@ def test_dense_rows_reject_masks_other_than_a_keep_mask():
     assert model.language_model.calls == []
 
 
+def _vision_stand_in() -> torch.nn.Module:
+    """A module with the children of Transformers' Glm5NextVisionModel, in its forward order."""
+    visual = torch.nn.Module()
+    visual.patch_embed = torch.nn.Linear(2, 2)
+    visual.blocks = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+    visual.post_layernorm = torch.nn.LayerNorm(2)
+    visual.downsample = torch.nn.Conv2d(2, 2, 1)
+    visual.merger = torch.nn.Linear(2, 2)
+    return visual
+
+
+@pytest.mark.parametrize(
+    ("freeze_vision_model", "freeze_vision_projection", "frozen"),
+    [
+        (True, False, {"patch_embed", "blocks", "post_layernorm"}),
+        (False, True, {"downsample", "merger"}),
+        (True, True, {"patch_embed", "blocks", "post_layernorm", "downsample", "merger"}),
+    ],
+)
+def test_freeze_covers_every_vision_submodule(
+    freeze_vision_model, freeze_vision_projection, frozen
+):
+    """The vision model is every vision submodule but the projection (spatial merge + merger)."""
+    model = _model()
+    model.visual = _vision_stand_in()
+    model.freeze(
+        freeze_language_model=False,
+        freeze_vision_model=freeze_vision_model,
+        freeze_vision_projection=freeze_vision_projection,
+    )
+    for name, module in model.visual.named_children():
+        for param in module.parameters():
+            assert param.requires_grad is (name not in frozen), name
+
+
+def test_freezing_vision_model_and_projection_freezes_the_whole_hf_vision_tower():
+    modeling = pytest.importorskip("transformers.models.glm5_next.modeling_glm5_next")
+    configuration = pytest.importorskip("transformers.models.glm5_next.configuration_glm5_next")
+    vision_config = configuration.Glm5NextVisionConfig(
+        depth=1, hidden_size=64, intermediate_size=128, num_heads=2, out_hidden_size=32
+    )
+    model = _model()
+    model.visual = modeling.Glm5NextVisionModel._from_config(vision_config)
+    model.freeze(
+        freeze_language_model=False, freeze_vision_model=True, freeze_vision_projection=False
+    )
+    trainable = {
+        name.split(".")[0] for name, p in model.visual.named_parameters() if p.requires_grad
+    }
+    assert trainable == set(GLM53FlashModel.VISION_PROJECTION_MODULES)
+    model.freeze(
+        freeze_language_model=False, freeze_vision_model=False, freeze_vision_projection=True
+    )
+    assert not any(p.requires_grad for p in model.visual.parameters())
+
+
 def test_builder_supplies_language_model_and_process_groups():
     model = _model(tp=2)
     assert model._process_groups() is model.pg_collection

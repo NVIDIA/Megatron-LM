@@ -639,10 +639,21 @@ class GLM53FlashModel(MegatronModule):
             cp_group=cp_group,
         )
 
+    # The vision tower's projection to the language model's width: the spatial-merge convolution
+    # and the merger MLP. Every other vision submodule (patch embedding, blocks, post-norm) is the
+    # vision model.
+    VISION_PROJECTION_MODULES = ("downsample", "merger")
+
     def freeze(
         self, freeze_language_model: bool, freeze_vision_model: bool, freeze_vision_projection: bool
     ):
-        """Freeze model modules (set requires_grad=False)."""
+        """Freeze model modules (set requires_grad=False).
+
+        Args:
+            freeze_language_model: Freeze the language model.
+            freeze_vision_model: Freeze every vision-tower submodule except the projection.
+            freeze_vision_projection: Freeze the projection (``VISION_PROJECTION_MODULES``).
+        """
         modules = []
         if (
             freeze_language_model
@@ -650,14 +661,14 @@ class GLM53FlashModel(MegatronModule):
             and self.language_model is not None
         ):
             modules.append(self.language_model)
-        if freeze_vision_model and hasattr(self, "visual") and self.visual is not None:
-            if hasattr(self.visual, "patch_embed"):
-                modules.append(self.visual.patch_embed)
-            if hasattr(self.visual, "blocks"):
-                modules.append(self.visual.blocks)
-        if freeze_vision_projection and hasattr(self, "visual") and self.visual is not None:
-            if hasattr(self.visual, "merger"):
-                modules.append(self.visual.merger)
+        visual = getattr(self, "visual", None)
+        if visual is not None:
+            for name, module in visual.named_children():
+                is_projection = name in self.VISION_PROJECTION_MODULES
+                if (freeze_vision_projection and is_projection) or (
+                    freeze_vision_model and not is_projection
+                ):
+                    modules.append(module)
         for module in modules:
             for param in module.parameters():
                 param.requires_grad = False
