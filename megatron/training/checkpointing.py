@@ -2725,6 +2725,9 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
     if not hasattr(checkpoint_args, 'gdp_num_householder'):
         setattr(checkpoint_args, 'gdp_num_householder', 3)
     _set_arg('gdp_num_householder', force=True)
+    # Batch-invariant GDP rounds its state at block boundaries, so serving must use the
+    # trained block size. Checkpoints without the argument keep the launch value.
+    _set_arg('gdp_batch_invariant_block_size', force=True)
     # Restore the saved numerical policy when using checkpoint args, but allow an
     # explicit CLI value to enable or adjust it when resuming an older checkpoint.
     _set_arg('gdp_g_clamp_value')
