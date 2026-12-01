@@ -4,6 +4,7 @@ import argparse
 import json
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -25,7 +26,7 @@ from megatron.core.optimizer.param_norm_constraints import (
     ParamNormConstraint,
     ParamNormPlan,
     _bind_param_norm_constraint,
-    collect_param_norm_constraints,
+    _collect_param_norm_constraints,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
@@ -263,9 +264,9 @@ def test_shared_weight_declarations_must_agree_on_vector_axis(output_axis):
 
     if output_axis == "columns":
         with pytest.raises(ValueError, match=r"Conflicting norm constraints for chunk1\.weight"):
-            collect_param_norm_constraints([embedding, output], recipe)
+            _collect_param_norm_constraints([embedding, output], recipe)
     else:
-        (constraint,) = collect_param_norm_constraints([embedding, output], recipe)
+        (constraint,) = _collect_param_norm_constraints([embedding, output], recipe)
         assert constraint.parameter is embedding.weight
 
 
@@ -420,13 +421,45 @@ def test_embedding_min_norm_rejects_optimizer_cpu_offload(offload_fraction):
 def test_embedding_min_norm_rejects_non_distributed_embedding_optimizer():
     embedding = torch.nn.Parameter(torch.zeros(2, 2, dtype=torch.bfloat16))
     embedding.is_word_embedding_parameter = True
+    groups = [{"params": [embedding]}]
+    assert ParamNormCheck.owner_error(OptimizerConfig(), [], groups, "replicated adam") is None
 
     with pytest.raises(ValueError, match="distributed optimizer, but .* replicated adam"):
         _get_megatron_optimizer_based_on_param_groups(
-            OptimizerConfig(embedding_min_norm=1.0, bf16=True),
-            model_chunks=[],
-            param_groups=[{"params": [embedding]}],
+            OptimizerConfig(embedding_min_norm=1.0, bf16=True), model_chunks=[], param_groups=groups
         )
+
+
+@pytest.mark.parametrize("case", ["stub", "active", "direct"])
+def test_factory_registers_distributed_optimizer_once(monkeypatch, case):
+    """Every optimizer built for a factory check contributes one plan, including real stubs."""
+    chunk = torch.nn.Linear(2, 2, bias=False)
+    chunk.ddp_config = DistributedDataParallelConfig()
+    config = OptimizerConfig(use_distributed_optimizer=True, lr=0.1)
+    params, plan, dp = [], None, object()
+    if case == "active":
+        params, plan = [{"params": [chunk.weight]}], ParamNormPlan(())
+        monkeypatch.setattr(optimizer_factory, "USING_PYTORCH_OPTIMIZER", True)
+        monkeypatch.setattr(
+            optimizer_factory,
+            "DistributedOptimizer",
+            Mock(return_value=SimpleNamespace(_param_norm_plan=plan, is_stub_optimizer=False)),
+        )
+    else:
+        # Exercise the real stub constructor without allocating the base class's CUDA buffers.
+        monkeypatch.setattr(MixedPrecisionOptimizer, "__init__", lambda *_: None)
+    check = None if case == "direct" else Mock(spec=ParamNormCheck)
+    optimizer = _get_megatron_optimizer_based_on_param_groups(
+        config,
+        [chunk],
+        params,
+        data_parallel_group=dp,
+        pg_collection=ProcessGroupCollection(),
+        param_norm_check=check,
+    )
+    assert optimizer._param_norm_plan is plan
+    if check is not None:
+        check.record_distributed_optimizer.assert_called_once_with(plan, dp, stub=case == "stub")
 
 
 @pytest.fixture
@@ -454,6 +487,44 @@ def factory_peers(request):
         yield peers
     finally:
         dist.destroy_process_group(peers)
+
+
+def test_muon_rejects_constrained_parameter_without_factory_check(monkeypatch, factory_peers):
+    model = torch.nn.Linear(2, 2, bias=False)
+    model.weight.is_word_embedding_parameter = True
+    monkeypatch.setattr(optimizer_factory, "HAVE_EMERGING_OPTIMIZERS", True)
+    with pytest.raises(
+        ValueError, match="^embedding_min_norm .* weight is optimized by replicated muon$"
+    ):
+        optimizer_factory._get_megatron_emerging_optimizer(
+            OptimizerConfig(optimizer="muon", embedding_min_norm=1.0),
+            [model],
+            {},
+            ProcessGroupCollection(),
+            factory_peers,
+        )
+
+
+def test_fsdp_muon_adam_receives_factory_norm_check(monkeypatch, factory_peers):
+    """An FSDP v2 chunk with the floor disabled can assign its weight to Muon's Adam fallback."""
+    model = torch.nn.Linear(2, 2, bias=False)
+    model.weight.use_muon = False
+    build_adam = Mock(return_value=SimpleNamespace())
+    monkeypatch.setattr(optimizer_factory, "HAVE_EMERGING_OPTIMIZERS", True)
+    monkeypatch.setattr(optimizer_factory, "FullyShardedDataParallelV2", torch.nn.Linear)
+    monkeypatch.setattr(optimizer_factory, "is_te_min_version", lambda *_: True)
+    monkeypatch.setattr(
+        optimizer_factory, "_get_megatron_optimizer_based_on_param_groups", build_adam
+    )
+    get_megatron_optimizer(
+        OptimizerConfig(optimizer="muon", muon_split_qkv=False),
+        [model],
+        pg_collection=ProcessGroupCollection(),
+        param_group_process_group=factory_peers,
+    )
+    kwargs = build_adam.call_args.kwargs
+    assert kwargs["config"].optimizer == "adam"
+    assert kwargs["param_norm_check"].process_group is factory_peers
 
 
 def test_megatron_fsdp_v2_rejects_floor_even_without_muon_wrappers(monkeypatch, factory_peers):

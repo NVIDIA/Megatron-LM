@@ -804,11 +804,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 used by distributed checkpointing logic.
             distributed_optimizer_instance_id (int): Unique identifier for the
                 distributed optimizer instance.
-            param_norm_check (ParamNormCheck, optional): Internal to get_megatron_optimizer,
-                which checks parameter norm plans on all construction peers before training.
-                Without it, as for direct callers, binding errors raise here and peers are not
-                compared: every DP peer must build this optimizer with the same config, param
-                groups and buffers, as for its other collectives.
+            param_norm_check (ParamNormCheck, optional): Receives local plan setup errors so
+                get_megatron_optimizer can raise them on every construction peer. Direct callers
+                receive binding errors immediately and must supply matching configs, parameter
+                groups and buffers on DP peers.
         """
 
         if has_config_logger_enabled(config):
@@ -837,8 +836,6 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # but still need a stub DistributedOptimizer class
         if optimizer is None:
             self.is_stub_optimizer = True
-            if param_norm_check is not None:
-                param_norm_check.record_distributed_optimizer(None, data_parallel_group, stub=True)
             return
 
         self.is_stub_optimizer = False
@@ -956,7 +953,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         return param_range.start, param_range.end
 
     def _configure_param_norm_constraints(self, param_norm_check: Optional[ParamNormCheck]) -> None:
-        """Build the configured plan and record setup with the factory check, if supplied."""
+        """Build the local plan and report setup errors to the factory check, if supplied."""
         recipe = get_param_norm_recipe(self.config)
         if recipe is not None:
             try:
@@ -983,10 +980,6 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 if param_norm_check is None:
                     raise
                 param_norm_check.record_error(error)
-        if param_norm_check is not None:
-            param_norm_check.record_distributed_optimizer(
-                self._param_norm_plan, self.data_parallel_group, stub=False
-            )
 
     @torch.no_grad()
     def _post_optimizer_step(self) -> None:

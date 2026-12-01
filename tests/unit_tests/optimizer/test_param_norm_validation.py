@@ -16,7 +16,7 @@ from megatron.core.optimizer import _get_megatron_optimizer_based_on_param_group
 from megatron.core.optimizer import param_norm_constraints as norm_binding
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
-from megatron.core.optimizer.param_norm_constraints import ParamNormCheck, get_param_norm_recipe
+from megatron.core.optimizer.param_norm_constraints import ParamNormCheck
 from megatron.core.process_groups_config import ProcessGroupCollection
 
 TIMEOUT = timedelta(seconds=30)
@@ -102,15 +102,14 @@ def _setup(
     expert optimizer with an empty norm plan on that DP group.
     """
     config = OptimizerConfig(use_distributed_optimizer=True, embedding_min_norm=threshold)
-    check = ParamNormCheck(
-        [chunk], get_param_norm_recipe(config), pg or ProcessGroupCollection(), peers
-    )
+    check = ParamNormCheck([chunk], config, pg or ProcessGroupCollection(), peers)
     _get_param_groups([chunk], config, {}, peers, check)  # Peers agree on whether to check.
     optimizer = _optimizer(chunk, config, dp, local_range)
-    if stub:  # As DistributedOptimizer.__init__ records a stub before returning.
+    if stub:
         check.record_distributed_optimizer(None, dp, stub=True)
     for _ in range(0 if stub else owners):
         optimizer._configure_param_norm_constraints(check)
+        check.record_distributed_optimizer(optimizer._param_norm_plan, dp, stub=False)
     if expert is not None:
         check.record_distributed_optimizer(norm_binding.ParamNormPlan(()), expert, stub=False)
     check.validate()
@@ -236,9 +235,11 @@ def test_precision_aware_optimizer_error_reaches_construction_peers(groups):
         embedding_min_norm=1.0,
         use_precision_aware_optimizer=peers.rank() == 0,
     )
-    check = ParamNormCheck([chunk], get_param_norm_recipe(config), ProcessGroupCollection(), peers)
+    check = ParamNormCheck([chunk], config, ProcessGroupCollection(), peers)
     _get_param_groups([chunk], config, {}, peers, check)
-    _optimizer(chunk, config, peers)._configure_param_norm_constraints(check)
+    optimizer = _optimizer(chunk, config, peers)
+    optimizer._configure_param_norm_constraints(check)
+    check.record_distributed_optimizer(optimizer._param_norm_plan, peers, stub=False)
     with pytest.raises(
         ValueError, match="setup failed on rank 0: .*requires optimizer-managed FP32"
     ):
@@ -360,12 +361,26 @@ def test_unsupported_owner_fails_on_all_construction_peers(groups, monkeypatch):
     tables = [("weight", _marked([[0.25, 0.0]]))] if peers.rank() == 0 else []
     chunk = _chunk(tables + [("other", torch.nn.Parameter(torch.ones(2, 2)))])
     config = OptimizerConfig(lr=0.1, embedding_min_norm=1.0)
-    check = ParamNormCheck([chunk], get_param_norm_recipe(config), ProcessGroupCollection(), peers)
+    check = ParamNormCheck([chunk], config, ProcessGroupCollection(), peers)
     param_groups = _get_param_groups([chunk], config, {}, peers, check)
     _get_megatron_optimizer_based_on_param_groups(
         config, [chunk], param_groups, pg_collection=check.pg_collection, param_norm_check=check
     )
     with pytest.raises(ValueError, match="on rank 0: .* weight is optimized by replicated adam"):
+        check.validate()
+
+
+def test_owner_recipe_error_reaches_all_construction_peers(groups, monkeypatch):
+    peers, _ = groups
+    chunk = _chunk([("weight", torch.nn.Parameter(torch.ones(2, 2)))])
+    config = OptimizerConfig(embedding_min_norm=1.0)
+    check = ParamNormCheck([chunk], config, ProcessGroupCollection(), peers)
+    param_groups = _get_param_groups([chunk], config, {}, peers, check)
+    with monkeypatch.context() as patch:
+        if peers.rank() == 0:
+            patch.setattr(check, "recipe", _raises(RuntimeError("recipe failed")))
+        check.require_distributed_optimizer(param_groups, "replicated adam")
+    with pytest.raises(RuntimeError, match="setup failed on rank 0: recipe failed"):
         check.validate()
 
 
@@ -384,11 +399,13 @@ def test_overlap_split_compares_each_optimizer(groups, case):
     threshold = 2.0 if case == "stub-first-optimizer" and not first else 1.0
     config = OptimizerConfig(use_distributed_optimizer=True, embedding_min_norm=threshold)
     chunks = [_chunk(chunk_tables) for chunk_tables in tables]
-    check = ParamNormCheck(chunks, get_param_norm_recipe(config), ProcessGroupCollection(), peers)
+    check = ParamNormCheck(chunks, config, ProcessGroupCollection(), peers)
     for chunk in chunks:
         _get_param_groups([chunk], config, {}, peers, check)
         if any(param.requires_grad for param in chunk.parameters()):
-            _optimizer(chunk, config, peers)._configure_param_norm_constraints(check)
+            optimizer = _optimizer(chunk, config, peers)
+            optimizer._configure_param_norm_constraints(check)
+            check.record_distributed_optimizer(optimizer._param_norm_plan, peers, stub=False)
         else:
             check.record_distributed_optimizer(None, peers, stub=True)
     with pytest.raises(ValueError, match=r"differ in reduction group \[.*\] of DistributedOpt"):

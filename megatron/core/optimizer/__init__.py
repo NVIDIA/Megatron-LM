@@ -89,11 +89,7 @@ from .optimizer_config import (
     SGDOptimizerConfig,
     resolve_layer_wise_distributed_optimizer,
 )
-from .param_norm_constraints import (
-    ParamNormCheck,
-    collect_param_norm_constraints,
-    get_param_norm_recipe,
-)
+from .param_norm_constraints import ParamNormCheck
 
 logger = logging.getLogger(__name__)
 
@@ -558,34 +554,6 @@ def _omit_empty_local_shards(param_groups: List[Dict]) -> List[Dict]:
     return [param_group for param_group in param_groups if param_group['params']]
 
 
-def _require_distributed_optimizer_for_param_norm_constraints(
-    config: OptimizerConfig,
-    model_chunks: List[MegatronModule],
-    param_groups: List,
-    owner: str,
-    param_norm_check: Optional[ParamNormCheck] = None,
-) -> None:
-    """Report the first constrained parameter assigned to an owner outside DistributedOptimizer.
-
-    With get_megatron_optimizer's check, record the error so that all construction peers raise
-    it together; otherwise raise it here.
-    """
-    recipe = get_param_norm_recipe(config)
-    if recipe is None:
-        return
-    params = [param for param_group in param_groups for param in param_group["params"]]
-    selected = collect_param_norm_constraints(model_chunks, recipe, params)
-    if not selected:
-        return
-    error = ValueError(
-        "embedding_min_norm requires the distributed optimizer, but "
-        f"{selected[0].name} is optimized by {owner}"
-    )
-    if param_norm_check is None:
-        raise error
-    param_norm_check.record_error(error)
-
-
 def _get_megatron_optimizer_based_on_param_groups(
     config: OptimizerConfig,
     model_chunks: List[MegatronModule],
@@ -625,9 +593,11 @@ def _get_megatron_optimizer_based_on_param_groups(
     # Callers are responsible for splitting by optimizer type before calling this function.
 
     if not config.use_distributed_optimizer:
-        _require_distributed_optimizer_for_param_norm_constraints(
-            config, model_chunks, param_groups, f"replicated {config.optimizer}", param_norm_check
-        )
+        owner = f"replicated {config.optimizer}"
+        if param_norm_check is not None:
+            param_norm_check.require_distributed_optimizer(param_groups, owner)
+        elif error := ParamNormCheck.owner_error(config, model_chunks, param_groups, owner):
+            raise error
 
     # When freezing sub-models we may have no trainable parameters on a rank and
     # hence an empty param_groups. However, we still need to create an optimizer
@@ -803,6 +773,10 @@ def _get_megatron_optimizer_based_on_param_groups(
             distributed_optimizer_instance_id=distributed_optimizer_instance_id,
             param_norm_check=param_norm_check,
         )
+        if param_norm_check is not None:
+            param_norm_check.record_distributed_optimizer(
+                optimizer._param_norm_plan, data_parallel_group, stub=optimizer.is_stub_optimizer
+            )
         # This is needed for case where num_distributed_optimizer_instances > 1. In this case,
         # weight gradients are all-reduced across optimizer instances, so each instance has
         # the duplicated weight gradients, need to reduce gradient stats inside each instance.
@@ -1103,9 +1077,11 @@ def _get_megatron_emerging_optimizer(
         # in ``_EMERGING_OPTIMIZERS`` (e.g., Lion) fall through to the standard fallback path.
         if opt_name == eopt_name and opt_name in _EMERGING_OPTIMIZERS:
             wrapper = "layer-wise" if use_layer_wise else "replicated"
-            _require_distributed_optimizer_for_param_norm_constraints(
-                config, model_chunks, groups, f"{wrapper} {eopt_name}", param_norm_check
-            )
+            owner = f"{wrapper} {eopt_name}"
+            if param_norm_check is not None:
+                param_norm_check.require_distributed_optimizer(groups, owner)
+            elif error := ParamNormCheck.owner_error(config, model_chunks, groups, owner):
+                raise error
             optimizer, init_state_fn = _create_emerging_optimizer(
                 config, groups, eopt_name, model_chunks, pg_collection
             )
@@ -1368,7 +1344,7 @@ def get_megatron_optimizer(
     # During setup, construction peers share compatibility errors and check that their norm
     # plans agree. Each DistributedOptimizer applies its plan after each successful update.
     param_norm_check = ParamNormCheck(
-        model_chunks, get_param_norm_recipe(config), pg_collection, param_group_process_group
+        model_chunks, config, pg_collection, param_group_process_group
     )
     is_mfsdp_v2 = isinstance(model_chunks[0], FullyShardedDataParallelV2)
     ddp_config = getattr(model_chunks[0], "ddp_config", None)  # None without a DDP wrapper.

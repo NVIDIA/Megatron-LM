@@ -140,7 +140,7 @@ def get_param_norm_recipe(config) -> ParamNormRecipe | None:
     return EmbeddingMinNormRecipe(config.embedding_min_norm)
 
 
-def collect_param_norm_constraints(
+def _collect_param_norm_constraints(
     model_chunks: Sequence[torch.nn.Module],
     recipe: ParamNormRecipe,
     params: Sequence[torch.nn.Parameter] | None = None,
@@ -330,7 +330,7 @@ class ParamNormPlan:
         chunk_of = {p: chunk for chunk in reversed(model_chunks) for p in chunk.parameters()}
         entries = []
         stats = EmbeddingMinNormStats()
-        for constraint in collect_param_norm_constraints(model_chunks, recipe, params):
+        for constraint in _collect_param_norm_constraints(model_chunks, recipe, params):
             entry = _bind_param_norm_constraint(
                 constraint,
                 chunk=chunk_of.get(constraint.parameter, model_chunks[0]),
@@ -491,6 +491,8 @@ _ERROR_TYPES = (ValueError, TypeError, NotImplementedError, RuntimeError)
 class ParamNormCheck:
     """One coordinated setup check per ``get_megatron_optimizer`` call.
 
+    The factory calls ``require_distributed_optimizer`` for parameter groups assigned to other
+    optimizers and ``record_distributed_optimizer`` for each distributed optimizer it builds.
     All construction peers (``process_group``) enter the same collectives. ``_get_param_groups``
     exchanges whether any peer has a recipe, so peers without one still join, and raises errors
     recorded so far on every peer. Once all optimizers exist, ``validate`` raises the first
@@ -507,17 +509,46 @@ class ParamNormCheck:
     Vocabulary partitions hold distinct rows and are compared within the construction group.
     """
 
-    def __init__(
-        self, model_chunks, recipe: ParamNormRecipe | None, pg_collection, process_group
-    ) -> None:
+    def __init__(self, model_chunks, config, pg_collection, process_group) -> None:
         self.model_chunks = model_chunks
-        self.recipe = recipe
+        self.recipe = get_param_norm_recipe(config)
         self.pg_collection = pg_collection
         self.process_group = process_group
         self.required = False
         self.error: tuple[type, str] | None = None
         self._cause: Exception | None = None
         self._optimizer_records = []
+
+    @staticmethod
+    def _unsupported_owner_error(model_chunks, recipe, param_groups, owner) -> ValueError | None:
+        if recipe is None:
+            return None
+        params = [param for group in param_groups for param in group["params"]]
+        selected = _collect_param_norm_constraints(model_chunks, recipe, params)
+        if not selected:
+            return None
+        return ValueError(
+            "embedding_min_norm requires the distributed optimizer, but "
+            f"{selected[0].name} is optimized by {owner}"
+        )
+
+    @staticmethod
+    def owner_error(config, model_chunks, param_groups, owner: str) -> ValueError | None:
+        """Return a direct caller's local ownership error without using a process group."""
+        return ParamNormCheck._unsupported_owner_error(
+            model_chunks, get_param_norm_recipe(config), param_groups, owner
+        )
+
+    def require_distributed_optimizer(self, param_groups, owner: str) -> None:
+        """Record an ownership or recipe error for all construction peers to raise together."""
+        try:
+            error = self._unsupported_owner_error(
+                self.model_chunks, self.recipe, param_groups, owner
+            )
+        except Exception as cause:  # A rank can also fail while collecting its declarations.
+            error = cause
+        if error is not None:
+            self.record_error(error)
 
     def record_error(self, error: Exception) -> None:
         """Keep the first local error for every peer to raise.
@@ -551,7 +582,7 @@ class ParamNormCheck:
             try:
                 constraints = []
                 if self.recipe is not None:
-                    constraints = collect_param_norm_constraints(self.model_chunks, self.recipe)
+                    constraints = _collect_param_norm_constraints(self.model_chunks, self.recipe)
                 self._check_owners(constraints)
                 tables, tied = self._tables(), self._tied_report(constraints)
             except Exception as error:  # Peers wait for this rank in the gather below.
