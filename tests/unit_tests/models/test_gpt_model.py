@@ -835,8 +835,15 @@ def _yarn_gpt_model(apply_rope_fusion, rotary_fraction):
     return model
 
 
-def _yarn_dynamic_logits(model, prompt, next_token):
-    """Logits of a prefill step and one decode step with dynamic batching."""
+def _drop_rotary_pos_emb(module, args, kwargs):
+    kwargs["rotary_pos_emb"] = None
+    return args, kwargs
+
+
+def _yarn_dynamic_logits(model, prompt, next_token, decode_model=None, decode_rope=True):
+    """Logits of a prefill step and one decode step with dynamic batching. The decode step runs
+    `decode_model` (default `model`) on the KV cache the prefill wrote, and passes
+    rotary_pos_emb=None to attention if `decode_rope` is False."""
     config = model.config
     context = DynamicInferenceContext(
         model_config=TransformerConfig(
@@ -861,16 +868,26 @@ def _yarn_dynamic_logits(model, prompt, next_token):
     )
     logits = []
     for step in range(2):
+        step_model = decode_model if step == 1 and decode_model is not None else model
+        hooks = []
+        if step == 1 and not decode_rope:
+            hooks = [
+                module.register_forward_pre_hook(_drop_rotary_pos_emb, with_kwargs=True)
+                for module in step_model.modules()
+                if isinstance(module, Attention)
+            ]
         context.initialize_attention_state()
         input_ids, position_ids = context.current_input_and_position_ids()
         with InferenceMode.active():
-            out = model.forward(
+            out = step_model.forward(
                 input_ids=input_ids,
                 position_ids=position_ids,
                 attention_mask=None,
                 inference_context=context,
                 runtime_gather_output=True,
             )
+        for hook in hooks:
+            hook.remove()
         logits.append(out[0, : context.active_token_count].float())
         if step == 0:
             context.update_requests(
@@ -906,10 +923,10 @@ def _yarn_static_logits(model, prompt, next_token):
 
 
 class TestYarnRopeFusionInference:
-    """YaRN with RoPE fusion puts the concentration factor squared in the softmax scale and takes
-    back out of q what a forward doesn't rotate. Inference must count the rotated sides before the
-    KV cache update rotates the key, and partial RoPE must keep the factor on the key that goes
-    into the cache. Both must give the logits of the path without RoPE fusion."""
+    """YaRN with RoPE fusion puts the concentration factor squared in the softmax scale. With an
+    inference context, RoPE keeps the factor (as without RoPE fusion) and q gives the square back,
+    so keys cached after RoPE are the same with or without RoPE fusion. The logits must match the
+    path without RoPE fusion, also when one path reads a KV cache that the other wrote."""
 
     def setup_method(self, method):
         Utils.initialize_model_parallel(1, 1)
@@ -940,11 +957,43 @@ class TestYarnRopeFusionInference:
             rope_utils, "fused_apply_rotary_pos_emb", wraps=rope_utils.fused_apply_rotary_pos_emb
         ) as fused_rope:
             got_steps = run(fused, prompt, next_token)
-        # The whole head uses TE's fused RoPE; partial RoPE keeps the factor in the unfused one.
-        assert (fused_rope.call_count > 0) == (rotary_fraction == 1.0)
+        # Inference keeps the factor in RoPE, so TE's fused RoPE doesn't run.
+        assert fused_rope.call_count == 0
         for got, ref in zip(got_steps, ref_steps):
-            # The kernels round differently in BF16 (up to ~1.4e-2 of the max); one wrong power of
-            # the factor is off by 8e-2 or more.
+            # The paths round differently in BF16; one wrong power of the factor is off by 8e-2 or
+            # more.
+            torch.testing.assert_close(got, ref, rtol=0, atol=4e-2 * ref.abs().max().item())
+
+    @pytest.mark.parametrize(
+        "prefill_fused, decode_fused, decode_rope",
+        [(True, False, True), (False, True, True), (True, True, False)],
+        ids=["fused_prefill_unfused_decode", "unfused_prefill_fused_decode", "decode_without_rope"],
+    )
+    @torch.inference_mode()
+    def test_kv_cache_transition_matches_unfused(self, prefill_fused, decode_fused, decode_rope):
+        """A KV cache written with RoPE fusion is read without it and the other way around, as when
+        a prefill worker hands its cache to a decode worker. A decode step without RoPE reads prompt
+        keys cached with RoPE. Each must give the logits of the path without RoPE fusion."""
+        if not is_fa_min_version("2.7.3"):
+            pytest.skip("need latest flash attn for dynamic batching")
+        unfused = _yarn_gpt_model(False, 1.0)
+        fused = _yarn_gpt_model(True, 1.0)
+        fused.load_state_dict(unfused.state_dict())
+        assert fused.decoder.layers[0].self_attention._yarn_factor_in_softmax_scale
+        unfused = Float16Module(unfused.config, unfused).cuda().eval()
+        fused = Float16Module(fused.config, fused).cuda().eval()
+
+        prompt = torch.arange(1, 11, dtype=torch.long, device="cuda")
+        next_token = torch.tensor([7], device="cuda")
+        ref_steps = _yarn_dynamic_logits(unfused, prompt, next_token, decode_rope=decode_rope)
+        got_steps = _yarn_dynamic_logits(
+            fused if prefill_fused else unfused,
+            prompt,
+            next_token,
+            decode_model=fused if decode_fused else unfused,
+            decode_rope=decode_rope,
+        )
+        for got, ref in zip(got_steps, ref_steps):
             torch.testing.assert_close(got, ref, rtol=0, atol=4e-2 * ref.abs().max().item())
 
 
