@@ -4,6 +4,7 @@
 
 from contextlib import nullcontext
 from dataclasses import replace
+from weakref import ref
 
 import pytest
 import torch
@@ -102,7 +103,17 @@ def _moe_config(mla=False, hybrid=False):
     )
 
 
-def _build_moe_model(config, process_groups, hybrid, capture_modules, strategy, graphs):
+def _build_moe_model(
+    config,
+    process_groups,
+    hybrid,
+    capture_modules,
+    strategy,
+    graphs,
+    *,
+    weight_slots=False,
+    prefetch_size=None,
+):
     torch.manual_seed(1234)
     model_parallel_cuda_manual_seed(1234, te_rng_tracker=True, force_reset_rng=True)
     model_config = replace(
@@ -110,6 +121,7 @@ def _build_moe_model(config, process_groups, hybrid, capture_modules, strategy, 
         expert_model_parallel_size=process_groups.ep.size(),
         cuda_graph_impl="transformer_engine" if graphs else "none",
         cuda_graph_modules=capture_modules,
+        cuda_graph_fsdp_weight_slots=graphs and weight_slots,
     )
     model_type = HybridModel if hybrid else GPTModel
     model_options = (
@@ -145,6 +157,7 @@ def _build_moe_model(config, process_groups, hybrid, capture_modules, strategy, 
             use_distributed_optimizer=False,
             data_parallel_sharding_strategy=strategy,
             megatron_fsdp_main_grads_dtype=torch.float32,
+            suggested_communication_unit_size=prefetch_size,
         ),
         module=model,
         pg_collection=process_groups,
@@ -212,18 +225,30 @@ def _rng_contents():
 
 
 @pytest.mark.parametrize(
-    "hybrid,mla,strategy,scopes,separate_streams",
+    "hybrid,mla,strategy,scopes,separate_streams,weight_slots",
     [
-        pytest.param(False, False, "optim_grads_params", PARTIAL_SCOPES, False, id="gpt-zero3"),
-        pytest.param(False, True, "optim_grads", ("attn", "moe_router"), True, id="mla-zero2"),
-        pytest.param(True, False, "optim", PARTIAL_SCOPES, True, id="hybrid-zero1"),
+        pytest.param(
+            False, False, "optim_grads_params", PARTIAL_SCOPES, False, False, id="gpt-zero3"
+        ),
+        pytest.param(
+            False, True, "optim_grads", ("attn", "moe_router"), True, False, id="mla-zero2"
+        ),
+        pytest.param(True, False, "optim", PARTIAL_SCOPES, True, False, id="hybrid-zero1"),
+        pytest.param(
+            False, False, "optim_grads_params", PARTIAL_SCOPES, True, True, id="gpt-zero3-slots"
+        ),
     ],
 )
 def test_partial_cuda_graph_moe_matches_eager(
-    process_groups, hybrid, mla, strategy, scopes, separate_streams, monkeypatch
+    process_groups, hybrid, mla, strategy, scopes, separate_streams, weight_slots, monkeypatch
 ):
     """Check MoE training parity, communication streams and retained weight lifetime."""
     config = replace(_moe_config(mla, hybrid), attention_dropout=0.1, hidden_dropout=0.1)
+    if weight_slots:
+        if process_groups.dp.size() < 2:
+            pytest.skip("Shared weight slots require actually sharded weights.")
+        # The first and third captured layers reuse one slot; the middle layer is MoE.
+        config = replace(config, num_layers=3, moe_layer_freq=[0, 1, 0])
     recapture = strategy == "optim_grads_params"
     torch.manual_seed(4321 + torch.distributed.get_rank())
     batches = [
@@ -243,13 +268,22 @@ def test_partial_cuda_graph_moe_matches_eager(
         assert (streams[0] != streams[1]) == separate_streams
         with fully_shard_context(context):
             model, optimizer = _build_moe_model(
-                config, process_groups, hybrid, list(scopes), strategy, graphs
+                config,
+                process_groups,
+                hybrid,
+                list(scopes),
+                strategy,
+                graphs,
+                weight_slots=weight_slots,
+                prefetch_size=2**30 if weight_slots else None,
             )
         groups = [
             group for layer in model.module.decoder.layers for group in layer.parameter_groups
         ]
         helper = None
         pointers = {}
+        private_buffers = {group: group._unsharded_model_weight for group in groups}
+        slot_storage_refs = []
         history = []
         try:
             for step, batch in enumerate(batches):
@@ -289,16 +323,40 @@ def test_partial_cuda_graph_moe_matches_eager(
                         for layer in helper.flattened_callables
                         for group in layer.parameter_groups
                     }
+                    if weight_slots:
+                        layers = helper.flattened_callables
+                        assert len(layers) == 3
+                        slots = [layer._cuda_graph_weight_slot for layer in layers]
+                        assert slots[0] is slots[2] and slots[1] is not slots[0]
+                        assert all(slot.owner is None for slot in slots)
+                        assert sum(slot.buffer.numel() for slot in slots[:2]) < sum(
+                            private_buffers[group].local_buffer.numel() for group in pointers
+                        )
+                        slot_storage_refs = [
+                            ref(slot.buffer.untyped_storage()) for slot in slots[:2]
+                        ]
+                        del slots
                 elif graphs and recapture and step == 5:
                     helper.delete_cuda_graphs()
                     assert all(not layer.te_cuda_graphs for layer in helper.flattened_callables)
                     assert all(not group._retain_unsharded_storage for group in groups)
                     for group in pointers:
                         buffer = group._unsharded_model_weight
+                        assert buffer is private_buffers[group]
                         if not buffer.is_alias_of(group.model_weight):
                             assert not buffer.is_allocated
+                    assert all(storage_ref() is None for storage_ref in slot_storage_refs)
                     helper = None
                     pointers.clear()
+
+                if weight_slots and step == 4:
+                    model.eval()
+                    tokens = batch[0, :, :-1].contiguous()
+                    positions = torch.arange(16, device="cuda").unsqueeze(0)
+                    mask = ~torch.ones((1, 1, 16, 16), device="cuda", dtype=torch.bool).tril()
+                    with torch.no_grad():
+                        for _ in range(2):
+                            history.append(model(tokens, positions, mask).cpu())
 
                 with (
                     torch.profiler.profile()
@@ -333,8 +391,15 @@ def test_partial_cuda_graph_moe_matches_eager(
     torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("cleanup_fails", [False, True], ids=["retry", "cleanup-error"])
-def test_partial_capture_rollback(process_groups, cleanup_fails, monkeypatch):
+@pytest.mark.parametrize(
+    "cleanup_fails,weight_slots",
+    [
+        pytest.param(False, False, id="retry"),
+        pytest.param(True, False, id="cleanup-error"),
+        pytest.param(False, True, id="slots-retry"),
+    ],
+)
+def test_partial_capture_rollback(process_groups, cleanup_fails, weight_slots, monkeypatch):
     """Restore capture state and surface the original error even if cleanup raises."""
     config = replace(_moe_config(), attention_dropout=0.1, hidden_dropout=0.1)
     torch.manual_seed(92)
@@ -342,7 +407,13 @@ def test_partial_capture_rollback(process_groups, cleanup_fails, monkeypatch):
 
     def warm_up(graphs):
         model, optimizer = _build_moe_model(
-            config, process_groups, False, list(PARTIAL_SCOPES), "optim_grads_params", graphs
+            config,
+            process_groups,
+            False,
+            list(PARTIAL_SCOPES),
+            "optim_grads_params",
+            graphs,
+            weight_slots=weight_slots,
         )
         for batch in batches[:3]:
             _train_moe_step(model, optimizer, batch, snapshot=False)
@@ -355,6 +426,9 @@ def test_partial_capture_rollback(process_groups, cleanup_fails, monkeypatch):
     model, optimizer = warm_up(True)
     helper = TECudaGraphHelper([model], model.config, 16, 1, [optimizer], process_groups)
     layers = helper.flattened_callables
+    private_buffers = {
+        group: group._unsharded_model_weight for layer in layers for group in layer.parameter_groups
+    }
     rng = _rng_contents()
     hook_names = ("_forward_pre_hooks", "_forward_hooks", "_backward_pre_hooks", "_backward_hooks")
     hooks = [{name: dict(getattr(layer, name)) for name in hook_names} for layer in layers]
@@ -413,7 +487,12 @@ def test_partial_capture_rollback(process_groups, cleanup_fails, monkeypatch):
                 assert all(getattr(layer, name) == original_hooks[name] for name in hook_names)
                 assert not layer._fsdp_cuda_graph_capturing
                 assert not layer.te_cuda_graphs
+                assert layer._cuda_graph_weight_slot is None
                 assert all(not group._retain_unsharded_storage for group in layer.parameter_groups)
+                assert all(
+                    group._unsharded_model_weight is private_buffers[group]
+                    for group in layer.parameter_groups
+                )
 
         if not cleanup_fails:
             helper.create_cudagraphs()

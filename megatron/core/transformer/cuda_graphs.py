@@ -14,6 +14,7 @@ from copy import deepcopy
 from dataclasses import dataclass, is_dataclass
 from enum import Enum
 from functools import partial
+from inspect import signature
 from itertools import chain, zip_longest
 from math import ceil
 from typing import Any, Dict, List
@@ -3596,10 +3597,23 @@ class TECudaGraphHelper:
         fsdp_modules = [
             layer for layer in self.flattened_callables if hasattr(layer, "fsdp_cuda_graph_capture")
         ]
+        use_fsdp_weight_slots = self.config.cuda_graph_fsdp_weight_slots
+        if use_fsdp_weight_slots and (
+            not fsdp_modules
+            or "capture_time_hooks" not in signature(make_graphed_callables).parameters
+        ):
+            raise ValueError(
+                "CUDA graph FSDP weight slots require MFSDP v2 and TE capture_time_hooks."
+            )
         if fsdp_modules and is_graph_capturing():
             raise RuntimeError("FSDP CUDA graph capture must be serialized.")
-        if any(layer.te_cuda_graphs for layer in fsdp_modules):
+        if any(layer.te_cuda_graphs or layer._cuda_graph_weight_slot for layer in fsdp_modules):
             raise RuntimeError("Delete existing CUDA graphs before recapturing FSDP modules.")
+        slot_layouts = (
+            fsdp_modules[0]._plan_cuda_graph_weight_slots(fsdp_modules)
+            if use_fsdp_weight_slots
+            else []
+        )
         rng_states = None
         if fsdp_modules:
             # Graph-safe RNG states are mutable Generators. A shallow snapshot
@@ -3630,6 +3644,12 @@ class TECudaGraphHelper:
                     rng_context = get_cuda_rng_tracker().fork()
                 else:
                     rng_context = nullcontext()
+                if slot_layouts:
+                    fsdp_modules[0]._share_cuda_graph_weights(slot_layouts)
+                    kwargs["capture_time_hooks"] = [
+                        layer._cuda_graph_weight_capture_hooks() if layer in fsdp_modules else None
+                        for layer in self.flattened_callables
+                    ]
                 with ExitStack() as stack:
                     for layer in fsdp_modules:
                         stack.enter_context(layer.fsdp_cuda_graph_capture())

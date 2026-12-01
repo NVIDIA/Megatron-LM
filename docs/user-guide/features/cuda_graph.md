@@ -216,6 +216,13 @@ TransformerLayer, including its eager MLP weights; HybridModel uses its existing
 attention and MLP/MoE layers. Routed-expert units outside capture retain their ordinary
 storage lifecycle. The integration adds no second parameter store.
 
+For BF16 ZeRO-3 training, `--cuda-graph-fsdp-weight-slots` opts into one or two
+fixed gathered-weight allocations shared by the captured, non-nested units in one
+FSDP context. Replicated and uncaptured weights are unchanged. This requires
+TE's `capture_time_hooks` (available in TE 2.20.2) to load real weights outside
+each capture phase. Prefetch stops when the next unit's slot is still in use,
+so the memory savings can come at the cost of shorter prefetch lookahead.
+
 Delete graphs with `TECudaGraphHelper.delete_cuda_graphs()` before releasing retained
 weight storage. Recapture uses a new helper for the existing model and optimizer, after
 deletion. Capture is serialized; nested capture or recapture over live graphs is rejected.
