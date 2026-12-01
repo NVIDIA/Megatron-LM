@@ -1327,9 +1327,22 @@ class MegatronFSDP(torch.nn.Module):
                     )
                 grad_acc_param_list = [p for p in module.parameters() if p.requires_grad]
             else:
-                grad_acc_param_list = [
-                    p for p in module.parameters(recurse=False) if p.requires_grad
-                ]
+                direct_params = tuple(module.parameters(recurse=False))
+                grad_acc_param_list = [p for p in direct_params if p.requires_grad]
+                if not self.enable_fine_grained_param_gather_backward_hook:
+                    # A projection outside a unit, such as hybrid MTP's eh_proj,
+                    # gets its row-wise weights from its own forward hook. Its
+                    # independently sharded MXFP8 columns also need a backward
+                    # gather before TE computes the input gradient.
+                    buffers = self.param_and_grad_buffer
+                    for param in direct_params:
+                        group = buffers.parameter_groups[buffers.param_to_param_group[param]]
+                        if (
+                            group.has_sharded_model_weights()
+                            and group.transpose_weight_buffer is not None
+                        ):
+                            _register_pre_backward_param_unshard_hook(module)
+                            break
 
             for param in grad_acc_param_list:
                 # Only register grad acc hook for parameters that require gradients.
