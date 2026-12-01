@@ -686,6 +686,17 @@ class CheckpointConfig:
     subprocess. Useful on MNNVL systems where fabric resources are exhausted.
     Only applies with the nvrx async strategy."""
 
+    msc_stream_part_size_bytes: int | None = None
+    """Stream torch_dist checkpoint files through multi-storage-client (MSC) multipart uploads with
+    parts of this many bytes (5 MiB to 5 GiB) instead of buffering each file whole in host memory.
+    Host memory per open file stays below (msc_stream_max_inflight_parts + 1) * part size. Requires
+    --enable-msc, multi-storage-client 1.6.0 or newer, and an MSC profile whose provider supports
+    streaming writes. Async saves also need nvidia-resiliency-ext with msc_writer_options."""
+
+    msc_stream_max_inflight_parts: int = 8
+    """Parts each streamed checkpoint file may upload concurrently before writes block.
+    Only applies with msc_stream_part_size_bytes."""
+
     fully_parallel_load: bool = field(default=False, metadata={"argparse_meta": {"arg_names": ["--ckpt-fully-parallel-load"], "dest": "ckpt_fully_parallel_load"}})
     """Apply full load parallelization across DP for distributed checkpoints."""
 
@@ -870,6 +881,10 @@ class CheckpointConfig:
         if self.verify_integrity:
             assert self.ckpt_format == "torch_dist", \
                 f"`verify_integrity` is only supported with torch_dist checkpoint format."
+
+        if self.msc_stream_part_size_bytes is not None:
+            assert self.ckpt_format == "torch_dist", \
+                "msc_stream_part_size_bytes is only supported with torch_dist checkpoint format."
 
         if self.ckpt_convert_format is not None:
             assert self.ckpt_convert_save is not None

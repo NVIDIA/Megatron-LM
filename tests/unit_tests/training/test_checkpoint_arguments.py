@@ -20,7 +20,11 @@ from megatron.training.config import CheckpointConfig
 LEGACY = json.loads((Path(__file__).parent / "legacy_checkpoint_arguments.json").read_text())
 
 # Arguments added after the legacy snapshot: they are not in the JSON, with their expected defaults.
-ADDED_AFTER_SNAPSHOT = {"async_write_results_mp_mode": "fork"}
+ADDED_AFTER_SNAPSHOT = {
+    "async_write_results_mp_mode": "fork",
+    "msc_stream_part_size_bytes": None,
+    "msc_stream_max_inflight_parts": 8,
+}
 PROMOTED = ("dist_ckpt_workers", "override_ckpt_iteration", "ckpt_drop_redundant_extra_state")
 DEPRECATED = (
     "use_dist_ckpt_deprecated",

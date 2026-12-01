@@ -775,6 +775,21 @@ def save_grads(save_dir, state_dict, iteration, grad_label):
     )
 
 
+def _msc_stream_writer_options(checkpoint: CheckpointConfig):
+    """Returns MSC streaming writer options for torch_dist checkpoint files, or None to buffer."""
+    if checkpoint.msc_stream_part_size_bytes is None:
+        return None
+    # Raises unless MSC is installed and enabled with --enable-msc.
+    msc = MultiStorageClientFeature.import_package()
+    if not hasattr(msc, "StreamingWriterOptions"):
+        raise RuntimeError(
+            "msc_stream_part_size_bytes requires multi-storage-client 1.6.0 or newer."
+        )
+    return msc.StreamingWriterOptions(
+        part_size_bytes=checkpoint.msc_stream_part_size_bytes,
+        max_inflight_parts=checkpoint.msc_stream_max_inflight_parts,
+    )
+
 def save_checkpoint(
     iteration,
     model,
@@ -1041,7 +1056,8 @@ def save_checkpoint(
             else:
                 validate_sharding_integrity = True
                 save_strategy = TorchDistSaveShardedStrategy(
-                    cpu_shm_mode=checkpoint.async_ckpt_use_cpu_shm
+                    cpu_shm_mode=checkpoint.async_ckpt_use_cpu_shm,
+                    writer_options=_msc_stream_writer_options(checkpoint),
                 )
                 # Writers per rank. Independent of ckpt_assume_constant_structure.
                 if checkpoint.async_save:
