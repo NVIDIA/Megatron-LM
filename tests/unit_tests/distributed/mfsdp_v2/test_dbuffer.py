@@ -639,6 +639,47 @@ def test_unequal_shards_use_one_equal_size_collective(distributed_setup, monkeyp
     _assert_dbuffer_local_tensors_close(replicated_buffer, expected)
 
 
+def test_unequal_all_gather_reuses_its_plan_across_storage_reallocation(distributed_setup):
+    """A persistent destination keeps its gather plan while its Storage is released and reused.
+
+    The per-peer views follow the Storage when it is reallocated; another Storage
+    rebuilds the plan.
+    """
+    if distributed_setup.world_size < 2:
+        pytest.skip("Unequal shards need at least two ranks.")
+    device, world_size = distributed_setup.device, distributed_setup.world_size
+    mesh = init_device_mesh(device.type, (world_size,))
+    tensors = [
+        torch.arange(21, dtype=torch.float32, device=device).view(7, 3),
+        torch.arange(10, dtype=torch.float32, device=device).view(2, 5) + 100,
+    ]
+    layout = _row_atomic_layout(tensors, mesh, ShardLayout.UNPADDED)
+    assert not layout.has_equal_shard_sizes
+    replicated = DBuffer.distribute_tensors(tensors, mesh, [Replicate()], layout=layout)
+    sharded = replicated.view([RowAtomic()])
+    gathered = DBuffer(
+        mesh=mesh, placements=[Replicate()], layout=layout, dtype=torch.float32, device=device
+    )
+
+    sharded.allgather(0, out=gathered)
+    _assert_dbuffer_local_tensors_close(gathered, tensors)
+    (plan,) = gathered._uneven_all_gather_plans.values()
+
+    gathered.release_storage()
+    gathered.reallocate_storage()
+    gathered.local_buffer.zero_()
+    sharded.local_buffer.mul_(2)
+    sharded.allgather(0, out=gathered)
+    _assert_dbuffer_local_tensors_close(gathered, [2 * tensor for tensor in tensors])
+    assert tuple(gathered._uneven_all_gather_plans.values()) == (plan,)
+
+    gathered.local_buffer = torch.zeros_like(gathered.local_buffer)
+    sharded.allgather(0, out=gathered)
+    _assert_dbuffer_local_tensors_close(gathered, [2 * tensor for tensor in tensors])
+    (rebuilt,) = gathered._uneven_all_gather_plans.values()
+    assert rebuilt is not plan
+
+
 def test_partial_reduce_scatter_to_row_atomic_average_without_symm_mem_detector(
     distributed_setup, monkeypatch
 ):

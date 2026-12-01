@@ -16,6 +16,7 @@
 
 import bisect
 import dataclasses
+import functools
 import itertools
 from collections.abc import Iterable
 from typing import TypeAlias
@@ -160,15 +161,19 @@ class GlobalLayout:
         """Number of segments (data-parallel shards) this layout was planned for."""
         return len(self.rank_to_offset)
 
+    @functools.cached_property
+    def _rank_sizes(self) -> tuple[int, ...]:
+        ends = (*self.rank_to_offset[1:], self.size)
+        return tuple(end - start for start, end in zip(self.rank_to_offset, ends))
+
     def rank_size(self, rank: int) -> int:
         """Number of elements in segment ``rank``."""
-        end = self.rank_to_offset[rank + 1] if rank + 1 < self.dp_size else self.size
-        return end - self.rank_to_offset[rank]
+        return self._rank_sizes[rank]
 
-    @property
+    @functools.cached_property
     def has_equal_shard_sizes(self) -> bool:
         """Whether every rank's segment has the same numel."""
-        return len({self.rank_size(rank) for rank in range(self.dp_size)}) == 1
+        return len(set(self._rank_sizes)) == 1
 
     def get_rank_range(self, mesh: DeviceMesh, placements: Iterable[Placement], rank: int) -> Range:
         """Return the global buffer element range for a global process rank.
@@ -178,10 +183,7 @@ class GlobalLayout:
             placements: Per-mesh-axis placements.
             rank: Global process rank belonging to ``mesh``.
         """
-        coordinates = (mesh.mesh == rank).nonzero(as_tuple=False)
-        if coordinates.size(0) == 0:
-            raise ValueError(f"Global rank {rank} is not in the device mesh.")
-        coordinate = coordinates[0].tolist()
+        coordinate = _mesh_coordinate(mesh, rank)
         placements = tuple(placements)
         # Innermost Shard axis is the most significant digit of the shard index.
         shard_index = 0
@@ -211,6 +213,15 @@ class GlobalLayout:
     def get_tensor_range(self, tensor_index: int) -> Range:
         """Return the full tensor's element range in the global buffer."""
         return Range(self.tensor_to_offset[tensor_index], self.tensor_shapes[tensor_index].numel())
+
+
+@functools.lru_cache(maxsize=None)
+def _mesh_coordinate(mesh: DeviceMesh, rank: int) -> tuple[int, ...]:
+    """Return the coordinate of global ``rank`` in ``mesh``; meshes do not change."""
+    coordinates = (mesh.mesh == rank).nonzero(as_tuple=False)
+    if coordinates.size(0) == 0:
+        raise ValueError(f"Global rank {rank} is not in the device mesh.")
+    return tuple(coordinates[0].tolist())
 
 
 def non_leading_numel(shape: torch.Size) -> int:
