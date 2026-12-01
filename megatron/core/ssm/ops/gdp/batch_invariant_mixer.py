@@ -25,6 +25,9 @@ from megatron.core.ssm.ops.gdp.batch_invariant import (
 )
 from megatron.core.ssm.packed_seq_helpers import get_cu_seqlens
 
+# Largest input whose element offsets fit the pinned causal_conv1d kernel's uint32 math.
+_CONV_MAX_ELEMENTS = 2**32
+
 
 def validate_config(mixer) -> None:
     """Reject configurations without a shared, supported forward contract."""
@@ -80,6 +83,14 @@ def _causal_conv(
             raise ValueError("Convolution slot mapping and updates require a cache")
         from causal_conv1d import causal_conv1d_fn
 
+        # The pinned CUDA kernel forms batch and token offsets in 32-bit unsigned
+        # arithmetic. Larger inputs would wrap onto earlier rows on read and write.
+        if x.numel() > _CONV_MAX_ELEMENTS:
+            raise ValueError(
+                "Batch-invariant GDP convolution supports at most 2**32 elements per rank "
+                f"(batch x tokens x channels), got {tuple(x.shape)}; use fewer tokens per "
+                "microbatch or a larger tensor-parallel size"
+            )
         if requires_grad:
             assert_causal_conv1d_deterministic(True)
         # Use one CUDA forward/backward specialization for packed and dense

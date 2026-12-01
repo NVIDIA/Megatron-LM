@@ -352,6 +352,16 @@ def test_packed_convolution_input_offsets_beyond_int32():
     exact(output[-width:], expected)
 
 
+def test_convolution_rejects_wrapping_offsets():
+    """The pinned convolution kernel addresses elements with 32-bit unsigned offsets."""
+    channels = 32768
+    weight = torch.zeros(channels, 4, device="cuda", dtype=torch.bfloat16)
+    # Token 131,072 times 32,768 channels is 2**32 and would wrap to row zero.
+    x = torch.zeros(1, 1, channels, device="cuda", dtype=torch.bfloat16).expand(1, 131073, -1)
+    with pytest.raises(ValueError, match="at most 2\\*\\*32 elements"):
+        causal_conv(x, weight)
+
+
 def test_cache_offsets_beyond_int32():
     """Slot indexing must promote before multiplying a large cache row stride."""
     from tests.unit_tests.ssm.test_gdp_batch_invariant_recurrence import inputs as recurrence_inputs
