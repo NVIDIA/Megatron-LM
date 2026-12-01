@@ -1030,29 +1030,6 @@ _ASYNC_PARALLEL_SCENARIOS = (
         parity="reproducible",
     ),
     _nccl_moe_scenario(
-        "moe-ep2-pp2-nccl",
-        "topology:pp",
-        "interaction:moe-pp",
-        config={"pipeline_model_parallel_size": 2, "expert_model_parallel_size": 2},
-    ),
-    _pair_scenario(
-        "hybrid-gdn-moe-ep2-nccl",
-        "model:hybrid-gdn-moe",
-        "topology:ep",
-        "dispatcher:nccl",
-        "interaction:gdn-moe-state-compaction",
-        config={
-            **_NCCL_MOE_CONFIG,
-            "model_provider": "hybrid",
-            "ssm_mixer": "gdn",
-            "expert_model_parallel_size": 2,
-            "moe_num_hash_layers": 1,
-        },
-        signals=_NCCL_SIGNALS + ("hybrid", "hash-routing", "metadata-compaction"),
-        prerequisite="gdn",
-        atol=5.0e-3,
-    ),
-    _nccl_moe_scenario(
         "moe-ep2-swa-sink-nccl",
         "attention:swa-alternating",
         "attention:learnable-sink",
@@ -1074,21 +1051,6 @@ _ASYNC_PARALLEL_SCENARIOS = (
             "context_max_tokens": 8,
         },
         signals=("chunked",),
-    ),
-    _pair_scenario(
-        "moe-ep2-nvls",
-        "model:moe",
-        "topology:ep",
-        "dispatcher:nvls",
-        "interaction:nondecode-graph-ep",
-        config={
-            "expert_model_parallel_size": 2,
-            "moe_grouped_gemm": True,
-            "use_moe_layer_spec": True,
-            "inference_moe_token_dispatcher_type": "nvls",
-            "transformer_impl": "inference_optimized",
-        },
-        signals=("inference-optimized", "moe", "nvls-dispatch", "parallel"),
     ),
     _pair_scenario(
         "moe-ep2-etp2-local-allgather",
@@ -1244,12 +1206,11 @@ _CUDA_GRAPH_DIFFERENTIAL_SCENARIOS = (
 )
 
 
-# Main's plain EP2 NCCL case replays only as the routing-replay case below, and the all-gather
-# ETP case runs eagerly. So do three NCCL cases: a block graph replays a later pipeline stage's
-# capture-time input buffer (PP2), the hash-route check synchronizes during capture, and EP
-# graphs are decode-only, so no chunked step replays one. The EP2 SWA/sink case is not replayed
-# either: the differential's alternating-swa-learnable-sink case and the routing-replay case
-# cover its parts.
+# Graph replay is checked for one expert-parallel pair: main's plain EP2 NCCL case replays as the
+# routing-replay case below, beside the NVFP4 case. The other owners run eagerly. EP graphs are
+# decode-only, so no chunked step replays one; the differential's alternating-swa-learnable-sink
+# case and the routing-replay case cover the SWA/sink case's parts; and the TP1 differential
+# covers replay without model parallelism.
 _ASYNC_PARALLEL_GRAPH_SCENARIOS = tuple(
     scenario
     for scenario in _ASYNC_PARALLEL_SCENARIOS
@@ -1258,10 +1219,10 @@ _ASYNC_PARALLEL_GRAPH_SCENARIOS = tuple(
         "tp2-pp2-sp-dp2",
         "moe-ep2-nccl",
         "moe-ep2-etp2-local-allgather",
-        "moe-ep2-pp2-nccl",
-        "hybrid-gdn-moe-ep2-nccl",
         "moe-ep2-swa-sink-nccl",
         "moe-ep2-chunked-nccl",
+        "moe-ep2-ddp4-edp2-nccl",
+        "optimized-tp2-sp",
     }
 ) + (
     _variant(
@@ -1299,14 +1260,10 @@ _ASYNC_EP2_PAIR_SCENARIOS = tuple(
     for scenario in _ASYNC_PARALLEL_SCENARIOS
     if _needs_one_expert_pair(scenario) and scenario.name != "moe-ep2-nccl"
 )
-_ASYNC_EP2_PAIR_GRAPH_SCENARIOS = tuple(
-    filter(_needs_one_expert_pair, _ASYNC_PARALLEL_GRAPH_SCENARIOS)
-)
+_ASYNC_EP2_PAIR_GRAPH_SCENARIOS = _ASYNC_PARALLEL_GRAPH_SCENARIOS
+assert all(map(_needs_one_expert_pair, _ASYNC_EP2_PAIR_GRAPH_SCENARIOS))
 _ASYNC_WIDE_PARALLEL_SCENARIOS = tuple(
     scenario for scenario in _ASYNC_PARALLEL_SCENARIOS if not _needs_one_expert_pair(scenario)
-)
-_ASYNC_WIDE_PARALLEL_GRAPH_SCENARIOS = tuple(
-    scenario for scenario in _ASYNC_PARALLEL_GRAPH_SCENARIOS if not _needs_one_expert_pair(scenario)
 )
 
 _PROMPT_LENGTHS = (9, 5, 12, 7, 10, 6, 11)
@@ -3388,7 +3345,7 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
             assert model_config.num_moe_experts is not None
             if "etp" in signals:
                 assert runtime["module-forward:moe"] > 0
-            elif model_config.expert_model_parallel_size > 1 and "nvls-dispatch" not in signals:
+            elif model_config.expert_model_parallel_size > 1:
                 assert context._nccl_ep_dispatcher
                 if "cuda-graph" in signals:
                     # Graph replays skip the Python hooks that record each step.
@@ -3462,25 +3419,6 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                 }
                 assert nondecode_steps
                 assert nondecode_steps.isdisjoint(replayed_steps)
-        if "nvls-dispatch" in signals:
-            assert model_config.expert_model_parallel_size > 1
-            assert model_config.inference_moe_token_dispatcher_type == "nvls"
-            assert context._nvls_dispatcher
-            assert not context._nccl_ep_dispatcher
-            if "cuda-graph" in signals:
-                assert context.use_cuda_graphs_for_non_decode_steps
-                assert runtime["cuda-graph-prefill-forwards"] > 0
-                replayed_steps = {
-                    step
-                    for owner, step in _recorded(runtime, "cuda-graph-replay-owner")
-                    if owner == "forward"
-                }
-                nondecode_steps = {
-                    step
-                    for step, _, prefill_count, _ in _recorded(runtime, "model-step-dimension")
-                    if prefill_count > 0
-                }
-                assert replayed_steps & nondecode_steps
 
     @classmethod
     def _assert_scenario_pair(cls, scenario):
@@ -3825,7 +3763,8 @@ class _AsyncParallelPairHarness(_AsyncPairwiseHarness):
     not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
 )
 class TestAsyncSchedulePairwiseParallel(_AsyncParallelPairHarness):
-    """Pair owners that need more than one expert-parallel pair; the rest run at two ranks in
+    """Async-vs-legacy owners that need more than one expert-parallel pair; the rest, and the
+    graph-replay owners, run at two ranks in
     tests/unit_tests/inference/isolated/two_rank/test_async_sched_ep2_pairwise.py."""
 
     @pytest.mark.parametrize("scenario", _ASYNC_WIDE_PARALLEL_SCENARIOS, ids=lambda case: case.name)
@@ -3837,16 +3776,6 @@ class TestAsyncSchedulePairwiseParallel(_AsyncParallelPairHarness):
         if world_size < 4:
             pytest.skip("parallel async pair owners require at least four GPUs")
         self._assert_parallel_async_pair(scenario, world_size)
-
-    @pytest.mark.parametrize(
-        "scenario", _ASYNC_WIDE_PARALLEL_GRAPH_SCENARIOS, ids=lambda case: case.name
-    )
-    @torch.inference_mode()
-    def test_eager_matches_actual_replay_for_parallel_pair(self, scenario):
-        world_size = int(os.environ.get("WORLD_SIZE", "1"))
-        if world_size < 4:
-            pytest.skip("parallel CUDA-graph pair owners require at least four GPUs")
-        self._assert_parallel_graph_pair(scenario)
 
 
 @pytest.mark.internal

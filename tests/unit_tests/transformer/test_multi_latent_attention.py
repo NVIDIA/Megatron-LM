@@ -2663,18 +2663,23 @@ torch.cuda.synchronize()
 
 
 @functools.cache
-def _flash_mla_decode_runs() -> bool:
-    """Whether FlashMLA's dense decode kernel runs here. It needs SM90 and a FlashMLA build with
-    its SM90 kernels. A build without them exits the process at the first launch, so the kernel
-    is probed in a subprocess."""
+def _flash_mla_decode_probe():
+    """The process probing FlashMLA's dense decode kernel, started once, or None where the kernel
+    can't run. It needs SM90 and a FlashMLA build with its SM90 kernels. A build without them
+    exits the process at the first launch, so the kernel is probed in a subprocess."""
     if not (attention_module.HAVE_FMLA and torch.cuda.get_device_capability() == (9, 0)):
-        return False
-    probe = subprocess.run(
+        return None
+    return subprocess.Popen(
         [sys.executable, "-c", _FLASH_MLA_DECODE_PROBE, str(torch.cuda.current_device())],
-        capture_output=True,
-        timeout=600,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
-    return probe.returncode == 0
+
+
+def _flash_mla_decode_runs() -> bool:
+    """Whether FlashMLA's dense decode kernel runs here."""
+    probe = _flash_mla_decode_probe()
+    return probe is not None and probe.wait(timeout=600) == 0
 
 
 @pytest.mark.skipif(
@@ -2685,6 +2690,15 @@ class TestMLALatentCacheDecode:
     real dynamic context and real attention kernels."""
 
     prompt_len = 100
+
+    @pytest.fixture(scope="class", autouse=True)
+    def flash_mla_probe(self):
+        """Start the FlashMLA probe with the class, so it runs while the first tests compile
+        FlashAttention 4's kernels rather than after them."""
+        probe = _flash_mla_decode_probe()
+        yield
+        if probe is not None:
+            probe.wait(timeout=600)
 
     @pytest.fixture(autouse=True)
     def setup_and_teardown(self):

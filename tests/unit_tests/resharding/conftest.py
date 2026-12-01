@@ -4,6 +4,7 @@ import pytest
 
 from megatron.core.tuning import AutotunePolicy, install
 from megatron.core.tuning.policy import DEFAULT_MODULES
+from tests.unit_tests.test_utilities import frozen_heap
 
 
 @pytest.fixture(scope="package", autouse=True)
@@ -18,3 +19,10 @@ def pinned_triton_autotune():
     install(AutotunePolicy(mode="pinned", modules=DEFAULT_MODULES + ("fla",)))
     yield
     install()
+
+
+@pytest.fixture(scope="package", autouse=True)
+def frozen_import_heap():
+    """Garbage collections in these tests skip what the process imported (frozen_heap)."""
+    with frozen_heap():
+        yield

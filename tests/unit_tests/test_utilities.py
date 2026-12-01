@@ -1,4 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+import gc
 import os
 from argparse import Namespace
 from contextlib import contextmanager
@@ -183,6 +184,23 @@ def restore_process_state(state):
     _restore_torch_settings(state["torch"])
     if "te_rng_states" in state:
         te_distributed._ALL_ACTIVE_RNG_STATES = state["te_rng_states"]
+
+
+@contextmanager
+def frozen_heap():
+    """Leave every object that exists now out of the garbage collector's scans until exit.
+
+    A test package's first test finds the heap holding what the process imported (megatron, TE,
+    FLA, transformers), which lives as long as the process. A full gc.collect() walks all of it,
+    about 0.45 s per call in an inference test process, and engine tests collect several times
+    per test. Frozen, those objects stay alive and reachable; collections just skip them. Before
+    PyTorch 2.9, a CUDA graph capture that freezes the heap itself thaws this freeze when it ends.
+    """
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
 
 
 def reset_transient_process_state():
