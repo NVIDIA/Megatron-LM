@@ -454,7 +454,10 @@ def quantize_mxfp4_e2m1_like_scale(
     name: str = "",
     block_size: int = MXFP4_BLOCK_SIZE,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a 2-D weight to packed MXFP4 E2M1 using source scale geometry."""
+    """Quantize a 2-D weight to packed MXFP4 E2M1 using source scale geometry.
+
+    Each value rounds to the nearest E2M1 code, and an exact midpoint rounds to the even code.
+    """
     if weight.ndim != 2:
         label = f" for {name!r}" if name else ""
         raise RuntimeError(
@@ -494,7 +497,12 @@ def quantize_mxfp4_e2m1_like_scale(
         scale_f32[row_start:row_end] = chunk_scale
 
         normalized = chunk / chunk_scale[:, :, None]
-        codes = torch.bucketize(normalized.abs(), boundaries).to(torch.uint8)
+        magnitude = normalized.abs()
+        codes = torch.bucketize(magnitude, boundaries)
+        # bucketize puts a value equal to a midpoint in the lower code; round ties to the even code.
+        lower_code_is_odd = codes % 2 == 1
+        is_tie = magnitude == boundaries[codes.clamp(max=boundaries.numel() - 1)]
+        codes = (codes + (lower_code_is_odd & is_tie).to(codes.dtype)).to(torch.uint8)
         codes = (codes | ((normalized < 0).to(torch.uint8) * 8)).reshape(row_end - row_start, cols)
 
         lo = codes[:, 0::2].to(torch.int16)

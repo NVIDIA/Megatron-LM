@@ -329,6 +329,32 @@ def test_quantize_dequantize_mxfp4_e2m1_packed_supports_uint8_e8m0_scales():
     assert torch.equal(doubled.float(), weight.float() * 2)
 
 
+def test_quantize_mxfp4_e2m1_rounds_midpoint_ties_to_even():
+    # Midpoints between the E2M1 values 0, 0.5, 1, 1.5, 2, 3, 4 and 6, and the even code of each pair.
+    midpoints = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0])
+    even_codes = torch.tensor([0, 2, 2, 4, 4, 6, 6], dtype=torch.uint8)
+    # 6.0 sets the block's E8M0 scale to 2**0, so the midpoints are quantized unscaled.
+    values = torch.cat((midpoints, -midpoints, torch.tensor([6.0]), torch.zeros(17)))
+    weight = values.reshape(1, 32).to(torch.bfloat16)
+    source_scale = torch.full((1, 1), 127, dtype=torch.uint8)
+
+    packed, scale = quantize_mxfp4_e2m1_like_scale(weight, source_scale)
+
+    assert torch.equal(scale, source_scale)
+    packed = packed.view(torch.uint8)[0]
+    codes = torch.stack((packed & 0x0F, packed >> 4), dim=-1).reshape(-1)
+    sign = torch.tensor(8, dtype=torch.uint8)
+    expected = torch.cat(
+        (
+            even_codes,
+            even_codes | sign,
+            torch.tensor([7], dtype=torch.uint8),
+            torch.zeros(17, dtype=torch.uint8),
+        )
+    )
+    assert torch.equal(codes, expected)
+
+
 def test_mxfp4_scale_geometry_checks_logical_unpacked_shape():
     weight = torch.ones(2, 64)
 
