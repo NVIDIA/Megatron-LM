@@ -386,9 +386,13 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                         "GDN dynamic inference requires gdn_kernel_backend='fla' because "
                         "only the FLA recurrent kernels are supported."
                     )
-                assert (
-                    not self.config.batch_invariant_mode
-                ), "GDN dynamic inference does not support batch-invariant mode."
+                assert not self.config.batch_invariant_mode, (
+                    "GatedDeltaNet dynamic inference does not support batch-invariant mode. "
+                    "For batch-invariant GDN, use GatedDeltaProductMixer with "
+                    "gdp_num_householder=1 (the Mamba 'M' layer of "
+                    "gated_delta_product_stack_spec for training and "
+                    "gated_delta_product_inference_stack_spec for serving)."
+                )
                 assert (
                     get_pg_size(resolve_cp_group(self.pg_collection.cp, packed_seq_params)) == 1
                 ), "Context parallelism is not supported for GDN dynamic inference."

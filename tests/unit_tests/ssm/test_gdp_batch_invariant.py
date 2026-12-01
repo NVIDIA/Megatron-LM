@@ -83,6 +83,9 @@ def _make_canonical_mixer(
         tp=parallel_state.get_tensor_model_parallel_group(),
         cp=parallel_state.get_context_parallel_group(),
     )
+    # Batch-invariant GDN is this mixer with one update (gdp_num_householder=1), built
+    # from the 'M' layer of gated_delta_product_stack_spec or its inference variant.
+    # The separate GatedDeltaNet layer ('G') keeps its FLA kernels and rejects this mode.
     mixer = (
         GatedDeltaProductMixer(
             cfg,
