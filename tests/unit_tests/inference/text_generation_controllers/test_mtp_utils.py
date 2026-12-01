@@ -904,7 +904,9 @@ class TestMtpCommitStepMetadata:
 
     The reference spells out the fixed-slot layout directly: request r owns rows
     r*S .. r*S+S-1, slot j writes position base_r - 1 - a_r + j when j < a_r (else the dummy
-    block), and each real request attends with S query rows over start_r + S keys.
+    block), and each real request attends with S query rows over start_r + S keys, or over S
+    keys when it accepted nothing. Padding rows and unused (-1) block-table entries read the
+    dummy block.
     """
 
     MAX_REQUESTS = 64
@@ -951,14 +953,15 @@ class TestMtpCommitStepMetadata:
                 view.token_to_position_in_request[t] = pos if real else 0
                 view.token_to_pos_ids[t] = pos if real else 0
             q_len = slots if real else 0
-            kv_len = start + slots if real else 0
+            kv_len = (start + slots if int(accepted[r]) > 0 else slots) if real else 0
             cu_q += q_len
             cu_kv += kv_len
             view.mha_query_lengths[r] = q_len
             view.mha_kv_seq_lengths[r] = kv_len
             view.mha_cu_query_seq_lengths[r + 1] = cu_q
             view.mha_cu_kv_seq_lengths[r + 1] = cu_kv
-            view.mha_block_table[r] = block_table[r].to(torch.int32) if real else -1
+            row = block_table[r].to(torch.int32)
+            view.mha_block_table[r] = torch.where(row >= 0, row, dummy) if real else dummy
 
     def _check(self, n, padded, slots, block_size, num_cols, accepted, base, seed=0):
         torch.manual_seed(seed)
@@ -1053,16 +1056,16 @@ class TestMtpCommitStepMetadata:
         view.token_to_position_in_request[:tokens] = request_positions.to(torch.int32)
         view.token_to_pos_ids[:tokens] = request_positions
         query_lengths = torch.where(real, slots, 0).to(torch.int32)
-        kv_lengths = torch.where(real, starts + slots, 0).to(torch.int32)
+        kv_lengths = torch.where(real, torch.where(accepted > 0, starts + slots, slots), 0)
+        kv_lengths = kv_lengths.to(torch.int32)
         view.mha_query_lengths[:padded] = query_lengths
         view.mha_kv_seq_lengths[:padded] = kv_lengths
         view.mha_cu_query_seq_lengths[0] = 0
         view.mha_cu_kv_seq_lengths[0] = 0
         view.mha_cu_query_seq_lengths[1 : padded + 1] = torch.cumsum(query_lengths, 0)
         view.mha_cu_kv_seq_lengths[1 : padded + 1] = torch.cumsum(kv_lengths, 0)
-        view.mha_block_table[:padded] = torch.where(
-            real[:, None], block_table[:padded].to(torch.int32), -1
-        )
+        table = block_table[:padded].to(torch.int32)
+        view.mha_block_table[:padded] = torch.where(real[:, None] & (table >= 0), table, dummy)
 
     @pytest.mark.parametrize("active_request_count, padded_count", [(5, 8), (64, 64)])
     @pytest.mark.parametrize("num_slots", [1, 3, 12])
@@ -1177,6 +1180,115 @@ class TestMtpCommitStepMetadata:
         )
         for name, ref in vars(ref_view).items():
             assert torch.equal(getattr(tri_view, name), ref), name
+
+    @pytest.mark.parametrize("padded_rows", [0, 1, 2, 3])
+    @pytest.mark.parametrize("acceptance", ["none", "partial", "all", "mixed"])
+    def test_layout_invariants_over_padding_and_acceptance(self, padded_rows, acceptance):
+        """Four request slots, `padded_rows` of them padding. The real requests cover a partial
+        last page, a -1 hole mid-row, and a short request with unused (-1) columns; every
+        invariant the decode kernel and the KV append rely on is checked directly."""
+        slots, block_size, num_cols, padded = 3, 16, 6, 4
+        n = padded - padded_rows
+        dummy = self.DUMMY_BLOCK
+        # 20: partial last page; 33: three pages with a hole in column 0; 5: short request.
+        bases = [20, 33, 5, 47]
+        accepted = {
+            "none": [0, 0, 0, 0],
+            "partial": [1, 2, 1, 2],
+            "all": [slots] * 4,
+            "mixed": [0, slots, 1, 2],
+        }[acceptance]
+        table = torch.full((self.MAX_REQUESTS, num_cols), -1, dtype=torch.int32)
+        for r, base in enumerate(bases):
+            pages = -(-(base + slots) // block_size)
+            table[r, :pages] = torch.arange(pages, dtype=torch.int32) + 100 * (r + 1)
+        table[1, 0] = -1
+        table = table.to(DEVICE)
+        accepted_t = torch.zeros(self.MAX_REQUESTS, dtype=torch.int64, device=DEVICE)
+        accepted_t[:4] = torch.tensor(accepted)
+        base_t = torch.ones(self.MAX_REQUESTS, dtype=torch.int64, device=DEVICE)
+        base_t[:4] = torch.tensor(bases)
+        num_tokens = self.MAX_REQUESTS * slots
+        view = self._make_gpu_view(num_tokens, num_cols)
+        mtp_commit_step_metadata(
+            view, accepted_t, base_t, table, n, padded, slots, block_size, dummy
+        )
+
+        # Exactly the reference, and nothing written past the padded launch (static shapes).
+        ref = self._make_gpu_view(num_tokens, num_cols)
+        self._reference(ref, accepted_t, base_t, table, n, padded, slots, block_size)
+        for name, expected in vars(ref).items():
+            assert torch.equal(getattr(view, name), expected), name
+        assert view.token_to_block_idx[padded * slots :].eq(self.SENTINEL).all()
+        assert view.mha_kv_seq_lengths[padded:].eq(self.SENTINEL).all()
+        assert view.mha_block_table[padded:].eq(self.SENTINEL).all()
+
+        bt = view.mha_block_table[:padded].cpu()
+        assert (bt >= 0).all(), "a negative page index reaches the decode kernel"
+        assert bt[n:].eq(dummy).all()
+        src = table[:n].cpu()
+        assert torch.equal(bt[:n], torch.where(src >= 0, src, dummy))
+        kv = view.mha_kv_seq_lengths[:padded].cpu().long()
+        q = view.mha_query_lengths[:padded].cpu()
+        blocks = view.token_to_block_idx[: padded * slots].cpu().view(padded, slots)
+        local = view.token_to_local_position_within_kv_block[: padded * slots].cpu()
+        local = local.view(padded, slots)
+        assert q[:n].eq(slots).all() and q[n:].eq(0).all() and kv[n:].eq(0).all()
+        assert blocks[n:].eq(dummy).all() and local[n:].eq(0).all()
+        for r in range(n):
+            a, start = accepted[r], bases[r] - 1 - accepted[r]
+            assert slots <= kv[r] <= start + slots
+            assert kv[r] == (start + slots if a else slots)
+            for j in range(slots):
+                if j < a:
+                    pos = start + j
+                    assert blocks[r, j] == src[r, pos // block_size] >= 0
+                    assert local[r, j] == pos % block_size
+                else:
+                    assert blocks[r, j] == dummy and local[r, j] == 0
+        cu_kv = view.mha_cu_kv_seq_lengths[: padded + 1].cpu().long()
+        assert torch.equal(cu_kv[1:], torch.cumsum(kv, 0)) and cu_kv[0] == 0
+
+    def test_short_request_in_a_larger_graph_reads_no_negative_pages(self):
+        """One short request in a four-request graph: its unused block-table columns and the
+        three padding rows must read the dummy block, never a -1 page index."""
+        slots, block_size, num_cols = 3, 16, 8
+        block_table = torch.full(
+            (self.MAX_REQUESTS, num_cols), -1, dtype=torch.int32, device=DEVICE
+        )
+        block_table[0, :2] = torch.tensor([7, 11], dtype=torch.int32)  # 20 tokens: 2 blocks
+        accepted = torch.zeros(self.MAX_REQUESTS, dtype=torch.int64, device=DEVICE)
+        accepted[0] = 2
+        base = torch.full((self.MAX_REQUESTS,), 20, dtype=torch.int64, device=DEVICE)
+        view = self._make_gpu_view(self.MAX_REQUESTS * slots, num_cols)
+        mtp_commit_step_metadata(
+            view, accepted, base, block_table, 1, 4, slots, block_size, self.DUMMY_BLOCK
+        )
+        dummy = self.DUMMY_BLOCK
+        expected = torch.full((4, num_cols), dummy, dtype=torch.int32, device=DEVICE)
+        expected[0, :2] = torch.tensor([7, 11], dtype=torch.int32)
+        assert torch.equal(view.mha_block_table[:4], expected)
+        # Accepted positions 17 and 18 land in the request's second block; slot 2 is unused.
+        assert view.token_to_block_idx[:slots].tolist() == [11, 11, dummy]
+        assert view.token_to_block_idx[slots : 4 * slots].eq(dummy).all()
+
+    def test_request_without_accepted_drafts_reads_only_its_slots(self):
+        """A request that accepted nothing writes only the dummy block, so its attention reads
+        S keys instead of its whole (here 128K-token) context; an accepting request keeps the
+        full causal range."""
+        slots, block_size = 3, 64
+        num_cols = 131072 // block_size + 1
+        block_table = torch.arange(2 * num_cols, dtype=torch.int32, device=DEVICE).view(2, -1)
+        accepted = torch.tensor([0, 1], dtype=torch.int64, device=DEVICE)
+        base = torch.full((2,), 131072, dtype=torch.int64, device=DEVICE)
+        view = self._make_gpu_view(self.MAX_REQUESTS * slots, num_cols)
+        mtp_commit_step_metadata(
+            view, accepted, base, block_table, 2, 2, slots, block_size, self.DUMMY_BLOCK
+        )
+        long_kv = 131072 - 1 - 1 + slots
+        assert view.mha_kv_seq_lengths[:2].tolist() == [slots, long_kv]
+        assert view.mha_cu_kv_seq_lengths[:3].tolist() == [0, slots, slots + long_kv]
+        assert view.token_to_block_idx[:slots].eq(self.DUMMY_BLOCK).all()
 
     def test_padding_count_zero_is_noop(self):
         view = self._make_gpu_view(self.MAX_REQUESTS, 8)
