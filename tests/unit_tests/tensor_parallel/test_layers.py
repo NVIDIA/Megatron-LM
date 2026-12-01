@@ -489,7 +489,6 @@ def test_linear_fp32_output_matches_plain_te_general_gemm():
         "layout": "TN",
         "out": None,
         "bias": None,
-        "use_split_accumulator": False,
         "grad": False,
         "ub": None,
         "ub_type": None,

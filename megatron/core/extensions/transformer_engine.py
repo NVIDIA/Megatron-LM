@@ -4540,7 +4540,6 @@ try:
             layout=layout,
             out=out,
             bias=bias,
-            use_split_accumulator=False,
             grad=grad,
             ub=None,
             ub_type=None,

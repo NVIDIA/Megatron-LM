@@ -161,7 +161,6 @@ class _TPShardRowLinear(torch.autograd.Function):
                 x.reshape(-1, x.shape[-1]).contiguous(),
                 out_dtype=x.dtype,
                 out=parts.view(-1, weight.shape[0]),
-                use_split_accumulator=False,
             )
         else:
             parts = row_parallel_shard_partials(x, weight, num_shards, out=scratch["tensor"])
