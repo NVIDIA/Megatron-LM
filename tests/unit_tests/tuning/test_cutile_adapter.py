@@ -2,6 +2,7 @@
 
 """The policy applied to cudnn-frontend's cuTile launch autotune, against a stand-in for its hook module."""
 
+import logging
 import os
 import subprocess
 import sys
@@ -18,9 +19,10 @@ COMMON = "cudnn.linear_attention.cutile.kernels.common"
 GDN = "cudnn.linear_attention.cutile.kernels.gdn"
 
 
-@pytest.fixture
-def fake_common(monkeypatch):
-    """A stand-in ``common`` module with the two hooks, reachable through the cudnn package path."""
+def _fake_packages(monkeypatch):
+    """Stand-in packages down to the cuTile kernels package, without the launch module.
+
+    Returns the innermost one."""
     parent = None
     for name in (
         "cudnn",
@@ -34,6 +36,39 @@ def fake_common(monkeypatch):
         if parent is not None:
             setattr(parent, name.rsplit(".", 1)[1], package)
         parent = package
+    return parent
+
+
+class _FailingImport:
+    """A meta-path finder that fails the import of the cuTile launch module the way a broken
+    native stack does (a shared library that does not load, a driver gate). Counts the attempts."""
+
+    def __init__(self, exc):
+        self.exc = exc
+        self.attempts = 0
+
+    def find_spec(self, name, path=None, target=None):
+        if name == COMMON:
+            self.attempts += 1
+            raise self.exc
+        return None
+
+
+@pytest.fixture
+def failing_import(monkeypatch):
+    _fake_packages(monkeypatch)
+    # An earlier test in this process may have imported the real launch module; a cached module
+    # is returned before any finder is asked.
+    monkeypatch.delitem(sys.modules, COMMON, raising=False)
+    finder = _FailingImport(OSError("libcuda.so.1: cannot open shared object file"))
+    monkeypatch.setattr(sys, "meta_path", [finder, *sys.meta_path])
+    return finder
+
+
+@pytest.fixture
+def fake_common(monkeypatch):
+    """A stand-in ``common`` module with the two hooks, reachable through the cudnn package path."""
+    parent = _fake_packages(monkeypatch)
     common = types.ModuleType(COMMON)
     common.select_hints = None
     common.record_hint = None
@@ -221,6 +256,53 @@ def test_chaos_picks_differ_by_rank_and_repeat_per_rank(isolated_policy, fake_co
         )
         picks[rank] = CONFIGS.index(first)
     assert len(set(picks.values())) > 1, picks
+
+
+def test_a_failing_cutile_import_is_one_warning_not_an_error(
+    isolated_policy, failing_import, caplog
+):
+    """The adapter is optional: a cuTile stack that fails to import must not take ``install``
+    down on a run that may never launch a cuTile kernel. The policy is installed, and one warning
+    names the exception and says what is lost."""
+    with caplog.at_level(logging.WARNING, logger=cutile.__name__):
+        interception.install(AutotunePolicy(mode="pinned"))
+        interception.install(AutotunePolicy(mode="pinned", on_miss="error"))
+    assert interception.active_policy().on_miss == "error"
+    assert failing_import.attempts == 2
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1, warnings
+    assert "OSError: libcuda.so.1" in warnings[0] and "neither pin nor observe" in warnings[0]
+
+
+def test_a_policy_that_intercepts_nothing_never_imports_the_cutile_stack(
+    isolated_policy, failing_import, caplog
+):
+    """The default policy of every training run intercepts nothing, so it has no reason to import
+    cuda-tile on every rank; the import happens when a policy takes the hooks, and once more when
+    the policy that replaces it gives them back."""
+    with caplog.at_level(logging.WARNING, logger=cutile.__name__):
+        interception.install(AutotunePolicy(mode="auto"))
+        interception.install(AutotunePolicy(mode="auto", table_path=("/nonexistent",)))
+        assert failing_import.attempts == 0
+        interception.install(AutotunePolicy(mode="pinned"))
+        assert failing_import.attempts == 1
+        interception.install(AutotunePolicy(mode="auto"))
+        assert failing_import.attempts == 2
+    assert sum(r.levelno == logging.WARNING for r in caplog.records) == 1
+
+
+def test_a_hookless_module_warns_only_for_a_policy_that_intercepts(
+    isolated_policy, fake_common, caplog, tmp_path
+):
+    del fake_common.select_hints, fake_common.record_hint
+    with caplog.at_level(logging.WARNING, logger=cutile.__name__):
+        interception.install(AutotunePolicy(mode="auto"))
+        assert caplog.records == []
+        interception.install(AutotunePolicy(mode="pinned"))
+        interception.install(AutotunePolicy(mode="record", record_path=str(tmp_path / "rec")))
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "no cuTile autotune hooks" in warnings[0], warnings
+    assert not hasattr(fake_common, "select_hints")
 
 
 def test_a_record_run_without_triton_writes_its_recording_at_exit(tmp_path):

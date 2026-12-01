@@ -17,8 +17,9 @@ the per-rank recording so ``python -m megatron.core.tuning merge`` builds a tabl
 them; every choice is logged for ``verify_choices``. Kernels are keyed by their
 qualified name (``cudnn.linear_attention.cutile.kernels.gdn.chunk_fwd_kernel_o``) and
 the shape key the launch passes, which carries no device, so the entries match on every
-rank. A cudnn-frontend without the hooks is left alone, with one warning when a policy
-would have pinned it.
+rank. The adapter is optional end to end: a cudnn-frontend without the hooks, or one whose
+cuTile launch module fails to import, is left alone, with one warning when a policy that
+intercepts would have used it, and never an error out of ``install``.
 """
 
 from __future__ import annotations
@@ -37,20 +38,33 @@ _unhookable_warned = False
 _previous: dict = {name: None for name in HOOKS}
 
 
-def _common():
-    """cudnn-frontend's cuTile launch module when it carries the hooks, else ``None``."""
+def _common(*, warn: bool = False):
+    """cudnn-frontend's cuTile launch module when it carries the hooks, else ``None``.
+
+    An ``ImportError`` means there is no cuTile engine to pin (no cudnn-frontend, or one
+    without the cuTile stack), so it is silent. Any other failure of that import, or a
+    module without the hooks, leaves the engine's own timed picks in place; with ``warn``
+    this is reported once, with the reason, since the policy then neither pins nor observes
+    those kernels. Nothing here raises: the adapter must not take a training run down.
+    """
     global _unhookable_warned
     try:
         from cudnn.linear_attention.cutile.kernels import common
     except ImportError:
         return None
-    if all(hasattr(common, name) for name in HOOKS):
-        return common
-    if not _unhookable_warned:
+    except Exception as exc:  # the import itself failed: a broken cuda-tile or driver stack
+        reason = f"cuTile launch module failed to import ({type(exc).__name__}: {exc})"
+    else:
+        if all(hasattr(common, name) for name in HOOKS):
+            return common
+        reason = "has no cuTile autotune hooks (NVIDIA/cudnn-frontend#1735)"
+    if warn and not _unhookable_warned:
         _unhookable_warned = True
         logger.warning(
-            "This cudnn-frontend has no cuTile autotune hooks (NVIDIA/cudnn-frontend#1735); "
-            "its linear-attention cuTile kernels keep their timed launch picks."
+            "This cudnn-frontend %s; its linear-attention cuTile kernels keep their timed "
+            "launch picks, which Megatron's autotune policy can neither pin nor observe: they "
+            "appear in no choice log, enumeration or agreement check.",
+            reason,
         )
     return None
 
@@ -143,14 +157,17 @@ def record(kernel, cache_key, config):
     interception._log_choice(arch, qualified, key, config_signature(config), pinned=False)
 
 
-def apply(policy: AutotunePolicy) -> bool:
+def apply(policy: AutotunePolicy, *, drop_cache: bool = False) -> bool:
     """Take the hooks for an intercepting ``policy``, or give back what was displaced; ``True`` when held.
 
     Ownership is tracked per hook: a host that replaces one of them while the policy holds
     both keeps that one, and the other is still restored. Taking a hook over drops the launch
-    cache, since the picks in it were made by someone else.
+    cache, since the picks in it were made by someone else; so does ``drop_cache``, which the
+    installer passes on a policy change, because cudnn-frontend consults the hooks only when
+    a shape misses that cache and a pick timed under the previous policy would otherwise
+    outlive it on every rank that made it.
     """
-    common = _common()
+    common = _common(warn=policy.intercepts)
     if common is None:
         return False
     ours = dict(zip(HOOKS, (select, record)))
@@ -172,21 +189,9 @@ def apply(policy: AutotunePolicy) -> bool:
         elif current is ours[name]:
             setattr(common, name, _previous[name])
             _previous[name] = None
-    if taken:
+    if taken or drop_cache:
         common.launch_hint_cache.clear()
     return policy.intercepts
 
 
-def invalidate() -> None:
-    """Drop cudnn-frontend's cached launch picks, so the next launch of every shape consults the hooks.
-
-    cudnn-frontend asks ``select_hints`` only when a shape misses its launch cache; a pick
-    timed under the previous policy would otherwise outlive the policy change on every rank
-    that made it.
-    """
-    common = _common()
-    if common is not None:
-        common.launch_hint_cache.clear()
-
-
-__all__ = ["apply", "config_data", "invalidate", "qualified_name", "record", "select", "shape_key"]
+__all__ = ["apply", "config_data", "qualified_name", "record", "select", "shape_key"]

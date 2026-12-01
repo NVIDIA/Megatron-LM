@@ -85,7 +85,10 @@ class AutotunePolicy:
 
     modules: tuple[str, ...] = DEFAULT_MODULES
     """Module prefixes to act on, matched at package boundaries. Kernels outside
-    them keep Triton's timed choice."""
+    them keep their timed choice, and are neither recorded nor compared across ranks.
+    The default covers the cuDNN frontend's cuTile linear-attention kernels through
+    the ``cudnn`` prefix; an explicit list needs a prefix that covers
+    ``cudnn.linear_attention`` for those kernels to be pinned or verified."""
 
     config_invariant: tuple[str, ...] = field(
         default=DEFAULT_CONFIG_INVARIANT, metadata={"argparse_meta": {"nargs": "*"}}

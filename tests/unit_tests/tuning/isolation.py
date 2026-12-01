@@ -34,3 +34,4 @@ def reset_tuning_state(monkeypatch) -> None:
     monkeypatch.setattr(selection, "_untuned_kernels_warned", set())
     monkeypatch.setattr(selection, "_mamba_env_warned", False)
     monkeypatch.setattr(cutile, "_previous", {name: None for name in cutile.HOOKS})
+    monkeypatch.setattr(cutile, "_unhookable_warned", False)

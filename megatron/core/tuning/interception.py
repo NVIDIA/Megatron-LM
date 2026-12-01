@@ -256,8 +256,6 @@ def _reset_runtime_state() -> None:
     _record_rank = None
     _enumerated.clear()
     selection.reset_warnings()
-    # Launch picks cudnn-frontend cached under the previous policy must not outlive it.
-    cutile.invalidate()
 
 
 def _autotuner_class():
@@ -285,7 +283,9 @@ def _install(policy: AutotunePolicy) -> None:
     # cannot be carried out leaves the previous one in place.
     autotuner_class = _autotuner_class() if policy.intercepts and not _installed else None
 
-    if policy != _policy:
+    previous = _policy
+    changed = policy != previous
+    if changed:
         if policy.mode == "record":
             # Fail now rather than when the recording is written at exit.
             _check_record_path(policy.record_path)
@@ -294,8 +294,12 @@ def _install(policy: AutotunePolicy) -> None:
         _reset_runtime_state()
         selection.warn_if_mamba_env_ignored(policy)
     # cudnn-frontend's cuTile launches have hooks rather than a class to patch, so they
-    # follow every (re)installation, with or without Triton.
-    cutile.apply(policy)
+    # follow every (re)installation, with or without Triton. Reaching them imports the cuTile
+    # stack, which a run that intercepts nothing (the default) has no reason to do: a policy
+    # that intercepts takes the hooks, and one that replaces an intercepting policy gives
+    # them back; either way the picks cached under the previous policy are dropped.
+    if policy.intercepts or (previous is not None and previous.intercepts):
+        cutile.apply(policy, drop_cache=changed)
 
     if autotuner_class is None:
         return

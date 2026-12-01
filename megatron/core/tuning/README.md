@@ -124,7 +124,10 @@ when the table misses; `record` captures the timed winners into the same
 per-rank recording, so one `merge` builds a table that covers Triton and cuTile
 kernels alike; every choice is logged for the agreement check. Kernels are
 keyed by their qualified name (`cudnn.linear_attention.cutile.kernels.gdn.<kernel>`)
-and the launch's shape key, which carries no device. The scope prefix is `cudnn`.
+and the launch's shape key, which carries no device. The scope prefix is `cudnn`,
+part of the default `modules`; a launch script that spells its own
+`--triton-autotune-modules` list must add it (or `cudnn.linear_attention`), or the
+cuTile kernels keep their timed picks and stay out of the agreement check.
 A cudnn-frontend without the hooks keeps its timed picks, with one warning.
 cudnn-frontend consults the hooks only when a shape misses its launch cache, so
 every policy change drops that cache: a pick timed before `install(mode="pinned")`
