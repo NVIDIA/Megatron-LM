@@ -412,6 +412,38 @@ def test_virtual_expert_planner_matches_reference(
 
 
 @pytest.mark.internal
+@pytest.mark.parametrize("ep_size", [2])
+def test_mok_virtual_expert_plan_replays_sparse_lanes(virtual_expert_planner_group, ep_size):
+    """Production MoK planning with empty lanes matches the CPU oracle for valid routes."""
+    from megatron.core.transformer.moe.mok_virtual_experts import MoKVirtualExperts
+
+    group = virtual_expert_planner_group
+    rank = dist.get_rank(group)
+    device = torch.device("cuda", torch.cuda.current_device())
+    logical = torch.tensor([[0, 1], [1, 0]]).repeat(ep_size, 257, 1)
+    logical[:, ::2, 1] = -1
+    logical[:, -1] = -1
+    valid = logical >= 0
+    compact = logical[valid].reshape(ep_size, -1, 1)
+    _, _, copies, mapped = _reference_plan(compact, 4, alignment=256)
+    expected = torch.full_like(logical, -1, dtype=mapped.dtype)
+    expected[valid] = mapped.flatten()
+    assert (copies >= 0).any()
+    transport = MoKVirtualExperts(_moe_config(num_moe_experts=4), group, 2)
+    local = logical[rank].to(device=device, dtype=torch.int32)
+    errors = []
+    try:
+        for _ in range(3):
+            plan = transport.plan(local)
+            _check_equal(plan.virtual_experts.cpu(), expected[rank], "physical routes", errors)
+            _check_equal(plan.experts_to_copy.cpu(), copies, "replica IDs", errors)
+            dist.barrier(group=group, device_ids=[device.index])
+        _report(errors, group)
+    finally:
+        MoKVirtualExperts.finalize()
+
+
+@pytest.mark.internal
 @pytest.mark.parametrize("ep_size", [1, 2, 4, 8])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_virtual_expert_planner_graph_replay(virtual_expert_planner_group, ep_size, dtype):
@@ -986,16 +1018,19 @@ class TestMoEModules:
 
     @pytest.mark.parametrize("backend", ["mok", "cutemok"])
     @pytest.mark.parametrize(
-        "tp,latent,shared,mxfp8,gated",
+        "tp,latent,shared,mxfp8,gated,replicas",
         [
-            (1, None, None, False, False),
-            (2, 256, 512, False, False),
-            (1, None, None, True, False),
-            (1, None, 256, False, False),
-            (1, None, 256, False, True),
+            (1, None, None, False, False, False),
+            (2, 256, 512, False, False, False),
+            (1, None, None, True, False, False),
+            (1, None, 256, False, False, False),
+            (1, None, 256, False, True, False),
+            (1, None, None, False, False, True),
         ],
     )
-    def test_mok_moe_layer_replays(self, tp, latent, shared, mxfp8, gated, backend, monkeypatch):
+    def test_mok_moe_layer_replays(
+        self, tp, latent, shared, mxfp8, gated, replicas, backend, monkeypatch
+    ):
         """Replay real routed-only SiTU and legacy fused SwiGLU, including MXFP8 and dP."""
         if not HAVE_TE or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
             pytest.skip("MOK requires Transformer Engine and SM100/SM103 GPUs")
@@ -1005,6 +1040,8 @@ class TestMoEModules:
         from megatron.core.transformer.moe.megakernel.mok.package import clear_mok_caches
 
         if backend == "cutemok":
+            if replicas:
+                pytest.skip("MoonEP transport uses standalone MoK")
             pytest.importorskip("cudnn.moe_ep.cutemok")
         else:
             functional = pytest.importorskip("mok.functional")
@@ -1034,7 +1071,9 @@ class TestMoEModules:
             moe_latent_up_projection_rmsnorm=latent is not None,
             moe_shared_expert_intermediate_size=shared,
             moe_shared_expert_gate=gated,
-            activation_func=F.silu if fused else situlu,
+            activation_func=F.silu if fused or replicas else situlu,
+            activation_func_tanh_clamp_scale=2.0 if replicas else None,
+            activation_func_tanh_clamp_scale_linear=8.0 if replicas else None,
             situ_glu_beta1=2.0,
             situ_glu_beta2=8.0,
             bias_activation_fusion=False,
@@ -1046,6 +1085,7 @@ class TestMoEModules:
             fp8_recipe="mxfp8",
             fp8_param=mxfp8,
             moe_megakernel_backend=backend,
+            moe_virtual_expert_load_balance=replicas,
             moe_megakernel_backend_config=dict(
                 shared_expert_mode="fused" if fused else "native",
                 fwd_num_comm_sms=2,
@@ -1062,6 +1102,13 @@ class TestMoEModules:
             layer = MoELayer(config, get_submodules(spec)).cuda()
         megakernel = layer.megakernel_experts
         assert (megakernel.cutemok is None) == (backend == "mok")
+        if replicas:
+            assert megakernel.virtual_layout is not None
+            for linear in (layer.experts.linear_fc1, layer.experts.linear_fc2):
+                assert linear.num_virtual_experts == 0
+                assert (
+                    linear.num_gemms == config.num_moe_experts // config.expert_model_parallel_size
+                )
         assert layer.token_dispatcher is None and layer.megakernel_fuses_shared_expert == fused
         assert (megakernel.shared_fc1_weight is not None) == fused
         assert (megakernel.shared_output_gate_weight is not None) == gated

@@ -1,4 +1,4 @@
-# Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Model and data parallel groups.
 
@@ -3060,11 +3060,13 @@ def destroy_model_parallel():
     # MoonEP's symmetric-memory windows must be released while their expert process group
     # is still alive. Idempotent and a no-op when virtual experts were never initialized.
     try:
+        from megatron.core.transformer.moe.mok_virtual_experts import MoKVirtualExperts
         from megatron.core.transformer.moe.virtual_expert_load_balancer import (
             VirtualExpertLoadBalancer,
         )
 
         VirtualExpertLoadBalancer.finalize()
+        MoKVirtualExperts.finalize()
     except Exception:
         logger.warning("Failed to finalize MoonEP resources during teardown", exc_info=True)
 
