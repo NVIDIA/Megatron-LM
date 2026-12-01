@@ -122,8 +122,200 @@ def test_check_first_val_step(first_val_step, forward_only, expected):
     assert check(first_val_step, forward_only, True) is expected
     # A microbatch that is not the first of its call never counts.
     assert check(first_val_step, forward_only, False) is False
-    # Suppressed: never the first microbatch, e.g. a later call of an accumulated update.
-    assert check(first_val_step, forward_only, True, suppress_first_microbatch=True) is False
+    # A later call of an optimizer step has no first microbatch.
+    assert check(first_val_step, forward_only, True, is_first_fwd_bwd_per_step=False) is False
+
+
+class _FakeQuantizedModel(torch.nn.Module):
+    """Stands in for a quantized Transformer Engine model: the weight gradient of a first
+    microbatch is written over ``main_grad``, every other one is added to it."""
+
+    model_type = 'unit-test'
+
+    def __init__(self, config=None):
+        super().__init__()
+        self.config = config or ModelParallelConfig(pipeline_model_parallel_size=1)
+        self.is_first_microbatch = False
+        self.main_grad = 0
+
+    def set_is_first_microbatch(self):
+        self.is_first_microbatch = True
+
+    def set_input_tensor(self, input_tensor):
+        pass
+
+    def forward(self, weight_grad):
+        self.main_grad = weight_grad if self.is_first_microbatch else self.main_grad + weight_grad
+        self.is_first_microbatch = False
+        return torch.zeros(1)
+
+
+class _StopSchedule(Exception):
+    """Raised by a fake to leave a schedule once its first microbatch decision is known."""
+
+
+@pytest.mark.parametrize("num_microbatches", [1, 3])  # final microbatch only, loop + final
+@pytest.mark.parametrize("is_first_fwd_bwd_per_step", [True, False])
+def test_no_pipelining_later_call_of_a_step_keeps_gradients_of_earlier_call(
+    monkeypatch, num_microbatches, is_first_fwd_bwd_per_step
+):
+    def forward_step_func(data_iterator, model):
+        def loss_func(output_tensor):
+            return 0, {}
+
+        return model(next(data_iterator)), loss_func
+
+    monkeypatch.setattr(schedule, "backward_step", lambda *_args, **_kwargs: None)
+    model = _FakeQuantizedModel()
+    pg_collection = SimpleNamespace(tp=None, cp=SimpleNamespace(size=lambda: 1))
+
+    first_call = list(range(1, num_microbatches + 1))
+    second_call = [10 * weight_grad for weight_grad in first_call]
+    for weight_grads, is_first in ((first_call, True), (second_call, is_first_fwd_bwd_per_step)):
+        schedule.forward_backward_no_pipelining(
+            forward_step_func=forward_step_func,
+            data_iterator=iter(weight_grads),
+            model=model,
+            num_microbatches=num_microbatches,
+            seq_length=None,
+            micro_batch_size=None,
+            is_first_fwd_bwd_per_step=is_first,
+            pg_collection=pg_collection,
+        )
+
+    # A second call that is itself the first of a step starts over.
+    expected = sum(second_call) + (0 if is_first_fwd_bwd_per_step else sum(first_call))
+    assert model.main_grad == expected
+
+
+@pytest.mark.parametrize("is_first_fwd_bwd_per_step", [True, False])
+def test_no_pipelining_overlap_schedule_gets_is_first_fwd_bwd_per_step(
+    monkeypatch, is_first_fwd_bwd_per_step
+):
+    checks = []
+
+    def fake_combined_schedule(*args):
+        checks.append(args[-1])  # check_first_val_step with all but the condition bound
+        return args[6], args[12]  # forward_data_store, total_num_tokens
+
+    monkeypatch.setattr(
+        schedule, "combined_1f1b_schedule_for_no_pipelining", fake_combined_schedule
+    )
+    model = _FakeQuantizedModel()
+    model.config.overlap_moe_expert_parallel_comm = True
+
+    schedule.forward_backward_no_pipelining(
+        forward_step_func=None,
+        data_iterator=None,
+        model=model,
+        num_microbatches=2,
+        seq_length=None,
+        micro_batch_size=None,
+        is_first_fwd_bwd_per_step=is_first_fwd_bwd_per_step,
+        pg_collection=SimpleNamespace(tp=None, cp=SimpleNamespace(size=lambda: 1)),
+    )
+
+    assert checks[0](True) is is_first_fwd_bwd_per_step
+
+
+@pytest.mark.parametrize("pipeline_stages", [1, 2])  # first microbatch in steady state, in warmup
+@pytest.mark.parametrize("is_first_fwd_bwd_per_step", [True, False])
+def test_pipelining_without_interleaving_forwards_is_first_fwd_bwd_per_step(
+    monkeypatch, pipeline_stages, is_first_fwd_bwd_per_step
+):
+    first_microbatch_flags = []
+
+    def fake_forward_step(*_args, is_first_microbatch, **_kwargs):
+        first_microbatch_flags.append(is_first_microbatch)
+        return torch.tensor(1.0), torch.tensor(0)
+
+    monkeypatch.setattr(schedule, "forward_step", fake_forward_step)
+    monkeypatch.setattr(schedule, "backward_step", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(schedule, "deallocate_output_tensor", lambda *_args: None)
+
+    model = _FakeQuantizedModel()
+    model.config.variable_seq_lengths = True
+    communicator = SimpleNamespace(
+        config=model.config,
+        total_stages=pipeline_stages,
+        current_stage=0,
+        is_pp_first_stage=True,
+        is_pp_last_stage=pipeline_stages == 1,
+        recv_forward=lambda *_args: None,
+        send_forward=lambda *_args: None,
+        send_forward_recv_backward=lambda *_args: None,
+        send_backward_recv_forward=lambda *_args: None,
+        recv_backward=lambda *_args: None,
+        send_backward=lambda *_args: None,
+    )
+    pg_collection = ProcessGroupCollection()
+    pg_collection.tp = SimpleNamespace(size=lambda: 1)
+    pg_collection.cp = SimpleNamespace(size=lambda: 1)
+
+    schedule.forward_backward_pipelining_without_interleaving(
+        forward_step_func=None,
+        data_iterator=None,
+        model=model,
+        num_microbatches=2,
+        seq_length=1,
+        micro_batch_size=1,
+        is_first_fwd_bwd_per_step=is_first_fwd_bwd_per_step,
+        p2p_communicator=communicator,
+        pg_collection=pg_collection,
+    )
+
+    assert first_microbatch_flags == [is_first_fwd_bwd_per_step, False]
+
+
+@pytest.mark.parametrize("overlap_moe_expert_parallel_comm", [False, True])
+@pytest.mark.parametrize("is_first_fwd_bwd_per_step", [True, False])
+def test_pipelining_with_interleaving_forwards_is_first_fwd_bwd_per_step(
+    monkeypatch, overlap_moe_expert_parallel_comm, is_first_fwd_bwd_per_step
+):
+    # Both fakes stop the schedule at its first forward, which is a first microbatch.
+    def stop_at_forward_step(*_args, is_first_microbatch, **_kwargs):
+        raise _StopSchedule(is_first_microbatch)
+
+    def stop_at_combined_schedule(*args, **_kwargs):
+        raise _StopSchedule(args[12](True))  # check_first_val_step with the condition unbound
+
+    monkeypatch.setattr(schedule, "forward_step", stop_at_forward_step)
+    monkeypatch.setattr(
+        schedule, "combined_1f1b_schedule_for_interleaved_pipelining", stop_at_combined_schedule
+    )
+
+    config = ModelParallelConfig(
+        pipeline_model_parallel_size=4,
+        sequence_parallel=False,
+        pipeline_dtype=torch.float,
+        virtual_pipeline_model_parallel_size=2,
+    )
+    config.hidden_size = 8
+    config.overlap_moe_expert_parallel_comm = overlap_moe_expert_parallel_comm
+    communicator = SimpleNamespace(
+        config=config,
+        pp_group=SimpleNamespace(rank=lambda: 0, size=lambda: 4),
+        virtual_pipeline_model_parallel_size=2,
+        recv_forward=lambda *_args: None,
+    )
+    pg_collection = SimpleNamespace(
+        tp=SimpleNamespace(size=lambda: 1), cp=SimpleNamespace(size=lambda: 1)
+    )
+
+    with pytest.raises(_StopSchedule) as stopped:
+        schedule.forward_backward_pipelining_with_interleaving(
+            forward_step_func=None,
+            data_iterator=[None, None],
+            model=[_FakeQuantizedModel(config), _FakeQuantizedModel(config)],
+            num_microbatches=8,
+            seq_length=8,
+            micro_batch_size=1,
+            is_first_fwd_bwd_per_step=is_first_fwd_bwd_per_step,
+            p2p_communicator=communicator,
+            pg_collection=pg_collection,
+        )
+
+    assert stopped.value.args[0] is is_first_fwd_bwd_per_step
 
 
 def test_deallocate_output_tensor():

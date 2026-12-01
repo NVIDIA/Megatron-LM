@@ -132,10 +132,11 @@ def get_forward_backward_func(
         Transformer Engine modules to only update their fp8 weights only on the first validation
         step.
 
-    suppress_first_microbatch (bool, optional, default = False): If true, no microbatch of this
-        call is treated as the first one. On a first microbatch, quantized Transformer Engine
-        modules refresh their weight caches and write the weight gradient over ``main_grad``
-        instead of adding to it. Set this for every call after the first when gradients are
+    is_first_fwd_bwd_per_step (bool, optional, default = True): Whether this is the first
+        forward/backward call of the optimizer step. If false, no microbatch of this call is
+        treated as the first one. On a first microbatch, quantized Transformer Engine modules
+        refresh their weight caches and write the weight gradient over ``main_grad`` instead of
+        adding to it. Set this to false for every call after the first when gradients are
         accumulated over several calls before one optimizer step.
 
     adjust_tensor_shapes_fn (Callable, optional): A function that adjusts the receive and send
@@ -687,9 +688,9 @@ def backward_step_multimodule(
     return input_tensor_grad
 
 
-def check_first_val_step(first_val_step, forward_only, cond, suppress_first_microbatch=False):
+def check_first_val_step(first_val_step, forward_only, cond, is_first_fwd_bwd_per_step=True):
     """Check if it is the first validation step."""
-    if suppress_first_microbatch:
+    if not is_first_fwd_bwd_per_step:
         return False
     if (first_val_step is not None) and forward_only:
         return first_val_step and cond
@@ -753,7 +754,7 @@ def forward_backward_no_pipelining(
     forward_only: bool = False,
     collect_non_loss_data: bool = False,
     first_val_step: Optional[bool] = None,
-    suppress_first_microbatch: bool = False,
+    is_first_fwd_bwd_per_step: bool = True,
     adjust_tensor_shapes_fn: Optional[Callable] = None,  # unused
     p2p_communicator: Optional[P2PCommunicator] = None,  # unused
     pg_collection: Optional[ProcessGroupCollection] = None,
@@ -816,7 +817,7 @@ def forward_backward_no_pipelining(
                 check_first_val_step,
                 first_val_step,
                 forward_only,
-                suppress_first_microbatch=suppress_first_microbatch,
+                is_first_fwd_bwd_per_step=is_first_fwd_bwd_per_step,
             ),
         )
     else:
@@ -833,7 +834,7 @@ def forward_backward_no_pipelining(
                     pg_collection.cp.size(),
                     collect_non_loss_data,
                     is_first_microbatch=check_first_val_step(
-                        first_val_step, forward_only, i == 0, suppress_first_microbatch
+                        first_val_step, forward_only, i == 0, is_first_fwd_bwd_per_step
                     ),
                     current_microbatch=i,
                 )
@@ -860,7 +861,7 @@ def forward_backward_no_pipelining(
             pg_collection.cp.size(),
             collect_non_loss_data,
             is_first_microbatch=check_first_val_step(
-                first_val_step, forward_only, num_microbatches == 1, suppress_first_microbatch
+                first_val_step, forward_only, num_microbatches == 1, is_first_fwd_bwd_per_step
             ),
             current_microbatch=num_microbatches - 1,
         )
@@ -1043,7 +1044,7 @@ def forward_backward_pipelining_with_interleaving(
     forward_only: bool = False,
     collect_non_loss_data: bool = False,
     first_val_step: Optional[bool] = None,
-    suppress_first_microbatch: bool = False,
+    is_first_fwd_bwd_per_step: bool = True,
     adjust_tensor_shapes_fn: Optional[Callable] = None,  # unused
     p2p_communicator: Optional[P2PCommunicator] = None,
     pg_collection: Optional[ProcessGroupCollection] = None,
@@ -1422,7 +1423,7 @@ def forward_backward_pipelining_with_interleaving(
                 first_val_step,
                 forward_only,
                 is_first_microbatch_for_model_chunk(virtual_microbatch_id),
-                suppress_first_microbatch,
+                is_first_fwd_bwd_per_step,
             ),
             current_microbatch=microbatch_id,
             vp_stage=model_chunk_id,
@@ -1517,7 +1518,7 @@ def forward_backward_pipelining_with_interleaving(
                     check_first_val_step,
                     first_val_step,
                     forward_only,
-                    suppress_first_microbatch=suppress_first_microbatch,
+                    is_first_fwd_bwd_per_step=is_first_fwd_bwd_per_step,
                 ),
                 is_first_microbatch_for_model_chunk,
                 collect_non_loss_data,
@@ -2206,7 +2207,7 @@ def forward_backward_pipelining_without_interleaving(
     forward_only: bool = False,
     collect_non_loss_data: bool = False,
     first_val_step: Optional[bool] = None,
-    suppress_first_microbatch: bool = False,
+    is_first_fwd_bwd_per_step: bool = True,
     adjust_tensor_shapes_fn: Optional[Callable] = None,
     p2p_communicator: Optional[P2PCommunicator] = None,
     pg_collection: Optional[
@@ -2412,7 +2413,7 @@ def forward_backward_pipelining_without_interleaving(
             collect_non_loss_data=collect_non_loss_data,
             checkpoint_activations_microbatch=checkpoint_activations_microbatch,
             is_first_microbatch=check_first_val_step(
-                first_val_step, forward_only, i == 0, suppress_first_microbatch
+                first_val_step, forward_only, i == 0, is_first_fwd_bwd_per_step
             ),
             current_microbatch=i,
             is_last_stage=p2p_communicator.is_pp_last_stage,
@@ -2463,7 +2464,7 @@ def forward_backward_pipelining_without_interleaving(
                 first_val_step,
                 forward_only,
                 (i == 0) and (num_warmup_microbatches == 0),
-                suppress_first_microbatch,
+                is_first_fwd_bwd_per_step,
             ),
             current_microbatch=i + num_warmup_microbatches,
             is_last_stage=p2p_communicator.is_pp_last_stage,
