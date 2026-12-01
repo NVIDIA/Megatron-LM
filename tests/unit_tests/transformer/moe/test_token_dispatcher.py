@@ -1063,7 +1063,7 @@ def test_alltoall_combine_postprocess_releases_router_probs():
     the rest of backward). The combined output is unchanged.
     """
     dispatcher = object.__new__(MoEAlltoAllTokenDispatcher)
-    dispatcher.config = SimpleNamespace(moe_permute_fusion=False)
+    dispatcher.config = SimpleNamespace(moe_permute_fusion=False, moe_ep_invariant_combine=False)
     dispatcher.drop_and_pad = False
     dispatcher.batch_invariant_inverse_permutation_mapping = None
     dispatcher.shared_experts = None
@@ -1318,7 +1318,14 @@ class TestFlexDispatcher:
             hidden_size=1024,
             test_dtype=torch.bfloat16,
         )
-        container.dispatcher_dropless_test()
+        manager = container.moe_layer.token_dispatcher._comm_manager
+        assert isinstance(manager, _HybridEPManager)
+        for _ in range(2):
+            container.dispatcher_dropless_test()
+            assert manager.routing_map is None
+            assert manager.topk_idx is None
+            assert manager.token_probs is None
+            assert manager.dispatched_probs is None
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.internal

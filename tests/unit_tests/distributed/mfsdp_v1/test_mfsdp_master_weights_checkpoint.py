@@ -18,6 +18,7 @@ from megatron.training.checkpointing import (
     _load_base_checkpoint,
     preprocess_fsdp_dtensor_state_dict,
 )
+from megatron.training.config.training_config import CheckpointConfig
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -133,18 +134,24 @@ class TestMasterWeightsCheckpoint:
                 param.decoupled_grad.fill_(0.125)
         optimizer.step()
 
-    @staticmethod
-    def _checkpoint_args():
-        return SimpleNamespace(
-            swiglu=True,
-            num_experts=None,
-            use_megatron_fsdp=True,
-            non_persistent_global_ckpt_dir=None,
-            non_persistent_ckpt_type=None,
-            strict_fsdp_dtensor_load=True,
-            dist_ckpt_strictness="raise_unexpected",
-            finetune=False,
+    @pytest.fixture
+    def run_config(self, monkeypatch):
+        run_config = SimpleNamespace(
+            model=SimpleNamespace(
+                transformer=TransformerConfig(
+                    num_layers=1,
+                    hidden_size=16,
+                    num_attention_heads=1,
+                    gated_linear_unit=True,
+                    activation_func=torch.nn.functional.silu,
+                )
+            ),
+            checkpoint=CheckpointConfig(
+                strict_fsdp_dtensor_load=True, dist_ckpt_strictness="raise_unexpected"
+            ),
         )
+        monkeypatch.setattr("megatron.training.checkpointing.get_run_config", lambda: run_config)
+        return run_config
 
     @staticmethod
     def _save_checkpoint(tmp_path_dist_ckpt, checkpoint_state):
@@ -174,7 +181,7 @@ class TestMasterWeightsCheckpoint:
             pytest.param(torch.bfloat16, True, id="bf16_remainder"),
         ],
     )
-    def test_save_load(self, tmp_path_dist_ckpt, model_dtype, store_param_remainders):
+    def test_save_load(self, tmp_path_dist_ckpt, run_config, model_dtype, store_param_remainders):
         torch.manual_seed(1234)
         model, optimizer = self._build_model_and_optimizer(
             torch.float32, store_param_remainders, model_dtype=model_dtype
@@ -196,8 +203,9 @@ class TestMasterWeightsCheckpoint:
                 "model": model.state_dict(),
                 "optimizer": optimizer.sharded_param_state_fsdp_dtensor(),
             }
-            args = self._checkpoint_args()
-            checkpoint_state = preprocess_fsdp_dtensor_state_dict(args, saved_state, model.module)
+            checkpoint_state = preprocess_fsdp_dtensor_state_dict(
+                run_config.model.transformer, saved_state, model.module
+            )
             for state in checkpoint_state["optimizer"]["state"].values():
                 assert state["master_param"].shape == state["exp_avg"].shape
             metadata = self._save_checkpoint(tmp_path_dist_ckpt, checkpoint_state)
@@ -217,7 +225,10 @@ class TestMasterWeightsCheckpoint:
                 assert torch.count_nonzero(state["master_param"].to_local()) == 0
 
             restored_state, _, _, _ = _load_base_checkpoint(
-                str(tmp_path_dist_ckpt), args, sharded_state_dict=restored_state
+                str(tmp_path_dist_ckpt),
+                SimpleNamespace(),
+                sharded_state_dict=restored_state,
+                use_megatron_fsdp=True,
             )
             assert "_fsdp_missing_master_params" not in restored_state["optimizer"]
             restored_model.load_state_dict(restored_state["model"])
@@ -252,7 +263,7 @@ class TestMasterWeightsCheckpoint:
     )
     @pytest.mark.parametrize("strict_load", [True, False], ids=["strict", "partial"])
     def test_resume_without_master(
-        self, tmp_path_dist_ckpt, model_dtype, store_param_remainders, strict_load
+        self, tmp_path_dist_ckpt, run_config, model_dtype, store_param_remainders, strict_load
     ):
         models = []
         try:
@@ -271,11 +282,12 @@ class TestMasterWeightsCheckpoint:
             assert all(
                 "master_param" not in state for state in legacy_state["optimizer"]["state"].values()
             )
-            args = self._checkpoint_args()
-            args.strict_fsdp_dtensor_load = strict_load
+            run_config.checkpoint.strict_fsdp_dtensor_load = strict_load
             metadata = self._save_checkpoint(
                 tmp_path_dist_ckpt,
-                preprocess_fsdp_dtensor_state_dict(args, legacy_state, source.module),
+                preprocess_fsdp_dtensor_state_dict(
+                    run_config.model.transformer, legacy_state, source.module
+                ),
             )
             assert not any("master_param" in key for key in metadata)
 
@@ -295,7 +307,10 @@ class TestMasterWeightsCheckpoint:
                 "_model": [restored.module],
             }
             loaded, _, _, _ = _load_base_checkpoint(
-                str(tmp_path_dist_ckpt), args, sharded_state_dict=template
+                str(tmp_path_dist_ckpt),
+                SimpleNamespace(),
+                sharded_state_dict=template,
+                use_megatron_fsdp=True,
             )
             restored.load_state_dict(loaded["model"])
             restored_optimizer.load_state_dict(loaded["optimizer"])
@@ -364,15 +379,14 @@ class TestMasterWeightsCheckpoint:
                 model.stop_communication()
 
     @pytest.mark.parametrize("missing_key", ["model", "exp_avg", "exp_avg_sq", "master_param"])
-    def test_strict_resume_rejects_missing_state(self, tmp_path_dist_ckpt, missing_key):
+    def test_strict_resume_rejects_missing_state(self, tmp_path_dist_ckpt, run_config, missing_key):
         source, source_optimizer = self._build_model_and_optimizer(
             torch.float32, False, master_weights=missing_key == "master_param"
         )
         restored = None
         try:
-            args = self._checkpoint_args()
             checkpoint_state = preprocess_fsdp_dtensor_state_dict(
-                args,
+                run_config.model.transformer,
                 {
                     "model": source.state_dict(),
                     "optimizer": source_optimizer.sharded_param_state_fsdp_dtensor(),
@@ -398,7 +412,12 @@ class TestMasterWeightsCheckpoint:
                 dcp.CheckpointException,
                 match=f"Missing key in checkpoint state_dict: {missing_fqn}",
             ):
-                _load_base_checkpoint(str(tmp_path_dist_ckpt), args, sharded_state_dict=template)
+                _load_base_checkpoint(
+                    str(tmp_path_dist_ckpt),
+                    SimpleNamespace(),
+                    sharded_state_dict=template,
+                    use_megatron_fsdp=True,
+                )
         finally:
             source.stop_communication()
             if restored is not None:
