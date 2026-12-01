@@ -14,6 +14,8 @@ try:
     import triton
     import triton.language as tl
 
+    from megatron.core.inference.triton_pdl import gdc_wait, pdl_kwargs
+
     TRITON3 = version.parse(triton.__version__) >= version.parse("3.0.0")
 
     HAVE_TRITON = True
@@ -133,7 +135,10 @@ def _selective_scan_update_kernel(
     HAS_STATE_BATCH_INDICES: tl.constexpr,
     HAS_INT_STATE: tl.constexpr,
     BLOCK_SIZE_DSTATE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
+    if USE_PDL:
+        gdc_wait()
     pid_m = tl.program_id(axis=0)
     pid_b = tl.program_id(axis=1)
     pid_h = tl.program_id(axis=2)
@@ -462,6 +467,7 @@ def selective_state_update(
             tie_hdim,
             BLOCK_SIZE_M,
             num_warps=num_warps,
+            **pdl_kwargs(),
         )
 
     # Revert dimensions back to match original x format

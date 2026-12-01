@@ -26,6 +26,8 @@ try:
     import triton
     import triton.language as tl
 
+    from megatron.core.inference.triton_pdl import gdc_wait, pdl_kwargs
+
     HAVE_TRITON = True
 except ImportError:
     HAVE_TRITON = False
@@ -59,6 +61,7 @@ def _count_local_tokens_kernel(
     local_expert_start,  # first global expert index owned by this rank
     num_local_experts: tl.constexpr,  # number of experts on this rank
     BLOCK_SIZE: tl.constexpr,  # number of pairs processed per program
+    USE_PDL: tl.constexpr = False,
 ):
     """Count tokens routed to experts on this rank, ignoring tokens routed elsewhere.
 
@@ -69,6 +72,8 @@ def _count_local_tokens_kernel(
     Grid is launched at max size (max_tokens * topk); valid_tokens gates which
     pairs are actually processed — required for CUDA graph compatibility.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     valid_tokens = tl.load(valid_tokens_ptr)
     valid_pairs = valid_tokens * topk
@@ -90,12 +95,15 @@ def _count_local_tokens_kernel_persistent(
     num_local_experts: tl.constexpr,  # number of experts on this rank
     num_sms,  # number of SMs (grid size for persistent kernel)
     BLOCK_SIZE: tl.constexpr,  # number of pairs processed per iteration
+    USE_PDL: tl.constexpr = False,
 ):
     """Count tokens routed to local experts using a persistent grid.
 
     Launches num_sms CTAs. Each CTA loops over its share of BLOCK_SIZE-sized
     chunks, with total work determined device-side from valid_tokens.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     valid_tokens = tl.load(valid_tokens_ptr)
     valid_pairs = valid_tokens * topk
@@ -163,6 +171,7 @@ def compute_local_tokens_per_expert(
             num_local_experts,
             num_sms,
             BLOCK_SIZE=BLOCK,
+            **pdl_kwargs(),
         )
     else:
         _count_local_tokens_kernel[(_ceil_div(max_pairs, BLOCK),)](
@@ -173,6 +182,7 @@ def compute_local_tokens_per_expert(
             local_expert_start,
             num_local_experts,
             BLOCK_SIZE=BLOCK,
+            **pdl_kwargs(),
         )
     return tokens_per_expert
 
@@ -185,6 +195,7 @@ def _prefix_sum_kernel(
     num_local_experts,  # number of experts on this rank
     alignment: tl.constexpr,  # per-expert alignment (counts rounded up to this multiple)
     BLOCK_SIZE: tl.constexpr,  # next_power_of_2(num_local_experts) for tl.cumsum
+    USE_PDL: tl.constexpr = False,
 ):
     """Exclusive and inclusive prefix sums of aligned token counts.
 
@@ -192,6 +203,8 @@ def _prefix_sum_kernel(
     `alignment` (experts with 0 tokens stay at 0). The inclusive offsets
     are used as `offs` by grouped_mm / scaled_grouped_mm.
     """
+    if USE_PDL:
+        gdc_wait()
     r = tl.arange(0, BLOCK_SIZE)
     mask = r < num_local_experts
     h = tl.load(tokens_per_expert_ptr + r, mask=mask, other=0)
@@ -208,6 +221,7 @@ def _init_permutation_map_kernel(
     perm_map_ptr,
     n_used_ptr,  # pointer to inclusive_expert_offsets[-1]: total used rows this iteration
     BLOCK_SIZE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Initialize permutation_map entries to -1 up to n_used rows.
 
@@ -215,6 +229,8 @@ def _init_permutation_map_kernel(
     the activation and unpermute kernels are gated by the same n_used pointer
     so they never read those entries.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     n_used = tl.load(n_used_ptr)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -232,7 +248,7 @@ def init_permutation_map(permutation_map: torch.Tensor, n_used: torch.Tensor) ->
     output_size = permutation_map.shape[0]
     BLOCK_SIZE = 1024
     _init_permutation_map_kernel[(_ceil_div(output_size, BLOCK_SIZE),)](
-        permutation_map, n_used, BLOCK_SIZE=BLOCK_SIZE
+        permutation_map, n_used, BLOCK_SIZE=BLOCK_SIZE, **pdl_kwargs()
     )
 
 
@@ -248,6 +264,7 @@ def compute_expert_offsets(tokens_per_expert: torch.Tensor, alignment: int = 1) 
         n,
         alignment,
         BLOCK_SIZE=triton.next_power_of_2(n),
+        **pdl_kwargs(),
     )
     return exclusive_cumsum, inclusive_cumsum
 
@@ -271,6 +288,7 @@ def _permute_tokens_kernel(
     BLOCK_H: tl.constexpr,  # tile size for copying hidden_dim
     NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
     HAS_INVERSE: tl.constexpr,  # whether to write inverse_map_ptr
+    USE_PDL: tl.constexpr = False,
 ):
     """Permute tokens into expert-grouped order.
 
@@ -278,6 +296,8 @@ def _permute_tokens_kernel(
     valid_tokens gates which pairs are actually processed — required for CUDA graph
     compatibility since the grid size never changes across steps.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     valid_tokens = tl.load(valid_tokens_ptr)
     valid_pairs = valid_tokens * topk
@@ -318,8 +338,11 @@ def _zero_permutation_padding_kernel(
     max_rows,
     BLOCK_H: tl.constexpr,
     NUM_BLOCKS: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Zero aligned padding rows without touching the unused buffer suffix."""
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     n_used = tl.load(n_used_ptr)
     if pid >= n_used:
@@ -442,6 +465,7 @@ def permute_tokens(
         BLOCK_H=BLOCK_H,
         NUM_BLOCKS=NUM_BLOCKS,
         HAS_INVERSE=batch_invariant_inverse_map is not None,
+        **pdl_kwargs(),
     )
     if zero_padding:
         zero_blocks = min(output_size, 512)
@@ -453,6 +477,7 @@ def permute_tokens(
             output_size,
             BLOCK_H=BLOCK_H,
             NUM_BLOCKS=zero_blocks,
+            **pdl_kwargs(),
         )
     if return_batch_invariant_inverse_map:
         return (
@@ -473,12 +498,15 @@ def _zero_output_rows_kernel(
     num_tokens,  # max token count (fixed for CG)
     BLOCK_H: tl.constexpr,
     NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
+    USE_PDL: tl.constexpr = False,
 ):
     """Zero rows [0, valid_tokens) of the fp32 output buffer.
 
     Grid: fixed NUM_BLOCKS CTAs, each iterating over multiple rows.
     valid_tokens gates which rows are zeroed — required for CUDA graph compatibility.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     valid_tokens = tl.load(valid_tokens_ptr)
     if pid >= valid_tokens:
@@ -503,6 +531,7 @@ def _unpermute_tokens_kernel(
     max_rows,  # output_size (fixed for CG)
     BLOCK_H: tl.constexpr,  # tile size for processing hidden_dim
     NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
+    USE_PDL: tl.constexpr = False,
 ):
     """Scatter weighted expert outputs back to original token positions.
 
@@ -511,6 +540,8 @@ def _unpermute_tokens_kernel(
     Multiple topk selections for the same token are accumulated via atomic adds.
     All arithmetic is in fp32 to avoid precision loss.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     n_used = tl.load(n_used_ptr)
     if pid >= n_used:
@@ -595,7 +626,13 @@ def unpermute_tokens(
         out = torch.empty(num_tokens, hidden_dim, dtype=torch.float32, device=expert_output.device)
     NUM_BLOCKS_ZERO = min(num_tokens, 512)
     _zero_output_rows_kernel[(NUM_BLOCKS_ZERO,)](
-        out, valid_tokens, hidden_dim, num_tokens, BLOCK_H=BLOCK_H, NUM_BLOCKS=NUM_BLOCKS_ZERO
+        out,
+        valid_tokens,
+        hidden_dim,
+        num_tokens,
+        BLOCK_H=BLOCK_H,
+        NUM_BLOCKS=NUM_BLOCKS_ZERO,
+        **pdl_kwargs(),
     )
     NUM_BLOCKS = min(output_size, 512)
     _unpermute_tokens_kernel[(NUM_BLOCKS,)](
@@ -608,6 +645,7 @@ def unpermute_tokens(
         output_size,
         BLOCK_H=BLOCK_H,
         NUM_BLOCKS=NUM_BLOCKS,
+        **pdl_kwargs(),
     )
     return out
 
@@ -635,6 +673,7 @@ def _permute_quantize_mxfp8_kernel(
     BLOCK_GROUPS: tl.constexpr,
     NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
     HAS_INVERSE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Fused permute + MXFP8 quantize + swizzle in one kernel.
 
@@ -642,6 +681,8 @@ def _permute_quantize_mxfp8_kernel(
     valid_tokens gates which pairs are actually processed — required for CUDA graph
     compatibility since the grid size never changes across steps.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     valid_tokens = tl.load(valid_tokens_ptr)
     valid_pairs = valid_tokens * topk
@@ -820,6 +861,7 @@ def permute_and_quantize_mxfp8(
         BLOCK_GROUPS=BLOCK_GROUPS,
         NUM_BLOCKS=NUM_BLOCKS,
         HAS_INVERSE=batch_invariant_inverse_map is not None,
+        **pdl_kwargs(),
     )
     if zero_padding:
         # MXFP8 zero is the all-zero byte; padding rows keep their zero scales.
@@ -832,6 +874,7 @@ def permute_and_quantize_mxfp8(
             output_size,
             BLOCK_H=min(triton.next_power_of_2(K), 1024),
             NUM_BLOCKS=zero_blocks,
+            **pdl_kwargs(),
         )
 
     permuted_mxfp8 = MXFP8Tensor(

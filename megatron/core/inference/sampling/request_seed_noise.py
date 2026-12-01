@@ -6,11 +6,21 @@ import torch
 import triton
 import triton.language as tl
 
+from megatron.core.inference.triton_pdl import gdc_wait, pdl_kwargs
+
 
 @triton.jit(do_not_specialize=["Seeds", "Positions"])
 def _request_seed_noise_kernel(
-    Noise, Seeds, Positions, V: tl.constexpr, SINGLE_ROW: tl.constexpr, BLOCK: tl.constexpr
+    Noise,
+    Seeds,
+    Positions,
+    V: tl.constexpr,
+    SINGLE_ROW: tl.constexpr,
+    BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
+    if USE_PDL:
+        gdc_wait()
     row = tl.program_id(0)
     if SINGLE_ROW:
         seed = Seeds
@@ -62,5 +72,5 @@ def fill_request_seed_noise(
         )
         seed_data, position_data = metadata.unbind()
     _request_seed_noise_kernel[(noise.shape[0], triton.cdiv(noise.shape[1], 1024))](
-        noise, seed_data, position_data, noise.shape[1], single_row, 1024
+        noise, seed_data, position_data, noise.shape[1], single_row, 1024, **pdl_kwargs()
     )

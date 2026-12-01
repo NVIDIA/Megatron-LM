@@ -21,6 +21,8 @@ try:
     import triton.language as tl
     from triton.language.extra import libdevice
 
+    from megatron.core.inference.triton_pdl import gdc_wait, pdl_kwargs
+
     HAVE_TRITON = True
 except ImportError:
     HAVE_TRITON = False
@@ -167,6 +169,7 @@ def _fused_moe_kernel(
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Fused MoE grouped GEMM with indirect token addressing.
 
@@ -181,6 +184,8 @@ def _fused_moe_kernel(
     size (rare prefill spikes), each CTA strides over multiple tiles via
     the outer `tl.range` loop.
     """
+    if USE_PDL:
+        gdc_wait()
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
 
     num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
@@ -385,11 +390,14 @@ def _init_sorted_ids_kernel(
     num_local_experts,
     SENTINEL: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Initialize sorted_token_ids to SENTINEL and expert_ids to -1.
 
     Also zero the local-expert counters.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     block_start = pid * BLOCK
     if block_start < max_sorted or block_start < max_blocks:
@@ -410,12 +418,15 @@ def _scatter_token_indices_kernel(
     num_local_experts: tl.constexpr,
     max_pairs,
     BLOCK_SIZE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Scatter local-expert pair indices into the padded indirection table.
 
     Only local expert pairs are written; non-local pairs are skipped (the
     _moe_sum kernel handles them by checking the routing map directly).
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     valid_tokens = tl.load(valid_tokens_ptr)
     valid_pairs = valid_tokens * topk
@@ -439,12 +450,15 @@ def _fill_expert_block_ids_kernel(
     inclusive_offsets_ptr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Fill expert_ids with expert index for each BLOCK_SIZE_M block.
 
     Grid: one CTA per expert (parallelised across experts).
     Inner loop uses vectorised stores of BLOCK elements at a time.
     """
+    if USE_PDL:
+        gdc_wait()
     e = tl.program_id(0)
     start_block = tl.load(exclusive_offsets_ptr + e) // BLOCK_SIZE_M
     end_block = tl.load(inclusive_offsets_ptr + e) // BLOCK_SIZE_M
@@ -504,6 +518,7 @@ def _moe_align_block_size_cuda_graphable(
         num_local_experts,
         SENTINEL=sentinel,
         BLOCK=INIT_BLOCK,
+        **pdl_kwargs(),
     )
 
     # A separate, stream-ordered launch is necessary before atomic counting.
@@ -520,7 +535,12 @@ def _moe_align_block_size_cuda_graphable(
     )
 
     _fill_expert_block_ids_kernel[(num_local_experts,)](
-        expert_ids, exclusive_offsets, inclusive_offsets, BLOCK_SIZE_M=block_size, BLOCK=128
+        expert_ids,
+        exclusive_offsets,
+        inclusive_offsets,
+        BLOCK_SIZE_M=block_size,
+        BLOCK=128,
+        **pdl_kwargs(),
     )
 
     max_pairs = max_tokens * topk
@@ -536,6 +556,7 @@ def _moe_align_block_size_cuda_graphable(
         num_local_experts,
         max_pairs,
         BLOCK_SIZE=SCATTER_BLOCK,
+        **pdl_kwargs(),
     )
 
     num_tokens_post_padded = inclusive_offsets[-1:]
@@ -559,6 +580,7 @@ def _parallel_align_block_size_kernel(
     FIRST_HIST_CHUNK: tl.constexpr,
     HIST_CHUNK: tl.constexpr,
     CHUNK: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Multi-CTA, atomics-free build of the vLLM indirection tables.
 
@@ -580,6 +602,8 @@ def _parallel_align_block_size_kernel(
     independently, so results do not depend on it). The grid does not depend
     on the token-count hint, so an underestimated hint costs no parallelism.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     num_ctas = tl.num_programs(0)
     bins = tl.arange(0, NUM_BINS)
@@ -707,6 +731,7 @@ def _moe_align_block_size_parallel(
         HIST_CHUNK=1024,
         CHUNK=_PARALLEL_ALIGN_CHUNK,
         num_warps=_PARALLEL_ALIGN_NUM_WARPS,
+        **pdl_kwargs(),
     )
     return sorted_token_ids, expert_ids, num_tokens_post_padded
 
@@ -776,6 +801,7 @@ def _invoke_fused_moe_kernel(
         GROUP_SIZE_M=config['GROUP_SIZE_M'],
         num_warps=config['num_warps'],
         num_stages=config['num_stages'],
+        **pdl_kwargs(),
     )
 
 
@@ -800,6 +826,7 @@ def _moe_sum_kernel(
     NUM_K_BLOCKS: tl.constexpr,
     APPLY_WEIGHTS: tl.constexpr = True,
     ACC_FP64: tl.constexpr = False,
+    USE_PDL: tl.constexpr = False,
 ):
     """Reduce topk dimension with routing weight application.
 
@@ -817,6 +844,8 @@ def _moe_sum_kernel(
     Persistent grid: launches BLOCK_M CTAs that stride over valid_tokens.
     CUDA-graph safe (grid is static); the loop bound is loaded device-side.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     valid_tokens = tl.load(valid_tokens_ptr)
 
@@ -866,6 +895,7 @@ def _moe_sum_tiled_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_K: tl.constexpr,
     APPLY_WEIGHTS: tl.constexpr = True,
+    USE_PDL: tl.constexpr = False,
 ):
     """Reduce topk dimension with routing weight application.
 
@@ -890,6 +920,8 @@ def _moe_sum_tiled_kernel(
     Persistent grid: the CTAs stride over the tiles of valid_tokens.
     CUDA-graph safe (grid is static); the loop bound is loaded device-side.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
     valid_tokens = tl.load(valid_tokens_ptr)
@@ -987,6 +1019,7 @@ def _moe_sum(
             NUM_K_BLOCKS=NUM_K_BLOCKS,
             APPLY_WEIGHTS=apply_weights,
             ACC_FP64=acc_fp64,
+            **pdl_kwargs(),
         )
         return out
     BLOCK_T = 16
@@ -1010,6 +1043,7 @@ def _moe_sum(
         BLOCK_T=BLOCK_T,
         BLOCK_K=BLOCK_K,
         APPLY_WEIGHTS=apply_weights,
+        **pdl_kwargs(),
     )
     return out
 

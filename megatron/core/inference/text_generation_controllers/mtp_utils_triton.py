@@ -9,6 +9,8 @@ try:
     import triton
     import triton.language as tl
 
+    from megatron.core.inference.triton_pdl import gdc_wait, pdl_kwargs
+
     HAVE_TRITON = True
 except ImportError:
     from unittest.mock import MagicMock
@@ -46,6 +48,7 @@ def _rewind_kv_cache_kernel(
     # Compile-time constants
     NUM_SPEC_TOKENS: tl.constexpr,
     BLOCK_SIZE_TOKENS: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Rewind KV-cache bookkeeping for one request after speculative verification.
 
@@ -53,6 +56,8 @@ def _rewind_kv_cache_kernel(
     Each program handles exactly one request.  Programs with
     `pid >= num_active_requests` are padding and produce safe no-op outputs.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
 
     # Padding programs: write safe defaults and skip all state mutation.
@@ -156,6 +161,7 @@ def rewind_kv_cache(
         num_active_requests=num_active_requests,
         NUM_SPEC_TOKENS=num_speculative_tokens,
         BLOCK_SIZE_TOKENS=block_size_tokens,
+        **pdl_kwargs(),
     )
     return blocks_to_release, remove_mask
 
@@ -176,6 +182,7 @@ def _verify_speculative_tokens_kernel(
     # Compile-time constants
     STRIDE: tl.constexpr,  # num_speculative_tokens + 1
     BLOCK_SIZE: tl.constexpr,  # next_power_of_2(STRIDE)
+    USE_PDL: tl.constexpr = False,
 ):
     """Verify speculative tokens for one request.
 
@@ -183,6 +190,8 @@ def _verify_speculative_tokens_kernel(
     Programs 0..num_decode_requests-1 handle decode requests.
     Programs num_decode_requests..end handle prefill requests.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
 
     if pid < num_decode_requests:
@@ -248,6 +257,7 @@ def verify_speculative_tokens(
             decode_len=decode_len,
             STRIDE=stride,
             BLOCK_SIZE=block_size,
+            **pdl_kwargs(),
         )
 
     return last_one_indices, accepted_tokens_mask, input_tokens
@@ -276,11 +286,14 @@ def _prepare_next_forward_pass_kernel(
     STRIDE: tl.constexpr,  # num_speculative_tokens + 1
     NUM_SPEC_TOKENS: tl.constexpr,
     SPEC_BLOCK_SIZE: tl.constexpr,  # next_power_of_2(NUM_SPEC_TOKENS)
+    USE_PDL: tl.constexpr = False,
 ):
     """Gather final tokens and extract accepted speculative tokens per request.
 
     Grid: (active_request_count,)
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
 
     # --- Gather final sampled token and sequence index for every request ---
@@ -353,6 +366,7 @@ def prepare_next_forward_pass(
         STRIDE=stride,
         NUM_SPEC_TOKENS=num_speculative_tokens,
         SPEC_BLOCK_SIZE=spec_block_size,
+        **pdl_kwargs(),
     )
 
 
@@ -379,6 +393,7 @@ def _mamba_state_selective_copy_kernel(
     STATE_SIZE,
     # Compile-time
     BLOCK_SIZE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Copy intermediate Mamba state to current state for decode requests.
 
@@ -389,6 +404,8 @@ def _mamba_state_selective_copy_kernel(
 
     No-op for prefill requests.
     """
+    if USE_PDL:
+        gdc_wait()
     pid_req = tl.program_id(0)
     pid_layer = tl.program_id(1)
     pid_chunk = tl.program_id(2)
@@ -460,6 +477,7 @@ def mamba_state_selective_copy(
         dst_stride_slot=current_states.stride(1),
         STATE_SIZE=state_size,
         BLOCK_SIZE=BLOCK_SIZE,
+        **pdl_kwargs(),
     )
 
 
@@ -498,6 +516,7 @@ def _mtp_draft_step_metadata_kernel(
     BLOCK_R: tl.constexpr,  # request slots per program
     BLOCK_C: tl.constexpr,  # block-table columns per program
     SCAN_BLOCK: tl.constexpr,  # request slots per step of the cumulative-length scan
+    USE_PDL: tl.constexpr = False,
 ):
     """Write one draft depth's KV write maps and MHA read metadata.
 
@@ -513,6 +532,8 @@ def _mtp_draft_step_metadata_kernel(
     padding: their tokens go to the dummy block and their requests get zero lengths and a -1
     block table.
     """
+    if USE_PDL:
+        gdc_wait()
     pid_r = tl.program_id(0)
     pid_c = tl.program_id(1)
     rows = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
@@ -675,4 +696,5 @@ def mtp_draft_step_metadata(
         BLOCK_R=block_r,
         BLOCK_C=block_c,
         SCAN_BLOCK=scan_block,
+        **pdl_kwargs(),
     )
