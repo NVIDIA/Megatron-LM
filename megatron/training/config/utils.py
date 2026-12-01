@@ -1,7 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import functools
-import importlib
 import inspect
 import logging
 from dataclasses import fields as dataclass_fields
@@ -188,21 +187,29 @@ def _resolve_target_class(target: str) -> type | None:
         target: A fully qualified class path (e.g., "module.submodule.ClassName").
 
     Returns:
-        The resolved class, or None if resolution fails.
+        The resolved class, or None if resolution fails or the target is not a class.
     """
-    from megatron.training.config.instantiate_utils import target_allowlist
+    from megatron.training.config.instantiate_utils import (
+        InstantiationException,
+        _resolve_target,
+        target_allowlist,
+    )
 
     if not target_allowlist.is_allowed(target):
         logger.warning(f"Target '{target}' is not in the allowlist. Skipping resolution.")
         return None
 
     try:
-        module_path, class_name = target.rsplit(".", 1)
-        module = importlib.import_module(module_path)
-        return getattr(module, class_name, None)
-    except (ValueError, ImportError, AttributeError) as e:
-        logger.warning(f"Could not resolve target '{target}': {e}")
+        resolved = _resolve_target(target, full_key="", check_callable=False)
+    except InstantiationException as e:
+        cause = e
+        while cause.__cause__ is not None:
+            cause = cause.__cause__
+        logger.warning(f"Could not resolve target '{target}': {cause}")
         return None
+    # Non-class targets, such as the ``Cls.from_dict`` calls the YAML writer emits for
+    # Hugging Face configs, have no init=False fields to drop.
+    return resolved if isinstance(resolved, type) else None
 
 
 @lru_cache(maxsize=128)
