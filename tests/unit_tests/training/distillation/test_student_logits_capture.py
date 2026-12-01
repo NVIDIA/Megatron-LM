@@ -2,6 +2,8 @@
 
 """Tests for StudentLogitsCapture storage isolation from LM cross entropy and KD."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -37,6 +39,7 @@ class _Model(torch.nn.Module):
 
     def __init__(self, cross_entropy, dtype, device):
         super().__init__()
+        self.config = SimpleNamespace(batch_invariant_tp_shards=None)
         self.output_layer = _OutputLayer(16, 32, bias=False, dtype=dtype, device=device)
         self.tp_group = _SingleRankTPGroup()
         self.vocab_parallel_cross_entropy = cross_entropy
