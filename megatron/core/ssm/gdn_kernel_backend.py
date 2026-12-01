@@ -27,7 +27,7 @@ MIN_CUDNN_FRONTEND_VERSION = Version("1.33.0")
 
 @functools.lru_cache(maxsize=None)
 def installed_cudnn_frontend_version() -> Optional[Version]:
-    """Return the installed nvidia-cudnn-frontend version, or None. Cached: one lookup per process."""
+    """Return the installed nvidia-cudnn-frontend version, or None. Looked up once per process."""
     try:
         return Version(importlib.metadata.version("nvidia-cudnn-frontend"))
     except importlib.metadata.PackageNotFoundError:
