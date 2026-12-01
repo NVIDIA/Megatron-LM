@@ -66,92 +66,87 @@ def _mfsdp_v2_ddp_config() -> DistributedDataParallelConfig:
     )
 
 
-class TestMfsdpV2PipelineSharedContext:
-    """MFSDP v2 virtual-pipeline chunks share a single FSDP context."""
+@pytest.fixture
+def process_group_collection(distributed_setup):
+    """Reset model-parallel state before distributed_setup tears down the groups."""
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=2)
+    yield ProcessGroupCollection.use_mpu_process_groups()
+    destroy_model_parallel()
 
-    @pytest.fixture(autouse=True)
-    def process_group_collection(self, distributed_setup):
-        """Reset model-parallel state before distributed_setup tears down the groups."""
-        Utils.initialize_model_parallel(
-            tensor_model_parallel_size=1, pipeline_model_parallel_size=2
-        )
-        self.pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-        yield self.pg_collection
-        destroy_model_parallel()
 
-    @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires at least 2 CUDA devices.")
-    def test_shared_context_across_virtual_pipeline_chunks(self, distributed_setup):
-        """Shared chunks record their complete execution across separate backward calls."""
-        device = distributed_setup.device
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires at least 2 CUDA devices.")
+def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, process_group_collection):
+    """Shared chunks record their complete execution across separate backward calls."""
+    device = distributed_setup.device
 
-        # The ambient context is shared for both ordinary PP and VPP wrapping.
-        config = TransformerConfig(
-            num_layers=4,
-            hidden_size=16,
-            num_attention_heads=1,
-            bf16=True,
-            params_dtype=torch.bfloat16,
-            pipeline_dtype=torch.bfloat16,
-            pipeline_model_parallel_size=2,
-            virtual_pipeline_model_parallel_size=2,
-        )
+    # The ambient context is shared for both ordinary PP and VPP wrapping.
+    config = TransformerConfig(
+        num_layers=4,
+        hidden_size=16,
+        num_attention_heads=1,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        pipeline_model_parallel_size=2,
+        virtual_pipeline_model_parallel_size=2,
+    )
 
-        chunks = [
-            _VirtualPipelineChunk(config).to(device=device, dtype=torch.bfloat16) for _ in range(2)
-        ]
-        wrapped_chunks = wrap_model_chunks_with_ddp(
-            chunks,
-            config,
-            _mfsdp_v2_ddp_config(),
-            DP=FullyShardedDataParallel,
-            pg_collection=self.pg_collection,
-            disable_bucketing_per_chunk=[False] * len(chunks),
-        )
+    chunks = [
+        _VirtualPipelineChunk(config).to(device=device, dtype=torch.bfloat16) for _ in range(2)
+    ]
+    wrapped_chunks = wrap_model_chunks_with_ddp(
+        chunks,
+        config,
+        _mfsdp_v2_ddp_config(),
+        DP=FullyShardedDataParallel,
+        pg_collection=process_group_collection,
+        disable_bucketing_per_chunk=[False] * len(chunks),
+    )
 
-        # Every chunk is an MFSDP v2 wrapper whose root is an FsdpModule.
-        assert len(wrapped_chunks) == len(chunks)
-        for wrapped_chunk in wrapped_chunks:
-            assert isinstance(wrapped_chunk, FullyShardedDataParallelV2)
-            assert isinstance(wrapped_chunk.module, FsdpModule)
+    # Every chunk is an MFSDP v2 wrapper whose root is an FsdpModule.
+    assert len(wrapped_chunks) == len(chunks)
+    for wrapped_chunk in wrapped_chunks:
+        assert isinstance(wrapped_chunk, FullyShardedDataParallelV2)
+        assert isinstance(wrapped_chunk.module, FsdpModule)
 
-        # The whole point of the feature: all chunks share ONE context, so each chunk
-        # must report the same context object as the first one.
-        context = wrapped_chunks[0].module.context
-        for wrapped_chunk in wrapped_chunks:
-            assert wrapped_chunk.module.context is context
+    # The whole point of the feature: all chunks share ONE context, so each chunk
+    # must report the same context object as the first one.
+    context = wrapped_chunks[0].module.context
+    for wrapped_chunk in wrapped_chunks:
+        assert wrapped_chunk.module.context is context
 
-        # The shared context was finalized exactly once after the loop, so it is
-        # ready to drive forward/backward without an extra finalize.
-        context.ensure_finalized()
+    # The shared context was finalized exactly once after the loop, so it is
+    # ready to drive forward/backward without an extra finalize.
+    context.ensure_finalized()
 
-        # The helper left no ambient context behind: the chunks joined its scope and
-        # that scope, which owned the only finalize call, has since exited.
-        assert current_fully_shard_context() is None
+    # The helper left no ambient context behind: the chunks joined its scope and
+    # that scope, which owned the only finalize call, has since exited.
+    assert current_fully_shard_context() is None
 
-        assert context.prefetch_order is PrefetchOrder.RECORDED
-        inputs = torch.ones(2, 16, device=device, dtype=torch.bfloat16)
-        expected = (
-            [ExecutionEvent(chunk.module, Phase.FORWARD) for chunk in wrapped_chunks]
-            + [ExecutionEvent(chunk.module, Phase.BACKWARD) for chunk in reversed(wrapped_chunks)]
-        ) * 2
-        with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
-            for _ in range(2):
-                for chunk in wrapped_chunks:
-                    chunk.zero_grad(set_to_none=True)
-                for microbatch in range(2):
-                    with wrapped_chunks[0].no_sync() if microbatch == 0 else nullcontext():
-                        outputs = [chunk(inputs) for chunk in wrapped_chunks]
-                        for output in reversed(outputs):
-                            output.float().sum().backward()
-                # Exercise production schedule completion so a missing context.post_backward()
-                # in finalize_model_grads cannot be hidden by calling it directly in the test.
-                finalize_model_grads(wrapped_chunks, pg_collection=self.pg_collection)
-                assert not context.is_recording_execution_order
-                assert list(context.execution_order) == expected
-                assert context.execution_order.position == 0
-                # Each of two microbatches contributes two to every weight gradient.
-                for chunk in wrapped_chunks:
-                    for parameter in chunk.parameters():
-                        torch.testing.assert_close(
-                            parameter.grad, torch.full_like(parameter.grad, 4), rtol=0, atol=0
-                        )
+    assert context.prefetch_order is PrefetchOrder.RECORDED
+    inputs = torch.ones(2, 16, device=device, dtype=torch.bfloat16)
+    expected = (
+        [ExecutionEvent(chunk.module, Phase.FORWARD) for chunk in wrapped_chunks]
+        + [ExecutionEvent(chunk.module, Phase.BACKWARD) for chunk in reversed(wrapped_chunks)]
+    ) * 2
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
+        for _ in range(2):
+            for chunk in wrapped_chunks:
+                chunk.zero_grad(set_to_none=True)
+            for microbatch in range(2):
+                with wrapped_chunks[0].no_sync() if microbatch == 0 else nullcontext():
+                    outputs = [chunk(inputs) for chunk in wrapped_chunks]
+                    for output in reversed(outputs):
+                        output.float().sum().backward()
+            # Exercise production schedule completion so a missing context.post_backward()
+            # in finalize_model_grads cannot be hidden by calling it directly in the test.
+            finalize_model_grads(wrapped_chunks, pg_collection=process_group_collection)
+            assert not context.is_recording_execution_order
+            assert list(context.execution_order) == expected
+            assert context.execution_order.position == 0
+            # Each of two microbatches contributes two to every weight gradient.
+            for chunk in wrapped_chunks:
+                for parameter in chunk.parameters():
+                    torch.testing.assert_close(
+                        parameter.grad, torch.full_like(parameter.grad, 4), rtol=0, atol=0
+                    )
