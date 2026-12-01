@@ -30,7 +30,7 @@ class TERowParallelLinearLayerNorm(TERowParallelLinear):
 
     def __init__(self, input_size: int, output_size: int, *, config: TransformerConfig, **kwargs):
         super().__init__(input_size, output_size, config=config, **kwargs)
-        self.post_layernorm = TENorm(config, output_size)
+        self.post_layernorm = TENorm(config, output_size, eps=config.layernorm_epsilon)
 
     def forward(self, x):
         """Forward with additional Post-LN on output."""
