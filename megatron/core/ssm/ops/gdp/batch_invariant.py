@@ -1152,6 +1152,12 @@ def _state_backward(
 class _Train(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, g, beta, initial, block_size, scale):
+        """Run the taped scan from ``initial`` and return ``(output, boundary_state)``.
+
+        ``boundary_state`` is the FP32 state committed at the last complete update
+        block, not a state advanced through a trailing partial block. It is a view
+        into this call's private cache, strided along the batch dimension when B > 1.
+        """
         b, t, h, d = q.shape
         cache = GDPCache.allocate(b, h, d, v.shape[-1], block_size=block_size, device=q.device)
         cache.state.copy_(initial)
@@ -1164,6 +1170,14 @@ class _Train(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, do, dfinal):
+        """Differentiate the rounded forward factorization, first order only.
+
+        Every BF16 cast taken in forward (factors, right-hand sides, readout
+        states) is treated as identity: backward reuses the saved rounded values
+        and passes gradients through the casts unchanged. Products accumulate in
+        FP32, keeping the residual of FP32 operands. ``dfinal`` is the gradient
+        of the returned boundary state and seeds the reverse state scan.
+        """
         q, k, v, g, beta, boundary_state, factor, rhs, updates, prefix = ctx.saved_tensors
         b, t, h, d = q.shape
         w = v.shape[-1]
