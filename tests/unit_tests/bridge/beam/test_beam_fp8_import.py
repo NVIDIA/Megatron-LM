@@ -111,3 +111,46 @@ def test_import_param_names_declare_weight_scale_companions():
     assert BeamBridge.get_hf_import_param_names("model.layers.0.self_attn.q_proj.weight") == (
         "model.layers.0.self_attn.q_proj.weight",
     )
+
+
+@pytest.mark.parametrize("skip_scales", [True, False])
+def test_strict_export_from_an_fp8_source_skips_its_weight_scales(tmp_path, skip_scales):
+    """Exports write the dequantized weights, so strict saving must not wait for the source scales."""
+    from safetensors.torch import load_file, save_file
+
+    from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+
+    source = tmp_path / "source"
+    source.mkdir()
+    save_file(
+        {
+            "model.layers.0.self_attn.q_proj.weight": torch.ones(2, 3).to(FP8),
+            "model.layers.0.self_attn.q_proj.weight_scale": torch.ones(2, 1, dtype=torch.bfloat16),
+            "model.norm.weight": torch.ones(3, dtype=torch.bfloat16),
+        },
+        source / "model.safetensors",
+    )
+    exported = {
+        "model.layers.0.self_attn.q_proj.weight": torch.ones(2, 3, dtype=torch.bfloat16),
+        "model.norm.weight": torch.ones(3, dtype=torch.bfloat16),
+    }
+    out = tmp_path / "out"
+
+    def save():
+        SafeTensorsStateSource(source).save_generator(
+            iter(exported.items()),
+            out,
+            strict=True,
+            ignored_source_key_suffixes=(
+                BeamBridge.DEQUANTIZED_SOURCE_KEY_SUFFIXES if skip_scales else None
+            ),
+        )
+
+    if not skip_scales:
+        with pytest.raises(RuntimeError, match="were not written"):
+            save()
+        return
+    save()
+    saved = load_file(out / "model.safetensors")
+    assert set(saved) == set(exported)
+    assert all(torch.equal(saved[name], tensor) for name, tensor in exported.items())

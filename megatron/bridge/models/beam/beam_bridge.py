@@ -266,6 +266,8 @@ class BeamBridge(MegatronModelBridge):
 
     # FP8_DYNAMIC stores one symmetric weight scale per output channel, shaped [out, 1].
     FP8_WEIGHT_SCALE_SUFFIX = "_scale"
+    # Imports dequantize those weights and exports write plain ones, so saving skips the scales.
+    DEQUANTIZED_SOURCE_KEY_SUFFIXES = (f".weight{FP8_WEIGHT_SCALE_SUFFIX}",)
 
     @staticmethod
     def get_hf_import_param_names(

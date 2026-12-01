@@ -16,8 +16,9 @@ experts. Export GPT-OSS with a BF16 checkpoint such as `unsloth/gpt-oss-20b-BF16
 `--hf-model`, since the MXFP4 checkpoint's tensor names do not match the exported ones.
 DeepSeek-V3 imports dequantize its FP8 block-scaled weights to BF16, and exports write BF16
 weights without the `*_scale_inv` tensors, so the FP8 checkpoint itself can be `--hf-model`.
-Beam imports compressed-tensors FP8_DYNAMIC checkpoints (per-output-channel `weight_scale`) by
-dequantizing them to BF16.
+Beam imports compressed-tensors FP8_DYNAMIC checkpoints such as `reflection/Beam-1.0-501B-A23B-FP8`
+(per-output-channel `weight_scale`) by dequantizing them to BF16, and exports write BF16 weights
+without the `weight_scale` tensors, so the FP8 checkpoint itself can be `--hf-model`.
 When comparing Nemotron 3.5 Lightning outputs with Transformers 5.23, note that Transformers
 floors the Mamba `dt` at `time_step_min`, which NVIDIA's remote code and Megatron Core do not.
 Transformers' logits therefore differ from Megatron's even though the weights convert exactly;
