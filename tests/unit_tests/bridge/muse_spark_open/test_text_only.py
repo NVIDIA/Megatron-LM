@@ -44,11 +44,16 @@ def test_projection_streams_decoder_and_separate_head_without_opening_perception
     with pytest.raises(KeyError, match="Not a selected language tensor"):
         source.load_tensors(["model.vision_tower.weight"])
     output = tmp_path / "export"
-    source.save_generator(iter(expected.items()), output, strict=True)
-    saved = SafeTensorsStateSource(output)
-    assert set(saved.keys()) == set(expected)
-    for key, value in expected.items():
-        torch.testing.assert_close(saved[key], value, rtol=0, atol=0)
+    written = source.save_generator(iter(expected.items()), output, strict=True)
+    # Once torch.distributed is initialized (an earlier test in a launched run leaves it up),
+    # only rank 0 writes; the other ranks consume the generator and write nothing.
+    if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+        assert written == set()
+    else:
+        saved = SafeTensorsStateSource(output)
+        assert set(saved.keys()) == set(expected)
+        for key, value in expected.items():
+            torch.testing.assert_close(saved[key], value, rtol=0, atol=0)
     assert (tmp_path / "model.safetensors.index.json").read_text() == index
 
 
