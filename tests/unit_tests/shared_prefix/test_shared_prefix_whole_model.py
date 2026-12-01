@@ -50,15 +50,17 @@ SCALAR_TOLERANCE = 1e-4
 
 class _Fp32Model(torch.nn.Module):
     """An fp32 model behind the call get_logprobs makes, which is the one of Float16Module.
-    Keeps the logits of the last forward."""
+    Keeps a copy of the logits of the last forward."""
 
     def __init__(self, model):
         super().__init__()
         self.module, self.config = model, model.config
 
     def forward(self, *args, fp32_output=True, **kwargs):
-        self.logits = self.module(*args, **kwargs)
-        return self.logits
+        logits = self.module(*args, **kwargs)
+        # The backward of get_logprobs writes the gradient of the logits into their storage.
+        self.logits = logits.detach().clone()
+        return logits
 
 
 def _run(handle, halo: int) -> RunResult:
