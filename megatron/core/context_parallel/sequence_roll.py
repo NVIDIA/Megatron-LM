@@ -44,6 +44,28 @@ def exchange_neighbor_tokens(
     These would be the only P2P ops on the CP communicator, so NCCL would connect them
     lazily inside the first roll, which can deadlock when the group spans nodes. Every
     rank of the group must pass the same token shapes and dtypes.
+
+    Each rank posts its tokens and every rank reads only its neighbor's. For example,
+    three ranks, one token each, ``directions=(-1,)`` (receive from the right neighbor)::
+
+        rank                    0          1          2
+        tokens                 [a]        [b]        [c]
+        after all-gather    [a, b, c]  [a, b, c]  [a, b, c]
+        source (rank + 1)       1          2          3 -> None (no right neighbor)
+        returned               [b]        [c]       [None]
+
+    With ``wrap=True`` rank 2's source wraps to rank 0 and it returns ``[a]``.
+
+    Several tokens of mixed dtypes share the one all-gather as raw bytes. Every rank
+    packs them in the same order, so a token sits at the same byte offset in each row::
+
+        send     = [ tokens[0] bytes | tokens[1] bytes | ... ]   # this rank's row
+        gathered = [ rank 0's send ]                             # [group size, bytes]
+                   [ rank 1's send ]
+                   [ ...           ]
+        offset_i    = nbytes_0 + ... + nbytes_(i-1)
+        returned[i] = gathered[sources[i], offset_i : offset_i + nbytes_i],
+                      viewed back as tokens[i].dtype and tokens[i].shape
     """
     rank = group.rank() if group is not None else 0
     size = group.size() if group is not None else 1
