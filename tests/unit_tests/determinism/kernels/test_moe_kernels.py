@@ -2393,3 +2393,19 @@ def test_ep_invariant_tree_replays(weighted):
     assert_replays_bit_exact(
         fn, inputs, replays=3, contention=True, what=f"EP-invariant tree, weighted={weighted}"
     )
+
+
+@pytest.mark.internal
+@pytest.mark.parametrize("ep_size", [2])
+def test_bf16_count_bias_replays_rounded_ties(virtual_expert_planner_group, ep_size):
+    """Repeated reductions round the first row to a tie and update the second in BF16."""
+    group = virtual_expert_planner_group
+    counts = torch.tensor([[1024, 1023, 1027], [0, 256, 512]], device="cuda", dtype=torch.bfloat16)
+    bias = torch.tensor([[3.0, 2.0, 1.0], [1.0, 2.0, 3.0]], device="cuda")
+    rate = 0.0001
+    bf16_rate = torch.tensor(rate, dtype=torch.bfloat16).item()
+    expected = bias + bias.new_tensor([[0.0, 0.0, 0.0], [bf16_rate, 0.0, -bf16_rate]])
+    with deterministic_algorithms(True):
+        for _ in range(3):
+            updated = moe_utils.get_updated_expert_bias(counts.clone(), bias, rate, group)
+            assert bytes_equal(updated, expected)
