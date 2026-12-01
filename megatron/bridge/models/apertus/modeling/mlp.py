@@ -9,7 +9,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 class ApertusMLP(MLP):
     """Retain Core MLP execution and checkpointing with Apertus activation state."""
 
-    def __init__(self, config: TransformerConfig, submodules: MLPSubmodules, **kwargs):
+    def __init__(self, config: TransformerConfig, submodules: MLPSubmodules, **kwargs) -> None:
         if (
             config.activation_func is not xielu
             or config.use_te_activation_func

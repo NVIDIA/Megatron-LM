@@ -17,6 +17,10 @@ from megatron.core.models.hybrid.hybrid_model import HybridModel
 class Apertus1p5TextBridge(ApertusBridge):
     """Convert the native Apertus 1.5 text model, retaining its full input vocabulary."""
 
+    def text_only_pretrained(self, hf_pretrained: PreTrainedCausalLM) -> PreTrainedCausalLM:
+        """Keep an already-native text checkpoint's config and weights unchanged."""
+        return hf_pretrained
+
     @classmethod
     def megatron_to_hf_config(cls, model_config: ApertusModelConfig) -> dict:
         """Export the independently sized text output head."""

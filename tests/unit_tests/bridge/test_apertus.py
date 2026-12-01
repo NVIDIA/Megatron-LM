@@ -1,7 +1,10 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Apertus conversion, stateful activation and text-only checkpoint coverage."""
 
+import importlib.util
 import os
+import subprocess
+import sys
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -53,14 +56,47 @@ def _save_tokenizer(path, vocab_size=40):
 
 
 @pytest.fixture
-def full_precision_gemm(monkeypatch, dtype):
+def full_precision_gemm(monkeypatch, dtype, request, tmp_path):
     """Use the same FP32 GEMM precision in TE and PyTorch for numerical comparisons."""
     if dtype == torch.float32 and not _IEEE_FP32:
-        pytest.skip("IEEE FP32 parity requires NVIDIA_TF32_OVERRIDE=0 before process startup.")
+        # TE reads the precision environment at startup. Run this exact case on
+        # this rank's GPU in a fresh process when the outer runner did not set it.
+        device = torch.cuda.current_device()
+        visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+        gpu = visible_devices.split(",")[device] if visible_devices else str(device)
+        env = dict(os.environ)
+        env.update(
+            NVIDIA_TF32_OVERRIDE="0", TORCH_ALLOW_TF32_CUBLAS_OVERRIDE="0", CUDA_VISIBLE_DEVICES=gpu
+        )
+        (tmp_path / "fp32").mkdir()
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "torch.distributed.run",
+                "--rdzv-backend=c10d",
+                "--rdzv-endpoint=127.0.0.1:0",
+                "--local-addr=127.0.0.1",
+                "--nproc-per-node=1",
+                "-m",
+                "pytest",
+                "-q",
+                request.node.nodeid,
+                # Keep the child's shared checkpoint directory separate from
+                # the parent session and other ranks' subprocesses.
+                "--basetemp",
+                str(tmp_path / "fp32" / "pytest"),
+            ],
+            env=env,
+            check=True,
+            timeout=180,
+        )
+        yield False
+        return
     monkeypatch.setenv("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "0")
     previous = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
-    yield
+    yield True
     torch.set_float32_matmul_precision(previous)
 
 
@@ -468,6 +504,8 @@ def _check_megatron_round_trip(bridge, source, destination, backend):
 def test_apertus_megatron_weight_round_trip(
     gpu_checkpoint_dir, dtype, backend, full_precision_gemm
 ):
+    if not full_precision_gemm:
+        return
     tmp_path = gpu_checkpoint_dir
     torch.manual_seed(123)
     source = (
@@ -493,9 +531,15 @@ def test_apertus_megatron_weight_round_trip(
         (torch.bfloat16, AttnBackend.auto),
     ],
 )
+@pytest.mark.skipif(
+    importlib.util.find_spec("transformers.models.apertus1p5") is None,
+    reason="Native Apertus 1.5 requires Transformers 5.24 or later.",
+)
 def test_apertus15_text_projection_native_export(
     gpu_checkpoint_dir, dtype, backend, full_precision_gemm
 ):
+    if not full_precision_gemm:
+        return
     tmp_path = gpu_checkpoint_dir
     pytest.importorskip("transformers.models.apertus1p5")
     from transformers import Apertus1p5Config, Apertus1p5TextConfig, Apertus1p5TextForCausalLM
@@ -567,6 +611,21 @@ def test_apertus15_text_projection_native_export(
     source.cpu().set_attn_implementation("eager")
     reloaded.set_attn_implementation("eager")
     torch.testing.assert_close(source(ids).logits, reloaded(ids).logits, rtol=0, atol=0)
+
+    # A composite-derived bridge retains text_only when a replacement path is
+    # supplied. Its standalone native export must remain a valid load source.
+    with torch.no_grad():
+        for parameter in models[0].parameters():
+            parameter.zero_()
+    bridge.load_hf_weights(models, hf_path=destination)
+    exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+    assert set(exported) == set(source.state_dict())
+    for name, value in source.state_dict().items():
+        torch.testing.assert_close(exported[name], value, rtol=0, atol=0, msg=name)
+    native = AutoBridge.from_hf_pretrained(destination, text_only=True)
+    native_config = native.get_model_config()
+    assert native_config.vocab_size == 40 and native_config.output_vocab_size == 24
+    assert set(native.hf_pretrained.state) == set(source.state_dict())
 
 
 @pytest.mark.parametrize("family", ["apertus", "apertus1p5"])
