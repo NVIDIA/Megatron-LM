@@ -85,7 +85,6 @@ class VirtualExpertPlan:
     ready: torch.cuda.Event | None = None
     # Follow forward execution order without retaining discarded graphs.
     predecessor: tuple[weakref.ReferenceType, weakref.ReferenceType] | None = None
-    fc2_wgrad: partial | None = None
 
 
 def plan_virtual_expert_routes(
@@ -1007,9 +1006,6 @@ class VirtualExpertLoadBalancer:
             raise RuntimeError(
                 f"Virtual-expert gradient reduction of FC{fc_layer + 1} started twice."
             )
-        if fc_layer == 1 and plan.fc2_wgrad is not None:
-            plan.fc2_wgrad()
-            plan.fc2_wgrad = None
         native_grads = self.virtual_experts.grad_table(fc_layer)
         # Both reductions share a stream, so the last completion event covers both.
         with self._on_side_stream(self.grad_stream, self.grad_reduce_done):
@@ -1023,20 +1019,8 @@ class VirtualExpertLoadBalancer:
             )
         plan.started.add(fc_layer)
 
-    def submit_wgrad(self, fc_layer: int, wgrad: partial, *, defer: bool) -> None:
-        """For unsharded fused experts, overlap FC1 reduction with the deferred FC2 wgrad."""
-        if defer:
-            if self._plan.fc2_wgrad is not None:
-                raise RuntimeError("FC2 wgrad is already pending for this backward.")
-            self._plan.fc2_wgrad = wgrad
-            return
-        wgrad()
-        self._start_grad_reduce(fc_layer)
-        if fc_layer == 0 and self._plan.fc2_wgrad is not None:
-            self._start_grad_reduce(1)
-
     def _start_pending_grad_reduces(self) -> None:
-        """Finish any wgrad and reductions that TE did not trigger during expert backward."""
+        """Launch any reductions that TE did not trigger during expert backward."""
         for fc_layer in (1, 0):
             if fc_layer not in self._plan.started:
                 self._start_grad_reduce(fc_layer)

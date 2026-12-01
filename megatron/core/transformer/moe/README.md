@@ -358,8 +358,8 @@ Triton kernels, a virtual-expert dispatcher, and Transformer Engine's grouped ex
 - **Execution and backward:** Autograd hooks coordinate planning, weight prefetch, and gradient
   reduction on separate CUDA streams, with events establishing dependencies on expert compute.
   Each forward retains its placement for backward, which refreshes replica weights before the
-  expert GEMMs. Unsharded fused experts run FC1 wgrad first, then overlap its replica-gradient
-  reduction with FC2 wgrad. At the MoE input-backward boundary, compute waits for both
+  expert GEMMs. Unsharded fused experts launch the FC2 replica-gradient reduction as soon
+  as FC2 wgrad finishes, overlapping it with FC1 dgrad. At the MoE input-backward boundary, compute waits for both
   reductions before handing gradients to DDP or expert GTP.
   At expert-backward entry, unsharded experts launch the next layer's push into the alternate
   arena alongside the first FC2 backward GEMM. The first layer in backward fetches its own weights.

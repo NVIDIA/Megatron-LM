@@ -264,10 +264,9 @@ class _VirtualExpertWgradStore:
 
     context = None
 
-    def __init__(self, load_balancer, fc_layer: int, *, defer: bool = False):
+    def __init__(self, load_balancer, fc_layer: int):
         self._load_balancer = weakref.proxy(load_balancer)
         self._fc_layer = fc_layer
-        self._defer = defer
 
     @staticmethod
     def delay_wgrad_compute() -> bool:
@@ -275,9 +274,8 @@ class _VirtualExpertWgradStore:
         return True
 
     def put(self, tensors, wgrad_gemm) -> None:
-        self._load_balancer.submit_wgrad(
-            self._fc_layer, functools.partial(wgrad_gemm, *tensors), defer=self._defer
-        )
+        wgrad_gemm(*tensors)
+        self._load_balancer._start_grad_reduce(self._fc_layer)
 
 
 class TEGroupedMLP(MegatronModule):
@@ -493,13 +491,10 @@ class TEGroupedMLP(MegatronModule):
             # and checkpointing don't pick them up.
             for index, weight in enumerate(runtime_weights):
                 object.__setattr__(linear, f"weight{index}", weight)
-        if not getattr(self.linear_fc2.weight0, "is_distributed_weight", False):
-            reorder = self._with_fused_impl and not getattr(
-                self.linear_fc1.weight0, "is_distributed_weight", False
-            )
-            if reorder:
-                self.linear_fc1.wgrad_store = _VirtualExpertWgradStore(load_balancer, 0)
-            self.linear_fc2.wgrad_store = _VirtualExpertWgradStore(load_balancer, 1, defer=reorder)
+            if (fc_layer == 1 or self._with_fused_impl) and not getattr(
+                runtime_weights[0], "is_distributed_weight", False
+            ):
+                linear.wgrad_store = _VirtualExpertWgradStore(load_balancer, fc_layer)
 
     def _apply_packed_bias(
         self, intermediate_parallel, packed_bias, tokens_per_expert, permuted_probs
