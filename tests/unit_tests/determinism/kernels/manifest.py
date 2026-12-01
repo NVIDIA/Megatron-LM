@@ -127,7 +127,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/thd_indexer_kernels.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/fused_sparse_attention.py",
         ),
-        tests=(K + "test_dsv4_dev_replay.py",),
+        tests=(
+            K + "test_dsv4_dev_replay.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_zigzag_cp.py",
+        ),
         kind="triton",
         notes="Real CuTe compaction forward/unique-store backward and Triton/compiled integer "
         "routing metadata replay. Stock sparse-attention backward is not certified here; "
@@ -368,6 +371,23 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "test_dev_sync_kernels.py replays the MTP depth output head built on it. The 'attn_res' "
         "output-discarding recompute path (CheckpointWithoutOutput) re-runs the same kernels and "
         "is covered functionally by tests/unit_tests/transformer/test_attention_residual.py.",
+    ),
+    KernelEntry(
+        name="dsv4_grouped_projection_bmm",
+        sources=(
+            "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
+        ),
+        tests=(
+            K + "test_dsv4_grouped_projection.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
+        ),
+        kind="torch-op",
+        notes="Grouped output projection as cuBLAS strided-batched GEMMs on the token-major "
+        "tensors (MCORE_DSV4_GROUP_PROJ_BMM, opt-in; torch.einsum by default). The kernel test "
+        "compares the output and the input and weight gradients with the torch.einsum path bit "
+        "for bit (64K CP16 proxy, unaligned and odd shapes), checks the dispatch conditions and "
+        "that no copy kernel runs, and replays forward and backward bit-exactly under contention "
+        "and in a CUDA graph.",
     ),
     # ---------------------------------------------------------------- Megatron Triton fusions
     KernelEntry(
@@ -1263,10 +1283,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/csa_indexer_loss_kernels.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_sparse_attention.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_layout.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_zigzag.py",
         ),
         tests=(
             K + "test_csa_packed_kernels.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_zigzag_cp.py",
         ),
         kind="triton",
         notes="Tensor-based packed layout, index sanitation and compiled KL. "

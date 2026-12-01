@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import re
-from typing import TYPE_CHECKING, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Optional, Protocol, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -147,6 +148,8 @@ class CudnnDsaInterface(Protocol):
 _cudnn_dsa: Optional[CudnnDsaInterface] = None
 _CLIP_PROB_MIN = torch.finfo(torch.float32).tiny
 _TOPK_TIE_BREAK_EPS = 1.0e-12
+_STABLE_INDEXER_TOPK = os.environ.get("MCORE_DSA_STABLE_INDEXER_TOPK") == "1"
+_PRESERVE_SELECTED_SLOT_ORDER = os.environ.get("MCORE_DSA_PRESERVE_SELECTED_SLOT_ORDER") == "1"
 _INDEXER_RATIO = 1
 _INDEXER_SOFTMAX_SCALE = 1.0
 _TOPK_WRAPPER_MAX_SCRATCH_BYTES = 2 * 1024 * 1024 * 1024
@@ -582,7 +585,7 @@ def _use_dense_indexer_topk_tie_break(scores: Tensor, topk_k: int) -> bool:
     rely on exact finite ties for correctness, so keep the expensive full-matrix
     tie-break off the CUDA training path.
     """
-    return topk_k < scores.size(-1) and not scores.is_cuda
+    return topk_k < scores.size(-1) and not scores.is_cuda and not _STABLE_INDEXER_TOPK
 
 
 def _remove_indexer_topk_tie_break(
@@ -596,10 +599,38 @@ def _remove_indexer_topk_tie_break(
     return torch.where(topk_indices >= 0, topk_scores - bias, topk_scores)
 
 
+def _stable_indexer_topk(scores: Tensor, lengths: Tensor, k: int, return_values: bool) -> dict:
+    """Diagnostic, exact score-descending/key-ascending top-k over each valid prefix.
+
+    Equal scores retain the input's ascending key order. Stable sorting raw scores avoids
+    an epsilon tie-break that could round away or reverse two distinct nearby scores.
+    The sort and its int64 indices are bounded to a chunk of rows on long KV axes.
+    """
+    rows, columns = scores.shape
+    ids = torch.empty((rows, k), dtype=torch.int32, device=scores.device)
+    values = scores.new_empty((rows, k)) if return_values else None
+    keys = torch.arange(columns, device=scores.device)
+    # Budget for sort indices, temporary score storage and the per-element mask.
+    chunk_rows = max(1, (128 * 1024 * 1024) // max(1, columns * 32))
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        block = scores[start:end]
+        valid_length = lengths[start:end, None]
+        masked = block.masked_fill(keys >= valid_length, float("-inf"))
+        selected = torch.argsort(masked, dim=-1, descending=True, stable=True)[:, :k]
+        pad = selected >= valid_length
+        ids[start:end] = selected.masked_fill(pad, -1)
+        if values is not None:
+            values[start:end] = block.gather(-1, selected).masked_fill(pad, float("-inf"))
+    return {"indices": ids, "values": values}
+
+
 def _indexer_top_k_wrapper_chunked(
     scores_flat: Tensor, seq_lens: Tensor, topk_k: int, return_topk_scores: bool
 ) -> dict:
     """Run cuDNN top-k in row chunks to bound wrapper scratch allocation."""
+    if _STABLE_INDEXER_TOPK:
+        return _stable_indexer_topk(scores_flat, seq_lens, topk_k, return_topk_scores)
     n_rows, sk = scores_flat.shape
     scratch_bytes_per_row = max(1, sk) * torch.iinfo(torch.int32).bits // 8
     scratch_bytes_per_row *= _TOPK_WRAPPER_SCRATCH_INT32_FACTOR
@@ -1004,7 +1035,7 @@ def _indexer_topk_packed_thd(
     )["scores"]
 
     score_topk = min(topk_k, max_score_k)
-    if score_topk == max_score_k:
+    if score_topk == max_score_k and not (_PRESERVE_SELECTED_SLOT_ORDER and _STABLE_INDEXER_TOPK):
         # Ranking is unnecessary when K covers every score column. This also
         # avoids cuDNN FE's vectorized-output restriction for large odd K.
         topk_indices = torch.arange(score_topk, dtype=torch.int32, device=device).view(
@@ -1346,9 +1377,14 @@ def _compact_valid_topk_indices_and_scores(
 
 
 def _sort_valid_topk_indices_by_index(topk_indices: Tensor, topk_length: Tensor, sk: int) -> Tensor:
-    """Canonicalize consumed top-K indices while keeping ignored suffix slots invalid."""
+    """Order attention slots independently of the score payload consumed by the indexer loss."""
     positions = _trailing_positions(topk_indices)
     valid = positions < topk_length.unsqueeze(-1)
+    if _PRESERVE_SELECTED_SLOT_ORDER:
+        # Both attention callers have already compacted valid slots to the front.
+        # Preserve the selector's order for kernels whose finite-precision reduction
+        # follows the physical slot order. The stable selector ranks by raw score.
+        return topk_indices.masked_fill(~valid, -1)
     sorted_indices, _ = dsa_masking.sort_topk_by_index(topk_indices, valid, sk=sk)
     return sorted_indices
 
@@ -1789,8 +1825,9 @@ def run_fused_qk_topk(
     varlen_is_plain_causal: bool = False,
     packed_thd_causal_identity_layout: Optional[bool] = None,
     packed_thd_single_sequence: Optional[bool] = None,
-) -> Optional[Tuple[Tensor, Tensor]]:
-    """Run the cuDNN fused indexer and return top-k indices for split DSA."""
+    return_selected_scores: bool = False,
+) -> Optional[Union[Tuple[Tensor, Tensor], Tuple[Tensor, Tensor, Tensor, Tensor]]]:
+    """Return attention-ordered IDs and lengths, optionally with loss-order IDs and FP32 scores."""
     use_local_indexer_varlen, single_packed_thd_sequence = _resolve_packed_layout_flags(
         use_local_indexer_varlen=use_local_indexer_varlen,
         single_packed_thd_sequence=single_packed_thd_sequence,
@@ -1815,7 +1852,7 @@ def run_fused_qk_topk(
         _get_packed_thd_metadata(use_local_indexer_varlen, packed_seq_params)
     )
     q_bshd, k_bsd, w_bsh = _sbhd_to_bshd_indexer_inputs(q, k, weights)
-    topk_indices, topk_length, _score_payload = _indexer_topk_bshd(
+    topk_indices, topk_length, selected = _indexer_topk_bshd(
         q_bshd,
         k_bsd,
         w_bsh,
@@ -1824,7 +1861,7 @@ def run_fused_qk_topk(
         varlen_ends=ends,
         key_positions=None,
         return_scores=False,
-        return_topk_scores=False,
+        return_topk_scores=return_selected_scores,
         use_local_indexer_varlen=use_local_indexer_varlen,
         single_packed_thd_sequence=single_packed_thd_sequence,
         local_packed_cp_rank=local_packed_cp_rank,
@@ -1837,6 +1874,11 @@ def run_fused_qk_topk(
         packed_cp_size=cp_size,
         varlen_is_plain_causal=varlen_is_plain_causal,
     )
+    if return_selected_scores:
+        # The attention consumes physical ID order. The teacher and student retain the
+        # native selection slot order to preserve the original loss reduction order.
+        attn_indices = _sort_valid_topk_indices_by_index(topk_indices, topk_length, k.size(0))
+        return attn_indices.int().contiguous(), topk_length, topk_indices, selected
     return topk_indices, topk_length
 
 
@@ -1867,6 +1909,7 @@ def run_fused_qk_topk_with_loss(
     varlen_is_plain_causal: bool = False,
     packed_thd_causal_identity_layout: Optional[bool] = None,
     packed_thd_single_sequence: Optional[bool] = None,
+    cached_topk: Optional[Tuple[Tensor, Tensor, Tensor]] = None,
 ) -> Optional[Tuple[Tensor, Tensor, Tensor]]:
     """Run cuDNN fused indexer and sparse indexer loss for split DSA."""
     use_local_indexer_varlen, single_packed_thd_sequence = _resolve_packed_layout_flags(
@@ -1938,6 +1981,7 @@ def run_fused_qk_topk_with_loss(
         cp_size,
         tp_group,
         varlen_is_plain_causal,
+        cached_topk,
     )
 
 
@@ -2942,6 +2986,7 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         packed_cp_size: int,
         tp_group,
         varlen_is_plain_causal: bool = False,
+        cached_topk: Optional[Tuple[Tensor, Tensor, Tensor]] = None,
     ) -> Tuple[Tensor, Tensor, Tensor]:
         """Compute shared attention top-k metadata and sparse indexer loss."""
         _ensure_dsa_namespace()
@@ -2952,28 +2997,40 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         )
 
         q_idx_bshd, k_idx_bsd, w_bsh = _sbhd_to_bshd_indexer_inputs(q_indexer, k_indexer, weights)
-        topk_indices_cmp, topk_length_cmp, indexer_score_payload = _indexer_topk_bshd(
-            q_idx_bshd,
-            k_idx_bsd,
-            w_bsh,
-            indexer_topk,
-            varlen_starts=varlen_starts,
-            varlen_ends=varlen_ends,
-            key_positions=None,
-            return_scores=False,
-            return_topk_scores=True,
-            use_local_indexer_varlen=use_local_indexer_varlen,
-            single_packed_thd_sequence=single_packed_thd_sequence,
-            local_packed_cp_rank=local_packed_cp_rank,
-            local_packed_cp_query_start=local_packed_cp_query_start,
-            local_packed_cp_query_len=local_packed_cp_query_len,
-            packed_cu_seqlens_q=packed_cu_seqlens_q,
-            packed_cu_seqlens_k=packed_cu_seqlens_k,
-            packed_max_seqlen_q=packed_max_seqlen_q,
-            packed_max_seqlen_k=packed_max_seqlen_k,
-            packed_cp_size=packed_cp_size,
-            varlen_is_plain_causal=varlen_is_plain_causal,
-        )
+        if cached_topk is None:
+            topk_indices_cmp, topk_length_cmp, indexer_score_payload = _indexer_topk_bshd(
+                q_idx_bshd,
+                k_idx_bsd,
+                w_bsh,
+                indexer_topk,
+                varlen_starts=varlen_starts,
+                varlen_ends=varlen_ends,
+                key_positions=None,
+                return_scores=False,
+                return_topk_scores=True,
+                use_local_indexer_varlen=use_local_indexer_varlen,
+                single_packed_thd_sequence=single_packed_thd_sequence,
+                local_packed_cp_rank=local_packed_cp_rank,
+                local_packed_cp_query_start=local_packed_cp_query_start,
+                local_packed_cp_query_len=local_packed_cp_query_len,
+                packed_cu_seqlens_q=packed_cu_seqlens_q,
+                packed_cu_seqlens_k=packed_cu_seqlens_k,
+                packed_max_seqlen_q=packed_max_seqlen_q,
+                packed_max_seqlen_k=packed_max_seqlen_k,
+                packed_cp_size=packed_cp_size,
+                varlen_is_plain_causal=varlen_is_plain_causal,
+            )
+        else:
+            topk_indices_cmp, topk_length_cmp, indexer_score_payload = cached_topk
+            if (
+                topk_indices_cmp.shape != (b, sq, indexer_topk)
+                or topk_length_cmp.shape != (b, sq)
+                or indexer_score_payload.shape != topk_indices_cmp.shape
+                or indexer_score_payload.dtype != torch.float32
+            ):
+                raise ValueError(
+                    "Stored indexer selection is incompatible with its checkpoint replay."
+                )
 
         if indexer_score_payload is None:
             raise RuntimeError("cuDNN sparse indexer loss requires selected top-k scores.")
@@ -3027,40 +3084,9 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
             grad_k_indexer = None
             grad_weights = None
 
-        # Grads: q_indexer, k_indexer, weights, then None for query, kv_full,
-        #   indexer_topk, softmax_scale, loss_coeff, calculate_per_token_loss, d_v,
-        #   varlen_starts, varlen_ends, query_valid_rows, use_local_indexer_varlen,
-        #   single_packed_thd_sequence, local_packed_cp_rank,
-        #   local_packed_cp_query_start, local_packed_cp_query_len,
-        #   packed_cu_seqlens_q, packed_cu_seqlens_k, packed_max_seqlen_q,
-        #   packed_max_seqlen_k, packed_cp_size, tp_group,
-        #   varlen_is_plain_causal.
-        return (
-            grad_q_indexer,
-            grad_k_indexer,
-            grad_weights,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,  # varlen_is_plain_causal
+        # Some callers omit the optional cached selection. Return one gradient per supplied input.
+        return (grad_q_indexer, grad_k_indexer, grad_weights) + (None,) * (
+            len(ctx.needs_input_grad) - 3
         )
 
 

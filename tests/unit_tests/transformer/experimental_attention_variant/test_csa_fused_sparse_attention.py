@@ -18,6 +18,40 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils.csa_teac
 )
 
 
+def test_inverse_rope_replays_packed_zigzag_positions():
+    """Mixed-document query rows use their document-relative RoPE phase in both passes."""
+    from megatron.core.transformer.experimental_attention_variant.csa import _OutputInverseRope
+    from tests.unit_tests.determinism.kernels.harness import bytes_equal
+
+    cu = torch.tensor([0, 8, 20], dtype=torch.int32)
+    # CP2 rank 1 owns the middle two chunks in each document: lengths 2 and 3 per chunk.
+    spans = [(2, 2), (4, 2), (11, 3), (14, 3)]
+    positions = torch.tensor([2, 3, 4, 5, 3, 4, 5, 6, 7, 8], dtype=torch.int32)
+    freqs = torch.arange(48, dtype=torch.float32).reshape(12, 1, 1, 4) / 17
+    attn = SimpleNamespace(
+        config=SimpleNamespace(apply_rope_fusion=False, rotary_interleaved=False),
+        pg_collection=SimpleNamespace(cp=None),
+        qk_pos_emb_head_dim=4,
+        v_head_dim=8,
+        rotary_pos_emb=lambda *args, **kwargs: freqs,
+    )
+    x = torch.linspace(-1, 1, 160).reshape(10, 2, 8).requires_grad_()
+    grad = x.detach().flip((0,)).contiguous()
+    kwargs = dict(attn=attn, dtype=x.dtype, rope_seqlen=12, packed_seq=True, cu_seqlens_q=cu)
+    expected_parts = []
+    for part, (start, rows) in zip(x.split([n for _, n in spans]), spans):
+        expected_parts.append(
+            _OutputInverseRope(**kwargs, thd_cp_global_start=start, thd_cp_rows=rows).apply(part)
+        )
+    expected = torch.cat(expected_parts)
+    (expected_grad,) = torch.autograd.grad(expected, x, grad)
+    for _ in range(2):
+        actual = _OutputInverseRope(**kwargs, thd_cp_position_ids=positions).apply(x)
+        (actual_grad,) = torch.autograd.grad(actual, x, grad)
+        assert bytes_equal(actual, expected)
+        assert bytes_equal(actual_grad, expected_grad)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA adapter padding requires a GPU")
 @pytest.mark.parametrize("layout", ["sbhd", "thd"])
 def test_sparse_teacher_pads_topk_and_restores_logical_width(monkeypatch, layout):
