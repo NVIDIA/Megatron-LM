@@ -41,6 +41,8 @@ def _training_step(model: torch.nn.Module, hidden_states: torch.Tensor) -> int:
 
 def _clear_gradients(model: torch.nn.Module, hidden_states: torch.Tensor) -> None:
     model.zero_grad(set_to_none=True)
+    # The first WR read needs a differentiable input to replay. Clear the reused input's
+    # gradient separately because zero_grad() only clears model parameter gradients.
     hidden_states.grad = None
     gc.collect()
     torch.cuda.synchronize()
