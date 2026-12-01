@@ -153,6 +153,8 @@ def test_gdn_offload_with_te_graphs(
             if moe_norm:
                 config = replace(
                     config,
+                    num_layers=2,
+                    linear_attention_freq=[1, 1],
                     num_moe_experts=2,
                     moe_router_topk=2,
                     moe_router_load_balancing_type="none",

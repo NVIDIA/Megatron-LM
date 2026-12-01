@@ -18,8 +18,10 @@ from megatron.core.dist_checkpointing.dict_utils import dict_list_map_outplace, 
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.distributed.finalize_model_grads import finalize_model_grads
 from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
+    get_transformer_block_with_experimental_attention_variant_spec,
     get_transformer_layer_with_experimental_attention_variant_spec,
 )
+from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.optimizer import get_megatron_optimizer
@@ -117,7 +119,7 @@ def _build_training_model(
 ) -> tuple[list[DistributedDataParallel], MegatronOptimizer]:
     """Construct full decoder blocks, DDP gradient buffers and the BF16 Adam optimizer."""
     stack_spec = None
-    if not config.is_hybrid_model:
+    if not config.is_hybrid_model and config.num_moe_experts is None:
         layer_specs = get_transformer_layer_with_experimental_attention_variant_spec(config)
         stack_spec = ModuleSpec(
             module=HybridStack,
@@ -142,10 +144,8 @@ def _build_training_model(
     )
     for stage in range(vp or 1):
         vp_stage = stage if vp is not None else None
-        model = HybridModel(
+        model_kwargs = dict(
             config=config,
-            hybrid_stack_spec=stack_spec,
-            hybrid_layer_pattern=pattern,
             vocab_size=512,
             max_sequence_length=128,
             pre_process=is_pp_first_stage(groups.pp) and is_vp_first_stage(vp_stage, vp),
@@ -156,7 +156,19 @@ def _build_training_model(
             rotary_base=10_000_000,
             pg_collection=groups,
             vp_stage=vp_stage,
-        ).cuda()
+        )
+        if config.num_moe_experts is None:
+            model = HybridModel(
+                hybrid_stack_spec=stack_spec, hybrid_layer_pattern=pattern, **model_kwargs
+            )
+        else:
+            # The native HybridModel splits mixers and MLPs. Use the GPT spec
+            # for the real same-layer recurrence and MoE norm combination.
+            spec = get_transformer_block_with_experimental_attention_variant_spec(
+                config, vp_stage=vp_stage, pp_rank=groups.pp.rank()
+            )
+            model = GPTModel(transformer_layer_spec=spec, **model_kwargs)
+        model = model.cuda()
         models.append(
             DistributedDataParallel(
                 config,
