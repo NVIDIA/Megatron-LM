@@ -50,6 +50,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_masking import
     indexer_loss_padding_mask_in_scope,
 )
 from megatron.core.transformer.hyper_connection import learned_output_contract
+from megatron.core.transformer.linear_cross_entropy import materialize_gtp_output_weight
 from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.mtp_sequence_roll import (  # for backward compatibility; pylint: disable=unused-import
@@ -1601,6 +1602,9 @@ def process_mtp_loss(
 
     assert loss_mask is not None
 
+    # Standalone callers may pass the owner directly. Detaching the shard first
+    # would discard its GTP group before the draft and teacher project logits.
+    output_weight = materialize_gtp_output_weight(output_layer, output_weight)
     if config.mtp_detach_heads:
         if output_weight is not None:
             output_weight = output_weight.detach()

@@ -1396,6 +1396,8 @@ class ColumnParallelLinear(torch.nn.Module):
             - bias
 
         """
+        gtp_remat_size = self.gtp_remat_size
+        gradient_accumulation_fusion = self.gradient_accumulation_fusion
         if weight is None:
             if self.weight is None:
                 raise RuntimeError(
@@ -1410,6 +1412,12 @@ class ColumnParallelLinear(torch.nn.Module):
             # generalized_tensor_parallelism -> tensor_parallel/__init__ -> layers).
             from megatron.core.tensor_parallel.gtp_api import is_gtp_param
 
+            if gtp_remat_size > 1 and not is_gtp_param(weight):
+                # A materialized override already owns the full TP-local slice.
+                # Its autograd edge sends wgrad to the GTP owner.
+                gtp_remat_size = 1
+                if not hasattr(weight, "main_grad"):
+                    gradient_accumulation_fusion = False
             if weight.shape != expected_shape and not is_gtp_param(weight):
                 raise RuntimeError(
                     f"supplied weight's shape is {tuple(weight.shape)}, "
@@ -1451,7 +1459,7 @@ class ColumnParallelLinear(torch.nn.Module):
             input=input_parallel,
             weight=weight,
             bias=bias,
-            gradient_accumulation_fusion=self.gradient_accumulation_fusion,
+            gradient_accumulation_fusion=gradient_accumulation_fusion,
             allreduce_dgrad=allreduce_dgrad,
             sequence_parallel=False if self.explicit_expert_comm else self.sequence_parallel,
             grad_output_buffer=(
@@ -1463,7 +1471,7 @@ class ColumnParallelLinear(torch.nn.Module):
                 else None
             ),
             tp_group=self.tp_group,
-            gtp_remat_size=self.gtp_remat_size,
+            gtp_remat_size=gtp_remat_size,
             output_dtype=self.output_dtype if output_dtype is None else output_dtype,
         )
 

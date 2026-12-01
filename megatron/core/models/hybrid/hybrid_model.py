@@ -32,7 +32,10 @@ from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
-from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
+from megatron.core.transformer.linear_cross_entropy import (
+    LinearCrossEntropyModule,
+    materialize_gtp_output_weight,
+)
 from megatron.core.transformer.loop.guards import uses_split_mtp_heads
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
@@ -1476,6 +1479,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             elif mtp_inputs is not None:
                 # For RL (labels is None), process_mtp_loss derives labels from
                 # input_ids to match the SFT label format.
+                output_weight = materialize_gtp_output_weight(self.output_layer, output_weight)
                 hidden_states = process_mtp_loss(
                     hidden_states=mtp_hidden_states,
                     labels=mtp_inputs.labels,

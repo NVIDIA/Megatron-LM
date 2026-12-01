@@ -8,6 +8,19 @@ from megatron.core import tensor_parallel
 from megatron.core.fusions.fused_linear_cross_entropy import linear_cross_entropy
 
 
+def materialize_gtp_output_weight(output_layer, weight: Optional[torch.Tensor]):
+    """Keep the TP-local vocabulary weight valid through all head consumers and their backward."""
+    owner = weight if weight is not None else getattr(output_layer, "weight", None)
+    if getattr(owner, "is_gtp_weight_remat", False) is not True:
+        return weight
+
+    from megatron.core.tensor_parallel.gtp_api import GTPEmbeddingWeight
+
+    # The GTP gather returns a reusable cache slot. CE saves this weight for dgrad,
+    # and MTP may read it again during checkpoint replay after that slot was recycled.
+    return GTPEmbeddingWeight.apply(owner).clone()
+
+
 class LinearCrossEntropyModule(tensor_parallel.ColumnParallelLinear):
     """
     A module that combines a ColumnParallelLinear layer with fused
@@ -32,6 +45,7 @@ class LinearCrossEntropyModule(tensor_parallel.ColumnParallelLinear):
         """
         if output_cross_entropy_loss:
             assert labels is not None, "labels cannot be None when outputting cross-entropy loss."
+            weight = materialize_gtp_output_weight(self, weight)
             return self._compute_linear_and_cross_entropy_loss(
                 hidden=input_,
                 weight=weight if weight is not None else self.weight,

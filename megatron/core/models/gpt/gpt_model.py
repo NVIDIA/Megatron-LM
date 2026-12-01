@@ -33,7 +33,10 @@ from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import InferenceCudaGraphScope, LayerType, ModelType
-from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
+from megatron.core.transformer.linear_cross_entropy import (
+    LinearCrossEntropyModule,
+    materialize_gtp_output_weight,
+)
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
 from megatron.core.transformer.mtp_sequence_roll import (
@@ -998,6 +1001,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                     inference_context.mtp_decoder_hidden_states = hidden_states
             elif not in_inference_mode:
                 # In training/eval, use the utility function for processing MTP loss/scaling.
+                output_weight = materialize_gtp_output_weight(self.output_layer, output_weight)
                 hidden_states = process_mtp_loss(
                     hidden_states=hidden_states,
                     labels=labels,
