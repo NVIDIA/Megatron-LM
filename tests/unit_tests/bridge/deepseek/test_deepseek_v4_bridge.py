@@ -218,7 +218,7 @@ class TestDeepSeekV4RouterExpertBias:
 
         assert result is bias
 
-    def test_export_omits_bias_absent_from_source_checkpoint(self):
+    def test_export_omits_zero_bias_absent_from_source_checkpoint(self):
         bridge = DeepSeekV4Bridge()
         bias = torch.zeros(8)
 
@@ -227,6 +227,32 @@ class TestDeepSeekV4RouterExpertBias:
         )
 
         assert result == {}
+
+    @pytest.mark.parametrize("weight_dtype", [None, torch.bfloat16], ids=["requantized", "bf16"])
+    def test_export_keeps_trained_bias_absent_from_source_checkpoint(self, weight_dtype):
+        """Training moves the synthesized zero bias, and dropping it would change expert selection."""
+        bridge = DeepSeekV4Bridge()
+        bridge.hf_config = SimpleNamespace(n_routed_experts=8)
+        trained = torch.linspace(-0.5, 0.5, 8)
+        source_bias = torch.zeros(8)
+
+        result = bridge.maybe_modify_converted_hf_weight(
+            _dummy_task(weight_dtype=weight_dtype),
+            {
+                "layers.3.ffn.gate.bias": trained,
+                "layers.4.ffn.gate.bias": torch.zeros(8),
+                "layers.5.ffn.gate.bias": source_bias,
+            },
+            {"layers.5.ffn.gate.bias": source_bias},
+        )
+
+        assert set(result) == {"layers.3.ffn.gate.bias", "layers.5.ffn.gate.bias"}
+        reloaded = bridge.maybe_modify_loaded_hf_weight("layers.3.ffn.gate.bias", result)
+        assert torch.equal(reloaded, trained)
+        scores = torch.rand(64, 8, generator=torch.Generator().manual_seed(0))
+        selected = torch.topk(scores + trained, k=2).indices
+        assert torch.equal(torch.topk(scores + reloaded, k=2).indices, selected)
+        assert not torch.equal(torch.topk(scores, k=2).indices, selected)
 
 
 class TestDeepSeekV4QuantizedExport:
@@ -326,6 +352,28 @@ class TestDeepSeekV4QuantizedExport:
         restored = bridge.maybe_modify_loaded_hf_weight(hf_param, result)
         assert restored.dtype == torch.bfloat16
         assert torch.allclose(restored.float(), weight.float())
+
+    def test_one_row_fp8_weight_uses_128_column_blocks(self):
+        """A one-row weight's 128x128 block grid has the shape of per-row K tiles."""
+        bridge = DeepSeekV4Bridge()
+        hf_param = "layers.0.attn.wq_a.weight"
+        scale_key = "layers.0.attn.wq_a.scale"
+        codes = torch.full((1, 192), 112.0).to(torch.float8_e4m3fn)
+        scale = torch.tensor([[2.0**-4, 2.0**-2]])
+        expected = torch.full((1, 192), 7.0)
+        expected[:, 128:] = 28.0
+
+        restored = bridge.maybe_modify_loaded_hf_weight(
+            hf_param, {hf_param: codes, scale_key: scale}
+        )
+        exported = bridge.maybe_modify_converted_hf_weight(
+            _dummy_task(), {hf_param: restored}, {scale_key: scale}
+        )
+
+        assert torch.equal(restored.float(), expected)
+        assert torch.equal(exported[scale_key], torch.tensor([[2.0**-6, 2.0**-4]]))
+        block_scale = exported[scale_key].repeat_interleave(128, dim=1)[:, :192]
+        assert torch.equal(exported[hf_param].float() * block_scale, expected)
 
     def test_export_preserves_e8m0_scale_dtype(self):
         e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
@@ -830,14 +878,17 @@ class TestDeepSeekV4ExportWeightDtype:
         task = WeightConversionTask(param_name="w", global_param_name="w", mapping=MagicMock())
         called = {}
 
-        def fake_requantize(converted, hf_state, *, use_mxfp4=None):
+        def fake_requantize(converted, hf_state, *, use_mxfp4=None, fp8_block_scales=False):
             called["hit"] = True
+            called["fp8_block_scales"] = fp8_block_scales
             return {"quantized": torch.zeros(1)}
 
         monkeypatch.setattr(quantization_utils, "requantize_hf_weight_scale_pairs", fake_requantize)
         out = bridge.maybe_modify_converted_hf_weight(task, {"a.weight": torch.ones(1)}, {})
 
         assert called.get("hit") and "quantized" in out
+        # DeepSeek-V4 declares 128x128 FP8 blocks, so one-row weights keep their block grid.
+        assert called["fp8_block_scales"] is True
 
 
 class TestDeepSeekV4HybridPattern:
@@ -1177,6 +1228,39 @@ class TestDeepSeekV4BridgeModelConfig:
         assert model_config.rotary_scaling_factor == 16
         assert model_config.hybrid_layer_pattern == "WEWECEHECEHECEHE"
         assert model_config.mtp_hybrid_override_pattern == "WE"
+
+    def test_native_rope_parameters_set_the_compressed_rotary_base(self):
+        """Transformers' model reads the nested compress base, not ``compress_rope_theta``."""
+        yarn = {
+            "factor": 16,
+            "original_max_position_embeddings": 65536,
+            "beta_fast": 32,
+            "beta_slow": 1,
+        }
+        hf_config = _native_deepseek_v4_config(
+            rope_scaling=None,
+            rope_parameters={
+                "main": {
+                    "rope_type": "default",
+                    "rope_theta": 10000.0,
+                    "partial_rotary_factor": 0.125,
+                },
+                "compress": {
+                    "rope_type": "yarn",
+                    "rope_theta": 320000.0,
+                    "partial_rotary_factor": 0.125,
+                    "attention_factor": 1.0,
+                    **yarn,
+                },
+            },
+        )
+        assert hf_config.compress_rope_theta == 160000
+
+        model_config = DeepSeekV4Bridge().hf_config_to_model_config(hf_config)
+
+        assert model_config.csa_compress_rotary_base == 320000
+        assert model_config.transformer.rotary_base == 10000
+        assert model_config.rotary_scaling_factor == 16
 
     @pytest.mark.parametrize(
         "overrides",

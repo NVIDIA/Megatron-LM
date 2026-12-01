@@ -494,6 +494,15 @@ class DeepSeekV4Bridge(MegatronModelBridge):
             main_rope_params = rope_params
             compress_rope_params = rope_params
         rotary_base = float(main_rope_params.get("rope_theta", hf_config.rope_theta))  # 10000
+        # A flat rope_scaling dict can carry the main base, so flat configs take the compressed
+        # base from compress_rope_theta. Transformers' nested schema keeps it in
+        # rope_parameters["compress"], which its model reads, and leaves compress_rope_theta at
+        # the class default.
+        compress_rotary_base = getattr(
+            hf_config, "compress_rope_theta", compress_rope_params.get("rope_theta", rotary_base)
+        )
+        if "compress" in rope_params:
+            compress_rotary_base = compress_rope_params.get("rope_theta", compress_rotary_base)
 
         # ---- CSA (Compressed Sparse Attention) ----
         # Legacy configs ship compress_ratios, while native Transformers configs
@@ -551,13 +560,7 @@ class DeepSeekV4Bridge(MegatronModelBridge):
             apply_rope_fusion=True,
             rope_type="yarn",
             rotary_base=rotary_base,
-            csa_compress_rotary_base=float(
-                getattr(
-                    hf_config,
-                    "compress_rope_theta",
-                    compress_rope_params.get("rope_theta", rotary_base),
-                )
-            ),  # 160000
+            csa_compress_rotary_base=float(compress_rotary_base),  # 160000
             rotary_scaling_factor=float(compress_rope_params["factor"]),  # 16
             original_max_position_embeddings=int(
                 compress_rope_params["original_max_position_embeddings"]
@@ -730,7 +733,11 @@ class DeepSeekV4Bridge(MegatronModelBridge):
                 hf_param = legacy_param
         # Dequantizing here leaves no E4M3 or MXFP4 tensor for the base loader's `_scale_inv` step.
         _dsv4_check_quantized_source(hf_param, hf_state_dict, getattr(self, "hf_config", None))
-        return quantization_utils.maybe_dequantize_hf_quantized_weight(hf_param, hf_state_dict)
+        # The check above admits only 128x128 FP8 blocks, so a one-row weight's grid is not
+        # read as per-row tiles.
+        return quantization_utils.maybe_dequantize_hf_quantized_weight(
+            hf_param, hf_state_dict, fp8_block_scales=True
+        )
 
     # ------------------------------------------------------------------
     # Weight mapping registry
@@ -962,15 +969,19 @@ class DeepSeekV4Bridge(MegatronModelBridge):
     ) -> Dict[str, torch.Tensor]:
         """Restore the DSv4 source checkpoint's keys and quantized weight layout.
 
-        Expert-bias buffers synthesized during import are omitted when the source
-        checkpoint did not contain them. When ``task.weight_dtype`` is set, skip
-        requantization and return the weights unchanged — the generic export path
-        casts the dtype.
+        Import synthesizes a zero expert bias for a learned router whose source checkpoint
+        has none, and export omits that bias again while it is still zero. A bias that
+        training changed decides expert selection, so it is kept: a strict save against
+        a reference without the key then fails instead of dropping it. When
+        ``task.weight_dtype`` is set, skip requantization and return the weights
+        unchanged — the generic export path casts the dtype.
         """
         omitted_expert_biases = {
             key
-            for key in converted_weights_dict
-            if key.endswith(".ffn.gate.bias") and key not in hf_state_dict
+            for key, value in converted_weights_dict.items()
+            if key.endswith(".ffn.gate.bias")
+            and key not in hf_state_dict
+            and not torch.any(value).item()
         }
         if omitted_expert_biases:
             converted_weights_dict = {
@@ -982,5 +993,8 @@ class DeepSeekV4Bridge(MegatronModelBridge):
             return converted_weights_dict
 
         return quantization_utils.requantize_hf_weight_scale_pairs(
-            converted_weights_dict, hf_state_dict, use_mxfp4=_dsv4_use_mxfp4_export
+            converted_weights_dict,
+            hf_state_dict,
+            use_mxfp4=_dsv4_use_mxfp4_export,
+            fp8_block_scales=True,
         )
