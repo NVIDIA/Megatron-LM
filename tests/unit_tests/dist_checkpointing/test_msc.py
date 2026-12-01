@@ -124,8 +124,8 @@ class TestSerializationWithMultiStorageClient:
             """Stops async_save once the writer is built."""
 
         class CompatibleWriter:
-            def __init__(self, path, *, writer_options=None, **kwargs):
-                received.append(writer_options)
+            def __init__(self, path, *, msc_writer_options=None, **kwargs):
+                received.append(msc_writer_options)
                 raise WriterCreated
 
         class OlderWriter:
@@ -149,4 +149,4 @@ class TestSerializationWithMultiStorageClient:
 
         with pytest.raises(WriterCreated):
             TorchDistSaveShardedStrategy().async_save({}, checkpoint_dir)
-        assert len(received) == 1 and 'writer_options' not in received[0]
+        assert len(received) == 1 and 'msc_writer_options' not in received[0]

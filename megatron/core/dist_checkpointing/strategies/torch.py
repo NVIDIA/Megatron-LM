@@ -889,14 +889,14 @@ class TorchDistSaveShardedStrategy:
                     )
             if self.writer_options is not None:
                 if (
-                    "writer_options"
+                    "msc_writer_options"
                     not in inspect.signature(FileSystemWriterAsync.__init__).parameters
                 ):
                     raise AssertionError(
                         "Installed nvidia-resiliency-ext does not support writer_options. "
                         "Update nvidia-resiliency-ext to stream checkpoint files."
                     )
-                async_writer_kwargs["writer_options"] = self.writer_options
+                async_writer_kwargs["msc_writer_options"] = self.writer_options
             state_dict_saver_kwargs["enable_cache"] = self.use_cached_ckpt_structure
             state_dict_saver_kwargs["metadata_cache"] = self._metadata_cache
 
