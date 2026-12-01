@@ -1021,15 +1021,17 @@ class TestTEWrappers:
 # --- fused RoPE --------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("layout", ["sbhd", "thd", "thd_per_token"])
+@pytest.mark.parametrize(
+    "layout", ["sbhd", "sbhd_strided_freqs", "thd", "thd_padded", "thd_per_token"]
+)
 @pytest.mark.parametrize("rotary_interleaved", [False, True])
 def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
     from megatron.core.models.common.embeddings import rope_utils
     from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 
-    kernel_name = (
-        "fused_apply_rotary_pos_emb_thd" if layout == "thd" else "fused_apply_rotary_pos_emb"
-    )
+    sbhd = layout.startswith("sbhd")
+    thd_kernel = layout in ("thd", "thd_padded")
+    kernel_name = "fused_apply_rotary_pos_emb_thd" if thd_kernel else "fused_apply_rotary_pos_emb"
     kernel = getattr(rope_utils, kernel_name)
     if kernel is None:
         pytest.skip("TE fused RoPE unavailable")
@@ -1045,35 +1047,52 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         seeded()
         config = _config(apply_rope_fusion=True, rotary_interleaved=rotary_interleaved)
         s, b, h, d = 4096, 2, 32, 128
-        max_seqlen = None if layout == "sbhd" else 2048
-        freq_rows = max_seqlen if layout == "thd" else s
-        freqs = RotaryEmbedding(
+        max_seqlen = None if sbhd else 2048
+        freq_rows = max_seqlen if thd_kernel else s
+        rotary = RotaryEmbedding(
             kv_channels=d, rotary_percent=1.0, rotary_interleaved=rotary_interleaved
-        )(freq_rows)
-        if layout == "sbhd":
+        )
+        if layout == "sbhd_strided_freqs":
+            # Every other row of a table twice as long: a strided view.
+            freqs = rotary(2 * freq_rows)[::2]
+            assert not freqs.is_contiguous()
+        else:
+            freqs = rotary(freq_rows)
+        # thd_padded: the last 96 rows belong to no sequence.
+        num_rows = 4000 if layout == "thd_padded" else s
+        if sbhd:
             t = torch.randn(s, b, h, d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
             cu_seqlens = None
         else:
             t = torch.randn(s, h, d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-            cu_seqlens = torch.tensor([0, 1000, 1500, 2048, 4096], dtype=torch.int32, device="cuda")
+            cu_seqlens = torch.tensor(
+                [0, 1000, 1500, 2048, num_rows], dtype=torch.int32, device="cuda"
+            )
 
         def fn(t):
-            return rope_utils.apply_rotary_pos_emb(
+            out = rope_utils.apply_rotary_pos_emb(
                 t, freqs, config, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
             )
+            # TE leaves the output rows past the last sequence undefined.
+            return out[:num_rows]
 
         outputs, gradients = assert_replays_bit_exact(
             fn,
             (t,),
             replays=3,
-            grad_outputs={"out": torch.randn_like(t)},
+            grad_outputs={"out": torch.randn_like(t[:num_rows])},
             contention=True,
             what=f"TE fused RoPE[{layout}, interleaved={rotary_interleaved}]",
         )
         expected_shape = (s, 1, h, d) if layout == "thd_per_token" else t.shape
         assert calls == [expected_shape] * 3
-        assert outputs["out"].shape == t.shape
+        assert outputs["out"].shape == t[:num_rows].shape
         assert gradients["in[0]"].shape == t.shape
+        if layout == "thd_padded":
+            assert not gradients["in[0]"][num_rows:].any()
+        if layout == "sbhd_strided_freqs":
+            contiguous_out = rope_utils.apply_rotary_pos_emb(t.detach(), freqs.contiguous(), config)
+            assert bytes_equal(outputs["out"], contiguous_out)
     finally:
         Utils.destroy_model_parallel()
 
