@@ -3297,7 +3297,8 @@ def load_checkpoint(
                         'Fully parallel load is not supported for dp_zero_gather_scatter checkpoints. '
                         'Please remove --ckpt-fully-parallel-load flag'
                     )
-            _check_layer_wise_param_layout(sharded_sd_metadata, cfg.optimizer)
+            if gen_sd_optim is not None and not gen_sd_optim.is_stub_optimizer:
+                _check_layer_wise_param_layout(sharded_sd_metadata, cfg.optimizer)
         else:
             gen_sd_optim = None
             gen_sd_opt_param_scheduler = None

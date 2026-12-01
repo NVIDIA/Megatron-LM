@@ -1821,6 +1821,43 @@ class TestBuildShardedStateDictMetadata:
 class TestCheckLayerWiseParamLayout:
     """Resuming LayerWise optimizer state requires the layout it was saved with."""
 
+    @pytest.mark.parametrize("optimizer_kind", ["absent", "stub", "active"])
+    def test_restore_checks_layout_only_for_optimizer_state(
+        self, init_model_parallel, tmp_path_dist_ckpt, create_ckpt_load_args, optimizer_kind
+    ):
+        args = create_ckpt_load_args
+        args.ckpt_format = "torch_dist"
+        args.use_dist_ckpt = True
+        args.no_save_optim = args.no_load_optim = False
+        args.no_save_rng = args.no_load_rng = True
+        args.save_tokenizer_assets = False
+        with TempNamedDir(tmp_path_dist_ckpt / "layer_wise_restore", sync=True) as ckpt_dir:
+            args.save = args.load = ckpt_dir
+            set_args(args)
+            sync_checkpoint_config(args)
+            cfg = get_run_config().optimizer
+            cfg.use_layer_wise_distributed_optimizer = True
+            cfg.use_layer_wise_param_layout = False
+            model = MockModel(TransformerConfig(num_layers=1, kv_channels=1))
+            save_checkpoint(
+                12, [model], MockState({"step": 12}), MockOptParamScheduler({"num_steps": 24}), 48
+            )
+
+            cfg.use_layer_wise_param_layout = True
+            optimizer = None if optimizer_kind == "absent" else MockState({})
+            if optimizer_kind == "stub":
+                optimizer.is_stub_optimizer = True
+            scheduler = MockOptParamScheduler({"num_steps": 0})
+            if optimizer_kind == "active":
+                with pytest.raises(RuntimeError, match="saved with the compact LayerWise"):
+                    load_checkpoint([model], optimizer, scheduler, restore_training_state=True)
+                assert not optimizer._called_metadata
+                return
+            iteration, flops = load_checkpoint(
+                [model], optimizer, scheduler, restore_training_state=True
+            )
+            assert (iteration, flops, scheduler.num_steps) == (12, 48, 24)
+
     @staticmethod
     def _optimizer(use_layer_wise_param_layout, use_layer_wise_distributed_optimizer=True):
         return SimpleNamespace(
