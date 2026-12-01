@@ -2,7 +2,6 @@
 """Tests for selective wide-residual replay and offload ownership."""
 
 import copy
-import json
 
 import pytest
 import torch
@@ -1178,7 +1177,7 @@ class TestResidualStreamRecomputeIntegration:
         assert hidden_states.grad is not None
 
     @pytest.mark.parametrize("block_size", [1, 2])
-    def test_hybrid_mamba_replay_reduces_peak_memory(self, block_size, record_property):
+    def test_hybrid_mamba_replay_reduces_peak_memory(self, block_size):
         """Small replay regions reduce the full forward/backward CUDA allocation peak."""
         # Several regions let earlier activations stay discarded while one region is rebuilt.
         # Use real WR layers with the numerical mixer, without CP doubles or tensor observers.
@@ -1209,7 +1208,6 @@ class TestResidualStreamRecomputeIntegration:
             return model, hidden_states
 
         measurements = measure_replay_peak_memory(build_model_and_input)
-        record_property("wr_peak_memory", json.dumps(measurements))
         # Require a material saving: at least one FP32 branch activation (4 MiB here).
         # This is much smaller than the activations released across earlier regions, but
         # larger than the small autograd buffers checkpointing can omit without discarding.

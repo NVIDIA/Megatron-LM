@@ -70,7 +70,6 @@ def measure_replay_peak_memory(build_model_and_input):
 def assert_replay_peak_memory_saving(measurements, *, block_size, min_saving_bytes):
     """Compare the best eager peak with the worst replay peak above equal resting baselines."""
     diagnostics = f"block_size={block_size}, CUDA allocated bytes: {measurements}"
-    print(diagnostics)
     for measurement in measurements:
         assert measurement["after_cleanup"] == measurement["resting"], diagnostics
     # Subtracting a larger replay baseline must not conceal retained activation storage.
