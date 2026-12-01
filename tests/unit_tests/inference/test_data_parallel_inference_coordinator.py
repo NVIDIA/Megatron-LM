@@ -589,6 +589,8 @@ def initialize_model_parallel(request, monkeypatch):
 
     tp, pp, ep = getattr(request, "param", (1, 1, 1))
     world_size = Utils.world_size
+    if tp * pp * ep > world_size:
+        pytest.skip("parallel configuration requires more ranks than this launch")
     Utils.initialize_model_parallel(
         tensor_model_parallel_size=tp,
         pipeline_model_parallel_size=pp,
@@ -719,10 +721,10 @@ class TestCoordinator:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "initialize_model_parallel",
+        # Keep node IDs stable between Testmon selection and single-rank shards.
         [
             pytest.param((tp, pp, ep), id=f"tp{tp}-pp{pp}-ep{ep}")
             for tp, pp, ep in itertools.product([1, 2], [1, 2], [1, 2])
-            if tp * pp * ep <= Utils.world_size
         ],
         indirect=["initialize_model_parallel"],
     )
