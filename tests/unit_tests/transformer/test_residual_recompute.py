@@ -259,23 +259,10 @@ class _RecordingOrdinaryTransformerLayer(TransformerLayer):
 
 
 class _RecordingMambaLayer(WideResidualMambaLayer):
-    def forward(
-        self,
-        hidden_states,
-        *args,
-        packed_seq_params=None,
-        residual_stream_recompute_context=None,
-        **kwargs,
-    ):
-        self.received_packed_seq_params = packed_seq_params
-        self.received_residual_recompute_context = residual_stream_recompute_context
-        return super().forward(
-            hidden_states,
-            *args,
-            packed_seq_params=packed_seq_params,
-            residual_stream_recompute_context=residual_stream_recompute_context,
-            **kwargs,
-        )
+    def forward(self, *args, **kwargs):
+        self.received_packed_seq_params = kwargs.get("packed_seq_params")
+        self.received_residual_recompute_context = kwargs.get("residual_stream_recompute_context")
+        return super().forward(*args, **kwargs)
 
 
 class _OffloadedQKVBranch(_TransformerBranch):
@@ -946,10 +933,14 @@ class TestResidualStreamRecomputeIntegration:
     @pytest.mark.parametrize(
         "fp32_residual_connection", [False, True], ids=["native-residual", "fp32-residual"]
     )
-    def test_hybrid_stack_matches_eager_forward_and_backward(self, fp32_residual_connection):
+    @pytest.mark.parametrize("block_size", [1, 2], ids=["layer-replay", "stack-replay"])
+    def test_hybrid_stack_matches_eager_forward_and_backward(
+        self, fp32_residual_connection, block_size
+    ):
         recomputed_config = _wide_recompute_config(
             fp32_residual_connection=fp32_residual_connection
         )
+        recomputed_config.residual_stream_recompute_num_layers = block_size
         reference_config = copy.deepcopy(recomputed_config)
         reference_config.recompute_granularity = None
         reference_config.recompute_modules = ["core_attn"]
@@ -1002,7 +993,7 @@ class TestResidualStreamRecomputeIntegration:
         assert reference_output.dtype == expected_dtype
         assert recomputed_output.dtype == expected_dtype
 
-    @pytest.mark.parametrize("num_layers,block_size", [(1, 1), (2, 1), (2, 2), (3, 2)])
+    @pytest.mark.parametrize("num_layers,block_size", [(1, 1), (1, 2), (2, 1), (2, 2), (3, 2)])
     def test_hybrid_mamba_cp_boundary_replay_matches_eager(
         self, monkeypatch, num_layers, block_size
     ):
@@ -1030,6 +1021,7 @@ class TestResidualStreamRecomputeIntegration:
         boundary_packed_seq_params = PackedSeqParams()
         layer_packed_seq_params = [PackedSeqParams() for _ in range(num_layers)]
         cp_layers_in_backward = set()
+        cp_boundaries = {}
 
         class _CPLayoutState:
             def prepare_layer(self, layer_index, hidden_states):
@@ -1045,6 +1037,8 @@ class TestResidualStreamRecomputeIntegration:
                 # square() saves its input for backward, including nonterminal WR writes.
                 assert hidden_states.untyped_storage().size() > 0
                 finalized = hidden_states + 0.01 * hidden_states.square()
+                # Per-layer replay attaches inside Mamba. Larger blocks attach after CP.
+                cp_boundaries[layer_index] = hidden_states if block_size == 1 else finalized
                 # Count this layer only if backward reaches the returned tensor.
                 finalized.register_hook(lambda _grad: cp_layers_in_backward.add(layer_index))
                 return finalized
@@ -1077,14 +1071,17 @@ class TestResidualStreamRecomputeIntegration:
         loss_weights = torch.randn_like(reference_output)
         backward_and_check_cp(reference_output, loss_weights)
 
-        reconstructed = {}
+        cp_boundaries.clear()
+        replay_boundaries = {}
+        reconstructed = set()
         original_finalize = ResidualStreamRecomputeContext.finalize
 
         def observe_replay_finalize(context, boundary):
-            # A manager may attach multiple replay triggers; observe its release only once.
-            manager = context.manager
-            if not context.is_block_end or manager in reconstructed:
+            if not context.is_block_end:
                 return original_finalize(context, boundary)
+            manager = context.manager
+            assert manager not in replay_boundaries, "Replay block finalized twice"
+            replay_boundaries[manager] = boundary
 
             # The fixture's WR reads, norms, and nonterminal writes produce fresh outputs;
             # no checkpoint output aliases an input that must be retained.
@@ -1099,7 +1096,6 @@ class TestResidualStreamRecomputeIntegration:
             assert all(output.untyped_storage().size() > 0 for output in outputs)
             expected = [output.clone() for output in outputs]
             live_boundary = boundary.detach()
-            reconstructed[manager] = False
 
             original_finalize(context, boundary)
 
@@ -1111,7 +1107,7 @@ class TestResidualStreamRecomputeIntegration:
                 assert all(output.untyped_storage().size() > 0 for output in outputs)
                 assert live_boundary.untyped_storage().size() > 0
                 torch.testing.assert_close(outputs, expected)
-                reconstructed[manager] = True
+                reconstructed.add(manager)
                 return gradient
 
             boundary.register_hook(check_reconstruction)
@@ -1142,14 +1138,17 @@ class TestResidualStreamRecomputeIntegration:
         for start in block_starts:
             block = recomputed.layers[start : start + block_size]
             manager = block[0].received_residual_recompute_context.manager
-            assert reconstructed[manager], f"Block starting at layer {start} did not rebuild"
+            assert replay_boundaries[manager] is cp_boundaries[start + len(block) - 1]
+            assert manager in reconstructed, f"Block starting at layer {start} did not rebuild"
             for layer in block:
                 context = layer.received_residual_recompute_context
                 assert context.manager is manager
                 assert context.is_block_end == (layer is block[-1])
 
-    def test_hybrid_mtp_stack_stays_ordinary_width_and_skips_residual_replay(self):
+    @pytest.mark.parametrize("block_size", [1, 2])
+    def test_hybrid_mtp_stack_stays_ordinary_width_and_skips_residual_replay(self, block_size):
         config = _wide_recompute_config(num_layers=1)
+        config.residual_stream_recompute_num_layers = block_size
         stack = HybridStack(
             config,
             HybridStackSubmodules(attention_layer=_ordinary_recording_layer_spec()),
