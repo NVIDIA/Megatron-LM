@@ -222,11 +222,78 @@ class TestComputeAttentionMask:
         assert mask[0, 0, 1, 0].item() is False
 
 
+class TestCallerAttentionMask:
+    """The VL model keeps the caller's attention restrictions under its modality mask."""
+
+    PAD, TEXT = 0, 7
+
+    def _mask_reaching_language_model(self, input_ids, attention_mask):
+        model = _make_model()
+        model.config.audio_token_id = 258_881
+        model.config.text_config.pad_token_id = self.PAD
+        model.language_model = Mock()
+        model.language_model.config = SimpleNamespace(
+            scale_embeddings_by_hidden_size=False, hidden_size=4
+        )
+        batch_size, seq_len = input_ids.shape
+        model.language_model.embedding.return_value = torch.zeros(seq_len, batch_size, 4)
+        model.language_model.forward.return_value = torch.zeros(seq_len, batch_size, 8)
+
+        Gemma4VLModel.forward(model, input_ids=input_ids, attention_mask=attention_mask)
+
+        return model.language_model.forward.call_args.kwargs["attention_mask"]
+
+    def test_left_padding_stays_blocked_while_the_image_block_stays_open(self):
+        input_ids = torch.tensor([[self.PAD, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, self.TEXT]])
+        padding = torch.tensor([[0, 1, 1, 1]])
+
+        mask = self._mask_reaching_language_model(input_ids, padding)[0, 0]
+
+        # No real token sees the padding; the padded query still attends to itself.
+        assert mask[1:, 0].all()
+        assert not mask[0, 0]
+        # The image tokens attend to each other in both directions, and text stays causal.
+        assert not mask[1, 2] and not mask[2, 1]
+        assert not mask[3, 1:].any()
+
+    def test_explicit_mask_keeps_document_boundaries_and_blocked_keys(self):
+        # Document A: text, image, image. Document B: text, text.
+        input_ids = torch.tensor(
+            [[self.TEXT, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, self.TEXT, self.TEXT]]
+        )
+        document = torch.tensor([0, 0, 0, 1, 1])
+        q = torch.arange(5)[:, None]
+        k = torch.arange(5)[None, :]
+        blocked = (k > q) | (document[:, None] != document[None, :])
+        blocked[2, 1] = True  # the caller also blocks one key inside the image block
+
+        mask = self._mask_reaching_language_model(input_ids, blocked[None, None])[0, 0]
+
+        assert mask[3:, :3].all()  # document B never sees document A
+        assert not mask[1, 2]  # same-image future attention stays open
+        assert mask[2, 1]  # the image block never reopens a blocked key
+        assert not mask[4, 3]  # attention within document B is unchanged
+
+    @pytest.mark.parametrize(
+        "attention_mask",
+        [torch.zeros(1, 1, 4, 4), torch.ones(1, 3, dtype=torch.long)],
+        ids=["additive-float", "wrong-length"],
+    )
+    def test_unsupported_mask_raises(self, attention_mask):
+        input_ids = torch.tensor([[self.TEXT, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, self.TEXT]])
+
+        with pytest.raises(ValueError, match="padding mask"):
+            self._mask_reaching_language_model(input_ids, attention_mask)
+
+
 class TestDenseAttentionImageMasks:
     """Dense Gemma 4 layers apply the VL mask as Hugging Face's create_masks_for_vision_model does."""
 
+    @pytest.mark.parametrize("padded_first_key", [False, True], ids=["unpadded", "padded"])
     @pytest.mark.parametrize("layer_number", [1, 2])
-    def test_dense_core_attention_matches_hf_per_layer_mask(self, monkeypatch, layer_number):
+    def test_dense_core_attention_matches_hf_per_layer_mask(
+        self, monkeypatch, layer_number, padded_first_key
+    ):
         from megatron.bridge.models.gemma.modeling_gemma4 import Gemma4DotProductAttention
         from megatron.core.transformer.enums import AttnMaskType
 
@@ -237,6 +304,11 @@ class TestDenseAttentionImageMasks:
         )
         block_ids = torch.tensor([-1, -1, 0, 0, 0, 0, -1, -1, 1, 1, -1])
         vl_mask = _make_model()._compute_attention_mask(input_ids)
+        # A caller restriction in the VL mask, such as left padding, survives both layer types.
+        padding = torch.zeros(input_ids.shape[1], input_ids.shape[1], dtype=torch.bool)
+        if padded_first_key:
+            padding[1:, 0] = True
+            vl_mask = vl_mask | padding
 
         captured = {}
         monkeypatch.setattr(
@@ -271,7 +343,7 @@ class TestDenseAttentionImageMasks:
             hf_attends = (k > q - sliding_window) & (causal | same_image)
         else:
             hf_attends = causal
-        torch.testing.assert_close(captured["mask"][0, 0], ~hf_attends)
+        torch.testing.assert_close(captured["mask"][0, 0], ~hf_attends | padding)
 
 
 class TestHFPrecisionBuffers:
