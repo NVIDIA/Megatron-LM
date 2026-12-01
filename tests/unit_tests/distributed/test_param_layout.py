@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Tests for parameter layout computation functions.
+"""Tests for parameter layout computation and DDP gradient-buffer alignment.
 
 These tests verify the pure-computation layout functions without requiring
 GPU or distributed setup:
@@ -20,6 +20,7 @@ import torch
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.param_and_grad_buffer import (
     _compute_default_per_buffer_param_layout,
+    _ParamAndGradBuffer,
     group_params_for_buffers,
 )
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
@@ -29,6 +30,35 @@ from megatron.core.optimizer.param_layout import (
     pad_param_start,
     pad_to_divisor,
 )
+from megatron.core.process_groups_config import ProcessGroupCollection
+from tests.unit_tests.test_utilities import Utils
+
+
+@pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float32])
+def test_fp4_fused_wgrad_buffer_alignment(grad_dtype):
+    Utils.initialize_distributed()
+    dp = torch.distributed.group.WORLD
+    params = {
+        torch.nn.Parameter(torch.empty(n, device="cuda", dtype=torch.bfloat16)): f"p{n}"
+        for n in (3, 5)
+    }
+    buffer = _ParamAndGradBuffer(
+        DistributedDataParallelConfig(use_distributed_optimizer=False),
+        torch.bfloat16,
+        grad_dtype,
+        list(params.items()),
+        dp,
+        None,
+        params,
+        1.0,
+        [0, 1],
+        False,
+        pg_collection=ProcessGroupCollection(tp=None, dp_cp=dp),
+        align_fp4_wgrad=True,
+    )
+    assert buffer.numel > buffer.numel_unpadded > 8
+    assert all(param.main_grad.data_ptr() % 16 == 0 for param in params)
+
 
 # ---------------------------------------------------------------------------
 # Helpers

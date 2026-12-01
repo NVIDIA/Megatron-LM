@@ -39,7 +39,7 @@ from ..fp8_utils import (
     modify_underlying_storage,
     post_all_gather_processing,
 )
-from ..optimizer.param_layout import pad_bucket_end, pad_param_start
+from ..optimizer.param_layout import pad_bucket_end, pad_param_start, pad_to_divisor
 from ..utils import is_torch_min_version
 from .distributed_data_parallel_config import DistributedDataParallelConfig
 from .reduce_scatter_with_fp32_accumulation import reduce_scatter_with_fp32_accumulation
@@ -1040,7 +1040,7 @@ def _compute_default_per_buffer_param_layout(
     bucket_params = set()
     bucket_id = 0
     for param in params[::-1]:
-        param_start_index = (param_start_index + alignment - 1) // alignment * alignment
+        param_start_index = pad_to_divisor(param_start_index, alignment)
         this_numel = param.data.nelement()
         param_end_index = param_start_index + this_numel
         param_index_map[param] = (param_start_index, param_end_index, bucket_id)
@@ -1048,7 +1048,7 @@ def _compute_default_per_buffer_param_layout(
 
         if bucket_size is not None and (param_end_index - bucket_start_index) >= bucket_size:
             per_bucket_numel_unpadded.append(param_end_index - bucket_start_index)
-            param_end_index = (param_end_index + alignment - 1) // alignment * alignment
+            param_end_index = pad_to_divisor(param_end_index, alignment)
             bucket_indices.append((bucket_start_index, param_end_index))
             bucket_start_index = param_end_index
             bucket_params = set()
@@ -1057,7 +1057,7 @@ def _compute_default_per_buffer_param_layout(
 
     if len(bucket_params) > 0:
         per_bucket_numel_unpadded.append(param_end_index - bucket_start_index)
-        param_end_index = (param_end_index + alignment - 1) // alignment * alignment
+        param_end_index = pad_to_divisor(param_end_index, alignment)
         bucket_indices.append((bucket_start_index, param_end_index))
 
     return PerBufferParamLayout(
