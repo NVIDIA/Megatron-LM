@@ -2802,6 +2802,8 @@ class MultiTokenPredictionLayer(MegatronModule):
                     packed_seq_params, attention_mask
                 )
 
+        depth_forward_ran = False
+
         def custom_forward(
             hidden_states,
             decoder_input,
@@ -2816,7 +2818,16 @@ class MultiTokenPredictionLayer(MegatronModule):
             sequence_len_offset,
             *shared_tensors,
         ):
-            with mtp_repeated_depth_scope(layer_number, repeated_depth), bind_sharing_carrier():
+            nonlocal depth_forward_ran
+            from megatron.core.transformer.forward_replay import forward_replay
+
+            # The grad-enabled original already updated expert load counters. A repeated
+            # draft checkpoint must not update them again during the optimizer's backward.
+            replay = depth_forward_ran and checkpoint_options.get("use_reentrant") is False
+            depth_forward_ran = True
+            with (forward_replay() if replay else nullcontext()), (
+                mtp_repeated_depth_scope(layer_number, repeated_depth)
+            ), bind_sharing_carrier():
                 return layer_forward(
                     hidden_states,
                     decoder_input,
