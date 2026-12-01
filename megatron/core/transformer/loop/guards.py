@@ -796,6 +796,7 @@ def validate_loop_fsdp_config(config: Any, ddp_config: Any) -> None:
     ) or (
         getattr(config, "fp8_recipe", None) == "mxfp8"
         and bool(getattr(ddp_config, "fp8_param_gather", False))
+        and not fixed_glm_mok_zero3(config, ddp_config)
     )
     unsupported = {
         FSDP_GPT_LOOP: not is_hybrid_loop_config(config),
@@ -1218,6 +1219,31 @@ def validate_param_store_config(
     violations = [name for name, value in unsupported.items() if value]
     if violations:
         raise ValueError("Loop parameter store does not support: " + ", ".join(violations))
+
+
+def fixed_glm_mok_zero3(config, ddp_config):
+    """The eager owner-only MoK layout with whole-layer gather and native split MXFP8."""
+    dense = getattr(ddp_config, "data_parallel_sharding_strategy", None)
+    expert = getattr(ddp_config, "expert_data_parallel_sharding_strategy", None) or dense
+    return (
+        fixed_glm_standard(config)
+        and getattr(config, "loop_iterations", 0) == 2
+        and getattr(config, "tensor_model_parallel_size", 1) == 1
+        and getattr(config, "expert_tensor_parallel_size", 1) in (None, 1)
+        and not getattr(config, "dynamic_context_parallel", False)
+        and getattr(config, "moe_megakernel_backend", None) == "mok"
+        and not getattr(config, "moe_virtual_expert_load_balance", False)
+        and not getattr(config, "moe_single_grouped_weight", False)
+        and getattr(config, "fp8_recipe", None) == "mxfp8"
+        and getattr(config, "fp8", None) == "e4m3"
+        and getattr(config, "bf16", False)
+        and getattr(ddp_config, "fp8_param_gather", False)
+        and getattr(ddp_config, "megatron_fsdp_version", 1) == 1
+        and dense == expert == "optim_grads_params"
+        and getattr(ddp_config, "num_distributed_optimizer_instances", 1) == 1
+        and not getattr(ddp_config, "megatron_fsdp_reduce_scatter_per_use", False)
+        and not getattr(config, "overlap_moe_expert_parallel_comm", False)
+    )
 
 
 def lockstep_rsbf_mok_zero2(config, ddp_config):

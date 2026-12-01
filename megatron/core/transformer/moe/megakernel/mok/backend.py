@@ -156,6 +156,7 @@ class MoKMegakernel(MegakernelBackend):
         # MegatronModule.set_is_first_microbatch discovers this attribute and resets it
         # once per optimizer iteration, matching TE's weight-cache lifecycle.
         self.is_first_microbatch = True
+        self.fsdp_sharded_weights = False
         # Cached MOK-consumable views, not weight copies: payloads alias MCore/TE
         # storage. BF16 weights update in place; MXFP8 converted scales refresh
         # once per optimizer iteration while retaining graph-captured addresses.
@@ -167,7 +168,7 @@ class MoKMegakernel(MegakernelBackend):
             else None
         )
 
-    def bind_fsdp_weight_owners(self, routed, shared):
+    def bind_fsdp_weight_owners(self, routed, shared, *, sharded_weights=False):
         """Resolve canonical parameters through their owner after FSDP swaps optimizer views.
 
         DDP uses direct registered aliases to drive its prefetch hook. FSDP gathers an
@@ -176,7 +177,7 @@ class MoKMegakernel(MegakernelBackend):
         """
         owners = {
             id(param): (module, name)
-            for tree in (routed, shared)
+            for tree in (routed, shared) if tree is not None
             for module in tree.modules()
             for name, param in module.named_parameters(recurse=False)
         }
@@ -184,6 +185,12 @@ class MoKMegakernel(MegakernelBackend):
         for name in aliases:
             del self._parameters[name]
         self._fsdp_weight_owners = aliases
+        self.fsdp_sharded_weights = sharded_weights
+        if sharded_weights:
+            # MoK may replay FC1 during its own backward. Its split descriptor
+            # addresses both native TE orientations. Gather both on each live visit.
+            for param in (*self.routed_fc1_parameters, *self.routed_fc2_parameters):
+                param._fsdp_gather_both_orientations = True
         if self.virtual_layout is not None:
             self.virtual_layout.transport.sharded_owner_grads = True
 
@@ -309,6 +316,15 @@ class MoKMegakernel(MegakernelBackend):
         Scale conversion still needs to run after each optimizer update, in place
         so descriptors keep their addresses. It does not requantize the weights.
         """
+        if self.fsdp_sharded_weights:
+            # A bucket may be rebound between any two uses, even within one
+            # microbatch. Do not retain any pointer table or payload past the call.
+            return (
+                self._routed_weight_view(self.routed_fc1_parameters,
+                    rows=2 * self.intermediate_size, columns=self.hidden_size, cached_view=None),
+                self._routed_weight_view(self.routed_fc2_parameters,
+                    rows=self.hidden_size, columns=self.intermediate_size, cached_view=None),
+            )
         needs_weight_view_update = self._routed_weight_view_cache is None or (
             self.use_mxfp8_weights and self.is_first_microbatch
         )

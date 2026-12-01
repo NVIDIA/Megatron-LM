@@ -785,6 +785,9 @@ class MegatronFSDP(torch.nn.Module):
                     # Non-unit modules should only unshard the direct parameters they need.
                     return list(module.parameters(recurse=False))
 
+        def dual_orientation_params(params):
+            return [p for p in params if getattr(p, "_fsdp_gather_both_orientations", False)]
+
         def release_module_parameters(module, bwd, lazy=False, *unused):
             """
             Release the parameters of a given module after completing the forward
@@ -960,6 +963,9 @@ class MegatronFSDP(torch.nn.Module):
                 prefetch_order=PrefetchOrder.FORWARD_PASS_ORDER,
                 recompute=input_training_state == TrainingState.PRE_BACKWARD,
             )
+            dual = dual_orientation_params(param_list)
+            if dual:
+                self.all_gather_and_wait_parameters_ready(dual, prefetch=False, bwd=True)
             return None
 
         @torch.compiler.disable
@@ -1080,6 +1086,9 @@ class MegatronFSDP(torch.nn.Module):
             param_list = _param_list_for_submodule_unshard(module, "backward")
 
             # All-gather / unshard the module parameters before the backward pass.
+            dual = dual_orientation_params(param_list)
+            if dual and not self.prefetch_recompute_forward_weights:
+                self.all_gather_and_wait_parameters_ready(dual, prefetch=False, bwd=False)
             if self.prefetch_recompute_forward_weights:
                 self.all_gather_and_wait_parameters_ready(
                     param_list,
@@ -1175,6 +1184,9 @@ class MegatronFSDP(torch.nn.Module):
 
             # Release the module parameters after the forward pass to save memory.
             release_module_parameters(module, bwd=False, lazy=lazy_release)
+            for param in dual_orientation_params(module.parameters()):
+                bucket_id = self.param_and_grad_buffer.param_to_param_group[param]
+                self.all_gather_pipeline.release_bucket(bucket_id, bwd=True, lazy=lazy_release)
 
             return output
 

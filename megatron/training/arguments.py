@@ -1603,11 +1603,13 @@ def validate_args(args, defaults={}):
         raise ValueError("MXFP8 with inference optimized layers requires FlashInfer >= 0.6.4")
 
     if args.moe_megakernel_backend == "mok" and (args.use_megatron_fsdp or args.use_torch_fsdp2):
-        from megatron.core.transformer.loop.guards import lockstep_rsbf_mok_zero2
+        from megatron.core.transformer.loop.guards import fixed_glm_mok_zero3, lockstep_rsbf_mok_zero2
 
-        if args.use_torch_fsdp2 or not lockstep_rsbf_mok_zero2(args, args):
-            raise ValueError("MoK with sharded DP requires fixed-depth RSBF, BF16, and "
-                             "Megatron-FSDP v1 optim_grads for both dense and expert weights")
+        if args.use_torch_fsdp2 or not (
+            lockstep_rsbf_mok_zero2(args, args) or fixed_glm_mok_zero3(args, args)
+        ):
+            raise ValueError("MoK with sharded DP requires fixed-depth BF16 RSBF ZeRO-2 "
+                             "or fixed two-pass standard GLM owner-only MXFP8 ZeRO-3")
 
     if args.use_megatron_fsdp:
         # NOTE: The flag `use_custom_fsdp` is deprecated and will be removed in future versions.
