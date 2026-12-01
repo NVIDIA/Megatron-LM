@@ -14,6 +14,8 @@ from megatron.core.inference.contexts.attention_context.dsa_flashinfer_metadata 
     FlashInferDSAMetadata,
 )
 from megatron.core.inference.contexts.attention_context.dsa_metadata import DSAMetadata
+from megatron.core.inference.inference_request import DynamicInferenceRequest
+from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.transformer.experimental_attention_variant import dsa_gqa_flashinfer
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
@@ -209,6 +211,140 @@ def test_flashinfer_replays_in_cuda_graph(decode_only, padded_prefill):
         assert torch.count_nonzero(graph_output[real:]) == 0
 
 
+def _poison_allocator(device):
+    """Leave NaN in the caching allocator's free small and large blocks, so that output or
+    scratch rows a kernel leaves unwritten read as NaN (best effort: new allocations reuse them).
+    """
+    torch.cuda.empty_cache()
+    small = [torch.full((1 << 18,), float("nan"), device=device) for _ in range(64)]  # 1 MiB
+    large = torch.full((1 << 28,), float("nan"), device=device)  # 1 GiB
+    del small, large
+
+
+# Padded steps: (query lengths, KV lengths, padded rows, padded requests, decode-only).
+PADDING_CASES = {
+    # Five padding rows and requests; a request with exactly one page and one with one key.
+    "decode-step-padding": ([1, 1, 1], [700, 64, 1], 8, 8, True),
+    **{
+        f"decode-{p}-of-4-requests-padded": (
+            [1] * (4 - p),
+            [700, 9000, 65, 129][: 4 - p],
+            4,
+            4,
+            True,
+        )
+        for p in range(4)
+    },
+    # 1, 2 or 3 of 4 requests padded in a mixed step; [1, 200, 1] holds a one-token prefill,
+    # and [1] alone takes the decode path with every prefill tile empty.
+    **{
+        f"mixed-{p}-of-4-requests-padded": (
+            [1, 200, 1, 5][: 4 - p],
+            [700, 3000, 500, 77][: 4 - p],
+            384,
+            4,
+            False,
+        )
+        for p in range(4)
+    },
+    "decode-short-request-in-large-graph": ([1], [65], 64, 64, True),
+    "mixed-short-request-in-large-graph": ([1, 3], [300, 3], 1024, 16, False),
+    # 129 rows end in a one-row tile; 2001 keys end in a partial page and a partial key tile.
+    "mixed-partial-last-tile-and-page": ([1, 129], [9000, 2001], 384, 4, False),
+    # No decode request: the decode rows' lengths are all zero and their rows are prefill rows.
+    "prefill-only": ([300, 37], [300, 37], 384, 4, False),
+}
+
+
+@requires_flashinfer_dsa
+@pytest.mark.parametrize("case", list(PADDING_CASES))
+def test_padding_rows_are_zero_and_unwritten_cache_is_never_read(case):
+    """Padding rows come out exactly zero and live rows match the exact reference, with NaN in
+    every cache slot past a request's keys, in padding requests' pages and unused page-table
+    entries, in the padding rows' queries, and in the allocator's free memory."""
+    query_lengths, kv_lengths, padded_rows, padded_requests, decode_only = PADDING_CASES[case]
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(len(case))
+    page_size, bound = 256, 9216
+    max_pages = bound // page_size
+    # Each request (padding ones too) owns max_pages blocks; the last block is the dummy block.
+    num_pages = padded_requests * max_pages + 1
+    dummy = num_pages - 1
+    keys = torch.full(
+        (num_pages, page_size, 1, HEAD_DIM), float("nan"), device=device, dtype=torch.bfloat16
+    )
+    values = torch.full_like(keys, float("nan"))
+    index_keys = torch.full(
+        (num_pages, page_size, INDEX_DIM), float("nan"), device=device, dtype=torch.bfloat16
+    )
+    table = torch.randperm(num_pages - 1, device=device, dtype=torch.int32)
+    table = table.view(padded_requests, max_pages)
+    for request, kv_len in enumerate(kv_lengths):
+        used = -(-kv_len // page_size)
+        table[request, used:] = dummy  # Unused entries: -1 in the block table, then dummy.
+        flat = table[request, :used, None] * page_size + torch.arange(page_size, device=device)
+        slots = flat.flatten()[:kv_len].long()
+        keys.view(-1, 1, HEAD_DIM)[slots] = torch.randn_like(keys.view(-1, 1, HEAD_DIM)[slots])
+        values.view(-1, 1, HEAD_DIM)[slots] = torch.randn_like(keys.view(-1, 1, HEAD_DIM)[slots])
+        index_keys.view(-1, INDEX_DIM)[slots] = torch.randn_like(
+            index_keys.view(-1, INDEX_DIM)[slots]
+        )
+    real = sum(query_lengths)
+    query = torch.full(
+        (padded_rows, NUM_HEADS, HEAD_DIM), float("nan"), device=device, dtype=torch.bfloat16
+    )
+    index_query = torch.full(
+        (padded_rows, INDEX_DIM), float("nan"), device=device, dtype=torch.bfloat16
+    )
+    query[:real] = torch.randn(real, NUM_HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    index_query[:real] = torch.randn(real, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    arrays = dsa_gqa_flashinfer.build_step_plan(
+        query_lengths,
+        kv_lengths,
+        padded_rows=padded_rows,
+        padded_requests=padded_requests,
+        decode_only=decode_only,
+        heads=NUM_HEADS,
+    )
+    sizes = dsa_gqa_flashinfer.plan_sizes(padded_rows, padded_requests, decode_only)
+    per = page_size // dsa_gqa_flashinfer.FI_PAGE
+    # Page-table columns past the block table's read the dummy block's (NaN) first page.
+    page_table = torch.full(
+        (padded_requests, dsa_gqa_flashinfer.page_table_columns(max_pages, page_size, bound, TOPK)),
+        dummy * per,
+        device=device,
+        dtype=torch.int32,
+    )
+    dsa_gqa_flashinfer.fill_page_table(table, page_size, page_table)
+    plan = dsa_gqa_flashinfer.StepPlan(
+        decode_rows=sizes["decode_rows"],
+        num_tiles=sizes["tiles"],
+        max_context=bound,
+        page_table=page_table,
+        **{name: torch.from_numpy(v).to(device) for name, v in arrays.items()},
+    )
+
+    _poison_allocator(device)
+    output = dsa_gqa_flashinfer.flashinfer_sparse_attention(
+        query=query,
+        key_cache=keys,
+        value_cache=values,
+        index_query=index_query,
+        index_key_cache=index_keys,
+        plan=plan,
+        index_topk=TOPK,
+        softmax_scale=HEAD_DIM**-0.5,
+    )
+    assert output.shape[0] == padded_rows
+    assert torch.isfinite(output).all(), "NaN from an unwritten slot or padding reached the output"
+    assert torch.count_nonzero(output[real:]) == 0
+    requests, lengths = _rows_of(query_lengths, kv_lengths)
+    expected = _reference_rows(
+        query[:real], index_query[:real], keys, values, index_keys, table, requests, lengths
+    )
+    torch.testing.assert_close(output[:real].float(), expected, atol=2e-2, rtol=2e-2)
+
+
 # Dynamic inference context and attention layer.
 
 
@@ -260,6 +396,47 @@ def test_context_builds_the_step_plan_of_its_backend():
             context.block_size_tokens,
             INDEX_DIM,
         )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@requires_flashinfer_dsa
+def test_context_page_table_maps_unused_and_padding_blocks_to_the_dummy_block():
+    """After a step's transfer, FlashInfer's page table has no negative page: a live request's
+    unused (-1) block-table entries and every padding request read the dummy block's pages, and
+    live blocks keep their own."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        context = DynamicInferenceContext(
+            model_config=_config(),
+            inference_config=_inference_config(
+                dsa_backend="flashinfer", block_size_tokens=256, max_requests=8
+            ),
+        )
+        # One token, partial blocks, and exactly four full blocks; five requests pad to eight.
+        for request_id, length in enumerate([1, 300, 600, 37, 1024]):
+            context.add_request(
+                DynamicInferenceRequest(
+                    request_id=request_id,
+                    prompt_tokens=torch.arange(length, device="cpu") % 100,
+                    sampling_params=SamplingParams(num_tokens_to_generate=4, termination_id=-1),
+                )
+            )
+        context.initialize_attention_state()
+        context.transfer_bookkeeping_to_gpu()
+        pages = context.dsa_metadata.plan().page_table
+        real, padded = context.total_request_count, pages.size(0)
+        assert real == 5 and padded > real
+        per = context.block_size_tokens // dsa_gqa_flashinfer.FI_PAGE
+        blocks = context.request_to_kv_block_ids[:real].to(pages.device).long()
+        dummy = context.kv_block_allocator.dummy_block_idx
+        assert int(pages.min()) >= 0
+        assert bool((blocks < 0).any()), "no unused block-table entry to check"
+        expected = torch.where(blocks >= 0, blocks, dummy)[:, :, None] * per
+        expected = (expected + torch.arange(per, device=pages.device)).flatten(1)
+        assert torch.equal(pages[:real, : expected.size(1)].long(), expected)
+        dummy_pages = torch.arange(dummy * per, (dummy + 1) * per, device=pages.device)
+        assert torch.isin(pages[real:, : expected.size(1)], dummy_pages).all()
     finally:
         Utils.destroy_model_parallel()
 
