@@ -685,11 +685,16 @@ static input token counts alone do not establish that lifecycle.
 The current backend requires grouped experts and fused gradient accumulation. It does not support
 linear biases, applying router probabilities to expert inputs, MCore EP 1F1B overlap or delayed
 wgrad, native shared-expert overlap, fused shared-expert-only
-recompute, GTP weight rematerialization, shortcut MoE, inference-optimized layers,
+recompute, routed expert GTP weight rematerialization, shortcut MoE, inference-optimized layers,
 partial MoE CUDA Graph replay, MCore expert-input
 capacity padding, FC1 GLU-interleaved weights, or checkpoint conversion between physical weight
 layouts.
 
+
+Dense GTP weight sharding can be combined with MoK when expert GTP has degree one.
+MoK's fused shared FC1/FC2 remain full BF16 parameters on each dense GTP peer.
+They use the replicated dense gradient reduction across those peers. Native
+shared-expert execution uses the ordinary TE GTP path.
 
 ### GLU Checkpoint Layout
 

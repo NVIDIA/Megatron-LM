@@ -24,6 +24,7 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
     build_megakernel_backend,
     megakernel_fuses_shared_expert,
+    megakernel_shared_expert_groups,
     megakernel_shared_expert_init_context,
     prepare_megakernel_shared_expert_config,
 )
@@ -488,7 +489,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 with megakernel_shared_expert_init_context(self.config):
                     self.shared_experts = self.submodules.shared_experts(
                         config=shared_expert_config,
-                        pg_collection=pg_collection,
+                        pg_collection=megakernel_shared_expert_groups(self.config, pg_collection),
                         gate=self.config.moe_shared_expert_gate,
                         name=(name + ".shared_experts") if name is not None else None,
                     )

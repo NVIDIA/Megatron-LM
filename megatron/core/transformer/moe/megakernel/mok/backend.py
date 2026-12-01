@@ -272,6 +272,8 @@ class MoKMegakernel(MegakernelBackend):
         i, h = self.intermediate_size, self.hidden_size
         if not isinstance(fc1_ref, nn.Parameter) or not isinstance(fc2_ref, nn.Parameter):
             raise RuntimeError("MOK shared FC1 and FC2 must be MCore-owned Parameters")
+        if any(getattr(p, "is_gtp_weight_remat", False) for p in (fc1_ref, fc2_ref)):
+            raise RuntimeError("Fused MOK shared FC1/FC2 require replicated BF16 weights")
         if tuple(fc1_ref.shape) != (2 * i, h) or tuple(fc2_ref.shape) != (h, i):
             raise RuntimeError(
                 "MOK requires native combined shared FC1/FC2 shapes "
