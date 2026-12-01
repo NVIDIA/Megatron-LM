@@ -151,6 +151,25 @@ def _wrap(module, path, components, config, pg_collection):
     return LoRALinear(module, make(attrs.out_features))
 
 
+def _set_gdn_in_proj_splits(chunk):
+    """Give each GDN-family in_proj adapter its layer's output sections.
+
+    GatedDeltaNet, GatedDeltaNet2 and KimiDeltaAttention list their in_proj output sections
+    (sizes on this TP rank) and names. ``ParallelLinearAdapter.sharded_state_dict`` uses them
+    to save ``linear_out.weight`` per section, like the base ``in_proj.weight``.
+    """
+    for module in chunk.modules():
+        sections = getattr(module, "in_proj_split_sections", None)
+        names = getattr(module, "in_proj_split_names", None)
+        adapter = getattr(getattr(module, "in_proj", None), "adapter", None)
+        if (
+            sections is not None
+            and names is not None
+            and isinstance(adapter, ParallelLinearAdapter)
+        ):
+            adapter.gdn_in_proj_split = (tuple(sections), tuple(names))
+
+
 def apply_lora(model, config: LoRA, *, pg_collection, training=True):
     """Freeze a built model and attach fresh adapters, respecting current recipe settings."""
     config.validate()
@@ -184,6 +203,7 @@ def apply_lora(model, config: LoRA, *, pg_collection, training=True):
                     visit(module, path)
 
         visit(chunk)
+        _set_gdn_in_proj_splits(chunk)
         chunk.train(training)
         if not training:
             chunk.requires_grad_(False)

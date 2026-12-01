@@ -155,6 +155,9 @@ class ParallelLinearAdapter(nn.Module):
         self.sequence_parallel_input_regather = sequence_parallel_input_regather
         self._sequence_parallel_input_regather_fallback_logged = False
         self.use_legacy_shared_expert_adapter_checkpoint = False
+        # Output sections of a GDN-family in_proj base layer: (sizes on this TP rank, names).
+        # Set by megatron.training.peft.transform.apply_lora.
+        self.gdn_in_proj_split: Optional[Tuple[Tuple[int, ...], Tuple[str, ...]]] = None
 
         # megatron_gpt_peft_models will provide this arg, but deprecated ones do not.
         # in case this arg is not provided, use the dummy default config.
@@ -791,6 +794,25 @@ class ParallelLinearAdapter(nn.Module):
                             ["z", "x", "B", "C", "dt"],
                             0,  # split along dimension 0
                         )
+
+        # GDN-family in_proj: Core saves the base in_proj.weight as one tensor per output
+        # section, so that checkpoint does not depend on the TP size. linear_out holds the
+        # same rows on each rank, so save it the same way.
+        if self.gdn_in_proj_split is not None:
+            key = f"{prefix}linear_out.weight"
+            sharded_tensor = linear_out_sd.get(key)
+            if isinstance(sharded_tensor, ShardedTensor):
+                sections, names = self.gdn_in_proj_split
+                if sharded_tensor.local_shape[0] != sum(sections):
+                    raise ValueError(
+                        f"{key} has {sharded_tensor.local_shape[0]} rows on this rank, but the "
+                        f"in_proj output sections {sections} add up to {sum(sections)}"
+                    )
+                from megatron.core.ssm.utils import _split_tensor_factory
+
+                linear_out_sd[key] = _split_tensor_factory(
+                    sharded_tensor, list(sections), list(names), 0
+                )
 
         if self.is_expert:
             self._set_expert_replica_ids(linear_in_sd, linear_out_sd)
