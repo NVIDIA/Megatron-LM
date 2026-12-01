@@ -3337,6 +3337,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         for model_chunk in self.model_chunks:
             model_chunk.start_param_sync(force_sync=True)
 
+    @torch.no_grad()
     def _copy_main_params_to_param_buffer(self):
         """
         This function is only used for MXFP8 params.
