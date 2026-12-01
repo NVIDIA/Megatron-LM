@@ -192,9 +192,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="attention_kernels_and_dispatch",
         sources=("megatron/core/transformer/attention.py",),
-        tests=(K + "test_fused_activations.py", K + "test_runtime_cp_attention.py"),
+        tests=(
+            K + "test_fused_activations.py",
+            K + "test_runtime_cp_attention.py",
+            K + "test_fused_triton_kernels.py",
+        ),
         kind="dispatch",
         notes="Attention._apply_output_gate is replayed in test_fused_activations.py. "
+        "fused_single_qkv_rope with qk_layernorm dispatches to fused_qkv_qknorm_rope, replayed "
+        "in test_fused_triton_kernels.py. "
         "Packed SelfAttention dispatch through RoPE and TE attention is replayed with runtime "
         "CP1/CP2/CP4, including input/parameter gradients and CP-state restoration, in "
         "test_runtime_cp_attention.py. The dynamic-inference flash_decode_and_prefill "
@@ -291,6 +297,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_fused_triton_kernels.py",),
         kind="triton",
         notes="Elementwise with unique stores; bit-identical to the two unfused adds it replaces.",
+    ),
+    KernelEntry(
+        name="fused_qkv_qknorm_rope",
+        sources=("megatron/core/fusions/fused_qkv_qknorm_rope.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Per-head tl.sum reductions; Q/K norm-weight grads summed from per-program "
+        "partials in a fixed order. Fwd+bwd replay at both backward warp settings.",
     ),
     KernelEntry(
         name="fused_mla_yarn_rope",
@@ -422,6 +436,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "MXFP8 ordered row reductions with BF16 master weights replay through TE autograd; "
         "other FP8/FP4 recipes are in the model-level suite. Runtime CP binding and restoration are "
         "replayed through packed SelfAttention in test_runtime_cp_attention.py. "
+        "Batch-invariant all-gather CP attention on FA4 (sbhd and thd) is replayed at CP2/CP4 "
+        "in test_te_wrappers.py. "
         "QB-capable TE routing replays probabilities, gradients, and atomic histograms.",
     ),
     KernelEntry(
@@ -1124,9 +1140,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="te_tp_collectives",
         sources=("megatron/core/tensor_parallel/generalized_tensor_parallelism.py",),
         kind="dispatch",
-        exempt_reason="TE gather_along_first_dim / reduce_scatter_along_first_dim of weights and "
-        "wgrads in generalized tensor parallelism; multi-rank NCCL collectives pinned by "
-        "NCCL_ALGO=Ring under --deterministic-mode, not exercised by the determinism model tests.",
+        tests=("tests/unit_tests/determinism/kernels/test_gtp_capture_collectives.py",),
+        notes="Multi-rank bit-exact CUDA graph replay of repeated single/grouped TE weight "
+        "gathers and gradient reduce-scatters, including automatic full-iteration GTP-stream dispatch.",
     ),
     KernelEntry(
         name="gtp_fp8_checkpoint_casts",
