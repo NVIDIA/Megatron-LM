@@ -476,6 +476,9 @@ class TransformerConfig(ModelParallelConfig):
     - An integer N: Represents a (N-1):N ratio, meaning (N-1) LA layers for every 1 SDPA layer
     - A list that defines a custom pattern, e.g.: [1,1,1,0,1,1,1,0,1,1,1,0]"""
 
+    gdn_gated_output_norm_fusion: bool = False
+    """Fuse GatedDeltaNet output RMSNorm and SiLU gating with a Triton kernel."""
+
     linear_conv_kernel_dim: Optional[int] = 4
     """Conv kernel dimension for the gated delta net."""
 
@@ -1469,6 +1472,12 @@ class TransformerConfig(ModelParallelConfig):
                 "dsa_kernel_backend='cudnn', which requires a BF16 indexer weights tensor. "
                 "Use dsa_kernel_backend='none'."
             )
+
+        if (
+            self.gdn_gated_output_norm_fusion
+            and self.experimental_attention_variant != "gated_delta_net"
+        ):
+            raise ValueError("gdn_gated_output_norm_fusion requires gated_delta_net attention.")
 
         if self.experimental_attention_variant == "gated_delta_net":
             assert (

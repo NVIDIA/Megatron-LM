@@ -141,6 +141,23 @@ class TestGatedDeltaNet:
             output.dtype == hidden_states.dtype
         ), f"Output dtype {output.dtype=} mismatch with {hidden_states.dtype=}"
 
+    def test_gated_output_norm_fusion(self):
+        gdn = self.gdn
+        assert not gdn.config.gdn_gated_output_norm_fusion
+        shape = (1, 17, gdn.num_value_heads // gdn.tp_size // gdn.cp_size, gdn.value_head_dim)
+        x = torch.randn(shape, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        gate = torch.randn_like(x, requires_grad=True)
+        params = (x, gate, gdn.out_norm.weight)
+        reference = gdn._apply_gated_norm(x, gate)
+        dy = torch.randn_like(reference)
+        reference_grads = torch.autograd.grad(reference, params, dy)
+
+        gdn.config.gdn_gated_output_norm_fusion = True
+        result = gdn._apply_gated_norm(x, gate)
+        grads = torch.autograd.grad(result, params, dy)
+        for actual, expected in zip((result, *grads), (reference, *reference_grads)):
+            torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
+
     def test_jit_compiled_helpers(self):
         import torch._dynamo
 

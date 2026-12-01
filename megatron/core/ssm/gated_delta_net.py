@@ -517,8 +517,18 @@ class GatedDeltaNet(MegatronModule):
 
         return out, out_bias
 
-    @jit_fuser
     def _apply_gated_norm(self, x, gate):
+        if self.config.gdn_gated_output_norm_fusion:
+            from megatron.core.fusions.fused_gated_norm import fused_gated_norm, validate_gated_norm
+
+            validate_gated_norm(self, x, gate)
+            norm = self.out_norm
+            output = fused_gated_norm(x, gate, norm.weight, norm.eps, norm.zero_centered_gamma)
+            return output.reshape(-1, output.shape[-1])
+        return self._apply_gated_norm_unfused(x, gate)
+
+    @jit_fuser
+    def _apply_gated_norm_unfused(self, x, gate):
         # Output Norm
         x_dtype = x.dtype
         x = x.reshape(-1, x.shape[-1])
