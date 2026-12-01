@@ -64,11 +64,11 @@ def test_save_skips_trailing_padding_only_shard():
 
 
 @pytest.mark.parametrize(
-    ('metadata', 'expected'),
+    ("metadata", "expected"),
     [
         (None, False),
         ({}, False),
-        ({'distrib_optim_stage_precision_aware_state_on_cpu': True}, True),
+        ({"distrib_optim_stage_precision_aware_state_on_cpu": True}, True),
     ],
 )
 def test_dp_reshardable_forwards_cpu_staging_request(metadata, expected):

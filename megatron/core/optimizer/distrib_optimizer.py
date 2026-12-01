@@ -1869,8 +1869,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             intermediate buffers/copies.
 
         With the precision-aware optimizer, the
-        `metadata['distrib_optim_stage_precision_aware_state_on_cpu']` flag makes
-        'dp_reshardable' and 'fully_sharded_model_space' hold FP32 expansions of
+        `metadata["distrib_optim_stage_precision_aware_state_on_cpu"]` flag makes
+        "dp_reshardable" and "fully_sharded_model_space" hold FP32 expansions of
         reduced-precision states on CPU instead of GPU. The checkpoint content is unchanged.
         The other formats already gather the state in CPU buffers.
 
@@ -2267,7 +2267,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         state = self.get_parameter_state_dp_reshardable(
             stage_expanded_state_on_cpu=(metadata or {}).get(
-                'distrib_optim_stage_precision_aware_state_on_cpu', False
+                "distrib_optim_stage_precision_aware_state_on_cpu", False
             )
         )
         # per_bucket_numel metadata is saved separately for each TPxPP domain.
@@ -2425,7 +2425,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         prefix = 'optimizer.state'
         state = {}
         stage_expanded_state_on_cpu = (metadata or {}).get(
-            'distrib_optim_stage_precision_aware_state_on_cpu', False
+            "distrib_optim_stage_precision_aware_state_on_cpu", False
         )
 
         # Not stored in the checkpoint, used only to identify params in

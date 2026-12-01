@@ -748,7 +748,7 @@ def _optimizer_sharded_state_dict_metadata(metadata: Optional[dict]) -> Optional
     checkpoint = get_run_config().checkpoint
     if metadata is None or not checkpoint.stage_precision_aware_optimizer_state_on_cpu:
         return metadata
-    return {**metadata, 'distrib_optim_stage_precision_aware_state_on_cpu': True}
+    return {**metadata, "distrib_optim_stage_precision_aware_state_on_cpu": True}
 
 
 def save_grads(save_dir, state_dict, iteration, grad_label):

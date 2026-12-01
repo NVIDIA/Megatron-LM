@@ -101,7 +101,7 @@ def test_mixed_precision_checkpoint_state_roundtrip(low_precision_dtype, fp32_bu
 def test_precision_aware_checkpoint_state_cpu_staging():
     """Only FP32 expansions of reduced-precision states move to CPU, with unchanged values."""
     te_optimizers = pytest.importorskip("transformer_engine.pytorch.optimizers")
-    parameter = torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16, device='cuda'))
+    parameter = torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16, device="cuda"))
     fused_adam = te_optimizers.FusedAdam(
         [parameter],
         lr=1e-3,
@@ -111,7 +111,7 @@ def test_precision_aware_checkpoint_state_cpu_staging():
         exp_avg_sq_dtype=torch.float32,
         use_decoupled_grad=True,
     )
-    parameter.decoupled_grad = torch.randn(16, dtype=torch.float32, device='cuda')
+    parameter.decoupled_grad = torch.randn(16, dtype=torch.float32, device="cuda")
     fused_adam.step()
     optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
     optimizer.config = SimpleNamespace(use_precision_aware_optimizer_no_fp8_or_ds_fp8=True)
@@ -120,7 +120,7 @@ def test_precision_aware_checkpoint_state_cpu_staging():
     # One local parameter fills one DP checkpoint shard.
     dtype = (parameter.dtype, torch.float32)
     numel = parameter.numel()
-    optimizer.gbuf_ranges = [{dtype: [{'param_map': {parameter: {'gbuf_local': Range(0, numel)}}}]}]
+    optimizer.gbuf_ranges = [{dtype: [{"param_map": {parameter: {"gbuf_local": Range(0, numel)}}}]}]
     optimizer.data_parallel_group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
     optimizer.data_parallel_group_idx = optimizer.distributed_optimizer_instance_id = 0
     optimizer.per_bucket_numel = optimizer.per_bucket_numel_unpadded = [{dtype: [numel]}]
@@ -132,24 +132,24 @@ def test_precision_aware_checkpoint_state_cpu_staging():
 
     on_gpu = optimizer.sharded_param_state_dp_reshardable({})[0][dtype][0][0]
     staged = optimizer.sharded_param_state_dp_reshardable(
-        {}, metadata={'distrib_optim_stage_precision_aware_state_on_cpu': True}
+        {}, metadata={"distrib_optim_stage_precision_aware_state_on_cpu": True}
     )[0][dtype][0][0]
-    expected = fused_adam.get_unscaled_state(parameter, 'exp_avg')
-    assert on_gpu['exp_avg'].data.is_cuda
-    assert staged['exp_avg'].data.device.type == 'cpu'
-    torch.testing.assert_close(on_gpu['exp_avg'].data, expected, rtol=0, atol=0)
-    torch.testing.assert_close(staged['exp_avg'].data, expected.cpu(), rtol=0, atol=0)
+    expected = fused_adam.get_unscaled_state(parameter, "exp_avg")
+    assert on_gpu["exp_avg"].data.is_cuda
+    assert staged["exp_avg"].data.device.type == "cpu"
+    torch.testing.assert_close(on_gpu["exp_avg"].data, expected, rtol=0, atol=0)
+    torch.testing.assert_close(staged["exp_avg"].data, expected.cpu(), rtol=0, atol=0)
     state = fused_adam.state[parameter]
     for shard in (on_gpu, staged):
-        assert shard['param'].data is state['master_param']
-        assert shard['exp_avg_sq'].data is state['exp_avg_sq']
+        assert shard["param"].data is state["master_param"]
+        assert shard["exp_avg_sq"].data is state["exp_avg_sq"]
 
 
 @pytest.mark.internal
 def test_precision_aware_state_dict_round_trip_keeps_compact_state():
     """Group state round-trips without TE expanding (and re-quantizing) every optimizer state."""
     te_optimizers = pytest.importorskip("transformer_engine.pytorch.optimizers")
-    parameter = torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16, device='cuda'))
+    parameter = torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16, device="cuda"))
     fused_adam = te_optimizers.FusedAdam(
         [parameter],
         lr=1e-3,
@@ -159,7 +159,7 @@ def test_precision_aware_state_dict_round_trip_keeps_compact_state():
         exp_avg_sq_dtype=torch.float32,
         use_decoupled_grad=True,
     )
-    parameter.decoupled_grad = torch.randn(16, dtype=torch.float32, device='cuda')
+    parameter.decoupled_grad = torch.randn(16, dtype=torch.float32, device="cuda")
     fused_adam.step()
     optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
     optimizer.config = SimpleNamespace(
@@ -170,18 +170,18 @@ def test_precision_aware_state_dict_round_trip_keeps_compact_state():
     optimizer.optimizer = fused_adam
     existing_state = dict(fused_adam.state[parameter])
 
-    expanding = AssertionError('expands every optimizer state to FP32')
+    expanding = AssertionError("expands every optimizer state to FP32")
     with (
-        mock.patch.object(type(fused_adam), 'state_dict', side_effect=expanding),
-        mock.patch.object(type(fused_adam), 'load_state_dict', side_effect=expanding),
+        mock.patch.object(type(fused_adam), "state_dict", side_effect=expanding),
+        mock.patch.object(type(fused_adam), "load_state_dict", side_effect=expanding),
     ):
         state_dict = optimizer.state_dict()
-        state_dict['optimizer']['param_groups'][0]['lr'] = 0.5
+        state_dict["optimizer"]["param_groups"][0]["lr"] = 0.5
         optimizer.load_state_dict(state_dict)
 
-    assert 'state' not in state_dict['optimizer']
-    assert fused_adam.param_groups[0]['lr'] == 0.5
-    assert fused_adam.param_groups[0]['params'] == [parameter]
+    assert "state" not in state_dict["optimizer"]
+    assert fused_adam.param_groups[0]["lr"] == 0.5
+    assert fused_adam.param_groups[0]["params"] == [parameter]
     assert fused_adam.state[parameter].keys() == existing_state.keys()
     assert all(fused_adam.state[parameter][k] is v for k, v in existing_state.items())
 
