@@ -729,4 +729,10 @@ class ShortcutMoEBlock(MegatronModule):
                 mlp_state=mlp_state,
                 recompute_context=moe_recompute_context,
             )
+        if (
+            moe_recompute_context is not None
+            and self.config.residual_stream_recompute_num_layers == 1
+        ):
+            # Finalize both halves inside the block's FSDP backward boundary.
+            moe_recompute_context.finalize(output)
         return output
