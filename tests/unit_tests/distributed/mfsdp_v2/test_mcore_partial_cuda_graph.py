@@ -3,7 +3,7 @@
 """Partial CUDA graphs composed with real GPT/Hybrid MoE training and MFSDP v2."""
 
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import fields, replace
 
 import pytest
 import torch
@@ -65,13 +65,30 @@ def process_groups(distributed_setup):
 
 
 PARTIAL_SCOPES = ("attn", "mlp", "moe_router", "moe_preprocess")
+_HAS_MHC_ATTENTION_GRAPH_SPLIT = "mhc_recompute_attn_cuda_graph_split" in {
+    field.name for field in fields(TransformerConfig)
+}
 
 
-def _moe_config(mla=False, hybrid=False):
+def _moe_config(mla=False, hybrid=False, mhc=False):
     config_type = MLATransformerConfig if mla else TransformerConfig
     mla_options = (
         dict(q_lora_rank=32, kv_lora_rank=32, qk_head_dim=16, qk_pos_emb_head_dim=16, v_head_dim=16)
         if mla
+        else {}
+    )
+    # mHC recompute gives the attention input norms their own FSDP units, which then
+    # run only inside the attention graphs.
+    mhc_options = (
+        dict(
+            enable_mhc_connections=True,
+            mhc_num_residual_streams=2,
+            mhc_sinkhorn_iterations=3,
+            recompute_granularity="selective",
+            recompute_modules=["mhc"],
+            mhc_recompute_layer_num=2,
+        )
+        if mhc
         else {}
     )
     return config_type(
@@ -99,6 +116,7 @@ def _moe_config(mla=False, hybrid=False):
         attention_backend=AttnBackend.unfused,
         multi_latent_attention=mla,
         **mla_options,
+        **mhc_options,
     )
 
 
@@ -110,6 +128,12 @@ def _build_moe_model(config, process_groups, hybrid, capture_modules, strategy, 
         expert_model_parallel_size=process_groups.ep.size(),
         cuda_graph_impl="transformer_engine" if graphs else "none",
         cuda_graph_modules=capture_modules,
+        # With mHC recompute, graphs capture only each mHC layer's attention.
+        **(
+            dict(mhc_recompute_attn_cuda_graph_split=graphs)
+            if config.enable_mhc_connections
+            else {}
+        ),
     )
     model_type = HybridModel if hybrid else GPTModel
     model_options = (
@@ -212,18 +236,35 @@ def _rng_contents():
 
 
 @pytest.mark.parametrize(
-    "hybrid,mla,strategy,scopes,separate_streams",
+    "hybrid,mla,mhc,strategy,scopes,separate_streams",
     [
-        pytest.param(False, False, "optim_grads_params", PARTIAL_SCOPES, False, id="gpt-zero3"),
-        pytest.param(False, True, "optim_grads", ("attn", "moe_router"), True, id="mla-zero2"),
-        pytest.param(True, False, "optim", PARTIAL_SCOPES, True, id="hybrid-zero1"),
+        pytest.param(
+            False, False, False, "optim_grads_params", PARTIAL_SCOPES, False, id="gpt-zero3"
+        ),
+        pytest.param(
+            False, True, False, "optim_grads", ("attn", "moe_router"), True, id="mla-zero2"
+        ),
+        pytest.param(True, False, False, "optim", PARTIAL_SCOPES, True, id="hybrid-zero1"),
+        pytest.param(
+            True,
+            False,
+            True,
+            "optim_grads_params",
+            ("attn",),
+            True,
+            id="hybrid-mhc-zero3",
+            marks=pytest.mark.skipif(
+                not _HAS_MHC_ATTENTION_GRAPH_SPLIT,
+                reason="mHC TE graphs with mHC recompute need the attention graph split.",
+            ),
+        ),
     ],
 )
 def test_partial_cuda_graph_moe_matches_eager(
-    process_groups, hybrid, mla, strategy, scopes, separate_streams, monkeypatch
+    process_groups, hybrid, mla, mhc, strategy, scopes, separate_streams, monkeypatch
 ):
     """Check MoE training parity, communication streams and retained weight lifetime."""
-    config = replace(_moe_config(mla, hybrid), attention_dropout=0.1, hidden_dropout=0.1)
+    config = replace(_moe_config(mla, hybrid, mhc), attention_dropout=0.1, hidden_dropout=0.1)
     recapture = strategy == "optim_grads_params"
     torch.manual_seed(4321 + torch.distributed.get_rank())
     batches = [
@@ -254,7 +295,8 @@ def test_partial_cuda_graph_moe_matches_eager(
         try:
             for step, batch in enumerate(batches):
                 if graphs and (step == 3 or (recapture and step == 6)):
-                    if hybrid:
+                    # mHC wrappers are never paired.
+                    if hybrid and not mhc:
                         with monkeypatch.context() as patch:
                             patch.setattr(model.config, "cuda_graph_pair_hybrid_layers", True)
                             paired = TECudaGraphHelper(
@@ -270,8 +312,8 @@ def test_partial_cuda_graph_moe_matches_eager(
                     )
                     if recapture and step == 3:
                         with monkeypatch.context() as patch:
-                            patch.setattr(model.config, "context_parallel_size", 2)
-                            with pytest.raises(ValueError, match="TP=PP=CP=1"):
+                            patch.setattr(model.config, "pipeline_model_parallel_size", 2)
+                            with pytest.raises(ValueError, match="TP=PP=1"):
                                 helper.create_cudagraphs()
                         assert not cuda_graphs.is_graph_capturing()
                     rng = _rng_contents()
@@ -289,6 +331,24 @@ def test_partial_cuda_graph_moe_matches_eager(
                         for layer in helper.flattened_callables
                         for group in layer.parameter_groups
                     }
+                    # Captured units alternate between two shared gathered-weight slots.
+                    storages = [
+                        {
+                            (group.dtype, group.requires_grad): (
+                                group.gathered_weight_planes()[0].local_buffer.untyped_storage()
+                            )
+                            for group in layer.parameter_groups
+                            if group.gathered_weight_planes()
+                        }
+                        for layer in helper.flattened_callables
+                    ]
+                    for later, later_storages in enumerate(storages):
+                        for earlier, earlier_storages in enumerate(storages[:later]):
+                            for key in later_storages.keys() & earlier_storages.keys():
+                                shared = later_storages[key].data_ptr() == (
+                                    earlier_storages[key].data_ptr()
+                                )
+                                assert shared == ((later - earlier) % 2 == 0)
                 elif graphs and recapture and step == 5:
                     helper.delete_cuda_graphs()
                     assert all(not layer.te_cuda_graphs for layer in helper.flattened_callables)

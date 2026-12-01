@@ -201,6 +201,24 @@ class DBuffer:
         # for a later reallocate_storage().
         self._resize_storage(0)
 
+    def use_storage(self, storage: torch.UntypedStorage | None) -> None:
+        """Back the local buffer with ``storage``, or with new released private storage for None.
+
+        Several buffers may share one storage when their contents are never needed at the
+        same time, such as the gathered weights of units whose CUDA graphs run one after
+        another. Views taken earlier keep the previous storage, so take new views afterwards.
+        """
+        private = storage is None
+        if private:
+            # set_() checks the size, so attach a full-size storage and release it below.
+            storage = torch.empty_like(self.local_buffer).untyped_storage()
+        elif storage.nbytes() < self.local_buffer.numel() * self.local_buffer.element_size():
+            raise ValueError("The shared storage is smaller than the local buffer.")
+        with torch.no_grad():
+            self.local_buffer.set_(storage, 0, self.local_buffer.shape, self.local_buffer.stride())
+        if private:
+            self.release_storage()
+
     def rendezvous(self, mesh_axis: int) -> None:
         """Rendezvous this local buffer for symmetric-memory collectives."""
         group = self.mesh.get_group(mesh_axis)

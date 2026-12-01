@@ -145,6 +145,47 @@ def test_quantized_dbuffer_updated_tensor_supports_gemm(distributed_setup):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@requires_mxfp8
+@pytest.mark.parametrize("keep_scale_addresses", [False, True], ids=["new_scales", "kept_scales"])
+def test_update_mxfp8_tensor_refreshes_padded_scales_in_place(
+    distributed_setup, keep_scale_addresses
+):
+    """Captured CUDA graphs read padded scale copies by address across weight updates."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    # 32 x 64 weights need TE's padded scale copies in both directions.
+    shapes = [(32, 64)] * distributed_setup.world_size
+    quantized = QuantizedDBuffer.empty(mesh, [BlockAtomic(32)], shapes, device)
+    main_weight = DBuffer(
+        mesh, [BlockAtomic(32)], quantized.rowwise_data.layout, torch.float32, device
+    )
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
+    torch.manual_seed(1234 + distributed_setup.rank)
+    main_weight.local_buffer.normal_()
+    quantized.quantize_(main_weight)
+    tensor_view = quantized.redistribute([Replicate()]).get_tensor_view(0)
+    compute_tensor = tensor_view.detach()
+    update_mxfp8_tensor(tensor_view, compute_tensor, keep_scale_addresses=True)
+    installed = (compute_tensor._rowwise_scale_inv, compute_tensor._columnwise_scale_inv)
+    gathered_scales = (tensor_view._rowwise_scale_inv, tensor_view._columnwise_scale_inv)
+    assert all(a.data_ptr() != b.data_ptr() for a, b in zip(installed, gathered_scales))
+
+    main_weight.local_buffer.normal_()
+    quantized.quantize_(main_weight)
+    tensor_view = quantized.redistribute([Replicate()]).get_tensor_view(0)
+    update_mxfp8_tensor(tensor_view, compute_tensor, keep_scale_addresses=keep_scale_addresses)
+    scales = (compute_tensor._rowwise_scale_inv, compute_tensor._columnwise_scale_inv)
+    assert all((scale is old) == keep_scale_addresses for scale, old in zip(scales, installed))
+    reference = quantizer(main_weight.redistribute([Replicate()]).get_tensor_view(0))
+    for layout, inner_dim in (("TN", 64), ("NN", 32)):
+        activation = quantizer(torch.randn((64, inner_dim), device=device))
+        actual = general_gemm(compute_tensor, activation, out_dtype=torch.bfloat16, layout=layout)[
+            0
+        ]
+        expected = general_gemm(reference, activation, out_dtype=torch.bfloat16, layout=layout)[0]
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_quantized_dbuffer_redistributes_every_plane(distributed_setup):
     """Redistribution shards into a destination and gathers every plane back."""
     if distributed_setup.world_size < 2:

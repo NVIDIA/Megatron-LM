@@ -108,15 +108,37 @@ def _pad_columnwise_scale(scale: torch.Tensor) -> torch.Tensor:
     return F.pad(scale, (0, shape[1] - scale.shape[1], 0, shape[0] - scale.shape[0]))
 
 
+def _refresh_padded_scale(
+    installed: torch.Tensor | None, padded: torch.Tensor, keep_installed: bool
+) -> torch.Tensor:
+    """Return ``padded``, or copy it into the installed padded copy to keep its address."""
+    if (
+        keep_installed
+        and installed is not None
+        and installed.shape == padded.shape
+        and installed.untyped_storage().size() > 0
+        and installed.data_ptr() != padded.data_ptr()
+    ):
+        installed.copy_(padded)
+        return installed
+    return padded
+
+
 def update_mxfp8_tensor(
-    src: MXFP8Tensor, dst: MXFP8Tensor, *, rowwise: bool = True, columnwise: bool = True
+    src: MXFP8Tensor,
+    dst: MXFP8Tensor,
+    *,
+    rowwise: bool = True,
+    columnwise: bool = True,
+    keep_scale_addresses: bool = False,
 ) -> None:
     """Update ``dst`` in place from ``src``, a compact view of the allocated planes.
 
     ``rowwise`` and ``columnwise`` select the newly gathered planes, which are taken
     from ``src`` with padded scales. Planes gathered earlier for the other phase stay
     as installed on ``dst``, and planes absent from ``src`` are cleared. ``src`` is
-    not modified.
+    not modified. With ``keep_scale_addresses``, padded scale copies already installed
+    on ``dst`` are refreshed in place, so captured CUDA graphs keep reading them.
     """
     # Work around TE rejecting compact MXFP8 scales in GEMM:
     # https://github.com/NVIDIA/TransformerEngine/issues/3518
@@ -136,14 +158,20 @@ def update_mxfp8_tensor(
     dst.data = src
     if src._rowwise_data is not None:
         if rowwise:
-            dst._rowwise_scale_inv = _pad_rowwise_scale(src._rowwise_scale_inv)
+            dst._rowwise_scale_inv = _refresh_padded_scale(
+                rowwise_planes[1], _pad_rowwise_scale(src._rowwise_scale_inv), keep_scale_addresses
+            )
         else:
             # Allocated but not newly gathered: the other phase installed these planes.
             assert rowwise_planes[0] is not None, "Expected previously installed rowwise planes."
             dst._rowwise_data, dst._rowwise_scale_inv = rowwise_planes
     if src._columnwise_data is not None:
         if columnwise:
-            dst._columnwise_scale_inv = _pad_columnwise_scale(src._columnwise_scale_inv)
+            dst._columnwise_scale_inv = _refresh_padded_scale(
+                columnwise_planes[1],
+                _pad_columnwise_scale(src._columnwise_scale_inv),
+                keep_scale_addresses,
+            )
         else:
             # Allocated but not newly gathered: the other phase installed these planes.
             assert (

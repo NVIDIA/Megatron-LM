@@ -17,8 +17,8 @@
 # Postpone annotations so FsdpModule can refer to itself in method signatures.
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from typing import cast
 from weakref import ref
 
@@ -31,6 +31,7 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
+from .dbuffer import DBuffer
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
@@ -43,6 +44,67 @@ from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
 from .runtime_policy import PrefetchOrder
 from .schedule_policy import SchedulePolicy
+
+
+class CudaGraphWeightSlot:
+    """Gathered-weight storage shared by FSDP units whose captured CUDA graphs run one at a time.
+
+    Captured graphs read gathered weights at fixed addresses, so each captured unit keeps its
+    gathered buffers. Units assigned to one slot share that storage instead: a unit gathers
+    into the slot only after the previous occupant released it, which orders the gather after
+    that occupant's compute. Prefetching into a slot that is still occupied is skipped, and the
+    unit gathers on demand. Alternating two slots lets one unit's gather overlap the previous
+    unit's compute.
+    """
+
+    def __init__(self) -> None:
+        self._nbytes: dict[tuple, int] = {}
+        self._storages: dict[tuple, torch.UntypedStorage] = {}
+        self.owner: FsdpModule | None = None
+
+    @staticmethod
+    def _planes(unit: FsdpModule) -> Iterator[tuple[tuple, DBuffer]]:
+        for group in unit.parameter_groups:
+            for index, plane in enumerate(group.gathered_weight_planes()):
+                yield (group.dtype, group.requires_grad, index), plane
+
+    def reserve(self, unit: FsdpModule) -> None:
+        """Grow the slot to fit ``unit``'s gathered weights; call before any unit binds it."""
+        if self._storages:
+            raise RuntimeError("Reserve every unit before binding a CUDA graph weight slot.")
+        for key, plane in self._planes(unit):
+            nbytes = plane.local_buffer.numel() * plane.local_buffer.element_size()
+            self._nbytes[key] = max(self._nbytes.get(key, 0), nbytes)
+
+    def bind(self, unit: FsdpModule) -> None:
+        """Back ``unit``'s gathered weights with this slot's storage."""
+        for key, plane in self._planes(unit):
+            storage = self._storages.get(key)
+            if storage is None:
+                # Zeroed: capture warmup may read another unit's bytes through these views,
+                # and zero MXFP8 scales stay finite.
+                storage = torch.zeros(
+                    self._nbytes[key], dtype=torch.uint8, device=plane.device
+                ).untyped_storage()
+                self._storages[key] = storage
+            plane.use_storage(storage)
+
+    @classmethod
+    def unbind(cls, unit: FsdpModule) -> None:
+        """Give ``unit``'s gathered weights new private storage again."""
+        for _, plane in cls._planes(unit):
+            plane.use_storage(None)
+
+
+def assign_cuda_graph_weight_slots(
+    units: Sequence[FsdpModule], num_slots: int = 2
+) -> list[CudaGraphWeightSlot]:
+    """Assign captured units, in execution order, to ``num_slots`` alternating shared slots."""
+    slots = [CudaGraphWeightSlot() for _ in range(num_slots)]
+    assigned = [slots[index % num_slots] for index in range(len(units))]
+    for unit, slot in zip(units, assigned):
+        slot.reserve(unit)
+    return assigned
 
 
 class FsdpModule:
@@ -83,6 +145,10 @@ class FsdpModule:
         self._schedule_policy = schedule_policy
         self._fsdp_cuda_graph_capturing = False
         self._execution_hooks: list[tuple[str, int]] = []
+        # FSDP units that run only inside this unit's captured CUDA graphs.
+        self._cuda_graph_nested_units: tuple[FsdpModule, ...] = ()
+        # Storage shared with other captured units; see CudaGraphWeightSlot.
+        self._cuda_graph_weight_slot: CudaGraphWeightSlot | None = None
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
             raise ValueError(f"grad_scale must be positive, got {grad_scale}.")
@@ -238,51 +304,94 @@ class FsdpModule:
             yield from group.fsdp_parameters
 
     @contextmanager
-    def fsdp_cuda_graph_capture(self) -> Iterator[None]:
-        """Expose stable BF16 compute weights without capturing FSDP's execution hooks.
+    def fsdp_cuda_graph_capture(
+        self,
+        nested_units: Sequence[FsdpModule] = (),
+        weight_slot: CudaGraphWeightSlot | None = None,
+    ) -> Iterator[None]:
+        """Expose stable compute weights without capturing FSDP's execution hooks.
 
         Captured units retain their existing gathered buffers until graph deletion.
         Other units, including routed experts outside attention capture, keep their
         normal storage lifecycle. Replay runs the original FSDP hooks outside the graph.
+
+        Args:
+            nested_units: FSDP units inside this one that run only within its graphs, such
+                as a norm with its own unit for activation recomputation. They are captured
+                the same way. Their hooks cannot run on replay, so this unit's replay
+                gathers their weights and the execution order no longer expects them.
+            weight_slot: Storage for this unit's gathered weights, shared with other captured
+                units (see assign_cuda_graph_weight_slots). Without it, the unit keeps its own
+                gathered buffers.
         """
         if self._fsdp_cuda_graph_capturing or self.phase is not Phase.RESTING:
             raise RuntimeError("FSDP CUDA graph capture requires an idle module.")
+        if self._cuda_graph_nested_units:
+            raise RuntimeError("Release this module's CUDA graph buffers before recapturing.")
         for group in self._parameter_groups:
-            if group.dtype != torch.bfloat16 or self.context.use_symmetric_memory:
-                raise ValueError("FSDP partial CUDA graphs require BF16 without symmetric memory.")
-        saved_hooks = {}
-        capture_error = None
-        self._fsdp_cuda_graph_capturing = True
-        try:
-            for group in self._parameter_groups:
-                group._retain_unsharded_storage = True
-            self.context.allgather_stream.wait_stream(self.context.current_stream())
-            self.unshard(Phase.FORWARD)
-            for name, hook_id in self._execution_hooks:
-                if name not in saved_hooks:
-                    saved_hooks[name] = getattr(self, name)
-                    setattr(self, name, saved_hooks[name].copy())
-                getattr(self, name).pop(hook_id, None)
-            yield
-        except BaseException as error:
-            capture_error = error
-            raise
-        finally:
-            for name, hooks in saved_hooks.items():
-                setattr(self, name, hooks)
-            self._fsdp_cuda_graph_capturing = False
-            # The graph owner releases retained storage after resetting failed graphs.
-            try:
-                self.reshard()
-            except BaseException as error:
-                if capture_error is None:
-                    raise
-                capture_error.add_note(
-                    f"FSDP CUDA graph capture-exit reshard also failed: {error!r}"
+            # MXFP8 weights (uint8 planes) are retained like unquantized weights; other
+            # quantized formats are not supported.
+            if (
+                group.dtype not in (torch.bfloat16, torch.float16, torch.float32, torch.uint8)
+                or self.context.use_symmetric_memory
+            ):
+                raise ValueError(
+                    "FSDP partial CUDA graphs require unquantized or MXFP8 weights without "
+                    "symmetric memory."
                 )
+        with ExitStack() as nested_captures:
+            for unit in nested_units:
+                nested_captures.enter_context(unit.fsdp_cuda_graph_capture())
+            saved_hooks = {}
+            capture_error = None
+            self._fsdp_cuda_graph_capturing = True
+            try:
+                for group in self._parameter_groups:
+                    group._retain_unsharded_storage = True
+                self.context.allgather_stream.wait_stream(self.context.current_stream())
+                if weight_slot is not None:
+                    weight_slot.bind(self)
+                    self._cuda_graph_weight_slot = weight_slot
+                # Gather every MXFP8 plane: the captured backward reads the columnwise ones.
+                # Units sharing a slot overwrite each other here; capture records only addresses.
+                self.unshard()
+                if weight_slot is not None:
+                    weight_slot.owner = None
+                for name, hook_id in self._execution_hooks:
+                    if name not in saved_hooks:
+                        saved_hooks[name] = getattr(self, name)
+                        setattr(self, name, saved_hooks[name].copy())
+                    getattr(self, name).pop(hook_id, None)
+                yield
+            except BaseException as error:
+                capture_error = error
+                raise
+            finally:
+                for name, hooks in saved_hooks.items():
+                    setattr(self, name, hooks)
+                self._fsdp_cuda_graph_capturing = False
+                # The graph owner releases retained storage after resetting failed graphs.
+                try:
+                    self.reshard()
+                except BaseException as error:
+                    if capture_error is None:
+                        raise
+                    capture_error.add_note(
+                        f"FSDP CUDA graph capture-exit reshard also failed: {error!r}"
+                    )
+        self._cuda_graph_nested_units = tuple(nested_units)
+        self.context.exclude_from_execution_order(self._cuda_graph_nested_units)
 
     def release_cuda_graph_buffers(self) -> None:
         """Release captured compute-weight storage after the graphs have been deleted."""
+        nested_units, self._cuda_graph_nested_units = self._cuda_graph_nested_units, ()
+        self.context.include_in_execution_order(nested_units)
+        for unit in nested_units:
+            unit.release_cuda_graph_buffers()
+        self.reshard()
+        if self._cuda_graph_weight_slot is not None:
+            CudaGraphWeightSlot.unbind(self)
+            self._cuda_graph_weight_slot = None
         for group in self._parameter_groups:
             group._retain_unsharded_storage = False
         self.reshard()
@@ -291,6 +400,10 @@ class FsdpModule:
         """Keep normal module hooks around replay, including backward-pre hooks."""
         if self._fsdp_cuda_graph_capturing:
             return graph_func(*args, **kwargs)
+        # Units inside the graph run without their hooks. Their retained weights are
+        # refreshed once per optimizer step: finish_grad_sync() clears their readiness.
+        for unit in self._cuda_graph_nested_units:
+            unit.unshard()
         had_forward = "forward" in self.__dict__
         original_forward = self.forward
         self.forward = graph_func
@@ -425,18 +538,29 @@ class FsdpModule:
             if prefetch_size is not None and prefetched_size >= prefetch_size:
                 break
             fsdp_module = cast(FsdpModule, next_event.module)
-            fsdp_module._unshard_parameter_groups(next_event.phase)
+            fsdp_module._unshard_parameter_groups(next_event.phase, prefetch=True)
             if prefetch_size is None:
                 break
             prefetched_size += fsdp_module.num_parameter_elements
         order.advance()
 
-    def _unshard_parameter_groups(self, phase: Phase | None) -> None:
+    def _unshard_parameter_groups(self, phase: Phase | None, *, prefetch: bool = False) -> None:
         """Ask each group to gather missing weights on the all-gather stream."""
         if phase not in (Phase.FORWARD, Phase.BACKWARD, None):
             raise ValueError(
                 f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
             )
+        slot = self._cuda_graph_weight_slot
+        if slot is not None and not self._fsdp_cuda_graph_capturing:
+            if slot.owner is not None and slot.owner is not self:
+                if prefetch:
+                    # Gather on demand once the occupant has released the slot.
+                    return
+                raise RuntimeError(
+                    f"{self.name} needs its CUDA graph weight slot, but "
+                    f"{slot.owner.name} has not released it."
+                )
+            slot.owner = self
         # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
         # planes in backward, so gather them together with columnwise ones. Other dtype
         # weights serve both phases already.
@@ -490,6 +614,10 @@ class FsdpModule:
         with torch.cuda.stream(allgather_stream):
             for group in groups_to_release:
                 group.release_unsharded_storage(rowwise_only=rowwise_only)
+        slot = self._cuda_graph_weight_slot
+        if not rowwise_only and slot is not None and slot.owner is self:
+            # The wait above orders later gathers into the slot after this unit's compute.
+            slot.owner = None
 
     def pre_backward(self) -> None:
         """Prepare full parameters and prefetch the next FsdpModule in backward order."""

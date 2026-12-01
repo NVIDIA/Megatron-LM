@@ -2790,6 +2790,33 @@ def _is_mtp_te_graph_layer(layer, chunk_with_decoder) -> bool:
     return False
 
 
+def _fsdp_units_inside_graph(layer) -> tuple:
+    """FSDP units nested in the part of ``layer`` that its TE graph captures.
+
+    Their module hooks do not run on replay, so ``layer`` gathers their weights instead.
+    """
+    units = {}
+    for submodule in layer._get_submodules_under_cudagraphs():
+        for module in submodule.modules():
+            if module is not layer and hasattr(module, "fsdp_cuda_graph_capture"):
+                units[module] = None
+    return tuple(units)
+
+
+def _assign_fsdp_cuda_graph_weight_slots(fsdp_modules) -> list:
+    """Share gathered-weight storage between captured FSDP units, alternating two slots.
+
+    Captured units otherwise keep a full copy of their gathered weights each.
+    """
+    if not fsdp_modules:
+        return []
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import (
+        assign_cuda_graph_weight_slots,
+    )
+
+    return assign_cuda_graph_weight_slots(fsdp_modules)
+
+
 class TECudaGraphHelper:
     """
     Helper class to capture CUDA Graphs using TE make_graphed_callables().
@@ -3564,26 +3591,21 @@ class TECudaGraphHelper:
             raise ValueError("MFSDP v2 partial CUDA graphs require TE >= 2.10 for graph reset.")
         if uses_fsdp_v2 and (
             not self.config.bf16
-            or self.config.fp8
+            or (self.config.fp8 and self.config.fp8_recipe != "mxfp8")
             or self.config.fp4
             or not requested_modules
             or not requested_modules <= partial_modules
             or self.config.pipeline_model_parallel_size != 1
             or self.config.tensor_model_parallel_size != 1
-            or self.config.context_parallel_size != 1
-            or self.config.sequence_packing_scheduler is not None
             or self.config.overlap_moe_expert_parallel_comm
             or self.config.delay_wgrad_compute
-            or self.config.recompute_granularity is not None
+            or self.config.recompute_granularity == "full"
             or self.config.fine_grained_activation_offloading
-            or self.config.enable_mhc_connections
-            or self.config.mtp_num_layers
         ):
             raise ValueError(
-                "MFSDP v2 partial CUDA graphs currently support fixed-shape BF16 "
-                "attention, dense MLP, and MoE router/preprocess capture with TP=PP=CP=1, "
-                "without FP8/FP4, recompute, "
-                "offload, mHC, MTP, or delayed/overlapped expert backward."
+                "MFSDP v2 partial CUDA graphs currently support fixed-shape BF16 or MXFP8 "
+                "attention, dense MLP, and MoE router/preprocess capture with TP=PP=1, "
+                "without FP4, full recompute, offload, or delayed/overlapped expert backward."
             )
 
     def create_cudagraphs(self):
@@ -3631,8 +3653,14 @@ class TECudaGraphHelper:
                 else:
                     rng_context = nullcontext()
                 with ExitStack() as stack:
-                    for layer in fsdp_modules:
-                        stack.enter_context(layer.fsdp_cuda_graph_capture())
+                    for layer, weight_slot in zip(
+                        fsdp_modules, _assign_fsdp_cuda_graph_weight_slots(fsdp_modules)
+                    ):
+                        stack.enter_context(
+                            layer.fsdp_cuda_graph_capture(
+                                _fsdp_units_inside_graph(layer), weight_slot=weight_slot
+                            )
+                        )
                     with (
                         rng_context,
                         capture_constants(self),

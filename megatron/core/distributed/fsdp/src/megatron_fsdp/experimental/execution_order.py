@@ -16,7 +16,7 @@
 
 from collections.abc import Iterable, Iterator
 from typing import NamedTuple
-from weakref import ref
+from weakref import WeakSet, ref
 
 from torch import nn
 
@@ -36,6 +36,9 @@ class ExecutionOrder:
     def __init__(self, items: Iterable[ExecutionEvent] = ()) -> None:
         """Create a weak sequence, preserving every repeated occurrence."""
         self._items: list[tuple[ref[nn.Module], Phase]] = []
+        # Every appended event, including those of excluded modules.
+        self._all_items: list[tuple[ref[nn.Module], Phase]] = []
+        self._excluded: WeakSet[nn.Module] = WeakSet()
         self._position = 0
         for item in items:
             self.append(item)
@@ -47,7 +50,33 @@ class ExecutionOrder:
 
     def append(self, item: ExecutionEvent) -> None:
         """Append an event without consuming it."""
-        self._items.append((ref(item.module), item.phase))
+        event = (ref(item.module), item.phase)
+        self._all_items.append(event)
+        if item.module not in self._excluded:
+            self._items.append(event)
+
+    def exclude(self, modules: Iterable[nn.Module]) -> None:
+        """Stop expecting ``modules``' events, for example while CUDA graphs run them.
+
+        Call only between iterations, where the cursor is at the start of the trace.
+        """
+        self._excluded.update(modules)
+        self._refilter()
+
+    def include(self, modules: Iterable[nn.Module]) -> None:
+        """Expect ``modules``' events again; see :meth:`exclude`."""
+        for module in modules:
+            self._excluded.discard(module)
+        self._refilter()
+
+    def _refilter(self) -> None:
+        if self._position != 0:
+            raise RuntimeError("The FSDP execution order can change only between iterations.")
+        self._items = [
+            (module_ref, phase)
+            for module_ref, phase in self._all_items
+            if module_ref() is not None and module_ref() not in self._excluded
+        ]
 
     def __iter__(self) -> Iterator[ExecutionEvent]:
         """Iterate over live occurrences without retaining their modules."""
