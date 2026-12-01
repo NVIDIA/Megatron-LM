@@ -186,6 +186,19 @@ def restore_process_state(state):
         te_distributed._ALL_ACTIVE_RNG_STATES = state["te_rng_states"]
 
 
+def _release_cuda_graphs():
+    """CUDA graphs, whose captured collectives run on the groups: the layer and inference graphs
+    (reset_cuda_graph_global_state) and the full-iteration graphs FullCudaGraphWrapper keeps on
+    its class, which the layer graphs' teardown does not reach."""
+    reset_cuda_graph_global_state()
+    full_cuda_graph = sys.modules.get("megatron.core.full_cuda_graph")
+    if full_cuda_graph is not None:
+        wrapper = full_cuda_graph.FullCudaGraphWrapper
+        if any(graph is not None for graph in wrapper.cuda_graph.values()):
+            # reset_cuda_graph reads and writes only class state.
+            wrapper.reset_cuda_graph(None)
+
+
 def _release_moe_all_to_all_buffers():
     """The MoE all-to-all buffers bound to an expert-parallel group (fused_a2a). DeepEP's two
     buffers are rebuilt when the group changes, which would free the old one after its group is
@@ -206,10 +219,11 @@ def _release_gtp_symmetric_memory_pools():
 
 # Process-wide state built on model-parallel NCCL groups that would outlive the test that made
 # it. Utils.release_model_parallel runs each entry while the groups are still alive, before they
-# are destroyed when the test ends. parallel_state's own teardown already releases the NCCL EP
+# are destroyed when the test ends; CUDA graphs go first, since their captures can use the others. parallel_state's own teardown already releases the NCCL EP
 # context, MoonEP's windows and the symmetric-memory manager. New state of this kind registers
 # here.
 PROCESS_GROUP_STATE_RELEASERS = [
+    _release_cuda_graphs,
     _release_moe_all_to_all_buffers,
     _release_gtp_symmetric_memory_pools,
 ]
