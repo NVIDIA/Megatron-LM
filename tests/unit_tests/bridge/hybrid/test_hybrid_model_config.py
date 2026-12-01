@@ -331,6 +331,23 @@ class TestBuilderStackSpec:
         assert resolved.submodules.moe_layer.submodules.pre_mlp_layernorm is LigerRMSNorm
         assert hybrid_stack_spec.submodules.final_norm is TENorm
 
+    @pytest.mark.parametrize(
+        "tied,mtp,pattern", [(True, None, "*-"), (False, 1, "*-"), (False, None, "*-/*-")]
+    )
+    def test_separate_output_width_rejects_shared_head_requirements(
+        self, tied, mtp, pattern
+    ) -> None:
+        config = _make_model_config(
+            output_vocab_size=128,
+            share_embeddings_and_output_weights=tied,
+            transformer=dict(mtp_num_layers=mtp),
+            hybrid_layer_pattern=pattern,
+        )
+        with pytest.raises(ValueError, match="Tied embeddings|not supported with MTP"):
+            BridgeHybridModelBuilder(config).build_model(
+                Mock(), pre_process=True, post_process=True
+            )
+
     @patch("megatron.bridge.models.hybrid.hybrid_builder.HybridModel")
     def test_llama3_scaling_does_not_replace_yarn(self, mock_model) -> None:
         from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (

@@ -160,8 +160,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         seq_len_interpolation_factor (Optional[float], optional): scale of linearly
             interpolating RoPE for longer sequences. The value must be a float larger than 1.0.
              Defaults to None.
-        output_vocab_size (int, optional): Physical output head width, including padding.
-            Defaults to the input vocabulary width.
         pg_collection (ProcessGroupCollection, optional): Model communication process groups.
         vp_stage (Optional[int], optional): Virtual pipeline stage index. Defaults to None.
         hybrid_layer_config_list (Sequence[HybridLayerEntry], optional): First-class
@@ -194,7 +192,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         pg_collection: Optional[ProcessGroupCollection] = None,
         vp_stage: Optional[int] = None,
         hybrid_layer_config_list: Optional[Sequence[HybridLayerEntry]] = None,
-        output_vocab_size: int | None = None,
     ) -> None:
         if vocab_size is None or max_sequence_length is None:
             raise ValueError("vocab_size and max_sequence_length must be provided.")
@@ -237,11 +234,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
 
         self.hybrid_stack_spec: ModuleSpec = hybrid_stack_spec
         self.vocab_size = vocab_size
-        self.output_vocab_size = vocab_size if output_vocab_size is None else output_vocab_size
-        if self.output_vocab_size < 1:
-            raise ValueError("output_vocab_size must be positive.")
-        if share_embeddings_and_output_weights and self.output_vocab_size != vocab_size:
-            raise ValueError("Tied embeddings require equal input and output vocabulary sizes.")
         self.max_sequence_length = max_sequence_length
         self.hybrid_layer_pattern = hybrid_layer_pattern
         self.hybrid_layer_config_list = hybrid_layer_config_list_snapshot
@@ -603,7 +595,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         if post_process or self.mtp_process:
             self.output_layer = tensor_parallel.ColumnParallelLinear(
                 config.hidden_size,
-                self.output_vocab_size,
+                self.vocab_size,
                 config=config,
                 init_method=(
                     config.embedding_init_method

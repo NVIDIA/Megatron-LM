@@ -19,6 +19,7 @@ import copy
 import inspect
 
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_inference_stack_spec as default_hybrid_inference_stack_spec,
 )
@@ -30,6 +31,7 @@ from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.post_training.modelopt.hybrid.model_specs import get_hybrid_stack_modelopt_spec
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.transformer import ModuleSpec
 from megatron.core.transformer.enums import AttnBackend
 from megatron.training.models.hybrid import (
@@ -207,6 +209,13 @@ class BridgeHybridModelBuilder(HybridModelBuilder):
                     model_config.transformer.tensor_model_parallel_size,
                 )
 
+        replace_output_head = output_vocab_size not in (None, padded_vocab_size)
+        pattern = model_config.hybrid_layer_pattern or model_config.hybrid_override_pattern or ""
+        if replace_output_head and (
+            model_config.transformer.mtp_num_layers or Symbols.MTP_SEPARATOR in pattern
+        ):
+            raise ValueError("Separate output vocabulary widths are not supported with MTP.")
+
         pre_process = (
             pre_process if pre_process is not None else is_pp_first_stage(pg_collection.pp)
         )
@@ -219,7 +228,6 @@ class BridgeHybridModelBuilder(HybridModelBuilder):
                 self._resolve_hybrid_stack_spec(), model_config.transformer.rmsnorm_impl
             ),
             vocab_size=padded_vocab_size,
-            output_vocab_size=output_vocab_size,
             max_sequence_length=model_config.seq_length,
             hybrid_layer_pattern=model_config.hybrid_layer_pattern,
             fp16_lm_cross_entropy=model_config.fp16_lm_cross_entropy,
@@ -235,6 +243,29 @@ class BridgeHybridModelBuilder(HybridModelBuilder):
             pg_collection=pg_collection,
             vp_stage=vp_stage,
         )
+        if replace_output_head and model.post_process:
+            # Release the original head before allocating its replacement. This runs
+            # before HF loading, optimizer creation, and distributed wrapping.
+            del model.output_layer
+            model.output_layer = ColumnParallelLinear(
+                model.config.hidden_size,
+                output_vocab_size,
+                config=model.config,
+                init_method=(
+                    model.config.embedding_init_method
+                    if model.config.use_mup
+                    else model.config.init_method
+                ),
+                bias=False,
+                skip_bias_add=False,
+                gather_output=not model.parallel_output,
+                tp_group=model.pg_collection.tp,
+                output_dtype=model.logit_dtype,
+                pg_collection=model.pg_collection,
+            )
+            # Unequal widths reject tied weights and MTP above, so this only restores
+            # the ordinary embedding/output optimizer tags, without shared-weight collectives.
+            model.setup_embeddings_and_output_layer()
         if (
             model_config.rope_scaling
             and model_config.position_embedding_type == "rope"

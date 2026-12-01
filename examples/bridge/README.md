@@ -150,8 +150,11 @@ The 1.5 text projection selects the language weights and LM head without loading
 the vision or audio tokenizers. It exports a native `Apertus1p5TextForCausalLM`
 checkpoint. Full multimodal training and media generation are outside this path.
 Input embeddings retain every source row, including token IDs above the pruned
-output vocabulary. The builder pads input and output matrices independently;
-HF export removes the alignment rows. Training uses the standard Megatron
+output vocabulary. The builder pads input and output matrices independently and
+replaces a differently sized output head before weight loading. Core temporarily
+allocates the original head; Bridge releases it before allocating the replacement.
+Separate output widths require untied weights and no MTP. HF export removes the
+alignment rows. Training uses the standard Megatron
 vocabulary-parallel loss over the padded output width and normal dataset padding
 masks. HF numerical comparisons use aligned vocabulary widths and masked trailing
 sequence padding. Unlike HF, an unmasked PAD-token lookup can update its embedding

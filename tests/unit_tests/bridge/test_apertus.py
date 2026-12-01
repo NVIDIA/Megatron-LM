@@ -303,6 +303,9 @@ def _check_megatron_round_trip(bridge, source, destination, backend):
 
     model_parallel_cuda_manual_seed(123)
     model = models[0]
+    assert model.output_layer.weight.is_embedding_or_output_parameter
+    assert model.output_layer.weight.tensor_model_parallel
+    assert model.output_layer.weight.partition_dim == 0
     model.eval()
     source.cuda().eval()
     source.set_attn_implementation("eager")
@@ -385,6 +388,41 @@ def _check_megatron_round_trip(bridge, source, destination, backend):
                 msg=lambda error: f"{name}: {error}",
             )
     assert torch.count_nonzero(model.embedding.word_embeddings.weight.grad[3]) == 0
+
+    if config.output_vocab_size != config.vocab_size and not bf16:
+        builder = config.get_builder_cls()(config)
+        first = builder.build_model(model.pg_collection, pre_process=True, post_process=False)
+        assert not hasattr(first, "output_layer")
+        assert (
+            first.embedding.word_embeddings.weight.shape
+            == model.embedding.word_embeddings.weight.shape
+        )
+        del first
+
+        # Exercise the output-stage role with externally supplied hidden states.
+        last = builder.build_model(model.pg_collection, pre_process=False, post_process=True)
+        assert not hasattr(last, "embedding")
+        last.load_state_dict(
+            {
+                name: value
+                for name, value in model.state_dict().items()
+                if not name.startswith("embedding.")
+            },
+            strict=True,
+        )
+        last.eval()
+        hidden = model.embedding(ids, positions).detach().requires_grad_()
+        last.set_input_tensor(hidden)
+        torch.testing.assert_close(
+            last(ids, positions, None, runtime_gather_output=True), actual, rtol=0, atol=0
+        )
+        last_loss = (last(ids, positions, None, labels=labels) * loss_mask).sum() / loss_mask.sum()
+        last_loss.backward()
+        assert torch.isfinite(hidden.grad).all() and torch.count_nonzero(hidden.grad) > 0
+        for name, parameter in last.named_parameters():
+            torch.testing.assert_close(parameter.grad, dict(model.named_parameters())[name].grad)
+        assert last.output_layer.weight.is_embedding_or_output_parameter
+        del last
 
     # Exercise strict Bridge export and load using a freshly generated native HF config.
     bridge.save_hf_pretrained(models, destination, show_progress=False, strict=True)
