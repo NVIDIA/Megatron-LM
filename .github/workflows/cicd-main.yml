@@ -1052,7 +1052,9 @@ jobs:
       - name: Parse unit tests
         id: parse-unit-tests
         run: |
-          cat tests/test_utils/recipes/h100/unit-tests.yaml | yq -o json '[.products[] | select(.testmon != false) | .test_case[] | { "bucket": .}] + [.products[] | select(.testmon == false) | .test_case[] | { "bucket": ., "mode": "testmon-disabled"}] | sort_by(.model, .test_case)' | jq -c > unit-tests.json
+          # yq only converts YAML: given no opt-outs, its object construction still emits the
+          # constant mode field, adding an entry with no bucket. jq builds none.
+          yq -o json . tests/test_utils/recipes/h100/unit-tests.yaml | jq -c '[.products[] | select(.testmon != false) | .test_case[] | { "bucket": .}] + [.products[] | select(.testmon == false) | .test_case[] | { "bucket": ., "mode": "testmon-disabled"}] | sort_by(.model, .test_case)' > unit-tests.json
           echo "unit-tests=$(cat unit-tests.json)" | tee -a $GITHUB_OUTPUT
 
   cicd-unit-tests-latest:
@@ -1129,7 +1131,9 @@ jobs:
       - name: Parse unit tests
         id: parse-unit-tests
         run: |
-          cat tests/test_utils/recipes/gb200/unit-tests.yaml | yq -o json '[.products[] | select(.testmon != false) | .test_case[] | { "bucket": .}] + [.products[] | select(.testmon == false) | .test_case[] | { "bucket": ., "mode": "testmon-disabled"}] | sort_by(.model, .test_case)' | jq -c > unit-tests-gb200.json
+          # yq only converts YAML: given no opt-outs, its object construction still emits the
+          # constant mode field, adding an entry with no bucket. jq builds none.
+          yq -o json . tests/test_utils/recipes/gb200/unit-tests.yaml | jq -c '[.products[] | select(.testmon != false) | .test_case[] | { "bucket": .}] + [.products[] | select(.testmon == false) | .test_case[] | { "bucket": ., "mode": "testmon-disabled"}] | sort_by(.model, .test_case)' > unit-tests-gb200.json
           echo "unit-tests-gb200=$(cat unit-tests-gb200.json)" | tee -a $GITHUB_OUTPUT
 
   cicd-unit-tests-latest-gb200:
