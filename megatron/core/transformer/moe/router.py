@@ -776,6 +776,8 @@ class TopKRouter(Router):
             fused=self.config.moe_router_aux_loss_fusion,
             deterministic=self.config.deterministic_mode,
         )
+        # global_aux_loss is already normalized across DP; offset DDP's 1/dp_size grad reduction.
+        dp_size = self.tp_dp_cp_group.size() // self.tp_cp_group.size()
         probs = self.attach_and_log_load_balancing_loss(
             probs,
             global_aux_loss_coeff,
@@ -784,7 +786,8 @@ class TopKRouter(Router):
             self.tp_dp_cp_group,
             needs_dp_avg=False,
             valid_token_count=local_num_tokens,
-            aux_loss_scale_reduce_groups=(self.tp_cp_group,),
+            aux_loss_scale_num_tokens=total_num_tokens,
+            dp_grad_scale=dp_size,
         )
         return probs
 
@@ -827,6 +830,7 @@ class TopKRouter(Router):
         aux_loss_logging_reduce_groups: Optional[Sequence[torch.distributed.ProcessGroup]] = None,
         aux_loss_scale_reduce_groups: Optional[Sequence[torch.distributed.ProcessGroup]] = None,
         aux_loss_scale_num_tokens: Optional[Union[int, torch.Tensor]] = None,
+        dp_grad_scale: int = 1,
     ):
         """Attach aux loss function to activation and add to logging.
 
@@ -850,6 +854,8 @@ class TopKRouter(Router):
             aux_loss_scale_num_tokens (int or torch.Tensor, optional): Already-reduced token
                 count used directly as the per-token-loss scale, skipping the reduction above.
                 Only used when calculate_per_token_loss is set. Defaults to None.
+            dp_grad_scale (int): Backward scale factor for non-per-token loss when aux_loss is
+                already normalized across DP ranks. Defaults to 1.
         """
         # When using repeated MTP layers, the loss is counted "mtp_num_layers" times.
         # To avoid accumulating the load balancing loss multiple times, we scale it by
@@ -913,7 +919,8 @@ class TopKRouter(Router):
                 activation, aux_loss * aux_loss_scale_num_tokens
             )
         else:
-            activation = MoEAuxLossAutoScaler.apply(activation, aux_loss)
+            scaled_aux_loss = aux_loss * dp_grad_scale if dp_grad_scale != 1 else aux_loss
+            activation = MoEAuxLossAutoScaler.apply(activation, scaled_aux_loss)
         return activation
 
     def _get_metric_layer_number(self) -> int:
