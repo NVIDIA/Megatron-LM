@@ -288,10 +288,13 @@ class Utils:
     # TCP rendezvous to create and a blocking teardown to destroy.
     create_gloo_process_groups = True
     # Whether destroy_model_parallel also destroys the NCCL groups model-parallel init created.
-    # parallel_state drops its references but torch keeps every group registered until
-    # destroy_process_group(), which then spends ~27 ms on each: 14-35 s at the end of a
-    # multi-rank test process. Destroying a test's groups when it tears down costs less.
-    destroy_nccl_process_groups = False
+    # parallel_state drops its references, but torch keeps every group, and the threads it
+    # starts, until destroy_process_group(). A test process that initializes model parallelism
+    # in thousands of tests would hold thousands of groups and run out of threads ("Process
+    # group watchdog thread terminated with exception: Resource temporarily unavailable"), so
+    # each test's groups are destroyed when it tears down. A test that must keep its groups past
+    # destroy_model_parallel turns this off in a fixture, with a comment saying why.
+    destroy_nccl_process_groups = True
 
     @staticmethod
     def initialize_distributed():
