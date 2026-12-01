@@ -35,6 +35,7 @@ from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.ssm.gated_delta_net import HAVE_FLA
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.cuda_graphs import delete_cuda_graphs
+from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.moe.token_dispatcher_inference import NVLSAllGatherVDispatcher
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_fa_min_version
@@ -132,6 +133,47 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         )
         assert all(request.status == Status.COMPLETED for request in env.requests)
         assert all(len(request.generated_tokens) == 4 for request in env.requests)
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize("model_provider", ["gpt", "hybrid"])
+    @torch.inference_mode()
+    def test_pipeline_parallel_block_cuda_graphs_match_eager(self, model_provider):
+        """Block-scope CUDA graphs on a later pipeline stage replay this step's activations.
+
+        That stage receives them through `set_input_tensor`, not as a graph argument, so its
+        graph reads the buffer it was captured with. Greedy tokens must match an eager run.
+        """
+        skip_if_mamba_sequence_packing_not_available(model_provider)
+        if int(os.environ.get("WORLD_SIZE", "1")) < 2:
+            pytest.skip("PP=2 inference requires at least two GPUs.")
+        common = dict(
+            model_provider=model_provider,
+            pipeline_model_parallel_size=2,
+            num_requests=4,
+            min_prompt_length=8,
+            max_prompt_length=8,
+            num_tokens_to_generate=8,
+            num_gap_steps=0,
+            top_k=1,
+            context_max_requests=16,
+            use_cuda_graphs_for_non_decode_steps=False,
+        )
+        eager = self._run_test(**common, num_cuda_graphs=None)
+        eager_tokens = [list(request.generated_tokens) for request in eager.requests]
+        del eager
+
+        graphed = self._run_test(
+            **common,
+            num_cuda_graphs=4,
+            force_build_cuda_graphs=True,
+            inference_cuda_graph_scope=InferenceCudaGraphScope.block,
+        )
+        model = graphed.engine.controller.inference_wrapped_model.model
+        assert model.cudagraph_manager.cudagraph_runners
+        assert [list(request.generated_tokens) for request in graphed.requests] == eager_tokens
 
     @pytest.mark.internal
     @pytest.mark.skipif(
