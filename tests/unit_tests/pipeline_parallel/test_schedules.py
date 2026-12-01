@@ -107,6 +107,25 @@ def test_get_forward_backward_func():
     Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize(
+    "first_val_step, forward_only, expected",
+    [
+        (None, False, True),  # training
+        (False, False, True),  # first_val_step does not apply to training
+        (None, True, True),
+        (True, True, True),
+        (False, True, False),  # validation after its first step
+    ],
+)
+def test_check_first_val_step(first_val_step, forward_only, expected):
+    check = schedule.check_first_val_step
+    assert check(first_val_step, forward_only, True) is expected
+    # A microbatch that is not the first of its call never counts.
+    assert check(first_val_step, forward_only, False) is False
+    # Suppressed: never the first microbatch, e.g. a later call of an accumulated update.
+    assert check(first_val_step, forward_only, True, suppress_first_microbatch=True) is False
+
+
 def test_deallocate_output_tensor():
     out = torch.tensor([[1, 2, 3], [4, 5, 6]])
     schedule.deallocate_output_tensor(out)
