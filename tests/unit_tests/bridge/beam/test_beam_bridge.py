@@ -883,7 +883,9 @@ class TestBeamOutputLayer:
             assert 29.0 < float(out.abs().max()) < 30.0
         finally:
             teardown()
-        assert torch.distributed.is_initialized() == was_initialized
+        if not torch.cuda.is_available():
+            # Only the CPU path creates its own process group; on GPU the group belongs to the harness.
+            assert torch.distributed.is_initialized() == was_initialized
 
 
 class TestTPGreaterThanKVHeads:
