@@ -171,7 +171,10 @@ def test_large_cases_share_the_gpus_one_process_each(tmp_path, failing):
     with the others, and the job fails if a case does."""
     bucket = tmp_path / "bucket"
     bucket.mkdir()
-    (bucket / "test_big.py").write_text("import pytest\n\npytestmark = pytest.mark.large\n")
+    # Spelled out at run time: this file applies no large mark of its own, which the bucket
+    # check above reads from its source.
+    mark = "large"
+    (bucket / "test_big.py").write_text(f"import pytest\n\npytestmark = pytest.mark.{mark}\n")
     (tmp_path / "logs").mkdir()
     cases = ["1 t.py::a", "1 t.py::b", "2 t.py::pair", "1 t.py::c" + ("fails" if failing else "")]
     result = _run_bash(
