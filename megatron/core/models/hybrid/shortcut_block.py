@@ -266,9 +266,16 @@ class ShortcutMoEBlock(MegatronModule):
                     shared.linear_fc2 if plain else None,
                 )
             if self.fused_shortcut_read:
+                if compute_layer.config.sequence_parallel != moe_layer.config.sequence_parallel:
+                    raise ValueError(
+                        "Fusing the shortcut RMSNorm requires matching sequence_parallel "
+                        "settings on the compute and MoE layers."
+                    )
                 read = self.shortcut_residual_read
                 preprocess = (
-                    mlp.fc1_latent_proj if self.config.moe_latent_size else mlp.token_dispatcher
+                    mlp.fc1_latent_proj
+                    if moe_layer.config.moe_latent_size
+                    else mlp.token_dispatcher
                 )
                 read.consumers = ((mlp.router, moe_layer), (preprocess, moe_layer))
                 read.link(compute_read)

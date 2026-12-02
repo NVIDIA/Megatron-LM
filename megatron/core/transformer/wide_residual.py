@@ -642,10 +642,12 @@ class WriteReadNorm(_FusedWideResidualConnection):
         recompute_context=None,
     ):
         """Apply the write handed to this read with this read and norm."""
-        # The kernel keeps the residual's dtype; ``hidden_states`` is the unwritten input residual.
-        # Fused seams own their residual replay intervals.
-        del hidden_states, fp32_residual_connection, branch_input_dtype
-        del execution_context, recompute_context
+        if fp32_residual_connection and hidden_states.dtype != torch.float32:
+            raise ValueError(
+                f"Fused residual read at layer {self.layer_number} requires an FP32 residual "
+                f"when fp32_residual_connection is enabled, got {hidden_states.dtype}."
+            )
+        del branch_input_dtype, execution_context, recompute_context
         item = self.handoff.take()
         if isinstance(item, ResidualBranchInput):
             return item.branch_input, item.state
