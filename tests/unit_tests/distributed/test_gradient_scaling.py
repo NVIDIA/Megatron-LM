@@ -1,11 +1,40 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from megatron.core.distributed.param_and_grad_buffer import _ParamAndGradBuffer
+from megatron.core.distributed import param_and_grad_buffer as buffers
+from megatron.core.distributed.param_and_grad_buffer import (
+    _ParamAndGradBucketGroup,
+    _ParamAndGradBuffer,
+)
+from megatron.core.rerun_state_machine import RerunStateMachine
+
+
+@pytest.mark.parametrize('check_invalid', [False, True])
+@pytest.mark.parametrize(
+    'invalid,label', [(None, None), (float('nan'), 'NaN'), (float('inf'), 'Inf')]
+)
+def test_bucket_gradient_validation_preserves_policy(monkeypatch, check_invalid, invalid, label):
+    """Shared validation still rejects nonfinite flat-buffer norms without mutating gradients."""
+    machine = RerunStateMachine()
+    monkeypatch.setattr(buffers, 'get_rerun_state_machine', lambda: machine)
+    grad = torch.tensor([3.0, 4.0], device='cuda')
+    if invalid is not None:
+        grad[0] = invalid
+    original = grad.clone()
+    group = SimpleNamespace(buckets=[SimpleNamespace(grad_data=grad)])
+    context = (
+        pytest.raises(RuntimeError, match=f'{label}.*bucket #0')
+        if check_invalid and invalid is not None
+        else nullcontext()
+    )
+    with context:
+        _ParamAndGradBucketGroup.check_grads(group, check_invalid, False)
+    torch.testing.assert_close(grad, original, rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
