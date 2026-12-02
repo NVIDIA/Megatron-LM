@@ -99,6 +99,14 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             if self.ddp_config.megatron_fsdp_offload_optimizer_state and optimizer is not None
             else None
         )
+        # Offloads (one per training step) after which to release the cached memory: through
+        # the CUDA graph capture step.
+        graph_config = self.model_chunks[0].config
+        self._offloads_releasing_cache = 1 + (
+            graph_config.cuda_graph_warmup_steps + 1
+            if graph_config.cuda_graph_impl != "none"
+            else 0
+        )
         # Each parameter's globally unique checkpoint name, mirroring
         # :class:`DistributedOptimizer`'s ``param_to_name``. Keyed by parameter because that
         # is the direction the checkpoint path resolves, and because the optimizer names each
@@ -406,6 +414,14 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         if self._host_offload is not None:
             # Every chained optimizer has stepped and the compute weights are refreshed.
             self._host_offload.offload()
+            # The freed storages return to the caching allocator's default pool, where CUDA
+            # graph private pools and NCCL (lazily created communicators) cannot use them.
+            # Those allocate during the first steps (graph warmup and capture, first use of
+            # each communicator); afterwards the default pool reuses the freed memory, so
+            # stop emptying the cache, which would unmap and remap it every step.
+            if self._offloads_releasing_cache > 0:
+                self._offloads_releasing_cache -= 1
+                torch.cuda.empty_cache()
 
         if not is_te_min_version("2.18.0"):
             # Older TE omits empty local shards, so clear their gradients through the model.
