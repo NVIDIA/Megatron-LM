@@ -26,6 +26,27 @@ and stash capacities. Before graph capture, and during eager evaluation, capacit
 still use the dynamic rerun. After graph capture, training fails immediately instead of attempting
 an invalid rerun; increase the corresponding capacity factor and restart the job.
 
+With `--moe-capacity-overflow-recovery` (off by default, HybridEP only) an overflow after graph
+capture is recovered from instead:
+
+1. the captured graphs are deleted;
+2. the step is rerun without the static budget, as before capture;
+3. `moe_expert_rank_capacity_factor` is raised to what the step needed plus 10 %. A HybridEP build
+   that only signals the overflow does not report the need; the factor then grows by 25 % per
+   recovery. `--moe-expert-rank-capacity-max-factor` bounds the growth;
+4. the paged stash records its schedule and sizes again, and the graphs are captured again after
+   `--cuda-graph-warmup-steps` eager steps.
+
+If one of those eager steps overflows again, the factor is raised again and the eager steps start
+over, so no capture is spent on a budget that has just overflowed.
+
+Each recovery costs the rerun, the eager steps and one graph capture.
+`--moe-capacity-overflow-max-recoveries` (default 8) bounds how many a run may take; the next
+overflow after that ends the job as described above. 0 removes the limit, for a long run whose
+factor is held at the ceiling and that is expected to exceed it now and then. Use the option when the load can exceed the
+budget now and then, for example while the router is still settling. A budget that is too small
+for the steady load is better fixed by raising the factor.
+
 Transformer Engine warmup and graph capture both replay the previously recorded paged-stash
 layer templates, preserving the training layer, microbatch, and virtual-pipeline coordinates. The
 runtime paged-stash schedule remains unchanged. This mode requires a fixed runtime microbatch

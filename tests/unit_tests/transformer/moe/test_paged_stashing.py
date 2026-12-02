@@ -250,9 +250,14 @@ def test_te_graph_capture_joins_auxiliary_streams_per_layer(monkeypatch):
 def test_te_whole_moe_graph_overflow_fails_instead_of_dynamic_fallback(cuda_graph_modules):
     runner = PagedStashRunner.__new__(PagedStashRunner)
     runner.config = SimpleNamespace(
-        cuda_graph_impl="transformer_engine", cuda_graph_modules=cuda_graph_modules
+        cuda_graph_impl="transformer_engine",
+        cuda_graph_modules=cuda_graph_modules,
+        moe_capacity_overflow_recovery=False,
     )
     runner._te_graph_capture_finished = False
+    runner._te_graph_reset = None
+    runner.moe_layers = []
+    runner.stash_manager = SimpleNamespace(overflow=None, host_spill=None)
 
     # Warmup runs eagerly, so overflow can still use the dynamic fallback.
     runner._raise_if_te_whole_moe_graph_overflow(
@@ -292,6 +297,8 @@ def test_te_whole_moe_paged_stash_requires_fixed_runtime_microbatch_count(cuda_g
     )
     runner._te_graph_runtime_num_microbatches = None
     runner._te_graph_capture_finished = False
+    runner.moe_layers = []
+    runner.stash_manager = SimpleNamespace(overflow=None, host_spill=None)
 
     runner._validate_te_whole_moe_graph_runtime(training=True, num_microbatches=2)
     assert runner._te_graph_runtime_num_microbatches is None
@@ -455,6 +462,33 @@ def test_paged_stash_copy_device_sizes(monkeypatch, capability, with_config):
     paged_stash_reset(config=stash_config)
     expected = (4096, 8192) if capability == (10, 7) else (1024, 2048)
     assert (manager.copy_block_size, manager.copy_max_blocks) == expected
+
+
+def test_restart_capture_forgets_schedule_sizes_and_counters():
+    """After a restart the manager records its schedule from the first layer, as at start."""
+    manager = PagedStashManager.__new__(PagedStashManager)
+    manager.status = 'captured'
+    manager.stash_buffers = {"stale": object()}
+    manager._pp_schedule = [1_001_003, -1_001_003]
+    manager.current_layer = [3]
+    manager.current_microbatch = [1]
+    manager.current_schedule_index = 2
+    manager.max_tokens_across_vp_stages = {"stale": 1}
+    manager.temp_tokens_across_vp_stages = {"stale": 1}
+    manager.max_avg_tokens_across_vp_stages = {"stale": 1}
+    manager.temp_avg_tokens_across_vp_stages = {"stale": 1}
+
+    manager.restart_capture()
+
+    assert manager.status == 'begin'
+    assert manager.stash_buffers is None
+    assert manager._pp_schedule is None
+    assert manager.current_layer is None and manager.current_microbatch is None
+    assert manager.current_schedule_index == 0
+    assert manager.max_tokens_across_vp_stages is None
+    assert manager.temp_tokens_across_vp_stages is None
+    assert manager.max_avg_tokens_across_vp_stages is None
+    assert manager.temp_avg_tokens_across_vp_stages is None
 
 
 def test_disabled_paged_stash_does_not_query_device(monkeypatch):
@@ -1006,6 +1040,17 @@ class TestPagedStashingOverBudget:
                     f"({tokens_per_ep_rank_from_map}) <= budget ({budget}), "
                     f"but over_budget flag was set"
                 )
+
+            # A HybridEP build that reports demand gives the padded row count the rank needed,
+            # which is the map-derived load; a build that only signals the overflow leaves 0.
+            required = int(layer.token_dispatcher.check_required_capacity().item())
+            if tokens_per_ep_rank_from_map > budget:
+                assert required in (0, tokens_per_ep_rank_from_map), (
+                    f"layer {layer_idx}: reported required capacity {required}, map-derived "
+                    f"load {tokens_per_ep_rank_from_map}"
+                )
+            else:
+                assert required == 0, f"layer {layer_idx}: required capacity {required} set"
 
         overflow_set = overflow.any().item()
         stash_exceeded = total_tokens > stash_buffer_size

@@ -1236,10 +1236,34 @@ class _HybridEPManager(_DispatchManager):
 
         self.moe_expert_rank_capacity_factor = self.config.moe_expert_rank_capacity_factor
         self.over_budget = torch.zeros(1, dtype=torch.bool, device='cuda')
+        # Peak padded row count an over-budget dispatch needed, when the HybridEP build reports it
+        # (see dispatch()); 0 otherwise. Same contract as the NCCL EP manager's required_recv.
+        self.required_recv = torch.zeros(1, dtype=torch.int64, device='cuda')
+        # Token rows per rank of the last dispatch: with router_topk, the denominator that turns
+        # required_recv into a moe_expert_rank_capacity_factor.
+        self._max_tokens_per_rank: int = 0
         # When runtime token equalization is enabled, HybridEP metadata and hidden
         # states are padded to the group-wide max and trimmed again in combine.
         self._original_num_tokens: Optional[int] = None
         self._padded_num_tokens: Optional[int] = None
+
+    def _record_overflow(self, overflow_flag: torch.Tensor, num_tokens: int) -> None:
+        """Accumulate the overflow flag of one static-budget dispatch, without a host sync.
+
+        The flag is 0 when the dispatch fitted and 1 on a HybridEP build that only signals the
+        overflow. A build that reports demand writes the padded row count this rank needed
+        instead; that is at least one padded expert, so it is above 1. Only such a count goes to
+        ``required_recv``.
+        """
+        overflow_flag = overflow_flag.reshape(1)
+        self.over_budget |= overflow_flag != 0
+        self._max_tokens_per_rank = num_tokens
+        required = overflow_flag.to(torch.int64)
+        torch.maximum(
+            self.required_recv,
+            torch.where(required > 1, required, torch.zeros_like(required)),
+            out=self.required_recv,
+        )
 
     def setup_metadata(
         self,
@@ -1417,8 +1441,7 @@ class _HybridEPManager(_DispatchManager):
         if has_rank_capacity:
             # Static-budget path only: handle[-1] is HybridEP overflow_flag when tokens were
             # dropped because the receive count exceeded num_permuted_tokens.
-            over_budget = self.handle[-1] != 0
-            self.over_budget |= over_budget
+            self._record_overflow(self.handle[-1], hidden_states.shape[0])
         # Dynamic dispatch resolves the permuted size from tokens_per_expert.sum().
 
         if self.num_permuted_tokens is None:
@@ -2686,11 +2709,14 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         else:
             return None
 
-    def grow_ep_recv_capacity(self, new_capacity: int) -> None:
+    def grow_ep_recv_capacity(self, new_capacity: int) -> bool:
         """Grow the backend's receive budget to ``new_capacity`` so an overflowed step can be
-        replayed without dropping. No-op unless the backend supports it."""
+        replayed without dropping. Returns whether the backend has such a budget to grow
+        (NCCL EP does; HybridEP sizes its buffers per dispatch and returns False)."""
         if hasattr(self._comm_manager, 'grow_recv_capacity'):
             self._comm_manager.grow_recv_capacity(new_capacity)
+            return True
+        return False
 
     def invalidate_ep_bootstrap(self) -> None:
         """Force the backend to re-bootstrap on its next dispatch. Call after changing the mode:

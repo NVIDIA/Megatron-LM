@@ -49,6 +49,7 @@ from megatron.core.transformer.moe.ops.virtual_expert_triton import VirtualExper
 from megatron.core.transformer.moe.router import InferenceTopKRouter, TopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
 from megatron.core.transformer.moe.token_dispatcher import (
+    _HybridEPManager,
     _NCCLEPManager,
     _VirtualExpertHybridEPManager,
 )
@@ -2346,3 +2347,29 @@ def test_ep_invariant_tree_replays(weighted):
     assert_replays_bit_exact(
         fn, inputs, replays=3, contention=True, what=f"EP-invariant tree, weighted={weighted}"
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_hybrid_ep_overflow_accounting_replays_bit_exact():
+    """The overflow accounting of a static-budget HybridEP dispatch is a pure device reduction:
+    the same flags give the same over-budget bit and required capacity on every replay, also
+    under side-stream contention, and the result does not depend on the order of the dispatches.
+    """
+
+    def account(flags):
+        manager = _HybridEPManager.__new__(_HybridEPManager)
+        manager.over_budget = torch.zeros(1, dtype=torch.bool, device="cuda")
+        manager.required_recv = torch.zeros(1, dtype=torch.int64, device="cuda")
+        for flag in flags:
+            manager._record_overflow(flag, 1024)
+        return manager.required_recv, manager.over_budget.to(torch.uint8)
+
+    # 0: fitted; 1: a build that only signals the overflow; larger: the reported row count.
+    flags = torch.tensor([0, 3584, 1, 0, 4096, 2816], dtype=torch.int32, device="cuda")
+    ref, _ = assert_replays_bit_exact(
+        account, (flags,), replays=3, backward=False, contention=True, what="HybridEP overflow"
+    )
+    assert ref["out[0]"].item() == 4096 and ref["out[1]"].item() == 1
+
+    required, over_budget = account(flags.flip(0))
+    assert required.item() == 4096 and over_budget.item() == 1
