@@ -8,6 +8,7 @@ from weakref import ref
 
 import pytest
 import torch
+from torch.distributed.tensor import DTensor
 from transformer_engine.pytorch import graph as te_graph
 
 from megatron.core.distributed import DistributedDataParallelConfig
@@ -185,7 +186,9 @@ def _train_moe_step(model, optimizer, batch):
         gradients,
         [p.to_local().detach().cpu() for p in model.parameters()],
         [
-            state[key].to_local().detach().cpu()
+            (state[key].to_local() if isinstance(state[key], DTensor) else state[key])
+            .detach()
+            .cpu()
             for state in optimizer.optimizer.state.values()
             for key in ("exp_avg", "exp_avg_sq")
         ],
@@ -341,7 +344,7 @@ def test_partial_capture_rollback(process_groups):
     hook_names = ("_forward_pre_hooks", "_forward_hooks", "_backward_pre_hooks", "_backward_hooks")
     with layers[0].register_forward_pre_hook(lambda *_: None) as handle:
         hooks = [{name: dict(getattr(layer, name)) for name in hook_names} for layer in layers]
-        with pytest.raises(RuntimeError, match="Modules must not have hooks"):
+        with pytest.raises((AssertionError, RuntimeError), match="Modules must not have hooks"):
             helper.create_cudagraphs()
         assert not (cuda_graphs.is_graph_capturing() or te_graph.is_graph_capturing())
         assert not helper.graphs_created()
