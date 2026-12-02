@@ -26,6 +26,7 @@ from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl, weighted_bias_swiglu_impl
 from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer import squared_relu_gemm_epilogue
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
@@ -278,6 +279,13 @@ class MLP(MegatronModule):
         self, hidden_states: torch.Tensor, per_token_scale: torch.Tensor | None = None, **kwargs
     ):
         """Perform the forward pass through the MLP block."""
+        if self.config.mxfp8_squared_relu_gemm_epilogue:
+            # The activation and the MXFP8 quantize of its output / gradient run in the fc1
+            # forward and fc2 dgrad GEMM epilogues.
+            fused = squared_relu_gemm_epilogue.forward(self, hidden_states, per_token_scale)
+            if fused is not None:
+                return fused
+
         # [s, b, 4 * h/p]
         nvtx_range_push(suffix="linear_fc1")
         intermediate_parallel, bias_parallel = apply_module(self.linear_fc1)(hidden_states)

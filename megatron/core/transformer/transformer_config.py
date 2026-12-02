@@ -683,6 +683,16 @@ class TransformerConfig(ModelParallelConfig):
     weighted variant; for the dense MLP, the tanh soft-clamped variant when
     activation_func_tanh_clamp_scale is set."""
 
+    mxfp8_squared_relu_gemm_epilogue: bool = False
+    """If True, the non-gated MXFP8 MLPs (shared experts and dense MLPs) with the fused
+    tanh-clamped squared-ReLU run fc1's forward GEMM and fc2's dgrad GEMM as CuTe DSL kernels
+    (SM100) that apply the activation (or its backward) and the MXFP8 quantize of the next GEMM's
+    operand in their epilogue. Bitwise identical to the unfused path. Requires fp8='e4m3' with
+    fp8_recipe='mxfp8', activation_func=squared_relu without gated_linear_unit,
+    use_fused_weighted_squared_relu, a power-of-two activation_func_tanh_clamp_scale,
+    add_bias_linear=False, tensor_model_parallel_size=1, and no delay_wgrad_compute,
+    use_te_activation_func or CUDA graphs."""
+
     fused_single_qkv_rope: bool = False
     """If set, avoid splitting QKV before ROPE forward and avoid concatenating ROPE dgrads.
     With qk_layernorm (TE RMSNorm), the Q/K norm is fused into the same Triton kernel."""
@@ -4361,6 +4371,32 @@ class TransformerConfig(ModelParallelConfig):
             "local",
             "full_iteration",
         ], f"Invalid cuda graph implementation: {self.cuda_graph_impl}"
+
+        if self.mxfp8_squared_relu_gemm_epilogue:
+            clamp = self.activation_func_tanh_clamp_scale
+            for unmet, condition in (
+                (
+                    self.fp8 != "e4m3" or self.fp8_recipe != Fp8Recipe.mxfp8,
+                    "fp8='e4m3' with fp8_recipe='mxfp8'",
+                ),
+                # Gated squared-ReLU with a clamp scale and TE activations of squared-ReLU are
+                # rejected above, so these two cover the activation.
+                (self.activation_func is not squared_relu, "activation_func=squared_relu"),
+                (not self.use_fused_weighted_squared_relu, "use_fused_weighted_squared_relu"),
+                (
+                    clamp is None
+                    or not math.isfinite(clamp)
+                    or clamp <= 0
+                    or 2.0 ** round(math.log2(clamp)) != clamp,
+                    "a power-of-two activation_func_tanh_clamp_scale",
+                ),
+                (self.add_bias_linear, "add_bias_linear=False"),
+                (self.tensor_model_parallel_size != 1, "tensor_model_parallel_size=1"),
+                (self.delay_wgrad_compute, "delay_wgrad_compute=False"),
+                (self.cuda_graph_impl != "none", "cuda_graph_impl='none'"),
+            ):
+                if unmet:
+                    raise ValueError(f"mxfp8_squared_relu_gemm_epilogue requires {condition}")
 
         if self.cuda_graph_thd_max_packed_sequences is not None:
             assert self.sequence_packing_scheduler == "dp_balanced"

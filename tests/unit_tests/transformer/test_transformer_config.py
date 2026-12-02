@@ -856,3 +856,47 @@ def test_dynamic_cp_rejects_unsupported_config(overrides, message):
             sequence_packing_scheduler="default_dynamic_cp",
             **overrides,
         )
+
+
+def _make_squared_relu_epilogue_config(**overrides) -> TransformerConfig:
+    kwargs = dict(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        activation_func=squared_relu,
+        gated_linear_unit=False,
+        add_bias_linear=False,
+        activation_func_tanh_clamp_scale=16.0,
+        use_fused_weighted_squared_relu=True,
+        mxfp8_squared_relu_gemm_epilogue=True,
+    )
+    kwargs.update(overrides)
+    return TransformerConfig(**kwargs)
+
+
+def test_mxfp8_squared_relu_gemm_epilogue_accepts_supported_config():
+    assert _make_squared_relu_epilogue_config().mxfp8_squared_relu_gemm_epilogue
+
+
+@pytest.mark.parametrize(
+    "overrides, condition",
+    [
+        ({"fp8": None, "fp8_recipe": None}, "fp8='e4m3' with fp8_recipe='mxfp8'"),
+        ({"fp8_recipe": "tensorwise"}, "fp8='e4m3' with fp8_recipe='mxfp8'"),
+        ({"activation_func": torch.nn.functional.relu}, "activation_func=squared_relu"),
+        ({"use_fused_weighted_squared_relu": False}, "use_fused_weighted_squared_relu"),
+        ({"activation_func_tanh_clamp_scale": None}, "power-of-two"),
+        ({"activation_func_tanh_clamp_scale": 5.0}, "power-of-two"),
+        ({"add_bias_linear": True}, "add_bias_linear=False"),
+        ({"tensor_model_parallel_size": 2}, "tensor_model_parallel_size=1"),
+        ({"delay_wgrad_compute": True}, "delay_wgrad_compute=False"),
+        ({"cuda_graph_impl": "local"}, "cuda_graph_impl='none'"),
+    ],
+)
+def test_mxfp8_squared_relu_gemm_epilogue_rejects_unmet_condition(overrides, condition):
+    with pytest.raises(ValueError) as error:
+        _make_squared_relu_epilogue_config(**overrides)
+    assert str(error.value).startswith("mxfp8_squared_relu_gemm_epilogue requires ")
+    assert condition in str(error.value)

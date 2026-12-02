@@ -387,6 +387,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "use_cpu_initialization": None,
     "use_fused_mhc": False,
     "use_fused_weighted_squared_relu": False,
+    "mxfp8_squared_relu_gemm_epilogue": False,
     "use_inference_optimized_layers": False,
     "use_kitchen": False,
     "use_kitchen_attention": False,
