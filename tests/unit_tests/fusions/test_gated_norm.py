@@ -55,6 +55,57 @@ def test_strided_output_norm_forward_backward(length, scale, zero_centered, cont
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+@pytest.mark.parametrize("batch,heads", [(2, 8), (3, 5)])
+@pytest.mark.parametrize("gate_layout", ["sequence_first", "batch_first"])
+def test_new_sequence_lengths_reuse_the_compiled_kernels(batch, heads, gate_layout, monkeypatch):
+    """A new sequence length compiles nothing, as rows and sequence length are runtime arguments.
+
+    The lengths include multiples of 16 and, with 3 x 5 rows per position, row counts that are
+    not. The batch-first gate is flat with a batch stride that follows the length, and its
+    per-position stride is 8 modulo 16.
+    """
+    import triton
+
+    te = pytest.importorskip("transformer_engine.pytorch")
+    runtime = getattr(getattr(triton, "knobs", None), "runtime", None)
+    if not hasattr(runtime, "jit_post_compile_hook"):
+        pytest.skip("this Triton has no jit_post_compile_hook")
+    compiled = []
+    monkeypatch.setattr(
+        runtime, "jit_post_compile_hook", lambda *, fn, **_: compiled.append(fn.name)
+    )
+    torch.manual_seed(1234)
+    norm = te.RMSNorm(64, eps=1e-6, params_dtype=torch.bfloat16, device="cuda")
+    for step, length in enumerate((37, 41, 1000, 1024, 1027)):
+        if step == 1:
+            # The first length may compile both kernels; no later one may.
+            compiled.clear()
+        x = torch.randn((batch, length, heads, 64), device="cuda", dtype=torch.bfloat16)
+        x.requires_grad_()
+        if gate_layout == "sequence_first":
+            projection = torch.randn(
+                (length, batch, heads * 128 + 32), device="cuda", dtype=x.dtype
+            )
+            gate = projection[..., 17 : 17 + heads * 64].view(length, batch, heads, 64)
+            gate = gate.permute(1, 0, 2, 3)
+        else:
+            projection = torch.randn((batch, length, heads * 128 + 8), device="cuda", dtype=x.dtype)
+            gate = projection[..., 16 : 16 + heads * 64].view(batch, length, heads, 64)
+        gate = gate.detach().requires_grad_()
+        expected = (norm(x.reshape(-1, 64)).reshape(x.shape) * F.silu(gate.float())).to(x.dtype)
+        actual = gated_norm.fused_gated_norm(x, gate, norm.weight, norm.eps)
+        torch.testing.assert_close(actual, expected, atol=0.03, rtol=0.03)
+        dy = torch.randn_like(actual)
+        inputs = (x, gate, norm.weight)
+        _assert_gradients_close(
+            torch.autograd.grad(actual, inputs, dy),
+            torch.autograd.grad(expected, inputs, dy),
+            atol=0.05,
+        )
+    assert [name for name in compiled if name.startswith("gated_norm_")] == []
+
+
 @pytest.fixture
 def norm_inputs():
     if not torch.cuda.is_available():
