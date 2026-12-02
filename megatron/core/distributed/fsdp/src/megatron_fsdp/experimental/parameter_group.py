@@ -679,7 +679,7 @@ class FsdpParameterGroup:
         With fuse_wgrad_accumulation, TE has already written the fused weight gradients, so add
         the gradients autograd returned (e.g. biases and LayerNorm weights) and drop main_grad.
         """
-        partial_grad = self.partial_grad if self.requires_inner_reduction else self.main_grad
+        partial_grad = self.partial_grad
         assert partial_grad is not None
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             parameter = fsdp_parameter.unsharded
@@ -702,7 +702,11 @@ class FsdpParameterGroup:
         assert self.main_grad is not None
         if self.fuse_wgrad_accumulation:
             # Include ordinary gradients before restoring the scaled accumulator.
-            self.copy_gradients_to_partial_buffer()
+            for index, fsdp_parameter in enumerate(self.fsdp_parameters):
+                parameter = fsdp_parameter.unsharded
+                del parameter.main_grad
+                if parameter.grad is not None:
+                    self.main_grad.get_tensor_view(index).add_(parameter.grad)
             if self.grad_scale != 1:
                 self.main_grad.local_buffer.mul_(self.grad_scale)
             return
