@@ -22,7 +22,8 @@ Each stack also has the ``inference_optimized`` and wide-residual counterparts t
 ``--transformer-impl inference_optimized`` and wide-residual models look up by name
 (``*_inference_stack_spec``, ``wide_residual_*``). The wide-residual stacks wrap the
 DSA-derived stacks, so their MTP layers, which reuse the unwrapped layer selection, keep
-DSA attention as well.
+DSA attention as well. With shortcut fusion, the interior residual reads supply the normalized
+input shared by the attention QKV projection and the DSA indexer.
 
 Usage::
 
@@ -39,6 +40,7 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
     gated_delta_product_stack_spec,
     hybrid_inference_stack_spec,
     hybrid_stack_spec,
+    register_shortcut_fusion_stack_spec,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
     DSGQAAttentionSubmodules,
@@ -112,4 +114,17 @@ wide_residual_dsa_inference_stack_spec = _get_wide_residual_hybrid_stack_spec(
 )
 wide_residual_gdp_dsa_inference_stack_spec = _get_wide_residual_hybrid_stack_spec(
     gdp_dsa_inference_stack_spec
+)
+
+wide_residual_fused_dsa_stack_spec = register_shortcut_fusion_stack_spec(
+    wide_residual_dsa_stack_spec
+)
+wide_residual_fused_gdp_dsa_stack_spec = register_shortcut_fusion_stack_spec(
+    wide_residual_gdp_dsa_stack_spec
+)
+wide_residual_fused_dsa_inference_stack_spec = register_shortcut_fusion_stack_spec(
+    wide_residual_dsa_inference_stack_spec
+)
+wide_residual_fused_gdp_dsa_inference_stack_spec = register_shortcut_fusion_stack_spec(
+    wide_residual_gdp_dsa_inference_stack_spec
 )

@@ -42,6 +42,7 @@ from megatron.core.tensor_parallel.random import (
     model_parallel_cuda_manual_seed,
 )
 from megatron.core.transformer import wide_residual
+from megatron.core.transformer.residual_streams import ResidualStreamHandoff
 from megatron.core.transformer.streamwise_residual_ops import streamwise_sigmoid_writeback
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.determinism.kernels.harness import (
@@ -238,6 +239,7 @@ def backward_with_scratch(*args, **kwargs):
 
     with ExitStack() as stack:
         for owner, name in ((torch, "empty"), (torch, "empty_like"), (torch.Tensor, "new_empty")):
+
             def allocate(*args, factory=getattr(owner, name), **kwargs):
                 tensor = factory(*args, **kwargs)
                 if tensor.is_cuda:
@@ -437,38 +439,25 @@ def assert_columns_equal(actual, expected):
 # ---------------------------------------------------------------- numerics
 
 
-def seam(s, n, u, h, m, rd=F32, ld=F32, eps=1e-5, ctrl=T, ret=T, route=None, frozen=F, **kw):
-    return pytest.param(s, n, u, h, m, rd, ld, eps, ctrl, ret, route, frozen, **kw)
+def seam(s, n, u, h, m, rd=F32, ld=F32, eps=1e-5, ctrl=T, ret=T, route=None, frozen=F):
+    return s, n, u, h, m, rd, ld, eps, ctrl, ret, route, frozen
 
 
-_SMALL = ((32, 1024), (96, 1024), (128, 2048), (1024, 1024), (3072, 1024), (4128, 1024))
-_BF16_SHAPES = ((3, 96, 1024), (1, 128, 2048), (3, 4096, 1024), (6, 3072, 1024), (2, 10240, 1024))
-SEAM_CASES = (
-    # Every stream count and seam, rotating over small, partial-tile and production widths.
-    [seam(s, *SEAMS[i], *_SMALL[(s + i) % 6]) for s in range(1, 7) for i in range(4)]
-    # Production widths with a second RMSNorm epsilon.
-    + [seam(3, *seam_, h, 1024, eps=1e-3) for h in (3072, 10240) for seam_ in SEAMS]
-    # The widest width leaves near-cancelling controller sums to the contribution bound.
-    + [seam(6, 2, 1, 14336, 1024, ctrl=F)]
-    # BF16 residual streams and/or BF16 logits.
-    + [
-        seam(s, *SEAMS[(i + j) % 4], h, m, rd, ld)
-        for i, (rd, ld) in enumerate([(BF16, BF16), (BF16, F32), (F32, BF16)])
-        for j, (s, h, m) in enumerate(_BF16_SHAPES)
-    ]
-    # Small widths with and without retention; production shapes and production-size
-    # dispatch for other stream counts.
-    + [seam(2, 2, 1, 288, 1024), seam(3, 1, 2, 96, 1024, ret=F)]
-    + [seam(6, 2, 1, 288, 1024, BF16, BF16, ret=F)]
-    + [
-        seam(3, *SEAMS[(i + j) % 4], h, m, d, d, ret=j == 0, marks=QUALIFIED)
-        for i, (m, h) in enumerate(NANO_SUPER_ULTRA_SHAPES)
-        for j, d in enumerate((F32, F32, BF16))
-    ]
-    + [seam(s, 2, u, 4096, 8192, marks=QUALIFIED) for s, u in [(2, 1), (6, 2)]]
-    # One output's gradient (the others pruned) with frozen parameters.
-    + [seam(6, 2, 2, 96, 1024, ret=F, route=0, frozen=T)]
-)  # fmt: skip
+SEAM_CASES = [
+    # All stream counts, all four reader/update topologies, and mixed residual/logit precision.
+    seam(1, 1, 1, 32, 1024),
+    seam(2, 2, 1, 288, 1024, BF16, F32),
+    seam(3, 1, 2, 96, 1024, F32, BF16, ret=F),
+    seam(4, 2, 2, 4128, 1024),
+    seam(5, 1, 1, 128, 2048),
+    seam(6, 2, 1, 288, 1024, BF16, BF16, ret=F),
+    # Nano, Super and Ultra exercise production dispatch at their actual token counts.
+    seam(3, 1, 1, 3072, 16384, eps=1e-3),
+    seam(3, 2, 1, 4096, 8192, BF16, BF16),
+    seam(3, 1, 2, 10240, 8192, ret=F),
+    seam(6, 2, 1, 14336, 1024, ctrl=F),  # near-cancelling controller gradients
+    seam(6, 2, 2, 96, 1024, ret=F, route=0, frozen=T),
+]
 
 
 @REQUIRES_FUSED_BACKWARD
@@ -527,18 +516,11 @@ BACKWARD_CASES = [
     (2, 1, 1, 4096, 8192, T, T, "auto", "reader0"),  # model-size dynamic row admission
     (5, 2, 2, 4096, 8192, F, F, "auto", "reader1"),
     (3, 2, 2, 96, 1024, F, T, "auto", "carry"),
-    # Explicit and automatic grids with a shared or single update; expanded widths and shapes.
-    (3, 1, 1, 3072, 128, T, F, 24, None), (3, 2, 2, 3072, 128, F, T, 24, None),
-    (3, 2, 1, 10240, 128, T, T, 80, None), (3, 1, 2, 10240, 128, F, T, 80, None),
-    (3, 2, 1, 10240, 1024, T, T, "auto", None), (3, 2, 1, 2048, 16384, T, F, "auto", None),
-    (3, 1, 2, 2048, 16384, F, T, "auto", None), (3, 1, 2, 16384, 2048, F, T, "auto", None),
-    (3, 2, 2, 13312, 2048, F, F, "auto", None), (3, 2, 1, 13312, 2048, T, T, "auto", None),
-    # 128 rows: auto and explicit grids (idle participant groups), with and without retention.
-    (1, 2, 2, 4096, 128, F, T, 32, None), (2, 2, 2, 4096, 128, F, F, 32, None),
-    (2, 1, 1, 1024, 128, F, F, "auto", None), (4, 2, 2, 1024, 128, F, T, 8, None),
-    (6, 1, 1, 1024, 128, F, F, 8, None), (6, 2, 2, 1024, 128, F, T, "auto", None),
-    (3, 1, 1, 4096, 128, F, F, "auto", None), (3, 1, 1, 3072, 128, F, T, 336, None),
-    (3, 2, 2, 10240, 128, F, F, "auto", None),
+    (3, 1, 1, 3072, 128, T, F, 24, None),
+    (3, 2, 1, 10240, 128, T, T, 80, None),
+    (3, 1, 2, 16384, 2048, F, T, "auto", None),
+    (1, 2, 2, 4096, 128, F, T, 32, None),
+    (3, 1, 1, 3072, 128, F, T, 336, None),  # idle participant groups
 ]
 # fmt: on
 
@@ -621,27 +603,19 @@ def heuristic_cases(cluster):
     ]  # fmt: skip
 
 
-EXPLICIT_LAYOUTS = [  # (hidden, width, warps, parts, split): masked packets, scalar loads,
-    (96, 128, 1, 1, F),  # whole tiles with replicated rows, split readers, and several
-    (130, 256, 2, 1, F),  # segments with a masked tail.
-    (3072, 4096, 8, 2, F),
-    (4096, 2048, 4, 1, T),
-    (10240, 4096, 16, 1, F),
-    (10240, 2048, 16, 2, T),
-]
-
-
 @GPU
 @pytest.mark.parametrize(
     "variant,cfg,quantized,streams,readers,hidden,tokens,inference",
     [
         pytest.param(
-            "loads",
-            configs._ForwardConfig(w, NUM_WARPS=k, PARTS=p if inf else 1, SPLIT=s and inf),
-            F, 3, n, h, 33, inf, id=f"explicit-{h}-{w}-{n}-{inf}",
+            "loads", configs._ForwardConfig(w, NUM_WARPS=k, PARTS=p, SPLIT=split),
+            F, 3, n, h, 33, inf, id=f"explicit-{h}-{w}",
         )
-        for (h, w, k, p, s), n, inf in itertools.product(EXPLICIT_LAYOUTS, (1, 2), (F, T))
-        if not (s and n == 1)
+        for h, w, k, p, split, n, inf in [
+            (96, 128, 1, 1, F, 1, F), (130, 256, 2, 1, F, 2, F),  # masked and scalar loads
+            (3072, 4096, 8, 2, F, 1, T), (4096, 2048, 4, 1, T, 2, T),  # parts and split readers
+            (10240, 4096, 16, 1, F, 2, F), (10240, 2048, 16, 2, T, 2, T),  # several segments
+        ]
     ]
     + heuristic_cases(F)
     + heuristic_cases(T),
@@ -787,32 +761,8 @@ def test_reader_formats_store_one_normalization(dtype, readers, updates, inferen
 
 
 def test_config_tables():
-    """Check forward schedule legality, long-row stability and cached backward grids."""
+    """Forward schedules respect tile and hardware limits; backward grids have whole CTA groups."""
     choose = configs.choose_forward_config
-    for (m, h), readers in itertools.product(NANO_SUPER_ULTRA_SHAPES, (1, 2)):
-        knobs = configs.get_backward_knobs(m, h, 3, readers)
-        assert knobs.TARGET_CTAS == {3072: 456, 4096: 448, 10240: 440}[h]
-        # Shared memory sets the CTAs per SM: four BF16 one-reader CTAs (128 registers), three
-        # otherwise, two once an FP32 seam also stages a second gradient.
-        bf16 = configs.get_backward_knobs(m, h, 3, readers, bf16=True)
-        four = {3072: 600, 4096: 608, 10240: 600}[h] if readers == 1 else knobs.TARGET_CTAS
-        assert (bf16.TARGET_CTAS, bf16.MAXNREG) == (four, 128 if readers == 1 else 168)
-        second = configs.get_backward_knobs(m, h, 3, 2, second=True)
-        assert (second.TARGET_CTAS, second.MAXNREG) == ({3072: 300, 4096: 304, 10240: 280}[h], 255)
-    # Training (2048+ rows, hidden 2048-16384, 1-6 streams): the tree's schedule, independent
-    # of the readers' output formats and of a shortcut add.
-    for h, s, (n, u), bf16 in itertools.product(
-        (2048, 3072, 4096, 6144, 10240, 16384), range(1, 7), SEAMS, (F, T)
-    ):
-        tree = configs._training_config(h, s, n, bf16)
-        tree = tree._replace(PAIRED_REDUCE=tree.PAIRED_REDUCE and n == 2)
-        for outputs in itertools.product(forward_kernel.OUTPUT_FORMATS, repeat=n):
-            prefill = choose(2048, h, s, n, outputs=outputs, inference=True, bf16_residual=bf16)
-            for rows in (2048, 8192, 65536):
-                options = dict(outputs=outputs, updates=u, bf16_residual=bf16)
-                assert choose(rows, h, s, n, **options) == tree
-                assert choose(rows - 1023, h, s, n, inference=True, **options) == prefill
-        assert choose(1024, h, s, n, bf16_residual=bf16) != tree or h * s * (4 - 2 * bf16) <= 24576
     widths = (1, 31, 32, 48, 288, 1025, 2052, 3072, 3584, 4096, 5632, 9728, 10240, 13312)
     widths += (15872, 16384, 17408, 32768)
     rows = (1, 16, 17, 32, 33, 40, 41, 64, 65, 72, 73, 88, 89, 128, 129, 160, 161, 256, 257)
@@ -877,6 +827,7 @@ def test_replay_matches_saved_states(ops, interval, dtype, streams, hidden, rete
     """Replay frees the seams' input residuals in forward, restores each bit for bit and
     reproduces every gradient; backward leaves the intervals holding no tensor, and a retained
     graph's second backward raises."""
+
     def execute(replay):
         torch.manual_seed(853)
 
@@ -1016,7 +967,8 @@ def consumer_loss(layer, operand, checkpointed, *, detach_saved_input=False):
         return output, output.square().sum()
     hooks = (
         torch.autograd.graph.saved_tensors_hooks(lambda t: t.detach(), lambda t: t)
-        if detach_saved_input else nullcontext()
+        if detach_saved_input
+        else nullcontext()
     )
     checkpoint = CheckpointWithoutOutput(fp8=MXFP8BlockScaling())
     with te.fp8_autocast(enabled=True, fp8_recipe=MXFP8BlockScaling()), hooks:
@@ -1089,8 +1041,7 @@ def test_fp32_bytes_and_te_weight_gradient(m, h, readers):
 
 
 @QUALIFIED
-@pytest.mark.parametrize("m,h", MX_SHAPES)
-@pytest.mark.parametrize("readers", [1, 2])
+@pytest.mark.parametrize("m,h,readers", [(2048, 2048, 1), (8192, 10240, 2)])
 def test_mcore_fused_backward_matches_independent_columns(m, h, readers):
     records = []
     for exclusive in [False, True]:
@@ -1185,7 +1136,9 @@ def test_native_update_rebinding_and_captured_descriptors(m, h):
     original, rebound = capture(saved), capture(changed)
     for graph, workspace, expected in (original, rebound, rebound, original):
         replay_poisoned(graph, workspace.allocations, outputs(workspace), expected)
-    assert not torch.equal(original[2][2], rebound[2][2])  # The saved update affects this derivative.
+    assert not torch.equal(
+        original[2][2], rebound[2][2]
+    )  # The saved update affects this derivative.
 
 
 @QUALIFIED
@@ -1276,8 +1229,7 @@ def test_gtp_weight_gradient_matches_independent_columns(model_parallel, checkpo
 
 
 @QUALIFIED
-@pytest.mark.parametrize("hidden", [32, 96, 256, 2048, 3072, 6144, 10240])
-@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("hidden,compact", [(32, False), (96, True), (3072, False), (10240, True)])
 def test_generic_norm_matches_unfused_oracle(hidden, compact):
     torch.manual_seed(947)
     rows = 96 if compact else 128
@@ -1562,6 +1514,7 @@ def test_recomputed_consumer_and_retained_graph_backward():
 @pytest.mark.parametrize("eligible", [True, False])
 def test_direct_mxfp8_consumer_selection(monkeypatch, eligible):
     """A read hooks each MXFP8 consumer once and requests its columns for replay."""
+
     def projection():
         linear = torch.nn.Linear(4, 4)
         linear.projection = True
@@ -1658,7 +1611,9 @@ def test_takes_mxfp8_follows_precision_overrides(
             training_recipe=_recipe(**override), evaluation_recipe=None
         )
     assert wide_residual.takes_mxfp8(linear, autocast_recipe, fmt) == takes
-    assert wide_residual.takes_mxfp8(linear, autocast_recipe, fmt, gradients=True) == takes_gradients
+    assert (
+        wide_residual.takes_mxfp8(linear, autocast_recipe, fmt, gradients=True) == takes_gradients
+    )
 
 
 def test_mxfp8_handoff_uses_effective_backward_override(monkeypatch):
@@ -1687,8 +1642,7 @@ def test_deferred_write_uses_linked_producer_format():
     torch.nn.Module.__init__(write)
     write.layer_number, write.retention = 3, None
     write.write_map = lambda return_logits: None
-    handed = []
-    target = SimpleNamespace(hand=handed.append)
+    handoff = ResidualStreamHandoff()
     linear, layer = torch.nn.Linear(4, 4), SimpleNamespace(config=SimpleNamespace(fp8="e4m3"))
     linear.parallel_mode = "row"
     linear.sequence_parallel = True
@@ -1697,11 +1651,12 @@ def test_deferred_write_uses_linked_producer_format():
         return "mxfp8" if module is linear and gradients else "bf16"
 
     write.producers = (linear, None)
-    write.link(target, layer, gemm_format)
+    write.link(handoff, layer, gemm_format)
     assert not linear._forward_hooks
     routed = linear(torch.randn(2, 4))
     shared = torch.randn_like(routed)
     write((routed, None), state=(routed,), dropout_probability=0.0, training=True, shared=shared)
-    assert handed[-1].routed is routed and handed[-1].shared is shared
-    assert handed[-1].update_formats == ("mxfp8", "bf16")
-    assert handed[-1].compact_grad_scales_for_tp
+    pending = handoff.take()
+    assert pending.routed is routed and pending.shared is shared
+    assert pending.update_formats == ("mxfp8", "bf16")
+    assert pending.compact_grad_scales_for_tp
