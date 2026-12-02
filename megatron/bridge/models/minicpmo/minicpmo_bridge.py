@@ -87,6 +87,10 @@ class MiniCPMOBridge(Qwen3Bridge):
         """Preserve perception configuration when exporting understanding weights."""
         result = validate_minicpmo_config(provider.minicpmo_config)
         result.update(super().megatron_to_hf_config(provider))
+        # The source config's own ``dtype`` (Transformers 5's name, which it prefers over
+        # ``torch_dtype``) must follow the converted precision, not the source's.
+        if "torch_dtype" in result:
+            result["dtype"] = result["torch_dtype"]
         return result
 
     def mapping_registry(self) -> MegatronMappingRegistry:

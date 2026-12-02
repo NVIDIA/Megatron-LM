@@ -4,6 +4,7 @@
 from unittest.mock import patch
 
 import pytest
+import torch
 from transformers import PretrainedConfig
 
 from megatron.bridge import AutoBridge
@@ -103,6 +104,27 @@ def test_run_config_round_trip_keeps_the_nested_minicpmo_config(tmp_path):
     assert MiniCPMOBridge.megatron_to_hf_config(loaded) == MiniCPMOBridge.megatron_to_hf_config(
         model_config
     )
+
+
+def test_export_config_takes_the_saved_precision(tmp_path):
+    # The source checkpoint is BF16; the converted model is saved in FP32.
+    model_config = _model_config(trust_remote_code=False)
+    assert model_config.minicpmo_config["dtype"] == "bfloat16"
+    model_config.params_dtype = torch.float32
+    model_config.bf16 = False
+    _write_run_config(model_config, tmp_path)
+    with patch.object(
+        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
+    ):
+        loaded, _ = checkpoint_module.load_model_config(tmp_path)
+
+    exported = MiniCPMOBridge.megatron_to_hf_config(loaded)
+
+    assert exported["dtype"] == exported["torch_dtype"] == "float32"
+    reimported = AutoBridge.from_hf_config(_MiniCPMOConfig.from_dict(exported)).get_model_config()
+    assert reimported.params_dtype == torch.float32
+    # The saved source config itself is left as it was.
+    assert loaded.minicpmo_config["dtype"] == "bfloat16"
 
 
 class _StopBeforeBuild(Exception):
