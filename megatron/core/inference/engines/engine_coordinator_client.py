@@ -96,9 +96,9 @@ class EngineCoordinatorClient:
             registration (bytes): First message sent to the DP coordinator: empty in the
                 aggregated protocol, a packed REGISTER_ROLE for a disaggregated role.
         """
-        assert HAVE_ZMQ, (
-            "please install the pyzmq library to use EngineCoordinatorClient\npip install pyzmq"
-        )
+        assert (
+            HAVE_ZMQ
+        ), "please install the pyzmq library to use EngineCoordinatorClient\npip install pyzmq"
         assert HAVE_MSGPACK, (
             "please install the messagepack library to use EngineCoordinatorClient\n"
             "pip install msgpack"
