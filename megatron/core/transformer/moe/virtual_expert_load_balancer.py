@@ -312,35 +312,30 @@ class _GTPTEWeightBridge:
             weights = (torch.empty(0, dtype=torch.bfloat16, device=config.device),) * len(weights)
         return weights, (self.placeholder,) * len(weights)
 
-    def request_weight_push(self, direction, plan, *, speculative=False):
+    def request_weight_push(self, direction, plan):
         """Join the routing plan with both GTP gathers, in either arrival order."""
         if not any(self.config.gtp):
             self.owner._start_weight_push(direction, plan)
             return
         self.pending_push = direction, plan
-        fwd = direction == WeightDirection.FORWARD
-        if not speculative:
-            # Chain heads and repeated consumes can lack a predecessor-issued gather.
-            for leader in self.gtp_leaders:
-                if leader is not None:
-                    leader.ensure_group_prefetch(fwd)
-        self.on_weight_prefetch(fwd)
-        if not speculative and self.pending_push is not None:
-            # GTP prefetch disabled: peek performs a synchronous on-demand gather.
-            self.pending_push = None
-            self.owner._start_weight_push(direction, plan)
+        self.on_weight_prefetch(direction == WeightDirection.FORWARD)
 
     def on_weight_prefetch(self, fwd):
-        """Called at gather issue; the push stream waits on each gather's own event."""
+        """The last issued gather or the router can enqueue the single layer push."""
         if self.pending_push is None:
             return
-        direction, plan = self.pending_push
-        if fwd != (direction == WeightDirection.FORWARD) or any(
-            w is not None and not w._prefetch_available() for w in self.gtp_leaders
+        direction, _ = self.pending_push
+        if fwd == (direction == WeightDirection.FORWARD) and all(
+            w is None or w.prefetched_group_event(fwd) is not None for w in self.gtp_leaders
         ):
-            return
-        self.pending_push = None
-        self.owner._start_weight_push(direction, plan)
+            self.launch_pending_push()
+
+    def launch_pending_push(self):
+        if self.pending_push is not None:
+            # Clear before peeking: a chain-head gather can notify this bridge recursively.
+            direction, plan = self.pending_push
+            self.pending_push = None
+            self.owner._start_weight_push(direction, plan)
 
     def _peek_gtp_weights(self, fc_layer: int, direction: WeightDirection):
         """Peek gathered weights and bind runtime shells without advancing GTP's prefetch chain."""
@@ -557,13 +552,15 @@ class _VirtualExperts(_GTPTEWeightBridge):
 
         GTP consumption and its next prefetch remain at the expert GEMMs.
         """
-        tables = []
-        for i, sources in enumerate(self.parameters):
+        tables = [None, None]
+        # At a chain head, demand gathers follow GEMM order in each direction.
+        for i in ((0, 1) if direction == WeightDirection.FORWARD else (1, 0)):
+            sources = self.parameters[i]
             if self.gtp_leaders[i] is not None:
                 sources = self._peek_gtp_weights(i, direction)
             elif direction == WeightDirection.FORWARD:
                 ensure_params_ready(sources)
-            tables.append(self.get_weight_table(i, direction, sources))
+            tables[i] = self.get_weight_table(i, direction, sources)
         return zip(*tables)  # one (FC1, FC2) pair per wire component
 
     def prepare_backward(self) -> None:
@@ -947,6 +944,9 @@ class VirtualExpertLoadBalancer:
     @nvtx_decorator(message="virtual_expert_weight_push_wait")
     def _wait_weight_push(self, *_) -> None:
         """Make the current stream wait for the pass's push; exactly once per push."""
+        # Chain discovery, repeated MTP and disabled prefetch can leave an FC ungathered.
+        # Only the actual GEMM demand may issue that missing gather.
+        self.virtual_experts.launch_pending_push()
         if not self._plan.push_in_flight:
             raise RuntimeError("Virtual-expert weights require a started, unwaited prefetch.")
         torch.cuda.current_stream(self.device).wait_event(self.prefetch_done)
@@ -987,9 +987,7 @@ class VirtualExpertLoadBalancer:
             and not next_plan.started
             and layer.virtual_experts.storage is not self.virtual_experts.storage
         ):
-            layer.virtual_experts.request_weight_push(
-                WeightDirection.BACKWARD, next_plan, speculative=True
-            )
+            layer.virtual_experts.request_weight_push(WeightDirection.BACKWARD, next_plan)
         plan.predecessor = None
 
     # ---- gradient reduction ------------------------------------------------------------------

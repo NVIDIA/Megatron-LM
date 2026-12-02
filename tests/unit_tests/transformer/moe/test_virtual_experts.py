@@ -58,7 +58,11 @@ from megatron.core.transformer.moe.moe_logging import destroy_moe_metrics_tracke
 from megatron.core.transformer.moe.ops import virtual_expert_triton as vt
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.token_dispatcher import _HybridEPManager
-from megatron.core.transformer.moe.virtual_expert_load_balancer import VirtualExpertLoadBalancer
+from megatron.core.transformer.moe.virtual_expert_load_balancer import (
+    VirtualExpertLoadBalancer,
+    WeightDirection,
+    _GTPTEWeightBridge,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.initialize import _set_random_seed
 from tests.unit_tests.determinism.utils import RacingStreams
@@ -71,6 +75,33 @@ requires_hybridep = pytest.mark.skipif(
     not torch.cuda.is_available() or not fused_a2a.HAVE_HYBRIDEP,
     reason="requires CUDA and HybridEP",
 )
+
+
+@pytest.mark.parametrize("direction", list(WeightDirection))
+@pytest.mark.parametrize("plan_first", [True, False])
+def test_gtp_push_at_last_dependency(direction, plan_first):
+    """The last of placement and the two matching gathers enqueues exactly one push."""
+    bridge = _GTPTEWeightBridge()
+    fwd = direction == WeightDirection.FORWARD
+    events = [{}, {}]
+    bridge.config = SimpleNamespace(gtp=(True, True))
+    bridge.gtp_leaders = [SimpleNamespace(prefetched_group_event=e.get) for e in events]
+    pushes = []
+    bridge.owner = SimpleNamespace(_start_weight_push=lambda *args: pushes.append(args))
+    bridge.pending_push = None
+    plan = object()
+    if plan_first:
+        bridge.request_weight_push(direction, plan)
+    for event in events:
+        event[fwd] = object()
+        bridge.on_weight_prefetch(not fwd)
+        assert not pushes
+        bridge.on_weight_prefetch(fwd)
+    if not plan_first:
+        assert not pushes
+        bridge.request_weight_push(direction, plan)
+    bridge.on_weight_prefetch(fwd)
+    assert pushes == [(direction, plan)]
 
 
 @pytest.fixture(scope="session", autouse=True)

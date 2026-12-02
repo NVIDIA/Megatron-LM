@@ -1529,7 +1529,7 @@ class TestGTPBufferReuse:
             dist.destroy_process_group(group)
 
     @pytest.mark.parametrize("fwd", [True, False], ids=["forward", "backward"])
-    @pytest.mark.parametrize("readiness", ["missing", "in_flight", "ready"])
+    @pytest.mark.parametrize("readiness", ["missing", "in_flight", "ready", "disabled"])
     def test_peek_returns_ready_current_data(
         self, monkeypatch, four_rank_gtp_group, fwd, readiness
     ):
@@ -1543,7 +1543,7 @@ class TestGTPBufferReuse:
         monkeypatch.setattr(gtp_module, "_GTP_CACHE", cache)
         monkeypatch.setattr(gtp_module, "_GTP_GROUPED_BUF_PARITY_COUNTER", {})
         monkeypatch.setattr(gtp_module.GTP_CONFIG, "check_param_states", check_states)
-        monkeypatch.setattr(gtp_module.GTP_CONFIG, "weight_prefetch", True)
+        monkeypatch.setattr(gtp_module.GTP_CONFIG, "weight_prefetch", readiness != "disabled")
         p = GTPShardedParam(torch.zeros(8, 16, dtype=torch.bfloat16, device="cuda"))
         p.group = four_rank_gtp_group
         p.chain_id = "GTP_remat_grouped_fc1_ungraphed"
@@ -1570,8 +1570,11 @@ class TestGTPBufferReuse:
             dist.all_gather(shards, p.data, group=p.group)
             full = torch.cat(shards, dim=0)
             expected = full[: full.shape[0] - p.pad_length] if p.pad_length else full
-            if readiness != "missing":
-                _, p._prefetch_handle = p._all_gather_weight(async_op=True, fwd=fwd)
+            assert p.prefetched_group_event(fwd) is None
+            if readiness in ("in_flight", "ready"):
+                p._issue_weight_prefetch(fwd)
+                assert p.prefetched_group_event(fwd) is p.ag_event
+                assert p.prefetched_group_event(not fwd) is None
                 assert p._prefetch_handle is not None
                 if check_states:
                     assert p.state == gtp_module.GTPWeightState.ASYNC_WAIT
@@ -1585,7 +1588,11 @@ class TestGTPBufferReuse:
             torch.testing.assert_close(peeked, expected, rtol=0, atol=0)
             assert p._prefetch_handle is None and p._already_ag_drained
             if check_states:
-                assert p.state == gtp_module.GTPWeightState.DATA_READY
+                assert p.state == (
+                    gtp_module.GTPWeightState.DATA_READY_SYNC
+                    if readiness == "disabled"
+                    else gtp_module.GTPWeightState.DATA_READY
+                )
             assert (p.prefetch_initialized, p.prev_w, p.next_w) == (
                 initialized,
                 previous,
@@ -2054,11 +2061,14 @@ class TestGTPCaptureParamReadiness:
         incoming = FakeParam(already_drained=True, recompute_already_drained=True)
         ordinary = FakeParam(already_drained=False, recompute_already_drained=False)
 
+        incoming._prefetch_fwd = True
         observed = []
         for _ in range(2):
             with preserve_gtp_prefetch_state(iter((incoming, ordinary))):
                 observed.append((incoming._already_ag_drained, incoming._recompute_already_drained))
                 # Each warmup consumes the incoming handoff and creates outgoing readiness.
+                assert incoming._prefetch_fwd is True
+                incoming._prefetch_fwd = False
                 incoming._already_ag_drained = False
                 incoming._recompute_already_drained = False
                 ordinary._already_ag_drained = True
