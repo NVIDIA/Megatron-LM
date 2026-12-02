@@ -428,9 +428,11 @@ class FullCudaGraphWrapper:
 
                 if OptimizerCudaGraphWrapper.cuda_graph is not None:
                     logger.warning(
-                        'Discarding the optimizer CUDA graph along with the training graph'
+                        "Discarding the optimizer CUDA graph along with the training graph"
                     )
-                    OptimizerCudaGraphWrapper.reset_cuda_graph()
+                # Unconditional: an optimizer that has finished warmup but not captured yet
+                # would otherwise capture ahead of the replacement training graph.
+                OptimizerCudaGraphWrapper.reset_cuda_graph()
         if captured:
             symmetric_wgrad_pool.reset_completed_reuse_events()
             gc.collect()
