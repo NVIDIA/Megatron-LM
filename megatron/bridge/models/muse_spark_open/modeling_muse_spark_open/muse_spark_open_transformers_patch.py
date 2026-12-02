@@ -24,6 +24,7 @@ from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkPreTrainedModel,
     MuseSparkTextModel,
 )
+from transformers.utils.generic import can_return_tuple
 
 
 class MuseSparkForCausalLM(MuseSparkPreTrainedModel, GenerationMixin):
@@ -47,6 +48,7 @@ class MuseSparkForCausalLM(MuseSparkPreTrainedModel, GenerationMixin):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.post_init()
 
+    @can_return_tuple
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -59,7 +61,13 @@ class MuseSparkForCausalLM(MuseSparkPreTrainedModel, GenerationMixin):
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs,
     ) -> MoeCausalLMOutputWithPast:
-        """Match the VL model's head: T * tanh(lm_head(h) * output_multiplier / T)."""
+        """Match the VL model's head: T * tanh(lm_head(h) * output_multiplier / T).
+
+        As in the VL model, ``return_dict=False`` (passed or set in the config) returns a
+        tuple, and requested router logits are returned with the logits.
+        """
+        # The decoder shares this config, so ask it for its output object explicitly.
+        # can_return_tuple has already taken any return_dict out of kwargs.
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -67,6 +75,7 @@ class MuseSparkForCausalLM(MuseSparkPreTrainedModel, GenerationMixin):
             past_key_values=past_key_values,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
+            return_dict=True,
             **kwargs,
         )
         hidden_states = outputs.last_hidden_state
@@ -89,4 +98,5 @@ class MuseSparkForCausalLM(MuseSparkPreTrainedModel, GenerationMixin):
             past_key_values=outputs.past_key_values,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            router_logits=outputs.router_logits,
         )
