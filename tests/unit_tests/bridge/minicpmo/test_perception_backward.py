@@ -140,8 +140,9 @@ class TestOverlappedGradReduceWithAnAbsentModality:
         )
         model = DistributedDataParallel(config, ddp_config, _perception().cuda())
 
-        # The first step records each parameter's gradient count; later steps must match it
-        # for the bucket to start its reduction, which finish_grad_sync then requires.
+        # The first step records each parameter's gradient count, which must cover every
+        # parameter in the bucket; later steps must match it for the bucket to start its
+        # reduction, which finish_grad_sync then requires.
         for data in (_image_batch("cuda"), {}, _image_batch("cuda"), {}):
             embeddings = torch.randn(2, 6, HIDDEN, device="cuda", requires_grad=True)
             model(data, embeddings).sum().backward()
