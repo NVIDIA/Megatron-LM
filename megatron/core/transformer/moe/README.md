@@ -379,7 +379,8 @@ Requirements and limits:
   remain fixed after each layer's first forward.
 - Use per-expert parameters with grouped-tensor GEMM, fused gradient accumulation, FP32 router
   probabilities, and BF16 or native MXFP8 weights. The op fuser is optional. MXFP8 additionally
-  requires `--fp8-param --fp8-param-gather` with the `mxfp8` recipe and `e4m3` format.
+  requires `--fp8-param --fp8-param-gather --reuse-grad-buf-for-mxfp8-param-ag` with the
+  `mxfp8` recipe and `e4m3` format.
 - Use regular DDP or the distributed optimizer with eagerly allocated expert `main_grad` buffers.
   Megatron-FSDP v1/v2 and lazy gradient allocation are unsupported. Expert GTP is supported.
 - Leave `moe_expert_rank_capacity_factor` unset and disable `moe_paged_stash`. MoonEP selects
@@ -547,6 +548,10 @@ EP All-to-All can consume 30-40% of training time without optimization. These fe
 
 > **Full activation recompute with EP A2A Overlap**: `--recompute-granularity full` is supported and is applied per layer segment. For decoder layers, `uniform` groups layers by `--recompute-num-layers`, while `block` recomputes the first `--recompute-num-layers` layers. Two overlap-specific exceptions apply: MTP layers are recomputed one segment per depth under both methods (non-overlap leaves MTP eager under `block`), and FP8/FP4 `block` does not shift the recompute window past inputs that do not require gradients as non-overlap checkpointing may do. Both flags are required. Earlier releases accepted them being unset (the whole model chunk was recomputed as one unit); such configs now fail validation and must set the two flags explicitly. This overlap recompute path requires `--cuda-graph-impl none`; CUDA Graph execution, including `full_iteration`, is not supported.
 
+##### Waiting for the Backward PP Receive on the Communication Stream
+
+With PP/VPP and `--overlap-moe-expert-parallel-comm`, the backward pipeline receive is waited for on the EP communication stream instead of the computation stream, so the paired forward layer's pre-dispatch computation does not wait for a late gradient. Results are bitwise identical to waiting on the computation stream. See [Combined 1F1B: Expert-Parallel All-to-All Overlap](https://github.com/NVIDIA/Megatron-LM/blob/main/docs/user-guide/features/moe_a2a_overlap.md#backward-pipeline-receive-wait) for the behavior, a diagram, limitations and profiling.
+
 ### Compute Optimization
 
 Fine-grained MoE produces many small operations that can underutilize GPU resources. These optimizations reduce kernel launch overhead and improve GPU utilization.
@@ -586,7 +591,7 @@ FP8 training provides benefits across all three performance walls:
 | Optimization | Description | Config |
 |--------------|-------------|--------|
 | **Routing Map Padding** | Pads routing map (not tokens) to align M dimension to 16/32, avoiding per-tensor padding overhead | `--moe-router-padding-for-fp8` |
-| **FP8 Primary Weights** | Casts FP32 master weights directly to FP8, eliminating BF16 intermediate copy | `--fp8-param-gather` |
+| **FP8 Primary Weights** | Casts FP32 master weights directly to FP8, eliminating BF16 intermediate copy | `--fp8-param-gather` (Need additional `--reuse-grad-buf-for-mxfp8-param-ag` for MXFP8) |
 
 
 #### Example Configuration
@@ -602,7 +607,8 @@ FP8 training provides benefits across all three performance walls:
 --fp8-format e4m3
 --fp8-recipe mxfp8
 --moe-router-padding-for-fp8
---fp8-param-gather
+--fp8-param-gather 
+--reuse-grad-buf-for-mxfp8-param-ag
 ```
 
 > **Note**: For blockwise and MXFP8 recipes with current scaling, training loss curves show negligible difference compared to BF16 baselines.
@@ -663,7 +669,8 @@ structure selects routed-only MOK in `auto` mode. Activation selection is indepe
 | Parallelism | Expert TP=1; TP>1 requires sequence parallelism and native shared execution; EP in {1, 4, 8, 16, 32, 64}; each EP group must fit within one NVLink domain supporting PyTorch symmetric memory and multicast |
 | Shapes | Hidden and expert intermediate sizes divisible by 256; at least 512 local tokens per rank, divisible by 256; identical token, hidden, and top-k shapes across EP ranks |
 | Recomputation | Whole-MoE activation recompute; shared-expert-only recompute when shared execution is native |
-| CUDA Graph | Full-iteration capture; chunk-wise capture (`cuda_graph_impl="chunk_wise"`), BF16 and MXFP8 |
+| CUDA Graph | Full-iteration capture; per-layer Transformer Engine capture with the `moe` scope or whole-layer capture (empty `cuda_graph_modules`), whose graph contains the router and the megakernel (Transformer Engine 2.19 or later and `pipeline_model_parallel_size=1`; not with `moe` in `recompute_modules`). The capture requires a `padding_mask` model input in at least one eager warm-up step (`cuda_graph_warmup_steps` > 0; an all-False mask is enough) and raises an error without one, because the capture warm-up would route every token to the same experts and can exceed MOK's schedule capacity (a device-side trap). Runs whose batches carry no `padding_mask` must keep the MoE layer out of the graph (for example `cuda_graph_modules=[attn]`). Only `moe_router_force_load_balancing` (benchmark-only random routing) is exempt |
+ Chunk-wise capture (`cuda_graph_impl=chunk_wise`) is also supported, BF16 and MXFP8.
 | Checkpointing | Save/resume with unchanged backend, weight layout, and parallel configuration |
 
 Wgrad GEMMs accumulate in FP32. The destination `main_grad` dtype selects the reduction-store
@@ -674,25 +681,37 @@ The optional shared output gate aliases the native shared-expert parameter and a
 its FP32 or BF16 `main_grad`. It supports Qwen3.5's gated shared-expert MoE without changing native
 parameter ownership or checkpoint keys; the GDN and attention layers retain their existing paths.
 
-With MXFP8 parameter all-gather, which is staged in the gradient buffer, MCore completes the
-all-gather, requantizes into native TE storage, and clears the staging buffer before MOK runs.
-Single-grouped MXFP8 parameters require this mode in the current MCore buffer implementation.
-MOK aliases the native payloads
+With `reuse_grad_buf_for_mxfp8_param_ag`, MCore completes parameter all-gather, requantizes into
+native TE storage, and clears the staging buffer before MOK runs. Single-grouped MXFP8 parameters
+require this mode in the current MCore buffer implementation. MOK aliases the native payloads
 and refreshes its converted scale buffers once per optimizer iteration. Under chunk-wise CUDA
-graphs (`cuda_graph_impl="chunk_wise"`) that host-driven refresh would not be replayed, so the
+graphs (`cuda_graph_impl=chunk_wise`) that host-driven refresh would not be replayed, so the
 captured block records the refresh itself and every replay re-converts the scales of the latest
 parameter update. The adapter requires
 both native weight layouts; TE's `post_all_gather_processing` is not an MXFP8 capability check.
 
-Per-layer whole-layer capture is distinct from `cuda_graph_impl=full_iteration`. Supporting
-per-layer MOK replay needs saved-state stashing or a recompute path for pending microbatches;
-static input token counts alone do not establish that lifecycle.
+Per-layer whole-layer capture (empty `cuda_graph_modules`) is distinct from
+`cuda_graph_impl=full_iteration`. Per-layer MOK replay goes through a Transformer Engine graph that
+contains the megakernel: the `moe` scope, or whole-layer capture, whose graph also contains the
+rest of the layer. The layer refreshes MOK's weight views eagerly before each replay. The `moe`
+scope was validated only without pipeline parallelism, where each microbatch's backward runs before
+the next microbatch replays the layer's graph, so both require `pipeline_model_parallel_size=1`.
+Pipeline schedules keep several microbatches in flight, and per-layer MOK replay has not been
+validated there. Transformer Engine's capture warm-up runs the layer on static inputs whose
+all-ones hidden states route every token to the same experts. The layer's static `padding_mask`
+input marks every token as padding, so the warm-up routes none, and each replay copies the batch's
+mask into it. The layer reserves that input only if a `padding_mask` reached it during the eager
+warm-up steps (`cuda_graph_warmup_steps` > 0). Otherwise the capture raises an error before the
+warm-up, unless `moe_router_force_load_balancing` (benchmark-only random routing) is set, so a run
+whose batches carry no `padding_mask` must keep the MoE layer out of the graph, for example with
+`cuda_graph_modules=[attn]`. Graphs that end between the router and MOK are not supported: capture
+the whole MoE layer, or leave it out of the graph.
 
 The current backend requires grouped experts and fused gradient accumulation. It does not support
 linear biases, applying router probabilities to expert inputs, MCore EP 1F1B overlap or delayed
 wgrad, native shared-expert overlap, fused shared-expert-only
 recompute, GTP weight rematerialization, shortcut MoE, inference-optimized layers,
-partial MoE CUDA Graph replay, MCore expert-input
+the `moe_router` and `moe_preprocess` CUDA Graph scopes, MCore expert-input
 capacity padding, FC1 GLU-interleaved weights, or checkpoint conversion between physical weight
 layouts.
 
