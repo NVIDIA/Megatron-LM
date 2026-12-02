@@ -346,8 +346,9 @@ def test_small_units_keep_replicated_weights(process_group_collection):
     """Dense units below megatron_fsdp_min_sharded_unit_size are not all-gathered.
 
     The root owns only a 16x16 Linear (272 elements); the TransformerLayer unit is larger. With
-    the threshold between them, the root's compute weights are replicated (ZeRO-2) while its
-    gradients and optimizer state stay sharded, and the layer stays ZeRO-3.
+    the threshold between them, the root's compute weights are replicated and its gradients
+    accumulate locally until the step's last microbatch (ZeRO-1, only the optimizer state stays
+    sharded), and the layer stays ZeRO-3.
     """
     config = TransformerConfig(
         num_layers=1,
@@ -381,7 +382,7 @@ def test_small_units_keep_replicated_weights(process_group_collection):
     assert sum(p.unsharded.numel() for g in layer_groups for p in g.fsdp_parameters) >= 1000
     for group in root_groups:
         assert all(placement.is_replicate() for placement in group.model_weight.placements)
-        assert not any(placement.is_replicate() for placement in group.main_grad.placements)
+        assert all(placement.is_partial() for placement in group.main_grad.placements)
     if dist.get_world_size() > 1:
         for group in layer_groups:
             assert not any(placement.is_replicate() for placement in group.model_weight.placements)
