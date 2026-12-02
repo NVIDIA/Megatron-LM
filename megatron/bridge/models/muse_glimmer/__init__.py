@@ -21,7 +21,7 @@ import logging
 
 import transformers
 
-from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerModel
+from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model import MuseGlimmerModel
 from megatron.bridge.models.muse_glimmer.muse_glimmer_bridge import MuseGlimmerBridge
 from megatron.bridge.models.muse_glimmer.muse_glimmer_builder import MuseGlimmerModelBuilder
 from megatron.bridge.models.muse_glimmer.muse_glimmer_config import (

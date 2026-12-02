@@ -27,7 +27,9 @@ from torch import Tensor, nn
 
 from megatron.bridge.models.gemma.modules import extend_instance
 from megatron.bridge.models.logit_dtype import logit_dtype_kwarg
-from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerOutputLayerMixin
+from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model import (
+    MuseGlimmerOutputLayerMixin,
+)
 from megatron.bridge.models.muse_spark_open.modeling_muse_spark_open.blocks import (
     get_muse_spark_hybrid_stack_spec,
 )

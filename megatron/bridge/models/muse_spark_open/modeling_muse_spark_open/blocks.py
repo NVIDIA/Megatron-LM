@@ -25,7 +25,7 @@ from typing import Any, Callable
 import torch
 from torch import Tensor, nn
 
-from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import MuseSelfAttention
+from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model import MuseSelfAttention
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelGroupedLinear,
     TEColumnParallelLinear,

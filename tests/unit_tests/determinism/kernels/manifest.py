@@ -374,7 +374,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="muse_glimmer_vision_position_table",
-        sources=("megatron/bridge/models/muse_glimmer/modeling_muse_glimmer.py",),
+        sources=("megatron/bridge/models/muse_glimmer/modeling_muse_glimmer/model.py",),
         tests=(K + "test_muse_glimmer_vision.py",),
         kind="torch-op",
         notes="The vision patch embedder reads its learned position table (an nn.Embedding module "

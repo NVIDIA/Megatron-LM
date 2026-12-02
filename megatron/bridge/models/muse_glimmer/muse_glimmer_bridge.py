@@ -39,7 +39,7 @@ from megatron.bridge.models.conversion.param_mapping import (
     split_qkv_weights,
 )
 from megatron.bridge.models.conversion.utils import remove_non_pickleables
-from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerModel
+from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model import MuseGlimmerModel
 from megatron.bridge.models.muse_glimmer.muse_glimmer_config import (
     MuseGlimmerModelConfig,
     MuseGlimmerTransformerConfig,

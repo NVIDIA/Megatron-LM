@@ -19,7 +19,7 @@
 
 from __future__ import annotations
 
-from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer import (
+from megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.model import (
     MuseGlimmerModel,
     get_muse_glimmer_hybrid_stack_spec,
 )
