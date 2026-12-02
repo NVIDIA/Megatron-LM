@@ -29,6 +29,10 @@ from typing import ClassVar
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
 from megatron.bridge.models.transformer_config import TransformerConfig
 
+# The context-parallel communication types under which Transformer Engine runs sliding-window
+# attention. It rejects the others, including ``p2p`` (Megatron Core's default) and ``a2a+p2p``.
+SLIDING_WINDOW_CP_COMM_TYPES = ("all_gather", "a2a")
+
 
 @dataclass
 class ExaoneMoeTransformerConfig(TransformerConfig):
@@ -41,11 +45,60 @@ class ExaoneMoeTransformerConfig(TransformerConfig):
     swiglu_limits: list[float] | None = None
 
 
+def _sliding_window_layer_numbers(config: ExaoneMoeTransformerConfig) -> list[int]:
+    """One-based attention layer numbers of the sliding-window decoder and MTP layers.
+
+    MTP layers number their attention from one, independently of the decoder.
+    """
+    decoder = [index + 1 for index, window in enumerate(config.sliding_windows or []) if window]
+    mtp = [index + 1 for index, window in enumerate(config.mtp_sliding_windows or []) if window]
+    return decoder + mtp
+
+
 @dataclass(kw_only=True)
 class ExaoneMoeModelConfig(BridgeGPTModelConfig):
     """Builder config for K-EXAONE MoE models (236B-A23B, 2.0 750B-A37B)."""
 
     transformer_config_class: ClassVar[type[TransformerConfig]] = ExaoneMoeTransformerConfig
 
+    def finalize(self) -> None:
+        """Check context parallelism against the sliding-window layers, then finalize.
 
-__all__ = ["ExaoneMoeModelConfig", "ExaoneMoeTransformerConfig"]
+        Transformer Engine runs sliding-window attention under context parallelism only with the
+        ``all_gather`` and ``a2a`` communication types. With any other, including ``p2p`` (Megatron
+        Core's default), a sliding-window layer's first forward raises.
+
+        Raises:
+            ValueError: If a sliding-window layer would run with dynamic context parallelism, or
+                with context parallelism over another communication type.
+        """
+        transformer = self.transformer
+        sliding_layer_numbers = _sliding_window_layer_numbers(transformer)
+        if sliding_layer_numbers and transformer.dynamic_context_parallel:
+            raise ValueError(
+                "K-EXAONE's sliding-window layers do not support dynamic context parallelism."
+            )
+        if sliding_layer_numbers and transformer.context_parallel_size > 1:
+            cp_comm_type = transformer.cp_comm_type
+            if isinstance(cp_comm_type, list):
+                # Megatron Core reads a layer's entry by its attention layer number; it checks the
+                # list's length itself.
+                comm_types = {
+                    cp_comm_type[number - 1]
+                    for number in sliding_layer_numbers
+                    if number <= len(cp_comm_type)
+                }
+            else:
+                comm_types = {cp_comm_type}
+            unsupported = comm_types - set(SLIDING_WINDOW_CP_COMM_TYPES)
+            if unsupported:
+                found = sorted("None (p2p)" if comm is None else comm for comm in unsupported)
+                raise ValueError(
+                    "Context parallelism keeps K-EXAONE's sliding windows only with cp_comm_type "
+                    f"{' or '.join(SLIDING_WINDOW_CP_COMM_TYPES)} on every sliding-window layer, "
+                    f"found {found}."
+                )
+        super().finalize()
+
+
+__all__ = ["SLIDING_WINDOW_CP_COMM_TYPES", "ExaoneMoeModelConfig", "ExaoneMoeTransformerConfig"]

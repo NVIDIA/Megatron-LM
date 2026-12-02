@@ -23,6 +23,12 @@ Transformers' logits therefore differ from Megatron's even though the weights co
 with that floor removed, the next-token predictions match.
 Super VL can also import/export its text-only projection with `--text-only`;
 Qwen VL does not support that projection.
+K-EXAONE runs context parallelism with `cp_comm_type` `all_gather` or `a2a`: Transformer Engine
+rejects its sliding-window attention under the default `p2p`. K-EXAONE 2.0 sets its attention
+windows and SwiGLU clamps per layer. Transformers 5.23 applies one window (its default, 4096) to
+every sliding layer and no clamp, so its K-EXAONE 2.0 outputs differ from Megatron's; the
+Transformers build named on LG's K-EXAONE 2.0 model card applies the per-layer values, as Megatron
+does.
 
 Nemotron text and Super VL implementations live together under
 `megatron.bridge.models.nemotron_3`. The text conversion class is `Nemotron3Bridge`;

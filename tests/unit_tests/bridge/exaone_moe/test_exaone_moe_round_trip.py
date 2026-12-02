@@ -16,16 +16,18 @@
 
 import json
 import types
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 
 import pytest
 import torch
 import torch.nn.functional as F
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 from transformers import ExaoneMoeForCausalLM
 
 from megatron.bridge.models import AutoBridge
 from megatron.bridge.models.exaone.exaone_moe.exaone_moe_bridge import ExaoneMoeBridge
+from megatron.bridge.models.exaone.exaone_moe.exaone_moe_config import SLIDING_WINDOW_CP_COMM_TYPES
+from megatron.core import parallel_state
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
@@ -38,9 +40,10 @@ def _toy_config(style: str, dtype: str) -> dict:
     """A four-layer toy with the released checkpoints' config fields and one MTP layer.
 
     ``k_exaone`` follows K-EXAONE-236B-A23B: LLLG attention with one window, a leading dense layer
-    and a full-attention MTP layer. ``k_exaone_2`` follows K-EXAONE-2.0-750B-A37B: per-layer
-    windows, two leading dense layers, SwiGLU clamps, and one sliding-window MTP layer repeated
-    over two speculative steps.
+    and a full-attention MTP layer; it declares the upstream architecture spelling
+    ``ExaoneMoEForCausalLM``, which the bridge also registers. ``k_exaone_2`` follows
+    K-EXAONE-2.0-750B-A37B: per-layer windows, two leading dense layers, SwiGLU clamps, and one
+    sliding-window MTP layer repeated over two speculative steps.
     """
     config = {
         "architectures": ["ExaoneMoeForCausalLM"],
@@ -73,6 +76,7 @@ def _toy_config(style: str, dtype: str) -> dict:
     }
     if style == "k_exaone":
         config.update(
+            architectures=["ExaoneMoEForCausalLM"],
             first_k_dense_replace=1,
             is_moe_layer=[False, True, True, True],
             mlp_layer_types=["dense", "sparse", "sparse", "sparse"],
@@ -402,3 +406,86 @@ class TestExaoneMoeForwardMatchesTransformers:
         # The toy is sensitive to both per-layer features.
         assert not torch.allclose(unclamped, expected, rtol=1e-2, atol=1e-2)
         assert not torch.allclose(single_window, expected, rtol=1e-2, atol=1e-2)
+
+
+def _zigzag_positions(seq_len: int, context_parallel_size: int, rank: int) -> torch.Tensor:
+    """Positions a context-parallel rank holds in Megatron Core's zigzag split."""
+    chunk = seq_len // (2 * context_parallel_size)
+    first = torch.arange(rank * chunk, (rank + 1) * chunk)
+    second_start = (2 * context_parallel_size - 1 - rank) * chunk
+    return torch.cat([first, torch.arange(second_start, second_start + chunk)])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
+class TestExaoneMoeContextParallelForward:
+    """Context parallelism keeps the per-layer sliding windows: CP2 logits match CP1's.
+
+    The 256-token input spans windows of 96 and 24 tokens and each rank's zigzag chunks. Removing
+    the windows changes these logits by about 50% (relative L2), so a context-parallel path that
+    dropped them would fail.
+    """
+
+    SEQ_LEN = 256
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    def _logits(self, hf_path, input_ids, context_parallel_size, cp_comm_type=None):
+        Utils.initialize_model_parallel(1, 1, context_parallel_size=context_parallel_size)
+        model_parallel_cuda_manual_seed(123)
+        bridge = AutoBridge.from_hf_pretrained(hf_path, torch_dtype=torch.bfloat16)
+        model_config = bridge.get_model_config()
+        model_config.context_parallel_size = context_parallel_size
+        model_config.cp_comm_type = cp_comm_type
+        model = bridge.get_model(model_config, wrap_with_ddp=False)[0].eval()
+        rank = parallel_state.get_context_parallel_rank()
+        positions = _zigzag_positions(self.SEQ_LEN, context_parallel_size, rank)
+        with torch.no_grad():
+            local = model(
+                input_ids=input_ids[:, positions],
+                position_ids=positions[None].cuda(),
+                attention_mask=None,
+            ).float()
+        pieces = [torch.empty_like(local) for _ in range(context_parallel_size)]
+        torch.distributed.all_gather(
+            pieces, local.contiguous(), group=parallel_state.get_context_parallel_group()
+        )
+        logits = torch.empty(1, self.SEQ_LEN, local.shape[-1], device=local.device)
+        for peer, piece in enumerate(pieces):
+            logits[:, _zigzag_positions(self.SEQ_LEN, context_parallel_size, peer)] = piece
+        return logits
+
+    @pytest.mark.parametrize("cp_comm_type", SLIDING_WINDOW_CP_COMM_TYPES)
+    def test_context_parallel_logits_match(self, tmp_path_dist_ckpt, cp_comm_type):
+        if Utils.world_size % 2:
+            pytest.skip("Needs a multiple of 2 ranks.")
+        config = _toy_config("k_exaone_2", "bfloat16")
+        config.update(
+            head_dim=128,
+            sliding_windows=[0, 96, 24, 0],
+            num_nextn_predict_layers=0,
+            mtp_layer_types=[],
+            mtp_sliding_windows=[],
+            mtp_num_speculative_steps=0,
+        )
+        state = {
+            name: tensor
+            for name, tensor in _toy_state_dict(config, torch.bfloat16).items()
+            if not name.startswith("mtp.")
+        }
+        input_ids = torch.randint(
+            0, config["vocab_size"], (1, self.SEQ_LEN), generator=torch.Generator().manual_seed(11)
+        ).cuda()
+        name = f"exaone_moe_context_parallel_{cp_comm_type}"
+        with TempNamedDir(tmp_path_dist_ckpt / name) as hf_path:
+            _write_checkpoint(hf_path, config, state)
+            reference = self._logits(hf_path, input_ids, context_parallel_size=1)
+            actual = self._logits(
+                hf_path, input_ids, context_parallel_size=2, cp_comm_type=cp_comm_type
+            )
+            torch.distributed.barrier()
+
+        relative_error = ((actual - reference).norm() / reference.norm()).item()
+        agreement = (actual.argmax(-1) == reference.argmax(-1)).float().mean().item()
+        assert relative_error < 0.02, relative_error
+        assert agreement >= 0.98, agreement

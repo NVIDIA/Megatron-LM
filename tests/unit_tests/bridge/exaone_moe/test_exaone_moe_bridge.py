@@ -31,6 +31,7 @@ from megatron.bridge.models import AutoBridge
 from megatron.bridge.models.conversion.model_bridge import get_model_bridge
 from megatron.bridge.models.exaone.exaone_moe.exaone_moe_bridge import ExaoneMoeBridge
 from megatron.bridge.models.exaone.exaone_moe.exaone_moe_config import (
+    SLIDING_WINDOW_CP_COMM_TYPES,
     ExaoneMoeModelConfig,
     ExaoneMoeTransformerConfig,
 )
@@ -916,3 +917,67 @@ class TestExaoneMoeReleaseConfigs:
             assert exported[name] == sliced[name], name
         assert exported["first_k_dense_replace"] == 1
         assert exported["sliding_window"] == 128
+
+
+def _overridden(model_config: ExaoneMoeModelConfig, **overrides) -> ExaoneMoeModelConfig:
+    for name, value in overrides.items():
+        if not hasattr(model_config, name):
+            raise ValueError(f"{type(model_config).__name__} has no field {name!r}")
+        setattr(model_config, name, value)
+    return model_config
+
+
+class TestExaoneMoeContextParallel:
+    """finalize() admits context parallelism only where Transformer Engine keeps sliding windows."""
+
+    @staticmethod
+    def _k_exaone_2_0(**overrides) -> ExaoneMoeModelConfig:
+        # Layers: full, sliding 4096, sliding 128, full; the MTP layer slides (window 128).
+        model_config = ExaoneMoeBridge().hf_config_to_model_config(_make_k_exaone_2_0_config())
+        return _overridden(model_config, **overrides)
+
+    @pytest.mark.parametrize("cp_comm_type", [None, "p2p", "a2a+p2p"])
+    def test_rejects_point_to_point_context_parallelism(self, cp_comm_type):
+        model_config = self._k_exaone_2_0(context_parallel_size=2, cp_comm_type=cp_comm_type)
+
+        with pytest.raises(ValueError, match="cp_comm_type all_gather or a2a"):
+            model_config.finalize()
+
+    @pytest.mark.parametrize("cp_comm_type", SLIDING_WINDOW_CP_COMM_TYPES)
+    def test_accepts_comm_types_that_keep_sliding_windows(self, cp_comm_type):
+        model_config = self._k_exaone_2_0(context_parallel_size=2, cp_comm_type=cp_comm_type)
+
+        model_config.finalize()
+
+        assert model_config.context_parallel_size == 2
+
+    def test_checks_each_sliding_layers_comm_type(self):
+        # Full-attention layers may use p2p. The MTP layer's attention is layer number one, so it
+        # takes the first entry.
+        self._k_exaone_2_0(
+            context_parallel_size=2, cp_comm_type=["a2a", "all_gather", "a2a", "p2p"]
+        ).finalize()
+        for cp_comm_type in (
+            ["p2p", "all_gather", "a2a", "p2p"],
+            ["a2a", "p2p", "a2a", "p2p"],
+            ["a2a", "all_gather", "a2a+p2p", "p2p"],
+        ):
+            model_config = self._k_exaone_2_0(context_parallel_size=2, cp_comm_type=cp_comm_type)
+            with pytest.raises(ValueError, match="cp_comm_type all_gather or a2a"):
+                model_config.finalize()
+
+    def test_rejects_dynamic_context_parallelism(self):
+        model_config = self._k_exaone_2_0(dynamic_context_parallel=True)
+
+        with pytest.raises(ValueError, match="dynamic context parallelism"):
+            model_config.finalize()
+
+    def test_model_without_sliding_windows_keeps_point_to_point(self):
+        model_config = ExaoneMoeBridge().hf_config_to_model_config(
+            _make_config(layer_types=["full_attention"] * 4, sliding_window=1024)
+        )
+        _overridden(model_config, context_parallel_size=2, cp_comm_type="p2p")
+
+        model_config.finalize()
+
+        assert model_config.cp_comm_type == "p2p"
