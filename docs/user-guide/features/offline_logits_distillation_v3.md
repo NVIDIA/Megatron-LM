@@ -320,8 +320,8 @@ The prefix tells the two modes apart, and a missing or corrupt part names the DP
     └── index.json                    # this flush ran with teacher DP 1
 ```
 
-Each replay index records its own `writers` and `writer_mbs`, so teacher DP and
-microbatch size may change between dump jobs; the global batch size may not.
+Each replay index lists one part per writer and records its own `writer_mbs`, so
+teacher DP and microbatch size may change between dump jobs; the global batch size may not.
 
 A corpus root contains independent chunks per source. The source directory name comes
 from `--logits-save-corpus-source`, and the student blend configuration refers to that name:

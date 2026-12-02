@@ -435,14 +435,18 @@ def test_tail_is_the_full_precision_mass_outside_retained_entries():
     assert torch.allclose(codec.tail_logprob(confident[:, :6]), exact, atol=1e-4)
 
 
-@pytest.mark.parametrize("case", ["mass", "nan", "dtype", "shape"])
+@pytest.mark.parametrize("case", ["mass", "nan_value", "nan", "dtype", "shape"])
 def test_malformed_tail_rejected(case):
     values = torch.tensor([[0.6, 0.3]]).log()
     indices = torch.tensor([[0, 1]])
     tail = torch.tensor([0.1]).log()
+    stored = values.clone()
     codec.check_targets(values, indices, tail, vocab_size=4)
+    assert torch.equal(values, stored)  # The check must not modify float32 values.
     if case == "mass":
         tail = torch.tensor([0.5]).log()
+    elif case == "nan_value":
+        values[0, 1] = float("nan")
     elif case == "nan":
         tail = torch.tensor([float("nan")])
     elif case == "dtype":
@@ -545,6 +549,11 @@ def test_malformed_targets_rejected(case):
     if case == "bounds":  # ID 65538 is not a token of a 65537-entry tokenizer.
         with pytest.raises(ValueError, match="not a token"):
             codec.check_targets(values, indices, tail, vocab_size=65537)
+        # An unselected (sentinel) entry may carry any index.
+        values = torch.tensor([[0.0, codec.LOGPROB_SENTINEL]])
+        codec.check_targets(
+            values, indices, torch.full((1,), codec.LOGPROB_SENTINEL), vocab_size=65537
+        )
     elif case == "shape":
         with pytest.raises(ValueError, match="Malformed"):
             codec.check_targets(values[:, :1], indices, tail, vocab_size=None)

@@ -216,7 +216,14 @@ def check_targets(
     """
     if values.ndim != 2 or values.shape != indices.shape or not values.is_floating_point():
         raise ValueError("Malformed offline KD target values")
-    if vocab_size is not None and ((indices >= vocab_size) & (values != LOGPROB_SENTINEL)).any():
+    # Only sentinel entries may carry an out-of-vocabulary index; the cheap maximum
+    # rules that out for almost every block.
+    if (
+        vocab_size is not None
+        and indices.numel()
+        and indices.max() >= vocab_size
+        and ((indices >= vocab_size) & (values != LOGPROB_SENTINEL)).any()
+    ):
         raise ValueError(
             f"Offline KD target index is not a token of the {vocab_size}-entry tokenizer; "
             "targets must exclude vocabulary padding"
@@ -224,8 +231,13 @@ def check_targets(
     if tail.dtype != torch.float32 or tail.shape != values.shape[:1] or tail.isnan().any():
         raise ValueError("Malformed offline KD tail log probabilities")
     tail = tail.clamp(min=LOGPROB_SENTINEL, max=0.0)
-    retained = values.float().masked_fill(values == LOGPROB_SENTINEL, -torch.inf).exp().sum(-1)
-    if values.numel() and ((retained + tail.exp() - 1).abs() > MASS_TOLERANCE).any():
+    # exp(LOGPROB_SENTINEL) is exactly 0 in float32, so sentinels drop out of the sum.
+    # The copy keeps float32 values intact for the exp done in place.
+    error = values.to(torch.float32, copy=True).exp_().sum(-1)
+    error += tail.exp()
+    error -= 1
+    # Written so that a NaN value also fails.
+    if values.numel() and not (error.abs_() <= MASS_TOLERANCE).all():
         raise ValueError(
             "Offline KD retained and tail probabilities do not sum to 1; targets must be "
             "full-vocabulary log probabilities with the tail of the retained entries"
