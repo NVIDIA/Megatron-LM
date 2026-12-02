@@ -2,21 +2,19 @@
 
 """Shared fixtures and helpers for all GTP unit tests."""
 
+import dataclasses
+
 import pytest
 import torch
 import transformer_engine.pytorch as te
 from transformer_engine.pytorch import is_mxfp8_available, is_nvfp4_available
 from transformer_engine.pytorch.quantization import FP8GlobalStateManager
 
-from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
-    _GTP_PARAMS,
-    GTPShardedParam,
-    reset_gtp_state,
-)
+import megatron.core.tensor_parallel.generalized_tensor_parallelism as gtp
 from tests.unit_tests.test_utilities import Utils
 
 # ---------------------------------------------------------------------------
-# Fixtures (import into each test module so pytest discovers them)
+# Fixtures (conftest.py applies them to every GTP test module)
 # ---------------------------------------------------------------------------
 
 
@@ -43,11 +41,43 @@ def reset_gtp_globals():
     params (``prev_w`` / ``_recompute_prev`` / ``_ag_ticket_*``, set once in
     ``_init_gtp_runtime_attrs``), so a test that reuses modules across cases would inherit
     stale links. Every GTP test builds fresh modules for this reason.
+
+    Beyond the production reset, this drops the buffers and side streams later tests would
+    otherwise reuse, every GTP param ever built, the CUDA-graph scope and GTP_CONFIG.
     """
+    config = dataclasses.replace(gtp.GTP_CONFIG)
     yield
-    reset_gtp_state()
+    gtp.reset_gtp_state()
     # Not part of the production reset: every GTP param ever built stays in it (and allocated).
-    _GTP_PARAMS.clear()
+    gtp._GTP_PARAMS.clear()
+    gtp.get_global_GTP_cache().clear()
+    gtp._wgrad_buf_pool.clear()
+    gtp._inflight_comm_params.clear()
+    # Keyed by id(group): a later group reusing a destroyed group's id would inherit its streams.
+    gtp._AG_STREAMS.clear()
+    gtp._RS_STREAMS.clear()
+    gtp.set_cuda_graph_modules(None)
+    for field in dataclasses.fields(config):
+        setattr(gtp.GTP_CONFIG, field.name, getattr(config, field.name))
+
+
+_GROUP_CACHE = {}
+
+
+def cached_group(ranks):
+    """Process group over ``ranks``, created once per process.
+
+    ``dist.new_group`` is a world collective whose NCCL communicator lives until the process
+    exits, and the GTP bucket runs every module in one process: a group per test exhausts NCCL
+    on large-memory systems. The whole world returns ``group.WORLD``. Every rank must call this
+    for every rank set, in the same order, as for ``dist.new_group``.
+    """
+    ranks = tuple(ranks)
+    if ranks == tuple(range(torch.distributed.get_world_size())):
+        return torch.distributed.group.WORLD
+    if ranks not in _GROUP_CACHE:
+        _GROUP_CACHE[ranks] = torch.distributed.new_group(list(ranks))
+    return _GROUP_CACHE[ranks]
 
 
 # ---------------------------------------------------------------------------
@@ -141,13 +171,13 @@ def _restore_gtp_shards_and_init_main_grad(module, saved_weights, gtp_rank, dtyp
     """
     for name, p in module.named_parameters():
         full = saved_weights[name]
-        if isinstance(p, GTPShardedParam):
+        if isinstance(p, gtp.GTPShardedParam):
             shard_size = p.shape[0]
             p.data.copy_(full[gtp_rank * shard_size : (gtp_rank + 1) * shard_size])
         else:
             p.data.copy_(full)
     for p in module.parameters():
-        if isinstance(p, GTPShardedParam):
+        if isinstance(p, gtp.GTPShardedParam):
             p.main_grad = torch.zeros(p.shape, dtype=dtype, device='cuda')
 
 
