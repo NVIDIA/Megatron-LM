@@ -3188,6 +3188,19 @@ def calculate_grpo_loss(
         truncated_from_above [batch, seq] or [1, bin_size] (whether we clamped the ratios or not),
         truncated_from_below [batch, seq] or [1, bin_size] (whether we clamped the ratios or not).
     """
+    # Low-precision ratios can round onto a clipping boundary and reactivate a clipped
+    # gradient. FP16 exponentials can also overflow before clipping is applied.
+    current_logprobs = current_logprobs.to(
+        torch.promote_types(current_logprobs.dtype, torch.float32)
+    )
+    old_logprobs = old_logprobs.to(torch.promote_types(old_logprobs.dtype, torch.float32))
+    ref_logprobs = ref_logprobs.to(torch.promote_types(ref_logprobs.dtype, torch.float32))
+    advantages = advantages.to(torch.promote_types(advantages.dtype, torch.float32))
+    if inference_logprobs is not None:
+        inference_logprobs = inference_logprobs.to(
+            torch.promote_types(inference_logprobs.dtype, torch.float32)
+        )
+
     # Ensure shapes match before computation
     if current_logprobs.shape != old_logprobs.shape:
         log_single_rank(
