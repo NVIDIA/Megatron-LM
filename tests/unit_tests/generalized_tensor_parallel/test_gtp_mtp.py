@@ -735,7 +735,13 @@ def _worker_ddp_grad_ready_counts(rank, world_size, port, repeated_layer=False, 
 
 
 def _worker_fused_wgrad_returns_none(rank, world_size, port, repeated_layer=False):
-    """A shared embedding and GTP LM head write main_grad without dummy .grad."""
+    """Shared GTP weights expose only main_grad and match an independent non-GTP reference.
+
+    All ranks use the same batch, so GTP's mean reduce-scatter needs no additional scaling.
+    The non-GTP path accumulates BF16 .grad, while GTP widens GEMM outputs into FP32 main_grad;
+    compare within the same 2e-2 relative-max-error bound as test_gtp_grad_correctness, rather
+    than claiming bitwise equality across these different accumulation paths.
+    """
     from megatron.core import parallel_state as ps
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
         GTP_CONFIG,
@@ -744,36 +750,101 @@ def _worker_fused_wgrad_returns_none(rank, world_size, port, repeated_layer=Fals
     from megatron.core.tensor_parallel.gtp_api import classify_gtp_remat_chains
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 
-    reset_gtp_state()
-    ps.destroy_model_parallel()
-    ps.initialize_model_parallel(
-        tensor_model_parallel_size=1, pipeline_model_parallel_size=1, gtp_remat_size=world_size
-    )
-    model_parallel_cuda_manual_seed(42)
-    torch.manual_seed(42)
     saved_pad = GTP_CONFIG.pad_for_alignment
+    saved_per_token_loss = GTP_CONFIG.calculate_per_token_loss
+    initial_weights = None
+    grads = {}
     try:
         GTP_CONFIG.pad_for_alignment = 0
-        model = _build_mtp_gpt_model(repeated_layer, moe=False)
-        classify_gtp_remat_chains([model])
-        for parameter in model.parameters():
-            parameter.main_grad = torch.zeros(parameter.shape, dtype=torch.float32, device='cuda')
-        shared = [
-            (name, parameter)
-            for name, parameter in model.named_parameters()
-            if getattr(parameter, 'zero_out_wgrad', False)
-        ]
-        assert shared, 'MTP should tag the shared embedding weight'
-        _forward_backward(model)
-        grads = _gathered_main_grads(model)
-        for name, parameter in shared:
-            assert parameter.grad is None, f'{name}: fused wgrad materialized .grad'
-            if hasattr(parameter, 'grad_added_to_main_grad'):
-                assert parameter.grad_added_to_main_grad
-            assert torch.isfinite(grads[name]).all()
-            assert torch.count_nonzero(grads[name]) > 0
+        GTP_CONFIG.calculate_per_token_loss = False
+        for gtp_remat_size in (1, world_size):
+            reset_gtp_state()
+            ps.destroy_model_parallel()
+            ps.initialize_model_parallel(
+                tensor_model_parallel_size=1,
+                pipeline_model_parallel_size=1,
+                gtp_remat_size=gtp_remat_size,
+            )
+            model_parallel_cuda_manual_seed(42)
+            torch.manual_seed(42)
+            model = _build_mtp_gpt_model(repeated_layer, moe=False)
+            if gtp_remat_size == 1:
+                assert not any(
+                    isinstance(parameter, GTPShardedParam) for parameter in model.parameters()
+                )
+                for parameter in model.parameters():
+                    dist.broadcast(parameter.data, src=0)
+                initial_weights = {
+                    name: parameter.detach().clone() for name, parameter in model.named_parameters()
+                }
+            else:
+                assert set(initial_weights) == dict(model.named_parameters()).keys()
+                gtp_rank = ps.get_gtp_weight_remat_group().rank()
+                for name, parameter in model.named_parameters():
+                    full_weight = initial_weights[name]
+                    if isinstance(parameter, GTPShardedParam):
+                        shard_size = parameter.shape[0]
+                        full_weight = full_weight[
+                            gtp_rank * shard_size : (gtp_rank + 1) * shard_size
+                        ]
+                    assert parameter.shape == full_weight.shape, name
+                    parameter.data.copy_(full_weight)
+                    assert torch.equal(parameter.detach(), full_weight), name
+                classify_gtp_remat_chains([model])
+
+            shared = [
+                (name, parameter)
+                for name, parameter in model.named_parameters()
+                if getattr(parameter, "zero_out_wgrad", False)
+            ]
+            assert shared, "MTP should tag the shared embedding weight"
+            _forward_backward(model)
+            if gtp_remat_size > 1:
+                for name, parameter in shared:
+                    assert isinstance(parameter, GTPShardedParam), name
+                    assert parameter.grad is None, f"{name}: fused wgrad materialized .grad"
+                    if hasattr(parameter, "grad_added_to_main_grad"):
+                        assert parameter.grad_added_to_main_grad
+
+            for parameter in model.parameters():
+                if parameter.grad is not None and (
+                    not getattr(parameter, "grad_added_to_main_grad", False)
+                    or getattr(parameter, "zero_out_wgrad", False)
+                ):
+                    parameter.main_grad.add_(parameter.grad.to(parameter.main_grad.dtype))
+            grads[gtp_remat_size] = _gathered_main_grads(model)
+            for name, _ in shared:
+                assert torch.isfinite(grads[gtp_remat_size][name]).all()
+                assert torch.count_nonzero(grads[gtp_remat_size][name]) > 0
+            del model
     finally:
+        reset_gtp_state()
+        ps.destroy_model_parallel()
         GTP_CONFIG.pad_for_alignment = saved_pad
+        GTP_CONFIG.calculate_per_token_loss = saved_per_token_loss
+
+    if rank != 0:
+        return
+    reference_grads, gtp_grads = grads[1], grads[world_size]
+    assert reference_grads.keys() == gtp_grads.keys(), "param sets differ between phases"
+    for name, reference_grad in reference_grads.items():
+        gtp_grad = gtp_grads[name]
+        assert reference_grad.shape == gtp_grad.shape, name
+        assert torch.isfinite(reference_grad).all(), name
+        assert torch.isfinite(gtp_grad).all(), name
+        relative_error = (gtp_grad - reference_grad).abs().max().item() / (
+            reference_grad.abs().max().item() + 1e-8
+        )
+        norm_ratio = (gtp_grad.norm() / (reference_grad.norm() + 1e-12)).item()
+        print(
+            f"[mtp-non-gtp] {name:55s} rel_max_err={relative_error:.3e} "
+            f"norm_ratio(gtp/reference)={norm_ratio:.4f}",
+            flush=True,
+        )
+        assert relative_error < 2e-2, (
+            f"{name}: GTP main_grad differs from the non-GTP reference "
+            f"(relative max error {relative_error:.3e}, norm ratio {norm_ratio:.4f})"
+        )
 
 
 class TestGTPMTP:
@@ -873,7 +944,7 @@ class TestGTPMTP:
 
     @pytest.mark.parametrize("repeated_layer", [False, True])
     def test_mtp_fused_wgrad_returns_none(self, repeated_layer):
-        """Shared MTP weights expose only the accumulated main_grad."""
+        """Shared MTP weights expose only main_grad, matching an independent non-GTP run."""
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires 4 CUDA devices")
         _run_distributed(_worker_fused_wgrad_returns_none, 4, repeated_layer)
