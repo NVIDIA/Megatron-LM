@@ -31,6 +31,7 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
+from .dbuffer import DBuffer
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
@@ -504,18 +505,23 @@ class FsdpModule:
         self.context.inner_reduction_stream.wait_stream(self.context.current_stream())
 
     def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> None:
-        """Pack on compute and enqueue reduction on the inner reduction stream.
+        partial_grad = self._prepare_rs_input(group)
+        self._submit_rs_input(group, partial_grad)
 
-        Allocate the packing buffer on the inner stream. On return, that stream
-        contains the queued reduction and accumulation into main_grad.
-        """
+    def _prepare_rs_input(self, group: FsdpParameterGroup) -> DBuffer:
+        """Allocate on the inner reduction stream and pack gradients on compute."""
         current_stream = self.context.current_stream()
         inner_reduction_stream = self.context.inner_reduction_stream
         with torch.cuda.stream(inner_reduction_stream):
             partial_grad = group.allocate_partial_grad_buffer()
         current_stream.wait_stream(inner_reduction_stream)
         group.copy_gradients_to_partial_buffer(partial_grad)
-        inner_reduction_stream.wait_stream(current_stream)
+        return partial_grad
+
+    def _submit_rs_input(self, group: FsdpParameterGroup, partial_grad: DBuffer) -> None:
+        """Submit reduction after the compute write, leaving input reuse ordered on RS."""
+        inner_reduction_stream = self.context.inner_reduction_stream
+        inner_reduction_stream.wait_stream(self.context.current_stream())
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients(partial_grad)
 
