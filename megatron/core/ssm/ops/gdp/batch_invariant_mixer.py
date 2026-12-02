@@ -34,14 +34,14 @@ def validate_config(mixer) -> None:
     config = mixer.config
     # gdp_backend does not apply: the canonical path runs its own kernels.
     if config.fp8 or config.fp4:
-        raise ValueError('Canonical GDP requires BF16 in both modes')
+        raise ValueError("Canonical GDP requires BF16 in both modes")
     if mixer.pg_collection.cp.size() != 1:
-        raise NotImplementedError('Canonical GDP currently requires CP=1')
+        raise NotImplementedError("Canonical GDP currently requires CP=1")
     if mixer.d_conv != 4:
-        raise NotImplementedError('Canonical GDP currently supports convolution width four')
+        raise NotImplementedError("Canonical GDP currently supports convolution width four")
     if mixer.recompute_in_proj or mixer.recompute_qkv or mixer.offload_gdp_qkv:
         raise NotImplementedError(
-            'Canonical GDP supports whole-layer checkpointing, not selective GDP offload/recompute'
+            "Canonical GDP supports whole-layer checkpointing, not selective GDP offload/recompute"
         )
 
 
@@ -364,7 +364,7 @@ def chunk_forward(
     plan = None
     if packed_seq_params is not None:
         if hidden_states.shape[1] != 1 or ssm_state is not None:
-            raise ValueError('Packed training requires B=1 and no inference state')
+            raise ValueError("Packed training requires B=1 and no inference state")
         plan = _packed_plan(packed_seq_params, sequence_length)
     z, xs = _prepare(
         mixer,
@@ -398,7 +398,7 @@ def decode(
 ):
     """Continue slot-indexed requests through the same preparation and recurrence."""
     if intermediate_conv_state is not None or intermediate_ssm_state is not None:
-        raise NotImplementedError('Canonical GDP serving does not yet support speculative buffers')
+        raise NotImplementedError("Canonical GDP serving does not yet support speculative buffers")
     runtime_cp = mixer._resolve_runtime_cp(None)
     z, xs = _prepare(
         mixer, projected.transpose(0, 1), conv_state=conv_state, slots=slots, runtime_cp=runtime_cp

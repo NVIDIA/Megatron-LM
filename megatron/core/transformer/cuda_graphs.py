@@ -402,7 +402,7 @@ def alloc_tensor_from_graph_mempool(meta: ArgMetadata):
     return out
 
 
-def _packed_seq_params(args, kwargs):
+def _walk_packed_seq_args(args, kwargs):
     """Yield (position, PackedSeqParams) for packed-sequence arguments of a call."""
     for i, arg in enumerate(args):
         if isinstance(arg, PackedSeqParams):
@@ -1867,7 +1867,7 @@ class _CudaGraphRunner(torch.nn.Module):
             self.apply_cudagraph_record_metadata(args, kwargs, out)
             self.packed_layouts = [
                 (key, params._gdp_packed_plan)
-                for key, params in _packed_seq_params(args, kwargs)
+                for key, params in _walk_packed_seq_args(args, kwargs)
                 if params._gdp_packed_plan is not None
             ]
 
@@ -2004,7 +2004,7 @@ class _CudaGraphRunner(torch.nn.Module):
         if self.fwd_graph is not None and self.packed_layouts:
             # Captured packed GDP graphs index by the recorded offsets. Equal shapes are
             # not enough, so compare values here rather than fail an assert on device.
-            current = dict(_packed_seq_params(args, kwargs))
+            current = dict(_walk_packed_seq_args(args, kwargs))
             for key, plan in self.packed_layouts:
                 if key not in current or not plan.matches(current[key]):
                     add_error(

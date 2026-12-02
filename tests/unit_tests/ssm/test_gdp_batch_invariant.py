@@ -39,7 +39,7 @@ def canonical_mixer(request, monkeypatch):
     monkeypatch.setattr(tuning_policy, "_deterministic_override", True)
     Utils.initialize_model_parallel()
     model_parallel_cuda_manual_seed(123)
-    enable_batch_invariant_mode(backend='te_native')
+    enable_batch_invariant_mode(backend="te_native")
     yield _make_canonical_mixer(*request.param)
     disable_batch_invariant_mode()
     Utils.destroy_model_parallel()
@@ -62,7 +62,7 @@ def _make_canonical_mixer(
         hidden_size=64,
         num_attention_heads=4,
         ffn_hidden_size=128,
-        normalization='RMSNorm',
+        normalization="RMSNorm",
         bf16=True,
         params_dtype=torch.bfloat16,
         mamba_num_heads=num_heads,
@@ -73,7 +73,7 @@ def _make_canonical_mixer(
         gdp_batch_invariant_block_size=block_size,
         is_hybrid_model=True,
         batch_invariant_mode=True,
-        batch_invariant_backend='te_native',
+        batch_invariant_backend="te_native",
         attention_backend=AttnBackend.flash,
         flash_attention_version=4 if torch.cuda.get_device_capability()[0] >= 10 else 3,
         attention_dropout=0.0,
@@ -105,7 +105,7 @@ def _make_canonical_mixer(
 
 def test_training_static_decode(canonical_mixer):
     mixer = canonical_mixer
-    x = torch.randn(23, 2, 64, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(23, 2, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     mixer.train()
     expected = mixer(x)[0]
     expected.float().square().mean().backward()
@@ -134,12 +134,12 @@ def test_one_token_static_prefill(monkeypatch):
     monkeypatch.setattr(tuning_policy, "_deterministic_override", True)
     Utils.initialize_model_parallel()
     model_parallel_cuda_manual_seed(123)
-    enable_batch_invariant_mode(backend='te_native')
+    enable_batch_invariant_mode(backend="te_native")
     try:
         # One head and group, key width 32, value width 16 and one update: the input
         # projection row is 98 elements wide, which is not a multiple of eight.
         mixer = _make_canonical_mixer(1, 16, num_heads=1, num_groups=1)
-        x = torch.randn(2, 1, 64, device='cuda', dtype=torch.bfloat16)
+        x = torch.randn(2, 1, 64, device="cuda", dtype=torch.bfloat16)
         mixer.train()
         first = x[:1].clone().requires_grad_()
         mixer(first)[0].float().sum().backward()
@@ -226,10 +226,10 @@ def test_packed_training_and_serving(canonical_mixer):
     from megatron.core.packed_seq_params import PackedSeqParams
 
     mixer = canonical_mixer
-    x = torch.randn(23, 1, 64, device='cuda', dtype=torch.bfloat16, requires_grad=True)
-    cu = torch.tensor([0, 5, 23], device='cuda', dtype=torch.int32)
+    x = torch.randn(23, 1, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    cu = torch.tensor([0, 5, 23], device="cuda", dtype=torch.int32)
     params = PackedSeqParams(
-        qkv_format='thd',
+        qkv_format="thd",
         cu_seqlens_q=cu,
         cu_seqlens_kv=cu,
         max_seqlen_q=18,
@@ -245,7 +245,7 @@ def test_packed_training_and_serving(canonical_mixer):
         exact(expected, separate)
         mixer.eval()
         conv, state = mixer.allocate_inference_cache(3, 128)
-        slots = torch.tensor([2, 0], device='cuda', dtype=torch.int32)
+        slots = torch.tensor([2, 0], device="cuda", dtype=torch.int32)
         context = SimpleNamespace(
             mamba_slot_allocator=None,
             mamba_metadata=SimpleNamespace(
@@ -259,7 +259,7 @@ def test_packed_training_and_serving(canonical_mixer):
         projected = mixer.in_proj(x.detach())[0]
         actual = mixer.out_proj(mixer.ssm_prefill(projected, conv, state, context))[0]
         exact(expected, actual)
-        next_x = torch.randn(1, 2, 64, device='cuda', dtype=torch.bfloat16)
+        next_x = torch.randn(1, 2, 64, device="cuda", dtype=torch.bfloat16)
         next_projected = mixer.in_proj(next_x)[0].transpose(0, 1)
         decoded = mixer.out_proj(
             mixer.ssm_decode(next_projected, conv, state, batch_indices=slots).transpose(0, 1)
@@ -357,8 +357,8 @@ def test_hybrid_logits_and_raw_logprobs(canonical_mixer, pattern):
     from megatron.core.inference.utils import InferenceMode
 
     model = build_hybrid(canonical_mixer, pattern)
-    tokens = torch.randint(0, 128, (2, 23), device='cuda')
-    positions = torch.arange(23, device='cuda').expand(2, -1)
+    tokens = torch.randint(0, 128, (2, 23), device="cuda")
+    positions = torch.arange(23, device="cuda").expand(2, -1)
     model.train()
     expected = model(tokens, positions, None, runtime_gather_output=True)
     expected.square().mean().backward()
@@ -544,7 +544,7 @@ def test_sequence_parallel_training(monkeypatch, tp_size, num_householder, block
     monkeypatch.setattr(tuning_policy, "_deterministic_override", True)
     Utils.initialize_model_parallel(tensor_model_parallel_size=tp_size)
     model_parallel_cuda_manual_seed(123)
-    enable_batch_invariant_mode(backend='te_native')
+    enable_batch_invariant_mode(backend="te_native")
     try:
         submodules = GatedDeltaProductMixerSubmodules(
             in_proj=TELayerNormColumnParallelLinear, out_proj=TERowParallelLinear
@@ -563,7 +563,7 @@ def test_sequence_parallel_training(monkeypatch, tp_size, num_householder, block
         baseline.train()
         sharded.train()
         torch.manual_seed(456)
-        x = torch.randn(128, 2 if layout == "dense" else 1, 64, device='cuda', dtype=torch.bfloat16)
+        x = torch.randn(128, 2 if layout == "dense" else 1, 64, device="cuda", dtype=torch.bfloat16)
         upstream = torch.randn_like(x)
         rank = torch.distributed.get_rank(sharded.pg_collection.tp)
         local = slice(rank * (128 // tp_size), (rank + 1) * (128 // tp_size))
@@ -571,14 +571,14 @@ def test_sequence_parallel_training(monkeypatch, tp_size, num_householder, block
         local_input = x[local].clone().requires_grad_()
         params = None
         if layout != "dense":
-            cu = torch.tensor([0, 19, 73, 109], dtype=torch.int32, device='cuda')
+            cu = torch.tensor([0, 19, 73, 109], dtype=torch.int32, device="cuda")
             padded = (
-                torch.tensor([0, 32, 96, 120], dtype=torch.int32, device='cuda')
+                torch.tensor([0, 32, 96, 120], dtype=torch.int32, device="cuda")
                 if layout == "padded"
                 else None
             )
             params = PackedSeqParams(
-                qkv_format='thd',
+                qkv_format="thd",
                 cu_seqlens_q=cu,
                 cu_seqlens_kv=cu,
                 cu_seqlens_q_padded=padded,
