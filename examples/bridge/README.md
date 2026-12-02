@@ -6,12 +6,10 @@ This directory provides Hugging Face import/export examples backed by
 ## Supported models and scope
 
 The registered families are DeepSeek-V3 (including checkpoints that declare its architecture,
-such as Kimi-K2 and Moonlight), GPT-OSS, K-EXAONE (EXAONE MoE language models with their MTP
-layer, such as `LGAI-EXAONE/K-EXAONE-236B-A23B` and `LGAI-EXAONE/K-EXAONE-2.0-750B-A37B`), Llama
-(including Llama 3.1 RoPE scaling), Nemotron-H (including Nemotron 3.5 Lightning), Nemotron 3.5
-Super VL, and the Qwen 3.5 family's dense/MoE text and vision-language models, including Qwen 3.8
-checkpoints such as the dense `Qwen/Qwen3.8-27B`. Other Bridge model families are not registered
-by this package.
+such as Kimi-K2 and Moonlight), GPT-OSS, Llama (including Llama 3.1 RoPE scaling), Nemotron-H
+(including Nemotron 3.5 Lightning), Nemotron 3.5 Super VL, and the Qwen 3.5 family's dense/MoE
+text and vision-language models, including Qwen 3.8 checkpoints such as the dense
+`Qwen/Qwen3.8-27B`. Other Bridge model families are not registered by this package.
 GPT-OSS imports dequantize MXFP4 expert weights to BF16, and exports always write BF16
 experts. Export GPT-OSS with a BF16 checkpoint such as `unsloth/gpt-oss-20b-BF16` as
 `--hf-model`, since the MXFP4 checkpoint's tensor names do not match the exported ones.
@@ -23,12 +21,6 @@ Transformers' logits therefore differ from Megatron's even though the weights co
 with that floor removed, the next-token predictions match.
 Super VL can also import/export its text-only projection with `--text-only`;
 Qwen VL does not support that projection.
-K-EXAONE runs context parallelism with `cp_comm_type` `all_gather` or `a2a`: Transformer Engine
-rejects its sliding-window attention under the default `p2p`. K-EXAONE 2.0 sets its attention
-windows and SwiGLU clamps per layer. Transformers 5.23 applies one window (its default, 4096) to
-every sliding layer and no clamp, so its K-EXAONE 2.0 outputs differ from Megatron's; the
-Transformers build named on LG's K-EXAONE 2.0 model card applies the per-layer values, as Megatron
-does.
 
 Nemotron text and Super VL implementations live together under
 `megatron.bridge.models.nemotron_3`. The text conversion class is `Nemotron3Bridge`;
