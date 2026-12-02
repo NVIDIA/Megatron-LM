@@ -36,6 +36,7 @@ from typing import Callable, Dict, Iterable, List, NamedTuple, Optional
 import torch
 from packaging.version import Version
 
+from megatron.core.activation_policy.recompute.checkpointing import is_recomputing_activations
 from megatron.core.tensor_parallel.gtp_cuda_graphs import (
     allocate_graph_wgrad_rings,
     clear_graph_wgrad_rings,
@@ -120,9 +121,15 @@ except (ImportError, ModuleNotFoundError):
     nvtx_range_pop = nvtx_range_push = round_up_to_nearest_multiple = MagicMock()
     HAVE_TE = False
 
-# TE's name says fp8, but the flag it returns is set for BF16 activation recompute too (the
-# FP8-gated helper is `is_fp8_activation_recompute_enabled`). Alias it so call sites read right.
-in_activation_recompute_phase = in_fp8_activation_recompute_phase
+
+def in_activation_recompute_phase() -> bool:
+    """Recognize native checkpoint replay as well as TE-managed recomputation.
+
+    Native BF16 checkpoint replay does not set TE's flag. It must still use the
+    recompute chain and buffers instead of prefetching the next ordinary-forward
+    weight, which may not execute again in this backward pass.
+    """
+    return is_recomputing_activations() or in_fp8_activation_recompute_phase()
 
 
 class GTPChain(str, Enum):

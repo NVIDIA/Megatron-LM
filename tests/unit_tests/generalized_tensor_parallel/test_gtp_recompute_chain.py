@@ -28,7 +28,7 @@ if not HAVE_GTP:
     pytest.skip("GTP requires TransformerEngine >= 2.19", allow_module_level=True)
 
 import megatron.core.tensor_parallel.generalized_tensor_parallelism as gtp_module
-from megatron.core.tensor_parallel.random import CheckpointWithoutOutput
+from megatron.core.tensor_parallel.random import CheckpointWithoutOutput, checkpoint
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _make_gtp_linear,
     _make_gtp_remat_grouped_linear,
@@ -299,3 +299,69 @@ class TestGroupedGTPRecomputeChainBuffers:
     def test_grouped_adjacent_nodes_use_distinct_buffers(self):
         _requires_multi_gpu(4)
         _run_distributed(_worker_grouped_adjacent_nodes_use_distinct_buffers, 4)
+
+
+class TestNativeCheckpointPrefetch:
+    def test_replay_does_not_prefetch_noncheckpointed_head(self, monkeypatch):
+        """Native BF16 replay must preserve gradients without gathering an unused head."""
+        _requires_multi_gpu(4)
+        _run_distributed(_worker_native_checkpoint_prefetch, 4, monkeypatch)
+
+
+def _worker_native_checkpoint_prefetch(rank, world_size, port, monkeypatch):
+    torch.manual_seed(1234)
+    group = dist.new_group(list(range(world_size)))
+    layers = torch.nn.ModuleList(
+        [
+            _make_gtp_linear(i, o, group, DTYPE, fuse_wgrad_accumulation=True)
+            for i, o in [(128, 256), (256, 128), (128, 64)]
+        ]
+    )
+    fc1, fc2, head = layers
+    for layer in layers:
+        layer.weight.main_grad = torch.zeros_like(layer.weight)
+    gtp_module.classify_gtp_remat_chains([layers], cuda_graph_impl="none")
+    inputs = torch.randn(8, 128, dtype=DTYPE, device="cuda")
+    dist.broadcast(inputs, src=0)
+    phase = "forward"
+    head_gathers = []
+    gather = head.weight._all_gather_weight
+
+    def observe_head_gather(*args, **kwargs):
+        if phase == "backward":
+            head_gathers.append((kwargs.get("async_op"), kwargs.get("fwd")))
+        return gather(*args, **kwargs)
+
+    monkeypatch.setattr(head.weight, "_all_gather_weight", observe_head_gather)
+
+    def mlp(x):
+        return fc2(torch.nn.functional.gelu(fc1(x)))
+
+    def run(recompute):
+        nonlocal phase
+        for layer in layers:
+            layer.weight.main_grad.zero_()
+        x = inputs.detach().clone().requires_grad_(True)
+        phase = "forward"
+        y = checkpoint(mlp, False, x) if recompute else mlp(x)
+        loss = head(y).float().square().mean()
+        head_gathers.clear()
+        phase = "backward"
+        loss.backward()
+        gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+        torch.cuda.synchronize()
+        return x.grad.clone(), [layer.weight.main_grad.clone() for layer in layers]
+
+    reference_input_grad, reference_weight_grads = run(False)
+    # The first backward builds the recompute chain; later backwards exercise prefetching.
+    for _ in range(3):
+        input_grad, weight_grads = run(True)
+        assert not any(
+            async_op and fwd for async_op, fwd in head_gathers
+        ), "MLP replay prefetched the noncheckpointed head after its backward already ran"
+        assert fc1.weight._recompute_next is fc2.weight
+        assert fc2.weight._recompute_next is None
+        assert not head.weight._recompute_initialized
+        torch.testing.assert_close(input_grad, reference_input_grad, rtol=1e-3, atol=1e-3)
+        for actual, reference in zip(weight_grads, reference_weight_grads):
+            torch.testing.assert_close(actual, reference, rtol=1e-3, atol=1e-3)

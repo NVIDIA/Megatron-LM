@@ -14,6 +14,7 @@ import enum
 import functools
 import weakref
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
 
 import torch
@@ -151,6 +152,25 @@ def is_checkpointing():
     return IS_CHECKPOINTING
 
 
+# A native checkpoint's first pass and replay both set IS_CHECKPOINTING. GTP needs
+# to distinguish the replay from both the first pass and the ensuing backward.
+_ACTIVATION_RECOMPUTE_PHASE = ContextVar("mcore_activation_recompute_phase", default=False)
+
+
+def is_recomputing_activations() -> bool:
+    """Whether this context is replaying a native checkpoint's forward operations."""
+    return _ACTIVATION_RECOMPUTE_PHASE.get()
+
+
+@contextlib.contextmanager
+def _activation_recompute_phase():
+    token = _ACTIVATION_RECOMPUTE_PHASE.set(True)
+    try:
+        yield
+    finally:
+        _ACTIVATION_RECOMPUTE_PHASE.reset(token)
+
+
 _R = TypeVar('_R')
 _Ts = TypeVarTuple('_Ts')
 
@@ -235,7 +255,12 @@ class CheckpointFunction(torch.autograd.Function):
                 enabled=ctx.autocast_enabled,
                 cache_enabled=ctx.autocast_cache_enabled,
             )
-            with torch.enable_grad(), autocast_context, suspend_tensor_observations():
+            with (
+                torch.enable_grad(),
+                autocast_context,
+                suspend_tensor_observations(),
+                _activation_recompute_phase(),
+            ):
                 outputs = ctx.run_function(*detached_inputs)
 
         if isinstance(outputs, torch.Tensor):
