@@ -54,46 +54,11 @@ test_matrix:
       - -rfE
       - -m
       - not experimental and not flaky_in_dev
-    groups:
-      - name: core
-        path: tests/unit_tests/test_*.py megatron/plugin/tests/
-        description: Core unit tests
-      - name: models
-        path: tests/unit_tests/models/
-        description: Model tests
-      # The Hygon distributed group is temporarily omitted. After applying the
-      # backend exclusions below, only the reduce-scatter accumulation and
-      # Torch FSDP2 files remained; both fail before consistent process-group
-      # teardown on BW1000, so scheduling the group provides no valid coverage.
-      # Re-enable this group when either boundary is supported by the DTK stack.
-      - name: dist_checkpointing
-        path: tests/unit_tests/dist_checkpointing/
-        description: Distributed checkpointing tests
-      - name: tensor_parallel
-        path: tests/unit_tests/tensor_parallel/
-        description: Tensor parallel tests
-      - name: pipeline_parallel
-        path: tests/unit_tests/pipeline_parallel/
-        description: Pipeline parallel tests
-      # The Hygon data group is temporarily omitted. Existing backend and
-      # fixture exclusions leave only test_bin_reader.py, which starts ten
-      # preprocessing workers on each of the eight ranks and leaves one rank
-      # blocked until the unit-test hard timeout.
-      - name: fusions
-        path: tests/unit_tests/fusions/
-        description: Fusion tests
-      - name: others
-        path: tests/unit_tests/post_training/ tests/unit_tests/tokenizers/ tests/unit_tests/utils/
-        description: post-training, tokenizer, and utility tests
-    unsupported_groups:
-      optimizer: "Optimizer tests are not onboarded or validated in the hygon CI runtime; CUDA provides execution coverage."
-      extensions: "Extension tests are not onboarded or validated in the hygon CI runtime; CUDA provides execution coverage."
-      a2a_overlap: "All-to-all overlap tests are not onboarded or validated in the hygon CI runtime; CUDA provides execution coverage."
-      flagcicd_cov: "FlagCICD supplementary coverage cases are written and validated against CUDA only."
-      dsa_kernel: "DSA Triton tests require SM90+ CUDA hardware; this runtime has no compatible runner."
-      data: "Hygon omits the data group because its remaining test blocks a rank until the unit-test timeout."
-      distributed: "Hygon omits the distributed group until the DTK stack supports its remaining boundaries."
-      transformer: "Transformer unit tests currently run only on CUDA."
+    # Unified ignore list for unit tests: the only opt-out channel. Entries are
+    # files, directories, or node IDs; directories ignore every test below them
+    # and node IDs deselect a single case. A group-level opt-out lists the
+    # group's whole test_targets - delete those entries to re-enable the group
+    # on this platform.
     ignored_tests:
       # LayerWise optimizer suites require the optional Emerging Optimizers package.
       - tests/unit_tests/test_layer_wise_optimizer.py
@@ -324,6 +289,8 @@ test_matrix:
       # PP=4 checkpoint group, and its synchronized temporary directory then
       # prevents the group from reaching clean teardown.
       - tests/unit_tests/dist_checkpointing/test_msc.py
+      # PR #240 exposed the missing MSC dependency when training sources trigger the suite.
+      - tests/unit_tests/training/config/test_container_base.py::TestConfigContainer_ToYaml::test_to_yaml_with_msc_url
       # The only executable legacy non-persistent checkpoint case fails on all
       # ranks. CUDA and MetaX also exclude this file.
       - tests/unit_tests/dist_checkpointing/test_nonpersistent.py
@@ -428,6 +395,187 @@ test_matrix:
       # hygon ignores all four of those files, so utils/ runs first and the
       # guard mismatch surfaces.
       - tests/unit_tests/utils/test_experimental_log_once.py
+
+      # [group opt-out: distributed] Hygon omits the distributed group until the DTK stack supports its remaining boundaries.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/distributed/
+
+      # [group opt-out: data] Hygon omits the data group because its remaining test blocks a rank until the unit-test timeout.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/data/
+
+      # transformer (enabled on BW1000; 646 passed, 74 skipped in 8-rank validation)
+      # Timeout (>180s) or all-fail on BW1000 8-rank runtime.
+      - tests/unit_tests/transformer/experimental_attention_variant/test_attention_variant_dsa.py
+      - tests/unit_tests/transformer/moe/test_a2a_token_dispatcher.py
+      - tests/unit_tests/transformer/moe/test_shared_experts.py
+      - tests/unit_tests/transformer/moe/test_upcycling.py
+      - tests/unit_tests/transformer/test_attention.py
+      - tests/unit_tests/transformer/test_hyper_connection_recompute.py
+      - tests/unit_tests/transformer/test_multi_token_prediction.py
+      - tests/unit_tests/transformer/test_thd_correctness.py
+      - tests/unit_tests/transformer/test_transformer_block_custom_pgs.py
+      # Specific failing nodes in transformer/ while keeping passing tests active.
+      - tests/unit_tests/transformer/test_attention_packed_seq.py::TestParallelAttentionWithPackedPaddedSequence::test_gpu_forward
+      - tests/unit_tests/transformer/test_cuda_graphs.py::TestInlineCaptureManager::test_cache_key_routing
+      - tests/unit_tests/transformer/test_cuda_graphs.py::TestInlineCaptureManager::test_eager_bypass
+      - tests/unit_tests/transformer/test_cuda_graphs.py::TestInlineCaptureManager::test_inline_capture_matches_eager[nn_module]
+      - tests/unit_tests/transformer/test_cuda_graphs.py::TestInlineCaptureManager::test_inline_capture_matches_eager[plain_class]
+      - tests/unit_tests/transformer/test_cuda_graphs.py::TestInlineCaptureManager::test_num_warmup_steps_override
+      - tests/unit_tests/transformer/test_multi_latent_attention.py::TestParallelMLAAttention::test_gpu_forward[yarn]
+      - tests/unit_tests/transformer/test_multi_latent_attention.py::TestParallelMLAAttention::test_gpu_forward_thd[rope]
+      - tests/unit_tests/transformer/test_multi_latent_attention.py::TestParallelMLAAttention::test_gpu_forward_thd[yarn]
+      - tests/unit_tests/transformer/test_multi_latent_attention.py::TestParallelMLAAttention::test_gpu_forward_thd_padded[rope]
+      - tests/unit_tests/transformer/test_multi_latent_attention.py::TestParallelMLAAttention::test_gpu_forward_thd_padded[yarn]
+      - tests/unit_tests/transformer/test_multi_latent_attention.py::TestParallelMLAAttention::test_gpu_forward_thd_qv_head_dim_mismatch[rope]
+      - tests/unit_tests/transformer/test_multi_latent_attention.py::TestParallelMLAAttention::test_gpu_forward_thd_qv_head_dim_mismatch[yarn]
+      - tests/unit_tests/transformer/test_multi_latent_attention.py::TestParallelMLAAttentionPrecision::test_gpu_forward_thd_precision[rope]
+      - tests/unit_tests/transformer/test_multi_latent_attention.py::TestParallelMLAAttentionPrecision::test_gpu_forward_thd_precision[yarn]
+      - tests/unit_tests/transformer/test_submodule_callables.py::TestTransformerLayerSubmoduleCallables::test_1f1b_overlap[False-False-flex]
+      - tests/unit_tests/transformer/test_submodule_callables.py::TestTransformerLayerSubmoduleCallables::test_1f1b_overlap[False-True-flex]
+      - tests/unit_tests/transformer/test_submodule_callables.py::TestTransformerLayerSubmoduleCallables::test_1f1b_overlap[True-False-flex]
+      - tests/unit_tests/transformer/test_submodule_callables.py::TestTransformerLayerSubmoduleCallables::test_1f1b_overlap[True-True-alltoall]
+      - tests/unit_tests/transformer/test_submodule_callables.py::TestTransformerLayerSubmoduleCallables::test_1f1b_overlap[True-True-flex]
+      - tests/unit_tests/transformer/test_te_layers_batch_invariant.py::test_bik_te_general_gemm_numerical_parity[dtype0]
+      - tests/unit_tests/transformer/test_transformer_block.py::TestParallelTransformerBlock::test_gpu_forward_full_checkpoint_fp8
+      - tests/unit_tests/transformer/test_transformer_block.py::TestParallelTransformerBlock::test_gpu_forward_selective_checkpoint_fp8
+      - tests/unit_tests/transformer/moe/test_aux_loss.py::TestPaddingMaskAuxLoss::test_padding_mask_with_z_loss[1-1-8]
+      - tests/unit_tests/transformer/moe/test_aux_loss.py::TestPaddingMaskAuxLoss::test_padding_mask_with_z_loss[2-1-4]
+      - tests/unit_tests/transformer/moe/test_aux_loss.py::TestPaddingMaskAuxLoss::test_padding_mask_with_z_loss[8-1-1]
+      - tests/unit_tests/transformer/moe/test_aux_loss.py::TestRouterAuxLoss::test_aux_loss_fusion_equivalence[aux_loss]
+      - tests/unit_tests/transformer/moe/test_aux_loss.py::TestRouterAuxLoss::test_aux_loss_fusion_equivalence[seq_aux_loss]
+      - tests/unit_tests/transformer/moe/test_aux_loss.py::TestRouterAuxLoss::test_aux_loss_fusion_equivalence[global_aux_loss]
+      - tests/unit_tests/transformer/moe/test_aux_loss.py::TestRouterAuxLoss::test_seq_aux_loss[8-1-1]
+      - tests/unit_tests/transformer/moe/test_grouped_mlp.py::TestTEGroupedMLP::test_gpu_fused_path_loss_decreases
+      - tests/unit_tests/transformer/moe/test_latent_moe_layer.py::TestLatentMoELayer::test_latent_moe_layer[8-True-True-4-allgather]
+      - tests/unit_tests/transformer/moe/test_latent_moe_layer.py::TestLatentMoELayer::test_latent_moe_layer[8-True-True-4-alltoall]
+      - tests/unit_tests/transformer/moe/test_latent_moe_layer.py::TestLatentMoELayer::test_latent_moe_layer[16-True-True-4-allgather]
+      - tests/unit_tests/transformer/moe/test_latent_moe_layer.py::TestLatentMoELayer::test_latent_moe_layer[16-True-True-4-alltoall]
+      - tests/unit_tests/transformer/moe/test_routers.py::TestAuxLossFreeTop2Router::test_router_forward_fusion_equivalence[sigmoid]
+      - tests/unit_tests/transformer/moe/test_routers.py::TestAuxLossFreeTop2Router::test_router_forward_fusion_equivalence[softmax]
+      - tests/unit_tests/transformer/moe/test_routers.py::TestGroupLimitedRouter::test_router_forward_fusion_equivalence[sigmoid]
+      - tests/unit_tests/transformer/moe/test_routers.py::TestGroupLimitedRouter::test_router_forward_fusion_equivalence[softmax]
+      - tests/unit_tests/transformer/moe/test_routers.py::TestTop2Router::test_router_forward_fusion_equivalence[sigmoid]
+      - tests/unit_tests/transformer/moe/test_routers.py::TestTop2Router::test_router_forward_fusion_equivalence[softmax]
+      - tests/unit_tests/transformer/moe/test_sequential_mlp.py::TestTEParallelSequentialMLP::test_gpu_forward_with_no_tokens_allocated
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_capacity_forward_backward[False-deepep-False-1-8]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_capacity_forward_backward[False-deepep-False-4-2]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_capacity_forward_backward[False-deepep-False-8-1]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_capacity_forward_backward[False-deepep-True-1-8]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_capacity_forward_backward[False-deepep-True-4-2]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_capacity_forward_backward[False-deepep-True-8-1]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward[False-deepep-False-1-8]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward[False-deepep-False-4-2]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward[False-deepep-False-8-1]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward[False-deepep-True-1-8]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward[False-deepep-True-4-2]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_forward_backward[False-deepep-True-8-1]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_router_padding_for_fp8_forward_backward[False-deepep-True-1-8]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_router_padding_for_fp8_forward_backward[False-deepep-True-4-2]
+      - tests/unit_tests/transformer/moe/test_token_dispatcher.py::TestFlexDispatcher::test_router_padding_for_fp8_forward_backward[False-deepep-True-8-1]
+
+      # optimizer: enabled on BW1000 (17 passed, 0 ignored)
+
+      # [group opt-out: extensions] Extension tests are not onboarded or validated in the hygon CI runtime; CUDA provides execution coverage.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/extension/
+
+      # [group opt-out: a2a_overlap] All-to-all overlap tests are not onboarded or validated in the hygon CI runtime; CUDA provides execution coverage.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/a2a_overlap/
+
+      # [group opt-out: dsa_kernel] DSA Triton tests require SM90+ CUDA hardware; this runtime has no compatible runner.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/plugin/dsa_kernel/
+
+      # [group opt-out: flagcicd_cov] FlagCICD supplementary coverage cases are written and validated against CUDA only.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/flagcicd_cov/
+
+      # [not onboarded - transition: inference] Inference tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/inference/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/inference/
+
+      # [not onboarded - transition: rl] RL tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/rl/
+
+      # training (enabled on BW1000; 292 passed, 1 deselected in 8-rank validation)
+      # Hygon image omits optional multistorageclient (msc); msc:// YAML save fails.
+      - tests/unit_tests/training/config/test_container_base.py::TestConfigContainer_ToYaml::test_to_yaml_with_msc_url
+
+      # ssm (enabled on BW1000; 128 passed, 47 skipped in 8-rank validation)
+      # Require CUDA-compiled mamba-ssm / causal-conv1d unavailable in DTK runtime.
+      - tests/unit_tests/ssm/ops/test_ssm_kernel.py
+      - tests/unit_tests/ssm/test_hybrid_block.py
+      - tests/unit_tests/ssm/test_mamba_layer.py
+      - tests/unit_tests/ssm/test_mamba_mixer.py
+
+      # resharding (enabled on BW1000; 108 passed, 8 skipped in 8-rank validation)
+      # gloo backend parametrizations fail and subsequent nvshmem/pg teardown hangs on BW1000.
+      - tests/unit_tests/resharding/test_model_swap.py
+
+      # [not onboarded - transition: export] Model-export tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/export/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/export/
+
+      # [not onboarded - transition: elastification] Elastic-training tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/elastification/
+
+      # [not onboarded - transition: tools] CPU-only tools tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/tools/
 
   functional:
     train:

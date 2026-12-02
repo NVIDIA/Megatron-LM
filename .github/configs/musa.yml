@@ -12,17 +12,20 @@ runner_labels:
 ci_image: harbor.baai.ac.cn/flagscale/flagscale-train:dev-musa-py3.10-20260917
 
 # Dataset/tokenizer volumes for local runner assets under /data
+# NOTE: do NOT bind-mount host MUSA driver libraries here. The CI image
+# (dev-musa-py3.10-20260917) already ships the matching driver userspace
+# (libmusa.so -> libmusa.so.1 -> libmusa.so.5.2.0, same build as the runner
+# host's 5.2.0-server driver), and torch.musa works without any host mounts.
+# Hardcoded host paths (e.g. libmusa.so.4.3.5, /usr/local/musa-4.3.4) do not
+# exist on the current runner host: docker then auto-creates them as
+# directories at container-create time and "docker start" fails with
+# "not a directory ... mount a directory onto a file" (OCI ENOTDIR), which
+# is what broke prepare-te-fl-musa on every CI run since 92f9e14.
 container_volumes:
   - /home/flagscale_cicd/flask/static:/workspace/report
   - /home/flagscale_cicd/flask/config:/workspace/config
   - /data/megatron-ci-assets-20260726/baai_datasets:/home/gitlab-runner/data
   - /data/megatron-ci-assets-20260726/baai_tokenizers:/home/gitlab-runner/tokenizers
-  # Override broken libmusa.so stub inside the image.
-  - /usr/lib/x86_64-linux-gnu/libmusa.so:/usr/lib/x86_64-linux-gnu/libmusa.so
-  - /usr/lib/x86_64-linux-gnu/libmusa.so.1:/usr/lib/x86_64-linux-gnu/libmusa.so.1
-  - /usr/lib/x86_64-linux-gnu/libmusa.so.4.3.5:/usr/lib/x86_64-linux-gnu/libmusa.so.4.3.5
-  # Mount MUSA driver runtime libraries.
-  - /usr/local/musa-4.3.4:/usr/local/musa-4.3.4
 
 # Container options (hardware-specific settings)
 container_options: >-
@@ -43,43 +46,11 @@ test_matrix:
     pytest_extra_args:
       - -m
       - not experimental and not flaky_in_dev
-    groups:
-      - name: core
-        path: tests/unit_tests/test_*.py
-        description: Core unit tests
-      - name: models
-        path: tests/unit_tests/models/
-        description: Model tests
-      - name: distributed
-        path: tests/unit_tests/distributed/
-        description: Distributed tests
-      - name: dist_checkpointing
-        path: tests/unit_tests/dist_checkpointing/
-        description: Distributed checkpointing tests
-      - name: tensor_parallel
-        path: tests/unit_tests/tensor_parallel/
-        description: Tensor parallel tests
-      - name: pipeline_parallel
-        path: tests/unit_tests/pipeline_parallel/
-        description: Pipeline parallel tests
-      - name: data
-        path: tests/unit_tests/data/
-        description: Data tests
-      - name: fusions
-        path: tests/unit_tests/fusions/
-        description: Fusion tests
-      - name: others
-        path: tests/unit_tests/post_training/ tests/unit_tests/tokenizers/ tests/unit_tests/utils/
-        description: post-training, tokenizer, and utility tests
-    # Start with a conservative MUSA smoke set while validating runtime and TE plugin coverage.
-    unsupported_groups:
-      optimizer: "Optimizer tests are not onboarded or validated in the musa CI runtime; CUDA provides execution coverage."
-      extensions: "Extension tests are not onboarded or validated in the musa CI runtime; CUDA provides execution coverage."
-      a2a_overlap: "All-to-all overlap tests are not onboarded or validated in the musa CI runtime; CUDA provides execution coverage."
-      flagcicd_cov: "FlagCICD supplementary coverage cases are written and validated against CUDA only."
-      dsa_kernel: "DSA Triton tests require SM90+ CUDA hardware; this runtime has no compatible runner."
-      plugin: "The MUSA smoke configuration does not include the plugin test directory yet."
-      transformer: "Transformer unit tests currently run only on CUDA."
+    # Unified ignore list for unit tests: the only opt-out channel. Entries are
+    # files, directories, or node IDs; directories ignore every test below them
+    # and node IDs deselect a single case. A group-level opt-out lists the
+    # group's whole test_targets - delete those entries to re-enable the group
+    # on this platform.
     ignored_tests:
       # ── Core tests that genuinely require CUDA/NCCL/Apex/TE GPU paths ──────────
       - tests/unit_tests/test_fp8_param.py          # FP8 training with TE + CUDA graphs
@@ -325,6 +296,164 @@ test_matrix:
       - tests/unit_tests/fusions/test_mla_yarn_rope_apply.py
       # MUSA produces a wider tolerance for this fused-softmax comparison.
       - tests/unit_tests/fusions/test_torch_softmax.py::TestTorchSoftmax::test_causal_mask_equal_scores
+
+      # [measured 2026-12-02, worker33020 S5000, image dev-musa-py3.10-20260917,
+      #  PR #243 head 7fcf5cb] Baseline run of tests/unit_tests/transformer/:
+      #  per rank 616 collected, 450 passed, 95 failed, 71 skipped. Failures
+      #  concentrate in experimental_attention_variant/test_dsv4_hybrid_native_parity.py
+      #  (RuntimeError: ClampScalar Unsupported tensor dtype: Double -- MUDNN
+      #  has no fp64 clamp; AssertionError: fast_hadamard_transform is not
+      #  installed) and one NaN mismatch in
+      #  experimental_attention_variant/test_csa_fused_sparse_attention.py.
+      #  The group also ended with rank 6 SIGABRT, leaving only 3/8 JUnit
+      #  reports (rank-divergence cascade; trigger not yet located).
+      # Category: group-level opt-out (directory-level ignore), measured.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: ignore the two failing files above, locate the SIGABRT
+      #   trigger, then delete the entry below to run this group.
+      - tests/unit_tests/transformer/
+
+      # [onboarded 2026-12-02, worker33020 S5000, image dev-musa-py3.10-20260917,
+      #  PR #243 head 7fcf5cb] Optimizer group un-ignored on MUSA after a
+      #  baseline run of tests/unit_tests/optimizer/: 17 collected per rank,
+      #  8/8 ranks all passed (full JUnit evidence). Was previously
+      #  "Optimizer tests are not onboarded or validated in the musa CI
+      #  runtime; CUDA provides execution coverage."
+
+      # [group opt-out: extensions] Extension tests are not onboarded or validated in the musa CI runtime; CUDA provides execution coverage.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/extension/
+
+      # [group opt-out: a2a_overlap] All-to-all overlap tests are not onboarded or validated in the musa CI runtime; CUDA provides execution coverage.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/a2a_overlap/
+
+      # [group opt-out: plugin] The MUSA smoke configuration does not include the plugin test directory yet.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/plugin/framework/
+
+      # [group opt-out: dsa_kernel] DSA Triton tests require SM90+ CUDA hardware; this runtime has no compatible runner.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/plugin/dsa_kernel/
+
+      # [group opt-out: flagcicd_cov] FlagCICD supplementary coverage cases are written and validated against CUDA only.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/flagcicd_cov/
+
+      # [not onboarded - transition: inference] Inference tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/inference/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/inference/
+
+      # [not onboarded - transition: rl] RL tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/rl/
+
+      # [onboarded 2026-12-02, worker33020 S5000, image dev-musa-py3.10-20260917,
+      #  PR #243 head 7fcf5cb] Training group un-ignored on MUSA after a
+      #  baseline run of tests/unit_tests/training/: 293 collected per rank,
+      #  8/8 ranks all passed (full JUnit evidence).
+
+      # [not onboarded - transition: ssm] SSM tests are not onboarded or validated in this CI runtime yet.
+      # [measured 2026-12-02, worker33020 S5000, image dev-musa-py3.10-20260917]
+      #  Baseline run of tests/unit_tests/ssm/: per rank 211 collected,
+      #  126 passed, 37 failed + 1 error, 47 skipped. Root causes:
+      #  mamba-ssm / flash-linear-attention missing from the MUSA unit image
+      #  (ImportError in test_hybrid_block.py, NameError
+      #  causal_conv1d_varlen_states in ops/test_ssm_kernel.py) and triton
+      #  CompilationError for the Mamba SSD chunk kernels
+      #  (ops/test_ssd_chunk_scan.py, ops/test_ssd_combined.py).
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: install mamba-ssm / flash-linear-attention in the runtime
+      #   (or ignore the dependency-gated files), resolve the SSD triton
+      #   kernels on MUSA, then delete the entry below on each platform that
+      #   can run it, and remove
+      #   megatron/core/ssm/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/ssm/
+
+      # [onboarded 2026-12-02, worker33020 S5000, image dev-musa-py3.10-20260917,
+      #  PR #243 head 7fcf5cb] Resharding group un-ignored on MUSA after a
+      #  baseline run of tests/unit_tests/resharding/: per rank 221
+      #  collected, 136 passed, 53 skipped, and all 32 failures confined to
+      #  test_model_swap.py (kept ignored below).
+      # [measured 2026-12-02, worker33020 S5000] test_model_swap: every
+      #  test_swap_gpt_parametrized variant fails at the MoE-router TopK
+      #  with "RuntimeError: TopkOut MUDNN failed in: Run" (MUDNN operator
+      #  defect on S5000; identical under nccl and gloo process-group
+      #  backends). Other resharding files (planner, execution, copy
+      #  services, dp balancing, workload packer, ...) pass on MUSA.
+      # Category: platform runtime defect (MUDNN TopkOut), file-level ignore.
+      # Owner: Moore Threads runtime (to be registered).
+      # Re-enable: remove the entry below once the MUDNN TopkOut kernel
+      #   handles the router top-k path on S5000. Keep megatron/core/resharding/
+      #   in coverage.omit decisions global (see .flagcicd/project.yaml).
+      - tests/unit_tests/resharding/test_model_swap.py
+
+      # [not onboarded - transition: export] Model-export tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/export/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/export/
+
+      # [not onboarded - transition: elastification] Elastic-training tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/elastification/
+
+      # [not onboarded - transition: tools] CPU-only tools tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/tools/
       # test_preprocess_mmdata uses the locally mounted GPT-2 tokenizer and
       # generates all dataset inputs in a temporary directory.
 

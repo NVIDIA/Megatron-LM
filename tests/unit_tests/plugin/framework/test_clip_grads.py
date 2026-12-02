@@ -8,17 +8,9 @@ from megatron.plugin.optimizer import clip_grads
 
 @pytest.fixture(autouse=True)
 def cpu_clip_grad_runtime(monkeypatch):
-    monkeypatch.setattr(
-        clip_grads,
-        "cur_platform",
-        SimpleNamespace(device_name=lambda: "cpu"),
-    )
+    monkeypatch.setattr(clip_grads, "cur_platform", SimpleNamespace(device_name=lambda: "cpu"))
     monkeypatch.setattr(clip_grads, "get_device_type_for_comm", lambda group: "cpu")
-    monkeypatch.setattr(
-        clip_grads,
-        "get_data_parallel_group_if_dtensor",
-        lambda grad, group: group,
-    )
+    monkeypatch.setattr(clip_grads, "get_data_parallel_group_if_dtensor", lambda grad, group: group)
     monkeypatch.setattr(clip_grads, "to_local_if_dtensor", lambda grad: grad)
 
 
@@ -65,9 +57,7 @@ def test_get_grad_norm_fp32_reduces_data_and_model_groups(monkeypatch):
     model_groups = [object(), object()]
 
     monkeypatch.setattr(
-        clip_grads,
-        "get_data_parallel_group_if_dtensor",
-        lambda grad, group: data_group,
+        clip_grads, "get_data_parallel_group_if_dtensor", lambda grad, group: data_group
     )
     monkeypatch.setattr(
         clip_grads.torch.distributed,

@@ -15,14 +15,13 @@ import hashlib
 import pathlib
 import re
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Iterable
 
 import flagcicd_contract
 import yaml
 
 GROUP_NAME = re.compile(r"[A-Za-z0-9_-]+")
-_STATUSES = ("active", "planned", "unsupported")
 
 
 class CatalogError(ValueError):
@@ -35,10 +34,9 @@ class Group:
 
     name: str
     description: str
-    status: str
-    reason: str
     execution_group: str | None
     paths: tuple[str, ...]
+    test_targets: tuple[str, ...]
     depends_on: tuple[str, ...]
     # Empty means every stage; otherwise the group runs only in these stages.
     stages: tuple[str, ...] = ()
@@ -69,12 +67,12 @@ class Catalog:
     digest: str
 
     def matches_all(self, path: str) -> list[str]:
-        """Return every logical group whose path patterns match the repository path."""
+        """Return every logical group whose trigger or test paths match the path."""
         return sorted(
             {
                 group.name
                 for group in self.groups.values()
-                for pattern in group.paths
+                for pattern in (*group.paths, *group.test_targets)
                 if _matches(path, pattern)
             }
         )
@@ -84,7 +82,7 @@ class Catalog:
         matches = [
             (len(pattern), group.name)
             for group in self.groups.values()
-            for pattern in group.paths
+            for pattern in (*group.paths, *group.test_targets)
             if _matches(path, pattern)
         ]
         if not matches:
@@ -152,10 +150,6 @@ class Catalog:
         for name, group in self.groups.items():
             if not GROUP_NAME.fullmatch(name):
                 errors.append(f"Invalid group name: {name!r}")
-            if group.status not in _STATUSES:
-                errors.append(f"Group {name} has an invalid status: {group.status!r}")
-            if group.status != "active" and not group.reason:
-                errors.append(f"Group {name} needs a reason for status {group.status}")
             if group.execution_group is not None:
                 if not GROUP_NAME.fullmatch(group.execution_group):
                     errors.append(f"Group {name} has an invalid execution_group")
@@ -166,18 +160,14 @@ class Catalog:
                             f"Group {name} execution_group targets unknown group: "
                             f"{group.execution_group}"
                         )
-                    elif target.status != "active":
-                        errors.append(
-                            f"Group {name} execution_group targets {target.status} group: "
-                            f"{group.execution_group}"
-                        )
-            if not group.paths:
-                errors.append(f"Group {name} declares no paths")
-            for pattern in group.paths:
+            if not group.test_targets:
+                errors.append(f"Group {name} declares no test_targets")
+            for pattern in (*group.paths, *group.test_targets):
                 if not pattern:
                     errors.append(f"Group {name} declares an empty path")
                 elif root is not None and not path_exists(root, pattern):
-                    errors.append(f"Group {name} path does not exist: {pattern}")
+                    label = "test target" if pattern in group.test_targets else "path"
+                    errors.append(f"Group {name} {label} does not exist: {pattern}")
             for dependency in group.depends_on:
                 if dependency not in self.groups:
                     errors.append(f"Group {name} depends on unknown group: {dependency}")
@@ -188,10 +178,6 @@ class Catalog:
             for name in level.required_groups:
                 if name not in self.groups:
                     errors.append(f"Level {level.name} requires unknown group: {name}")
-                elif self.groups[name].status != "active":
-                    errors.append(
-                        f"Level {level.name} requires {self.groups[name].status} group: {name}"
-                    )
         if root is not None:
             unit_tests = root / "tests/unit_tests"
             if unit_tests.is_dir():
@@ -200,7 +186,18 @@ class Catalog:
                         continue
                     probe = f"tests/unit_tests/{directory.name}/"
                     if self.matches(probe) is None:
-                        errors.append(f"Unit-test directory has no logical group: {probe}")
+                        # A parent directory may be partitioned into disjoint
+                        # groups, such as plugin/framework and plugin/dsa_kernel.
+                        if not any(
+                            target.startswith(probe)
+                            for group in self.groups.values()
+                            for target in group.test_targets
+                        ):
+                            errors.append(f"Unit-test directory has no logical group: {probe}")
+                        for test in sorted(directory.rglob("test_*.py")):
+                            path = test.relative_to(root).as_posix()
+                            if not self.matches_all(path):
+                                errors.append(f"Unit-test file has no logical group: {path}")
         return errors
 
     def _cycle_errors(self) -> list[str]:
@@ -236,9 +233,90 @@ class PlatformUnit:
     data: dict[str, Any]
     device_types: tuple[str, ...]
     nproc_per_node: int
-    groups: dict[str, dict[str, Any]]
-    unsupported_groups: dict[str, str] = field(default_factory=dict)
+    ignored_tests: tuple[str, ...] = ()
     digest: str = ""
+
+
+def is_test_path(path: str) -> bool:
+    """Return whether a catalog path is test code rather than implementation code."""
+    return path.startswith("tests/") or "/tests/" in path
+
+
+def _normalized(path: str) -> str:
+    """Normalize a repository-relative path for scope comparisons.
+
+    Trailing slashes are insignificant: ``tests/unit_tests/inference/`` and
+    ``tests/unit_tests/inference`` describe the same scope.
+    """
+    return path.rstrip("/")
+
+
+def entry_covers(entry: str, path: str) -> bool:
+    """Return whether an ignore entry covers a repository path.
+
+    A directory entry covers everything beneath it, so a parent directory
+    such as ``tests/unit_tests`` ignores all test code below it; a file entry
+    covers only itself.
+    """
+    covered = _normalized(path)
+    scope = _normalized(entry)
+    return covered == scope or covered.startswith(scope + "/")
+
+
+def _ignored_paths(platform: PlatformUnit) -> frozenset[str]:
+    """Path-shaped ignore entries (directories or files), node IDs excluded."""
+    return frozenset(entry for entry in platform.ignored_tests if "::" not in entry)
+
+
+def group_fully_ignored(group: Group, platform: PlatformUnit) -> bool:
+    """Return whether every test target of the group is ignored on the platform.
+
+    A group-level opt-out lists the group's whole ``test_targets`` in the
+    platform's ``ignored_tests``; this is the single channel through which a
+    platform can decline a catalog group. Partial ignores keep the group
+    running minus the ignored files. Entries are matched with directory
+    containment, so a trailing-slash-less or parent-directory entry opts out
+    the same scope.
+    """
+    if not group.test_targets:
+        return False
+    entries = _ignored_paths(platform)
+    return all(
+        any(entry_covers(entry, target) for entry in entries) for target in group.test_targets
+    )
+
+
+def execution_groups(catalog: Catalog, platform: PlatformUnit) -> dict[str, tuple[str, ...]]:
+    """Return the execution groups one platform runs and their test paths.
+
+    The catalog owns the scope and the platform only opts out: every logical
+    group runs unless the platform ignores all of its test targets, so adding a
+    group in ``.flagcicd/project.yaml`` reaches every platform without editing
+    nine files. An execution group collects all logical groups that resolve to
+    it, in catalog order, which is also the order the runner executes them.
+    """
+    groups: dict[str, list[str]] = {}
+    for name, group in catalog.groups.items():
+        if group_fully_ignored(group, platform):
+            continue
+        # An alias runs only when its target execution group runs; opting out of
+        # the target must not leave the alias executing on its own.
+        if group.execution_group is not None:
+            target = catalog.groups.get(group.execution_group)
+            if target is None or group_fully_ignored(target, platform):
+                continue
+        paths = groups.setdefault(group.execution_group or name, [])
+        for path in group.test_targets:
+            if path not in paths:
+                paths.append(path)
+    return {name: tuple(paths) for name, paths in groups.items()}
+
+
+def execution_paths(
+    catalog: Catalog, platform: PlatformUnit, execution_group: str
+) -> tuple[str, ...]:
+    """Return the test paths one platform runs for an execution group."""
+    return execution_groups(catalog, platform).get(execution_group, ())
 
 
 def _matches(path: str, pattern: str) -> bool:
@@ -314,16 +392,14 @@ def load_catalog(path: pathlib.Path) -> Catalog:
             raise CatalogError(f"Invalid group name: {name!r}")
         if not isinstance(entry, dict):
             raise CatalogError(f"Group {name} must be a mapping")
-        paths = _string_tuple(entry, "paths", required=True)
+        paths = _string_tuple(entry, "paths")
         depends_on = _string_tuple(entry, "depends_on")
-        status = entry.get("status", "active")
-        if status not in _STATUSES:
-            raise CatalogError(f"Group {name} has an invalid status: {status!r}")
-        reason = entry.get("reason", "")
-        if not isinstance(reason, str):
-            raise CatalogError(f"Group {name} has an invalid reason")
-        if status != "active" and not reason.strip():
-            raise CatalogError(f"Group {name} needs a reason for status {status}")
+        for removed_key in ("status", "reason"):
+            if removed_key in entry:
+                raise CatalogError(
+                    f"Group {name} uses removed key {removed_key!r}: status gating is "
+                    "gone; opt platforms out through ignored_tests instead"
+                )
         execution_group = entry.get("execution_group")
         if execution_group is not None and (
             not isinstance(execution_group, str) or not GROUP_NAME.fullmatch(execution_group)
@@ -332,10 +408,9 @@ def load_catalog(path: pathlib.Path) -> Catalog:
         groups[name] = Group(
             name=name,
             description=str(entry.get("description", "")),
-            status=status,
-            reason=reason,
             execution_group=execution_group,
             paths=paths,
+            test_targets=_string_tuple(entry, "test_targets", required=True),
             depends_on=depends_on,
             stages=_string_tuple(entry, "stages"),
         )
@@ -389,32 +464,34 @@ def load_platform(config_path: pathlib.Path) -> PlatformUnit:
             f"test_matrix.unit.nproc_per_node must be a positive integer: {config_path}"
         )
 
-    groups: dict[str, dict[str, Any]] = {}
-    entries = unit.get("groups") or []
-    if not isinstance(entries, list):
-        raise CatalogError(f"test_matrix.unit.groups must be a list: {config_path}")
-    for entry in entries:
-        if not isinstance(entry, dict):
-            raise CatalogError(f"Each unit group must be a mapping: {config_path}")
-        name = entry.get("name")
-        if not isinstance(name, str) or not GROUP_NAME.fullmatch(name):
-            raise CatalogError(f"Invalid unit group name {name!r}: {config_path}")
-        if name in groups:
-            raise CatalogError(f"Duplicate unit group {name}: {config_path}")
-        if not isinstance(entry.get("path"), str) or not entry["path"].strip():
-            raise CatalogError(f"Unit group {name} has no test path: {config_path}")
-        groups[name] = entry
+    if "groups" in unit:
+        raise CatalogError(
+            "test_matrix.unit.groups is no longer supported: "
+            f"{config_path}. Execution groups come from .flagcicd/project.yaml; "
+            "opt out with ignored_tests instead."
+        )
 
-    unsupported_raw = unit.get("unsupported_groups") or {}
-    if not isinstance(unsupported_raw, dict):
-        raise CatalogError(f"unsupported_groups must be a mapping: {config_path}")
-    unsupported_groups: dict[str, str] = {}
-    for name, reason in unsupported_raw.items():
-        if not isinstance(name, str) or not GROUP_NAME.fullmatch(name):
-            raise CatalogError(f"Invalid unsupported group name {name!r}: {config_path}")
-        if not isinstance(reason, str) or not reason.strip():
-            raise CatalogError(f"Unsupported group {name} needs a reason: {config_path}")
-        unsupported_groups[name] = reason
+    if "unsupported_groups" in unit:
+        raise CatalogError(
+            "test_matrix.unit.unsupported_groups is no longer supported: "
+            f"{config_path}. Fold group opt-outs into ignored_tests by listing "
+            "the group's test_targets (directories or files) with a reason "
+            "comment."
+        )
+
+    ignored_raw = unit.get("ignored_tests") or []
+    if not isinstance(ignored_raw, list) or any(
+        not isinstance(item, str) or not item.strip() for item in ignored_raw
+    ):
+        raise CatalogError(f"ignored_tests must be a list of non-empty strings: {config_path}")
+    ignored_tests = tuple(item.strip() for item in ignored_raw)
+    for item in ignored_tests:
+        # Node IDs may be file-qualified, class-relative ("::Class::test"),
+        # or plain files/directories; only guard against path traversal.
+        if ".." in pathlib.PurePosixPath(item.split("::", 1)[0]).parts:
+            raise CatalogError(
+                f"Ignored entry must not traverse directories: {item!r}: {config_path}"
+            )
 
     device_types = data.get("device_types") or []
     if (
@@ -433,8 +510,7 @@ def load_platform(config_path: pathlib.Path) -> PlatformUnit:
         data=data,
         device_types=tuple(device_types),
         nproc_per_node=nproc,
-        groups=groups,
-        unsupported_groups=unsupported_groups,
+        ignored_tests=ignored_tests,
         digest="sha256:" + hashlib.sha256(raw).hexdigest(),
     )
 
@@ -508,8 +584,7 @@ def select_groups(
             fallback_reason=None,
         )
     if selection in {"configured", "requested"}:
-        configured = {name for name in all_groups if catalog.groups[name].status == "active"}
-        selected = configured | required
+        selected = set(all_groups) | required
         reasons: dict[str, list[dict[str, str]]] = {}
         for name in selected:
             if name in required:
@@ -519,7 +594,7 @@ def select_groups(
                     {
                         "type": selection,
                         "reason": (
-                            "all active groups"
+                            "all catalog groups"
                             if selection == "configured"
                             else "requested platform groups"
                         ),
@@ -577,7 +652,7 @@ def select_groups(
 
     selected = catalog.closure(direct) | required
     if impact:
-        selected |= {name for name, group in catalog.groups.items() if group.status == "active"}
+        selected |= set(catalog.groups)
     reasons: dict[str, list[dict[str, str]]] = {}
     for name, paths in direct.items():
         reasons.setdefault(name, []).extend(
@@ -613,21 +688,23 @@ def materialize_groups(
     selected: set[str],
     reasons: dict[str, list[dict[str, str]]],
     required: set[str],
-    stage_excluded: Iterable[str] = (),
 ) -> dict[str, list[dict[str, Any]]]:
-    """Split logical groups into executable, planned, unsupported, unresolved, and blocked.
+    """Split logical groups into executable, ignored, unresolved, and blocked.
 
-    A selected planned group means its tests are not wired into any platform yet.
-    In that case the platform conservatively executes every active group it can
-    run, so the plan never narrows coverage around a known gap.
+    Selection, including shared-path fallback, is determined by select_groups.
+    Platform opt-outs never widen it. The planner blocks direct changes without
+    an executor while unrelated catalog gaps remain advisory.
     """
-    stage_excluded = frozenset(stage_excluded)
+    executable_groups = execution_groups(catalog, platform)
     executable: list[dict[str, Any]] = []
-    planned: list[dict[str, Any]] = []
-    unsupported: list[dict[str, Any]] = []
+    ignored: list[dict[str, Any]] = []
     unresolved: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
-    fallback_excluded: list[dict[str, Any]] = []
+
+    def opt_out_reason(group: Group) -> str:
+        return "all test targets are in this platform's ignored_tests: " + ", ".join(
+            group.test_targets
+        )
 
     def entry_for(
         name: str, group: Group, execution_group: str | None = None, reason: str | None = None
@@ -635,84 +712,33 @@ def materialize_groups(
         return {
             "name": name,
             "execution_group": execution_group,
-            "status": group.status,
-            "reason": group.reason if reason is None else reason,
+            "reason": reason,
             "required": name in required,
             "reasons": reasons.get(name, []),
         }
 
-    def exclusion(name: str, status: str, reason: str) -> dict[str, Any]:
-        return {"name": name, "platform": platform.name, "status": status, "reason": reason}
-
     for name in sorted(selected):
         group = catalog.groups[name]
         effective = group.execution_group or name
-        if group.status == "planned":
+        if group_fully_ignored(group, platform):
             if name in required:
-                blocked.append(entry_for(name, group, reason="required group is planned"))
-            elif name in platform.unsupported_groups:
-                unsupported.append(entry_for(name, group, reason=platform.unsupported_groups[name]))
+                blocked.append(entry_for(name, group, reason="required group is fully ignored"))
             else:
-                planned.append(entry_for(name, group))
-        elif group.status == "unsupported":
-            if name in required:
-                blocked.append(entry_for(name, group, reason="required group is unsupported"))
-            else:
-                unsupported.append(entry_for(name, group))
-        elif name in platform.unsupported_groups:
-            if name in required:
-                blocked.append(entry_for(name, group))
-            else:
-                unsupported.append(entry_for(name, group, reason=platform.unsupported_groups[name]))
-        elif effective in platform.groups:
+                ignored.append(entry_for(name, group, reason=opt_out_reason(group)))
+        elif effective in executable_groups:
             executable.append(entry_for(name, group, effective))
         elif name in required:
             blocked.append(entry_for(name, group))
         else:
             unresolved.append(entry_for(name, group))
 
-    selected_planned = sorted(name for name in selected if catalog.groups[name].status == "planned")
-    if selected_planned:
-        reason = "planned group selected: " + ", ".join(selected_planned)
-        executable = []
-        for name, group in sorted(catalog.groups.items()):
-            if group.status != "active" or name in stage_excluded:
-                continue
-            effective = group.execution_group or name
-            if name in platform.unsupported_groups:
-                detail = platform.unsupported_groups[name]
-                if name in required:
-                    fallback_excluded.append(
-                        exclusion(
-                            name, "blocked", f"required group is declared unsupported: {detail}"
-                        )
-                    )
-                else:
-                    fallback_excluded.append(exclusion(name, "unsupported", detail))
-                continue
-            if effective not in platform.groups:
-                if name in required:
-                    fallback_excluded.append(
-                        exclusion(
-                            name, "blocked", f"required group has no execution group: {effective}"
-                        )
-                    )
-                else:
-                    fallback_excluded.append(
-                        exclusion(name, "unresolved", f"no execution group mapping: {effective}")
-                    )
-                continue
-            executable.append(entry_for(name, group, effective))
-        for entry in executable:
-            entry["reasons"] = [{"type": "fallback", "reason": reason}]
-
     return {
         "selected_groups": executable,
-        "planned": planned,
-        "unsupported": unsupported,
+        "ignored": ignored,
         "unresolved": unresolved,
         "blocked": blocked,
-        "fallback_excluded": fallback_excluded,
+        # Keep the schema-v1 field; platform exclusions are recorded above.
+        "fallback_excluded": [],
     }
 
 

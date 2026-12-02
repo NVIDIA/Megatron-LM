@@ -8,14 +8,14 @@ The planner combines three inputs:
 * each platform's configured unit groups.
 
 PRs use affected selection from the diff. Scheduled nightly runs use configured
-selection: every active logical group each enabled platform can execute, with
-the diff ignored. Planned catalog groups are reported separately and do not
-enter the configured matrix. Selected groups are materialized against each
-platform: active groups execute, declared unsupported groups are reported, and
-planned groups selected by `all` or an affected fallback expand the platform to
-every active group it can execute. A blocked required group or route conflict
-fails the plan; a non-required unresolved group marks it partial. The plan is
-stable for identical source/base SHAs, configs, and changed files.
+selection: every logical group each enabled platform can execute, with the diff
+ignored. Groups no platform has onboarded (fully ignored everywhere) are
+reported separately and do not enter the configured matrix. Selected groups
+are materialized against each platform: executable groups execute and groups
+whose whole scope the platform ignores are reported without widening selection.
+A directly affected group with no selected executor, a blocked required group,
+or a route conflict fails the plan; a non-required unresolved group marks it
+partial. The plan is stable for identical source/base SHAs, configs, and changed files.
 """
 
 from __future__ import annotations
@@ -85,7 +85,7 @@ def _execution_groups(platform: dict[str, Any]) -> list[str]:
 
 
 def _group_detail(platform: dict[str, Any], name: str) -> dict[str, str]:
-    for bucket in ("selected_groups", "planned", "unsupported", "unresolved", "blocked"):
+    for bucket in ("selected_groups", "ignored", "unresolved", "blocked"):
         for group in platform[bucket]:
             if group["name"] != name:
                 continue
@@ -105,6 +105,7 @@ def _direct_gaps(
     catalog: unit_group_routing.Catalog,
     direct_groups: list[str],
     platform_plans: list[dict[str, Any]],
+    not_onboarded: set[str],
 ) -> list[dict[str, Any]]:
     """Return direct groups that no selected platform actually executes."""
     coverage: dict[str, list[str]] = {}
@@ -118,11 +119,14 @@ def _direct_gaps(
             continue
         group = catalog.groups[name]
         details = [_group_detail(platform, name) for platform in platform_plans]
+        # Keep the reason for the gap separate from its gating consequence:
+        # even a group ignored everywhere must have an executor for a direct change.
+        status = "ignored" if name in not_onboarded else "unresolved"
         gaps.append(
             {
                 "group": name,
-                "status": group.status,
-                "reason": group.reason or "no catalog reason",
+                "status": status,
+                "reason": group.description or "no catalog description",
                 "platforms": details,
             }
         )
@@ -134,11 +138,10 @@ def _plan_status(
     group_selection: dict[str, Any],
     platform_plans: list[dict[str, Any]],
     direct_gaps: list[dict[str, Any]],
+    not_onboarded: frozenset[str],
 ) -> str:
     blocking = bool(
-        any(gap["status"] != "planned" for gap in direct_gaps)
-        or group_selection["route_conflicts"]
-        or group_selection["unmapped_paths"]
+        direct_gaps or group_selection["route_conflicts"] or group_selection["unmapped_paths"]
     )
     if not group_selection["documentation_only"]:
         if not platform_plans:
@@ -152,9 +155,9 @@ def _plan_status(
     partial = bool(
         group_selection["fallback"]
         or direct_gaps
+        or (set(group_selection["selected"]) & not_onboarded)
         or any(
-            platform["planned"] or platform["unresolved"] or platform["fallback_excluded"]
-            for platform in platform_plans
+            platform["unresolved"] or platform["fallback_excluded"] for platform in platform_plans
         )
     )
     return "partial" if partial else "ready"
@@ -183,88 +186,49 @@ def build_plan(
     )
     required = group_selection["required"]
 
+    # A group is "not onboarded" when every enabled platform ignores its whole
+    # scope; this is the successor of the old planned-status groups. The set is
+    # computed over every platform the run knows about, not just the selected
+    # ones, so a group runnable elsewhere never counts as not onboarded.
+    not_onboarded = frozenset(
+        name
+        for name, group in catalog.groups.items()
+        if platform_units
+        and all(
+            unit_group_routing.group_fully_ignored(group, unit) for unit in platform_units.values()
+        )
+    )
+
+    # Groups not onboarded anywhere stay out of the default selection the way
+    # the old planned-status groups did: only a direct hit, a required group,
+    # or a full shared-path fallback keeps them selected. Direct coverage gaps
+    # block the plan without expanding unrelated groups, while impact expansion,
+    # dependency closure, and configured or requested matrices skip them.
+    # Selection `all` is diagnostic and keeps everything.
+    if selection != "all" and not group_selection["fallback"] and not_onboarded:
+        keep = set(group_selection["direct_groups"]) | set(group_selection["required"])
+        selected = (set(group_selection["selected"]) - not_onboarded) | (keep & not_onboarded)
+        reasons = {
+            name: value for name, value in group_selection["reasons"].items() if name in selected
+        }
+        group_selection = {**group_selection, "selected": selected, "reasons": reasons}
+
     platform_plans = []
     if not group_selection["documentation_only"]:
         for name in platforms:
             platform = platform_units[name]
+            configured = unit_group_routing.execution_groups(catalog, platform)
             materialized = unit_group_routing.materialize_groups(
-                catalog,
-                platform,
-                group_selection["selected"],
-                group_selection["reasons"],
-                required,
-                group_selection["stage_excluded"],
+                catalog, platform, group_selection["selected"], group_selection["reasons"], required
             )
-            # Changes to planned tests or their source files get an ephemeral
-            # execution group. Their catalog status remains planned; ordinary
-            # configured/nightly runs do not acquire these groups.
-            planned_execution = []
-            planned_skipped = []
-            if selection == "affected":
-                source_root = catalog.path.parent.parent
-                tracked_paths = unit_group_routing.tracked_paths(source_root) or ()
-                for group in materialized["planned"] + materialized["unsupported"]:
-                    group_name = group["name"]
-                    if catalog.groups[group_name].status != "planned":
-                        continue
-                    if group_name in required:
-                        continue
-                    changed_test_paths = {
-                        path
-                        for path in changed
-                        if path.startswith("tests/unit_tests/")
-                        and pathlib.PurePosixPath(path).match("test_*.py")
-                        and catalog.matches_all(path) == [group_name]
-                        and (source_root / path).is_file()
-                    }
-                    changed_source = any(
-                        not path.startswith("tests/unit_tests/")
-                        and group_name in catalog.matches_all(path)
-                        for path in changed
-                    )
-                    related_test_paths = {
-                        path
-                        for path in tracked_paths
-                        if path.startswith("tests/unit_tests/")
-                        and pathlib.PurePosixPath(path).match("test_*.py")
-                        and catalog.matches_all(path) == [group_name]
-                    }
-                    paths = sorted(
-                        changed_test_paths | (related_test_paths if changed_source else set())
-                    )
-                    if not paths:
-                        continue
-                    execution_name = f"planned-{group_name}"
-                    if group_name in platform.unsupported_groups:
-                        planned_skipped.append(
-                            {
-                                "name": execution_name,
-                                "paths": paths,
-                                "skip_reason": platform.unsupported_groups[group_name],
-                            }
-                        )
-                        continue
-                    if execution_name in platform.groups:
-                        raise ValueError(f"Reserved temporary execution group: {execution_name}")
-                    planned_execution.append({"name": execution_name, "paths": paths})
-                    materialized["selected_groups"].append(
-                        {
-                            **group,
-                            "execution_group": execution_name,
-                            "reason": "Changed planned test files execute for this PR only",
-                        }
-                    )
-                materialized["selected_groups"].sort(key=lambda group: group["name"])
             platform_plans.append(
                 {
                     "name": name,
                     "devices": list(platform.device_types),
-                    **({"planned_skipped": planned_skipped} if planned_skipped else {}),
                     "config_identity": {
                         "source_sha": source_sha,
                         "project_hash": project_hash,
                         "platform_hash": platform.digest,
-                        **({"planned_execution": planned_execution} if planned_execution else {}),
                     },
                     "nproc_per_node": platform.nproc_per_node,
                     "junit_reports": flagcicd_evidence.report_names(
@@ -275,21 +239,22 @@ def build_plan(
                             .get("experimental_pytest_extra_args", [])
                         ),
                     ),
-                    "configured_groups": sorted(platform.groups),
+                    "configured_groups": sorted(configured),
                     **materialized,
                 }
             )
 
     direct_groups = sorted(group_selection["direct_groups"])
-    direct_gaps = _direct_gaps(catalog, direct_groups, platform_plans)
-    plan_status = _plan_status(
-        group_selection=group_selection, platform_plans=platform_plans, direct_gaps=direct_gaps
-    )
     selected_groups = sorted(group_selection["selected"])
-    unwired_planned_groups = sorted(
-        name for name, group in catalog.groups.items() if group.status == "planned"
+    not_onboarded_groups = sorted(not_onboarded)
+    catalog_completeness = "partial" if not_onboarded_groups else "full"
+    direct_gaps = _direct_gaps(catalog, direct_groups, platform_plans, not_onboarded)
+    plan_status = _plan_status(
+        group_selection=group_selection,
+        platform_plans=platform_plans,
+        direct_gaps=direct_gaps,
+        not_onboarded=not_onboarded,
     )
-    catalog_completeness = "partial" if unwired_planned_groups else "full"
     scope = {
         "affected": "affected_matrix",
         "configured": "configured_matrix",
@@ -315,7 +280,7 @@ def build_plan(
         "level": level,
         "plan_status": plan_status,
         "catalog_completeness": catalog_completeness,
-        "unwired_planned_groups": unwired_planned_groups,
+        "not_onboarded_groups": not_onboarded_groups,
         "stage_excluded_groups": group_selection["stage_excluded"],
         "source_sha": source_sha,
         "control_sha": control_sha,
@@ -335,15 +300,8 @@ def build_plan(
             "selected": selected_groups,
             "required": sorted(required),
             "direct_groups": direct_groups,
-            "planned": sorted(
-                name
-                for name in group_selection["selected"]
-                if catalog.groups[name].status == "planned"
-            ),
-            "unsupported": sorted(
-                name
-                for name in group_selection["selected"]
-                if catalog.groups[name].status == "unsupported"
+            "not_onboarded": sorted(
+                name for name in group_selection["selected"] if name in not_onboarded_groups
             ),
             "fallback": group_selection["fallback"],
             "fallback_reason": group_selection["fallback_reason"],
@@ -402,7 +360,8 @@ def write_summary(path: pathlib.Path, plan: dict[str, Any]) -> None:
             else []
         ),
         f"- Logical catalog completeness: {plan['catalog_completeness']}",
-        "- Unwired planned groups: " + (", ".join(plan["unwired_planned_groups"]) or "none"),
+        "- Groups not onboarded on any platform: "
+        + (", ".join(plan["not_onboarded_groups"]) or "none"),
         "- Groups excluded from this stage: "
         + (", ".join(plan["stage_excluded_groups"]) or "none"),
         f"- Selected logical groups: {len(plan['selected_logical_groups'])}",
@@ -437,8 +396,9 @@ def write_summary(path: pathlib.Path, plan: dict[str, Any]) -> None:
     elif plan["plan_status"] == "partial":
         lines.extend(
             [
-                "**Plan status `partial`: changed planned tests may execute as temporary groups, "
-                "but this plan is not proof of a complete "
+                "**Plan status `partial`: a selected group is fully ignored on some "
+                "platform, so the platform fell back to its full executable set; "
+                "this plan is not proof of a complete "
                 "logical-group regression.**",
                 "",
             ]
@@ -448,16 +408,17 @@ def write_summary(path: pathlib.Path, plan: dict[str, Any]) -> None:
     if plan["selection"] == "all":
         lines.extend(
             [
-                "Selection `all` covers the entire logical catalog, including planned "
-                "groups. It is a diagnostic scope, not a configured-matrix run.",
+                "Selection `all` covers the entire logical catalog, including "
+                "groups no platform has onboarded. It is a diagnostic scope, not a "
+                "configured-matrix run.",
                 "",
             ]
         )
     if plan["scope"] == "configured_matrix" and plan["catalog_completeness"] == "partial":
         lines.extend(
             [
-                "Planned catalog groups are not part of the configured matrix; they are "
-                "reported as catalog gaps and do not block this plan.",
+                "Groups not onboarded on any platform are ignored in every platform "
+                "config; they are reported as catalog gaps and do not block this plan.",
                 "",
             ]
         )
@@ -465,8 +426,7 @@ def write_summary(path: pathlib.Path, plan: dict[str, Any]) -> None:
         lines.extend(["**Direct group coverage gaps:**", ""])
         for gap in plan["direct_gaps"]:
             lines.append(
-                f"- `{gap['group']}` (catalog status `{gap['status']}`): "
-                f"{_escape(gap['reason'])}"
+                f"- `{gap['group']}` (gap status `{gap['status']}`): " f"{_escape(gap['reason'])}"
             )
             if not gap["platforms"]:
                 lines.append("  - No selected platform was available to execute it.")
@@ -475,12 +435,14 @@ def write_summary(path: pathlib.Path, plan: dict[str, Any]) -> None:
                     f"  - `{detail['platform']}`: status `{detail['status']}`, "
                     f"{_escape(detail['reason'])}"
                 )
-        if any(gap["status"] == "planned" for gap in plan["direct_gaps"]):
+        if any(gap["status"] == "ignored" for gap in plan["direct_gaps"]):
             lines.extend(
                 [
                     "",
-                    "Directly affected planned groups were not executed. Existing configured tests continue; "
-                    "these coverage gaps are advisory and do not fail CI.",
+                    "Directly affected groups are fully ignored on every platform "
+                    "(not onboarded). This coverage gap blocks the plan. Re-enable "
+                    "the affected scope on at least one selected platform before retrying; "
+                    "running unrelated groups cannot validate the change.",
                     "",
                 ]
             )
@@ -509,8 +471,8 @@ def write_summary(path: pathlib.Path, plan: dict[str, Any]) -> None:
         if plan_blocked:
             lines.extend(
                 [
-                    "**Diagnostic fallback materialization (not executed):** the table "
-                    "below only shows how the fallback would materialize if the blocking "
+                    "**Diagnostic selection (not executed):** the table "
+                    "below only shows the selected scope if the blocking "
                     "issue were resolved.",
                     "",
                 ]
@@ -518,9 +480,9 @@ def write_summary(path: pathlib.Path, plan: dict[str, Any]) -> None:
         executable_header = "Executable (diagnostic)" if plan_blocked else "Executable"
         lines.extend(
             [
-                f"| Platform | Configured | {executable_header} | Planned | Unsupported | "
+                f"| Platform | Configured | {executable_header} | Ignored | "
                 "Unresolved | Blocked | Potential reduction |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for platform in plan["platforms"]:
@@ -537,14 +499,12 @@ def write_summary(path: pathlib.Path, plan: dict[str, Any]) -> None:
                 )
                 or "none"
             )
-            planned = ", ".join(group["name"] for group in platform["planned"]) or "none"
-            unsupported = ", ".join(group["name"] for group in platform["unsupported"]) or "none"
+            ignored = ", ".join(group["name"] for group in platform["ignored"]) or "none"
             unresolved = ", ".join(group["name"] for group in platform["unresolved"]) or "none"
             blocked_groups = ", ".join(group["name"] for group in platform["blocked"]) or "none"
             has_gap = bool(
                 not platform["selected_groups"]
-                or platform["planned"]
-                or platform["unsupported"]
+                or platform["ignored"]
                 or platform["unresolved"]
                 or platform["blocked"]
                 or platform["fallback_excluded"]
@@ -555,25 +515,25 @@ def write_summary(path: pathlib.Path, plan: dict[str, Any]) -> None:
                 if group["execution_group"]
             }
             reduction = (
-                "unavailable; planned/unsupported/unresolved/blocked groups exist"
+                "unavailable; ignored/unresolved/blocked groups exist"
                 if has_gap
                 else f"{len(platform['configured_groups']) - len(executed_groups)} groups"
             )
             lines.append(
                 f"| {platform['name']} | {len(platform['configured_groups'])} | "
-                f"{_escape(executable)} | {_escape(planned)} | {_escape(unsupported)} | "
+                f"{_escape(executable)} | {_escape(ignored)} | "
                 f"{_escape(unresolved)} | {_escape(blocked_groups)} | {reduction} |"
             )
         reasons_heading = (
-            "Diagnostic fallback reasons (not executed):"
+            "Diagnostic selection reasons (not executed):"
             if plan_blocked
             else "Selected executable group reasons:"
         )
         lines.extend(
             [
                 "",
-                "Planned groups are not executed. Selecting one expands the platform "
-                "to every active group it can execute.",
+                "Fully ignored groups are not executed and do not expand the selection. "
+                "A direct change without an executor blocks the plan.",
                 "",
                 reasons_heading,
                 "",
@@ -584,8 +544,7 @@ def write_summary(path: pathlib.Path, plan: dict[str, Any]) -> None:
                 reasons = "; ".join(_reason_text(reason) for reason in group["reasons"])
                 lines.append(f"- `{platform['name']}/{group['name']}`: {reasons}")
         for bucket, title in (
-            ("planned", "Planned groups"),
-            ("unsupported", "Unsupported groups"),
+            ("ignored", "Fully ignored groups"),
             ("unresolved", "Unresolved groups"),
             ("blocked", "Blocked required groups"),
         ):
@@ -730,9 +689,12 @@ def main() -> int:
         else:
             labels = generate_matrix.event_labels() if args.event_name == "pull_request" else []
             platforms, _ = generate_matrix.select_platforms(rules, changed, args.event_name, labels)
+        # Compute the not-onboarded inventory over every enabled platform.
+        # Narrowing a request must not redefine fleet-wide onboarding state.
+        # Execution and direct-coverage checks still use the selected platforms.
         platform_units = {
             name: unit_group_routing.load_platform(configs_dir / f"{name}.yml")
-            for name in platforms
+            for name in sorted(rules)
         }
         plan = build_plan(
             event_name=args.event_name,
@@ -854,10 +816,7 @@ def main() -> int:
             separators=(",", ":"),
         )
     )
-    print(
-        "unwired_planned_groups="
-        + json.dumps(plan["unwired_planned_groups"], separators=(",", ":"))
-    )
+    print("not_onboarded_groups=" + json.dumps(plan["not_onboarded_groups"], separators=(",", ":")))
     print(
         "platforms="
         + json.dumps(

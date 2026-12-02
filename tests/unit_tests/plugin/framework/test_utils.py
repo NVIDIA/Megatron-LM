@@ -10,11 +10,7 @@ def test_get_device_type_for_comm_handles_single_and_group_lists(monkeypatch):
     cpu_group = object()
     device_group = object()
     backends = {cpu_group: "cpu:gloo", device_group: "nccl"}
-    monkeypatch.setattr(
-        utils.torch.distributed,
-        "get_backend",
-        lambda group: backends[group],
-    )
+    monkeypatch.setattr(utils.torch.distributed, "get_backend", lambda group: backends[group])
     monkeypatch.setattr(utils, "cur_platform", SimpleNamespace(device_name=lambda: "cuda"))
 
     assert utils.get_device_type_for_comm(cpu_group) == "cpu"
@@ -67,15 +63,9 @@ def test_reduce_aux_losses_tracker_uses_configured_groups(monkeypatch):
     }
     reductions = []
 
+    monkeypatch.setattr(moe_utils, "get_moe_layer_wise_logging_tracker", lambda: tracker)
     monkeypatch.setattr(
-        moe_utils,
-        "get_moe_layer_wise_logging_tracker",
-        lambda: tracker,
-    )
-    monkeypatch.setattr(
-        utils.parallel_state,
-        "get_pipeline_model_parallel_group",
-        lambda: pipeline_groups,
+        utils.parallel_state, "get_pipeline_model_parallel_group", lambda: pipeline_groups
     )
     monkeypatch.setattr(utils.torch.distributed, "get_backend", lambda group: "nccl")
     monkeypatch.setattr(

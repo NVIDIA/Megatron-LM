@@ -34,6 +34,7 @@ global:
   - .rst
   shared_paths:
   - tests/unit_tests/conftest.py
+  - tests/unit_tests/plugin/__init__.py
   - .gitignore
   - .flagcicd/
   - .github/
@@ -56,20 +57,14 @@ coverage:
   - megatron/core/
   # Reported denominator only; collection still measures every source file.
   omit:
-  # Test code, not code under test.
-  - megatron/plugin/tests/
   # Owned by planned groups that no platform executes yet. Remove an entry
   # when its group becomes active.
   - megatron/core/inference/
-  - megatron/core/ssm/
-  - megatron/core/resharding/
   - megatron/core/export/
 test_groups:
 - name: core
   description: Model-parallel configuration, process groups, and root unit tests.
-  status: active
   paths:
-  - tests/unit_tests/test_*.py
   - megatron/core/__init__.py
   - megatron/core/_rank_utils.py
   - megatron/core/_slurm_utils.py
@@ -101,82 +96,84 @@ test_groups:
   - megatron/core/timers.py
   - megatron/core/typed_torch.py
   - megatron/core/utils.py
+  test_targets:
+  - tests/unit_tests/test_*.py
   depends_on: []
 - name: models
   description: Model construction, configuration, and forward paths.
-  status: active
   paths:
   - megatron/core/models/
+  test_targets:
   - tests/unit_tests/models/
   depends_on:
   - core
-- name: transformer
-  description: Transformer blocks, attention, and layer specifications.
-  status: active
-  paths:
-  - megatron/core/transformer/
-  - tests/unit_tests/transformer/
-  depends_on:
-  - models
 - name: distributed
   description: Distributed data parallel, gradient sync, and communication state.
-  status: active
   paths:
   - megatron/core/distributed/
+  test_targets:
   - tests/unit_tests/distributed/
   depends_on:
   - pipeline_parallel
   - tensor_parallel
+- name: dist_checkpointing
+  description: Distributed checkpoint serialization and loading.
+  paths:
+  - megatron/core/dist_checkpointing/
+  test_targets:
+  - tests/unit_tests/dist_checkpointing/
+  depends_on: []
 - name: tensor_parallel
   description: Tensor-parallel mappings and parameter sharding.
-  status: active
   paths:
   - megatron/core/tensor_parallel/
+  test_targets:
   - tests/unit_tests/tensor_parallel/
   depends_on:
   - models
 - name: pipeline_parallel
   description: Pipeline schedules, rank layout, and microbatch flow.
-  status: active
   paths:
   - megatron/core/pipeline_parallel/
+  test_targets:
   - tests/unit_tests/pipeline_parallel/
   depends_on:
   - models
-- name: dist_checkpointing
-  description: Distributed checkpoint serialization and loading.
-  status: active
-  paths:
-  - megatron/core/dist_checkpointing/
-  - tests/unit_tests/dist_checkpointing/
-  depends_on: []
 - name: data
   description: Dataset construction and data loading.
-  status: active
   paths:
   - megatron/core/datasets/
   - megatron/training/datasets/
+  test_targets:
   - tests/unit_tests/data/
   depends_on:
   - core
 - name: fusions
   description: Fused operators and fused layer paths.
-  status: active
   paths:
   - megatron/core/fusions/
+  test_targets:
   - tests/unit_tests/fusions/
   depends_on:
   - transformer
   - models
+- name: transformer
+  description: Transformer blocks, attention, and layer specifications.
+  paths:
+  - megatron/core/transformer/
+  test_targets:
+  - tests/unit_tests/transformer/
+  depends_on:
+  - models
 - name: others
   description: Post-training, tokenizer, and utility tests grouped by the platform
     configs.
-  status: active
   paths:
   - megatron/core/post_training/
   - megatron/core/tokenizers/
   - megatron/post_training/
   - megatron/training/utils/
+  test_targets:
   - tests/unit_tests/post_training/
   - tests/unit_tests/tokenizers/
   - tests/unit_tests/utils/
@@ -184,38 +181,34 @@ test_groups:
   - core
 - name: optimizer
   description: Optimizer implementations and parameter schedulers.
-  status: active
   paths:
   - megatron/core/optimizer/
+  test_targets:
   - tests/unit_tests/optimizer/
   depends_on:
   - core
 - name: inference
   description: Inference engine, inference parameters, and serving entry points.
-  status: planned
-  reason: No platform declares an inference execution group yet.
   paths:
   - examples/inference/
   - megatron/core/inference/
   - megatron/inference/
+  test_targets:
   - tests/unit_tests/inference/
   depends_on:
   - models
 - name: rl
   description: Reinforcement-learning agents, rollout, and serving paths.
-  status: planned
-  reason: No platform declares an RL execution group yet.
   paths:
   - train_rl.py
   - examples/rl/
   - megatron/rl/
+  test_targets:
   - tests/unit_tests/rl/
   depends_on:
   - core
 - name: training
   description: Training loop, checkpointing, initialization, and argument parsing.
-  status: planned
-  reason: No platform declares a training-loop execution group yet.
   paths:
   - pretrain_gpt.py
   - pretrain_hybrid.py
@@ -233,101 +226,96 @@ test_groups:
   - megatron/training/*.py
   - megatron/training/config/
   - megatron/training/models/
+  test_targets:
   - tests/unit_tests/training/
   depends_on:
   - core
   - models
 - name: ssm
   description: State-space model layers.
-  status: planned
-  reason: No platform declares an SSM execution group yet.
   paths:
   - megatron/core/ssm/
+  test_targets:
   - tests/unit_tests/ssm/
   depends_on:
   - models
   - transformer
 - name: resharding
   description: Checkpoint resharding between parallel layouts.
-  status: planned
-  reason: No platform declares a resharding execution group yet.
   paths:
   - megatron/core/resharding/
+  test_targets:
   - tests/unit_tests/resharding/
   depends_on:
   - dist_checkpointing
   - distributed
 - name: export
   description: Model export paths.
-  status: planned
-  reason: No platform declares a model-export execution group yet.
   paths:
   - examples/export/
   - megatron/core/export/
+  test_targets:
   - tests/unit_tests/export/
   depends_on:
   - models
 - name: extensions
   description: Transformer Engine and third-party extension interfaces.
-  status: active
   paths:
   - megatron/core/extensions/
+  test_targets:
   - tests/unit_tests/extension/
   depends_on:
   - core
   - models
 - name: a2a_overlap
   description: All-to-all overlap tests.
-  status: active
-  paths:
+  paths: []
+  test_targets:
   - tests/unit_tests/a2a_overlap/
   depends_on:
   - distributed
 - name: elastification
   description: Elastic training orchestration.
-  status: planned
-  reason: No platform declares an elastic-training execution group yet.
   paths:
   - megatron/elastification/
+  test_targets:
   - tests/unit_tests/elastification/
   depends_on:
   - core
 - name: plugin
   description: Plugin framework and vendor plugin code.
-  status: active
   execution_group: core
   paths:
   - megatron/plugin/
-  - megatron/plugin/tests/
+  test_targets:
+  - tests/unit_tests/plugin/framework/
   depends_on:
   - core
 - name: dsa_kernel
   description: DSA fused-kernel accuracy and performance tests under the plugin test
     tree.
-  status: planned
-  reason: No SM90+ CI runner is available; onboard this group when Hopper-class hardware is provided.
-  paths:
-  - tests/unit_tests/plugin/
+  paths: []
+  test_targets:
+  - tests/unit_tests/plugin/dsa_kernel/
   depends_on:
   - core
   - transformer
 - name: flagcicd_cov
   description: FlagCICD supplementary coverage cases, kept apart from developer-owned
     tests.
-  status: active
   # Supplementary cases must never lengthen a pull request run.
   stages:
   - nightly
   - manual
-  paths:
+  paths: []
+  test_targets:
   - tests/unit_tests/flagcicd_cov/
   depends_on:
   - core
 - name: tools
   description: Repository tooling tests.
-  status: planned
-  reason: No platform declares a CPU-only tools execution group yet.
-  paths:
+  paths: []
+  test_targets:
   - tests/unit_tests/tools/
   depends_on:
   - core

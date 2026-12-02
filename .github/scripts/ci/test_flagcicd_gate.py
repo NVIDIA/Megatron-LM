@@ -7,6 +7,7 @@ import copy
 import pathlib
 import unittest
 
+import flagcicd_contract
 import flagcicd_gate
 import generate_test_plan
 
@@ -84,67 +85,6 @@ class GateTests(unittest.TestCase):
         ]
         self.assertEqual(flagcicd_gate.verify_attestations(plan, attestations), [])
 
-    def test_planned_onboarding_summary_reports_actual_results(self) -> None:
-        plan = copy.deepcopy(self.plan)
-        platform = plan["platforms"][0]
-        platform["config_identity"]["planned_execution"] = [
-            {"name": "planned-inference", "paths": ["tests/unit_tests/inference/test_new.py"]}
-        ]
-        evidence = {
-            "schema_version": 1,
-            "reports": {
-                name: {"tests": 1, "passed": 1, "skipped": 0, "failures": 0, "errors": 0}
-                for name in platform["junit_reports"]
-            },
-        }
-        report = {
-            "plan_hash": plan["plan_hash"],
-            "platform": "cuda",
-            "device": "a100",
-            "executed_groups": ["planned-inference"],
-            "groups": [{"name": "planned-inference", "exit_code": 0, "evidence": evidence}],
-        }
-        summary = flagcicd_gate.planned_onboarding_summary(plan, [report])
-        self.assertIn("Pending permanent onboarding", summary)
-        self.assertIn(
-            "| `inference` | `tests/unit_tests/inference/test_new.py` | `cuda` | `a100` | Passed |",
-            summary,
-        )
-        self.assertIn("Missing result", flagcicd_gate.planned_onboarding_summary(plan, []))
-        report["groups"][0]["exit_code"] = 1
-        self.assertIn("| Failed |", flagcicd_gate.planned_onboarding_summary(plan, [report]))
-        report["groups"][0]["exit_code"] = 0
-        for counts in evidence["reports"].values():
-            counts.update(passed=0, skipped=1)
-        self.assertIn("all-skipped", flagcicd_gate.planned_onboarding_summary(plan, [report]))
-        report["plan_hash"] = "wrong"
-        self.assertIn(
-            "plan hash mismatch", flagcicd_gate.planned_onboarding_summary(plan, [report])
-        )
-        self.assertIn(
-            "duplicate results", flagcicd_gate.planned_onboarding_summary(plan, [report, report])
-        )
-        platform["devices"].append("h100")
-        self.assertIn(
-            "| `h100` | Missing result |", flagcicd_gate.planned_onboarding_summary(plan, [report])
-        )
-        self.assertEqual(flagcicd_gate.planned_onboarding_summary(self.plan, []), "")
-
-    def test_planned_onboarding_summary_shows_platform_skip_reason(self) -> None:
-        plan = copy.deepcopy(self.plan)
-        plan["platforms"][0]["planned_skipped"] = [
-            {
-                "name": "planned-inference",
-                "paths": ["tests/unit_tests/inference/test_new.py"],
-                "skip_reason": "Runtime lacks dependency <test>|extra",
-            }
-        ]
-        summary = flagcicd_gate.planned_onboarding_summary(plan, [])
-        self.assertIn("Skipped (unsupported on cuda)", summary)
-        self.assertIn("Runtime lacks dependency &lt;test&gt;&#124;extra", summary)
-        self.assertIn("tests/unit_tests/inference/test_new.py", summary)
-        self.assertNotIn("Missing result", summary)
-
     def test_stage_excluded_group_cannot_be_selected(self) -> None:
         plan = copy.deepcopy(self.plan)
         self.assertIn("flagcicd_cov", plan["expected_unit_groups"]["cuda"])
@@ -167,7 +107,7 @@ class GateTests(unittest.TestCase):
         plan["stage"] = "pr"
         plan["stage_excluded_groups"] = ["flagcicd_cov"]
         cuda = next(item for item in plan["platforms"] if item["name"] == "cuda")
-        cuda["planned"] = [
+        cuda["ignored"] = [
             group for group in cuda["selected_groups"] if group["name"] == "flagcicd_cov"
         ]
         cuda["selected_groups"] = [
@@ -180,7 +120,7 @@ class GateTests(unittest.TestCase):
             required_statuses=["ready"],
             allow_catalog_partial=True,
         )
-        self.assertIn("cuda planned contains groups excluded from stage 'pr': flagcicd_cov", errors)
+        self.assertIn("cuda ignored contains groups excluded from stage 'pr': flagcicd_cov", errors)
 
     def test_plan_policy_and_hash_are_checked(self) -> None:
         plan = copy.deepcopy(self.plan)
@@ -208,6 +148,29 @@ class GateTests(unittest.TestCase):
             matrix=generate_test_plan.execution_matrix(plan),
         )
         self.assertTrue(any("blocked plans" in error for error in errors))
+
+    def test_partial_status_cannot_waive_a_direct_ignored_group(self) -> None:
+        plan = copy.deepcopy(self.plan)
+        plan["plan_status"] = "partial"
+        plan["direct_groups"] = ["inference"]
+        # Even a legacy advisory gap must fail the execution gate.
+        plan["direct_gaps"] = [{"group": "inference", "status": "ignored"}]
+        policy = {"required_plan_status": ["ready", "partial"], "allow_catalog_partial": True}
+        plan["gate_policy"] = policy
+        for gaps in (plan["direct_gaps"], []):
+            with self.subTest(gaps=gaps):
+                plan["direct_gaps"] = gaps
+                plan["plan_hash"] = flagcicd_contract.plan_hash(plan)
+                errors = flagcicd_gate.verify_plan(
+                    plan,
+                    expected_hash=plan["plan_hash"],
+                    expected_groups=plan["expected_unit_groups"],
+                    required_statuses=policy["required_plan_status"],
+                    allow_catalog_partial=True,
+                )
+                self.assertEqual(
+                    errors, ["directly affected groups have no selected executor: inference"]
+                )
 
     def test_matrix_rejects_duplicates_and_malformed_entries(self) -> None:
         plan = copy.deepcopy(self.plan)

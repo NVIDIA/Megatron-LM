@@ -3,18 +3,18 @@ import sys
 import unittest
 
 from megatron.plugin.decorators import (
-    _plugin_registry,
-    _plugin_impl_cache,
-    _original_impl_cache,
-    _lazy_registry,
     _DEFAULT_VENDOR,
     _get_preferred_vendor,
+    _lazy_registry,
+    _original_impl_cache,
+    _plugin_impl_cache,
+    _plugin_registry,
     _target_to_method_key,
-    register_override_method,
     get_override_method,
-    override,
     overridable,
+    override,
     register,
+    register_override_method,
 )
 
 
@@ -39,7 +39,10 @@ class TestRegisterOverrideMethod(unittest.TestCase):
 
     def test_register_default_vendor(self):
         """When vendor is not specified, register to 'default'."""
-        def fn(): return "default_impl"
+
+        def fn():
+            return "default_impl"
+
         register_override_method("A.foo", fn)
 
         self.assertIn("A.foo", _plugin_registry)
@@ -48,7 +51,10 @@ class TestRegisterOverrideMethod(unittest.TestCase):
 
     def test_register_named_vendor(self):
         """When vendor is specified, register to the corresponding vendor."""
-        def fn_musa(): return "musa_impl"
+
+        def fn_musa():
+            return "musa_impl"
+
         register_override_method("A.foo", fn_musa, vendor="musa")
 
         self.assertIn("musa", _plugin_registry["A.foo"])
@@ -56,9 +62,15 @@ class TestRegisterOverrideMethod(unittest.TestCase):
 
     def test_register_multiple_vendors(self):
         """Multiple vendors register the same method_key."""
-        def fn_default(): return "default"
-        def fn_musa(): return "musa"
-        def fn_txda(): return "txda"
+
+        def fn_default():
+            return "default"
+
+        def fn_musa():
+            return "musa"
+
+        def fn_txda():
+            return "txda"
 
         register_override_method("A.foo", fn_default)
         register_override_method("A.foo", fn_musa, vendor="musa")
@@ -71,7 +83,10 @@ class TestRegisterOverrideMethod(unittest.TestCase):
 
     def test_vendor_case_insensitive(self):
         """Vendor name is case-insensitive."""
-        def fn(): return "impl"
+
+        def fn():
+            return "impl"
+
         register_override_method("A.foo", fn, vendor="MUSA")
         self.assertIn("musa", _plugin_registry["A.foo"])
 
@@ -92,8 +107,13 @@ class TestGetOverrideMethod(unittest.TestCase):
 
     def test_default_vendor_selected_when_no_prefer(self):
         """When MG_FL_PREFER is not set, select the default vendor."""
-        def fn_default(): return "default"
-        def fn_musa(): return "musa"
+
+        def fn_default():
+            return "default"
+
+        def fn_musa():
+            return "musa"
+
         register_override_method("A.foo", fn_default)
         register_override_method("A.foo", fn_musa, vendor="musa")
 
@@ -102,8 +122,13 @@ class TestGetOverrideMethod(unittest.TestCase):
 
     def test_prefer_selects_correct_vendor(self):
         """When MG_FL_PREFER=musa, select the musa implementation."""
-        def fn_default(): return "default"
-        def fn_musa(): return "musa"
+
+        def fn_default():
+            return "default"
+
+        def fn_musa():
+            return "musa"
+
         register_override_method("A.foo", fn_default)
         register_override_method("A.foo", fn_musa, vendor="musa")
 
@@ -113,8 +138,13 @@ class TestGetOverrideMethod(unittest.TestCase):
 
     def test_prefer_txda(self):
         """When MG_FL_PREFER=txda, select the txda implementation."""
-        def fn_default(): return "default"
-        def fn_txda(): return "txda"
+
+        def fn_default():
+            return "default"
+
+        def fn_txda():
+            return "txda"
+
         register_override_method("A.foo", fn_default)
         register_override_method("A.foo", fn_txda, vendor="txda")
 
@@ -124,7 +154,10 @@ class TestGetOverrideMethod(unittest.TestCase):
 
     def test_prefer_nonexistent_vendor_fallback_to_default(self):
         """When the vendor specified by MG_FL_PREFER does not exist, fallback to default."""
-        def fn_default(): return "default"
+
+        def fn_default():
+            return "default"
+
         register_override_method("A.foo", fn_default)
 
         os.environ["MG_FL_PREFER"] = "nonexistent"
@@ -133,8 +166,13 @@ class TestGetOverrideMethod(unittest.TestCase):
 
     def test_multiple_vendors_no_default_no_prefer_returns_none(self):
         """Multiple non-default vendors without MG_FL_PREFER set -> return None."""
-        def fn_musa(): return "musa"
-        def fn_txda(): return "txda"
+
+        def fn_musa():
+            return "musa"
+
+        def fn_txda():
+            return "txda"
+
         register_override_method("A.foo", fn_musa, vendor="musa")
         register_override_method("A.foo", fn_txda, vendor="txda")
 
@@ -143,7 +181,10 @@ class TestGetOverrideMethod(unittest.TestCase):
 
     def test_prefer_empty_string_treated_as_unset(self):
         """MG_FL_PREFER="" is treated as unset."""
-        def fn_default(): return "default"
+
+        def fn_default():
+            return "default"
+
         register_override_method("A.foo", fn_default)
 
         os.environ["MG_FL_PREFER"] = ""
@@ -152,7 +193,10 @@ class TestGetOverrideMethod(unittest.TestCase):
 
     def test_prefer_case_insensitive(self):
         """MG_FL_PREFER value is case-insensitive."""
-        def fn_musa(): return "musa"
+
+        def fn_musa():
+            return "musa"
+
         register_override_method("A.foo", fn_musa, vendor="musa")
 
         os.environ["MG_FL_PREFER"] = "MUSA"
@@ -171,6 +215,7 @@ class TestOverrideDecorator(unittest.TestCase):
 
     def test_override_default_vendor(self):
         """@override registers to default when vendor is not specified."""
+
         @override("MyClass", "my_method")
         def my_method(self):
             return "overridden"
@@ -180,6 +225,7 @@ class TestOverrideDecorator(unittest.TestCase):
 
     def test_override_with_vendor(self):
         """@override with a specified vendor."""
+
         @override("MyClass", "my_method", vendor="musa")
         def my_method_musa(self):
             return "musa"
@@ -188,6 +234,7 @@ class TestOverrideDecorator(unittest.TestCase):
 
     def test_override_multiple_vendors_same_method(self):
         """Multiple vendors register the same method using @override."""
+
         @override("MyClass", "compute", vendor="default")
         def compute_default(self, x):
             return x + 1
@@ -223,6 +270,7 @@ class TestOverridableDecorator(unittest.TestCase):
 
     def test_no_override_uses_original(self):
         """When no override is registered, use the original implementation."""
+
         @overridable
         def my_func(x):
             return x * 2
@@ -406,14 +454,15 @@ class TestRegisterFunction(unittest.TestCase):
         """get_override_method should resolve lazy registry entries."""
         # Create a temporary module with a test function
         import types
-        test_module = types.ModuleType("megatron.plugin.tests._test_lazy_target")
+
+        test_module = types.ModuleType("tests.unit_tests.plugin.framework._test_lazy_target")
         test_module.my_func = lambda: "lazy_resolved"
-        sys.modules["megatron.plugin.tests._test_lazy_target"] = test_module
+        sys.modules["tests.unit_tests.plugin.framework._test_lazy_target"] = test_module
 
         try:
             register(
                 target="megatron.core.tests._test_lazy_target.my_func",
-                impl="megatron.plugin.tests._test_lazy_target.my_func",
+                impl="tests.unit_tests.plugin.framework._test_lazy_target.my_func",
             )
             result = get_override_method("_test_lazy_target.my_func")
             self.assertIsNotNone(result)
@@ -421,17 +470,17 @@ class TestRegisterFunction(unittest.TestCase):
             # After resolution, should be in _plugin_registry
             self.assertIn("_test_lazy_target.my_func", _plugin_registry)
         finally:
-            del sys.modules["megatron.plugin.tests._test_lazy_target"]
+            del sys.modules["tests.unit_tests.plugin.framework._test_lazy_target"]
 
     def test_eager_registry_takes_priority(self):
         """If eager registry has an entry, lazy registry is not consulted."""
-        def eager_fn(): return "eager"
+
+        def eager_fn():
+            return "eager"
+
         register_override_method("foo.bar", eager_fn)
 
-        register(
-            target="megatron.core.foo.bar",
-            impl="megatron.plugin.foo.bar",
-        )
+        register(target="megatron.core.foo.bar", impl="megatron.plugin.foo.bar")
         result = get_override_method("foo.bar")
         self.assertEqual(result(), "eager")
 
@@ -447,6 +496,7 @@ class TestOverridableClass(unittest.TestCase):
 
     def test_no_override_returns_original_instance(self):
         """Without override registered, instantiation returns original class instance."""
+
         @overridable
         class MyClass:
             def __init__(self, value):
@@ -462,6 +512,7 @@ class TestOverridableClass(unittest.TestCase):
 
     def test_override_returns_override_instance(self):
         """With override registered, instantiation returns override class instance."""
+
         @overridable
         class MyClass:
             def __init__(self, value):
@@ -492,6 +543,7 @@ class TestOverridableClass(unittest.TestCase):
 
     def test_override_class_isinstance_compatible(self):
         """Override class instances pass isinstance check against original."""
+
         @overridable
         class BaseScheduler:
             def __init__(self):
@@ -513,6 +565,7 @@ class TestOverridableClass(unittest.TestCase):
 
     def test_subclass_not_affected(self):
         """Subclassing the overridable class works normally."""
+
         @overridable
         class MyBase:
             def __init__(self, x):
@@ -528,6 +581,7 @@ class TestOverridableClass(unittest.TestCase):
 
     def test_class_preserves_name(self):
         """Decorated class preserves __name__ and __qualname__."""
+
         @overridable
         class FancyClass:
             pass
@@ -536,6 +590,7 @@ class TestOverridableClass(unittest.TestCase):
 
     def test_class_apply_dispatches_to_override(self):
         """Class-level apply calls route to the override class when registered."""
+
         @overridable
         class OriginalFunction:
             @classmethod
@@ -557,7 +612,8 @@ class TestOverridableClass(unittest.TestCase):
     def test_lazy_register_class(self):
         """register() with class target resolves lazily."""
         import types
-        test_module = types.ModuleType("megatron.plugin.tests._test_cls_override")
+
+        test_module = types.ModuleType("tests.unit_tests.plugin.framework._test_cls_override")
 
         @overridable
         class OriginalCls:
@@ -570,7 +626,7 @@ class TestOverridableClass(unittest.TestCase):
                 self.source = "override"
 
         test_module.OverrideCls = OverrideCls
-        sys.modules["megatron.plugin.tests._test_cls_override"] = test_module
+        sys.modules["tests.unit_tests.plugin.framework._test_cls_override"] = test_module
 
         try:
             # Construct target path matching the key format
@@ -579,14 +635,14 @@ class TestOverridableClass(unittest.TestCase):
             # register with a target that produces the right method_key
             register(
                 target=f"megatron.core.{module_name}.OriginalCls",
-                impl="megatron.plugin.tests._test_cls_override.OverrideCls",
+                impl="tests.unit_tests.plugin.framework._test_cls_override.OverrideCls",
             )
 
             obj = OriginalCls()
             self.assertEqual(obj.source, "override")
             self.assertIsInstance(obj, OriginalCls)
         finally:
-            del sys.modules["megatron.plugin.tests._test_cls_override"]
+            del sys.modules["tests.unit_tests.plugin.framework._test_cls_override"]
 
 
 if __name__ == "__main__":

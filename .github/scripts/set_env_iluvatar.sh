@@ -27,12 +27,6 @@ configure_iluvatar_runtime() {
   # on the default path; the FlagGems Triton autotune hang it was meant to avoid
   # is now bounded by the per-test timeout instead.
   local per_op='rmsnorm_bwd_add=impl:vendor.iluvatar;te_general_grouped_gemm=impl:vendor.iluvatar'
-  # Prepared TE wheels may replace the image's Python files. Reapply the
-  # validated reference fix after installation, using the image's version guard.
-  if [ -f /opt/megatron-image/apply_te_fl_patches.py ]; then
-    "$CI_PYTHON_BIN" /opt/megatron-image/apply_te_fl_patches.py
-    per_op+=';multi_tensor_sgd=impl:reference.torch'
-  fi
   ci_export_env TE_FL_PER_OP "$per_op"
   ci_export_env CUDA_DEVICE_MAX_CONNECTIONS 1
   ci_export_env NCCL_DEBUG WARN

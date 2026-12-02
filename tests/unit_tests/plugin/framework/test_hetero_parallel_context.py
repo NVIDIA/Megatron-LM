@@ -43,10 +43,7 @@ def test_rank_mapper_orders_devices_and_translates_ranks(monkeypatch):
 
     monkeypatch.setattr(parallel_context.torch.distributed, "all_gather_object", all_gather_object)
     mapper = parallel_context.RankMapper(
-        SimpleNamespace(
-            hetero_device_types=["cuda", "musa"],
-            hetero_current_device_type="musa",
-        )
+        SimpleNamespace(hetero_device_types=["cuda", "musa"], hetero_current_device_type="musa")
     )
 
     assert mapper.to_physical_ranks([0, 1, 2, 3]) == [0, 2, 1, 3]
@@ -154,10 +151,7 @@ def test_parallel_context_global_group_accessors_and_dp_coefficient():
 
     assert context.get_global_process_group("tp-pp", check_initialized=True) is group
     assert context.get_global_group_ranks("tp-pp", check_initialized=True) == [0, 1]
-    assert context.get_global_all_group_ranks("tp-pp", check_initialized=True) == [
-        [0, 1],
-        [2, 3],
-    ]
+    assert context.get_global_all_group_ranks("tp-pp", check_initialized=True) == [[0, 1], [2, 3]]
     assert context.get_model_parallel_group() is group
     assert context.get_model_parallel_src_rank() == 0
 
@@ -264,11 +258,7 @@ def test_parallel_context_inter_mesh_slices_and_global_group_building(monkeypatc
     first = _Mesh(0, {"tp": 2, "cp": 1, "dp": 2, "pp": 2}, {"tp": 1, "ep": 1, "dp": 4, "pp": 2})
     second = _Mesh(1000, {"tp": 1, "cp": 1, "dp": 1, "pp": 2}, {"tp": 1, "ep": 1, "dp": 1, "pp": 2})
     first.groups = {"tp-pp": [[100, 101]], "pp": [[100, 101]], "exp_tp-ep-pp": [[100, 101]]}
-    second.groups = {
-        "tp-pp": [[1000, 1001]],
-        "pp": [[1000, 1001]],
-        "exp_tp-ep-pp": [[1000, 1001]],
-    }
+    second.groups = {"tp-pp": [[1000, 1001]], "pp": [[1000, 1001]], "exp_tp-ep-pp": [[1000, 1001]]}
     context._process_meshes = [first, second]
 
     context.build_inter_mesh_process_groups(first, second)
@@ -401,10 +391,18 @@ def test_parallel_context_group_getters_and_rank_navigation_paths(monkeypatch):
     assert context.get_pipeline_model_parallel_group(local_pp_group=True).desc == "pp"
     assert context.get_data_parallel_group().desc == "dp"
     assert context.get_data_parallel_group(with_context_parallel=True).desc == "dp-cp"
-    assert context.get_data_parallel_group(with_context_parallel=True, partial_data_parallel=True).desc == "intra-dp-cp"
+    assert (
+        context.get_data_parallel_group(with_context_parallel=True, partial_data_parallel=True).desc
+        == "intra-dp-cp"
+    )
     assert context.get_data_parallel_group_gloo().desc == "dp_gloo"
     assert context.get_data_parallel_group_gloo(with_context_parallel=True).desc == "dp-cp_gloo"
-    assert context.get_data_parallel_group_gloo(with_context_parallel=True, partial_data_parallel=True).desc == "intra-dp-cp_gloo"
+    assert (
+        context.get_data_parallel_group_gloo(
+            with_context_parallel=True, partial_data_parallel=True
+        ).desc
+        == "intra-dp-cp_gloo"
+    )
     assert context.get_inter_partial_data_parallel_group().desc == "inter-dp-cp"
     assert context.get_context_parallel_group().desc == "cp"
     assert context.get_context_parallel_global_ranks() == [1, 3]
@@ -415,7 +413,10 @@ def test_parallel_context_group_getters_and_rank_navigation_paths(monkeypatch):
     assert context.get_amax_reduction_group().desc == "tp-dp"
     assert context.get_amax_reduction_group(tp_only_amax_red=True).desc == "tp"
     assert context.get_amax_reduction_group(with_context_parallel=True).desc == "tp-dp-cp"
-    assert context.get_amax_reduction_group(with_context_parallel=True, tp_only_amax_red=True).desc == "tp-cp"
+    assert (
+        context.get_amax_reduction_group(with_context_parallel=True, tp_only_amax_red=True).desc
+        == "tp-cp"
+    )
     assert context.get_tensor_and_data_parallel_group().desc == "tp-dp"
     assert context.get_tensor_and_data_parallel_group(with_context_parallel=True).desc == "tp-dp-cp"
     assert context.get_tensor_and_context_parallel_group().desc == "tp-cp"
@@ -461,7 +462,10 @@ def test_parallel_context_world_rank_expert_and_encoder_decoder_paths(monkeypatc
 
     assert context.get_data_parallel_world_size() == 3
     assert context.get_data_parallel_world_size(with_context_parallel=True) == 4
-    assert context.get_data_parallel_world_size(with_context_parallel=True, partial_data_parallel=True) == 2
+    assert (
+        context.get_data_parallel_world_size(with_context_parallel=True, partial_data_parallel=True)
+        == 2
+    )
     assert context.get_data_parallel_rank() == 0
     assert context.get_context_parallel_world_size() == 2
     assert context.get_context_parallel_rank() == 0

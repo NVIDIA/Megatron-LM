@@ -173,6 +173,17 @@ jobs:
           source "$GITHUB_WORKSPACE/.github/scripts/set_env_common.sh"
           ci_install_runtime_packages
 
+      - name: Install shared unit test dependencies
+        env:
+          # Match uv.lock and retain Python 3.10 support in vendor images.
+          CI_RUNTIME_PIP_PACKAGES_JSON: '["multi-storage-client==0.51.0"]'
+          CI_RUNTIME_PIP_INSTALL_ARGS_JSON: ${{ inputs.te_fl_install_pip_args }}
+        run: |
+          set -euo pipefail
+          source "$GITHUB_WORKSPACE/.github/scripts/set_env_common.sh"
+          ci_install_runtime_packages
+          "${CI_PYTHON_BIN:-python3}" -c "import multistorageclient; print('MSC:', multistorageclient.__file__)"
+
       - name: Download prepared TE-FL wheel
         uses: actions/download-artifact@v4
         with:

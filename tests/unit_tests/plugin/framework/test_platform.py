@@ -89,8 +89,7 @@ class TestPlatformRegister(unittest.TestCase):
         """A platform that is not available should not appear in PLATFORMS."""
         # Mock a platform whose is_available returns False
         with patch(
-            "megatron.plugin.platform.platform_cpu.PlatformCPU.is_available",
-            return_value=False,
+            "megatron.plugin.platform.platform_cpu.PlatformCPU.is_available", return_value=False
         ):
             platform_register.register_platforms()
             self.assertNotIn("cpu", platform_register.PLATFORMS)
@@ -316,6 +315,7 @@ class TestPlatformCPU(unittest.TestCase):
         """on_accelerator returns True for cpu tensor."""
         try:
             import torch
+
             t = torch.tensor([1.0])
             self.assertTrue(self.cpu.on_accelerator(t))
         except ImportError:
@@ -325,6 +325,7 @@ class TestPlatformCPU(unittest.TestCase):
         """pin_memory works on a CPU tensor."""
         try:
             import torch
+
             t = torch.tensor([1.0])
             pinned = self.cpu.pin_memory(t)
             self.assertIsNotNone(pinned)
@@ -581,31 +582,29 @@ class TestMockedVendorPlatforms(unittest.TestCase):
 
     def test_cuda_platform_rejects_compatibility_facade_with_native_device_type(self):
         """A torch.cuda compatibility facade must not register as native CUDA."""
-        module = __import__(
-            "megatron.plugin.platform.platform_cuda", fromlist=["PlatformCUDA"]
-        )
+        module = __import__("megatron.plugin.platform.platform_cuda", fromlist=["PlatformCUDA"])
 
         accelerator = _FakeAccelerator()
         fake_torch = _fake_torch_for_platform("cuda", accelerator)
         fake_torch.device = lambda name, index=None: types.SimpleNamespace(type="gcu")
 
-        with patch.dict(sys.modules, {"torch": fake_torch}), patch.object(
-            module, "torch", fake_torch
+        with (
+            patch.dict(sys.modules, {"torch": fake_torch}),
+            patch.object(module, "torch", fake_torch),
         ):
             self.assertFalse(module.PlatformCUDA().is_available())
 
     def test_cuda_platform_accepts_matching_native_device_type(self):
         """Native CUDA remains available when the device identity is consistent."""
-        module = __import__(
-            "megatron.plugin.platform.platform_cuda", fromlist=["PlatformCUDA"]
-        )
+        module = __import__("megatron.plugin.platform.platform_cuda", fromlist=["PlatformCUDA"])
 
         accelerator = _FakeAccelerator()
         fake_torch = _fake_torch_for_platform("cuda", accelerator)
         fake_torch.device = lambda name, index=None: types.SimpleNamespace(type="cuda")
 
-        with patch.dict(sys.modules, {"torch": fake_torch}), patch.object(
-            module, "torch", fake_torch
+        with (
+            patch.dict(sys.modules, {"torch": fake_torch}),
+            patch.object(module, "torch", fake_torch),
         ):
             self.assertTrue(module.PlatformCUDA().is_available())
 
@@ -698,7 +697,10 @@ class TestMockedVendorPlatforms(unittest.TestCase):
                 graph = _FakeGraph()
             else:
                 self.assertIsInstance(graph, _FakeGraph)
-            self.assertEqual(platform.capture_to_graph(graph, "pool", "stream"), ("capture", graph, "pool", "stream"))
+            self.assertEqual(
+                platform.capture_to_graph(graph, "pool", "stream"),
+                ("capture", graph, "pool", "stream"),
+            )
             platform.replay_graph(graph)
             self.assertTrue(graph.replayed)
             self.assertEqual(platform.BFloat16Tensor, "bf16-tensor")
@@ -789,9 +791,11 @@ class TestMockedVendorPlatforms(unittest.TestCase):
         accelerator = _FakeAccelerator()
         fake_torch = _fake_torch_for_platform("npu", accelerator)
         fake_torch_npu = types.SimpleNamespace(npu=accelerator)
-        with patch.dict(sys.modules, {"torch": fake_torch, "torch_npu": fake_torch_npu}), patch.object(
-            module, "torch", fake_torch
-        ), patch.object(module, "torch_npu", fake_torch_npu, create=True):
+        with (
+            patch.dict(sys.modules, {"torch": fake_torch, "torch_npu": fake_torch_npu}),
+            patch.object(module, "torch", fake_torch),
+            patch.object(module, "torch_npu", fake_torch_npu, create=True),
+        ):
             platform = module.PlatformNPU()
             self.assertTrue(platform.is_available())
             self.assertEqual(platform.device_name(2), "npu:2")
@@ -959,6 +963,7 @@ class TestNPUPatchesManager(unittest.TestCase):
             self.assertIs(self.target.function, original)
             self.assertEqual(self.target.function(2), 2)
 
+
 # ---------- Auto-discovery: Interface Contract Tests for ALL Registered Platforms ----------
 
 
@@ -998,33 +1003,37 @@ class TestAllRegisteredPlatformsContract(unittest.TestCase):
 
     def test_is_platform_base_instance(self):
         """Every registered platform must be a PlatformBase subclass."""
-        self._for_each_platform(
-            lambda name, p: self.assertIsInstance(p, PlatformBase)
-        )
+        self._for_each_platform(lambda name, p: self.assertIsInstance(p, PlatformBase))
 
     def test_has_name_attribute(self):
         """Every platform must have a _name attribute matching its registry key."""
+
         def check(name, p):
             self.assertTrue(hasattr(p, '_name'))
             self.assertEqual(p._name, name)
+
         self._for_each_platform(check)
 
     def test_is_available_returns_bool(self):
         """is_available() must return a bool and be True (already registered)."""
+
         def check(name, p):
             result = p.is_available()
             self.assertIsInstance(result, bool)
             self.assertTrue(result)
+
         self._for_each_platform(check)
 
     # --- Device APIs ---
 
     def test_device_name_returns_string(self):
         """device_name() must return a string."""
+
         def check(name, p):
             result = p.device_name()
             self.assertIsInstance(result, str)
             self.assertGreater(len(result), 0)
+
         self._for_each_platform(check)
 
     def test_device_name_is_accepted_by_torch(self):
@@ -1047,6 +1056,7 @@ class TestAllRegisteredPlatformsContract(unittest.TestCase):
                         f"platform actually runs on and expose the vendor name "
                         f"via platform_name() instead."
                     )
+
         self._for_each_platform(check)
 
     def test_device_name_matches_device_type(self):
@@ -1064,13 +1074,16 @@ class TestAllRegisteredPlatformsContract(unittest.TestCase):
                 f"{name}: device_name() {p.device_name()!r} resolves to "
                 f"{device_type!r} but device(0) is {device.type!r}.",
             )
+
         self._for_each_platform(check)
 
     def test_current_device_name_returns_string(self):
         """current_device_name() must return a string."""
+
         def check(name, p):
             result = p.current_device_name()
             self.assertIsInstance(result, str)
+
         self._for_each_platform(check)
 
     def test_current_device_name_is_accepted_by_torch(self):
@@ -1086,83 +1099,105 @@ class TestAllRegisteredPlatformsContract(unittest.TestCase):
                     f"{name}.current_device_name() returned {value!r}, which "
                     f"torch rejects: {exc}"
                 )
+
         self._for_each_platform(check)
 
     def test_platform_name_matches_registry_key(self):
         """platform_name() must return the identity the platform is keyed by."""
+
         def check(name, p):
             self.assertEqual(p.platform_name(), name)
+
         self._for_each_platform(check)
 
     def test_device_count_returns_int(self):
         """device_count() must return a non-negative int."""
+
         def check(name, p):
             result = p.device_count()
             self.assertIsInstance(result, int)
             self.assertGreaterEqual(result, 0)
+
         self._for_each_platform(check)
 
     # --- Synchronization properties ---
 
     def test_is_synchronized_device_returns_bool(self):
         """is_synchronized_device() must return a bool."""
+
         def check(name, p):
             self.assertIsInstance(p.is_synchronized_device(), bool)
+
         self._for_each_platform(check)
 
     def test_use_host_timers_returns_bool(self):
         """use_host_timers() must return a bool."""
+
         def check(name, p):
             self.assertIsInstance(p.use_host_timers(), bool)
+
         self._for_each_platform(check)
 
     def test_resolves_data_dependency_returns_bool(self):
         """resolves_data_dependency() must return a bool."""
+
         def check(name, p):
             self.assertIsInstance(p.resolves_data_dependency(), bool)
+
         self._for_each_platform(check)
 
     def test_handles_memory_backpressure_returns_bool(self):
         """handles_memory_backpressure() must return a bool."""
+
         def check(name, p):
             self.assertIsInstance(p.handles_memory_backpressure(), bool)
+
         self._for_each_platform(check)
 
     # --- Data types ---
 
     def test_is_bf16_supported_returns_bool(self):
         """is_bf16_supported() must return a bool."""
+
         def check(name, p):
             self.assertIsInstance(p.is_bf16_supported(), bool)
+
         self._for_each_platform(check)
 
     def test_is_fp16_supported_returns_bool(self):
         """is_fp16_supported() must return a bool."""
+
         def check(name, p):
             self.assertIsInstance(p.is_fp16_supported(), bool)
+
         self._for_each_platform(check)
 
     def test_is_triton_supported_returns_bool(self):
         """is_triton_supported() must return a bool."""
+
         def check(name, p):
             self.assertIsInstance(p.is_triton_supported(), bool)
+
         self._for_each_platform(check)
 
     # --- Visible devices ---
 
     def test_visible_devices_envs_returns_list(self):
         """visible_devices_envs() must return a list of strings."""
+
         def check(name, p):
             result = p.visible_devices_envs()
             self.assertIsInstance(result, list)
             for item in result:
                 self.assertIsInstance(item, str)
+
         self._for_each_platform(check)
 
     # --- Compile backend ---
 
     def test_get_compile_backend_returns_string(self):
         """get_compile_backend() must return a string (after set)."""
+
         def check(name, p):
             try:
                 # Some platforms only have _compile_backend after set_compile_backend
@@ -1172,58 +1207,71 @@ class TestAllRegisteredPlatformsContract(unittest.TestCase):
             except (ValueError, AttributeError):
                 # Platform may not support inductor; skip gracefully
                 pass
+
         self._for_each_platform(check)
 
     # --- Monitoring APIs ---
 
     def test_temperature_returns_numeric(self):
         """temperature() must return a numeric value."""
+
         def check(name, p):
             result = self._call_monitoring_api(name, p, "temperature")
             self.assertIsInstance(result, (int, float))
+
         self._for_each_platform(check)
 
     def test_power_draw_returns_numeric(self):
         """power_draw() must return a numeric value."""
+
         def check(name, p):
             result = self._call_monitoring_api(name, p, "power_draw")
             self.assertIsInstance(result, (int, float))
+
         self._for_each_platform(check)
 
     def test_utilization_returns_numeric(self):
         """utilization() must return a numeric value."""
+
         def check(name, p):
             result = self._call_monitoring_api(name, p, "utilization")
             self.assertIsInstance(result, (int, float))
+
         self._for_each_platform(check)
 
     def test_clock_rate_returns_numeric(self):
         """clock_rate() must return a numeric value."""
+
         def check(name, p):
             result = self._call_monitoring_api(name, p, "clock_rate")
             self.assertIsInstance(result, (int, float))
+
         self._for_each_platform(check)
 
     # --- Synchronize should not raise ---
 
     def test_synchronize_does_not_raise(self):
         """synchronize() must not raise."""
+
         def check(name, p):
             try:
                 p.synchronize()
             except Exception as e:
                 self.fail(f"Platform '{name}' synchronize() raised: {e}")
+
         self._for_each_platform(check)
 
     # --- Empty cache should not raise ---
 
     def test_empty_cache_does_not_raise(self):
         """empty_cache() must not raise."""
+
         def check(name, p):
             try:
                 p.empty_cache()
             except Exception as e:
                 self.fail(f"Platform '{name}' empty_cache() raised: {e}")
+
         self._for_each_platform(check)
 
 
@@ -1494,9 +1542,7 @@ class TestKunLunXinDeviceContract(unittest.TestCase):
         """Regression: torch rejected 'kunlunxin' at every device= call site."""
         import torch
 
-        self.assertEqual(
-            torch.device(self.platform.device_name()).type, torch.device("cuda").type
-        )
+        self.assertEqual(torch.device(self.platform.device_name()).type, torch.device("cuda").type)
         self.assertEqual(torch.device(self.platform.device_name(2)).index, 2)
 
     def test_device_name_matches_inherited_device_namespace(self):
@@ -1511,9 +1557,7 @@ class TestKunLunXinDeviceContract(unittest.TestCase):
 
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("MG_FL_PREFER", None)
-            with patch.object(
-                platform_manager, "cur_platform", self.platform
-            ):
+            with patch.object(platform_manager, "cur_platform", self.platform):
                 self.assertEqual(decorators._get_preferred_vendor(), "kunlunxin")
 
 

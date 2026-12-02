@@ -41,48 +41,18 @@ test_matrix:
       # native collective.
       - --timeout=420
       - --timeout-method=thread
-    groups:
-      - name: core
-        path: tests/unit_tests/test_*.py megatron/plugin/tests/
-        description: Core unit tests
-      - name: models
-        path: tests/unit_tests/models/
-        description: Model tests
-      - name: distributed
-        path: tests/unit_tests/distributed/
-        description: Distributed tests
-      - name: dist_checkpointing
-        path: tests/unit_tests/dist_checkpointing/
-        description: Distributed checkpointing tests
-      - name: tensor_parallel
-        path: tests/unit_tests/tensor_parallel/
-        description: Tensor parallel tests
-      - name: pipeline_parallel
-        path: tests/unit_tests/pipeline_parallel/
-        description: Pipeline parallel tests
-      - name: data
-        path: tests/unit_tests/data/
-        description: Data tests
-      - name: fusions
-        path: tests/unit_tests/fusions/
-        description: Fusion tests
-      - name: others
-        path: tests/unit_tests/post_training/ tests/unit_tests/tokenizers/ tests/unit_tests/utils/
-        description: post-training, tokenizer, and utility tests
-    unsupported_groups:
-      optimizer: "Optimizer tests are not onboarded or validated in the iluvatar CI runtime; CUDA provides execution coverage."
-      extensions: "Extension tests are not onboarded or validated in the iluvatar CI runtime; CUDA provides execution coverage."
-      a2a_overlap: "All-to-all overlap tests are not onboarded or validated in the iluvatar CI runtime; CUDA provides execution coverage."
-      flagcicd_cov: "FlagCICD supplementary coverage cases are written and validated against CUDA only."
-      dsa_kernel: "DSA Triton tests require SM90+ CUDA hardware; this runtime has no compatible runner."
-      transformer: Transformer unit tests currently run only on CUDA.
+    # Unified ignore list for unit tests: the only opt-out channel. Entries are
+    # files, directories, or node IDs; directories ignore every test below them
+    # and node IDs deselect a single case. A group-level opt-out lists the
+    # group's whole test_targets - delete those entries to re-enable the group
+    # on this platform.
     ignored_tests:
       # These CUDA monitoring contracts require NVIDIA pynvml/NVML, unavailable
       # on this Iluvatar runtime. Same four-test boundary as Enflame.
-      - megatron/plugin/tests/test_platform.py::TestAllRegisteredPlatformsContract::test_clock_rate_returns_numeric
-      - megatron/plugin/tests/test_platform.py::TestAllRegisteredPlatformsContract::test_power_draw_returns_numeric
-      - megatron/plugin/tests/test_platform.py::TestAllRegisteredPlatformsContract::test_temperature_returns_numeric
-      - megatron/plugin/tests/test_platform.py::TestAllRegisteredPlatformsContract::test_utilization_returns_numeric
+      - tests/unit_tests/plugin/framework/test_platform.py::TestAllRegisteredPlatformsContract::test_clock_rate_returns_numeric
+      - tests/unit_tests/plugin/framework/test_platform.py::TestAllRegisteredPlatformsContract::test_power_draw_returns_numeric
+      - tests/unit_tests/plugin/framework/test_platform.py::TestAllRegisteredPlatformsContract::test_temperature_returns_numeric
+      - tests/unit_tests/plugin/framework/test_platform.py::TestAllRegisteredPlatformsContract::test_utilization_returns_numeric
       # IXTE 5.0.0/CoreX 4.5 lacks rmsnorm_bwd_add; all six variants fail.
       # Same test boundary as Hygon/MetaX/Ascend; restore after native support.
       - tests/unit_tests/fusions/test_rmsnorm_residual_fusion.py::test_rmsnorm_residual_fusion
@@ -123,6 +93,49 @@ test_matrix:
       # environment-only allocator test; native registration blocks on Iluvatar.
       - tests/unit_tests/test_nccl_allocator.py::TestNCCLAllocator::test_nccl_nccl_mem_register_and_allreduce
       - tests/unit_tests/test_nccl_allocator.py::TestNCCLAllocator::test_ag_with_nccl_cta_policy
+      # FusedSGD calls TE-FL multi_tensor_sgd, whose reference/vendor impls
+      # do not yet match the Megatron/TEX multi_tensor_sgd contract on Iluvatar
+      # without a runtime hot-patch. Keep the Adam cases active.
+      # Category: platform/runtime defect (parameter-level ignore).
+      # Owner: flagos-ai/TransformerEngine-FL (multi_tensor_sgd).
+      # Re-enable: remove these entries and re-enable FusedSGD once
+      #   TransformerEngine-FL fixes multi_tensor_sgd.
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[False-sgd-0-False-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[False-sgd-0-False-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[False-sgd-0-True-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[False-sgd-0-True-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[False-sgd-0.5-False-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[False-sgd-0.5-False-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[False-sgd-0.5-True-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[False-sgd-0.5-True-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[False-sgd-1.0-False-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[False-sgd-1.0-False-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[False-sgd-1.0-True-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[False-sgd-1.0-True-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[True-sgd-0-False-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[True-sgd-0-False-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[True-sgd-0-True-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[True-sgd-0-True-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[True-sgd-0.5-False-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[True-sgd-0.5-False-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[True-sgd-0.5-True-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[True-sgd-0.5-True-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[True-sgd-1.0-False-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[True-sgd-1.0-False-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[True-sgd-1.0-True-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_multi_device_hybrid_optimizer[True-sgd-1.0-True-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_overlap_cpu_optimizer_d2h_h2d_sync_correctness[False-sgd-1-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_overlap_cpu_optimizer_d2h_h2d_sync_correctness[False-sgd-1-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_overlap_cpu_optimizer_d2h_h2d_sync_correctness[False-sgd-0.5-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_overlap_cpu_optimizer_d2h_h2d_sync_correctness[False-sgd-0.5-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_overlap_cpu_optimizer_d2h_h2d_sync_correctness[False-sgd-0-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_overlap_cpu_optimizer_d2h_h2d_sync_correctness[False-sgd-0-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_overlap_cpu_optimizer_d2h_h2d_sync_correctness[True-sgd-1-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_overlap_cpu_optimizer_d2h_h2d_sync_correctness[True-sgd-1-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_overlap_cpu_optimizer_d2h_h2d_sync_correctness[True-sgd-0.5-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_overlap_cpu_optimizer_d2h_h2d_sync_correctness[True-sgd-0.5-10]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_overlap_cpu_optimizer_d2h_h2d_sync_correctness[True-sgd-0-1]
+      - tests/unit_tests/test_optimizer_cpu_offloading.py::test_overlap_cpu_optimizer_d2h_h2d_sync_correctness[True-sgd-0-10]
       # Captured distributed-resume-stacks: rank 0 register_mem_pool, others
       # teardown barrier. Preserve the non-manual-registration parameters.
       - tests/unit_tests/distributed/megatron_fsdp/test_mcore_fully_sharded_data_parallel.py::TestFullyShardedDataParallel::test_fsdp_user_buffer_registration[8-True-True-True]
@@ -253,6 +266,138 @@ test_matrix:
       # It passed the preceding run, so retain this exact case as a visible
       # backend flake until the compiler issue is resolved.
       - tests/unit_tests/fusions/test_fused_mhc_kernels.py::TestTritonSinkhorn::test_fwd_bwd_vs_reference[8-4-4-20]
+
+      # [group opt-out: transformer] Transformer unit tests currently run only on CUDA.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/transformer/
+
+      # [group opt-out: optimizer] Optimizer tests are not onboarded or validated in the iluvatar CI runtime; CUDA provides execution coverage.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/optimizer/
+
+      # [group opt-out: extensions] Extension tests are not onboarded or validated in the iluvatar CI runtime; CUDA provides execution coverage.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/extension/
+
+      # [group opt-out: a2a_overlap] All-to-all overlap tests are not onboarded or validated in the iluvatar CI runtime; CUDA provides execution coverage.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/a2a_overlap/
+
+      # [group opt-out: dsa_kernel] DSA Triton tests require SM90+ CUDA hardware; this runtime has no compatible runner.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/plugin/dsa_kernel/
+
+      # [group opt-out: flagcicd_cov] FlagCICD supplementary coverage cases are written and validated against CUDA only.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/flagcicd_cov/
+
+      # [not onboarded - transition: inference] Inference tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/inference/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/inference/
+
+      # [not onboarded - transition: rl] RL tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/rl/
+
+      # [not onboarded - transition: training] Training-loop tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/training/
+
+      # [not onboarded - transition: ssm] SSM tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/ssm/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/ssm/
+
+      # [not onboarded - transition: resharding] Resharding tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/resharding/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/resharding/
+
+      # [not onboarded - transition: export] Model-export tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/export/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/export/
+
+      # [not onboarded - transition: elastification] Elastic-training tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/elastification/
+
+      # [not onboarded - transition: tools] CPU-only tools tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/tools/
   functional:
     train:
       - model: gpt
@@ -282,9 +427,9 @@ te_fl:
     environment:
       TE_FL_SKIP_CUDA: '1'
       TE_FL_PREFER: flagos
-      # IXTE-specific ops retain native routing. SGD uses the image's validated
-      # PyTorch reference fix; routing does not supply missing native symbols.
-      TE_FL_PER_OP: "rmsnorm_bwd_add=impl:vendor.iluvatar;te_general_grouped_gemm=impl:vendor.iluvatar;multi_tensor_sgd=impl:reference.torch"
+      # IXTE-specific ops retain native routing; routing does not supply missing
+      # native symbols.
+      TE_FL_PER_OP: "rmsnorm_bwd_add=impl:vendor.iluvatar;te_general_grouped_gemm=impl:vendor.iluvatar"
     install_pip_args: []
     pip_packages:
       - flag-gems

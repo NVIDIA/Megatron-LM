@@ -20,6 +20,16 @@ validate_cuda_capacity() {
 install_nvrx() {
   local attempt
   local download_root
+  # Prefer a mounted host cache; github access is flaky from the CI network.
+  if [ -d /opt/nvrx-cache/nvidia-resiliency-ext/.git ]; then
+    # poetry-dynamic-versioning writes pyproject.toml during metadata
+    # generation, so the read-only cache must be copied before installing.
+    local cached=/tmp/nvrx-from-cache
+    rm -rf "$cached"
+    cp -a /opt/nvrx-cache/nvidia-resiliency-ext "$cached"
+    python3 -m pip install -e "$cached" --no-cache-dir
+    return $?
+  fi
 
   if ! command -v timeout >/dev/null 2>&1; then
     echo "::error::GNU timeout is required for the NVRx download" >&2
@@ -32,7 +42,7 @@ install_nvrx() {
     echo "Downloading NVRx: attempt $attempt/3"
 
     if timeout --kill-after=10s 300s \
-      git -c http.version=HTTP/1.1 clone \
+      git -c http.version=HTTP/1.1 -c http.proxy="${NVRX_GIT_PROXY:-}" clone \
         --depth 1 \
         --single-branch \
         --branch v0.6.0-main \

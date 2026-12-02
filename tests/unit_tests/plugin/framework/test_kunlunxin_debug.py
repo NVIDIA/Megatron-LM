@@ -37,7 +37,9 @@ class TestKunLunXinDebug(unittest.TestCase):
         with self.assertLogs("megatron.plugin.kunlunxin.debug", level="WARNING") as captured:
             self.assertEqual(patched(1), 2)
 
-        self.assertTrue(any("[KunLunXin Override] unit.test.patch" in line for line in captured.output))
+        self.assertTrue(
+            any("[KunLunXin Override] unit.test.patch" in line for line in captured.output)
+        )
 
 
 if __name__ == "__main__":

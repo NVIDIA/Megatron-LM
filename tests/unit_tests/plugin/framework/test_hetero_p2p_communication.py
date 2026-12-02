@@ -62,15 +62,11 @@ def test_stage_boundaries_do_not_communicate():
     assert p2p_communication.send_forward_hetero(torch.ones(1), True, config) is None
     assert p2p_communication.send_backward_hetero(torch.ones(1), True, config) is None
     assert (
-        p2p_communication.send_forward_recv_backward_hetero(
-            torch.ones(1), [1], True, config
-        )
+        p2p_communication.send_forward_recv_backward_hetero(torch.ones(1), [1], True, config)
         is None
     )
     assert (
-        p2p_communication.send_backward_recv_forward_hetero(
-            torch.ones(1), [1], True, config
-        )
+        p2p_communication.send_backward_recv_forward_hetero(torch.ones(1), [1], True, config)
         is None
     )
 
@@ -138,9 +134,7 @@ class _InterMeshContext:
 def test_inter_mesh_recv_wrappers_stitch_slices_and_scale_backward(monkeypatch):
     monkeypatch.setattr(p2p_communication.torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setattr(
-        p2p_communication.torch.distributed,
-        "get_process_group_ranks",
-        lambda group: [0, 9, 10],
+        p2p_communication.torch.distributed, "get_process_group_ranks", lambda group: [0, 9, 10]
     )
     monkeypatch.setattr(
         p2p_communication,
@@ -150,9 +144,7 @@ def test_inter_mesh_recv_wrappers_stitch_slices_and_scale_backward(monkeypatch):
     monkeypatch.setattr(
         p2p_communication,
         "get_parallel_context",
-        lambda: _InterMeshContext(
-            [(9, (0, 1), (0, 2), 2), (10, (1, 2), (2, 4), 2)], dp_coef=0.5
-        ),
+        lambda: _InterMeshContext([(9, (0, 1), (0, 2), 2), (10, (1, 2), (2, 4), 2)], dp_coef=0.5),
     )
     monkeypatch.setattr(p2p_communication, "is_inter_mesh_comm", lambda **kwargs: True)
 
@@ -183,9 +175,7 @@ def test_inter_mesh_recv_wrappers_stitch_slices_and_scale_backward(monkeypatch):
 def test_inter_mesh_send_wrappers_slice_payloads(monkeypatch):
     monkeypatch.setattr(p2p_communication.torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setattr(
-        p2p_communication.torch.distributed,
-        "get_process_group_ranks",
-        lambda group: [0, 9, 10],
+        p2p_communication.torch.distributed, "get_process_group_ranks", lambda group: [0, 9, 10]
     )
     monkeypatch.setattr(
         p2p_communication,
@@ -195,9 +185,7 @@ def test_inter_mesh_send_wrappers_slice_payloads(monkeypatch):
     monkeypatch.setattr(
         p2p_communication,
         "get_parallel_context",
-        lambda: _InterMeshContext(
-            [(9, (0, 1), (0, 2), 2), (10, (1, 2), (2, 4), 2)], dp_coef=0.5
-        ),
+        lambda: _InterMeshContext([(9, (0, 1), (0, 2), 2), (10, (1, 2), (2, 4), 2)], dp_coef=0.5),
     )
     monkeypatch.setattr(p2p_communication, "is_inter_mesh_comm", lambda **kwargs: True)
     calls = []

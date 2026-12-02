@@ -43,41 +43,11 @@ test_matrix:
       - --tb=short
       - -m
       - not experimental and not flaky_in_dev
-    groups:
-      - name: core
-        path: tests/unit_tests/test_*.py megatron/plugin/tests/
-        description: Core unit tests
-      - name: models
-        path: tests/unit_tests/models/
-        description: Model tests
-      - name: distributed
-        path: tests/unit_tests/distributed/
-        description: Distributed tests
-      - name: dist_checkpointing
-        path: tests/unit_tests/dist_checkpointing/
-        description: Distributed checkpointing tests
-      - name: tensor_parallel
-        path: tests/unit_tests/tensor_parallel/
-        description: Tensor parallel tests
-      - name: pipeline_parallel
-        path: tests/unit_tests/pipeline_parallel/
-        description: Pipeline parallel tests
-      - name: data
-        path: tests/unit_tests/data/
-        description: Data tests
-      - name: fusions
-        path: tests/unit_tests/fusions/
-        description: Fusion tests
-      - name: others
-        path: tests/unit_tests/post_training/ tests/unit_tests/tokenizers/ tests/unit_tests/utils/
-        description: post-training, tokenizer, and utility tests
-    unsupported_groups:
-      optimizer: "Optimizer tests are not onboarded or validated in the enflame CI runtime; CUDA provides execution coverage."
-      extensions: "Extension tests are not onboarded or validated in the enflame CI runtime; CUDA provides execution coverage."
-      a2a_overlap: "All-to-all overlap tests are not onboarded or validated in the enflame CI runtime; CUDA provides execution coverage."
-      flagcicd_cov: "FlagCICD supplementary coverage cases are written and validated against CUDA only."
-      dsa_kernel: "DSA Triton tests require SM90+ CUDA hardware; this runtime has no compatible runner."
-      transformer: "Transformer unit tests currently run only on CUDA."
+    # Unified ignore list for unit tests: the only opt-out channel. Entries are
+    # files, directories, or node IDs; directories ignore every test below them
+    # and node IDs deselect a single case. A group-level opt-out lists the
+    # group's whole test_targets - delete those entries to re-enable the group
+    # on this platform.
     ignored_tests:
       # Flash Attention GCU: undefined symbol (_ZN3c1013MessageLoggerC1EPKcii)
       # flash_attn_gcu.so compiled against incompatible PyTorch version; causes ImportError
@@ -138,12 +108,12 @@ test_matrix:
       # temperature/utilization (return None — no sensor API on GCU), get_compile_backend
       # (no custom compiler backend registered), and is_triton_supported (Triton not
       # available). Ascend/Metax/MUSA implement these via their platform plugins.
-      - megatron/plugin/tests/test_platform.py::TestAllRegisteredPlatformsContract::test_clock_rate_returns_numeric
-      - megatron/plugin/tests/test_platform.py::TestAllRegisteredPlatformsContract::test_power_draw_returns_numeric
-      - megatron/plugin/tests/test_platform.py::TestAllRegisteredPlatformsContract::test_temperature_returns_numeric
-      - megatron/plugin/tests/test_platform.py::TestAllRegisteredPlatformsContract::test_utilization_returns_numeric
-      - megatron/plugin/tests/test_platform.py::TestAllRegisteredPlatformsContract::test_get_compile_backend_returns_string
-      - megatron/plugin/tests/test_platform.py::TestAllRegisteredPlatformsContract::test_is_triton_supported_returns_bool
+      - tests/unit_tests/plugin/framework/test_platform.py::TestAllRegisteredPlatformsContract::test_clock_rate_returns_numeric
+      - tests/unit_tests/plugin/framework/test_platform.py::TestAllRegisteredPlatformsContract::test_power_draw_returns_numeric
+      - tests/unit_tests/plugin/framework/test_platform.py::TestAllRegisteredPlatformsContract::test_temperature_returns_numeric
+      - tests/unit_tests/plugin/framework/test_platform.py::TestAllRegisteredPlatformsContract::test_utilization_returns_numeric
+      - tests/unit_tests/plugin/framework/test_platform.py::TestAllRegisteredPlatformsContract::test_get_compile_backend_returns_string
+      - tests/unit_tests/plugin/framework/test_platform.py::TestAllRegisteredPlatformsContract::test_is_triton_supported_returns_bool
       # HyperCommGrid tests fail: default process group not initialized (no Utils.initialize_distributed
       # in test setup). Musa ignores 8 tests, metax ignores the entire file.
       - tests/unit_tests/test_hyper_comm_grid.py::TestHyperCommGrid::test_create_pg_single_dim
@@ -281,6 +251,8 @@ test_matrix:
       # triggers ECCL communicator setup timeout (rank 0 fails broadcastUniqueECCLID, ranks 2-7 wait
       # 60s for ecclUniqueId); GCU device type is "gcu" not "cuda"; Enflame-specific
       - tests/unit_tests/dist_checkpointing/test_msc.py
+      # PR #240 exposed the missing MSC dependency when training sources trigger the suite.
+      - tests/unit_tests/training/config/test_container_base.py::TestConfigContainer_ToYaml::test_to_yaml_with_msc_url
 
       # tensor_parallel
       # ECCL allreduce SIGSEGV in cross_entropy
@@ -373,6 +345,138 @@ test_matrix:
       # ranks 1-7 suppress the log so caplog.records is empty (assert 0 == 1); same as musa
       - tests/unit_tests/utils/test_experimental_log_once.py::test_experimental_fn_logs_once
       - tests/unit_tests/utils/test_experimental_log_once.py::test_experimental_cls_logs_once
+
+      # [group opt-out: transformer] Transformer unit tests currently run only on CUDA.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/transformer/
+
+      # [group opt-out: optimizer] Optimizer tests are not onboarded or validated in the enflame CI runtime; CUDA provides execution coverage.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/optimizer/
+
+      # [group opt-out: extensions] Extension tests are not onboarded or validated in the enflame CI runtime; CUDA provides execution coverage.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/extension/
+
+      # [group opt-out: a2a_overlap] All-to-all overlap tests are not onboarded or validated in the enflame CI runtime; CUDA provides execution coverage.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/a2a_overlap/
+
+      # [group opt-out: dsa_kernel] DSA Triton tests require SM90+ CUDA hardware; this runtime has no compatible runner.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/plugin/dsa_kernel/
+
+      # [group opt-out: flagcicd_cov] FlagCICD supplementary coverage cases are written and validated against CUDA only.
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/flagcicd_cov/
+
+      # [not onboarded - transition: inference] Inference tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/inference/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/inference/
+
+      # [not onboarded - transition: rl] RL tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/rl/
+
+      # [not onboarded - transition: training] Training-loop tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/training/
+
+      # [not onboarded - transition: ssm] SSM tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/ssm/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/ssm/
+
+      # [not onboarded - transition: resharding] Resharding tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/resharding/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/resharding/
+
+      # [not onboarded - transition: export] Model-export tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/export/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/export/
+
+      # [not onboarded - transition: elastification] Elastic-training tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/elastification/
+
+      # [not onboarded - transition: tools] CPU-only tools tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/tools/
 
 
   functional:

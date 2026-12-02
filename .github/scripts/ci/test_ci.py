@@ -125,7 +125,7 @@ class PlatformRoutingTests(unittest.TestCase):
             "megatron/core/transformer/attention.py",
             "megatron/plugin/override_registry.py",
             "megatron/plugin/platform/platform_manager.py",
-            "megatron/plugin/tests/test_kunlunxin_debug.py",
+            "tests/unit_tests/plugin/framework/test_kunlunxin_debug.py",
             ".github/workflows/all_tests_common.yml",
             ".github/scripts/ci/generate_matrix.py",
             "tests/test_utils/runners/run_ci_unit_tests.sh",

@@ -75,7 +75,7 @@ jobs:
           ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
 
-      - name: Verify planned configuration identity
+      - name: Verify configuration identity
         if: inputs.config_identity != ''
         env:
           CONFIG_IDENTITY: ${{ inputs.config_identity }}
@@ -110,6 +110,15 @@ jobs:
             sudo chmod 0755 /usr/local/bin/yq
           fi
           yq --version
+
+      - uses: actions/setup-python@v5
+        if: inputs.run_unit_tests
+        with:
+          python-version: '3.12'
+
+      - name: Install unit scope dependencies
+        if: inputs.run_unit_tests
+        run: python3 -m pip install --quiet PyYAML==6.0.3
 
       - name: Read and validate platform configuration
         id: config
@@ -157,57 +166,10 @@ jobs:
           devices=$(yq -o=json -I=0 '.device_types // []' "$config_file")
           setup_script=$(yq -r '.setup_script // ""' "$config_file")
           unit_nproc=$(yq -r '.test_matrix.unit.nproc_per_node // ""' "$config_file")
-          unit_groups=$(yq -o=json -I=0 '.test_matrix.unit.groups // []' "$config_file")
-          if [ -n "$EXPECTED_UNIT_GROUPS" ] && [ "$EXPECTED_UNIT_GROUPS" != "[]" ]; then
-            unit_groups=$(EXPECTED_UNIT_GROUPS="$EXPECTED_UNIT_GROUPS" python3 - "$unit_groups" <<'PY'
-          import json
-          import os
-          import pathlib
-          import re
-          import sys
-
-          groups = json.loads(sys.argv[1])
-          identity = json.loads(os.environ["CONFIG_IDENTITY"])
-          names = {group["name"] for group in groups}
-          for temporary in identity.get("planned_execution", []):
-              name, paths = temporary["name"], temporary["paths"]
-              if not re.fullmatch(r"planned-[A-Za-z0-9_-]+", name) or name in names:
-                  raise SystemExit("Invalid or duplicate temporary group")
-              if not isinstance(paths, list) or not paths:
-                  raise SystemExit("Temporary groups require changed test files")
-              for path in paths:
-                  if (
-                      not isinstance(path, str)
-                      or not re.fullmatch(r"tests/unit_tests/[A-Za-z0-9_./-]+", path)
-                      or ".." in pathlib.PurePosixPath(path).parts
-                      or not pathlib.PurePosixPath(path).match("test_*.py")
-                      or not pathlib.Path(path).is_file()
-                      or not pathlib.Path(path).resolve().is_relative_to(pathlib.Path.cwd().resolve())
-                  ):
-                      raise SystemExit("Invalid temporary test path")
-              groups.append({"name": name, "path": " ".join(paths)})
-              names.add(name)
-          selected = json.loads(os.environ["EXPECTED_UNIT_GROUPS"])
-          if not isinstance(selected, list) or any(
-              not isinstance(name, str) or not name for name in selected
-          ):
-              raise SystemExit(
-                  "expected_unit_groups must be a JSON array of non-empty strings"
-              )
-          names = {group["name"] for group in groups}
-          selected_names = set(selected)
-          missing = sorted(selected_names - names)
-          if missing:
-              raise SystemExit(
-                  "Expected unit groups are absent from the platform config: "
-                  + ", ".join(missing)
-              )
-          filtered = [group for group in groups if group["name"] in selected_names]
-          if not filtered:
-              raise SystemExit("No configured unit group matches the routing plan")
-          print(json.dumps(filtered, separators=(",", ":")))
-          PY
-            )
+          unit_groups=[]
+          if [ "$RUN_UNIT_TESTS" = "true" ] && [ -n "$unit_nproc" ]; then
+            unit_groups=$(python3 .github/scripts/ci/resolve_unit_groups.py \
+              --platform-config "$config_file" --project .flagcicd/project.yaml)
           fi
           unit_extra=$(yq -o=json -I=0 '.test_matrix.unit.pytest_extra_args // []' "$config_file")
           unit_experimental_extra=$(yq -o=json -I=0 '.test_matrix.unit.experimental_pytest_extra_args // []' "$config_file")

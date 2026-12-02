@@ -54,11 +54,26 @@ import os
 import shlex
 
 ignored = json.loads(os.environ["CI_IGNORED_TESTS"])
-ignored_files = {item for item in ignored if "::" not in item}
+ignored_paths = [item for item in ignored if "::" not in item]
+
+
+def covered(path: str) -> bool:
+    # Directory entries ignore everything beneath them; trailing slashes are
+    # insignificant. This mirrors unit_group_routing.entry_covers so a
+    # planner-side opt-out always removes the same paths here, and pytest
+    # never collects an explicitly passed directory that an ignore entry
+    # covers (--ignore does not reliably do that for explicit arguments).
+    target = path.rstrip("/")
+    return any(
+        target == entry.rstrip("/") or target.startswith(entry.rstrip("/") + "/")
+        for entry in ignored_paths
+    )
+
+
 selected = []
 for item in shlex.split(os.environ["CI_TEST_PATH"]):
     matches = sorted(glob.glob(item)) if glob.has_magic(item) else [item]
-    selected.extend(path for path in matches if path not in ignored_files)
+    selected.extend(path for path in matches if not covered(path))
 print("\n".join(selected), file=os.fdopen(3, "w"))
 ' 3>&1 1>&2
 )

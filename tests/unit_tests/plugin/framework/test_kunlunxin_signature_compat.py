@@ -66,11 +66,7 @@ class TestKunLunXinSignatureCompatibility(unittest.TestCase):
             return_value=torch.randn(2, 4),
         ) as apply_mock:
             output = weighted_bias_swiglu_impl(
-                input_tensor,
-                None,
-                weights,
-                fp8_input_store=False,
-                clamp_value=0.5,
+                input_tensor, None, weights, fp8_input_store=False, clamp_value=0.5
             )
 
         self.assertEqual(output.shape, (2, 4))
@@ -112,9 +108,7 @@ def test_bias_swiglu_override_signature_matches_core():
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_bias_swiglu_clamp_forward_and_backward(with_bias):
     # Exercise saturated and unsaturated values, avoiding clamp boundaries.
-    source = torch.tensor(
-        [[-2.0, -0.2, 0.2, 2.0, -2.0, -0.2, 0.2, 2.0]], requires_grad=True
-    )
+    source = torch.tensor([[-2.0, -0.2, 0.2, 2.0, -2.0, -0.2, 0.2, 2.0]], requires_grad=True)
     reference = source.detach().clone().requires_grad_(True)
     bias = torch.full((8,), 0.1, requires_grad=True) if with_bias else None
     ref_bias = bias.detach().clone().requires_grad_(True) if with_bias else None

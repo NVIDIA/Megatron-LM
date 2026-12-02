@@ -87,9 +87,9 @@ jobs:
 
       # PR runs use affected selection from the diff. Schedule runs use
       # configured selection: every active logical group each enabled platform
-      # can execute, ignoring the diff. Planned catalog groups are reported
+      # can execute, ignoring the diff. Groups not onboarded anywhere are reported
       # separately and never enter the nightly matrix. A directly affected
-      # planned group is advisory; unknown paths and active execution gaps still block.
+      # not-onboarded group is advisory; unknown paths and execution gaps still block.
       - name: Generate unit test plan
         id: plan
         env:
@@ -200,7 +200,7 @@ jobs:
           name: unit-test-plan
           path: unit-test-plan
 
-      - name: Report planned coverage gaps
+      - name: Report not-onboarded coverage gaps
         if: always() && needs.generate-matrix.result == 'success' && needs.generate-matrix.outputs.platforms != '[]'
         run: |
           python3 - <<'PY'
@@ -210,16 +210,16 @@ jobs:
 
           plan_path = pathlib.Path("unit-test-plan/unit-test-plan.json")
           if not plan_path.is_file():
-              print("::notice::Skipping planned coverage report: unit test plan is unavailable; check the download step.")
+              print("::notice::Skipping not-onboarded coverage report: unit test plan is unavailable; check the download step.")
               raise SystemExit(0)
           plan = json.loads(plan_path.read_text())
-          gaps = [gap for gap in plan["direct_gaps"] if gap["status"] == "planned"]
+          gaps = [gap for gap in plan["direct_gaps"] if gap["status"] == "ignored"]
           if gaps:
-              lines = ["### Planned test coverage (advisory)", "",
-                       "These directly affected groups were not executed. Configured tests execute separately; "
+              lines = ["### Not-onboarded coverage (advisory)", "",
+                       "These directly affected groups are fully ignored on every platform. Configured tests execute separately; "
                        "these coverage gaps do not fail CI.", ""]
               for gap in gaps:
-                  lines.append(f"- `{gap['group']}`: planned, not executed")
+                  lines.append(f"- `{gap['group']}`: not onboarded, not executed")
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
                   summary.write("\n".join(lines) + "\n")
           PY

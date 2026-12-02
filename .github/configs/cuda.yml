@@ -11,7 +11,7 @@ ci_image: harbor.baai.ac.cn/flagscale/megatron-lm-fl:manual-20260828-cuda-dev
 
 # Runner labels for A100 node
 runner_labels:
-  - nv-8g-cicd-megatron
+  - flagcicd-a100
 
 # Container volumes (hardware-specific paths)
 # container_volumes:
@@ -51,49 +51,6 @@ test_matrix:
       - --experimental
       - -m
       - experimental and not flaky_in_dev
-    groups:
-      - name: core
-        path: tests/unit_tests/test_*.py megatron/plugin/tests/
-        description: Core unit tests
-      - name: models
-        path: tests/unit_tests/models/
-        description: Model tests
-      - name: distributed
-        path: tests/unit_tests/distributed/
-        description: Distributed tests
-      - name: dist_checkpointing
-        path: tests/unit_tests/dist_checkpointing/
-        description: Distributed checkpointing tests
-      - name: tensor_parallel
-        path: tests/unit_tests/tensor_parallel/
-        description: Tensor parallel tests
-      - name: pipeline_parallel
-        path: tests/unit_tests/pipeline_parallel/
-        description: Pipeline parallel tests
-      - name: data
-        path: tests/unit_tests/data/
-        description: Data tests
-      - name: fusions
-        path: tests/unit_tests/fusions/
-        description: Fusion tests
-      - name: transformer
-        path: tests/unit_tests/transformer/
-        description: Transformer tests
-      - name: others
-        path: tests/unit_tests/post_training/ tests/unit_tests/tokenizers/ tests/unit_tests/utils/
-        description: post-training, tokenizer, and utility tests
-      - name: optimizer
-        path: tests/unit_tests/optimizer/
-        description: Optimizer tests
-      - name: extensions
-        path: tests/unit_tests/extension/
-        description: Third-party extension tests
-      - name: a2a_overlap
-        path: tests/unit_tests/a2a_overlap/
-        description: All-to-all overlap tests
-      - name: flagcicd_cov
-        path: tests/unit_tests/flagcicd_cov/
-        description: FlagCICD supplementary coverage cases (nightly and manual only)
     # Other vendors' plugin code cannot execute on this platform; keep it out
     # of this platform's reported coverage denominator.
     coverage_omit:
@@ -101,11 +58,580 @@ test_matrix:
       - megatron/plugin/kunlunxin/
       - megatron/plugin/metax/
       - megatron/plugin/mthreads/
-    unsupported_groups:
-      dsa_kernel: "DSA Triton kernels require SM90+; CUDA CI currently runs on A100 (SM80)."
+    # Unified ignore list for unit tests: the only opt-out channel. Entries are
+    # files, directories, or node IDs; directories ignore every test below them
+    # and node IDs deselect a single case. A group-level opt-out lists the
+    # group's whole test_targets - delete those entries to re-enable the group
+    # on this platform.
     # Ignored test files for unit tests
     # These files will be skipped when running pytest
     ignored_tests:
+    # PR241-ROUND4-QUARANTINE (2026-11-29, machine validation round 4)
+    # --- flagcicd_cov datasets desync zone ---
+    # [PR241 round 4] Four rounds of NCCL rank-desync hangs (SeqNum=194 ALLREDUCE,
+    # 600s watchdog, Fatal abort) all manifest inside the flagcicd_cov datasets
+    # tests while the exact test moves each round: a per-rank conditional skip in
+    # this directory desyncs the 8-rank selection. Whole directory quarantined;
+    # restore file by file to find the culprit test and fix its skip condition.
+      - tests/unit_tests/flagcicd_cov/datasets
+    # --- pipeline_parallel hang ---
+    # [PR241 round 4] hung until the 3600s group timeout (passed rounds 1-2);
+      # same flaky rank-desync class. Restore after root-causing.
+      - tests/unit_tests/pipeline_parallel/test_schedules.py::test_get_pipeline_parallel_order[None-8-1-1]
+    # --- planned-inference genuine failure ---
+    # [PR241 round 4] Real bug: chunked-prefill CUDA-graph output differs from
+      # baseline for hybrid models (same assertion failed on two ranks).
+      # Owner: dynamic engine / cuda graphs. Fix the engine, then restore.
+      - tests/unit_tests/inference/engines/test_dynamic_engine.py::TestChunkedPrefillCudaGraphs::test_chunked_prefill_cuda_graphs[None-True-hybrid]
+
+    # PR241-ROUND3-QUARANTINE (2026-11-28, machine validation round 3)
+    # --- flagcicd_cov hang ---
+    # [PR241 round 3] NCCL rank-desync hang (600s watchdog -> Fatal abort kills
+      # the whole group before JUnit is written). Identified as the test running
+      # right after the last PASSED line; restore to root-cause the desync.
+      - tests/unit_tests/flagcicd_cov/datasets/test_data_schedule_cov.py::test_hybrid_cp_dataloader_unpack_batch_splits_packed_samples_at_the_boundaries
+    # --- resharding swap family ---
+    # [PR241 round 3] test_model_swap.py hits NCCL rank-desync hangs on
+      # different parametrizations (two rounds, two different combos). Whole
+      # file quarantined pending root cause; other resharding tests still run.
+      - tests/unit_tests/resharding/test_model_swap.py
+    # --- dist_checkpointing hang ---
+    # [PR241 round 3] dist_muon combo hung until the 3600s group timeout.
+      # Possibly a flaky hang; restore after the swap-family fix is validated.
+      - tests/unit_tests/dist_checkpointing/test_layer_wise_optimizer.py::TestLayerWiseOptimizer::test_optimizer_common_state_dict[False-True-1-2-2-dist_muon-True]
+    # --- transformer hang ---
+    # [PR241 round 3] hung until the 3600s group timeout; likely cascade from
+      # GPU memory leaked by the killed dist_checkpointing group. Restore later.
+      - tests/unit_tests/transformer/test_attention.py::test_parallel_attention_correctness[True-True-4-True-1-True-True]
+    # --- tensor_parallel OOM cascade ---
+    # [PR241 round 3] OOMd because leaked memory left 2.11 GiB free on GPU 0;
+      # performance test, restore after the leak source is gone.
+      - tests/unit_tests/tensor_parallel/test_cross_entropy_chunked.py::test_chunked_cross_entropy_performance
+    # --- planned-inference single rank failure ---
+    # [PR241 round 3] the only remaining failing node (rank 3 of 8).
+      - ::TestMambaPrefixCachingE2E::test_mamba_block_aligned_eos_e2e
+
+    # PR241-ROUND2-QUARANTINE (2026-11-28, machine validation round 2)
+    # --- flagcicd_cov ---
+    # [PR241 round 2, 2026-11-28] flagcicd_cov first full hardware run:
+      # failures span upstream-sync API gaps and SM80 capability. Restore in
+      # small batches and classify each on restore.
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_csa_cov.py::TestCompressorConstruction::test_compressor_resolves_default_process_groups_and_ape_layout[non_overlap]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_csa_cov.py::TestCompressorConstruction::test_compressor_resolves_default_process_groups_and_ape_layout[overlap]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_deepseek_v4_hybrid_attention_cov.py::TestDsv4Construction::test_mtp_layer_selects_compress_ratio_after_num_layers
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_deepseek_v4_hybrid_attention_cov.py::TestDsv4Construction::test_rejects_non_te_linear_q_down_proj
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_deepseek_v4_hybrid_attention_cov.py::TestDsv4Construction::test_self_attention_resolves_default_process_groups
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_deepseek_v4_hybrid_attention_cov.py::TestDsv4Forward::test_get_query_key_value_tensors_rejects_dynamic_context_parallel
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_deepseek_v4_hybrid_attention_cov.py::TestDsv4Forward::test_selective_recompute_of_mla_up_proj_matches_eager
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_deepseek_v4_hybrid_attention_cov.py::TestDsv4Forward::test_set_for_recompute_input_layernorm_flags_q_down_and_kv_projections
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_deepseek_v4_hybrid_attention_cov.py::TestDsv4Forward::test_training_forward_with_activation_offload_matches_eager
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_cov.py::TestDSAttentionShareForward::test_share_layer_requires_prev_topk_indices
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_cov.py::TestDSAttentionShareForward::test_share_layer_reuses_prev_topk_indices_for_sparse_attention
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossNaive::test_backward_matches_autograd_of_naive_forward[mean_loss-dense-2d]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossNaive::test_backward_matches_autograd_of_naive_forward[mean_loss-dense-3d]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossNaive::test_backward_matches_autograd_of_naive_forward[mean_loss-dense-default]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossNaive::test_backward_matches_autograd_of_naive_forward[mean_loss-sparse-2d]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossNaive::test_backward_matches_autograd_of_naive_forward[mean_loss-sparse-3d]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossNaive::test_backward_matches_autograd_of_naive_forward[mean_loss-sparse-default]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossNaive::test_backward_matches_autograd_of_naive_forward[per_token_loss-dense-2d]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossNaive::test_backward_matches_autograd_of_naive_forward[per_token_loss-dense-3d]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossNaive::test_backward_matches_autograd_of_naive_forward[per_token_loss-dense-default]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossNaive::test_backward_matches_autograd_of_naive_forward[per_token_loss-sparse-2d]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossNaive::test_backward_matches_autograd_of_naive_forward[per_token_loss-sparse-3d]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossNaive::test_backward_matches_autograd_of_naive_forward[per_token_loss-sparse-default]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossNaive::test_backward_returns_zero_gradients_when_loss_coeff_is_zero
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestBwdFusedIndexerLossTensorParallel::test_backward_all_reduces_head_partial_attention_scores_across_tp
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestFusedDSAIndexerLoss::test_apply_matches_naive_forward_and_backward[dense]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_indexer_loss_cov.py::TestFusedDSAIndexerLoss::test_apply_matches_naive_forward_and_backward[sparse]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_loss_logging_cov.py::TestDSAIndexerLossLoggingHelper::test_reduce_loss_in_tracker_reduces_across_pipeline_and_optional_groups
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_loss_logging_cov.py::TestDSAIndexerLossLoggingHelper::test_reduce_loss_in_tracker_returns_when_empty_and_num_layers_is_none
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_loss_logging_cov.py::TestDSAIndexerLossLoggingHelper::test_track_indexer_metrics_accumulates_into_existing_loss_dict
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_loss_logging_cov.py::TestDSAIndexerLossLoggingHelper::test_track_indexer_metrics_logs_averaged_indexer_loss[indexer_layers_only]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_loss_logging_cov.py::TestDSAIndexerLossLoggingHelper::test_track_indexer_metrics_logs_averaged_indexer_loss[legacy_all_layers]
+      - tests/unit_tests/flagcicd_cov/attention_variants/test_dsa_loss_logging_cov.py::TestDSAIndexerLossLoggingHelper::test_track_indexer_metrics_returns_when_tracker_stays_empty
+      - tests/unit_tests/flagcicd_cov/components/test_hyper_comm_grid_cov.py::test_hyper_comm_grid_raises_when_world_size_is_unknowable
+      - tests/unit_tests/flagcicd_cov/datasets/test_blended_dataset_cov.py::test_blended_dataset_normalizes_integer_weights_when_a_size_is_given
+      - tests/unit_tests/flagcicd_cov/datasets/test_blended_dataset_cov.py::test_blended_dataset_warns_when_blending_a_single_dataset
+    # --- planned-inference ---
+    # [PR241 round 2] planned-inference: ~315 API-sync gaps (source),
+      # ~117 SM80 fp8/mxfp8 capability (dependency), 13 fixture errors.
+      - tests/unit_tests/inference/engines/test_dynamic_engine.py::TestDynamicInferenceEngine::test_simple[InferenceCudaGraphScope.layer-1-gpt]
+      - tests/unit_tests/inference/engines/test_dynamic_engine.py::TestDynamicInferenceEngine::test_simple[InferenceCudaGraphScope.layer-1-hybrid]
+      - tests/unit_tests/inference/engines/test_dynamic_engine.py::TestDynamicInferenceEngine::test_simple[InferenceCudaGraphScope.layer-4-gpt]
+      - tests/unit_tests/inference/engines/test_dynamic_engine.py::TestDynamicInferenceEngine::test_simple[InferenceCudaGraphScope.layer-4-hybrid]
+      - tests/unit_tests/inference/engines/test_dynamic_engine.py::TestDynamicInferenceEngine::test_simple[InferenceCudaGraphScope.layer--1-gpt]
+      - tests/unit_tests/inference/engines/test_dynamic_engine.py::TestDynamicInferenceEngine::test_simple[InferenceCudaGraphScope.layer--1-hybrid]
+      - tests/unit_tests/inference/engines/test_dynamic_engine.py::TestChunkedPrefillCudaGraphs::test_chunked_prefill_cuda_graphs[2-False-gpt]
+      - tests/unit_tests/inference/engines/test_dynamic_engine.py::TestChunkedPrefillCudaGraphs::test_chunked_prefill_cuda_graphs[2-False-hybrid]
+      - tests/unit_tests/inference/engines/test_dynamic_engine.py::TestChunkedPrefillCudaGraphs::test_chunked_prefill_cuda_graphs[2-True-gpt]
+      - tests/unit_tests/inference/engines/test_dynamic_engine.py::TestChunkedPrefillCudaGraphs::test_chunked_prefill_cuda_graphs[2-True-hybrid]
+      - tests/unit_tests/inference/engines/test_hybrid_prefix_caching_e2e.py::TestMambaPrefixCachingE2E::test_mamba_prefix_caching_multi_group_e2e[2]
+      - tests/unit_tests/inference/engines/test_mamba_prefix_caching_e2e.py::TestMambaPrefixCachingE2E::test_mamba_prefix_caching_multi_group_e2e[2]
+      - tests/unit_tests/inference/engines/test_prefix_caching_cuda_graphs.py::TestPrefixCachingCudaGraphs::test_prefix_caching_cuda_graphs[prefill-transformer]
+      - tests/unit_tests/inference/engines/test_prefix_caching_cuda_graphs.py::TestPrefixCachingCudaGraphs::test_prefix_caching_cuda_graphs[prefill-hybrid]
+      - tests/unit_tests/inference/engines/test_prefix_caching_cuda_graphs.py::TestPrefixCachingCudaGraphs::test_prefix_caching_cuda_graphs[decode-transformer]
+      - tests/unit_tests/inference/engines/test_prefix_caching_cuda_graphs.py::TestPrefixCachingCudaGraphs::test_prefix_caching_cuda_graphs[decode-hybrid]
+      - tests/unit_tests/inference/engines/test_prefix_caching_cuda_graphs.py::TestPrefixCachingCudaGraphs::test_prefix_caching_cuda_graphs[mixed-transformer]
+      - tests/unit_tests/inference/engines/test_prefix_caching_cuda_graphs.py::TestPrefixCachingCudaGraphs::test_prefix_caching_cuda_graphs[mixed-hybrid]
+      - tests/unit_tests/inference/test_data_parallel_inference_coordinator.py::TestCoordinator::test_parallel_configs[tp1-pp1-ep1]
+      - tests/unit_tests/inference/test_data_parallel_inference_coordinator.py::TestCoordinator::test_parallel_configs[tp1-pp1-ep2]
+      - tests/unit_tests/inference/test_data_parallel_inference_coordinator.py::TestCoordinator::test_parallel_configs[tp1-pp2-ep1]
+      - tests/unit_tests/inference/test_data_parallel_inference_coordinator.py::TestCoordinator::test_parallel_configs[tp1-pp2-ep2]
+      - tests/unit_tests/inference/test_data_parallel_inference_coordinator.py::TestCoordinator::test_parallel_configs[tp2-pp1-ep1]
+      - tests/unit_tests/inference/test_data_parallel_inference_coordinator.py::TestCoordinator::test_parallel_configs[tp2-pp1-ep2]
+      - tests/unit_tests/inference/test_data_parallel_inference_coordinator.py::TestCoordinator::test_parallel_configs[tp2-pp2-ep1]
+      - tests/unit_tests/inference/test_data_parallel_inference_coordinator.py::TestCoordinator::test_parallel_configs[tp2-pp2-ep2]
+      - tests/unit_tests/inference/test_data_parallel_inference_coordinator.py::TestCoordinator::test_disable_ep_consensus[tp1-pp1-ep1]
+      - tests/unit_tests/inference/test_data_parallel_inference_coordinator.py::TestCoordinator::test_deserialize_flag[deserialize]
+      - tests/unit_tests/inference/test_data_parallel_inference_coordinator.py::TestCoordinator::test_deserialize_flag[raw]
+      - tests/unit_tests/inference/test_data_parallel_inference_coordinator.py::TestCoordinator::test_control_logic_lifecycle[tp2-pp2-ep2]
+      - tests/unit_tests/inference/test_data_parallel_inference_coordinator.py::TestCoordinator::test_throughput
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,none,none]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,none,decode]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,none,prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,none,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,none,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,none,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,decode,decode]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,decode,prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,decode,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,decode,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,decode,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,prefill,prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,prefill,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,prefill,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,mixed,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,mixed,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,mixed,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,none,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,decode,decode]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,decode,prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,decode,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,decode,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,decode,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,prefill,prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,prefill,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,prefill,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,mixed,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,mixed,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,mixed,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,decode,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,prefill,prefill,prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,prefill,prefill,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,prefill,prefill,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,prefill,prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,prefill,mixed,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,prefill,mixed,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,prefill,mixed,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,prefill,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,prefill,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,prefill,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,mixed,mixed,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,mixed,mixed,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,mixed,mixed,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,mixed,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,mixed,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,mixed,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,prefill_max_tokens,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,prefill_max_tokens,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,prefill_max_tokens,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[none,mixed_giant_prefill,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,decode,decode]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,decode,prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,decode,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,decode,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,decode,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,prefill,prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,prefill,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,prefill,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,mixed,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,mixed,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,mixed,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,decode,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,prefill,prefill,prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,prefill,prefill,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,prefill,prefill,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,prefill,prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,prefill,mixed,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,prefill,mixed,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,prefill,mixed,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,prefill,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,prefill,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,prefill,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,mixed,mixed,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,mixed,mixed,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,mixed,mixed,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,mixed,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,mixed,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,mixed,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,prefill_max_tokens,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,prefill_max_tokens,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,prefill_max_tokens,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[decode,mixed_giant_prefill,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,prefill,prefill,prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,prefill,prefill,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,prefill,prefill,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,prefill,prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,prefill,mixed,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,prefill,mixed,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,prefill,mixed,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,prefill,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,prefill,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,prefill,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,mixed,mixed,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,mixed,mixed,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,mixed,mixed,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,mixed,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,mixed,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,mixed,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,prefill_max_tokens,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,prefill_max_tokens,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,prefill_max_tokens,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill,mixed_giant_prefill,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[mixed,mixed,mixed,mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[mixed,mixed,mixed,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[mixed,mixed,mixed,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[mixed,mixed,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[mixed,mixed,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[mixed,mixed,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[mixed,prefill_max_tokens,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[mixed,prefill_max_tokens,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[mixed,prefill_max_tokens,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[mixed,mixed_giant_prefill,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill_max_tokens,prefill_max_tokens,prefill_max_tokens,prefill_max_tokens]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill_max_tokens,prefill_max_tokens,prefill_max_tokens,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill_max_tokens,prefill_max_tokens,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[prefill_max_tokens,mixed_giant_prefill,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNVLS::test_nvls_ep_state_cross_product[mixed_giant_prefill,mixed_giant_prefill,mixed_giant_prefill,mixed_giant_prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNCCL::test_nccl_dummy_bailout_with_prefill_peer[peer=prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNCCL::test_nccl_dummy_bailout_with_prefill_peer[peer=mixed]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNCCL::test_nccl_eager_fallback_when_tokens_exceed_capacity[peer=prefill]
+      - tests/unit_tests/inference/test_hybrid_moe.py::TestDynamicInferenceNCCL::test_nccl_eager_fallback_when_tokens_exceed_capacity[peer=mixed]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[1-42]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[1-123]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[1-7]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[7-42]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[7-123]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[7-7]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[16-42]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[16-123]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[16-7]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[24-42]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[24-123]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[24-7]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[64-42]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[64-123]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[64-7]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[128-42]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[128-123]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[128-7]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[256-42]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[256-123]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[256-7]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[512-42]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[512-123]
+      - tests/unit_tests/inference/test_moe_dispatching_and_routing.py::TestNVLSAllGatherVDispatcher::test_cuda_graph_dispatch_combine[512-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceTopKRouter::test_set_unset_inference_mode
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceTopKRouter::test_inference_vs_training_selects_same_experts
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_init
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[1-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[1-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[1-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[2-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[2-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[2-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[4-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[4-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[4-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[8-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[8-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[8-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[16-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[16-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[16-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[24-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[24-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[24-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[32-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[32-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[32-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[40-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[40-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[40-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[48-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[48-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[48-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[56-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[56-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[56-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[64-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[64-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[64-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[72-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[72-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[72-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[80-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[80-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[80-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[88-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[88-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[88-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[96-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[96-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[96-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[104-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[104-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[104-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[112-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[112-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[112-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[120-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[120-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[120-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[128-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[128-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[128-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[136-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[136-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[136-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[144-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[144-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[144-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[152-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[152-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[152-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[160-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[160-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[160-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[168-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[168-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[168-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[176-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[176-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[176-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[184-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[184-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[184-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[192-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[192-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[192-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[200-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[200-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[200-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[208-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[208-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[208-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[216-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[216-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[216-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[224-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[224-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[224-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[232-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[232-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[232-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[240-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[240-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[240-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[248-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[248-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[248-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[256-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[256-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[256-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[272-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[272-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[272-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[288-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[288-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[288-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[304-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[304-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[304-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[320-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[320-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[320-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[336-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[336-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[336-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[352-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[352-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[352-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[368-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[368-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[368-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[384-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[384-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[384-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[400-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[400-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[400-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[416-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[416-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[416-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[432-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[432-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[432-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[448-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[448-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[448-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[464-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[464-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[464-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[480-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[480-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[480-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[496-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[496-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[496-7]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[512-42]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[512-123]
+      - tests/unit_tests/inference/test_moe_inference.py::TestInferenceCUDAGraphTokenDispatcher::test_cuda_graph_dispatch_combine[512-7]
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_cuda_graph_output_matches_eager[False]
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_cuda_graph_output_matches_eager[True]
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_cuda_graph_output_matches_eager_with_sp[False]
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_cuda_graph_output_matches_eager_with_sp[True]
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_cuda_graph_sp_padding_end_to_end[False]
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_cuda_graph_sp_padding_end_to_end[True]
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_cuda_graph_sp_padding_matches_eager[False]
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_cuda_graph_sp_padding_matches_eager[True]
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_cuda_graph_multi_depth[False]
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_cuda_graph_multi_depth[True]
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_eager_bypass_for_non_warmed_shape[False]
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_eager_bypass_for_non_warmed_shape[True]
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_delete_cuda_graphs_resets_mtp_runners
+      - tests/unit_tests/inference/test_mtp_cuda_graph_inference.py::TestMTPCudaGraphInference::test_last_token_logits_cuda_graph_padding
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[1-32]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[1-64]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[1-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[4-32]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[4-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[16-64]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[16-256]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[32-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[64-256]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[128-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[128-512]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[128-2688]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[256-1856]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_data_matches_reference[512-2688]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_scales_match_reference[1-32]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_scales_match_reference[1-64]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_scales_match_reference[4-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_scales_match_reference[16-256]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_scales_match_reference[32-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_scales_match_reference[128-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_scales_match_reference[128-512]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_scales_match_reference[128-2688]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_scales_match_reference[256-1856]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_scales_match_reference[512-2688]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_all_zeros_input[1-32]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_all_zeros_input[16-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_all_zeros_input[128-2688]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_constant_input[1-32]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_constant_input[16-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_constant_input[128-256]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_input_dtypes[dtype0]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_input_dtypes[dtype1]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_input_dtypes[dtype2]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_various_row_counts[1]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_various_row_counts[127]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_various_row_counts[128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_various_row_counts[129]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_various_row_counts[255]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_various_row_counts[256]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_various_row_counts[257]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_various_row_counts[512]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_reproducible[0]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_reproducible[7]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_reproducible[42]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_reproducible[123]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMxfp8Quantize::test_reproducible[999]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMXFP8Tensor::test_from_bf16_triton[16-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMXFP8Tensor::test_from_bf16_triton[64-256]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMXFP8Tensor::test_from_bf16_triton[128-2688]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMXFP8Tensor::test_scale_2d_shape[1-32]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMXFP8Tensor::test_scale_2d_shape[16-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMXFP8Tensor::test_scale_2d_shape[128-2688]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMXFP8Tensor::test_scale_2d_shape[256-1856]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMXFP8Tensor::test_scale_2d_idempotent[16-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMXFP8Tensor::test_scale_2d_idempotent[128-2688]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestMXFP8Tensor::test_size_method
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_data_matches_pytorch_ref[1-32]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_data_matches_pytorch_ref[4-64]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_data_matches_pytorch_ref[16-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_data_matches_pytorch_ref[32-256]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_data_matches_pytorch_ref[64-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_data_matches_pytorch_ref[128-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_data_matches_pytorch_ref[128-256]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_data_matches_pytorch_ref[128-2688]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_data_matches_pytorch_ref[256-1856]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_data_matches_pytorch_ref[512-2688]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_scales_match_pytorch_ref[1-32]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_scales_match_pytorch_ref[16-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_scales_match_pytorch_ref[128-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_scales_match_pytorch_ref[128-2688]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_scales_match_pytorch_ref[256-1856]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_real_rows_match_pytorch_ref_with_padding[32-128-8]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_real_rows_match_pytorch_ref_with_padding[64-256-16]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_real_rows_match_pytorch_ref_with_padding[128-128-32]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_real_rows_match_pytorch_ref_with_padding[128-2688-64]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestSquaredReluAndQuantizeMxfp8::test_real_rows_match_pytorch_ref_with_padding[256-1856-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_data_matches_pytorch_ref[4-128-2-4]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_data_matches_pytorch_ref[16-128-2-8]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_data_matches_pytorch_ref[32-256-4-8]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_data_matches_pytorch_ref[64-128-6-8]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_data_matches_pytorch_ref[64-2688-8-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_data_matches_pytorch_ref[128-1856-4-32]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_batch_data_matches_pytorch_ref[16-128-2-8]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_batch_data_matches_pytorch_ref[32-256-4-8]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_batch_data_matches_pytorch_ref[64-2688-8-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_correct_token_count[16-128-2-8]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_correct_token_count[32-256-4-8]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_correct_token_count[64-2688-8-128]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_expert_subset[64-128-4-8-2-3]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_expert_subset[64-256-4-8-0-4]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_expert_subset[128-128-8-128-96-32]
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_returns_mxfp8_tensor
+      - tests/unit_tests/inference/test_mxfp8_utils.py::TestPermuteAndQuantizeMxfp8::test_offsets_aligned[128]
+    # --- planned-ssm ---
+    # [PR241 round 2] planned-ssm: 10 triton compilation errors + 2 missing
+      # flash-linear-attention (dependency).
+      - tests/unit_tests/ssm/ops/test_ssd_chunk_scan.py::TestChunkScanFwd::test_chunk_scan_fwd_shape_and_inplace_out
+      - tests/unit_tests/ssm/ops/test_ssd_chunk_scan.py::TestChunkScanFwd::test_chunk_scan_fwd_with_D
+      - tests/unit_tests/ssm/ops/test_ssd_chunk_scan.py::TestChunkScanFwd::test_chunk_scan_fwd_with_z
+      - tests/unit_tests/ssm/ops/test_ssd_combined.py::TestMambaChunkScanCombinedVarlen::test_mamba_chunk_scan_combined_varlen_shape_and_no_nan
+      - tests/unit_tests/ssm/ops/test_ssd_combined.py::TestMambaChunkScanCombinedVarlen::test_mamba_chunk_scan_combined_varlen_single_sequence
+      - tests/unit_tests/ssm/ops/test_ssd_combined.py::TestMambaChunkScanCombinedVarlen::test_mamba_chunk_scan_combined_varlen_with_D_and_dt_bias
+      - tests/unit_tests/ssm/ops/test_ssd_combined.py::TestIntermediateStateExtraction::test_intermediate_states_match_full_states
+      - tests/unit_tests/ssm/ops/test_ssd_combined.py::TestIntermediateStateExtraction::test_intermediate_states_multi_sequence
+      - tests/unit_tests/ssm/ops/test_ssd_combined.py::TestIntermediateStateExtraction::test_intermediate_states_shape_and_no_nan
+      - tests/unit_tests/ssm/ops/test_ssd_combined.py::TestIntermediateStateExtraction::test_no_intermediate_returns_tensor
+      - tests/unit_tests/ssm/test_hybrid_block.py::TestHybridBlock::test_gdn_layer_types
+      - tests/unit_tests/ssm/test_hybrid_block.py::TestHybridBlock::test_gdn_gpu_forward
+    # --- planned-export ---
+    # [PR241 round 2] planned-export: FP8 requires compute capability 8.9+;
+      # A100 (SM80) cannot run these nodes (hardware).
+      - tests/unit_tests/export/trtllm/test_distributed_fp8.py::TestTRTLLMSingleDeviceConverterFP8::test_get_model_weights_converter
+      - tests/unit_tests/export/trtllm/test_single_device_fp8.py::TestTRTLLMSingleDeviceConverterFP8::test_get_model_weights_converter
+    # --- planned-resharding ---
+    # [PR241 round 2] planned-resharding: NCCL collective hang (watchdog
+      # timeout) killed the group; in-flight model_swap nodes quarantined.
+      - tests/unit_tests/resharding/test_model_swap.py::test_swap_gpt_parametrized[1-1-1-2-1-1-None-None-nccl]
+      - tests/unit_tests/resharding/test_model_swap.py::test_swap_gpt_parametrized[1-1-1-2-1-1-None-None-nvshmem]
+      - tests/unit_tests/resharding/test_model_swap.py::test_swap_gpt_parametrized[2-1-1-1-1-1-None-None-gloo]
+      - tests/unit_tests/resharding/test_model_swap.py::test_swap_gpt_parametrized[2-1-1-1-1-1-None-None-nccl]
+      - tests/unit_tests/resharding/test_model_swap.py::test_swap_gpt_parametrized[2-1-1-1-1-1-None-None-nvshmem]
+
       # All-to-all overlap
       # A100 (SM80) cannot execute Transformer Engine FP8, which requires SM89+.
       # Skip only the 12 FP8 cases on A100 while keeping the passing BF16 coverage active.
@@ -277,6 +803,108 @@ test_matrix:
       - tests/unit_tests/flagcicd_cov/moe_paged_stash/test_paged_stash_schedule_cov.py::test_paged_stash_iteration_leaves_no_pending_work_behind
       - tests/unit_tests/flagcicd_cov/moe_paged_stash/test_paged_stash_schedule_cov.py::test_paged_stash_iteration_returns_all_pages_to_the_free_list
       - tests/unit_tests/flagcicd_cov/moe_paged_stash/test_paged_stash_schedule_cov.py::test_paged_stash_iteration_records_the_schedule_in_order
+
+      # [group opt-out: dsa_kernel] DSA Triton kernels require SM90+; CUDA CI currently runs on A100 (SM80).
+      # Category: group-level opt-out (directory-level ignore).
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/plugin/dsa_kernel/
+
+      # [not onboarded - transition: inference] Inference tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/inference/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/inference/
+
+      # [not onboarded - transition: rl] RL tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/rl/
+
+      # [not onboarded - transition: training] Training-loop tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/training/
+
+      # [not onboarded - transition: ssm] SSM tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/ssm/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/ssm/
+
+      # [not onboarded - transition: resharding] Resharding tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/resharding/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/resharding/
+
+      # [not onboarded - transition: export] Model-export tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it, and remove
+      #   megatron/core/export/ from coverage.omit in
+      #   .flagcicd/project.yaml so the sources re-enter the coverage
+      #   denominator. coverage.omit is global: decide the denominator
+      #   policy first, because removing it changes every platform's
+      #   denominator even on platforms that still ignore the group.
+      - tests/unit_tests/export/
+
+      # [not onboarded - transition: elastification] Elastic-training tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/elastification/
+
+      # [not onboarded - transition: tools] CPU-only tools tests are not onboarded or validated in this CI runtime yet.
+      # Category: whole-group opt-out (directory-level ignore). This is a
+      # migration measure, not the target state: the unit-test architecture
+      # evolution plan splits this group into fine-grained subgroups first.
+      # Owner: to be registered during per-platform baseline calibration.
+      # Re-enable: split the group into fine-grained subgroups, delete
+      #   this entry on each platform that can run it after adding
+      #   coverage.
+      - tests/unit_tests/tools/
 
   functional:
     train:

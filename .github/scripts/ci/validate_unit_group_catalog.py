@@ -11,10 +11,6 @@ import generate_matrix
 import unit_group_routing
 
 
-def _is_test_path(path: str) -> bool:
-    return path.startswith("tests/") or "/tests/" in path
-
-
 def _path_conflict_errors(root: pathlib.Path, catalog: unit_group_routing.Catalog) -> list[str]:
     """Report tracked paths that belong to more than one logical group."""
     tracked = unit_group_routing.tracked_paths(root)
@@ -46,84 +42,41 @@ def collect_errors(
     errors = catalog.validate(root)
     errors.extend(_path_conflict_errors(root, catalog))
     required = set(catalog.required_groups(level))
-    owners: dict[str, set[str]] = {}
     for name, platform in platforms.items():
-        for group_name, group in catalog.groups.items():
-            effective = group.execution_group or group_name
-            if group_name in platform.unsupported_groups:
-                continue
-            if effective in platform.groups:
-                owners.setdefault(group_name, set()).add(name)
-                if group.status == "active":
-                    executed = platform.groups[effective]["path"]
-                    for test_path in group.paths:
-                        if _is_test_path(test_path) and not unit_group_routing.execution_covers(
-                            executed, test_path
-                        ):
-                            errors.append(
-                                f"Active group {group_name!r} test path {test_path!r} "
-                                f"is not executed by platform {name}"
-                            )
-        for group_name in platform.groups:
+        for group_name in unit_group_routing.execution_groups(catalog, platform):
             if group_name not in catalog.groups:
                 errors.append(
                     f"Platform {name} executes group {group_name!r} that is absent from the catalog"
                 )
-        for group_name, entry in platform.groups.items():
-            for token in entry["path"].split():
-                if not unit_group_routing.path_exists(root, token):
-                    errors.append(
-                        f"Platform {name} group {group_name} path does not exist: {token}"
-                    )
-        for group_name in platform.unsupported_groups:
-            group = catalog.groups.get(group_name)
-            if group is None:
+        for group_name, group in catalog.groups.items():
+            if not unit_group_routing.group_fully_ignored(group, platform):
+                continue
+            if group_name in required:
                 errors.append(
-                    f"Platform {name} declares unsupported group {group_name!r} "
-                    "that is absent from the catalog"
+                    f"Platform {name} fully ignores required group {group_name!r} "
+                    "(every test target is in ignored_tests)"
                 )
-            elif group.status not in {"active", "planned"}:
-                errors.append(
-                    f"Platform {name} declares {group.status} group {group_name!r} as unsupported"
-                )
-            elif group_name in required:
-                errors.append(
-                    f"Platform {name} declares required group {group_name!r} as unsupported"
-                )
-            elif (group.execution_group or group_name) in platform.groups:
-                executed = platform.groups[group.execution_group or group_name]["path"]
-                test_paths = [path for path in group.paths if _is_test_path(path)]
-                if test_paths and all(
-                    unit_group_routing.execution_covers(executed, path) for path in test_paths
-                ):
-                    errors.append(
-                        f"Platform {name} declares unsupported group {group_name!r} "
-                        "but its execution group already covers every test path"
-                    )
 
     for group_name, group in catalog.groups.items():
-        group_owners = owners.get(group_name, set())
-        if group.status == "active" and not group_owners:
-            errors.append(f"Active group {group_name!r} has no platform execution mapping")
-        if group.status != "active" and group_owners:
-            errors.append(
-                f"{group.status.title()} group {group_name!r} has platform execution mappings: "
-                + ", ".join(sorted(group_owners))
-            )
-        if group.status != "active":
-            continue
-        for name, platform in platforms.items():
-            if name in group_owners or group_name in platform.unsupported_groups:
-                continue
-            errors.append(
-                f"Active group {group_name!r} has no execution mapping or unsupported "
-                f"declaration on platform {name}"
+        # A logical group runs on every platform that does not opt out, so an
+        # empty owner set means every platform ignores its whole scope.
+        owners = [
+            name
+            for name, platform in platforms.items()
+            if not unit_group_routing.group_fully_ignored(group, platform)
+        ]
+        if not owners:
+            print(
+                f"::notice::Group {group_name!r} is not onboarded on any platform "
+                "(fully ignored everywhere)"
             )
     for group_name in required:
         group = catalog.groups[group_name]
         effective = group.execution_group or group_name
         missing = sorted(
-            name for name, platform in platforms.items() if effective not in platform.groups
+            name
+            for name, platform in platforms.items()
+            if effective not in unit_group_routing.execution_groups(catalog, platform)
         )
         if missing:
             errors.append(
@@ -156,11 +109,8 @@ def main() -> int:
 
     executable: dict[str, list[str]] = {}
     for name, platform in platforms.items():
-        for group_name, group in catalog.groups.items():
-            if group_name in platform.unsupported_groups:
-                continue
-            if (group.execution_group or group_name) in platform.groups:
-                executable.setdefault(group_name, []).append(name)
+        for group_name in unit_group_routing.execution_groups(catalog, platform):
+            executable.setdefault(group_name, []).append(name)
 
     print(
         f"Unit group catalog: {len(catalog.groups)} logical groups, "
@@ -170,13 +120,16 @@ def main() -> int:
     print(f"Coverage omit: {', '.join(catalog.coverage_omit) or 'none'}")
     for group_name in sorted(catalog.groups):
         group = catalog.groups[group_name]
-        owners = executable.get(group_name, [])
-        if group.status != "active":
-            print(f"  {group_name}: {group.status} ({group.reason})")
-        elif owners:
+        effective = group.execution_group or group_name
+        owners = sorted(
+            name
+            for name in executable.get(effective, [])
+            if not unit_group_routing.group_fully_ignored(group, platforms[name])
+        )
+        if owners:
             print(f"  {group_name}: {', '.join(owners)}")
         else:
-            print(f"  {group_name}: active without a platform execution mapping")
+            print(f"  {group_name}: not onboarded on any platform (fully ignored)")
 
     if errors:
         for error in errors:
