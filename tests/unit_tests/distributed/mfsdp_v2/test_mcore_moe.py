@@ -362,7 +362,8 @@ def test_fused_expert_ep_overlap_training(process_group_collections, delay_wgrad
             params_dtype=torch.bfloat16,
             fp8="e4m3",
             fp8_recipe="mxfp8",
-            fp8_param=True,
+            # Gather BF16 weights so TE can prepare both MXFP8 layouts.
+            fp8_param=False,
             hidden_dropout=0.0,
             attention_dropout=0.0,
             gradient_accumulation_fusion=False,
@@ -384,7 +385,7 @@ def test_fused_expert_ep_overlap_training(process_group_collections, delay_wgrad
                 use_megatron_fsdp=True,
                 megatron_fsdp_version=2,
                 data_parallel_sharding_strategy="optim_grads_params",
-                fp8_param_gather=True,
+                fp8_param_gather=False,
             ),
             module=model,
             pg_collection=pg_collection,
