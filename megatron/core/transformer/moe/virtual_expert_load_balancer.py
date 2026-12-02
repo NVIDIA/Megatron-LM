@@ -324,7 +324,8 @@ class _GTPTEWeightBridge:
             return
         direction, _ = self.pending_push
         if fwd == (direction == WeightDirection.FORWARD) and all(
-            w is None or w is issuer or w._prefetch_available(fwd) for w in self.gtp_leaders
+            w is None or w is issuer or (w._prefetch_fwd == fwd and w._prefetch_available())
+            for w in self.gtp_leaders
         ):
             self.launch_pending_push()
 

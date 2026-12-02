@@ -1858,8 +1858,6 @@ class GTPShardedParam(torch.nn.Parameter):
                     handle.wait()
                 event = self._recompute_ag_event if recompute else self.ag_event
                 event.record()
-                if not recompute:
-                    self._prefetch_fwd = fwd
                 handle = None
 
         result = results if self.is_routed_expert else results[0]
@@ -1867,6 +1865,11 @@ class GTPShardedParam(torch.nn.Parameter):
         # 6. Wrap handle.
         if async_op:
             handle = GTPShardHandle(handle, weights)
+            if not recompute:
+                self._prefetch_handle = handle
+                self._prefetch_fwd = fwd
+                if self._weight_prefetch_callback is not None:
+                    self._weight_prefetch_callback(self, fwd)
         else:
             handle = None
 
@@ -1895,16 +1898,23 @@ class GTPShardedParam(torch.nn.Parameter):
         result = [r.detach().requires_grad_(w.requires_grad) for r, w in zip(result, self._weights)]
         return result if self.is_routed_expert else result[0]
 
-    def _prefetch_available(self, fwd=None) -> bool:
-        """Whether an unconsumed gather exists, optionally for a specific direction.
+    def _prefetch_available(self) -> bool:
+        """True when an all-gather was actually issued for THIS consume (either direction).
 
-        A repeated MTP invocation can lack a predecessor-issued gather even though its
-        weight still has a cache ticket. A peek or graph drain retires the work handle
-        but preserves the event handoff until the GEMM consumes it.
+        A weight is prefetched by its chain neighbour -- predecessor in forward, successor in
+        backward -- so one pass of the chain issues one AG per weight. MTP with
+        --mtp-use-repeated-layer replays the MTP block once per depth while those neighbours run
+        only once, so the second consume has no AG of its own. Taking the prefetched path there
+        would cache.get() the previous AG's buffer: stale weights, silently, since the state
+        guard is compiled out unless check_param_states is on.
+
+        Falling back to an on-demand AG costs the overlap for that consume but keeps it correct.
+
+        A peek (``_peek_gathered_weight``) that found no AG issues one itself and leaves the
+        drained marker, so the consume that follows takes the prefetched path even at a chain
+        head, where no neighbour ever issues an AG.
         """
-        return (fwd is None or self._prefetch_fwd == fwd) and (
-            self._prefetch_handle is not None or getattr(self, "_already_ag_drained", False)
-        )
+        return self._prefetch_handle is not None or getattr(self, "_already_ag_drained", False)
 
     def _get_prefetched_weight(self, fwd):
         # Stale-read guard: state must reflect an AG issued for this cycle;
@@ -1921,8 +1931,11 @@ class GTPShardedParam(torch.nn.Parameter):
                     "cache.get() would return stale data. Check the chain's "
                     "_need_weight_prefetch flag and issuer's prefetch logic."
                 )
-        # A replica peek or CUDA graph drain can retire the Work before the GEMM.
-        if getattr(self, "_already_ag_drained", False):
+        # This handoff marker is specific to CUDA graphs: capture-side wait_async_comms drains
+        # the producer's Work handle and sets it. In eager execution, the consumer drains the
+        # handle directly instead.
+        _was_drained = getattr(self, "_already_ag_drained", False)
+        if _was_drained:
             # The producer consumed the Work handle and recorded ag_event. Clear the host-side
             # handoff marker, but retain the event wait that orders this consumer after the AG.
             self._already_ag_drained = False
@@ -1948,14 +1961,6 @@ class GTPShardedParam(torch.nn.Parameter):
     ) -> None:
         """Call callback(param, fwd) at prefetch issue. Its stream can wait on param.ag_event."""
         self._weight_prefetch_callback = callback
-
-    def _issue_weight_prefetch(self, fwd, nvtx_label=None):
-        """Publish the handle and completion event before notifying a replica consumer."""
-        _, self._prefetch_handle = self._all_gather_weight(
-            async_op=True, fwd=fwd, nvtx_label=nvtx_label
-        )
-        if self._weight_prefetch_callback is not None:
-            self._weight_prefetch_callback(self, fwd)
 
     def _peek_gathered_weight(self, fwd: bool):
         """Return this weight's gathered tensor(s) WITHOUT consuming it in the prefetch chain.
@@ -1985,7 +1990,7 @@ class GTPShardedParam(torch.nn.Parameter):
                 f"[GTP] {self._debug_name}: peeking a gathered weight inside an activation-"
                 "recompute phase is not supported (the recompute chain owns other buffers)."
             )
-        if not self._prefetch_available(fwd):
+        if self._prefetch_fwd != fwd or not self._prefetch_available():
             if not GTP_CONFIG.weight_prefetch:
                 result = self._all_gather_weight_on_demand(fwd)
                 self.ag_event.record()
@@ -1993,7 +1998,7 @@ class GTPShardedParam(torch.nn.Parameter):
                 self._already_ag_drained = True
                 return result
             label = self._debug_name + (".fwd" if fwd else ".bwd") + ".peek"
-            self._issue_weight_prefetch(fwd, label)
+            self._all_gather_weight(async_op=True, fwd=fwd, nvtx_label=label)
         if self._prefetch_handle is not None:
             self._wait_param_gather()
         self._already_ag_drained = True
@@ -2058,7 +2063,7 @@ class GTPShardedParam(torch.nn.Parameter):
 
         # A successor's prefetch or a peek's own AG: either way an AG was issued for this
         # consume (the chain tail only ever has the latter).
-        if self._prefetch_available(False):
+        if self._prefetch_available() and self._prefetch_fwd is False:
             result = self._get_prefetched_weight(False)
         else:
             result = self._all_gather_weight_on_demand(False)
@@ -2071,7 +2076,7 @@ class GTPShardedParam(torch.nn.Parameter):
         ):
             # Pre-AG work (quantize, ticket lookup) runs on caller's stream; the NCCL collective
             # is wrapped on ag_stream inside _all_gather_weight (see its async/sync gate).
-            self.prev_w._issue_weight_prefetch(False, nvtx_label)
+            self.prev_w._all_gather_weight(async_op=True, fwd=False, nvtx_label=nvtx_label)
 
         # The unsharded tensor has been returned, no pending work so reset state to NONE
         if GTP_CONFIG.check_param_states:
@@ -2110,7 +2115,7 @@ class GTPShardedParam(torch.nn.Parameter):
         # Consume current weight.
         if use_recompute_chain and self._recompute_prev is not None:
             result = self._get_recompute_prefetched_weight()
-        elif not in_recompute and self._prefetch_available(True):
+        elif not in_recompute and self._prefetch_available() and self._prefetch_fwd:
             # A predecessor's prefetch or a peek's own AG (chain head, first iteration, MTP
             # second consume): an AG was issued for this consume either way.
             result = self._get_prefetched_weight(True)
@@ -2145,7 +2150,7 @@ class GTPShardedParam(torch.nn.Parameter):
         ):
             # Pre-AG work on caller; NCCL wrap lives at the collective site
             # inside _all_gather_weight. See all_gather_and_prefetch_bwd.
-            self.next_w._issue_weight_prefetch(fwd, nvtx_label)
+            self.next_w._all_gather_weight(async_op=True, fwd=fwd, nvtx_label=nvtx_label)
 
         # Unsharded tensor returned, no pending work → reset state to NONE. Skip during recompute:
         # a bwd-chain prefetch may hold an in-flight AG state this weight's later dgrad needs.

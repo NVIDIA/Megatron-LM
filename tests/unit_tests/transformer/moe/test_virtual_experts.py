@@ -83,17 +83,18 @@ def test_gtp_push_at_last_dependency(direction, plan_first):
     """The last of placement and the two matching gathers enqueues exactly one push."""
     bridge = _GTPTEWeightBridge()
     fwd = direction == WeightDirection.FORWARD
-    events = [{}, {}]
     bridge.config = SimpleNamespace(gtp=(True, True))
-    bridge.gtp_leaders = [SimpleNamespace(_prefetch_available=e.get) for e in events]
+    bridge.gtp_leaders = [
+        SimpleNamespace(_prefetch_fwd=not fwd, _prefetch_available=lambda: True) for _ in range(2)
+    ]
     pushes = []
     bridge.owner = SimpleNamespace(_start_weight_push=lambda *args: pushes.append(args))
     bridge.pending_push = None
     plan = object()
     if plan_first:
         bridge.request_weight_push(direction, plan)
-    for leader, event in zip(bridge.gtp_leaders, events):
-        event[fwd] = True
+    for leader in bridge.gtp_leaders:
+        leader._prefetch_fwd = fwd
         bridge.on_weight_prefetch(leader, not fwd)
         assert not pushes
         bridge.on_weight_prefetch(leader, fwd)

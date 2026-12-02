@@ -1568,8 +1568,7 @@ class TestGTPBufferReuse:
 
         def on_gather(param, direction):
             assert param is p and direction == fwd
-            assert param._prefetch_available() and param._prefetch_available(direction)
-            assert not param._prefetch_available(not direction)
+            assert param._prefetch_available()
             with torch.cuda.stream(consumer):
                 param.ag_event.wait()
                 ticket = param._ag_ticket_fwd if direction else param._ag_ticket_bwd
@@ -1585,7 +1584,7 @@ class TestGTPBufferReuse:
             expected = full[: full.shape[0] - p.pad_length] if p.pad_length else full
             assert not p._prefetch_available()
             if readiness in ("in_flight", "ready"):
-                p._issue_weight_prefetch(fwd)
+                p._all_gather_weight(async_op=True, fwd=fwd)
                 assert p._prefetch_handle is not None
                 if check_states:
                     assert p.state == gtp_module.GTPWeightState.ASYNC_WAIT
