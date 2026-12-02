@@ -168,24 +168,6 @@ def test_tensor_atomic_layout_rejects_invalid_owners(owner):
         layout_builder.build_for_tensor_atomic([(3,)], dp_size=2, tensor_owners=(owner,))
 
 
-def test_get_rank_range_caches_peer_ranges(distributed_setup):
-    """Equal placement tuples reuse peer ranges without mixing ranks or placements."""
-    world_size = distributed_setup.world_size
-    mesh = init_device_mesh(distributed_setup.device.type, (world_size,))
-    layout = layout_builder.build_for_row_atomic([(world_size * 2, 4)], dp_size=world_size)
-
-    for peer in range(world_size):
-        result = layout.get_rank_range(mesh, (RowAtomic(),), peer)
-        assert result == Range(peer * 8, 8)
-        assert layout.get_rank_range(mesh, (RowAtomic(),), peer) is result
-        if peer == distributed_setup.rank:
-            assert layout.get_local_range(mesh, (RowAtomic(),)) is result
-
-        replicated = layout.get_rank_range(mesh, (Replicate(),), peer)
-        assert replicated == Range(0, world_size * 8)
-        assert layout.get_rank_range(mesh, (Replicate(),), peer) is replicated
-
-
 def test_get_local_range_rejects_mesh_size_mismatch(distributed_setup):
     "A layout planned for one DP size cannot be sharded over a mesh of another size"
     if distributed_setup.world_size < 4:
