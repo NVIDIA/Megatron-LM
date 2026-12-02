@@ -152,7 +152,7 @@ def test_recording_retains_only_gpu_suffix(monkeypatch, offload_factor, columnwi
 
 @pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("offload_factor", [0.0, 0.5])
+@pytest.mark.parametrize("offload_factor", [0.0, 0.5, 0.75])
 @pytest.mark.parametrize(
     "stash_first,limit,lookahead", [(True, 0, 1), (False, 1, 1), (True, 0, 0), (False, 1, 2)]
 )
@@ -162,7 +162,9 @@ def test_paged_stash_round_trip_across_graph_replays(
     """Drive the real per-group hooks and compare saved FP8 data before and after replay."""
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     scale = paged_stash.SCALE_INV_BLOCK_SIZE
-    page_size, max_tokens, average_tokens = 1024, 4096, 1024
+    page_size, max_tokens = 1024, 4096
+    # The first group distinguishes rounding scale rows before applying the factor.
+    recorded_averages = (63, 1024, 63, 768, 1600)
     geometry = ((torch.float8_e4m3fn, 1, 128), (torch.float8_e8m0fnu, scale, 16))
     # Covers forward-to-backward transitions, adjacent backward groups, and a kept
     # activation (group 2 immediately goes backward without a stash or restore).
@@ -239,10 +241,13 @@ def test_paged_stash_round_trip_across_graph_replays(
                 before, after = SimpleNamespace(), SimpleNamespace()
                 paged_stash.PipelinePreScheduleFunction.forward(before, cue, manager)
                 stash_at_boundary.append(len(manager.paged_tensors_stash_in_progress))
+                average_tokens = recorded_averages[group]
                 paged_stash.get_paged_stash_context(
                     max_num_tokens=max_tokens,
                     num_tokens_tensor=tokens[group],
-                    avg_num_tokens=average_tokens,
+                    avg_num_tokens=(
+                        average_tokens if manager.status == "capture" else 2 * average_tokens
+                    ),
                     paged_stash_offload_factor=cfg.paged_stash_offload_factor,
                 )
                 states = []
@@ -251,7 +256,7 @@ def test_paged_stash_round_trip_across_graph_replays(
                     source.grouped_tensor_scale_inv = divisor != 1
                     state = manager.on_save_for_backward(source)
                     assert state.offload_tokens == int(offload_factor * (average_tokens // divisor))
-                    if offload_factor:
+                    if state.offload_tokens:
                         assert state._pinned_offload_buffer.is_pinned()
                     else:
                         assert state._pinned_offload_buffer is None

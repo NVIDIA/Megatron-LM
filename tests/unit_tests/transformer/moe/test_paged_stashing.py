@@ -311,6 +311,7 @@ class MoEModelTestContainer:
             moe_paged_stash_buffer_size_factor_cpu=kwargs.get(
                 "moe_paged_stash_buffer_size_factor_cpu", 1.5
             ),
+            paged_stash_offload_factor=kwargs.get("paged_stash_offload_factor", 0.0),
         )
         self.moe_layers = [self._create_moe_layer(layer_number=i) for i in range(num_layers)]
         self.moe_layer = self.moe_layers[0]
@@ -757,7 +758,9 @@ class TestNcclEpPagedStashing:
             Utils.destroy_model_parallel()
 
     def _run_step(self, hidden_states):
-        paged_stash_reset(True, config=self.container.config)
+        paged_stash_reset(
+            enabled=self.container.config.moe_paged_stash, config=self.container.config
+        )
         paged_stash_init_chunk_handler(1, 0)
         out, _, _, _ = _forward_backward_all_layers(self.container, hidden_states)
         self.container.zero_grad()
@@ -865,7 +868,7 @@ class TestNcclEpPagedStashing:
     @pytest.mark.internal
     @pytest.mark.parametrize("zero_copy", [False, True])
     def test_over_budget_recovery(self, zero_copy):
-        """Degrade an over-budget step to a dropless replay, then restore the grown static budget."""
+        """Replay the grown static shape using the original pinned offload reservations."""
         if not is_nccl_ep_available():
             pytest.skip("NCCL EP is not available")
         if zero_copy and not is_nccl_ep_zero_copy_available():
@@ -891,6 +894,8 @@ class TestNcclEpPagedStashing:
             moe_paged_stash=True,
             moe_expert_rank_capacity_factor=0.6,
             moe_ncclep_zero_copy=zero_copy,
+            paged_stash_offload_factor=0.25,
+            moe_paged_stash_buffer_size_factor_cuda=4.0,
             use_transformer_engine_op_fuser=True,
             moe_mlp_glu_interleave_size=32,
             moe_router_padding_for_quantization=True,
@@ -903,9 +908,21 @@ class TestNcclEpPagedStashing:
         hidden_states = torch.randn(
             (seq_length, batch_size, self.container.config.hidden_size), dtype=torch.bfloat16
         )
+        capture_stream = torch.cuda.Stream()
+
+        def run_step():
+            capture_stream.wait_stream(torch.cuda.current_stream())
+            # Keep autograd warmup nodes on the stream used for capture.
+            with torch.cuda.stream(capture_stream):
+                return self._run_step(hidden_states)
 
         # 1. Undersized budget: the step drops tokens and reports it.
-        out_dropped = self._run_step(hidden_states)
+        out_dropped = run_step()
+        stash_manager = PagedStashManager.get_instance()
+        pinned_keys = set(stash_manager._pinned_offload_buffer_pool)
+        assert pinned_keys, "the initial recording did not reserve any pinned prefixes"
+        recorded_estimates = stash_manager._recorded_offload_avg_tokens.copy()
+        assert len(recorded_estimates) == len(self.container.moe_layers)
         over_1 = [l.token_dispatcher.check_over_budget().item() for l in self.container.moe_layers]
         req_1 = [
             l.token_dispatcher.check_required_capacity().item() for l in self.container.moe_layers
@@ -924,8 +941,10 @@ class TestNcclEpPagedStashing:
             layer.token_dispatcher.grow_ep_recv_capacity(required)
             layer.token_dispatcher.invalidate_ep_bootstrap()
         nccl_ep_release_context()
+        stash_manager.release_stash_buffers()
 
-        out_replay = self._run_step(hidden_states)
+        self.container.config.moe_paged_stash = False
+        out_replay = run_step()
         eager_2 = [l.token_dispatcher._comm_manager.eager for l in self.container.moe_layers]
         zc_2 = [l.token_dispatcher._comm_manager.zero_copy for l in self.container.moe_layers]
 
@@ -945,7 +964,10 @@ class TestNcclEpPagedStashing:
             layer.token_dispatcher.invalidate_ep_bootstrap()
         nccl_ep_release_context()
 
-        out_restored = self._run_step(hidden_states)
+        self.container.config.moe_paged_stash = True
+        out_restored = run_step()
+        assert set(stash_manager._pinned_offload_buffer_pool) == pinned_keys
+        assert not check_paged_stash_overflow().item()
         eager_3 = [l.token_dispatcher._comm_manager.eager for l in self.container.moe_layers]
         zc_3 = [l.token_dispatcher._comm_manager.zero_copy for l in self.container.moe_layers]
         caps_3 = [
@@ -980,6 +1002,32 @@ class TestNcclEpPagedStashing:
             )
         # The correctness check: two different execution modes must agree
         torch.testing.assert_close(out_restored, out_replay, rtol=1e-2, atol=0)
+
+        assert stash_manager._recorded_offload_avg_tokens == recorded_estimates
+        # NCCL EP CUDA graph replay requires its persistent zero-copy buffers.
+        if not zero_copy:
+            return
+
+        # NCCL EP is already bootstrapped at the grown capacity by the static step above.
+        static_input = hidden_states.cuda()
+        torch.cuda.synchronize()
+        torch.distributed.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture_stream):
+            paged_stash_reset(config=self.container.config)
+            paged_stash_init_chunk_handler(1, 0)
+            graph_output, _, _, _ = _forward_backward_all_layers(self.container, static_input)
+        for _ in range(2):
+            graph_output.fill_(float("nan"))
+            graph.replay()
+            torch.testing.assert_close(graph_output, out_restored, rtol=1e-2, atol=0)
+            assert not check_paged_stash_overflow().item()
+            assert not any(
+                layer.token_dispatcher.check_over_budget().item()
+                for layer in self.container.moe_layers
+            )
+        assert stash_manager._recorded_offload_avg_tokens == recorded_estimates
+        assert set(stash_manager._pinned_offload_buffer_pool) == pinned_keys
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.internal

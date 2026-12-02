@@ -597,6 +597,7 @@ class PagedStashManager:
         self.host_spill = None
         self.device = None
         self._pinned_offload_buffer_pool = {}
+        self._recorded_offload_avg_tokens: dict[int, int | None] = {}
 
         # Page size for paged memory (default; overwritten from config in paged_stash_reset)
         self.page_size = 64
@@ -943,16 +944,15 @@ class PagedStashManager:
             if columnwise_scale_inv
             else self.max_num_tokens
         )
-        effective_avg = (
-            avg_num_tokens // SCALE_INV_BLOCK_SIZE
-            if (columnwise_scale_inv and avg_num_tokens is not None)
-            else avg_num_tokens
-        )
-        offload_tokens = (
-            min(effective_max, int(self.paged_stash_offload_factor * effective_avg))
-            if (self.paged_stash_offload_factor > 0 and effective_avg is not None)
-            else 0
-        )
+        offload_tokens = 0
+        if self.paged_stash_offload_factor > 0:
+            offload_avg = self._recorded_offload_avg_tokens[self.current_schedule_index]
+            if offload_avg is not None:
+                if columnwise_scale_inv:
+                    offload_avg //= SCALE_INV_BLOCK_SIZE
+                offload_tokens = min(
+                    effective_max, int(self.paged_stash_offload_factor * offload_avg)
+                )
         recording_rows = None
         if self.status == 'capture':
             num_tokens = self.num_tokens_tensor.item()
@@ -1111,6 +1111,11 @@ def get_paged_stash_context(
     stash_manager.paged_stash_offload_factor = (
         paged_stash_offload_factor if paged_stash_offload_factor is not None else 0.0
     )
+    if stash_manager.status == 'capture' and stash_manager.paged_stash_offload_factor > 0:
+        # Keep the original estimate for pinned prefixes if NCCL EP grows the receive shape.
+        stash_manager._recorded_offload_avg_tokens[stash_manager.current_schedule_index] = (
+            int(avg_num_tokens) if avg_num_tokens is not None else None
+        )
     assert num_tokens_tensor is not None and isinstance(num_tokens_tensor, torch.Tensor)
     # One clone per context; PagedTensor reuses this tensor (no per-instance clone).
     stash_manager.num_tokens_tensor = num_tokens_tensor.clone()
