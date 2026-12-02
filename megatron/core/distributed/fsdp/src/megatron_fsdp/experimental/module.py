@@ -17,9 +17,8 @@
 # Postpone annotations so FsdpModule can refer to itself in method signatures.
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
 from typing import cast
 from weakref import ref
 
@@ -32,6 +31,7 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
+from .dbuffer import DBuffer
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
@@ -46,12 +46,68 @@ from .runtime_policy import PrefetchOrder
 from .schedule_policy import SchedulePolicy
 
 
-@dataclass
-class _CudaGraphWeightSlot:
-    """Fixed storage with one logical owner at a time in a single FSDP context."""
+class CudaGraphWeightSlot:
+    """Fixed-address gathered weights shared by units that compute one at a time."""
 
-    buffer: torch.Tensor
-    owner: FsdpModule | None = None
+    def __init__(self) -> None:
+        self._max_numel: dict[tuple[torch.dtype, bool, int], int] = {}
+        self._buffers: dict[tuple[torch.dtype, bool, int], torch.Tensor] = {}
+        self.owner: FsdpModule | None = None
+
+    @staticmethod
+    def _planes(
+        unit: FsdpModule,
+    ) -> Iterator[tuple[tuple[torch.dtype, bool, int], FsdpParameterGroup, DBuffer]]:
+        for group in unit.parameter_groups:
+            for index, plane in enumerate(group.gathered_weight_planes()):
+                yield (group.dtype, group.requires_grad, index), group, plane
+
+    def reserve(self, unit: FsdpModule) -> None:
+        """Record the required capacity without allocating GPU storage."""
+        for key, _, plane in self._planes(unit):
+            self._max_numel[key] = max(self._max_numel.get(key, 0), plane.local_buffer.numel())
+
+    def bind(self, unit: FsdpModule) -> None:
+        """Bind a unit's weight views to the shared, zero-initialized base tensors."""
+        for key, group, plane in self._planes(unit):
+            base = self._buffers.get(key)
+            if base is None:
+                base = torch.zeros(self._max_numel[key], dtype=group.dtype, device=plane.device)
+                self._buffers[key] = base
+            group.bind_cuda_graph_weight_slot(base.narrow(0, 0, plane.local_buffer.numel()))
+
+
+def assign_cuda_graph_weight_slots(
+    units: Sequence[FsdpModule], num_slots: int = 2
+) -> list[CudaGraphWeightSlot | None]:
+    """Alternate captured units with temporary weights across slots in execution order."""
+    if num_slots < 1:
+        raise ValueError("At least one CUDA graph weight slot is required.")
+    if len(set(units)) != len(units) or any(
+        unit.phase is not Phase.RESTING
+        or any(group._unshard_events for group in unit.parameter_groups)
+        for unit in units
+    ):
+        raise RuntimeError("FSDP CUDA graph weight slots require distinct, idle units.")
+
+    pooled = [
+        unit
+        for unit in units
+        if any(group.gathered_weight_planes() for group in unit.parameter_groups)
+    ]
+    pooled_set = set(pooled)
+    if len({unit.context for unit in pooled}) > 1 or any(
+        pooled_set.intersection(cast(nn.Module, unit).modules()) - {unit} for unit in pooled
+    ):
+        raise ValueError("FSDP CUDA graph weight slots require non-nested units in one context.")
+
+    slots = [CudaGraphWeightSlot() for _ in range(min(num_slots, len(pooled)))]
+    assigned = {}
+    for index, unit in enumerate(pooled):
+        slot = slots[index % len(slots)]
+        slot.reserve(unit)
+        assigned[unit] = slot
+    return [assigned.get(unit) for unit in units]
 
 
 class FsdpModule:
@@ -91,7 +147,7 @@ class FsdpModule:
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
         self._fsdp_cuda_graph_capturing = False
-        self._cuda_graph_weight_slot: _CudaGraphWeightSlot | None = None
+        self._cuda_graph_weight_slot: CudaGraphWeightSlot | None = None
         self._execution_hooks: list[tuple[str, int]] = []
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
@@ -247,75 +303,14 @@ class FsdpModule:
                 continue
             yield from group.fsdp_parameters
 
-    @staticmethod
-    def _prepare_cuda_graph_weight_slots(modules: list[FsdpModule]) -> Callable[[], None] | None:
-        """Validate the slot layout now and return a binder for capture setup."""
-        if len(set(modules)) != len(modules) or any(
-            module.phase is not Phase.RESTING
-            or any(group._unshard_events for group in module.parameter_groups)
-            for module in modules
-        ):
-            raise RuntimeError("FSDP CUDA graph weight slots require distinct, idle units.")
-        layouts: list[tuple[FsdpModule, list[tuple[FsdpParameterGroup, int, int]], int]] = []
-        for module in modules:
-            offset = 0
-            slices = []
-            for group in module.parameter_groups:
-                elements = group.cuda_graph_weight_elements()
-                if elements:
-                    slices.append((group, offset, elements))
-                    offset += (elements + 127) // 128 * 128  # 256-byte BF16 alignment
-            if slices:
-                layouts.append((module, slices, offset))
-        pooled = {module for module, _, _ in layouts}
-        if len({module.context for module in pooled}) > 1 or any(
-            pooled.intersection(cast(nn.Module, module).modules()) - {module} for module in pooled
-        ):
-            raise ValueError(
-                "FSDP CUDA graph weight slots require non-nested units in one context."
-            )
-        if not layouts:
-            return None
-
-        def bind_slots() -> None:
-            slots = [
-                _CudaGraphWeightSlot(
-                    torch.empty(
-                        max(size for _, _, size in layouts[index::2]),
-                        device=layouts[0][0].context.allgather_stream.device,
-                        dtype=torch.bfloat16,
-                    )
-                )
-                for index in range(min(2, len(layouts)))
-            ]
-            for index, (module, slices, _) in enumerate(layouts):
-                slot = slots[index % 2]
-                module._cuda_graph_weight_slot = slot
-                for group, offset, elements in slices:
-                    group.bind_cuda_graph_weight_slot(slot.buffer.narrow(0, offset, elements))
-
-        return bind_slots
-
-    def _cuda_graph_weight_capture_hooks(
-        self,
-    ) -> dict[str, dict[int, Callable[[nn.Module], None]]] | None:
-        """Load real weights before each TE capture phase, without capturing the gather."""
-        if self._cuda_graph_weight_slot is None:
-            return None
-        return {
-            "forward_pre_hooks": {0: lambda _: self.unshard(Phase.FORWARD)},
-            "backward_pre_hooks": {0: lambda _: self.unshard(Phase.BACKWARD)},
-            "forward_hooks": {0: lambda _: self.release_unsharded_storage()},
-            "backward_hooks": {0: lambda _: self.release_unsharded_storage()},
-        }
-
     @contextmanager
-    def fsdp_cuda_graph_capture(self) -> Iterator[None]:
+    def fsdp_cuda_graph_capture(
+        self, weight_slot: CudaGraphWeightSlot | None = None
+    ) -> Iterator[None]:
         """Expose stable BF16 compute weights without capturing FSDP's execution hooks.
 
-        Captured units retain private gathered buffers or share fixed slots until graph deletion.
-        Other units, including routed experts outside attention capture, keep their
-        normal storage lifecycle. Replay runs the original FSDP hooks outside the graph.
+        Captured units with temporary gathered weights share fixed slots until graph deletion.
+        Replay runs the original FSDP hooks outside the graph.
         """
         if self._fsdp_cuda_graph_capturing or self.phase is not Phase.RESTING:
             raise RuntimeError("FSDP CUDA graph capture requires an idle module.")
@@ -328,12 +323,15 @@ class FsdpModule:
             for group in self._parameter_groups:
                 group._retain_unsharded_storage = True
             self.context.allgather_stream.wait_stream(self.context.current_stream())
-            if self._cuda_graph_weight_slot is None:
-                self.unshard(Phase.FORWARD)
-            else:
-                # TE enumerates Parameter objects before running any capture-time hooks.
-                for group in self._parameter_groups:
-                    group.bind_unsharded_parameters()
+            if weight_slot is not None:
+                self._cuda_graph_weight_slot = weight_slot
+                # Order slot initialization before the gather on the same stream.
+                with torch.cuda.stream(self.context.allgather_stream):
+                    weight_slot.bind(self)
+            self.unshard(Phase.FORWARD)
+            # Capture records addresses, so subsequent capture units can reuse these bytes.
+            if weight_slot is not None:
+                weight_slot.owner = None
             for name, hook_id in self._execution_hooks:
                 if name not in saved_hooks:
                     saved_hooks[name] = getattr(self, name)
@@ -351,13 +349,10 @@ class FsdpModule:
         """Release captured compute-weight storage after the graphs have been deleted."""
         if self._cuda_graph_weight_slot is not None:
             self.reshard()
-            for group in self._parameter_groups:
-                group.restore_cuda_graph_weight_buffer()
-                group._retain_unsharded_storage = False
-            self._cuda_graph_weight_slot = None
-            return
         for group in self._parameter_groups:
+            group.restore_cuda_graph_weight_buffer()
             group._retain_unsharded_storage = False
+        self._cuda_graph_weight_slot = None
         self.reshard()
 
     def _call_cuda_graph(self, graph_func, *args, **kwargs):
@@ -498,17 +493,15 @@ class FsdpModule:
             if prefetch_size is not None and prefetched_size >= prefetch_size:
                 break
             fsdp_module = cast(FsdpModule, next_event.module)
-            slot = fsdp_module._cuda_graph_weight_slot
-            if slot is not None and slot.owner not in (None, fsdp_module):
+            if not fsdp_module._unshard_parameter_groups(next_event.phase, prefetch=True):
                 break
-            fsdp_module._unshard_parameter_groups(next_event.phase)
             if prefetch_size is None:
                 break
             prefetched_size += fsdp_module.num_parameter_elements
         order.advance()
 
-    def _unshard_parameter_groups(self, phase: Phase | None) -> None:
-        """Ask each group to gather missing weights on the all-gather stream."""
+    def _unshard_parameter_groups(self, phase: Phase | None, *, prefetch: bool = False) -> bool:
+        """Gather missing weights, or return False if prefetch would overwrite a busy slot."""
         if phase not in (Phase.FORWARD, Phase.BACKWARD, None):
             raise ValueError(
                 f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
@@ -520,12 +513,15 @@ class FsdpModule:
             phase = None
         slot = self._cuda_graph_weight_slot
         if slot is not None:
-            if slot.owner not in (None, self):
+            if not self._fsdp_cuda_graph_capturing and slot.owner not in (None, self):
+                if prefetch:
+                    return False
                 raise RuntimeError("FSDP CUDA graph weight slot is still in use by another unit.")
             slot.owner = self
         with torch.cuda.stream(self.context.allgather_stream):
             for group in self._parameter_groups:
                 group.unshard_parameters(phase)
+        return True
 
     def post_forward(self) -> None:
         """Return parameters to their sharded resting state after forward compute."""

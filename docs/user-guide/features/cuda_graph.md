@@ -197,11 +197,12 @@ recomputation, activation offloading, mHC, MTP, sequence packing, delayed weight
 gradients, symmetric memory, EP-overlap scheduling, and Hybrid layer pairing are
 not supported.
 
-Replay runs the normal FSDP hooks outside the graph. By default, each captured unit
-keeps its full gathered weight buffer, including weights used only by eager operations.
-For BF16 ZeRO-3, `--cuda-graph-fsdp-weight-slots` lets non-nested captured units in one
-FSDP context share up to two buffers. It requires TE capture-time hooks, available
-in TE 2.20.2. Prefetch stops when the next unit needs a busy slot.
+Replay runs the normal FSDP hooks outside the graph. Captured BF16 ZeRO-3 units
+must be non-nested and share one FSDP context. In execution order, they alternate
+between up to two fixed-address slots, each sized for the largest gathered weight
+buffers assigned to it. Prefetch stops at a busy slot, and the unit gathers its
+weights on demand if they were not prefetched. Units whose compute weights alias
+their model weights do not use slots.
 
 Use `TECudaGraphHelper.delete_cuda_graphs()` before recapturing with a new helper.
 The helper resets each graph before releasing its retained weights. Restart training

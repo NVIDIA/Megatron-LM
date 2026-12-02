@@ -32,7 +32,7 @@ from megatron.core.transformer import cuda_graphs
 from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.moe.moe_logging import destroy_moe_metrics_tracker
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
     run_forward_backward_on_microbatches,
 )
@@ -65,8 +65,14 @@ def process_groups(distributed_setup):
 PARTIAL_SCOPES = ("attn", "mlp", "moe_router", "moe_preprocess")
 
 
-def _moe_config(hybrid=False):
-    return TransformerConfig(
+def _moe_config(mla=False, hybrid=False):
+    config_type = MLATransformerConfig if mla else TransformerConfig
+    mla_options = (
+        dict(q_lora_rank=32, kv_lora_rank=32, qk_head_dim=16, qk_pos_emb_head_dim=16, v_head_dim=16)
+        if mla
+        else {}
+    )
+    return config_type(
         num_layers=4 if hybrid else 2,
         hidden_size=64,
         num_attention_heads=4,
@@ -89,11 +95,13 @@ def _moe_config(hybrid=False):
         attention_dropout=0.0,
         hidden_dropout=0.0,
         attention_backend=AttnBackend.unfused,
+        multi_latent_attention=mla,
+        **mla_options,
     )
 
 
 def _build_moe_model(
-    config, process_groups, hybrid, strategy, graphs, *, weight_slots=False, prefetch_size=None
+    config, process_groups, hybrid, capture_modules, strategy, graphs, *, prefetch_size=None
 ):
     torch.manual_seed(1234)
     model_parallel_cuda_manual_seed(1234, te_rng_tracker=True, force_reset_rng=True)
@@ -101,8 +109,7 @@ def _build_moe_model(
         config,
         expert_model_parallel_size=process_groups.ep.size(),
         cuda_graph_impl="transformer_engine" if graphs else "none",
-        cuda_graph_modules=list(PARTIAL_SCOPES),
-        cuda_graph_fsdp_weight_slots=graphs and weight_slots,
+        cuda_graph_modules=capture_modules,
     )
     model_type = HybridModel if hybrid else GPTModel
     model_options = (
@@ -140,10 +147,6 @@ def _build_moe_model(
         module=model,
         pg_collection=process_groups,
     )
-    return model
-
-
-def _build_optimizer(model):
     optimizer = get_megatron_optimizer(
         OptimizerConfig(
             lr=1e-3,
@@ -156,7 +159,7 @@ def _build_optimizer(model):
         [model],
     )
     optimizer.reload_model_params()
-    return optimizer
+    return model, optimizer
 
 
 def _forward_loss(model, tokens):
@@ -194,73 +197,91 @@ def _train_moe_step(model, optimizer, batch):
 
 
 @pytest.mark.parametrize(
-    "strategy,weight_slots",
+    "strategy,scopes",
     [
-        pytest.param("optim_grads_params", False, id="gpt-zero3"),
-        pytest.param("optim_grads_params", True, id="gpt-zero3-slots"),
-        pytest.param("optim", False, id="hybrid-zero1"),
+        pytest.param("optim_grads_params", PARTIAL_SCOPES, id="gpt-zero3"),
+        pytest.param("optim_grads", ("attn", "moe_router"), id="mla-zero2"),
+        pytest.param("optim", PARTIAL_SCOPES, id="hybrid-zero1"),
     ],
 )
-def test_partial_cuda_graph_moe_matches_eager(process_groups, strategy, weight_slots):
+def test_partial_cuda_graph_moe_matches_eager(process_groups, strategy, scopes, monkeypatch):
     """Check MoE training parity, replay and weight-buffer lifetime."""
-    hybrid = strategy == "optim"
-    separate_streams = hybrid or weight_slots
-    config = replace(_moe_config(hybrid), attention_dropout=0.1, hidden_dropout=0.1)
-    if weight_slots:
-        if process_groups.dp.size() < 2:
-            pytest.skip("Shared weight slots require actually sharded weights.")
+    hybrid, mla = strategy == "optim", strategy == "optim_grads"
+    zero3 = strategy == "optim_grads_params"
+    separate_streams = not mla
+    config = replace(_moe_config(mla, hybrid), attention_dropout=0.1, hidden_dropout=0.1)
+    if zero3:
         config = replace(config, num_layers=3, moe_layer_freq=[0, 0, 1])
     torch.manual_seed(4321 + torch.distributed.get_rank())
-    batches = [
-        torch.randint(0, 128, (2, 1, 17), device="cuda") for _ in range(4 if weight_slots else 3)
-    ]
+    batches = [torch.randint(0, 128, (2, 1, 17), device="cuda") for _ in range(4 if zero3 else 3)]
 
     def run(graphs):
         context = FsdpContext(
             runtime_policy=RuntimePolicy(overlap_allgather_reduction=separate_streams)
         )
+        assert (context.allgather_stream != context.inner_reduction_stream) == separate_streams
+        assert all(
+            s != torch.cuda.current_stream()
+            for s in (
+                context.allgather_stream,
+                context.inner_reduction_stream,
+                context.outer_reduction_stream,
+            )
+        )
         with fully_shard_context(context):
-            model = _build_moe_model(
+            model, optimizer = _build_moe_model(
                 config,
                 process_groups,
                 hybrid,
+                list(scopes),
                 strategy,
                 graphs,
-                weight_slots=weight_slots,
-                prefetch_size=2**30 if weight_slots else None,
+                prefetch_size=2**30 if zero3 else None,
             )
-
-        optimizer = _build_optimizer(model)
 
         def helper_for_model():
             return TECudaGraphHelper([model], model.config, 16, 1, [optimizer], process_groups)
 
         history = [_train_moe_step(model, optimizer, batches[0])]
+        if graphs and hybrid:
+            with monkeypatch.context() as patch:
+                patch.setattr(model.config, "cuda_graph_pair_hybrid_layers", True)
+                with pytest.raises(ValueError, match="do not support Hybrid layer pairing"):
+                    helper_for_model().create_cudagraphs()
         helper = helper_for_model() if graphs else None
         try:
             if helper is not None:
+                if zero3:
+                    with monkeypatch.context() as patch:
+                        patch.setattr(model.config, "context_parallel_size", 2)
+                        with pytest.raises(ValueError, match="TP=PP=CP=1"):
+                            helper.create_cudagraphs()
                 layers = helper.flattened_callables
                 private = {
                     g: g._unsharded_model_weight for layer in layers for g in layer.parameter_groups
                 }
                 helper.create_cudagraphs()
                 assert helper.graphs_created()
+                if not zero3:
+                    assert all(layer._cuda_graph_weight_slot is None for layer in layers)
+                if zero3:
+                    with pytest.raises(RuntimeError, match="Delete existing CUDA graphs"):
+                        helper_for_model().create_cudagraphs()
                 pointers = {g: g._unsharded_model_weight.local_buffer.data_ptr() for g in private}
 
-            with torch.profiler.profile() if graphs and weight_slots else nullcontext() as profiler:
+            with torch.profiler.profile() if graphs else nullcontext() as profiler:
                 history.append(_train_moe_step(model, optimizer, batches[1]))
             if profiler is not None:
                 assert sum(e.name == "cudaGraphLaunch" for e in profiler.events()) == 4 * len(
                     layers
                 )
-            if graphs:
                 assert all(not g._unshard_events for g in private)
                 assert all(
                     g._unsharded_model_weight.local_buffer.data_ptr() == ptr
                     for g, ptr in pointers.items()
                 )
 
-            if weight_slots:
+            if zero3:
                 model.eval()
                 with torch.no_grad():
                     history.extend(_forward_loss(model, batches[2][0]).cpu() for _ in range(2))
@@ -268,13 +289,25 @@ def test_partial_cuda_graph_moe_matches_eager(process_groups, strategy, weight_s
                     assert (
                         len(layers) == 3 and not layers[0].is_moe_layer and layers[2].is_moe_layer
                     )
-                    first, second, third = (layer._cuda_graph_weight_slot for layer in layers)
-                    assert first is third and first is not second
-                    slot_refs = [ref(slot.buffer.untyped_storage()) for slot in (first, second)]
-                    del first, second, third
+                    slot_refs = []
+                    if process_groups.dp.size() >= 2:
+                        first, second, third = (layer._cuda_graph_weight_slot for layer in layers)
+                        assert first is third and first is not None and second is not None
+                        assert first is not second
+                        del first, second, third
+                        slot_refs = [
+                            ref(plane.local_buffer.untyped_storage())
+                            for layer in layers
+                            for group in layer.parameter_groups
+                            for plane in group.gathered_weight_planes()
+                        ]
+                        assert len({storage() for storage in slot_refs}) == 2
                     helper.delete_cuda_graphs()
                     helper = None
-                    assert all(not layer.te_cuda_graphs for layer in layers)
+                    assert all(
+                        not layer.te_cuda_graphs and layer._cuda_graph_weight_slot is None
+                        for layer in layers
+                    )
                     assert all(g._unsharded_model_weight is buf for g, buf in private.items())
                     assert all(
                         buf.is_alias_of(g.model_weight) or not buf.is_allocated
@@ -283,7 +316,7 @@ def test_partial_cuda_graph_moe_matches_eager(process_groups, strategy, weight_s
                     assert all(storage() is None for storage in slot_refs)
 
             history.append(_train_moe_step(model, optimizer, batches[2]))
-            if weight_slots:
+            if zero3:
                 if graphs:
                     helper = helper_for_model()
                     helper.create_cudagraphs()
@@ -297,35 +330,12 @@ def test_partial_cuda_graph_moe_matches_eager(process_groups, strategy, weight_s
     torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)
 
 
-def test_partial_capture_rejects_cp_and_duplicate_capture(process_groups, monkeypatch):
-    model = _build_moe_model(_moe_config(), process_groups, False, "optim_grads_params", True)
-    helper = TECudaGraphHelper([model], model.config, 16, 1, [], process_groups)
-    with monkeypatch.context() as patch:
-        patch.setattr(model.config, "context_parallel_size", 2)
-        with pytest.raises(ValueError, match="TP=PP=CP=1"):
-            helper.create_cudagraphs()
-    helper.create_cudagraphs()
-    try:
-        with pytest.raises(RuntimeError, match="Delete existing CUDA graphs"):
-            helper.create_cudagraphs()
-    finally:
-        helper.delete_cuda_graphs()
-
-
-def test_partial_capture_rejects_hybrid_pairing(process_groups):
-    model = _build_moe_model(_moe_config(hybrid=True), process_groups, True, "optim", True)
-    model.config.cuda_graph_pair_hybrid_layers = True
-    helper = TECudaGraphHelper([model], model.config, 16, 1, [], process_groups)
-    with pytest.raises(ValueError, match="do not support Hybrid layer pairing"):
-        helper.create_cudagraphs()
-
-
 def test_partial_capture_rollback(process_groups):
     """A caller hook rejected by TE must leave the FSDP module and buffers intact."""
-    model = _build_moe_model(
-        _moe_config(), process_groups, False, "optim_grads_params", True, weight_slots=True
+    model, optimizer = _build_moe_model(
+        _moe_config(), process_groups, False, list(PARTIAL_SCOPES), "optim_grads_params", True
     )
-    helper = TECudaGraphHelper([model], model.config, 16, 1, [], process_groups)
+    helper = TECudaGraphHelper([model], model.config, 16, 1, [optimizer], process_groups)
     layers = helper.flattened_callables
     private = {g: g._unsharded_model_weight for layer in layers for g in layer.parameter_groups}
     hook_names = ("_forward_pre_hooks", "_forward_hooks", "_backward_pre_hooks", "_backward_hooks")

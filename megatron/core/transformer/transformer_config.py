@@ -1375,12 +1375,6 @@ class TransformerConfig(ModelParallelConfig):
     This may enable cudagraphs for certain modules that are not completely cudagraph safe. For
     more details, see: https://pytorch.org/docs/stable/generated/torch.Tensor.backward.html."""
 
-    cuda_graph_fsdp_weight_slots: bool = False
-    """Experimentally reuse two gathered BF16 weight allocations across captured MFSDP v2 units.
-
-    Requires TE partial CUDA graphs and TE capture-time hooks. Replicated weights and uncaptured
-    units keep their normal storage lifecycle."""
-
     cuda_graph_warmup_steps: int = 3
     """Number of warmup steps for CUDA graphs. Note: GTP (``gtp_weight_remat_size > 1``) forces a
     minimum of 2 per-graph warmup steps regardless of this value, because the first warmup builds
@@ -4354,8 +4348,6 @@ class TransformerConfig(ModelParallelConfig):
             isinstance(scope, CudaGraphModule) for scope in self.cuda_graph_modules
         ), f"cuda_graph_modules must be a list of CudaGraphModule, got {self.cuda_graph_modules}."
 
-        if self.cuda_graph_fsdp_weight_slots and self.cuda_graph_impl != "transformer_engine":
-            raise ValueError("FSDP weight slots require Transformer Engine partial CUDA graphs.")
         assert self.cuda_graph_impl in [
             "none",
             "transformer_engine",

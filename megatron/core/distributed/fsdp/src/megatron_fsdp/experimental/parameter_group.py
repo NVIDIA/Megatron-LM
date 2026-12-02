@@ -519,12 +519,12 @@ class FsdpParameterGroup:
         for event in dict.fromkeys(self._unshard_events[p] for p in requested_phases):
             torch.cuda.current_stream().wait_event(event)
 
-    def cuda_graph_weight_elements(self) -> int:
-        """Return the temporary BF16 elements eligible for a graph weight slot."""
-        buffer = self._unsharded_model_weight
-        if not isinstance(buffer, DBuffer) or self.dtype != torch.bfloat16:
-            raise ValueError("FSDP CUDA graph weight slots require BF16 DBuffer weights.")
-        return 0 if buffer.is_alias_of(self.model_weight) else buffer.local_buffer.numel()
+    def gathered_weight_planes(self) -> tuple[DBuffer, ...]:
+        """Gathered compute-weight buffers, or empty when weights alias shards."""
+        weight = self._unsharded_model_weight
+        if weight.is_alias_of(self.model_weight):
+            return ()
+        return (weight,) if isinstance(weight, DBuffer) else weight.planes
 
     def bind_cuda_graph_weight_slot(self, local_buffer: torch.Tensor) -> None:
         """Use a fixed slot slice without changing the unsharded Parameter identities."""
