@@ -761,16 +761,29 @@ def _shared_expert_role(name: str) -> Optional[str]:
     return None
 
 
-def _register_default_prefetch_chains(models, shared_expert_block_prefetch=False):
+def _config_shared_expert_block_prefetch(model) -> bool:
+    """A model chunk's ``config.gtp_shared_expert_block_prefetch``, False if it has none.
+
+    Model wrappers (DDP, Float16Module) expose the wrapped model's TransformerConfig as ``config``.
+    """
+    return bool(getattr(getattr(model, "config", None), "gtp_shared_expert_block_prefetch", False))
+
+
+def _register_default_prefetch_chains(models, shared_expert_block_prefetch=None):
     """Register model defaults after sharding/wrapping, preserving explicit overrides.
 
     Dense operators (including both Mamba projections) share a chain. Routed-expert
     FC1/FC2 projections have separate chains, with each local-expert group indivisible.
     With ``shared_expert_block_prefetch``, eager shared-expert FC1/FC2 projections also get
-    a chain per role, so each gather is issued one MoE layer ahead instead of one GEMM ahead.
+    a chain per role, so each gather is issued one MoE layer ahead instead of one GEMM ahead;
+    None leaves that to each chunk's ``config.gtp_shared_expert_block_prefetch``.
     Different process groups and independently scheduled virtual pipeline chunks must never
     be linked or share gather storage. Capture boundaries are resolved later.
     """
+    if shared_expert_block_prefetch is None:
+        block_prefetch = [_config_shared_expert_block_prefetch(model) for model in models]
+    else:
+        block_prefetch = [bool(shared_expert_block_prefetch)] * len(models)
     weights = {}
     for model_index, model in enumerate(models):
         for name, weight in model.named_parameters():
@@ -795,7 +808,7 @@ def _register_default_prefetch_chains(models, shared_expert_block_prefetch=False
                 role = "expert_fc1"
             elif ".linear_fc2." in f".{name}":
                 role = "expert_fc2"
-        elif shared_expert_block_prefetch:
+        elif block_prefetch[model_index]:
             role = _shared_expert_role(name) or role
         defaults[(model_index, role, id(weight.group))].append(weight)
     for (_, role, _), members in defaults.items():
@@ -814,16 +827,17 @@ def classify_gtp_remat_chains(
     cuda_graph_modules=None,
     moe_shared_expert_overlap=False,
     cuda_graph_impl="none",
-    shared_expert_block_prefetch=False,
+    shared_expert_block_prefetch=None,
 ):
     """
     Register default prefetch chains and finalize their captured/eager boundaries.
 
     Explicit registrations take precedence. All other eligible weights use the same
     registration API, with dense, expert-FC1 and expert-FC2 defaults per process group
-    and model chunk. ``shared_expert_block_prefetch``
-    (``TransformerConfig.gtp_shared_expert_block_prefetch``) adds shared-expert FC1 and FC2
-    defaults for eager MoE layers.
+    and model chunk. ``shared_expert_block_prefetch=True`` adds shared-expert FC1 and FC2
+    defaults for eager MoE layers. None (the default) takes the option from each model chunk's
+    ``config.gtp_shared_expert_block_prefetch``, so a caller that forwards only the CUDA-graph
+    settings still honors it.
     Must be called once AFTER model build + DDP wrap and before the first forward (which
     lazily builds chain links).
     """

@@ -334,3 +334,28 @@ def test_only_eager_shared_experts_get_their_own_chains(
     for name in names:
         layer0, layer1 = (weights[f"module.decoder.layers.{i}.{name}.weight"] for i in range(2))
         assert layer0.chain_id == layer1.chain_id
+
+
+@pytest.mark.parametrize("passed", [None, False, True])
+def test_unset_option_follows_each_chunks_config(passed):
+    """Without the keyword, as from an integrator that forwards only the CUDA-graph settings, each
+    model chunk's own config decides; a chunk without a config keeps the dense chain. The keyword,
+    when passed, decides for every chunk."""
+    group = object()
+    config_flags = (True, False, None)  # None: the chunk has no config
+    chunks = []
+    for flag in config_flags:
+        weights = {
+            f"decoder.layers.0.mlp.shared_experts.linear_{role}.weight": _weight(group)
+            for role in ("fc1", "fc2")
+        }
+        chunk = SimpleNamespace(named_parameters=lambda w=weights: iter(w.items()))
+        if flag is not None:
+            chunk.config = SimpleNamespace(gtp_shared_expert_block_prefetch=flag)
+        chunks.append((chunk, weights))
+    classify_gtp_remat_chains([c for c, _ in chunks], shared_expert_block_prefetch=passed)
+    for (_, weights), flag in zip(chunks, config_flags):
+        own_chains = bool(flag) if passed is None else passed
+        prefix = "default_shared_expert_" if own_chains else "default_dense"
+        for name, weight in weights.items():
+            assert weight._gtp_prefetch_chain_name.startswith(prefix), (passed, flag, name)
