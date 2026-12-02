@@ -538,7 +538,8 @@ def test_dsv4_layers_forward_build_context_and_wrap_once(monkeypatch, qk_layerno
             "is_mtp_layer": True,
             "add_layer_offset": False,
             "pp_layer_offset": 7,
-            "name": f"decoder.layers.{index}",
+            # mHC registers each layer as HyperConnectionHybridLayer.inner_layer.
+            "name": f"decoder.layers.{index}.inner_layer",
         }
     assert all(
         wrapped_config is built_config
