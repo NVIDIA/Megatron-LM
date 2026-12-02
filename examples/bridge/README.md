@@ -6,8 +6,7 @@ This directory provides Hugging Face import/export examples backed by
 ## Supported models and scope
 
 The registered families are DeepSeek-V3 (including checkpoints that declare its architecture,
-such as Kimi-K2 and Moonlight), EXAONE 4.5 (vision-language with its MTP layer, such as
-`LGAI-EXAONE/EXAONE-4.5-33B`), GPT-OSS, Llama (including Llama 3.1 RoPE scaling), Nemotron-H
+such as Kimi-K2 and Moonlight), GPT-OSS, Llama (including Llama 3.1 RoPE scaling), Nemotron-H
 (including Nemotron 3.5 Lightning), Nemotron 3.5 Super VL, and the Qwen 3.5 family's dense/MoE
 text and vision-language models, including Qwen 3.8 checkpoints such as the dense
 `Qwen/Qwen3.8-27B`. Other Bridge model families are not registered by this package.
@@ -20,8 +19,6 @@ When comparing Nemotron 3.5 Lightning outputs with Transformers 5.23, note that 
 floors the Mamba `dt` at `time_step_min`, which NVIDIA's remote code and Megatron Core do not.
 Transformers' logits therefore differ from Megatron's even though the weights convert exactly;
 with that floor removed, the next-token predictions match.
-EXAONE 4.5's language model uses Megatron Core's local attention, so it runs without context
-parallelism.
 Super VL can also import/export its text-only projection with `--text-only`;
 Qwen VL does not support that projection.
 
