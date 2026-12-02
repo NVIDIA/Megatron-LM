@@ -359,6 +359,56 @@ def _initialize_tp_communicators(
         )
 
 
+def _bind_to_device_numa_node(device_index: int, rank: int) -> None:
+    """Keep this rank on the CPUs of the NUMA node of its GPU.
+
+    Host memory lands on the NUMA node of the thread that first touches it.
+    Unbound, every rank of a machine can run on one node and fill it while the others stay free.
+    Only CPUs are bound, and a thread keeps only CPUs it already had, so a launcher's binding is
+    never widened. A rank with too few of its CPUs on the node is left as it is.
+    """
+    prefix = f"rank {rank}, cuda:{device_index}:"
+    try:
+        device = torch.cuda.get_device_properties(device_index)
+        address = f"{device.pci_domain_id:04x}:{device.pci_bus_id:02x}:{device.pci_device_id:02x}.0"
+        with open(f"/sys/bus/pci/devices/{address}/numa_node") as f:
+            node = int(f.read())
+        if node < 0:
+            logger.info(f"{prefix} CPU affinity unchanged (the GPU reports no NUMA node)")
+            return
+        with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
+            cpulist = f.read().strip()
+        node_cpus = set()
+        for part in cpulist.split(","):
+            first, _, last = part.partition("-")
+            node_cpus.update(range(int(first), int(last or first) + 1))
+        had = os.sched_getaffinity(0)
+        kept = had & node_cpus
+        # What an even spread of the rank's CPUs over the machine would put on the node.
+        even = len(had) * len(node_cpus) / os.sysconf("SC_NPROCESSORS_ONLN")
+        if len(kept) < even / 2:  # binding would squeeze the rank onto them, or there are none
+            logger.warning(
+                f"{prefix} CPU affinity unchanged (only {len(kept)} of {len(had)} CPUs are on "
+                f"the GPU's NUMA node {node}, CPUs {cpulist})"
+            )
+            return
+        bound = 0
+        for thread in os.listdir("/proc/self/task"):
+            try:
+                cpus = os.sched_getaffinity(int(thread)) & node_cpus
+                if cpus:
+                    os.sched_setaffinity(int(thread), cpus)
+                    bound += 1
+            except OSError:  # the thread has exited
+                pass
+        logger.info(
+            f"{prefix} bound {bound} threads to CPUs {cpulist} of NUMA node {node}, "
+            f"kept {len(kept)} of {len(had)} CPUs"
+        )
+    except Exception as error:
+        logger.info(f"{prefix} CPU affinity unchanged ({type(error).__name__}: {error})")
+
+
 def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, store,
                             skip_model_parallel_init=False, *,
                             model_config=None, num_distributed_optimizer_instances=1,
@@ -376,6 +426,8 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
         print_rank_0("torch distributed is already initialized, skipping initialization ...")
         args.rank = torch.distributed.get_rank()
         args.world_size = torch.distributed.get_world_size()
+        if device_count > 0 and cfg.dist.bind_to_gpu_numa_node:
+            _bind_to_device_numa_node(torch.cuda.current_device(), args.rank)
 
     else:
 
@@ -383,6 +435,8 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
         # Manually set the device ids.
         if device_count > 0:
             device_index = 0 if cfg.dist.external_gpu_device_mapping else cfg.dist.local_rank
+            if cfg.dist.bind_to_gpu_numa_node:  # before anything is allocated for the device
+                _bind_to_device_numa_node(device_index, args.rank)
             torch.cuda.set_device(device_index)
             device_id = torch.device(f'cuda:{device_index}')
         else:
