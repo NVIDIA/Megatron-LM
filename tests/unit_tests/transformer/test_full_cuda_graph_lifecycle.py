@@ -20,10 +20,10 @@ from tests.unit_tests.test_utilities import Utils
 
 def _reset_class_state():
     """Both wrappers keep their graph on the class, and the pool handle is a module global."""
-    FullCudaGraphWrapper.curr_iteration = {'training': 0, 'validation': 0}
-    FullCudaGraphWrapper.cuda_graph = {'training': None, 'validation': None}
-    FullCudaGraphWrapper.result = {'training': None, 'validation': None}
-    StaticBufferLoader.static_buffers = {'training': [], 'validation': []}
+    FullCudaGraphWrapper.curr_iteration = {"training": 0, "validation": 0}
+    FullCudaGraphWrapper.cuda_graph = {"training": None, "validation": None}
+    FullCudaGraphWrapper.result = {"training": None, "validation": None}
+    StaticBufferLoader.static_buffers = {"training": [], "validation": []}
     OptimizerCudaGraphWrapper.cuda_graph = None
     OptimizerCudaGraphWrapper.result = None
     OptimizerCudaGraphWrapper.curr_iteration = 0
@@ -80,7 +80,7 @@ class TestTrainingGraphReset:
         for _ in range(2):
             train(**_step_kwargs(forward_only=False))
             optimizer()
-        assert FullCudaGraphWrapper.cuda_graph['training'] is not None
+        assert FullCudaGraphWrapper.cuda_graph["training"] is not None
         assert OptimizerCudaGraphWrapper.cuda_graph is not None
         return train, optimizer
 
@@ -94,9 +94,9 @@ class TestTrainingGraphReset:
         first_pool = full_cuda_graph._shared_graph_pool
         assert first_pool is not None
 
-        train.reset_cuda_graph(stage='training')
+        train.reset_cuda_graph(stage="training")
 
-        assert FullCudaGraphWrapper.cuda_graph['training'] is None
+        assert FullCudaGraphWrapper.cuda_graph["training"] is None
         assert OptimizerCudaGraphWrapper.cuda_graph is None
         assert OptimizerCudaGraphWrapper.curr_iteration == 0
         # The retired handle must not be captured into again.
@@ -109,13 +109,58 @@ class TestTrainingGraphReset:
             optimizer()
         torch.cuda.synchronize()
 
-        assert FullCudaGraphWrapper.cuda_graph['training'] is not None
+        assert FullCudaGraphWrapper.cuda_graph["training"] is not None
         assert OptimizerCudaGraphWrapper.cuda_graph is not None
         assert full_cuda_graph._shared_graph_pool is not None
         assert full_cuda_graph._shared_graph_pool != first_pool
         torch.testing.assert_close(result[0]["loss"], torch.full_like(source, 6))
         # Every call ran the step once: eagerly, or by replaying the graph it had just captured.
         torch.testing.assert_close(weight, torch.full_like(weight, -3))
+
+    def test_reset_during_first_training_capture_restarts_optimizer_warmup(self, graph_env):
+        """An optimizer past warmup must not capture ahead of the replacement training graph."""
+        source = torch.full((1024,), 2.0, device="cuda")
+        weight = torch.full((1024,), 5.0, device="cuda")
+        captures = []
+
+        def forward_backward_func(**_):
+            if torch.cuda.is_current_stream_capturing():
+                captures.append("training")
+            return [{"loss": source * weight}]
+
+        def optimizer_step():
+            if torch.cuda.is_current_stream_capturing():
+                captures.append("optimizer")
+            weight.sub_(torch.ones_like(weight))
+
+        train = FullCudaGraphWrapper(
+            forward_backward_func, cuda_graph_warmup_steps=1, use_single_mempool=True
+        )
+        optimizer = OptimizerCudaGraphWrapper(
+            optimizer_step, cuda_graph_warmup_steps=1, use_single_mempool=True
+        )
+
+        expected_weight = 5.0
+        for iteration in range(5):
+            result = train(**_step_kwargs(forward_only=False))
+            if iteration == 1:
+                # The first capture is discarded and the step retried before the optimizer
+                # runs, as PagedStashRunner does when that capture overflows.
+                assert captures == ["training"]
+                train.reset_cuda_graph(stage="training")
+                result = train(**_step_kwargs(forward_only=False))
+            optimizer()
+            torch.cuda.synchronize()
+            if iteration == 1:
+                assert captures == ["training"], "the optimizer captured before training"
+            # The loss is read after the optimizer step, as the training loop does.
+            torch.testing.assert_close(
+                result[0]["loss"], torch.full_like(source, 2 * expected_weight)
+            )
+            expected_weight -= 1
+
+        assert captures == ["training", "training", "optimizer"]
+        torch.testing.assert_close(weight, torch.full_like(weight, expected_weight))
 
     def test_reset_keeps_optimizer_graph_with_separate_pools(self, graph_env):
         """Without a shared pool the optimizer graph does not depend on capture order."""
@@ -124,9 +169,9 @@ class TestTrainingGraphReset:
         train, _ = self._capture_training_and_optimizer(source, weight, use_single_mempool=False)
         optimizer_graph = OptimizerCudaGraphWrapper.cuda_graph
 
-        train.reset_cuda_graph(stage='training')
+        train.reset_cuda_graph(stage="training")
 
-        assert FullCudaGraphWrapper.cuda_graph['training'] is None
+        assert FullCudaGraphWrapper.cuda_graph["training"] is None
         assert OptimizerCudaGraphWrapper.cuda_graph is optimizer_graph
 
     def test_reset_empties_the_cache_only_after_discarding_a_graph(self, graph_env):
@@ -140,7 +185,7 @@ class TestTrainingGraphReset:
 
             for _ in range(2):
                 train(**_step_kwargs(forward_only=False))
-            assert FullCudaGraphWrapper.cuda_graph['training'] is not None
+            assert FullCudaGraphWrapper.cuda_graph["training"] is not None
             # Entering a capture empties the cache as well; count the reset's call only.
             empty_cache.reset_mock()
             train.reset_cuda_graph()
@@ -153,7 +198,7 @@ class TestSharedGraphPoolRelease:
     @pytest.fixture(autouse=True)
     def isolated_state(self, monkeypatch):
         monkeypatch.setattr(
-            FullCudaGraphWrapper, "cuda_graph", {'training': None, 'validation': None}
+            FullCudaGraphWrapper, "cuda_graph", {"training": None, "validation": None}
         )
         monkeypatch.setattr(OptimizerCudaGraphWrapper, "cuda_graph", None)
         monkeypatch.setattr(full_cuda_graph, "_shared_graph_pool", object())
@@ -162,7 +207,7 @@ class TestSharedGraphPoolRelease:
         release_shared_graph_pool_if_unused()
         assert full_cuda_graph._shared_graph_pool is None
 
-    @pytest.mark.parametrize("stage", ['training', 'validation'])
+    @pytest.mark.parametrize("stage", ["training", "validation"])
     def test_kept_while_a_full_iteration_graph_exists(self, stage):
         handle = full_cuda_graph._shared_graph_pool
         FullCudaGraphWrapper.cuda_graph[stage] = object()
