@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import os
+import sys
 from argparse import Namespace
 from contextlib import contextmanager
 from datetime import timedelta
@@ -306,6 +307,18 @@ def _clear_dtensor_sharding_caches():
         clear_native()
 
 
+def _reset_hybrid_ep_buffer():
+    """Drop the HybridEP buffer before the process groups are destroyed.
+
+    fused_a2a keeps one module-level HybridEP buffer and builds it only when none exists, not when
+    the expert-parallel group changes. A later test would then reuse a buffer that holds a
+    destroyed group, and its metadata all-gather fails with "NCCL communicator was aborted".
+    """
+    fused_a2a = sys.modules.get("megatron.core.transformer.moe.fused_a2a")
+    if fused_a2a is not None:
+        fused_a2a.reset_hybrid_ep_buffer()
+
+
 class Utils:
 
     world_size = int(os.environ.get('WORLD_SIZE', '1'))
@@ -450,6 +463,7 @@ class Utils:
         torch.cuda.synchronize()
         _reset_te_quantization_state()
         _clear_dtensor_sharding_caches()
+        _reset_hybrid_ep_buffer()
         ps._release_process_groups([g for g in groups if g not in current])
         torch.cuda.memory.empty_cache()
 
