@@ -200,16 +200,10 @@ def test_explicit_rank_overrides_the_default_ranks(restore_default_log_ranks):
 
 @contextmanager
 def _pretend_rank(rank):
-    """Make ``warn_single_rank`` see ``rank``, whichever branch it takes.
-
-    It reads ``torch.distributed.get_rank`` directly once distributed is up, and falls back to
-    ``safe_get_rank`` only before that, so patching one alone leaves the test at the mercy of
-    whether the suite runs under a launcher.
-    """
+    """Exercise the initialized rank path regardless of the test launcher."""
     with (
         patch("megatron.core._rank_utils.torch.distributed.is_initialized", return_value=True),
         patch("megatron.core._rank_utils.torch.distributed.get_rank", return_value=rank),
-        patch("megatron.core._rank_utils.safe_get_rank", return_value=rank),
     ):
         yield
 
@@ -280,13 +274,23 @@ def test_warn_single_rank_does_not_rearm_other_warnings_before_distributed_init(
     assert len([w for w in seen if w.category is FutureWarning]) == 1
 
 
-def test_warn_single_rank_does_not_rearm_other_warnings_without_a_launcher(monkeypatch):
+_RANK_FALLBACK_WARNING = (
+    "Could not determine rank from torch.distributed, RANK, or SLURM_PROCID. "
+    "Defaulting to rank 0."
+)
+
+
+@pytest.mark.parametrize("action, repeats", [("default", 1), ("always", 3)])
+def test_warn_single_rank_does_not_rearm_other_warnings_without_a_launcher(
+    monkeypatch, action, repeats
+):
     """With no launcher variables the rank defaults to 0 without touching the filters."""
     for name in ("RANK", "SLURM_PROCID", "SLURM_JOB_ID", "SLURM_NTASKS", "SLURM_STEP_ID"):
         monkeypatch.delenv(name, raising=False)
 
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("default")
+        warnings.simplefilter(action, UserWarning)
         with patch(
             "megatron.core._rank_utils.torch.distributed.is_initialized", return_value=False
         ):
@@ -295,10 +299,10 @@ def test_warn_single_rank_does_not_rearm_other_warnings_without_a_launcher(monke
                 warn_single_rank("job-level message")
 
     assert len([w for w in seen if w.category is FutureWarning]) == 1
-    # Rank 0 is a default log rank, so the job-level message is the only UserWarning (the
-    # default filter shows it once for its location). The "could not determine rank" fallback
-    # warning must not leak out of warn_single_rank.
-    assert [str(w.message) for w in seen if w.category is UserWarning] == ["job-level message"]
+    assert [str(w.message) for w in seen if w.category is UserWarning] == [
+        _RANK_FALLBACK_WARNING,
+        "job-level message",
+    ] * repeats
 
 
 @pytest.mark.parametrize(
@@ -323,11 +327,12 @@ def test_warn_single_rank_resolves_pre_init_rank_like_safe_get_rank(
         with warnings.catch_warnings(record=True) as raised:
             warnings.simplefilter("always")
             warn_single_rank("job-level message")
-        # A rank outside the default ranks stays quiet.
+        # Only the job-level message depends on the selected ranks.
         set_default_log_ranks([expected_rank + 1])
         with warnings.catch_warnings(record=True) as quiet:
             warnings.simplefilter("always")
             warn_single_rank("job-level message")
 
-    assert [str(w.message) for w in raised] == ["job-level message"]
-    assert quiet == []
+    diagnostics = [] if env else [_RANK_FALLBACK_WARNING]
+    assert [str(w.message) for w in raised] == [*diagnostics, "job-level message"]
+    assert [str(w.message) for w in quiet] == diagnostics

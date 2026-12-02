@@ -13,20 +13,6 @@ import torch
 from megatron.core._slurm_utils import resolve_slurm_rank, resolve_slurm_world_size
 
 
-def _get_rank_from_environment() -> Optional[int]:
-    """Read the rank from launcher environment variables, without warning.
-
-    Checks RANK (torchrun/torchelastic), then SLURM_PROCID (SLURM).
-
-    Returns:
-        The rank, or None when no launcher variable names one.
-    """
-    if "RANK" in os.environ:
-        return int(os.environ["RANK"])
-
-    return resolve_slurm_rank()
-
-
 def safe_get_rank() -> int:
     """Get the distributed rank safely, even if torch.distributed is not initialized.
 
@@ -43,9 +29,12 @@ def safe_get_rank() -> int:
         return torch.distributed.get_rank()
 
     # If torch.distributed is not initialized, try to read environment variables.
-    env_rank = _get_rank_from_environment()
-    if env_rank is not None:
-        return env_rank
+    if "RANK" in os.environ:
+        return int(os.environ["RANK"])
+
+    slurm_rank = resolve_slurm_rank()
+    if slurm_rank is not None:
+        return slurm_rank
 
     warnings.warn(
         "Could not determine rank from torch.distributed, RANK, or SLURM_PROCID. "
@@ -151,7 +140,7 @@ def warn_single_rank(
     identically, so a large job repeats one message thousands of times in a shared log.
 
     Before torch distributed is initialized, the rank comes from the RANK or SLURM_PROCID
-    environment variable, so this also works at import time.
+    environment variable. If neither supplies a rank, warn and assume rank 0.
 
     Args:
         message: The warning message.
@@ -161,20 +150,7 @@ def warn_single_rank(
         rank: The rank to warn on. Defaults to None, meaning the ranks configured by
             ``set_default_log_ranks`` (rank 0 unless it has been changed).
     """
-    if torch.distributed.is_initialized():
-        current_rank = torch.distributed.get_rank()
-    else:
-        # safe_get_rank warns when it can find no rank at all, which happens on a plain
-        # import outside a launcher. Defaulting to rank 0 is the right answer here, and
-        # letting that warning through would just swap it for the one being deduplicated.
-        #
-        # Silencing it with catch_warnings would bump the global filter version, which
-        # clears every module's __warningregistry__ and so re-arms warnings that had
-        # already printed once. Read the environment directly instead, which resolves the
-        # rank the same way safe_get_rank does without ever producing the warning.
-        env_rank = _get_rank_from_environment()
-        current_rank = env_rank if env_rank is not None else 0
-
+    current_rank = safe_get_rank()
     should_warn = current_rank == rank if rank is not None else current_rank in _DEFAULT_LOG_RANKS
     if should_warn:
         warnings.warn(message, category=category, stacklevel=stacklevel + 1)
