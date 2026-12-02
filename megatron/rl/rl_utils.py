@@ -2750,9 +2750,9 @@ def prepare_data_for_update(
                 )
 
             with torch.no_grad(), nvtx_range("rl/compute-ref-logprobs", time=True):
-                # We need to load the ref model state dict and compute the logprobs for the ref model
                 cur_st_dict = {
-                    k: (v.cpu() if v is not None else v) for k, v in model.state_dict().items()
+                    k: (v.detach().clone() if v is not None else v)
+                    for k, v in model.state_dict().items()
                 }
                 model.load_state_dict(ref_state_dict)
                 ref_logprobs = compute_logprobs_batch(
@@ -2770,6 +2770,7 @@ def prepare_data_for_update(
 
                 # logprobs are [b, seq, h] now.
                 model.load_state_dict(cur_st_dict)
+                del cur_st_dict
 
                 with nvtx_range("rl/synchronize-cuda-and-collect-garbage", time=True):
                     torch.cuda.synchronize()
