@@ -458,6 +458,17 @@ class TestDsv4HybridCsaCompressRatioNormalization:
         assert args.csa_compress_ratios == expected_config_ratios
         assert config_kwargs['csa_compress_ratios'] == expected_config_ratios
 
+    @pytest.mark.parametrize("provided", [None, [0, 4, 128], [0, 0, 4, 0, 128, 0]])
+    def test_layer_group_brackets_are_not_layers(self, provided):
+        """EP-overlap group brackets neither consume nor pad a ratio slot."""
+        args = Namespace(experimental_attention_variant='dsv4_hybrid', csa_compress_ratios=provided)
+        config_kwargs = {}
+
+        normalize_dsv4_hybrid_csa_compress_ratios(args, config_kwargs, "[WE]|[CE]/H-")
+
+        assert args.csa_compress_ratios == [0, 0, 4, 0, 128, 0]
+        assert config_kwargs['csa_compress_ratios'] == [0, 0, 4, 0, 128, 0]
+
     def test_normalizes_repeated_mtp_patterns(self):
         args = Namespace(experimental_attention_variant='dsv4_hybrid', csa_compress_ratios=None)
         config_kwargs = {}
