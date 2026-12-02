@@ -16,6 +16,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from megatron.bridge.models.conversion.model_bridge import HFWeightTuple, MegatronModelBridge
 from megatron.bridge.models.muse_spark_open import (
     MuseSparkBridge,
     MuseSparkModel,
@@ -214,6 +215,49 @@ def test_mappings_separate_attention_and_moe_positions(hf_config):
     audio = registry.megatron_to_hf_lookup("audio_tower.downsample_layers.0.0.weight")
     assert audio.hf_param == "model.audio_tower.downsample_layers.0.0.weight"
     assert registry.megatron_to_hf_lookup("decoder.layers.2.mlp.router.weight") is None
+
+
+def test_export_stream_runs_grouped_expert_tasks_last_through_the_base_stream():
+    # Only the base stream's task execution is replaced, so the override's call into
+    # MegatronModelBridge.stream_weights_megatron_to_hf runs with the base signature.
+    tasks = [
+        SimpleNamespace(name="experts.0", mapping=SimpleNamespace(is_grouped_export=True)),
+        SimpleNamespace(name="norm.0", mapping=SimpleNamespace()),
+        SimpleNamespace(name="experts.1", mapping=SimpleNamespace(is_grouped_export=True)),
+        SimpleNamespace(name="router.0", mapping=SimpleNamespace(is_grouped_export=False)),
+    ]
+    calls = []
+
+    def task_events(self, megatron_model, hf_pretrained, **kwargs):
+        calls.append((megatron_model, kwargs))
+        for task in kwargs["conversion_tasks"]:
+            yield HFWeightTuple(task.name, torch.zeros(1))
+            yield None
+
+    bridge = MuseSparkBridge()
+    model = object()
+    with patch.object(MegatronModelBridge, "_stream_weight_events_megatron_to_hf", task_events):
+        exported = bridge.stream_weights_megatron_to_hf(
+            model, None, conversion_tasks=tasks, with_megatron_names=True
+        )
+        names = [weight.param_name for weight in exported]
+        assert names == ["norm.0", "router.0", "experts.0", "experts.1"]
+        assert calls[-1][0] == [model]
+        assert calls[-1][1]["with_megatron_names"] is True
+
+        # The export dtype is recorded on the tasks the override builds, not passed on with them.
+        with patch.object(MuseSparkBridge, "build_conversion_tasks", return_value=tasks) as build:
+            stream = bridge.stream_weights_megatron_to_hf(model, None, weight_dtype=torch.bfloat16)
+            assert len(list(stream)) == 4
+        build.assert_called_once_with(None, [model], weight_dtype=torch.bfloat16)
+        assert calls[-1][1]["weight_dtype"] is None
+
+        with pytest.raises(ValueError, match="weight_dtype"):
+            next(
+                bridge.stream_weights_megatron_to_hf(
+                    model, None, conversion_tasks=tasks, weight_dtype=torch.bfloat16
+                )
+            )
 
 
 def test_input_scaling_is_inside_normalization():

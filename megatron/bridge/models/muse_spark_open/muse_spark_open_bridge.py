@@ -81,7 +81,6 @@ class MuseSparkBridge(MegatronModelBridge):
         cpu: bool = True,
         show_progress: bool = True,
         conversion_tasks: list[WeightConversionTask] | None = None,
-        merge_adapter_weights: bool = True,
         weight_dtype: torch.dtype | None = None,
         with_megatron_names: bool = False,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
@@ -108,7 +107,6 @@ class MuseSparkBridge(MegatronModelBridge):
             cpu=cpu,
             show_progress=show_progress,
             conversion_tasks=tasks,
-            merge_adapter_weights=merge_adapter_weights,
             with_megatron_names=with_megatron_names,
         )
 
