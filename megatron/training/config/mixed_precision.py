@@ -47,13 +47,11 @@ class MixedPrecisionConfig:
     fp8_wgrad: bool = True
     fp8_dot_product_attention: bool = False
     fp8_multi_head_attention: bool = False
-    fp8_param: Optional[bool] = None
     fp8_param_gather: bool = False
     # fp4 related
     fp4: Optional[str] = None
     fp4_recipe: str = "nvfp4"
     fp4_quantizer_factory: Optional[str] = None
-    fp4_param: Optional[bool] = None
     fp4_param_gather: bool = False
     # FP16 Loss scaling
     loss_scale: Optional[float] = None
@@ -65,35 +63,23 @@ class MixedPrecisionConfig:
     num_layers_at_end_in_bf16: int = 0
     reuse_grad_buf_for_mxfp8_param_ag: bool = False
 
-    def __setattr__(self, name: str, value) -> None:
-        # Use object.__setattr__ to avoid recursion
-        object.__setattr__(self, name, value)
+    @property
+    def fp8_param(self) -> bool:
+        return self.fp8_param_gather
 
-        # Keep fp8_param and fp8_param_gather in sync
-        if name == "fp8_param_gather" and hasattr(self, "fp8_param"):
-            if self.fp8_param != value:
-                object.__setattr__(self, "fp8_param", value)
-        elif name == "fp8_param" and hasattr(self, "fp8_param_gather"):
-            if self.fp8_param_gather != value:
-                object.__setattr__(self, "fp8_param_gather", value)
+    @fp8_param.setter
+    def fp8_param(self, value: bool) -> None:
+        self.fp8_param_gather = value
 
-        # Keep fp4_param and fp4_param_gather in sync
-        if name == "fp4_param_gather" and hasattr(self, "fp4_param"):
-            if self.fp4_param != value:
-                object.__setattr__(self, "fp4_param", value)
-        elif name == "fp4_param" and hasattr(self, "fp4_param_gather"):
-            if self.fp4_param_gather != value:
-                object.__setattr__(self, "fp4_param_gather", value)
+    @property
+    def fp4_param(self):
+        return self.fp4_param_gather
 
-    def finalize(self):
-        # If fp8_param is None, initialize it from fp8_param_gather
-        if self.fp8_param is None:
-            self.fp8_param = self.fp8_param_gather
+    @fp4_param.setter
+    def fp4_param(self, value: bool) -> None:
+        self.fp4_param_gather = value
 
-        # If fp4_param is None, initialize it from fp4_param_gather
-        if self.fp4_param is None:
-            self.fp4_param = self.fp4_param_gather
-
+    def validate(self):
         # FP4 and FP8 are mutually exclusive
         if self.fp4 and self.fp8:
             raise ValueError("fp4 and fp8 cannot be used simultaneously. Please choose one.")
@@ -136,15 +122,19 @@ def update_config_with_precision_overrides(mixed_precision_config: MixedPrecisio
     Returns:
         Updated config object
     """
-    for field in fields(mixed_precision_config):
-        if not hasattr(config, field.name):
+    names = [field.name for field in fields(mixed_precision_config)]
+    # Property aliases are not included in dataclasses.fields().
+    names.extend(("fp8_param", "fp4_param"))
+
+    for name in names:
+        if not hasattr(config, name):
             continue
         # If we overwrote a value, log a debug message.
-        old_val = getattr(config, field.name)
-        new_val = getattr(mixed_precision_config, field.name)
+        old_val = getattr(config, name)
+        new_val = getattr(mixed_precision_config, name)
         if old_val != new_val:
-            setattr(config, field.name, new_val)
-            logger.debug(f"Overwrote {type(config).__name__}.{field.name}  {old_val} -> {new_val}")
+            setattr(config, name, new_val)
+            logger.debug(f"Overwrote {type(config).__name__}.{name}  {old_val} -> {new_val}")
     return config
 
 
