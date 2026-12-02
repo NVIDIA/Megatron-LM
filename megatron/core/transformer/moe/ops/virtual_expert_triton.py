@@ -1,6 +1,12 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Triton route placement, remapping and peer weight/gradient transport for MoonEP."""
+"""Plan virtual experts and exchange their weights and gradients within one EP group.
+
+The fused planner produces two views of the same placement. The token dispatcher reads
+one runtime expert ID per route. Weight owners read a destination-by-slot table to push
+the selected experts' FC1 and FC2 weights into peer memory. In backward, each owner uses
+the same table to find replica gradients and accumulate them into its native wgrad buffer.
+"""
 
 import functools
 import math
@@ -15,7 +21,8 @@ from packaging.version import Version
 MAX_VIRTUAL_EXPERT_EP_SIZE = 64
 
 
-# TMA addresses flat sections as rows of at most 256 elements.
+# A TMA box spans at most 256 elements in its innermost dimension. Treat each flat
+# section as rows of uint64 words for weight copies or rows of BF16/FP32 for gradients.
 _ROW = tl.constexpr(256)
 _GRAD_TILE_BYTES = 32768
 _PUSH_TILE_BYTES = 16384
@@ -39,7 +46,11 @@ _FLAG_STRIDE = tl.constexpr(32)
 
 @triton.jit
 def _check_barrier_timeout(start, polls, LABEL: tl.constexpr):
-    """Trap on stalled collectives, even when TRITON_DEBUG disables device assertions."""
+    """Sample the GPU timer periodically so healthy polls pay only for the atomic.
+
+    A stalled rank traps even with device assertions disabled. CUDA reports the failure
+    asynchronously. Peers still polling the rendezvous time out on their own timers.
+    """
     polls += 1
     if polls % _BARRIER_CLOCK_INTERVAL == 0:
         now = tl.extra.cuda.globaltimer()
@@ -52,7 +63,11 @@ def _check_barrier_timeout(start, polls, LABEL: tl.constexpr):
 
 @triton.jit
 def _grid_sync(grid_barrier, NUM_SMS: tl.constexpr):
-    """Self-resetting cooperative-grid barrier."""
+    """Synchronize the participating blocks of a resident cooperative grid.
+
+    The increments sum to one tag per barrier. The final arrival flips the tag bit,
+    which every block can detect relative to the value it saw on entry.
+    """
     tl.debug_barrier()
     increment = tl.where(tl.program_id(0) == 0, _GRID_SYNC_TAG - (NUM_SMS - 1), 1)
     previous = tl.atomic_add(grid_barrier, increment, sem="release", scope="gpu")
@@ -99,9 +114,14 @@ def _plan_virtual_expert_routes_kernel(
     NUM_EXPERTS: tl.constexpr,
     ALIGNMENT: tl.constexpr = 1,
 ):
-    """Exchange route histograms and balance experts in blocks of ALIGNMENT routes.
+    """Place replicas and remap this rank's routes in one cooperative launch.
 
-    Dispatch orders successive plans across ranks; no peer can overwrite a live histogram."""
+    All programs histogram contiguous token-major routes. The placement programs exchange
+    counts and assign replicas, striding over ranks when EP exceeds the grid size. Alignment
+    sets the unit of placement, with lower ranks taking the remainder blocks. After placement,
+    every program maps its original routes to native or replica slots. Dispatch orders
+    successive plans across ranks so peers can reuse the symmetric histogram windows.
+    """
 
     PLACEMENT_PROGRAMS: tl.constexpr = min(EP_SIZE, _PLANNER_PROGRAMS)
     RANKS_PER_PROGRAM: tl.constexpr = tl.cdiv(EP_SIZE, _PLANNER_PROGRAMS)
@@ -127,6 +147,7 @@ def _plan_virtual_expert_routes_kernel(
     program_end = tl.minimum((program + 1) * tokens_per_program, NUM_TOKENS) * ROUTER_TOPK
     flat = tl.arange(0, _ROUTE_TILE)
 
+    # Keep each program's row for remapping. The local sum is the histogram sent to peers.
     row = tl.zeros((BLOCK_NUM_EXPERTS,), dtype=tl.int32)
     for route_start in tl.range(program_start, program_end, _ROUTE_TILE, loop_unroll_factor=1):
         offsets = route_start + flat
@@ -205,7 +226,9 @@ def _plan_virtual_expert_routes_kernel(
                 indices = owned * BLOCK_NUM_EXPERTS_PER_GPU + local_experts
                 native_totals = tl.gather(owned_totals, indices, axis=0)
                 routes_before_source = tl.gather(owned_prefix, indices, axis=0)
-                # One sender covers a receiver's whole deficit so its replicas fit the slots.
+                # Cover the receiver's whole deficit from one sender, even if that sender
+                # gives up more than its excess. A receiver has room for one rank's worth
+                # of distinct experts. Filling from several senders could exhaust its slots.
                 loads = tl.load(balance + ranks, mask=valid_ranks, other=0)
                 if ALIGNMENT == 1:
                     targets = NUM_TOKENS * ROUTER_TOPK
@@ -280,7 +303,9 @@ def _plan_virtual_expert_routes_kernel(
     _grid_sync(grid_sync, _PLANNER_PROGRAMS)
     GATHER_RUNNING: tl.constexpr = NUM_EXPERTS <= 512
     HISTOGRAM_TILE: tl.constexpr = min(16, 8192 // BLOCK_NUM_EXPERTS)
-    # Earlier programs supply the initial ordinal for each expert.
+    # A route's ordinal within its expert determines which replica receives it. Count
+    # earlier programs' routes first, then earlier occurrences within this program.
+    # The placement boundaries already account for all lower source ranks.
     running = tl.zeros((BLOCK_NUM_EXPERTS,), dtype=tl.int32)
     rows_tile = tl.arange(0, HISTOGRAM_TILE)
     for row_start in tl.range(0, program, HISTOGRAM_TILE):
@@ -296,6 +321,8 @@ def _plan_virtual_expert_routes_kernel(
         route_offsets = route_start + flat
         valid = route_offsets < program_end
         ids = tl.load(top_indices + route_offsets, mask=valid, other=0).to(tl.int32)
+        # Sorting by (expert ID, original offset) groups equal IDs in token order.
+        # The offset also takes each runtime ID back to its original top-k position.
         packed = tl.sort(tl.where(valid, ids, NUM_EXPERTS) * _ROUTE_TILE + flat, descending=False)
         sorted_ids = packed // _ROUTE_TILE
         previous_ids = tl.gather(sorted_ids, tl.maximum(flat - 1, 0), axis=0)
@@ -354,7 +381,12 @@ def _scratch_layout(num_experts: int, ep_size: int) -> tuple[dict, int]:
 
 
 class VirtualExpertPlannerWorkspace:
-    """Reusable planner scratch and symmetric histogram window for one EP group."""
+    """Reusable planner scratch and symmetric histogram window for one EP group.
+
+    Each source writes its row into every rank's [EP, num_experts] histogram window.
+    Placement can then read all source counts locally. Intermediate allocations, slot
+    indices and per-program histograms share the int32 scratch arena on this rank.
+    """
 
     def __init__(self, *, num_experts: int, device: torch.device, group: dist.ProcessGroup) -> None:
         if Version(triton.__version__) < Version("3.5.0"):
@@ -399,13 +431,19 @@ class VirtualExpertPlannerWorkspace:
 def launch_virtual_expert_planner(
     top_indices: torch.Tensor, workspace, alignment: int = 1
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Produce replica placement and per-token runtime expert IDs in one cooperative launch."""
+    """Return the runtime route IDs and the replica copy table from one cooperative launch.
+
+    The dispatcher consumes int16 IDs shaped like the router's [tokens, topk] input.
+    Transport consumes an int32 [EP, local_experts] table of global expert IDs, with
+    -1 for each unused destination slot.
+    """
     num_tokens, router_topk = top_indices.shape
     ep_size, num_experts = workspace.gathered_counts.shape
     empty = functools.partial(torch.empty, device=top_indices.device)
     virtual_experts = empty((num_tokens, router_topk), dtype=torch.int16)
     experts_to_copy = empty((ep_size, num_experts // ep_size), dtype=torch.int32)
-    # A contiguous slice may still have an unaligned base pointer.
+    # Reuse the compiled launcher across layers. Triton specializes pointer alignment,
+    # and a contiguous slice can start at a different byte offset from its parent.
     kernel_key = (top_indices.shape, top_indices.dtype, top_indices.data_ptr() % 16, alignment)
     args = (
         top_indices,
@@ -445,7 +483,11 @@ def _handshake(
     SEM: tl.constexpr,
     LABEL: tl.constexpr,
 ):
-    """Flip each peer signal once. Completed lanes target scratch because CAS has no mask."""
+    """Flip one signal per peer, polling all pending peers in parallel.
+
+    CAS has no lane mask. Redirect a completed lane to scratch so a late poll cannot
+    flip the real signal again after its peer has reset it for the next rendezvous.
+    """
     compare = tl.full(address.shape, COMPARE, tl.int32)
     flipped = tl.full(address.shape, VALUE, tl.int32)
     start = tl.extra.cuda.globaltimer()
@@ -473,7 +515,9 @@ def _rendezvous(signal_bases, rank, peers, valid, dummy, LABEL: tl.constexpr):
 @triton.jit
 def _cross_rank_barrier(signals, rank, WORLD: tl.constexpr, NUM_SMS: tl.constexpr):
     """Publish ordinary stores and acquire peer writes before subsequent TMA reads."""
-    # Block 0 publishes stores from the entire grid to its peers.
+    # The first grid barrier collects all blocks' writes at block 0. Its system-scope
+    # handshake publishes them to peers. The second barrier carries peer arrivals back
+    # to the rest of this grid before any block may read the exchanged data.
     signal_bases, grid_barrier, dummy = signals
     _grid_sync(grid_barrier, NUM_SMS)
     if tl.program_id(0) == 0:
@@ -533,7 +577,13 @@ def _virtual_expert_weight_push_kernel(
     WORLD: tl.constexpr,
     NUM_SMS: tl.constexpr,
 ):
-    """Stream tiles of the owner’s selected experts into the destination slots in plan."""
+    """Copy the experts owned by this rank into their planned replica slots.
+
+    In the destination-major plan, entries for one owner can be sparse. A prefix sum
+    numbers its active entries densely so blocks divide the actual bytes among them.
+    Each segment spans tiles from both FCs, including scales when present. One
+    rendezvous publishes the entire push, including the NVFP4 amax values.
+    """
     entry, _, mine = _owned_slots(plan, rank, WORLD, NUM_LOCAL_EXPERTS)
     ordinal = tl.cumsum(mine.to(tl.int32), 0) - 1
     active = tl.sum(mine.to(tl.int32), 0)
@@ -569,7 +619,11 @@ def _virtual_expert_weight_push_kernel(
 
 @triton.jit
 def _staging_pointer(arena, address, ELEMENT_BYTES: tl.constexpr):
-    """Preserve 16-byte alignment for pipelined native loads by indexing from the arena."""
+    """Recover the aligned native wgrad pointer from its integer pointer-table entry.
+
+    Expressing the address as an aligned offset from a typed base gives Triton the
+    alignment it needs to pipeline the native read alongside peer TMA reads.
+    """
     offset = (tl.load(address) - arena.to(tl.int64)) // ELEMENT_BYTES
     return arena + tl.multiple_of(offset, 16 // ELEMENT_BYTES)
 
@@ -628,16 +682,20 @@ def _virtual_expert_grad_reduce_kernel(
     WORLD: tl.constexpr,
     NUM_SMS: tl.constexpr,
 ):
-    """Sum peer replica gradients into their native experts. Entry and exit rendezvous
-    order peer wgrad writes before reads and prevent premature reuse of the slots."""
+    """Pull replica gradients from their peer slots and add them to the owner's wgrad.
+
+    The entry rendezvous makes each peer's wgrad writes visible before the first read.
+    The exit rendezvous lets a peer reuse its slots once every owner has finished reading.
+    """
     FC2_BASE_ROW: tl.constexpr = NUM_LOCAL_EXPERTS * FC_ROWS[0]
     ARENA_ROWS: tl.constexpr = NUM_LOCAL_EXPERTS * (FC_ROWS[0] + FC_ROWS[1])
     block = tl.program_id(0)
 
     entry, owner_expert, mine = _owned_slots(plan, rank, WORLD, NUM_LOCAL_EXPERTS)
 
-    # Compact sources once; per-tile block-wide reductions cost peer bandwidth.
-    # The entry rendezvous publishes this table to the rest of the grid.
+    # Build a list of replica slots for each native expert. Scalar lookups in the tile
+    # loop avoid repeating a block-wide reduction for every transfer. The grid barrier
+    # in the entry rendezvous publishes block 0's compacted lists to all readers.
     virtual_experts = sources + NUM_LOCAL_EXPERTS * WORLD
     if block == 0:
         found = 0
@@ -651,7 +709,9 @@ def _virtual_expert_grad_reduce_kernel(
             found += (count != 0).to(tl.int32)
         tl.store(virtual_experts + NUM_LOCAL_EXPERTS, found)
 
-    # One TMA descriptor spans the uniformly spaced peer windows for the pipelined loop.
+    # The workspace verifies a uniform address stride between peer arenas. Use peer
+    # rank as the outer TMA dimension so the pipelined tile loop can switch sources
+    # without constructing another descriptor inside the loop.
     bases = peer_bases.to(tl.pointer_type(tl.int64))
     base = tl.load(bases)
     window = tl.make_tensor_descriptor(
@@ -669,6 +729,8 @@ def _virtual_expert_grad_reduce_kernel(
             tiles = rows // TILE_ROWS
             low = block * tiles // NUM_SMS
             high = (block + 1) * tiles // NUM_SMS
+            # Each block owns a contiguous tile range. Rotate its starting expert so
+            # concurrently executing blocks can read different peers even for a sparse plan.
             for step in tl.range(0, materialized, num_stages=1):
                 packed = tl.load(virtual_experts + (step + block) % tl.maximum(materialized, 1))
                 expert = packed // WORLD
@@ -756,7 +818,11 @@ def _source_scratch(device_index: int, entries: int) -> torch.Tensor:
 
 
 def _launch_transport(kernel, workspace, handle, barrier, plan, *inputs, **constants):
-    """Scope descriptor allocations to this launch and validate the peer plan."""
+    """Launch with CUDA storage for Triton's TMA descriptors.
+
+    Triton's allocator is context-local. Installing it in a copied context preserves
+    the caller's allocator on return and on failure, including during graph capture.
+    """
     world, local = workspace.world_size, workspace.num_local_experts
     plan = _check_table(plan, torch.int32, (world, local), "plans")
 
@@ -783,7 +849,12 @@ def _launch_transport(kernel, workspace, handle, barrier, plan, *inputs, **const
 
 @functools.lru_cache(maxsize=None)
 def _push_layout(numels, local, bits):
-    """Sections in arena order (FC1 data/scales then FC2 data/scales); offsets are bytes."""
+    """Build the byte layout shared by the owner and every destination.
+
+    Each FC has one contiguous data section across all slots, followed by its scales
+    for quantized weights. MXFP8 has one scale byte per 32 weights and NVFP4 per 16.
+    The returned end offset is where NVFP4 stores its separate per-slot FP32 maxima.
+    """
     data = tuple(n * bits // 8 for n in numels)
     sizes = [data]
     if bits < 16:
@@ -842,7 +913,12 @@ def launch_virtual_expert_grad_reduce(
     experts_to_copy: torch.Tensor,
     fc_layers: tuple[int, ...] = (0, 1),
 ) -> None:
-    """Accumulate the selected FCs’ replica gradients into their native wgrad buffers."""
+    """Add replica partials to the native wgrad buffers addressed by the FC pointer tables.
+
+    The bridge selects the FCs that are ready to reduce. It also owns slot reuse.
+    Accumulating GEMMs need cleared replica gradients, while overwrite-mode GEMMs
+    replace the previous partials on their next backward.
+    """
     arena = workspace.grad_arena
     if arena.dtype not in (torch.float32, torch.bfloat16):
         raise ValueError(f"Virtual-expert gradients must be BF16 or FP32, got {arena.dtype}.")
