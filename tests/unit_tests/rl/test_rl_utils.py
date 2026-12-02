@@ -105,6 +105,31 @@ def test_disagg_refit_reads_migrated_rl_config(monkeypatch):
         pass
 
 
+def test_refit_finishes_overlapped_param_gather(monkeypatch):
+    """An overlapped chunk holds the previous step in other ranks' shards until its gather."""
+
+    def training_chunk(overlap):
+        chunk = MagicMock(spec=DistributedDataParallel)
+        chunk.ddp_config = SimpleNamespace(overlap_param_gather=overlap)
+        chunk.weight = [10, 2 if overlap else 20]
+        chunk.start_param_sync.side_effect = lambda force_sync: chunk.weight.__setitem__(1, 20)
+        return chunk
+
+    model, inference_model = [training_chunk(True), training_chunk(False)], []
+    monkeypatch.setattr(rl_utils, "get_run_config", lambda: SimpleNamespace(rl=RLConfig()))
+    monkeypatch.setattr(rl_utils, "disagg_refit_pools", lambda *_: (1, 0))
+    monkeypatch.setattr(rl_utils, "prepare_swap_model_weights", MagicMock())
+    monkeypatch.setattr(
+        rl_utils,
+        "swap_model_weights",
+        lambda src, dst, *args, **kwargs: dst.extend(list(chunk.weight) for chunk in src),
+    )
+    args = SimpleNamespace(inference_shards=None, world_size=1)
+    rl_utils.refit_inference_model(model, inference_model, args, MagicMock())
+    assert inference_model == [[10, 20], [10, 20]]
+    model[1].start_param_sync.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "skip_train, rollout_only, optimizer",
     [
@@ -1709,6 +1734,47 @@ class TestRLUtils:
         # All logits are ones in the MockModel.
         # All probabilities should be uniform.
         torch.testing.assert_close(old_logprobs.exp(), torch.ones_like(old_logprobs) / VOCAB)
+
+    def test_prepare_data_for_update_follows_logit_dtype(self, monkeypatch):
+        """bf16 with --output-logit-dtype fp32: both logprob passes get fp32 from the model."""
+        self.create_test_args(
+            bf16=True,
+            logit_dtype="fp32",
+            micro_batch_size=2,
+            seq_length=4,
+            curr_iteration=1,
+            global_batch_size=2 * Utils.world_size,
+            grpo_prompts_per_step=Utils.world_size,
+            grpo_group_size=2,
+            rl_inference_logprobs_is_correction=True,
+        )
+        tokenizer = MockTokenizer()
+        logprobs = torch.tensor([[-0.1, -0.2, -0.3], [-0.4, -0.5, -0.6]])
+        rollouts = [
+            make_token_rollout([[1, 2, 3, tokenizer.eod]], [row], [[False, True, True, True]])
+            for row in logprobs.tolist()
+        ]
+        monkeypatch.setattr(
+            rl_utils, "get_forward_backward_func", lambda: lambda **kwargs: [logprobs]
+        )
+        monkeypatch.setattr(rl_utils, "is_pp_last_stage", lambda group: True)
+        monkeypatch.setattr(rl_utils, "get_pg_size", lambda group: 1)
+        monkeypatch.setattr(rl_utils.mpu, "get_data_parallel_world_size", lambda: 1)
+        monkeypatch.setattr(rl_utils.mpu, "get_data_parallel_rank", lambda: 0)
+        monkeypatch.setattr(torch.Tensor, "cuda", lambda tensor, *args, **kwargs: tensor)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+        data_iterator, _, _ = rl_utils.prepare_data_for_update(
+            [DummyLogprobsModel(SimpleNamespace(), SimpleNamespace())],
+            {},
+            [rollouts],
+            tokenizer,
+            sequence_packing=False,
+            is_correction=True,
+            request_ledger=_ledger_for(*rollouts),
+        )
+        _, _, old_logprobs, _, _, ref_logprobs, _ = next(data_iterator)
+        assert old_logprobs.dtype == ref_logprobs.dtype == torch.float32
 
     @pytest.mark.parametrize(
         "initialize_model_parallel",
