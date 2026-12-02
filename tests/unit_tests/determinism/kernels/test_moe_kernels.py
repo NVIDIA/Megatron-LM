@@ -393,6 +393,7 @@ def _check_planner_reference(group, num_experts, num_tokens, topk, skews, alignm
         (4, 8, 257, 1, "hot_expert random balanced boundary"),
         (4, 12, 9, 1, "ties local remote"),
         (4, 512, 33, 10, "random concentrated balanced"),
+        (4, 516, 33, 10, "concentrated random"),  # remap reuses histogram-exchange scratch
         (8, 16, 17, 3, "rank_ties random balanced"),
     ],
 )

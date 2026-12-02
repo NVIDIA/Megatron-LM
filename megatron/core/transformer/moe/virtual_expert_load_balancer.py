@@ -88,7 +88,7 @@ class VirtualExpertPlan:
 
 
 def plan_virtual_expert_routes(
-    top_indices: torch.Tensor, workspace, alignment: int = 1, placement_done=None
+    top_indices: torch.Tensor, workspace, alignment: int = 1
 ) -> VirtualExpertPlan:
     """Plan deterministic virtual-expert placement for one EP group and map this rank's routes.
 
@@ -103,9 +103,7 @@ def plan_virtual_expert_routes(
     if not isinstance(alignment, int) or alignment < 1:
         raise ValueError("Virtual-expert alignment must be a positive integer.")
     return VirtualExpertPlan(
-        *launch_virtual_expert_planner(
-            top_indices.contiguous(), workspace, alignment, placement_done
-        )
+        *launch_virtual_expert_planner(top_indices.contiguous(), workspace, alignment)
     )
 
 
@@ -678,13 +676,7 @@ class VirtualExpertLoadBalancer:
         self.prefetch_done = torch.cuda.Event()
         self.grad_reduce_done = torch.cuda.Event()
         self.planner_done = torch.cuda.Event()
-        self.placement_done = torch.cuda.Event()
-        for event in (
-            self.prefetch_done,
-            self.grad_reduce_done,
-            self.planner_done,
-            self.placement_done,
-        ):
+        for event in (self.prefetch_done, self.grad_reduce_done, self.planner_done):
             event.record(torch.cuda.current_stream(self.device))
         # Bound at the first forward, once DDP has built the main gradients whose dtype the arenas
         # take.
@@ -879,7 +871,7 @@ class VirtualExpertLoadBalancer:
         with self._on_side_stream(self.planner_stream, self.planner_done):
             top_indices.record_stream(self.planner_stream)
             self._plan = plan_virtual_expert_routes(
-                top_indices.long(), self.planner, self._alignment, self.placement_done
+                top_indices.long(), self.planner, self._alignment
             )
         self._plan.ready = self.planner_done
         self.virtual_experts.request_weight_push(WeightDirection.FORWARD, self._plan)
@@ -926,9 +918,7 @@ class VirtualExpertLoadBalancer:
         with self._on_side_stream(self.weight_streams, self.prefetch_done) as weight_stream:
             sources, *metadata = virtual_experts.weight_tables(direction)
             if plan.ready is not None:
-                weight_stream.wait_event(
-                    self.placement_done if direction == WeightDirection.FORWARD else plan.ready
-                )
+                weight_stream.wait_event(plan.ready)
                 plan.experts_to_copy.record_stream(weight_stream)
             launch_virtual_expert_weight_prefetch(
                 virtual_experts.storage,
