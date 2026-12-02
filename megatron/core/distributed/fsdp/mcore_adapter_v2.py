@@ -18,7 +18,7 @@ import contextlib
 import logging
 from contextlib import nullcontext
 from dataclasses import replace
-from typing import List, NamedTuple, Optional, Tuple, Type
+from typing import Callable, List, NamedTuple, Optional, Tuple, Type
 
 import torch
 import torch.distributed as dist
@@ -313,6 +313,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 )
 
         super().__init__(config=config, module=module)
+        self._pre_grad_sync_hooks: list[Callable[[], None]] = []
 
         if config.overlap_moe_expert_parallel_comm:
             register_combined_1f1b_hooks(self.module)
@@ -521,8 +522,19 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
     def start_grad_sync(self, *unused, **unused_kwargs) -> None:
         """MFSDP v2 reduces gradients during backward."""
 
+    def register_pre_grad_sync_hook(self, hook: Callable[[], None]) -> None:
+        """Run ``hook`` in ``finish_grad_sync()`` before the wait on gradient reductions.
+
+        The hook runs after all backward work of the step has been enqueued, while the last
+        reductions may still be in flight, so work it enqueues on other streams can overlap
+        them (for example reloading host-offloaded optimizer state).
+        """
+        self._pre_grad_sync_hooks.append(hook)
+
     def finish_grad_sync(self, *unused, **unused_kwargs) -> None:
         """Wait on all submitted reductions, including delayed weight gradients."""
+        for hook in self._pre_grad_sync_hooks:
+            hook()
         self.module.context.finish_grad_sync()
 
     def synchronize_param_gather(self, *unused, **unused_kwargs) -> None:

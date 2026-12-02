@@ -208,6 +208,7 @@ def test_optimizer_post_step_syncs_once_per_parameter_group(distributed_setup, m
         assert all(sync_count == step + 1 for sync_count in sync_counts.values())
 
 
+@pytest.mark.parametrize("split_optimizers", [True, False], ids=["split", "single"])
 @pytest.mark.parametrize(
     "placements",
     [
@@ -223,11 +224,13 @@ def test_optimizer_post_step_syncs_once_per_parameter_group(distributed_setup, m
         ),
     ],
 )
-def test_host_offload_matches_resident_training(distributed_setup, placements):
+def test_host_offload_matches_resident_training(distributed_setup, placements, split_optimizers):
     """Offloading main weights and Adam state between steps should not change training.
 
-    Weights and biases go to separate optimizers, as with chained Muon and Adam: both share each
-    FSDP parameter group's main weights, so both are reloaded before either steps.
+    With ``split_optimizers``, weights and biases go to separate optimizers, as with chained Muon
+    and Adam: both share each FSDP parameter group's main weights, so both are reloaded before
+    either steps. Each optimizer's state goes back to the host right after its step, the main
+    weights at the next zero_grad.
     """
     world_size = distributed_setup.world_size
     device = distributed_setup.device
@@ -240,10 +243,13 @@ def test_host_offload_matches_resident_training(distributed_setup, placements):
         with fully_shard_context(FsdpContext(device=device)):
             for module in (model.fc1, model.fc2):
                 fully_shard(module, mesh=mesh, placements=placements, mixed_precision_policy=policy)
-        optimizers = [
-            torch.optim.Adam([model.fc1.weight, model.fc2.weight], lr=0.01),
-            torch.optim.Adam([model.fc1.bias, model.fc2.bias], lr=0.02),
-        ]
+        if split_optimizers:
+            optimizers = [
+                torch.optim.Adam([model.fc1.weight, model.fc2.weight], lr=0.01),
+                torch.optim.Adam([model.fc1.bias, model.fc2.bias], lr=0.02),
+            ]
+        else:
+            optimizers = [torch.optim.Adam(model.parameters(), lr=0.01)]
         for optimizer in optimizers:
             fully_shard_optimizer(optimizer)
         return model, optimizers
@@ -255,7 +261,20 @@ def test_host_offload_matches_resident_training(distributed_setup, placements):
     torch.manual_seed(7 + torch.distributed.get_rank())
     inputs = torch.randn(4, 6, 8, device=device, dtype=torch.bfloat16)
 
-    for x in inputs:
+    def assert_state_offloaded(optimizer):
+        for state in optimizer.state.values():
+            for value in state.values():
+                local = value.to_local() if hasattr(value, "to_local") else value
+                if isinstance(local, torch.Tensor) and local.is_cuda:
+                    assert local.untyped_storage().nbytes() == 0
+
+    def main_weight_bytes():
+        return [
+            parameter_group.main_weight.local_buffer.untyped_storage().nbytes()
+            for parameter_group in parameter_groups
+        ]
+
+    for step, x in enumerate(inputs):
         losses = []
         for model, optimizers, offloads in (
             (resident_model, resident_optimizers, []),
@@ -267,23 +286,33 @@ def test_host_offload_matches_resident_training(distributed_setup, placements):
                 offload.offload()
             # Forward and backward run with the state on the host.
             if offloads:
-                for parameter_group in parameter_groups:
-                    assert parameter_group.main_weight.local_buffer.untyped_storage().nbytes() == 0
+                assert not any(main_weight_bytes())
                 for optimizer in optimizers:
-                    for state in optimizer.state.values():
-                        for value in state.values():
-                            local = value.to_local() if hasattr(value, "to_local") else value
-                            if isinstance(local, torch.Tensor) and local.is_cuda:
-                                assert local.untyped_storage().nbytes() == 0
+                    assert_state_offloaded(optimizer)
             loss = model(x).float().sum()
             loss.backward()
-            for offload in offloads:
-                offload.reload()
-            for optimizer in optimizers:
-                optimizer.step()
+            if offloads:
+                # Start every reload before any step, as FullyShardedOptimizer.prepare_grads()
+                # does; alternate the asynchronous prefetch with the synchronous reload.
+                for offload in offloads:
+                    if step % 2:
+                        offload.prefetch()
+                    else:
+                        offload.reload()
+                for optimizer, offload in zip(optimizers, offloads):
+                    offload.reload()
+                    optimizer.step()
+                    offload.offload(state_only=True)
+                    assert_state_offloaded(optimizer)
+                assert all(main_weight_bytes())
+            else:
+                for optimizer in optimizers:
+                    optimizer.step()
             losses.append(loss.detach())
         torch.testing.assert_close(losses[0], losses[1], rtol=0, atol=0)
 
+    for offload in host_offloads:
+        offload.reload()
     for resident_optimizer, offload_optimizer in zip(resident_optimizers, offload_optimizers):
         resident_params = resident_optimizer.param_groups[0]["params"]
         offloaded_params = offload_optimizer.param_groups[0]["params"]

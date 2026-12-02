@@ -92,13 +92,22 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
                 raise ValueError("All MFSDP v2 model chunks must share the same ddp_config.")
         self.is_stub_optimizer = optimizer is None
         self._casted_grads = []
-        # Main weights and optimizer state live on the host from zero_grad() (the start of a
-        # training step, after any checkpoint load) until prepare_grads() before the next update.
+        # Main weights and optimizer state live on the host between updates: the state right
+        # after this optimizer's update, the main weights (also the model's parameters) in
+        # zero_grad() (the start of a training step, after any checkpoint load). Both come back
+        # from the end of the backward pass and are awaited right before the next update, so
+        # the copies overlap the gradient reductions, norm and clipping.
         self._host_offload = (
             OptimizerStateHostOffload(optimizer)
             if self.ddp_config.megatron_fsdp_offload_optimizer_state and optimizer is not None
             else None
         )
+        if self._host_offload is not None:
+            # Start the reload when the step's backward work has been enqueued, so the copies
+            # overlap the last gradient reductions instead of delaying the optimizer step.
+            for model_chunk in self.model_chunks:
+                if hasattr(model_chunk, "register_pre_grad_sync_hook"):
+                    model_chunk.register_pre_grad_sync_hook(self._host_offload.prefetch)
         # Offloads (one per training step) after which to release the cached memory: through
         # the CUDA graph capture step.
         graph_config = self.model_chunks[0].config
@@ -449,28 +458,36 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
     @override
     @torch.no_grad()
     def step_with_ready_grads(self) -> bool:
-        """Step the optimizer and restore MFSDP gradient dtypes."""
+        """Step the optimizer and restore MFSDP gradient dtypes.
+
+        With host offloading, wait for the reloaded state first, and offload the optimizer
+        state right after the update.
+        """
         self.reload_offloaded_state()
         success = super().step_with_ready_grads()
+        if self._host_offload is not None:
+            self._host_offload.offload(state_only=True)
         self._restore_model_grads()
         return success
 
     @override
     def prepare_grads(self) -> bool:
-        """Reload offloaded state, then prepare gradients as usual.
+        """Start reloading offloaded state, then prepare gradients as usual.
 
         A ChainedOptimizer prepares every optimizer before stepping any of them. Parameters of
         one FSDP parameter group can belong to different chained optimizers (for example Muon
-        for matrices and Adam for the rest), which share that group's main weights, so all of
-        them must be resident before the first step.
+        for matrices and Adam for the rest), which share that group's main weights, so every
+        reload starts here, and the first step waits for all of them. The gradient norm and
+        clipping in between read only gradients and overlap the copies.
         """
-        self.reload_offloaded_state()
+        if self._host_offload is not None:
+            self._host_offload.prefetch()
         return super().prepare_grads()
 
     def reload_offloaded_state(self) -> None:
         """Bring host-offloaded main weights and optimizer state back to the GPU.
 
-        Updates and checkpointing call this; the next zero_grad() offloads them again.
+        Updates and checkpointing call this; the next update or zero_grad() offloads them again.
         """
         if self._host_offload is not None:
             self._host_offload.reload()

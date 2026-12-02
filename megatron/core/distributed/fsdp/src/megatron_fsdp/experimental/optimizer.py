@@ -149,37 +149,67 @@ def fully_shard_optimizer(
     optimizer.register_step_post_hook(step_post_hook)
 
 
+class _CopyStreams:
+    """Side stream and last host-to-device copy event shared by every offload instance.
+
+    Chained optimizers share FSDP main weights, and whichever instance offloads a shared storage
+    first also reloads it. One stream orders all instances' copies, and waiting for the last
+    reload event makes every reloaded storage resident, whichever instance owns it, without also
+    waiting for device-to-host copies enqueued after it.
+    """
+
+    stream: torch.cuda.Stream | None = None
+    reload_done: torch.cuda.Event | None = None
+
+    @classmethod
+    def get(cls) -> torch.cuda.Stream:
+        """Return the shared side stream, created on first use."""
+        if cls.stream is None:
+            cls.stream = torch.cuda.Stream()
+        return cls.stream
+
+
 class OptimizerStateHostOffload:
     """Keep an FSDP optimizer's main weights and state in pinned host memory between steps.
 
     Between optimizer steps, forward and backward read only the compute weights and gradients.
     The FP32 main weights and the optimizer state (for example Muon momentum or Adam moments)
     sit idle on the GPU for the whole step. ``offload()`` copies each of their storages to a
-    pinned host buffer and frees the device memory; ``reload()`` reallocates the storages and
-    copies the bytes back. Both resize the existing storages in place, so the sharded
-    parameters, optimizer-state tensors and DBuffer views that alias them stay valid.
+    pinned host buffer and frees the device memory; ``prefetch()`` reallocates the storages and
+    starts copying the bytes back, and ``reload()`` makes the current stream wait for them. All
+    resize the existing storages in place, so the sharded parameters, optimizer-state tensors
+    and DBuffer views that alias them stay valid.
 
     Main weights that also serve as compute weights (same dtype and placements) stay on the
-    GPU. Device-to-host copies run on a side stream after the work queued so far, so they
-    overlap whatever the current stream does next (the next forward); the released memory is
-    recorded on that stream, so the caching allocator reuses it only after the copy. Reloads
-    run on the current stream after the last offload's copies.
+    GPU. Copies run on a side stream after the work queued so far, so they overlap whatever the
+    current stream does next; memory released by an offload is recorded on that stream, so the
+    caching allocator reuses it only after the copy.
 
     Several optimizers may hold parameters of one FSDP parameter group and so share its main
-    weights. Whichever offloads first owns the shared storage until its own ``reload()``; the
-    others skip storages that are already offloaded. Reload all of them before stepping any.
+    weights. Whichever offloads first owns the shared storage until it reloads it; the others
+    skip storages that are already offloaded. Reload all of them before stepping any.
+    ``offload(state_only=True)`` offloads only the optimizer state, which no other optimizer and
+    nothing outside the optimizer step reads, so it may run right after this optimizer's step;
+    the main weights are also the model's parameters and stay until a full ``offload()``.
     """
 
     def __init__(self, optimizer: torch.optim.Optimizer) -> None:
         self.optimizer = optimizer
-        self.offloaded = False
-        self._copy_stream: torch.cuda.Stream | None = None
-        self._offload_done: torch.cuda.Event | None = None
-        # StorageImpl address -> (storage, pinned host bytes). Keyed by the StorageImpl, which
-        # an in-place resize keeps, rather than by the Python storage wrapper.
-        self._host: dict[int, tuple[torch.UntypedStorage, torch.Tensor]] = {}
+        # StorageImpl address -> (storage, byte view of it, pinned host bytes) for every storage
+        # offloaded so far. Keyed by the StorageImpl, which an in-place resize keeps, rather than
+        # by the Python storage wrapper. The view and host buffer are reused across steps.
+        self._buffers: dict[int, tuple[torch.UntypedStorage, torch.Tensor, torch.Tensor]] = {}
+        # StorageImpl addresses whose bytes are on the host now.
+        self._on_host: set[int] = set()
+        # Addresses whose host-to-device copies prefetch() enqueued and reload() has not awaited.
+        self._reloading: set[int] = set()
 
-    def _storages(self) -> list[torch.UntypedStorage]:
+    @property
+    def offloaded(self) -> bool:
+        """Whether any storage is on the host or not yet awaited after a prefetch."""
+        return bool(self._on_host or self._reloading)
+
+    def _storages(self, state_only: bool = False) -> list[torch.UntypedStorage]:
         """Device storages of the main weights and optimizer state, each listed once."""
         storages: dict[int, torch.UntypedStorage] = {}
 
@@ -195,8 +225,10 @@ class OptimizerStateHostOffload:
         for group in self.optimizer.param_groups:
             for parameter in group["params"]:
                 parameter_group = get_containing_parameter_group(parameter)
-                if parameter_group is not None and (
-                    parameter_group.main_weight is not parameter_group.model_weight
+                if (
+                    not state_only
+                    and parameter_group is not None
+                    and parameter_group.main_weight is not parameter_group.model_weight
                 ):
                     add(parameter_group.main_weight.local_buffer)
                 for value in self.optimizer.state.get(parameter, {}).values():
@@ -204,44 +236,80 @@ class OptimizerStateHostOffload:
                         add(value)
         return list(storages.values())
 
+    def _buffer(self, storage: torch.UntypedStorage) -> tuple[torch.Tensor, torch.Tensor]:
+        """Byte view of ``storage`` and its pinned host buffer, allocated on first use."""
+        key = storage._cdata
+        nbytes = storage.nbytes()
+        entry = self._buffers.get(key)
+        if entry is None or entry[2].numel() != nbytes:
+            view = torch.empty(0, dtype=torch.uint8, device=storage.device)
+            view.set_(storage, 0, (nbytes,), (1,))
+            host = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+            entry = (storage, view, host)
+            self._buffers[key] = entry
+        return entry[1], entry[2]
+
     @torch.no_grad()
-    def offload(self) -> None:
-        """Copy the main weights and optimizer state to the host and free their GPU memory."""
-        if self.offloaded:
+    def offload(self, state_only: bool = False) -> None:
+        """Copy the main weights and optimizer state to the host and free their GPU memory.
+
+        With ``state_only``, leave the main weights on the GPU.
+        """
+        # Storages reloaded by a prefetch that nobody awaited (a skipped update) are resident
+        # again; their host-to-device copies precede the copies below on the side stream.
+        self._reloading.clear()
+        storages = self._storages(state_only)
+        if not state_only:
+            # Drop buffers of storages the optimizer no longer holds (for example state replaced
+            # by a checkpoint load), so their cached views do not keep them allocated.
+            keep = self._on_host | {storage._cdata for storage in storages}
+            self._buffers = {key: entry for key, entry in self._buffers.items() if key in keep}
+        if not storages:
             return
-        if self._copy_stream is None:
-            self._copy_stream = torch.cuda.Stream()
-        stream = self._copy_stream
+        stream = _CopyStreams.get()
         stream.wait_stream(torch.cuda.current_stream())
-        host_buffers = {}
+        views, hosts = zip(*(self._buffer(storage) for storage in storages))
         with torch.cuda.stream(stream):
-            # State created since the last offload (for example by the first step) gets a buffer.
-            for storage in self._storages():
-                nbytes = storage.nbytes()
-                _, host = self._host.get(storage._cdata, (None, None))
-                if host is None or host.numel() != nbytes:
-                    host = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
-                host_buffers[storage._cdata] = (storage, host)
-                device_bytes = torch.empty(0, dtype=torch.uint8, device=storage.device)
-                device_bytes.set_(storage, 0, (nbytes,), (1,))
-                host.copy_(device_bytes, non_blocking=True)
-                device_bytes.record_stream(stream)
-                del device_bytes
-                storage.resize_(0)
-            self._offload_done = stream.record_event()
-        self._host = host_buffers
-        self.offloaded = True
+            torch._foreach_copy_(hosts, views, non_blocking=True)
+        for storage, view in zip(storages, views):
+            view.record_stream(stream)
+            storage.resize_(0)
+            self._on_host.add(storage._cdata)
+
+    @torch.no_grad()
+    def prefetch(self) -> None:
+        """Start reloading on the side stream; a later ``reload()`` waits for it.
+
+        Call once the memory is free (after the last backward of a step), early enough to
+        overlap the copies with the work before the optimizer step, such as the last gradient
+        reductions and the gradient norm.
+        """
+        if not self._on_host:
+            return
+        stream = _CopyStreams.get()
+        # The storages are reallocated in the current stream's order; the copies follow
+        # both that and the earlier device-to-host copies on the side stream.
+        stream.wait_stream(torch.cuda.current_stream())
+        entries = [self._buffers[key] for key in self._on_host]
+        for storage, _, host in entries:
+            storage.resize_(host.numel())
+        views = [view for _, view, _ in entries]
+        with torch.cuda.stream(stream):
+            torch._foreach_copy_(views, [host for _, _, host in entries], non_blocking=True)
+            _CopyStreams.reload_done = stream.record_event()
+        for view in views:
+            view.record_stream(stream)
+        self._reloading |= self._on_host
+        self._on_host.clear()
 
     @torch.no_grad()
     def reload(self) -> None:
-        """Reallocate the offloaded storages on the GPU and copy their bytes back."""
-        if not self.offloaded:
-            return
-        if self._offload_done is not None:
-            torch.cuda.current_stream().wait_event(self._offload_done)
-        for storage, host in self._host.values():
-            storage.resize_(host.numel())
-            device_bytes = torch.empty(0, dtype=torch.uint8, device=storage.device)
-            device_bytes.set_(storage, 0, (host.numel(),), (1,))
-            device_bytes.copy_(host, non_blocking=True)
-        self.offloaded = False
+        """Make the offloaded storages resident and the current stream wait for their bytes.
+
+        Also waits for storages that other instances prefetched, which may include main weights
+        shared with this optimizer.
+        """
+        self.prefetch()
+        if _CopyStreams.reload_done is not None:
+            torch.cuda.current_stream().wait_event(_CopyStreams.reload_done)
+        self._reloading.clear()
