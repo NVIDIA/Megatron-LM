@@ -72,6 +72,16 @@ def checkpointed_forward(
         dsa_index_share_carrier = _DSAIndexShareCarrier()
         dsa_index_share_carrier_scope = _dsa_index_share_carrier_scope
 
+    # DSA top-k reuse needs to know which call of a checkpointed chunk is the recompute, and a
+    # carrier that belongs to this forward alone.
+    track_dsa_checkpoint_replay = None
+    if getattr(self.config, "dsa_indexer_reuse_checkpoint_topk", False) and (
+        packed_seq_params is not None or dsa_index_share_carrier is not None
+    ):
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            track_checkpoint_replay as track_dsa_checkpoint_replay,
+        )
+
     # Wrap non-dual RoPE to tuple to unify custom_forward interface.
     is_dual_rope = isinstance(rotary_pos_emb, (tuple, list))
     assert not is_dual_rope or len(rotary_pos_emb) == 2, "Dual RoPE input length is not equal to 2"
@@ -220,6 +230,8 @@ def checkpointed_forward(
     def chunk_runner(start: int, end: int, use_checkpoint: bool):
         nonlocal hidden_states, context
         cf = custom(start, end)
+        if use_checkpoint and track_dsa_checkpoint_replay is not None:
+            cf = track_dsa_checkpoint_replay(cf)
         if use_checkpoint and self.config.enable_mhc_connections:
             # mHC expands the block input and its zero-dropout BDA path can return views.
             # Distributed activation checkpointing replaces the first input's .data, which
@@ -284,6 +296,15 @@ def checkpointed_forward(
             chunk_runner(layer_idx, layer_idx + 1, use_checkpoint)
     else:
         raise ValueError("Invalid activation recompute method.")
+
+    if getattr(self.config, "dsa_indexer_offload_checkpoint_topk", False):
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            offload_index_share_topk,
+        )
+
+        offload_index_share_topk(
+            packed_seq_params if packed_seq_params is not None else dsa_index_share_carrier
+        )
 
     # Return intermediate hidden states if feature extraction was requested
     if len(extract_layer_indices) > 0:

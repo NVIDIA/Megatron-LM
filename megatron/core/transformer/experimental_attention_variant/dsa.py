@@ -7,7 +7,7 @@ import math
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Iterator, Optional, Tuple, Union
+from typing import Callable, Iterator, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -69,6 +69,48 @@ def _dsa_index_share_carrier_scope(carrier: object) -> Iterator[None]:
         yield
     finally:
         _CURRENT_DSA_INDEX_SHARE_CARRIER.reset(token)
+
+
+# None outside an activation checkpoint, False in its first forward, True in its recompute.
+_DSA_CHECKPOINT_REPLAY: ContextVar[Optional[bool]] = ContextVar(
+    "dsa_checkpoint_replay", default=None
+)
+
+
+def track_checkpoint_replay(function: Callable) -> Callable:
+    """Wrap a checkpointed function so DSA layers can tell its first forward from its recompute.
+
+    The first call is the forward and later calls are the recompute. Unlike grad mode, this
+    holds for both reentrant and non-reentrant checkpointing.
+    """
+    calls = 0
+
+    def tracked_function(*args, **kwargs):
+        nonlocal calls
+        token = _DSA_CHECKPOINT_REPLAY.set(calls > 0)
+        calls += 1
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _DSA_CHECKPOINT_REPLAY.reset(token)
+
+    return tracked_function
+
+
+def offload_index_share_topk(carrier: Optional[object]) -> None:
+    """Move one forward's shared top-k to pinned host memory until its recompute reads it."""
+    for attr in (DSAttention._HOLDER_ATTR, DSAttention._LENGTH_HOLDER_ATTR):
+        holder = getattr(carrier, attr, None) or {}
+        for layer_number, tensor in holder.items():
+            holder[layer_number] = tensor.to("cpu", non_blocking=True)
+
+
+def _get_shared_topk(holder: dict, layer_number: int, device: torch.device):
+    """Read a shared top-k entry, moving an offloaded one back to ``device`` once."""
+    tensor = holder.get(layer_number)
+    if tensor is not None and tensor.device != device:
+        tensor = holder[layer_number] = tensor.to(device, non_blocking=True)
+    return tensor
 
 
 def _dsa_sparse_core_scale(total_real_tokens, seqlen_squared_sum, dsa_indexer_topk):
@@ -2955,6 +2997,7 @@ class DSAttention(MegatronModule):
     requires_dsa_inputs = True
     _HOLDER_ATTR = "_dsa_index_share_topk_holder"
     _LENGTH_HOLDER_ATTR = "_dsa_index_share_topk_length_holder"
+    _FIRST_CALL_ATTR = "_dsa_index_share_first_call_layers"
 
     def __init__(
         self,
@@ -3401,6 +3444,29 @@ class DSAttention(MegatronModule):
             local_packed_cp_query_start = sequence_parallel_tp_row_start
             local_packed_cp_query_len = sequence_parallel_tp_full_rows
 
+        # Activation recompute: a top-k layer's replay reuses the top-k of its first call, which
+        # the per-forward carrier still holds, instead of rerunning the indexer. Only
+        # checkpointed_forward sets the replay flag, and only when this forward has its own
+        # carrier (PackedSeqParams or the carrier it binds).
+        checkpoint_replay = _DSA_CHECKPOINT_REPLAY.get()
+        if (
+            self.index_share
+            and computes_topk
+            and self.config.dsa_indexer_reuse_checkpoint_topk
+            and self.training
+            and not use_indexer_loss
+            and checkpoint_replay is not None
+        ):
+            carrier = self._get_index_share_carrier(packed_seq_params, attention_mask)
+            first_call_layers = vars(carrier).setdefault(self._FIRST_CALL_ATTR, set())
+            if not checkpoint_replay:
+                first_call_layers.add(self.layer_number)
+            elif self.layer_number in first_call_layers:
+                first_call_layers.remove(self.layer_number)
+                computes_topk = False
+                topk_indices = _get_shared_topk(topk_holder, self.layer_number, query.device)
+                topk_length = _get_shared_topk(topk_length_holder, self.layer_number, query.device)
+
         if self.skip_topk:
             assert topk_holder is not None
             if self.source_layer not in topk_holder:
@@ -3414,10 +3480,10 @@ class DSAttention(MegatronModule):
                     f"dsa_indexer_skip_topk_offset={self.index_skip_topk_offset}). "
                     f"Holder has layers {sorted(topk_holder)}."
                 )
-            topk_indices = topk_holder[self.source_layer]
+            topk_indices = _get_shared_topk(topk_holder, self.source_layer, query.device)
             if topk_length_holder is not None:
-                topk_length = topk_length_holder.get(self.source_layer)
-        else:
+                topk_length = _get_shared_topk(topk_length_holder, self.source_layer, query.device)
+        elif computes_topk:
             assert self.indexer is not None
             with torch.enable_grad() if use_indexer_loss else torch.no_grad():
                 q, k, weights = self.indexer.forward_before_topk(x, qr, packed_seq_params)
