@@ -7,6 +7,8 @@ from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass, replace
 from typing import Any, Mapping, Type, TypeVar
 
+from megatron.training.config.mixed_precision import MixedPrecisionConfig, get_mixed_precision_config
+
 try:
     import yaml
 
@@ -323,6 +325,9 @@ class PretrainConfigContainer(ConfigContainerBase):
     offline_distillation: OfflineDistillationConfig | None = None
     """Offline logits KD: exactly one of teacher_save or student_load. None disables it."""
 
+    mixed_precision: MixedPrecisionConfig | str | None = None
+    """Convenience config coordinating model, optimizer, and DDP precision, or a registered recipe name."""
+
     def get_model_world_size(self) -> int:
         """Return ranks in the model grid, which may be a subset of the launch."""
         launch_world_size = safe_get_world_size()
@@ -514,14 +519,29 @@ class PretrainConfigContainer(ConfigContainerBase):
             raise ValueError("Training requires a model config")
         if getattr(self.model, "transformer", None) is None:
             raise ValueError("Training requires model.transformer to be configured")
-        optimizer = self._optimizer_with_model_precision()
+
+        # If in use, apply convenience configs to copies of model, ddp, and optimizer.
+        # Similar to finalization, this should be done as early as possible.
+        if self.mixed_precision is not None:
+            effective_mp = replace(get_mixed_precision_config(self.mixed_precision))
+            effective_mp.validate()
+
+            effective_optim = replace(self.optimizer)
+            effective_ddp = replace(self.ddp)
+            effective_model = replace(self.model)
+            effective_mp.setup(effective_model, effective_optim, effective_ddp)
+        else:
+            effective_optim = self._optimizer_with_model_precision()
+            effective_ddp = self.ddp
+            effective_model = self.model
+
         if self.train.freeze_all_layers:
             # Resolve aliases on the private copy first: Muon derives its layer-wise path
             # from use_distributed_optimizer, which the frozen policy then disables.
-            optimizer.finalize_optimizer_config()
-            optimizer = replace(optimizer, **dict.fromkeys(_FROZEN_OPTIMIZER_FLAGS, False))
+            effective_optim.finalize_optimizer_config()
+            effective_optim = replace(effective_optim, **dict.fromkeys(_FROZEN_OPTIMIZER_FLAGS, False))
         # Every optimizer check sees the policy that will run; the live config stays unchanged.
-        effective = replace(self, optimizer=optimizer)
+        effective = replace(self, optimizer=effective_optim, model=effective_model, ddp=effective_ddp)
         if not self.builds_optimizer():
             effective.checkpoint = replace(self.checkpoint, load_optim=False)
         ConfigContainerBase.validate(effective)
@@ -567,7 +587,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         global_batch_size, _, _ = self._resolve_batch_sizes()
         effective._validate_ddp_config()
         self._validate_rl_config(global_batch_size)
-        optimizer.validate_run(
+        effective_optim.validate_run(
             ddp_config=self.ddp,
             use_torch_fsdp2=isinstance(self.ddp, TorchFullyShardedDataParallelConfig),
             ckpt_format=self.checkpoint.ckpt_format,
@@ -578,14 +598,14 @@ class PretrainConfigContainer(ConfigContainerBase):
             self.checkpoint.ckpt_convert_format == "torch"
             and self.checkpoint.save_optim
             and not self.validation.skip_train
-            and optimizer.uses_layer_wise_distributed_optimizer()
+            and effective_optim.uses_layer_wise_distributed_optimizer()
         ):
             raise ValueError(
                 "--ckpt-convert-format torch does not save the state of the DistributedOptimizer "
                 "that the LayerWise layouts chain next to the layer-wise optimizer. Use "
                 "--ckpt-convert-format torch_dist, or --no-save-optim to convert the model only."
             )
-        optimizer.validate_model(
+        effective_optim.validate_model(
             moe_single_grouped_weight=transformer.moe_single_grouped_weight,
             virtual_pipeline_model_parallel_size=transformer.virtual_pipeline_model_parallel_size,
         )
@@ -983,6 +1003,13 @@ class PretrainConfigContainer(ConfigContainerBase):
             )
 
     def _finalize(self) -> None:
+        # Apply convenience configs, if provided, as firstmost step so that model, ddp, 
+        # and optimizer precision settings are accurate for the rest of finalization.
+        if self.mixed_precision is not None:
+            self.mixed_precision = get_mixed_precision_config(self.mixed_precision)
+            self.mixed_precision.validate()
+            self.mixed_precision.setup(self.model, self.optimizer, self.ddp)
+
         # Checkpoint derivations. The conditions are validate_args', and the warning fires only
         # when a value changes, so a CLI run, whose arguments validate_args already normalized,
         # stays silent.
