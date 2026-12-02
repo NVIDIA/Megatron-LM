@@ -23,8 +23,8 @@ Face vision tower first on the pre-process stage, then the Hybrid language model
 
 from functools import partial
 
-from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashModel
 from megatron.bridge.models.glm5next.glm53flash_config import GLM53FlashModelConfig
+from megatron.bridge.models.glm5next.modeling_glm53flash.model import GLM53FlashModel
 from megatron.bridge.models.hybrid.hybrid_builder import BridgeHybridModelBuilder
 from megatron.bridge.models.logit_dtype import logit_dtype_kwarg
 from megatron.core.models.hybrid.hybrid_model import HybridModel

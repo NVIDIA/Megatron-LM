@@ -13,7 +13,8 @@ import pytest
 import torch
 
 from megatron.bridge.models.glm5next import glm53flash_bridge
-from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashBridge, GLM53FlashModel
+from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashBridge
+from megatron.bridge.models.glm5next.modeling_glm53flash.model import GLM53FlashModel
 from megatron.core import utils as core_utils
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.packed_seq_params import PackedSeqParams
