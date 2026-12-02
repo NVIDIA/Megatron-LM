@@ -34,7 +34,7 @@ import torch.nn.functional as F
 from torch import Tensor
 from transformers import AutoModel
 
-from megatron.bridge.models.gemma.modeling_gemma4 import stack_gemma4_layer_masks
+from megatron.bridge.models.gemma.modeling_gemma4.model import stack_gemma4_layer_masks
 from megatron.bridge.models.transformer_config import TransformerConfig
 from megatron.bridge.utils.common import (
     hook_hf_module_setattr_for_tp_grad_sync,

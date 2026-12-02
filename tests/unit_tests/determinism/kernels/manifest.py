@@ -445,7 +445,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="gemma4_te_attention",
-        sources=("megatron/bridge/models/gemma/modeling_gemma4.py",),
+        sources=("megatron/bridge/models/gemma/modeling_gemma4/model.py",),
         tests=(K + "test_gemma4_attention.py",),
         kind="te-wrapper",
         notes="Gemma 4's TE core attention gives sliding layers TE's left window with causal "

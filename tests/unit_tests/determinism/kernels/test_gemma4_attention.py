@@ -26,7 +26,7 @@ import pytest
 import torch
 
 from megatron.bridge.models.gemma.gemma4_config import Gemma4TransformerConfig
-from megatron.bridge.models.gemma.modeling_gemma4 import (
+from megatron.bridge.models.gemma.modeling_gemma4.model import (
     Gemma4TEDotProductAttention,
     stack_gemma4_layer_masks,
 )

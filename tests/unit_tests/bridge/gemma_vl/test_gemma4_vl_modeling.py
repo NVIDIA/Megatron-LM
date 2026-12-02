@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from megatron.bridge.models.gemma_vl.modeling_gemma4_vl import (
+from megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model import (
     Gemma4VLModel,
     _keep_hf_precision_buffers_in_fp32,
     _SimpleAudioEmbedder,
@@ -51,7 +51,7 @@ def _make_model(image_token_id=IMAGE_TOKEN_ID, use_bidirectional_attention="visi
 
     # Patch out __init__ dependencies that require distributed env
     with (
-        patch("megatron.bridge.models.gemma_vl.modeling_gemma4_vl.AutoModel") as mock_am,
+        patch("megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model.AutoModel") as mock_am,
         patch.object(Gemma4VLModel, "_init_embed_vision"),
         patch.object(Gemma4VLModel, "config", config, create=True),
     ):
@@ -290,7 +290,7 @@ class TestCallerAttentionMask:
     @staticmethod
     def _masks_through_layers(monkeypatch, masks):
         """The masks each layer applies: dense sliding, dense global, TE sliding, TE global."""
-        from megatron.bridge.models.gemma import modeling_gemma4
+        from megatron.bridge.models.gemma.modeling_gemma4 import model as modeling_gemma4
         from megatron.core.transformer.enums import AttnMaskType
 
         captured = []
@@ -416,7 +416,7 @@ class TestDenseAttentionImageMasks:
     def test_dense_core_attention_matches_hf_per_layer_mask(
         self, monkeypatch, layer_number, padded_first_key
     ):
-        from megatron.bridge.models.gemma.modeling_gemma4 import (
+        from megatron.bridge.models.gemma.modeling_gemma4.model import (
             Gemma4DotProductAttention,
             stack_gemma4_layer_masks,
         )
@@ -443,10 +443,11 @@ class TestDenseAttentionImageMasks:
             self.scale_mask_softmax = SimpleNamespace(attn_mask_type=kwargs["attn_mask_type"])
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.DotProductAttention.__init__", fake_init
+            "megatron.bridge.models.gemma.modeling_gemma4.model.DotProductAttention.__init__",
+            fake_init,
         )
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.DotProductAttention.forward",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.DotProductAttention.forward",
             lambda self, q, k, v, mask, *args, **kwargs: captured.setdefault("mask", mask),
         )
         config = SimpleNamespace(
@@ -634,7 +635,7 @@ class TestScatterModalityFeatures:
             return tensor + 1.0
 
         with patch(
-            "megatron.bridge.models.gemma_vl.modeling_gemma4_vl.scatter_to_sequence_parallel_region",
+            "megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model.scatter_to_sequence_parallel_region",
             fake_scatter,
         ):
             out = Gemma4VLModel.forward(model, input_ids=input_ids, inputs_embeds=inputs_embeds)
@@ -783,9 +784,9 @@ class TestBuilderConstruction:
         pg_collection = SimpleNamespace(tp="tp-group")
 
         with (
-            patch("megatron.bridge.models.gemma_vl.modeling_gemma4_vl.AutoModel"),
+            patch("megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model.AutoModel"),
             patch(
-                "megatron.bridge.models.gemma_vl.modeling_gemma4_vl.hook_hf_module_setattr_for_tp_grad_sync"
+                "megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model.hook_hf_module_setattr_for_tp_grad_sync"
             ),
             patch.object(Gemma4VLModel, "_init_embed_vision"),
         ):
@@ -833,11 +834,11 @@ class TestBuilderConstruction:
 
         with (
             patch(
-                "megatron.bridge.models.gemma_vl.modeling_gemma4_vl.slice_batch_for_context_parallel",
+                "megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model.slice_batch_for_context_parallel",
                 fake_slice,
             ),
             patch(
-                "megatron.bridge.models.gemma_vl.modeling_gemma4_vl.scatter_to_sequence_parallel_region",
+                "megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model.scatter_to_sequence_parallel_region",
                 fake_scatter,
             ),
         ):

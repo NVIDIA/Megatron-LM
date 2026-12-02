@@ -53,7 +53,7 @@ from megatron.bridge.models.gemma_vl.gemma4_vl_config import (
     Gemma4DenseVLModelConfig,
     Gemma4VLModelConfig,
 )
-from megatron.bridge.models.gemma_vl.modeling_gemma4_vl import Gemma4VLModel
+from megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model import Gemma4VLModel
 
 # ---------------------------------------------------------------------------
 # Gemma4VLBridge — VL ConditionalGeneration bridge, inherits Gemma4Bridge

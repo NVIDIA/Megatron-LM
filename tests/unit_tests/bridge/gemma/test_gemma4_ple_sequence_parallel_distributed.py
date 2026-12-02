@@ -31,7 +31,7 @@ import torch.distributed as dist
 
 import megatron.core.parallel_state as parallel_state
 from megatron.bridge.models.gemma.gemma4_config import Gemma4DenseTransformerConfig
-from megatron.bridge.models.gemma.modeling_gemma4 import (
+from megatron.bridge.models.gemma.modeling_gemma4.model import (
     _attach_ple_modules,
     _compute_per_layer_inputs,
 )

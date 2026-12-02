@@ -38,7 +38,7 @@ from megatron.bridge.models.gemma.gemma4_config import (
     Gemma4ModelConfig,
     Gemma4TransformerConfig,
 )
-from megatron.bridge.models.gemma.modeling_gemma4 import Gemma4OutputLayer
+from megatron.bridge.models.gemma.modeling_gemma4.model import Gemma4OutputLayer
 from megatron.bridge.models.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 from megatron.core.activations import fast_gelu
 from megatron.training.models.gpt import GPTModelBuilder

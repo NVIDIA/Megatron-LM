@@ -30,7 +30,7 @@ from transformers import Gemma4TextConfig
 
 from megatron.bridge.models.gemma.gemma4_bridge import Gemma4Bridge
 from megatron.bridge.models.gemma.gemma4_builder import Gemma4DenseModelBuilder
-from megatron.bridge.models.gemma.modeling_gemma4 import (
+from megatron.bridge.models.gemma.modeling_gemma4.model import (
     Gemma4DenseMLP,
     Gemma4DenseRotaryEmbedding,
     Gemma4DenseSelfAttention,
@@ -186,7 +186,7 @@ class TestGemma4LayerSpec:
             mlp_builders.append(submodules.mlp)
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TransformerLayer.__init__",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TransformerLayer.__init__",
             fake_layer_init,
         )
         config = _config(
@@ -216,7 +216,7 @@ class TestGemma4LayerSpec:
             captured["ffn_hidden_size"] = ffn_hidden_size
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.MLP.__init__", fake_mlp_init
+            "megatron.bridge.models.gemma.modeling_gemma4.model.MLP.__init__", fake_mlp_init
         )
         config = _config(ffn_hidden_size=6)
 
@@ -241,7 +241,7 @@ class TestGemma4DenseLayerSequenceParallel:
             self.layer_number = layer_number
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TransformerLayer.__init__",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TransformerLayer.__init__",
             fake_layer_init,
         )
         config = _config(
@@ -276,7 +276,7 @@ class TestGemma4DenseSelfAttention:
             init_configs.append(config)
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.__init__", fake_init
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.__init__", fake_init
         )
         cfg = _config(
             softmax_scale=None,
@@ -310,7 +310,7 @@ class TestGemma4DenseSelfAttention:
             self.layer_number = layer_number
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.__init__", fake_init
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.__init__", fake_init
         )
         cfg = _config(
             softmax_scale=0.5,
@@ -367,7 +367,7 @@ class TestGemma4DenseSelfAttention:
             return {"plain": object()}
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.sharded_state_dict",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.sharded_state_dict",
             fake_sharded_state_dict,
         )
         attn = self._make_attention_for_methods()
@@ -405,7 +405,7 @@ class TestGemma4DenseSelfAttention:
             return {"tensor": tensor, "nested": {"object": obj, "untouched": untouched}}
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.sharded_state_dict",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.sharded_state_dict",
             fake_sharded_state_dict,
         )
         attn = self._make_attention_for_methods()
@@ -431,7 +431,7 @@ class TestGemma4DenseSelfAttention:
             return mixed, [4, 2, 2]
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.get_query_key_value_tensors",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.get_query_key_value_tensors",
             fake_get_qkv,
         )
         attn = self._make_attention_for_methods()
@@ -463,11 +463,11 @@ class TestGemma4DenseSelfAttention:
             return mixed, [8, 2, 2]
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.get_query_key_value_tensors",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.get_query_key_value_tensors",
             fake_get_qkv,
         )
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.get_pg_rank", lambda tp: 1
+            "megatron.bridge.models.gemma.modeling_gemma4.model.get_pg_rank", lambda tp: 1
         )
         attn = self._make_attention_for_methods()
         attn.config.num_query_groups = 1
@@ -507,7 +507,7 @@ class TestGemma4DenseSelfAttention:
             return mixed, splits
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.get_query_key_value_tensors",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.get_query_key_value_tensors",
             get_qkv,
         )
         attn = self._make_attention_for_methods()
@@ -535,7 +535,7 @@ class TestGemma4DenseSelfAttention:
             return query, fallback_key, fallback_value
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.get_query_key_value_tensors",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.get_query_key_value_tensors",
             fake_get_qkv,
         )
         attn = self._make_attention_for_methods()
@@ -569,7 +569,7 @@ class TestGemma4DenseSelfAttention:
             return query, own_key, torch.ones_like(query)
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.get_query_key_value_tensors",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.get_query_key_value_tensors",
             fake_get_qkv,
         )
         attn = self._make_attention_for_methods()
@@ -605,7 +605,7 @@ class TestGemma4DenseSelfAttention:
             return query, fallback_key, fallback_value
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.get_query_key_value_tensors",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.get_query_key_value_tensors",
             fake_get_qkv,
         )
         attn = self._make_attention_for_methods()
@@ -632,7 +632,7 @@ class TestGemma4DenseSelfAttention:
             return result
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.get_query_key_value_tensors",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.get_query_key_value_tensors",
             fake_get_qkv,
         )
         attn = self._make_attention_for_methods()
@@ -682,7 +682,7 @@ class TestGemma4DenseSelfAttention:
             return query, key, value, gate
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.get_query_key_value_tensors",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.get_query_key_value_tensors",
             fake_get_qkv,
         )
         attn = self._make_attention_for_methods()
@@ -708,7 +708,7 @@ class TestGemma4DenseSelfAttention:
             return hidden_states, None
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.forward", fake_forward
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.forward", fake_forward
         )
         attn = self._make_attention_for_methods()
         hidden_states = torch.zeros(2, 1, 4)
@@ -741,7 +741,8 @@ class TestGemma4DotProductAttention:
             self.scale_mask_softmax = SimpleNamespace(attn_mask_type=kwargs["attn_mask_type"])
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.DotProductAttention.__init__", fake_init
+            "megatron.bridge.models.gemma.modeling_gemma4.model.DotProductAttention.__init__",
+            fake_init,
         )
         return calls
 
@@ -754,7 +755,8 @@ class TestGemma4DotProductAttention:
             return value
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.DotProductAttention.forward", fake_forward
+            "megatron.bridge.models.gemma.modeling_gemma4.model.DotProductAttention.forward",
+            fake_forward,
         )
         return calls
 
@@ -945,7 +947,7 @@ class TestGemma4DotProductAttention:
         captured = {}
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(
-                "megatron.bridge.models.gemma.modeling_gemma4.DotProductAttention.forward",
+                "megatron.bridge.models.gemma.modeling_gemma4.model.DotProductAttention.forward",
                 lambda self, q, k, v, mask, *args, **kwargs: captured.setdefault("mask", mask),
             )
             attention.forward(
@@ -1010,7 +1012,7 @@ class TestGemma4DotProductAttention:
             captured = {}
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(
-                    "megatron.bridge.models.gemma.modeling_gemma4.DotProductAttention.forward",
+                    "megatron.bridge.models.gemma.modeling_gemma4.model.DotProductAttention.forward",
                     lambda self, q, k, v, mask, *args, **kwargs: captured.setdefault("mask", mask),
                 )
                 attention.forward(qkv, qkv, qkv, image_block_mask)
@@ -1081,7 +1083,7 @@ class TestGemma4SelfAttention:
             }
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.sharded_state_dict",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.sharded_state_dict",
             fake_sharded_state_dict,
         )
         attn = self._make_attention(layer_number=4)
@@ -1127,7 +1129,7 @@ class TestGemma4SelfAttention:
             return {tensor_key: tensor, object_key: obj}
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.sharded_state_dict",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.sharded_state_dict",
             fake_sharded_state_dict,
         )
         attn = self._make_attention(layer_number=3)
@@ -1153,7 +1155,7 @@ class TestGemma4SelfAttention:
             return expected
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.get_query_key_value_tensors",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.get_query_key_value_tensors",
             fake_get_qkv,
         )
         attn = self._make_attention(layer_number=1)
@@ -1178,7 +1180,7 @@ class TestGemma4SelfAttention:
             return mixed_qkv, [2, 2, 2]
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.get_query_key_value_tensors",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.get_query_key_value_tensors",
             fake_get_qkv,
         )
         attn = self._make_attention(layer_number=2)
@@ -1217,7 +1219,7 @@ class TestGemma4SelfAttention:
             return "out", "bias"
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.forward", fake_forward
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.forward", fake_forward
         )
         attn = self._make_attention(layer_number=1)
         hidden_states = torch.zeros(2, 1, 4)
@@ -1247,7 +1249,7 @@ class TestGemma4SelfAttention:
             return "out", "bias"
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.SelfAttention.forward", fake_forward
+            "megatron.bridge.models.gemma.modeling_gemma4.model.SelfAttention.forward", fake_forward
         )
         attn = self._make_attention(layer_number=2)
         global_mask = object()
@@ -1274,7 +1276,8 @@ class TestGemma4TEDotProductAttention:
             calls.update(kwargs)
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TEDotProductAttention.__init__", fake_init
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TEDotProductAttention.__init__",
+            fake_init,
         )
         config = SimpleNamespace(
             interleaved_attn_pattern=(1, 1),
@@ -1300,7 +1303,7 @@ class TestGemma4TEDotProductAttention:
             return value
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TEDotProductAttention.forward",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TEDotProductAttention.forward",
             fake_forward,
         )
         attention = object.__new__(Gemma4TEDotProductAttention)
@@ -1333,7 +1336,7 @@ class TestGemma4TEDotProductAttention:
             return value
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TEDotProductAttention.forward",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TEDotProductAttention.forward",
             fake_forward,
         )
         attention = object.__new__(Gemma4TEDotProductAttention)
@@ -1370,7 +1373,7 @@ class TestGemma4TEDotProductAttention:
             return value
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TEDotProductAttention.forward",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TEDotProductAttention.forward",
             fake_forward,
         )
         attention = object.__new__(Gemma4TEDotProductAttention)
@@ -1409,7 +1412,8 @@ class TestGemma4TEDotProductAttention:
             calls.append(kwargs)
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TEDotProductAttention.__init__", fake_init
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TEDotProductAttention.__init__",
+            fake_init,
         )
         cfg = SimpleNamespace(interleaved_attn_pattern=(1, 1), window_size=512)
 
@@ -1430,7 +1434,8 @@ class TestGemma4TEDotProductAttention:
             calls.append(kwargs)
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TEDotProductAttention.__init__", fake_init
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TEDotProductAttention.__init__",
+            fake_init,
         )
         cfg = SimpleNamespace(
             interleaved_attn_pattern=(1, 1),
@@ -1628,7 +1633,7 @@ class TestGemma4RotaryEmbeddings:
             return "global"
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.RotaryEmbedding.forward",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.RotaryEmbedding.forward",
             fake_base_forward,
         )
         rotary = object.__new__(Gemma4RotaryEmbedding)
@@ -1659,7 +1664,7 @@ class TestGemma4RotaryEmbeddings:
             return "global"
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.RotaryEmbedding.forward",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.RotaryEmbedding.forward",
             fake_base_forward,
         )
         rotary = object.__new__(Gemma4RotaryEmbedding)
@@ -2338,7 +2343,7 @@ class TestGemma4PLEHelpers:
             raising=False,
         )
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4._gemma4_checkpointed_forward",
+            "megatron.bridge.models.gemma.modeling_gemma4.model._gemma4_checkpointed_forward",
             fake_gemma4_checkpointed_forward,
         )
         decoder = FakeDecoder()
@@ -2375,7 +2380,7 @@ class TestGemma4PLEHelpers:
             return "gemma4"
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4._gemma4_checkpointed_forward",
+            "megatron.bridge.models.gemma.modeling_gemma4.model._gemma4_checkpointed_forward",
             fake_gemma4_checkpointed_forward,
         )
         decoder = FakeDecoder()
@@ -2427,7 +2432,8 @@ class TestGemma4PLEHelpers:
             return function(*args)
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TransformerLayer", FakeTransformerLayer
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TransformerLayer",
+            FakeTransformerLayer,
         )
         monkeypatch.setattr(tensor_parallel, "checkpoint", fake_checkpoint)
         block = SimpleNamespace(
@@ -2497,7 +2503,8 @@ class TestGemma4PLEHelpers:
             return function(*args)
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TransformerLayer", FakeTransformerLayer
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TransformerLayer",
+            FakeTransformerLayer,
         )
         monkeypatch.setattr(tensor_parallel, "checkpoint", fake_checkpoint)
         block = SimpleNamespace(
@@ -2548,7 +2555,8 @@ class TestGemma4PLEHelpers:
             return function(*args)
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TransformerLayer", FakeTransformerLayer
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TransformerLayer",
+            FakeTransformerLayer,
         )
         monkeypatch.setattr(tensor_parallel, "checkpoint", fake_checkpoint)
         block = SimpleNamespace(
@@ -2615,7 +2623,8 @@ class TestGemma4PLEHelpers:
             return tensor_parallel.checkpoint(function, distribute_saved_activations, *args)
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TransformerLayer", FakeTransformerLayer
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TransformerLayer",
+            FakeTransformerLayer,
         )
         _use_cpu_checkpoint_rng(monkeypatch)
         monkeypatch.setattr(mcore_te, "HAVE_TE", True)
@@ -2726,7 +2735,8 @@ class TestGemma4PLEHelpers:
             return tensor_parallel.checkpoint(function, distribute_saved_activations, *args)
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TransformerLayer", FakeKVSharingLayer
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TransformerLayer",
+            FakeKVSharingLayer,
         )
         _use_cpu_checkpoint_rng(monkeypatch)
         monkeypatch.setattr(mcore_te, "HAVE_TE", True)
@@ -2834,7 +2844,8 @@ class TestGemma4MoEHelpers:
             self.config = config
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TopKRouter.__init__", fake_router_init
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TopKRouter.__init__",
+            fake_router_init,
         )
         router = Gemma4TopKRouter(
             _config(num_moe_experts=3, params_dtype=torch.bfloat16, sequence_parallel=True)
@@ -2854,7 +2865,7 @@ class TestGemma4MoEHelpers:
             self.config = config
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TransformerLayer.__init__",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TransformerLayer.__init__",
             fake_layer_init,
         )
         layer = Gemma4TransformerLayer(
@@ -2888,7 +2899,7 @@ class TestGemma4MoEHelpers:
             return block_spec
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.get_gpt_decoder_block_spec",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.get_gpt_decoder_block_spec",
             fake_get_gpt_decoder_block_spec,
         )
 
@@ -2915,7 +2926,7 @@ class TestGemma4MoEHelpers:
             ),
         )
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.get_gpt_decoder_block_spec",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.get_gpt_decoder_block_spec",
             lambda *args, **kwargs: SimpleNamespace(layer_specs=[layer_spec]),
         )
 
@@ -2936,7 +2947,7 @@ class TestGemma4MoEHelpers:
             ),
         )
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.get_gpt_decoder_block_spec",
+            "megatron.bridge.models.gemma.modeling_gemma4.model.get_gpt_decoder_block_spec",
             lambda *args, **kwargs: SimpleNamespace(layer_specs=[layer_spec]),
         )
 
@@ -2980,7 +2991,7 @@ class TestGemma4MoEHelpers:
             return routing_probs, routing_map
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TopKRouter.routing", fake_routing
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TopKRouter.routing", fake_routing
         )
         router = object.__new__(Gemma4TopKRouter)
         router.per_expert_scale = torch.tensor([1.0, 2.0, 3.0])
@@ -3002,7 +3013,7 @@ class TestGemma4MoEHelpers:
             return hidden_states
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TopKRouter.gating", fake_gating
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TopKRouter.gating", fake_gating
         )
         router = object.__new__(Gemma4TopKRouter)
         torch.nn.Module.__init__(router)
@@ -3120,7 +3131,7 @@ class TestGemma4MoEHelpers:
             return routing_probs, None
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.TopKRouter.routing", fake_routing
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TopKRouter.routing", fake_routing
         )
         router = object.__new__(Gemma4TopKRouter)
         router.per_expert_scale = torch.ones(3)
@@ -3172,7 +3183,7 @@ class TestGemma4MoEHelpers:
             return function(*args)
 
         monkeypatch.setattr(
-            "megatron.bridge.models.gemma.modeling_gemma4.te_checkpoint", fake_te_checkpoint
+            "megatron.bridge.models.gemma.modeling_gemma4.model.te_checkpoint", fake_te_checkpoint
         )
         monkeypatch.setattr(tensor_parallel, "checkpoint", fake_tensor_parallel_checkpoint)
 

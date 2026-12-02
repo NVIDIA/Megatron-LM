@@ -24,7 +24,7 @@ Both builders construct the same modules, in the same order, as the legacy
 from typing import Any
 
 from megatron.bridge.models.gemma.gemma4_config import Gemma4DenseModelConfig, Gemma4ModelConfig
-from megatron.bridge.models.gemma.modeling_gemma4 import (
+from megatron.bridge.models.gemma.modeling_gemma4.model import (
     HAVE_TE,
     Gemma4DenseRotaryEmbedding,
     Gemma4OutputLayer,
