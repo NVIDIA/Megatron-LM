@@ -31,6 +31,7 @@ from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConn
 from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
     group_layers_into_shortcut_blocks,
+    shortcut_layer_paths,
 )
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -227,15 +228,20 @@ class HybridStack(MegatronModule):
                 tp_group=self.tp_group,
                 tp_cp_group=self.tp_cp_group,
             )
-        # Build layers from the pre-selected segment
+        # Build each layer with the model's recipe under its final path (shortcut MoE regroups
+        # layers, mHC adds inner_layer) so construction and finish_init() resolve the same rule.
+        layer_paths = (
+            shortcut_layer_paths(self.layer_config_list)
+            if self.config.moe_shortcut_connection
+            else [str(i) for i in range(len(self.layer_config_list))]
+        )
         self.layers = nn.ModuleList()
         for i, layer_config in enumerate(self.layer_config_list):
+            layer_config.quant_recipe = self.config.quant_recipe
             layer_number = i + 1 + pp_layer_offset
             layer_name = None
             if name is not None:
-                # mHC registers the layer under HyperConnectionHybridLayer.inner_layer. Build it
-                # under that path so construction and finish_init() resolve the same recipe rule.
-                layer_name = name + f".layers.{i}"
+                layer_name = f"{name}.layers.{layer_paths[i]}"
                 if self.config.enable_mhc_connections:
                     layer_name += ".inner_layer"
             if layer_config.fp8:

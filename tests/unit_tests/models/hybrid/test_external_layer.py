@@ -15,10 +15,12 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import (
     PipelineSplit,
     clone_hybrid_layer_config_list,
     parse_hybrid_layer_config_list,
+    validate_segment_layers,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
+from megatron.core.models.hybrid.shortcut_block import plan_shortcut_blocks, shortcut_layer_paths
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.quant_config import GlobMatcher, RecipeConfig
@@ -154,14 +156,16 @@ def test_external_layer_cpu_stack_forward_backward_and_context(shortcut):
     assert source.gain_init == 1.25
 
 
+@pytest.mark.parametrize("layer_recipe", ["copied", "unset"])
 @pytest.mark.parametrize("with_mhc", [False, True])
 @pytest.mark.parametrize("target", ["registered", "unwrapped"])
-def test_layer_construction_name_matches_registered_path(with_mhc, target):
+def test_layer_construction_name_matches_registered_path(with_mhc, target, layer_recipe):
     """Per-module recipes resolve once at construction (storage) and again in finish_init().
 
-    HybridModel.finish_init() looks modules up by their registered path. mHC registers each layer
-    under ``inner_layer``, so the stack must build the layer under that same path; otherwise a rule
-    naming one path matches only one of the two lookups.
+    HybridModel.finish_init() looks modules up by their registered path in the model's recipe. mHC
+    registers each layer under ``inner_layer``, so the stack must build the layer under that same
+    path, and with the model's recipe even when the layer config carries none; otherwise a rule
+    matches only one of the two lookups.
     """
 
     class RecipeProbe(torch.nn.Module):
@@ -196,6 +200,8 @@ def test_layer_construction_name_matches_registered_path(with_mhc, target):
         quant_recipe=recipe,
     )
     source = ProbeConfig.from_config(root)
+    if layer_recipe == "unset":
+        source.quant_recipe = None
     stack = HybridStack(
         config=root,
         submodules=HybridStackSubmodules(),
@@ -216,6 +222,24 @@ def test_layer_construction_name_matches_registered_path(with_mhc, target):
         matched = index == 1 and (target == "registered" or not with_mhc)
         assert (probe.at_construction is not None) == matched
         assert (probe.at_finish_init is not None) == matched
+
+
+@pytest.mark.parametrize(
+    "pattern,expected",
+    [
+        # A layer after a shortcut pair moves down one index: physical 2 registers as layers.1.
+        ("ME*", ["0.compute_layer", "0.moe_layer", "1"]),
+        ("ME*E-", ["0.compute_layer", "0.moe_layer", "1.compute_layer", "1.moe_layer", "2"]),
+        ("*-M", ["0", "1", "2"]),
+    ],
+)
+def test_shortcut_layer_paths_follow_grouping(pattern, expected):
+    """The stack builds each layer under the path shortcut grouping registers it at."""
+    root = _root_config(num_layers=len(pattern), num_moe_experts=2)
+    layer_configs = validate_segment_layers(pattern, root)
+    assert shortcut_layer_paths(layer_configs) == expected
+    blocks = plan_shortcut_blocks(layer_configs)
+    assert [index for block in blocks for index in block] == list(range(len(pattern)))
 
 
 def test_external_forward_receives_packing():

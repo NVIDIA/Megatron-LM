@@ -282,23 +282,20 @@ def test_matrix_optimizer_step_and_resume(backend, optimizer_name, tmp_path_dist
         Utils.destroy_model_parallel()
 
 
-def _mxfp8_train_bf16_eval_recipe(fp8_param):
-    """DSv4's per-module recipe: MXFP8 in training, BF16 in evaluation, for every TE linear."""
-    training_recipe = {"fp8_quantization_recipe": "mxfp8"}
-    if fp8_param:
-        training_recipe["fp8_param"] = True
+def _per_module_recipe(training_recipe, evaluation_recipe=None):
+    """A per-module recipe applied to every TE linear."""
+    config = {
+        "transformer_engine_config_type": "TEQuantizationParams",
+        "training_recipe": training_recipe,
+    }
+    if evaluation_recipe is not None:
+        config["evaluation_recipe"] = evaluation_recipe
     return RecipeConfig.from_config_dict(
         {
-            "configs": {
-                "mxfp8_evaluate_bf16": {
-                    "transformer_engine_config_type": "TEQuantizationParams",
-                    "training_recipe": training_recipe,
-                    "evaluation_recipe": {},
-                }
-            },
+            "configs": {"per_module": config},
             "matchers": {
                 "all_te_linears": {
-                    "config": "mxfp8_evaluate_bf16",
+                    "config": "per_module",
                     "type": "glob",
                     "pattern": "*",
                     "enabled": True,
@@ -308,18 +305,19 @@ def _mxfp8_train_bf16_eval_recipe(fp8_param):
     )
 
 
-@pytest.mark.launch_on_gb200
-@pytest.mark.parametrize("recipe_storage", [None, "bf16", "mxfp8"])
-def test_per_module_quant_recipe(recipe_storage):
-    """Built and run inside an MXFP8 layer's model-init and autocast contexts (fp8_param on),
-    the projection follows a per-module recipe like TELinear: the recipe's storage choice at
-    allocation, MXFP8 compute in training and BF16 in evaluation. Without a recipe it inherits
-    both contexts."""
+def _mxfp8_train_bf16_eval_recipe(fp8_param):
+    """DSv4's per-module recipe: MXFP8 in training, BF16 in evaluation, for every TE linear."""
+    training_recipe = {"fp8_quantization_recipe": "mxfp8"}
+    if fp8_param:
+        training_recipe["fp8_param"] = True
+    return _per_module_recipe(training_recipe, evaluation_recipe={})
+
+
+def _projection_in_mxfp8_layer(quant_recipe):
+    """Build the projection inside an MXFP8 layer's model-init context (fp8_param on)."""
     if TEBatchedLinear is None:
         pytest.skip("Transformer Engine BatchedLinear is unavailable")
     import transformer_engine.pytorch as te
-
-    from megatron.core.extensions import te_batched_linear as adapter
 
     available, reason = te.is_mxfp8_available(return_reason=True)
     if not available:
@@ -333,11 +331,7 @@ def test_per_module_quant_recipe(recipe_storage):
         fp8="e4m3",
         fp8_recipe="mxfp8",
         fp8_param=True,
-        quant_recipe=(
-            None
-            if recipe_storage is None
-            else _mxfp8_train_bf16_eval_recipe(fp8_param=recipe_storage == "mxfp8")
-        ),
+        quant_recipe=quant_recipe,
     )
     with get_fp8_context(config, 0, is_init=True):
         projection = TEBatchedLinear(
@@ -352,9 +346,6 @@ def test_per_module_quant_recipe(recipe_storage):
             config=config,
             name="decoder.layers.0.self_attention.linear_o_group_proj",
         )
-    assert isinstance(projection.weight, adapter.MXFP8TensorStorage) == (recipe_storage != "bf16")
-    assert projection.weight.shape == (128, 64)
-
     torch.manual_seed(7971)
     inputs = torch.randn(32, 2, 64, device="cuda", dtype=torch.bfloat16)
 
@@ -363,7 +354,43 @@ def test_per_module_quant_recipe(recipe_storage):
         with torch.no_grad(), get_fp8_context(config, 0) if in_layer_context else nullcontext():
             return projection(inputs)
 
+    return projection, run
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("recipe_storage", [None, "bf16", "mxfp8"])
+def test_per_module_quant_recipe(recipe_storage):
+    """Built and run inside an MXFP8 layer's model-init and autocast contexts (fp8_param on),
+    the projection follows a per-module recipe like TELinear: the recipe's storage choice at
+    allocation, MXFP8 compute in training and BF16 in evaluation. Without a recipe it inherits
+    both contexts."""
+    from megatron.core.extensions import te_batched_linear as adapter
+
+    projection, run = _projection_in_mxfp8_layer(
+        None
+        if recipe_storage is None
+        else _mxfp8_train_bf16_eval_recipe(fp8_param=recipe_storage == "mxfp8")
+    )
+    assert isinstance(projection.weight, adapter.MXFP8TensorStorage) == (recipe_storage != "bf16")
+    assert projection.weight.shape == (128, 64)
+
     # Training always computes in MXFP8 inside the layer's autocast.
     assert not torch.equal(run(True, True), run(True, False))
     # Evaluation inside the same autocast is BF16 exactly when a recipe asks for it.
     assert torch.equal(run(False, True), run(False, False)) == (recipe_storage is not None)
+
+
+@pytest.mark.launch_on_gb200
+def test_per_module_bf16_training_recipe_in_mxfp8_layer():
+    """A BF16 training recipe keeps the projection in BF16 inside an MXFP8 layer: BF16 storage
+    and a training output equal to the BF16 reference. Dropping the recipe shows the layer's
+    autocast would otherwise change that output."""
+    from megatron.core.extensions import te_batched_linear as adapter
+
+    projection, run = _projection_in_mxfp8_layer(_per_module_recipe(training_recipe={}))
+    assert not isinstance(projection.weight, adapter.MXFP8TensorStorage)
+
+    bf16_reference = run(True, False)
+    assert torch.equal(run(True, True), bf16_reference)
+    projection.finish_init(None)
+    assert not torch.equal(run(True, True), bf16_reference)

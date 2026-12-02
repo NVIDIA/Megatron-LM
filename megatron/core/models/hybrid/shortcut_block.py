@@ -91,15 +91,10 @@ def group_layers_into_shortcut_blocks(
         )
 
     grouped_layers = torch.nn.ModuleList()
-    physical_index = 0
-    while physical_index < len(layers):
-        next_is_moe = (
-            physical_index + 1 < len(layers)
-            and type(layer_config_list[physical_index + 1]) is MoELayerConfig
-        )
-        if not next_is_moe:
+    for block in plan_shortcut_blocks(layer_config_list):
+        physical_index = block[0]
+        if len(block) == 1:
             grouped_layers.append(layers[physical_index])
-            physical_index += 1
             continue
 
         compute_layer = layers[physical_index]
@@ -127,9 +122,38 @@ def group_layers_into_shortcut_blocks(
                 moe_local_idx=physical_index + 1,
             )
         )
-        physical_index += 2
 
     return grouped_layers
+
+
+def plan_shortcut_blocks(layer_config_list: Sequence[TransformerConfig]) -> list[tuple[int, ...]]:
+    """Return the physical indices of each registered layer: a layer followed by an MoE forms a
+    shortcut pair ``(i, i + 1)``; every other layer stays alone as ``(i,)``."""
+    blocks = []
+    physical_index = 0
+    while physical_index < len(layer_config_list):
+        if (
+            physical_index + 1 < len(layer_config_list)
+            and type(layer_config_list[physical_index + 1]) is MoELayerConfig
+        ):
+            blocks.append((physical_index, physical_index + 1))
+            physical_index += 2
+        else:
+            blocks.append((physical_index,))
+            physical_index += 1
+    return blocks
+
+
+def shortcut_layer_paths(layer_config_list: Sequence[TransformerConfig]) -> list[str]:
+    """Return each physical layer's module path under the grouped ``layers`` list."""
+    paths = [""] * len(layer_config_list)
+    for logical_index, block in enumerate(plan_shortcut_blocks(layer_config_list)):
+        if len(block) == 1:
+            paths[block[0]] = str(logical_index)
+        else:
+            paths[block[0]] = f"{logical_index}.compute_layer"
+            paths[block[1]] = f"{logical_index}.moe_layer"
+    return paths
 
 
 class ShortcutMoEBlock(MegatronModule):
