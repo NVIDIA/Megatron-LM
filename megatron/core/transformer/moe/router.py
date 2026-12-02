@@ -1222,6 +1222,10 @@ class TopKRouter(Router):
                 # TE returns compact IDs but full-width probabilities; normalize the pair.
                 probs = probs.gather(1, routing_map)
 
+        # Count the expert-bias tokens before token dropping. The bias balances the router's
+        # selection; with pad-to-capacity every expert would count exactly its capacity.
+        self._apply_expert_bias(routing_map, padding_mask=padding_mask)
+
         # Apply token dropping to probs and routing_map.
         if self.config.moe_expert_capacity_factor is not None:
             probs, routing_map = apply_router_token_dropping(
@@ -1313,9 +1317,6 @@ class TopKRouter(Router):
                     routing_map_for_aux_loss,
                     with_padding_mask=padding_mask is not None,
                 )
-
-        # Optionally apply expert bias
-        self._apply_expert_bias(routing_map, padding_mask=padding_mask)
 
         return probs, routing_map
 
