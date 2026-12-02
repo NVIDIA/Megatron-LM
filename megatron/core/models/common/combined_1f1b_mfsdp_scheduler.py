@@ -6,6 +6,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     get_containing_parameter_group,
 )
+from megatron.core.transformer.moe.experts import TEGroupedMLP
 
 
 def _make_unshard_forward_hook(owner: FsdpModule, weight_module: nn.Module | None = None):
@@ -69,7 +70,15 @@ def register_combined_1f1b_hooks(module: FsdpModule) -> None:
                 tied_outputs[output_layer] = embedding.word_embeddings
         if isinstance(submodule, FsdpModule):
             owner = submodule  # BEFORE registering: an FSDP unit owns itself
-        if len(list(submodule.parameters(recurse=False))) > 0:
+        is_expert_unit = isinstance(submodule, TEGroupedMLP) and isinstance(submodule, FsdpModule)
+        has_nested_fsdp_unit = False
+        if is_expert_unit:
+            for descendant in submodule.modules():
+                if descendant is not submodule and isinstance(descendant, FsdpModule):
+                    has_nested_fsdp_unit = True
+                    break
+        intact_expert = is_expert_unit and not has_nested_fsdp_unit
+        if intact_expert or len(list(submodule.parameters(recurse=False))) > 0:
             submodule.register_forward_pre_hook(
                 _make_unshard_forward_hook(owner), prepend=True, with_kwargs=True
             )
@@ -85,6 +94,9 @@ def register_combined_1f1b_hooks(module: FsdpModule) -> None:
                     with_kwargs=True,
                 )
                 submodule.register_full_backward_pre_hook(_make_unshard_backward_hook(weight_owner))
+        # The schedule calls this expert intact; its fused FC1/FC2 bypass child hooks.
+        if intact_expert:
+            return
         for child in submodule.children():
             register_hooks(child, owner)
 
