@@ -133,11 +133,28 @@ def get_forward_backward_func(
         step.
 
     is_first_fwd_bwd_per_step (bool, optional, default = True): Whether this is the first
-        forward/backward call of the optimizer step. If false, no microbatch of this call is
-        treated as the first one. On a first microbatch, quantized Transformer Engine modules
-        refresh their weight caches and write the weight gradient over ``main_grad`` instead of
-        adding to it. Set this to false for every call after the first when gradients are
-        accumulated over several calls before one optimizer step.
+        forward/backward call since the last optimizer step. If false, no microbatch of this call
+        is treated as the first one. Set this to false for every call after the first when
+        gradients are accumulated over several calls before one optimizer step, and leave it true
+        for the first call after each optimizer step.
+
+        On a first microbatch, a Transformer Engine module that is passed the flag rebuilds the
+        weights it caches (for example their quantized copies) and, with
+        ``gradient_accumulation_fusion``, writes the weight gradient over ``main_grad`` instead
+        of adding to it. This holds for every such module, quantized or not. Megatron passes the
+        flag when the config keeps it up to date (FP8, FP4, Kitchen or a quantization recipe, see
+        ``is_first_microbatch_tracked``) and ``disable_parameter_transpose_cache`` is off. Other
+        configs do not pass it: their modules always accumulate and cache nothing, and this
+        argument has no effect on them.
+
+        Passing false for the first call after an optimizer step is a mistake the schedule cannot
+        detect: the modules keep the weights they cached before the update, so the forward pass
+        silently runs on stale weights.
+
+        False takes precedence over ``first_val_step``: a forward-only call with
+        ``first_val_step=True`` and this argument false has no first microbatch. A weight with
+        ``overwrite_main_grad`` set overwrites ``main_grad`` on every backward pass, whatever
+        this argument is.
 
     adjust_tensor_shapes_fn (Callable, optional): A function that adjusts the receive and send
         tensor shapes. Only applicable in forward_backward_pipelining_without_interleaving for now.
@@ -689,7 +706,12 @@ def backward_step_multimodule(
 
 
 def check_first_val_step(first_val_step, forward_only, cond, is_first_fwd_bwd_per_step=True):
-    """Check if it is the first validation step."""
+    """Whether a microbatch counts as the first one since the weights last changed.
+
+    ``cond`` says whether it is the first microbatch of its call. A false
+    ``is_first_fwd_bwd_per_step`` overrides everything else, ``first_val_step=True`` included;
+    otherwise ``first_val_step`` decides for forward-only calls.
+    """
     if not is_first_fwd_bwd_per_step:
         return False
     if (first_val_step is not None) and forward_only:
