@@ -109,6 +109,11 @@ if BatchedLinear is not None:
             # no-grad forward that view loses requires_grad, but TE still needs
             # this flag to decide whether to save inputs and compute weight grads.
             weight.requires_grad_(self.weight.requires_grad)
+            # The view is not a Parameter, so fine-grained activation offloading would take it
+            # for an activation, copy it to the host and hand backward a plain tensor in place of
+            # a quantized weight (BatchedLinear then falls back to a high-precision GEMM that
+            # misreads the MXFP8 2D gradient layout). Keep it resident like the weight it views.
+            weight._TE_do_not_offload = True
             # TE reads these fields from its operation weight, including FSDP's
             # lazy main-grad accessor. Refresh them for every backward, after zeroing
             # or buffer relocation; do not cache a view of an old main-grad buffer.

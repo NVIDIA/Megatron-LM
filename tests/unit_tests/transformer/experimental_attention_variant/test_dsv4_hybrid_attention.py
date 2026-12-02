@@ -833,7 +833,10 @@ class TestDSv4HybridAttentionForwardBackward:
 
         The grouped output projection saves its original input, the core-attention output,
         for the weight gradient. Offloading must move that saved input to the host and free
-        it on the device, and must not change outputs or gradients.
+        it on the device, and must not change the output. The attention backward is not
+        deterministic (two reference runs differ by up to a few 1e-2 in parameter gradients),
+        so gradients are compared within four times that run-to-run variation, measured by
+        running the reference twice.
         """
         from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
             PipelineOffloadManager,
@@ -869,13 +872,14 @@ class TestDSv4HybridAttentionForwardBackward:
         hidden = torch.randn(seq_len, batch_size, self.config.hidden_size, dtype=torch.bfloat16)
         results = []
         try:
-            for current in (ref_attn, attn):
+            for current in (ref_attn, ref_attn, attn):
                 PipelineOffloadManager.reset_instance()
                 if current is attn:
                     PipelineOffloadManager.get_instance().init_model_chunk_offload_handler(
                         pp_rank=0, vp_size=1, vp_stage=0, min_offloaded_tensor_size=0
                     )
                 current.train()
+                current.zero_grad(set_to_none=True)
                 inputs = hidden.cuda().requires_grad_(True)
                 output, _ = current(hidden_states=inputs, attention_mask=None)
                 if current is attn:
@@ -884,16 +888,34 @@ class TestDSv4HybridAttentionForwardBackward:
                     assert grouped_projection_inputs[0].untyped_storage().nbytes() == 0
                 output.float().sum().backward()
                 results.append(
-                    (output.detach(), inputs.grad, [p.grad for p in current.parameters()])
+                    (
+                        output.detach(),
+                        inputs.grad,
+                        [None if p.grad is None else p.grad.clone() for p in current.parameters()],
+                    )
                 )
         finally:
             PipelineOffloadManager.reset_instance()
 
-        (ref_output, ref_input_grad, ref_grads), (output, input_grad, grads) = results
+        def variation(a, b):
+            return 0.0 if a is None else 4 * (a.float() - b.float()).abs().max().item()
+
+        (ref_output, ref_input_grad, ref_grads), (_, again_input_grad, again_grads), (
+            output,
+            input_grad,
+            grads,
+        ) = results
         torch.testing.assert_close(output, ref_output, rtol=0, atol=0)
-        torch.testing.assert_close(input_grad, ref_input_grad, rtol=0, atol=0)
-        for grad, ref_grad in zip(grads, ref_grads, strict=True):
-            torch.testing.assert_close(grad, ref_grad, rtol=0, atol=0)
+        torch.testing.assert_close(
+            input_grad, ref_input_grad, rtol=0, atol=variation(again_input_grad, ref_input_grad)
+        )
+        for grad, ref_grad, again_grad in zip(grads, ref_grads, again_grads, strict=True):
+            if ref_grad is None:
+                assert grad is None
+                continue
+            torch.testing.assert_close(
+                grad, ref_grad, rtol=0, atol=variation(again_grad, ref_grad)
+            )
 
 
 # ===========================================================================
@@ -1075,6 +1097,19 @@ class TestDSv4HybridGroupedOutput:
         assert checkpoint_shard.global_shape == (2, *checkpoint_shape)
         assert checkpoint_shard.global_offset == (1, 0, 0)
         assert checkpoint_shard.prepend_axis_num == 1
+
+    def test_o_group_proj_weight_view_stays_resident_under_offloading(self):
+        """Activation offloading must not take the batched operation's weight view."""
+        te_batched_linear = _get_te_batched_linear()
+        if te_batched_linear is None:
+            pytest.skip("Transformer Engine BatchedLinear is not available")
+        config = _make_config(output_projection_groups=8, output_projection_lora_rank=64)
+        attn = _build_attention(
+            config, layer_number=1, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
+        ).cuda()
+        operation = attn.linear_o_group_proj._grouped_operation()
+        assert operation.weight is not attn.linear_o_group_proj.weight
+        assert operation.weight._TE_do_not_offload
 
     @pytest.mark.parametrize(
         ("use_mxfp8", "quantized_weight"),
