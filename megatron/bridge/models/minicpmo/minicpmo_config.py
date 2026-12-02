@@ -43,4 +43,4 @@ class MiniCPMOModelConfig(BridgeGPTModelConfig):
     """Freeze the resampler that projects vision features to the language model (``resampler``)."""
 
     freeze_audio_projection: bool = True
-    """Freeze the projection of audio features to the language model (``audio_projection_layer``)."""
+    """Freeze the audio features' projection to the language model (``audio_projection_layer``)."""

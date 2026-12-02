@@ -14,7 +14,7 @@ MODULES = ("vpm", "resampler", "apm", "audio_projection_layer")
 
 
 class _CheckpointClass:
-    """Stand-in for the checkpoint's MiniCPMO class: one image per sample through vpm, then resampler."""
+    """Stand-in for the checkpoint's MiniCPMO class: each image runs through vpm, then resampler."""
 
     @staticmethod
     def subsequent_chunk_mask(*args, **kwargs):
@@ -122,7 +122,7 @@ def test_forwards_without_training_gradients_are_unchanged(mode):
     not torch.cuda.is_available(), reason="Wraps the perception in Megatron Core's DDP on GPU."
 )
 class TestOverlappedGradReduceWithAnAbsentModality:
-    """Unfrozen encoders keep each bucket's gradient reduction issued when their modality is absent."""
+    """Unfrozen encoders keep each bucket's reduction issued when their modality is absent."""
 
     def setup_method(self, method):
         Utils.initialize_model_parallel(1, 1)

@@ -33,7 +33,7 @@ from megatron.core.models.gpt.gpt_model import GPTModel
 
 
 def _hf_yarn_attention_factor(rope_scaling: dict[str, Any]) -> float:
-    """Return the YaRN attention factor Transformers applies, as in its ``_compute_yarn_parameters``."""
+    """Return the YaRN attention factor Transformers applies (its ``_compute_yarn_parameters``)."""
     factor = rope_scaling["factor"]
     if rope_scaling.get("attention_factor") is not None:
         return float(rope_scaling["attention_factor"])
@@ -75,8 +75,9 @@ class Qwen3Bridge(MegatronModelBridge):
         rope_type = rope_scaling.get("type") or rope_scaling.get("rope_type")
         if rope_type not in self._SUPPORTED_ROPE_TYPES:
             raise ValueError(
-                f"Unsupported RoPE type {rope_type!r}. Megatron Core applies default, linear and yarn "
-                "RoPE to Qwen3 models, so converting this checkpoint would change its rotary frequencies."
+                f"Unsupported RoPE type {rope_type!r}. Megatron Core applies default, linear and "
+                "yarn RoPE to Qwen3 models, so converting this checkpoint would change its rotary "
+                "frequencies."
             )
         if rope_type == "yarn":
             # Megatron Core computes YaRN's attention factor from mscale and mscale_all_dim only.
@@ -88,9 +89,9 @@ class Qwen3Bridge(MegatronModelBridge):
             )
             if not math.isclose(expected, applied, rel_tol=1e-9, abs_tol=0.0):
                 raise ValueError(
-                    f"Unsupported YaRN attention factor {expected!r}. Megatron Core would apply {applied!r}, "
-                    "computed from the factor, mscale and mscale_all_dim, so converting this checkpoint "
-                    "would change its attention scaling."
+                    f"Unsupported YaRN attention factor {expected!r}. Megatron Core would "
+                    f"apply {applied!r}, computed from the factor, mscale and mscale_all_dim, so "
+                    "converting this checkpoint would change its attention scaling."
                 )
 
         config_kwargs = super().hf_config_to_model_config_kwargs(hf_config)
@@ -106,7 +107,8 @@ class Qwen3Bridge(MegatronModelBridge):
             rope_scaling=False,
             rope_scaling_factor=1.0,
         )
-        # The shared mapping already selects "yarn" and its Hugging Face defaults for YaRN-scaled checkpoints.
+        # The shared mapping already selects "yarn" and its Hugging Face defaults for
+        # YaRN-scaled checkpoints.
         config_kwargs.setdefault("position_embedding_type", "rope")
         if rope_type == "linear":
             # Linear RoPE divides the positions by the factor, which Megatron Core applies as
@@ -116,7 +118,7 @@ class Qwen3Bridge(MegatronModelBridge):
 
     @classmethod
     def megatron_to_hf_config(cls, model_config: BridgeGPTModelConfig) -> dict[str, Any]:
-        """Convert a Megatron Qwen3 config to a Hugging Face config dict, including linear RoPE scaling."""
+        """Convert a Megatron Qwen3 config to a Hugging Face config dict, with linear RoPE."""
         hf_config = super().megatron_to_hf_config(model_config)
         if model_config.seq_len_interpolation_factor is not None:
             hf_config["rope_scaling"] = {

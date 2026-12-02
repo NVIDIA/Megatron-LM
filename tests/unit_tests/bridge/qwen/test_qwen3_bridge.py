@@ -696,7 +696,7 @@ class TestQwen3RopeScaling:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
 class TestQwen3MTPParameterNames:
-    """The parameter names of a built model's MTP layer resolve to mappings, or conversion rejects them."""
+    """A built model's MTP parameter names resolve to mappings, or conversion rejects them."""
 
     def setup_method(self, method):
         Utils.initialize_model_parallel(1, 1)

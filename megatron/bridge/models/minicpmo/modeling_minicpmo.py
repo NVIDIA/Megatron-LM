@@ -274,15 +274,16 @@ class MiniCPMOModel(MegatronModule):
                 or tuple(attention_mask.shape[1:]) != (1, sequence, sequence)
             ):
                 raise ValueError(
-                    "Use a Megatron boolean [batch, 1, query, key] attention mask, not an HF padding mask."
+                    "Use a Megatron boolean [batch, 1, query, key] attention mask, not an HF "
+                    "padding mask."
                 )
             causal = torch.ones(
                 (sequence, sequence), dtype=torch.bool, device=attention_mask.device
             ).triu(1)
             if not torch.equal(attention_mask, causal.expand_as(attention_mask)):
                 raise ValueError(
-                    "MiniCPM-o's decoder applies causal attention only, so attention_mask must be None "
-                    "or the causal mask; pad on the right instead of masking padding."
+                    "MiniCPM-o's decoder applies causal attention only, so attention_mask must be "
+                    "None or the causal mask; pad on the right instead of masking padding."
                 )
         embeddings = self.language_model.embedding.word_embeddings(input_ids)
         embeddings = self.perception(media or {}, embeddings)
