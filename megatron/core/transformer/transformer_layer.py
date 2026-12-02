@@ -780,6 +780,15 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
             )
         return self._run_cross_attention(hidden_states, context, context_mask, inference_context)
 
+    def _wrap_attention_input_for_replica_grad_reduce(self, hidden_states: Tensor) -> Tensor:
+        """Let replica gradient reduction overlap this layer's attention backward."""
+        if not self.is_moe_layer:
+            return hidden_states
+        scheduler = getattr(self.mlp, "moe_scheduler", None)
+        if scheduler is None:
+            return hidden_states
+        return scheduler.wrap_layer_input(hidden_states)
+
     def _forward_attention(
         self,
         hidden_states: Tensor,
@@ -833,6 +842,7 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageAt
                 otherwise None.
         """
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        hidden_states = self._wrap_attention_input_for_replica_grad_reduce(hidden_states)
         if padding_mask is not None and self._padding_mask_shape_seen is None:
             # Whole-layer batch-first mask shape, taken before MLP chunking splits the mask, so TE
             # CUDA graph capture reserves (and replay passes) a mask of the layer's input shape.
@@ -2954,6 +2964,7 @@ class HyperConnectionTransformerLayer(TransformerLayer):
     ):
         """Forward attention with hyper connection pre/post processing on self-attention."""
         inference_context = deprecate_inference_params(inference_context, inference_params)
+        hidden_states = self._wrap_attention_input_for_replica_grad_reduce(hidden_states)
 
         nvtx_range_push(suffix="self_attention_hyper_connection")
         hidden_states, self_attn_h_res, self_attn_hc_h_post, residual = (

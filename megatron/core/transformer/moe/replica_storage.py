@@ -37,7 +37,11 @@ class ReplicaConsumerFence:
         """Fence this consumer before allowing the next producer to overwrite."""
         if self.owner is not owner:
             raise RuntimeError("Replica workspace released by a different runtime.")
-        self.done = torch.cuda.Event()
+        # The previous consumer may belong to eager warmup or a different graph.
+        # Keep explicit record/wait nodes instead of a capture-local dependency.
+        # Graph nodes retain the native event handle: keep it alive across releases.
+        if self.done is None:
+            self.done = torch.cuda.Event(external=True)
         self.done.record(torch.cuda.current_stream(device))
         self.owner = None
 
