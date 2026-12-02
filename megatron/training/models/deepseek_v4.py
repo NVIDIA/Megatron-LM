@@ -21,7 +21,11 @@ def normalize_dsv4_hybrid_csa_compress_ratios(
     fixed_ratio_map = Symbols.DSV4_COMPRESS_RATIO_MAP
     ratio_symbols = set(fixed_ratio_map)
     sections = pattern.split(Symbols.MTP_SEPARATOR)
-    layers = "".join(section.replace(Symbols.PIPE, "") for section in sections)
+    # Pipes and EP-overlap group brackets are not layers.
+    non_layer_symbols = str.maketrans(
+        "", "", Symbols.PIPE + Symbols.GROUP_START + Symbols.GROUP_END
+    )
+    layers = "".join(section.translate(non_layer_symbols) for section in sections)
     attention_symbols = [symbol for symbol in layers if symbol in ratio_symbols]
     if not attention_symbols:
         return

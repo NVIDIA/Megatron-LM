@@ -115,7 +115,8 @@ def configure_qwen35_hybrid(config_kwargs: dict[str, Any], text_config: Pretrain
 
 def qwen35_hf_layer_config(pattern: str) -> dict[str, Any]:
     """Recover HF block counts and attention order from a finalized Hybrid pattern."""
-    main_pattern = pattern.split("/")[0].replace("|", "")
+    # Pipes and EP-overlap group brackets are scheduling syntax, not layers.
+    main_pattern = pattern.split("/")[0].translate(str.maketrans("", "", "|[]"))
     return {
         "num_hidden_layers": len(main_pattern) // 2,
         "layer_types": [
