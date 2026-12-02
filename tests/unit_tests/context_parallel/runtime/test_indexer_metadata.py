@@ -8,12 +8,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.transformer.experimental_attention_variant.dsa import (
+from megatron.core.ops.attention.dsa.modules import (
     DSAIndexer,
     DSAIndexerLossLoggingHelper,
     DSAttention,
 )
+from megatron.core.packed_seq_params import PackedSeqParams
 
 pytestmark = pytest.mark.launch_on_gb200
 

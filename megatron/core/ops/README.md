@@ -39,8 +39,8 @@ megatron/core/ops/
 │   ├── gdp/               mixer.py, context_parallel.py, kernels/ (inference fork of FLA)
 │   └── context_parallel/  chunkwise CP protocol and the FLA / cuDNN GDP backends
 ├── attention/
-│   ├── dsa/               modules.py, layout/masking, kernels/, TileLang & cuDNN adapters
-│   ├── csa/               modules.py
+│   ├── dsa/               modules.py (MLA), dsa_gqa.py (GQA), kernels/, TileLang & cuDNN adapters
+│   ├── csa/               modules.py, output_rope.py, kernels/ (SBHD and packed THD)
 │   ├── mla.py             absorbed MLA
 │   └── dsv4.py            DeepSeek-v4 hybrid attention
 ├── collectives/           ordered rank/shard folds and symmetric-memory pulls
@@ -62,9 +62,10 @@ below; until then its module carries the availability checks it had before the m
 | `ssm/gdp` | `mixer.py` and its head-partitioned context-parallel transforms |
 | `ssm/gdp/kernels` | Inference-only fork of FLA's GDP kernels and their chunk descriptors |
 | `ssm/context_parallel` | Chunkwise SSM communication and the FLA and cuDNN GDP backends |
-| `attention/dsa` | `modules.py`, layout/masking, indexer loss, reference and fused adapters |
-| `attention/dsa/kernels` | TileLang/Triton kernel implementations |
-| `attention/csa` | `modules.py` with compressor/indexer/attention modules and reference kernels |
+| `attention/dsa` | `modules.py` (DSA over MLA), `dsa_gqa.py` (DSA over GQA) with its min-memory training and paged inference paths, layout/masking, indexer loss, the backend hooks and the TileLang and cuDNN adapters |
+| `attention/dsa/kernels` | TileLang kernels, and the Triton kernels of the DSA-over-GQA min-memory and inference paths |
+| `attention/csa` | `modules.py` with the compressor, indexer and attention modules; `output_rope.py`, the output rotation and its backward reconstruction |
+| `attention/csa/kernels` | SBHD and packed THD sparse attention, teacher LSE, packed layout, indexer loss and CP helpers |
 | `attention/mla.py` | Absorbed MLA operation and its projection/layout helpers |
 | `attention/dsv4.py` | DeepSeek-v4 hybrid attention operation |
 | `loss` | `backends.py` (`select_cross_entropy` and the `CrossEntropyTarget` contract), eager and `jit_fuser` vocab-parallel cross entropy |

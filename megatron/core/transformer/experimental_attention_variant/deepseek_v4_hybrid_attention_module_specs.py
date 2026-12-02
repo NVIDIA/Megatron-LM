@@ -5,8 +5,7 @@ from typing import Protocol, cast
 
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.models.backends import BackendSpecProvider
-from megatron.core.transformer.enums import AttnMaskType
-from megatron.core.transformer.experimental_attention_variant.csa import (
+from megatron.core.ops.attention.csa.modules import (
     CompressedSparseAttention,
     CompressedSparseAttentionBuilder,
     CompressedSparseAttentionSubmodules,
@@ -17,10 +16,11 @@ from megatron.core.transformer.experimental_attention_variant.csa import (
     CSAIndexerBuilder,
     CSAIndexerSubmodules,
 )
-from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
+from megatron.core.ops.attention.dsv4 import (
     DSv4HybridSelfAttention,
     DSv4HybridSelfAttentionSubmodules,
 )
+from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig

@@ -18,21 +18,19 @@ from megatron.core.inference.contexts.attention_context.dsa_metadata import (
     build_row_metadata,
 )
 from megatron.core.inference.contexts.dynamic_context import HAVE_TORCH_MEMORY_SAVER
-from megatron.core.transformer.experimental_attention_variant import dsa_gqa_inference as dsa_gqa
-from megatron.core.transformer.experimental_attention_variant.dsa_gqa_inference import (
+from megatron.core.ops.attention.dsa import dsa_gqa_inference as dsa_gqa
+from megatron.core.ops.attention.dsa.dsa_gqa_inference import (
     _sparse_attention_rows,
     dsa_gqa_decode,
     dynamic_sparse_attention,
 )
-from megatron.core.transformer.experimental_attention_variant.dsa_gqa_inference_kernels import (
+from megatron.core.ops.attention.dsa.dsa_min_memory import _sort_topk_support_by_position
+from megatron.core.ops.attention.dsa.kernels.dsa_gqa_inference_kernels import (
     HAVE_TRITON,
     dsa_gqa_indexer_scores,
     dsa_gqa_sparse_attention,
 )
-from megatron.core.transformer.experimental_attention_variant.dsa_min_memory import (
-    _sort_topk_support_by_position,
-)
-from megatron.core.transformer.experimental_attention_variant.dsa_min_memory_triton import (
+from megatron.core.ops.attention.dsa.kernels.dsa_min_memory_triton import (
     triton_simplified_index_scores_block,
     triton_sparse_attention_tile,
 )

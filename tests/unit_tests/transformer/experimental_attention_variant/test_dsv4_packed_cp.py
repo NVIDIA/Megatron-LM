@@ -11,13 +11,10 @@ import torch
 import torch.distributed as dist
 
 from megatron.core.extensions.transformer_engine import HAVE_TE, TELinear
+from megatron.core.ops.attention.csa.kernels import cp_utils, packed_layout
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.experimental_attention_variant.csa_utils import (
-    cp_utils,
-    packed_layout,
-)
 from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.transformer.experimental_attention_variant.test_dsv4_hybrid_attention import (
     HAVE_HADAMARD,
@@ -351,9 +348,7 @@ def test_packed_cp_matches_full_attention_and_gradients(
 @pytest.mark.parametrize("rotate", [False, True])
 def test_packed_output_rope_backward_contract(monkeypatch, rotate):
     """Packed autograd restores backend inputs without changing the saved output or dO."""
-    from megatron.core.transformer.experimental_attention_variant.csa_utils import (
-        packed_sparse_attention as packed_attention,
-    )
+    from megatron.core.ops.attention.csa.kernels import packed_sparse_attention as packed_attention
 
     query = torch.randn(4, 2, 4, requires_grad=True)
     kv = torch.randn(4, 4, requires_grad=True)

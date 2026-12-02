@@ -11,12 +11,10 @@ import pytest
 import torch
 
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_out_of_place
+from megatron.core.ops.attention.csa.kernels import fused_sparse_attention as fused_csa
 from megatron.core.ops.attention.csa.output_rope import (
     OutputRopeParams,
     undo_output_rope_for_backward,
-)
-from megatron.core.transformer.experimental_attention_variant.csa_utils import (
-    fused_sparse_attention as fused_csa,
 )
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 
@@ -129,7 +127,7 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 
 mla_name = "megatron.core.fusions.fused_mla_yarn_rope_apply"
 helper_name = "megatron.core.ops.attention.csa.output_rope"
-csa_name = "megatron.core.transformer.experimental_attention_variant.csa"
+csa_name = "megatron.core.ops.attention.csa.modules"
 importlib.import_module(csa_name)
 TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=2, use_cpu_initialization=True)
 if not importlib.import_module(mla_name).HAVE_TRITON:

@@ -11,9 +11,7 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import pytest
 import torch
 
-from megatron.core.transformer.experimental_attention_variant.csa_utils import (
-    fused_sparse_attention as dk,
-)
+from megatron.core.ops.attention.csa.kernels import fused_sparse_attention as dk
 
 
 def _indexer_case(batch, dtype, device):
@@ -332,10 +330,10 @@ def test_real_ratio4_no_grad_and_training_forward_parity(loss_coeff, monkeypatch
     pytest.importorskip("cudnn.deepseek_sparse_attention")
     pytest.importorskip("fast_hadamard_transform")
     from megatron.core.models.common.embeddings import RotaryEmbedding
+    from megatron.core.ops.attention.csa import modules as csa_module
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     from megatron.core.transformer.enums import AttnMaskType
-    from megatron.core.transformer.experimental_attention_variant import csa as csa_module
     from tests.unit_tests.test_utilities import Utils
     from tests.unit_tests.transformer.experimental_attention_variant.test_attention_variant_csa import (
         _make_csa_submodules,

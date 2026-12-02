@@ -309,8 +309,10 @@ def test_forwarder_import_is_lazy(old, targets, monkeypatch):
         if not any(old in str(item.message) for item in caught):
             module = importlib.reload(module)
     assert any(old in str(item.message) and targets[0] in str(item.message) for item in caught)
-    if old.startswith('megatron.core.ssm.'):
-        # The SSM move lands in 0.22; its forwarders go two minor releases later.
+    if old.startswith(
+        ('megatron.core.ssm.', 'megatron.core.transformer.experimental_attention_variant.')
+    ):
+        # These moves land in 0.22; their forwarders go two minor releases later.
         assert any('Megatron Core 0.24' in str(item.message) for item in caught)
     assert not hasattr(module, '__wrapped__')
 

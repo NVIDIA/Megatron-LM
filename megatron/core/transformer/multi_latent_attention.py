@@ -886,7 +886,7 @@ class MLASelfAttention(MultiLatentAttention):
             not isinstance(config, MLALayerConfig)
             and config.experimental_attention_variant == "dsa"
         ):
-            from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
+            from megatron.core.ops.attention.dsa.modules import DSAttention
 
             return DSAttention.estimate_flops(
                 config,

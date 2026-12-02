@@ -78,6 +78,7 @@ from megatron.core.num_microbatches_calculator import (
     get_num_microbatches,
     update_num_microbatches,
 )
+from megatron.core.ops.attention.dsa.modules import DSAIndexerLossLoggingHelper
 from megatron.core.optimizer import (
     OptimizerConfig,
     ParamKey,
@@ -124,7 +125,6 @@ from megatron.core.rerun_state_machine import (
     get_rerun_state_machine,
 )
 from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossLoggingHelper
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.moe import upcycling_utils
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
@@ -826,9 +826,7 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
 def _dsv4_attention_flops(transformer_cfg, layer_counts, total_tokens, seqlen_squared_sum):
     """Aggregate the layer-owned DSv4 estimates with the training multiplier."""
     from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
-    from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-        DSv4HybridSelfAttention,
-    )
+    from megatron.core.ops.attention.dsv4 import DSv4HybridSelfAttention
 
     forward = 0
     for symbol, ratio in Symbols.DSV4_COMPRESS_RATIO_MAP.items():
@@ -918,10 +916,7 @@ def num_floating_point_operations(
     def indexer_flops(
         num_layers, *, hybrid_layer_pattern=None, mtp_num_layers=0, mtp_use_repeated_layer=False
     ):
-        from megatron.core.transformer.experimental_attention_variant.dsa import (
-            DSAIndexer,
-            is_dsa_skip_topk_layer,
-        )
+        from megatron.core.ops.attention.dsa.modules import DSAIndexer, is_dsa_skip_topk_layer
 
         if num_layers == 0:
             return 0.0
@@ -1017,7 +1012,7 @@ def num_floating_point_operations(
             forward += counts[Symbols.GDN] * estimate(gdn_type)
         expanded = 0
         if counts[Symbols.DS_ATTENTION]:
-            from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
+            from megatron.core.ops.attention.dsa.modules import DSAttention
 
             forward += counts[Symbols.DS_ATTENTION] * estimate(DSAttention)
             expanded += indexer_flops(
@@ -1136,7 +1131,7 @@ def num_floating_point_operations(
             assert not group_query_attention
         expanded = 0
         if transformer_cfg.experimental_attention_variant == "dsa":
-            from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
+            from megatron.core.ops.attention.dsa.modules import DSAttention
 
             attention_type = DSAttention
             expanded = indexer_flops(
