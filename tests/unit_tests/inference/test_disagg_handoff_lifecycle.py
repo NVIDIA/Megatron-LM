@@ -46,6 +46,7 @@ from megatron.core.inference.engines.dynamic_engine import (
     EngineState,
     RequestEntry,
 )
+from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
     DynamicInferenceRequestRecord,
@@ -2109,6 +2110,7 @@ class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
         self._last_ep_consensus = (0, False)
         # No message ever arrives: an idle iteration waits out the handoff poll period.
         self.coordinator_client = SimpleNamespace(readable=asyncio.Event().wait)
+        self._cond = asyncio.Condition()
         self.waiting_request_ids = deque([7])
         self.context = SimpleNamespace(
             step_count=0, prefix_cache_lru_clock=0, get_active_request_count=lambda: 0
@@ -2187,3 +2189,64 @@ def test_idle_expert_parallel_rank_keeps_amortized_consensus_dummy_forward(hando
     assert engine.step_calls == 1
     assert dummy_forward.call_count == 3
     assert engine.context.step_count == 3
+
+
+@pytest.mark.parametrize(
+    "signals",
+    [
+        (Headers.PAUSE, Headers.STOP),
+        (Headers.PAUSE, Headers.SUSPEND, Headers.RESUME, Headers.STOP),
+        (Headers.PAUSE, Headers.UNPAUSE, Headers.PAUSE, Headers.STOP),
+        # A PAUSE that changes nothing does not hold up the signal behind it.
+        (Headers.PAUSE, Headers.PAUSE, Headers.STOP),
+    ],
+    ids=lambda signals: "-".join(signal.name.lower() for signal in signals),
+)
+def test_control_signals_of_one_batch_are_taken_without_another_message(signals):
+    """An idle engine waits on its condition until a message arrives. Control signals that
+    arrive together are then taken one per iteration with nothing else arriving: the loop
+    waits only after an iteration that found nothing to do."""
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.is_mp_coordinator = True
+    engine.rank = 0
+    engine.tp_ep_world_size = 1
+    engine.ep_consensus_interval = 20
+    engine._ep_consensus_loop_counter = 0
+    engine._last_ep_consensus = (0, False)
+    engine.context = SimpleNamespace(
+        step_count=0, prefix_cache_lru_clock=0, get_active_request_count=lambda: 0
+    )
+    engine.waiting_request_ids = deque()
+    engine.state = EngineState.RUNNING
+    engine._state_events = {state: asyncio.Event() for state in EngineState}
+    engine._pending_signals = deque()
+    engine._cond = asyncio.Condition()
+    engine._drain_handoff_completion_notifications = mock.Mock(return_value=[])
+    engine._poll_pending_kv_imports = mock.Mock(return_value=0)
+    engine._poll_pending_kv_pushes = mock.Mock(return_value=0)
+    engine._collect_failed_requests = mock.Mock(return_value=[])
+    engine._collect_gc_while_idle = mock.Mock()
+    engine.suspend, engine.resume = mock.Mock(), mock.Mock()
+    engine.shutdown = mock.AsyncMock()
+    arrivals = [[[msgpack.packb([signal.value])] for signal in signals]]
+    batches = []
+
+    async def readable():
+        # The signals arrive once the engine waits; nothing follows them.
+        if not arrivals:
+            await asyncio.Event().wait()
+        batches.append(arrivals.pop())
+
+    async def exchange_batch(local_messages=(), *, prepare=None):
+        return list(local_messages) + (batches.pop() if batches else [])
+
+    engine.coordinator_client = SimpleNamespace(readable=readable, exchange_batch=exchange_batch)
+
+    async def run():
+        coordinator_loop = DynamicInferenceEngine.run_engine_with_coordinator.__wrapped__
+        await asyncio.wait_for(coordinator_loop(engine, loop=asyncio.get_running_loop()), 30)
+
+    asyncio.run(run())
+    assert engine.state == EngineState.STOPPING and not engine._pending_signals
+    # The engine waited once, before the signals, and not again between them.
+    assert not arrivals and not batches

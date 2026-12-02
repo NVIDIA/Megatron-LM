@@ -882,16 +882,17 @@ class CoordinatorMixin:
 
         # Second pass: apply at most one control signal (the engine loop
         # processes one state transition per iteration).
-        if self._pending_signals:
+        while self._pending_signals:
             message = self._pending_signals.popleft()
             data = msgpack.unpackb(message[0], raw=False)
             header = Headers(data[0])
 
             if header == Headers.PAUSE:
-                if self.state == EngineState.RUNNING:
-                    self.state = EngineState.PAUSING
-                    self._state_events[EngineState.RUNNING].clear()
-                # Any other state can safely ignore PAUSE.
+                if self.state != EngineState.RUNNING:
+                    # Any other state can safely ignore PAUSE, which then takes no iteration.
+                    continue
+                self.state = EngineState.PAUSING
+                self._state_events[EngineState.RUNNING].clear()
 
             elif header == Headers.UNPAUSE:
                 assert self.state == EngineState.PAUSED, f"Received UNPAUSE in state {self.state}"
@@ -921,6 +922,7 @@ class CoordinatorMixin:
 
             else:
                 raise UnknownHeaderError(header)
+            break
 
         self._collect_failed_requests()
         return len(all_messages)

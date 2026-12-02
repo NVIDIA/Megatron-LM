@@ -679,21 +679,18 @@ class EngineLoopMixin:
         """Continually steps the engine asynchronously."""
         self._loop = get_asyncio_loop(loop)
         self.use_coordinator = False
+        # Whether the last iteration found nothing to do.
+        idle = False
         try:
             while True:
-                # Wait until there are active requests before proceeding.
-                async with self._cond:
-                    await self._cond.wait_for(
-                        lambda: (
-                            self.state not in (EngineState.SUSPENDED, EngineState.SUSPENDING)
-                            and (
-                                self.context.get_active_request_count() > 0
-                                or self.waiting_request_ids
-                                or self.pending_kv_import_count > 0
-                                or self.pending_kv_push_count > 0
-                            )
-                        )
-                    )
+                if idle:
+                    await self._wait_for_arrival()
+                # An iteration is idle only where it says so below.
+                idle = False
+                if self.state in (EngineState.SUSPENDED, EngineState.SUSPENDING):
+                    # Nothing to run until resume() notifies the condition.
+                    idle = True
+                    continue
                 self._poll_pending_kv_imports()
                 self._poll_pending_kv_pushes()
                 if (
@@ -703,21 +700,34 @@ class EngineLoopMixin:
                 ):
                     await self.async_step()
                 else:
-                    # Reached when there is no model work to step but a handoff transfer is
-                    # still pending. Handles expose polling rather than an async completion
-                    # callback, so yield briefly to avoid busy-spinning while keeping decode
-                    # admission responsive when the transfer completes.
-                    await asyncio.sleep(0.001)
+                    # No model work to step. Handoff uses polling for now.
+                    idle = True
         except asyncio.CancelledError:
             pass
 
-    def _something_to_run(self) -> bool:
-        """Whether the engine has something to do without a new message from the coordinator."""
-        if self.state in (EngineState.RUNNING, EngineState.PAUSING):
-            # Local work, or an EP peer's as of the last consensus.
-            return self._local_schedulable_count() > 0 or self._last_ep_consensus[0] > 0
-        # A state transition runs on its own; a paused or suspended engine waits for a signal.
-        return self.state not in (EngineState.PAUSED, EngineState.SUSPENDED)
+    async def _wait_for_arrival(self) -> None:
+        """Wait on the engine's condition, whether we poll or not."""
+        # NOTE: This will be eliminated by the intersection of #4341 and #2276.
+        polls_ep_consensus = self.use_coordinator and self.tp_ep_world_size > 1
+        polls = polls_ep_consensus or self._polls_handoff_state
+        # With a coordinator, a message that arrives for this rank notifies the condition.
+        arrival = None
+        if self.use_coordinator:
+            arrival = self._loop.create_task(self._notify_of_arrival())
+        try:
+            async with self._cond:
+                await asyncio.wait_for(self._cond.wait(), timeout=0.01 if polls else None)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            if arrival is not None:
+                arrival.cancel()
+
+    async def _notify_of_arrival(self) -> None:
+        """Notify the engine's condition once a message has arrived for this rank."""
+        await self.coordinator_client.readable()
+        async with self._cond:
+            self._cond.notify_all()
 
     @trace_async_exceptions
     async def run_engine_with_coordinator(
@@ -735,21 +745,15 @@ class EngineLoopMixin:
         self._loop = get_asyncio_loop(loop)
         self.use_coordinator = True
 
+        # Whether the last iteration found nothing to do.
+        idle = False
         try:
             while True:
-                if not self._something_to_run():
-                    # Wait for the next message. An engine that polls comes back after 10 ms:
-                    # an idle EP rank to the consensus, where a peer with new work is waiting
-                    # for its row, and a handoff engine to its transfers.
-                    # NOTE: This will be eliminated by the intersection of #4341 and #2276.
-                    polls = self.tp_ep_world_size > 1 or self._polls_handoff_state
-                    try:
-                        await asyncio.wait_for(
-                            self.coordinator_client.readable(), timeout=0.01 if polls else None
-                        )
-                    except asyncio.TimeoutError:
-                        pass
+                if idle:
+                    await self._wait_for_arrival()
                 await self.schedule_requests()
+                # An iteration is idle only where it says so below.
+                idle = False
 
                 if self.state in (EngineState.RUNNING, EngineState.PAUSING):
                     local_schedulable = self._local_schedulable_count()
@@ -800,6 +804,11 @@ class EngineLoopMixin:
                     else:
                         # No work, but not all pausing means the engine has drained.
                         self._collect_gc_while_idle()
+                        idle = True
+
+                elif self.state in (EngineState.PAUSED, EngineState.SUSPENDED):
+                    # Nothing to run until a signal arrives.
+                    idle = True
 
                 elif self.state == EngineState.UNPAUSING:
                     await self._world_barrier()

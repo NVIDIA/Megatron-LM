@@ -478,6 +478,7 @@ class DummyEngine(DynamicInferenceEngine):
         self._state_events = {k: asyncio.Event() for k in self._STATE_EVENTS}
         self._state_events[EngineState.RUNNING].set()
         self._pending_signals = deque()
+        self._cond = asyncio.Condition()
         self.resume_request_ids = None
         self.use_coordinator = False
 
