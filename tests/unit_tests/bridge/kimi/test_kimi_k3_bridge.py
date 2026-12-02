@@ -40,10 +40,10 @@ from megatron.bridge.models.kimi.kimi_k3_config import (
     kimi_k3_stack_spec,
 )
 from megatron.bridge.models.kimi.modeling_kimi_k3.pipeline import (
-    bank_num_rows,
     pack_stage_boundary,
     unpack_stage_boundary,
 )
+from megatron.bridge.utils.attn_res import bank_num_rows
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig

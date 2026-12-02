@@ -20,13 +20,6 @@
 import torch
 
 
-def bank_num_rows(layer_idx: int, block_size: int) -> int:
-    """Return the number of AttnRes snapshots present before ``layer_idx``."""
-    if layer_idx <= 0:
-        raise ValueError("layer_idx must be positive")
-    return (layer_idx + block_size - 1) // block_size
-
-
 def pack_stage_boundary(prefix_sum: torch.Tensor, block_residual: torch.Tensor) -> torch.Tensor:
     """Pack the AttnRes prefix and snapshot bank into one pipeline tensor."""
     if block_residual.shape[-2] <= 0:
