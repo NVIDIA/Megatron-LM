@@ -1,6 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Distributed checkpoint round-trip for chained BF16 and native FP32 parameters."""
+"""Checkpoint round-trips for chained BF16 and native FP32 parameters."""
+
+import io
 
 import pytest
 import torch
@@ -150,5 +152,48 @@ def test_chained_optimizer_distributed_round_trip(
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         for name, expected in source_model.items():
             torch.testing.assert_close(dest_model[name], expected, rtol=0, atol=0)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("missing_master_group", [False, True])
+def test_plain_checkpoint_drops_trailing_native_fp32_group(missing_master_group):
+    """Legacy lists may have unused trailing groups, but not omit a current group."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        source_model, source = _make_chain((torch.bfloat16, torch.float32), initial_value=2.0)
+        dest_model, dest = _make_chain((torch.bfloat16,), initial_value=-1.0)
+        _step_optimizer(source, gradient_offset=1.0)
+
+        source_child = source.chained_optimizers[0]
+        dest_child = dest.chained_optimizers[0]
+        with io.BytesIO() as checkpoint:
+            torch.save(source_child.state_dict(), checkpoint)
+            checkpoint.seek(0)
+            restored = torch.load(checkpoint, weights_only=True)
+
+        key = "child_0_group_0"
+        with torch.no_grad():
+            dest_model[key].copy_(source_model[key])
+        if missing_master_group:
+            restored["fp32_from_fp16_params"] = []
+            with pytest.raises(ValueError, match="Checkpoint has fewer FP32 master groups"):
+                dest_child.load_state_dict(restored)
+            return
+
+        dest_child.load_state_dict(restored)
+        source_master = source_model[key].main_param
+        dest_master = dest_model[key].main_param
+        torch.testing.assert_close(dest_master, source_master, rtol=0, atol=0)
+        torch.testing.assert_close(
+            dest_child.optimizer.state[dest_master]["momentum_buffer"],
+            source_child.optimizer.state[source_master]["momentum_buffer"],
+            rtol=0,
+            atol=0,
+        )
+        _step_optimizer(source, gradient_offset=0.5)
+        _step_optimizer(dest, gradient_offset=0.5)
+        torch.testing.assert_close(dest_master, source_master, rtol=0, atol=0)
+        torch.testing.assert_close(dest_model[key], source_model[key], rtol=0, atol=0)
     finally:
         Utils.destroy_model_parallel()

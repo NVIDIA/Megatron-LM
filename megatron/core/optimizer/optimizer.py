@@ -1587,16 +1587,27 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         # group list; they do not split common and sharded state.
         if 'fp32_from_fp16_params_by_group' in state_dict:
             saved_groups = state_dict['fp32_from_fp16_params_by_group']
+            if not isinstance(saved_groups, dict):
+                raise ValueError(
+                    'Expected a dictionary for indexed FP32 master groups in the checkpoint'
+                )
         elif 'fp32_from_fp16_params' in state_dict:
             saved_groups = state_dict['fp32_from_fp16_params']
         else:
             saved_groups = state_dict['fp32_from_fp16']
+        num_current_groups = len(self.fp32_from_float16_groups)
         if isinstance(saved_groups, dict):
             # Also accept indexed groups under the old key (LayerWise checkpoints).
-            indices = range(len(self.fp32_from_float16_groups))
+            indices = range(num_current_groups)
             if saved_groups.keys() != set(indices):
                 raise ValueError('Checkpoint FP32 master group indices do not match the optimizer')
             saved_groups = [saved_groups[i] for i in indices]
+        else:
+            # Legacy lists are positional. Preserve support for dropping unused trailing
+            # saved groups, as permitted by `_filter_and_reorder_param_groups`.
+            if len(saved_groups) < num_current_groups:
+                raise ValueError('Checkpoint has fewer FP32 master groups than the optimizer')
+            saved_groups = saved_groups[:num_current_groups]
         for group_index, (current_group, saved_group) in enumerate(
             zip(self.fp32_from_float16_groups, saved_groups, strict=True)
         ):
