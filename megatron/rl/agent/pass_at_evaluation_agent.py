@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 import numpy as np
+from pydantic import Field, PrivateAttr
 
 from .. import GenericGenerationArgs
 from ..inference import LLMChatMessage
@@ -54,14 +55,25 @@ class PassAtEvaluationResponse(EvaluationResponse[PassAtEvaluationResult]):
 
 class PassAtEvaluationAgent(EvaluationAgent, ABC):
 
-    def __init__(self, max_k=32, **kwargs):
-        super().__init__(**kwargs)
-        self.max_k = max_k
+    max_k: int = Field(default=32, ge=1)
+    # Evaluation episodes (sampled and greedy) in flight at once; None means no cap.
+    max_concurrent_eval_episodes: int | None = Field(default=None, ge=1)
+    _episode_slots: tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None = PrivateAttr(None)
 
     @abstractmethod
     async def _evaluation(
         self, prompt: Any, golden: dict | None, request: EvaluationRequest
     ) -> EvaluationResponse[RewardEvaluationResult]: ...
+
+    async def _capped_evaluation(self, prompt, golden, request):
+        if self.max_concurrent_eval_episodes is None:
+            return await self._evaluation(prompt, golden, request)
+        # A semaphore binds to one event loop; each loop gets its own.
+        loop = asyncio.get_running_loop()
+        if self._episode_slots is None or self._episode_slots[0] is not loop:
+            self._episode_slots = (loop, asyncio.Semaphore(self.max_concurrent_eval_episodes))
+        async with self._episode_slots[1]:
+            return await self._evaluation(prompt, golden, request)
 
     def _log_failed_episode(self, golden, kind, error):
         logger.warning(
@@ -78,7 +90,7 @@ class PassAtEvaluationAgent(EvaluationAgent, ABC):
         self, prompt: Any, golden: dict | None, request: EvaluationRequest
     ) -> PassAtEvaluationResponse:
 
-        evaluations = [self._evaluation(prompt, golden, request) for _ in range(self.max_k)]
+        evaluations = [self._capped_evaluation(prompt, golden, request) for _ in range(self.max_k)]
         # Every sample finishes before a failure is handled: none is left running unawaited.
         responses = await asyncio.gather(*evaluations, return_exceptions=True)
         failures = [response for response in responses if isinstance(response, BaseException)]
@@ -113,7 +125,7 @@ class PassAtEvaluationAgent(EvaluationAgent, ABC):
         )
         greedy_request = request.model_copy(update={'generation_args': greedy_generation_args})
         try:
-            greedy_responses = await self._evaluation(prompt, golden, greedy_request)
+            greedy_responses = await self._capped_evaluation(prompt, golden, greedy_request)
         except Exception as e:
             self._log_failed_episode(golden, 'greedy', e)
             greedy_responses = None
