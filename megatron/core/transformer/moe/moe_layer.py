@@ -893,8 +893,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     mlp_bias is None
                 ), f"mlp_bias is not supported for {type(self.token_dispatcher)}"
                 output = self.combine(output)
-                if self.config.moe_router_defer_global_aux_loss:
-                    output = self.router.finish_deferred_global_aux_loss(output)
 
                 if intermediate_tensors is not None:
                     return output, mlp_bias
@@ -908,11 +906,15 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 if intermediate_tensors is not None:
                     return output
 
+            if self.config.moe_router_defer_global_aux_loss:
+                # After postprocess, which may add the shared-expert output in place (flex
+                # dispatcher with moe_shared_expert_overlap); the wrapped output is a view.
+                output = self.router.finish_deferred_global_aux_loss(output)
             return output, mlp_bias
 
         def custom_forward(hidden_states, intermediate_tensors=None, padding_mask=None):
             # moe_router_defer_global_aux_loss: the router may defer its global aux loss only
-            # when this call runs route through combine, which finishes the deferred loss.
+            # when this call runs route through combine; its return finishes the deferred loss.
             with (
                 self.router.defer_global_aux_loss()
                 if self.config.moe_router_defer_global_aux_loss

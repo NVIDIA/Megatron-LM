@@ -21,7 +21,10 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.typed_torch import apply_module
 from megatron.training.initialize import _set_random_seed
 from tests.unit_tests.test_utilities import Utils
-from tests.unit_tests.transformer.moe.test_token_dispatcher import MoEModelTestContainer
+from tests.unit_tests.transformer.moe.test_token_dispatcher import (
+    MoEModelTestContainer,
+    is_deep_ep_available,
+)
 
 try:
     # Check availability of TE fused router aux ops
@@ -1110,6 +1113,120 @@ class TestDeferredGlobalAuxLoss:
             assert router._pending_global_aux_loss is None
         finally:
             clear_aux_losses_tracker()
+            del container
+
+    @staticmethod
+    def _compare_deferred_with_synchronous(moe_layer, micro_batches):
+        """Run the micro-batches with the flag off and on; outputs, input grads, losses and all
+        parameter grads must match bitwise, and the on run must defer every global aux loss."""
+        router = moe_layer.router
+
+        def run(defer):
+            moe_layer.config.moe_router_defer_global_aux_loss = defer
+            clear_aux_losses_tracker()
+            router.reset_global_aux_loss_tracker()
+            moe_layer.zero_grad(set_to_none=True)
+            results = {"outputs": [], "losses": [], "input_grads": []}
+            for step, hidden_states in enumerate(micro_batches):
+                x = hidden_states.detach().clone().requires_grad_(True)
+                output, _ = moe_layer(x)
+                # Deferred, the loss and its count accumulation run in backward.
+                assert int(router.ga_steps) == (step if defer else step + 1)
+                output.float().pow(2).mean().backward()
+                results["outputs"].append(output.detach().clone())
+                results["input_grads"].append(x.grad.clone())
+                results["losses"].append(
+                    get_moe_layer_wise_logging_tracker()["global_load_balancing_loss"]["values"][0]
+                    .detach()
+                    .clone()
+                )
+            results["param_grads"] = {
+                name: param.grad.clone()
+                for name, param in moe_layer.named_parameters()
+                if param.grad is not None
+            }
+            return results
+
+        try:
+            reference = run(defer=False)
+            deferred = run(defer=True)
+        finally:
+            moe_layer.config.moe_router_defer_global_aux_loss = False
+            clear_aux_losses_tracker()
+        assert torch.count_nonzero(reference["param_grads"]["router.weight"]) > 0
+        for name in ("outputs", "losses", "input_grads"):
+            for ref, out in zip(reference[name], deferred[name]):
+                assert torch.equal(ref, out), name
+        assert reference["param_grads"].keys() == deferred["param_grads"].keys()
+        for name, grad in reference["param_grads"].items():
+            assert torch.equal(grad, deferred["param_grads"][name]), name
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("tp_size,ep_size", [(1, 1), (1, 8)])
+    def test_inplace_combine_postprocess(self, tp_size, ep_size):
+        """The flex dispatcher's combine_postprocess adds the overlapped shared-expert output in
+        place to the combined tokens; the deferred loss must not be attached before that."""
+        container = MoEModelTestContainer(
+            tp_size=tp_size,
+            ep_size=ep_size,
+            pp_size=1,
+            num_moe_experts=8,
+            moe_router_topk=2,
+            moe_router_load_balancing_type="global_aux_loss",
+            moe_token_dispatcher_type="alltoall",
+            moe_aux_loss_coeff=0.1,
+        )
+        try:
+            moe_layer = container.moe_layer
+            dispatcher = moe_layer.token_dispatcher
+            # Like the flex dispatcher: combine returns a new tensor, and combine_postprocess
+            # adds to it in place. (The alltoall combine may return an all-to-all view.)
+            combine = moe_layer.combine
+            combine_postprocess = dispatcher.combine_postprocess
+
+            def inplace_combine_postprocess(hidden_states):
+                hidden_states += 0.5
+                return combine_postprocess(hidden_states)
+
+            moe_layer.combine = lambda *args, **kwargs: combine(*args, **kwargs).clone()
+            dispatcher.combine_postprocess = inplace_combine_postprocess
+            torch.manual_seed(1000 + torch.distributed.get_rank())
+            micro_batches = [
+                torch.randn((16, 4, moe_layer.config.hidden_size), device="cuda") for _ in range(2)
+            ]
+            self._compare_deferred_with_synchronous(moe_layer, micro_batches)
+        finally:
+            del container
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.skipif(not is_deep_ep_available(), reason="Deep EP is not available")
+    def test_flex_dispatcher_with_shared_expert_overlap(self):
+        container = MoEModelTestContainer(
+            tp_size=1,
+            ep_size=8,
+            pp_size=1,
+            num_moe_experts=8,
+            moe_router_topk=2,
+            moe_router_load_balancing_type="global_aux_loss",
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="deepep",
+            moe_aux_loss_coeff=0.1,
+            hidden_size=1024,
+            test_dtype=torch.bfloat16,
+        )
+        try:
+            moe_layer = container.new_moe_layer(
+                moe_shared_expert_intermediate_size=1024, moe_shared_expert_overlap=True
+            )
+            assert moe_layer.shared_expert_overlap
+            torch.manual_seed(1000 + torch.distributed.get_rank())
+            micro_batches = [
+                torch.randn((16, 4, 1024), device="cuda", dtype=torch.bfloat16) for _ in range(2)
+            ]
+            self._compare_deferred_with_synchronous(moe_layer, micro_batches)
+        finally:
             del container
 
     @pytest.mark.internal

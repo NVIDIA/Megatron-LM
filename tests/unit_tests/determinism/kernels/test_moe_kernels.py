@@ -1020,6 +1020,19 @@ def _megakernel_moe_layer(monkeypatch):
     return layer, backend
 
 
+class _ResetGlobalAuxLossPerStep(torch.nn.Module):
+    """Start every forward of the wrapped MoE layer as a new step of the global aux loss."""
+
+    def __init__(self, layer):
+        super().__init__()
+        self.layer = layer
+
+    def forward(self, *args):
+        self.layer.router.reset_global_aux_loss_tracker()
+        moe_utils.clear_aux_losses_tracker()
+        return self.layer(*args)
+
+
 class TestMoEModules:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
@@ -2081,6 +2094,15 @@ class TestMoEModules:
             ),
             pytest.param("alltoall", 2, {"moe_permute_fusion": HAVE_TE_PERMUTE}, id="alltoall-ep2"),
             pytest.param(
+                "alltoall",
+                1,
+                {
+                    "moe_router_load_balancing_type": "global_aux_loss",
+                    "moe_router_defer_global_aux_loss": True,
+                },
+                id="alltoall-deferred-global-aux-loss",
+            ),
+            pytest.param(
                 "flex",
                 2,
                 {"moe_flex_dispatcher_backend": "deepep"},
@@ -2123,6 +2145,20 @@ class TestMoEModules:
             assert layer.router.is_hash_layer
             input_ids = torch.arange(4096, device="cuda").view(2, 2048) % config.hash_moe_vocab_size
             inputs = {"hidden_states": hidden, "input_ids": input_ids}
+        module = layer
+        deferred_finishes = []
+        if config.moe_router_defer_global_aux_loss:
+            # Each replay is one step: reset the global aux loss counts, and check that the
+            # loss was deferred to the layer's backward.
+            router = layer.router
+            finish = router.finish_deferred_global_aux_loss
+
+            def spy_finish(activation):
+                deferred_finishes.append(router._pending_global_aux_loss is not None)
+                return finish(activation)
+
+            router.finish_deferred_global_aux_loss = spy_finish
+            module = _ResetGlobalAuxLossPerStep(layer)
         with deterministic_algorithms(True):
             prev_fill = torch.utils.deterministic.fill_uninitialized_memory
             try:
@@ -2130,7 +2166,7 @@ class TestMoEModules:
                     # PyTorch memory-fill kernels can race with DeepEP communication.
                     torch.utils.deterministic.fill_uninitialized_memory = False
                 assert_module_replays_bit_exact(
-                    layer,
+                    module,
                     inputs,
                     replays=3,
                     contention=True,
@@ -2138,6 +2174,9 @@ class TestMoEModules:
                 )
             finally:
                 torch.utils.deterministic.fill_uninitialized_memory = prev_fill
+        if config.moe_router_defer_global_aux_loss:
+            layer.router.reset_global_aux_loss_tracker()
+            assert deferred_finishes == [True] * 3
 
     @pytest.mark.parametrize("recompute", [False, True], ids=["no_recompute", "moe_recompute"])
     def test_moe_layer_replay_topk_idx_replays(self, recompute):

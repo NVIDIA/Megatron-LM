@@ -854,7 +854,7 @@ class TopKRouter(Router):
             )
         ):
             # Launch the all-reduce now; finish_deferred_global_aux_loss, called on the MoE layer
-            # output after combine, has the layer's backward wait for it and compute the loss.
+            # output, has the layer's backward wait for it and compute the loss.
             if self._pending_global_aux_loss is not None:
                 raise RuntimeError("the previous deferred global aux loss was not finished")
             local_tokens_per_expert = routing_map.sum(dim=0)
