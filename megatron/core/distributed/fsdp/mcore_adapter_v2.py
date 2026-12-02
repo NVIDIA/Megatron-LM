@@ -105,6 +105,14 @@ def _materialize_meta_module(module: nn.Module, device: torch.device | None) -> 
         parameter.requires_grad_(requires_grad)
         copy_parameter_attributes(original_parameter, parameter)
 
+    # DEBUG ONLY (007): sharding-independent init when MCORE_DBG_DET_INIT=1.
+    from megatron.core import det_init_debug as _dbg_det_init
+
+    prefix = _dbg_det_init.module_prefix(module)
+    if prefix is not None:
+        for name, parameter in module.named_parameters(recurse=False):
+            _dbg_det_init.apply(f"{prefix}.{name}" if prefix else name, parameter)
+
 
 def _materialize_owned_meta_modules(module: nn.Module, device: torch.device | None) -> None:
     """Materialize meta parameters reachable from one FSDP unit.
@@ -295,6 +303,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             )
         else:
             construction_context = nullcontext(active_context)
+        from megatron.core import det_init_debug as _dbg_det_init  # DEBUG ONLY (007)
+
+        _dbg_det_init.register_root(module)
         with construction_context:
             collector = FsdpUnitCollector(fsdp_unit_modules)
             for submodule in collector.collect(module):
@@ -310,6 +321,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 )
 
         super().__init__(config=config, module=module)
+        from megatron.core import det_init_debug as _dbg_det_init  # DEBUG ONLY (007)
+
+        _dbg_det_init.report("v2 init")
 
         if config.overlap_moe_expert_parallel_comm:
             register_combined_1f1b_hooks(self.module)
