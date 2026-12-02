@@ -171,6 +171,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "gdp_g_clamp_value": None,
     "gdp_num_householder": 3,
     "gtp_remat_opt_in_modules": [],
+    "gtp_shared_expert_block_prefetch": False,
     "gtp_weight_remat_size": 1,
     "gtp_remat_nccl_ub": None,
     "gtp_expert_remat_nccl_ub": None,

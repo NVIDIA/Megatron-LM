@@ -746,11 +746,28 @@ def configure_gtp_remat_from_recipe(
         logger.info("> GTP_remat enabled. %s", GTP_CONFIG)
 
 
-def _register_default_prefetch_chains(models):
+def _shared_expert_role(name: str) -> Optional[str]:
+    """Default-chain role of an eager shared-expert FC1/FC2 weight, else None.
+
+    A shared expert captured by a local CUDA graph keeps the dense chain: the graph drains the
+    gathers it issued before the next graph runs, so a gather one layer ahead gains little there.
+    Reads the capture configuration that ``set_cuda_graph_modules`` recorded.
+    """
+    if ".mlp.shared_experts." not in name or _chain_is_graphed(_classify_param_chain(name)):
+        return None
+    for projection in ("fc1", "fc2"):
+        if f".linear_{projection}." in name:
+            return f"shared_expert_{projection}"
+    return None
+
+
+def _register_default_prefetch_chains(models, shared_expert_block_prefetch=False):
     """Register model defaults after sharding/wrapping, preserving explicit overrides.
 
     Dense operators (including both Mamba projections) share a chain. Routed-expert
     FC1/FC2 projections have separate chains, with each local-expert group indivisible.
+    With ``shared_expert_block_prefetch``, eager shared-expert FC1/FC2 projections also get
+    a chain per role, so each gather is issued one MoE layer ahead instead of one GEMM ahead.
     Different process groups and independently scheduled virtual pipeline chunks must never
     be linked or share gather storage. Capture boundaries are resolved later.
     """
@@ -778,6 +795,8 @@ def _register_default_prefetch_chains(models):
                 role = "expert_fc1"
             elif ".linear_fc2." in f".{name}":
                 role = "expert_fc2"
+        elif shared_expert_block_prefetch:
+            role = _shared_expert_role(name) or role
         defaults[(model_index, role, id(weight.group))].append(weight)
     for (_, role, _), members in defaults.items():
         name = f"default_{role}"
@@ -790,14 +809,21 @@ def _register_default_prefetch_chains(models):
 
 
 def classify_gtp_remat_chains(
-    model, *, cuda_graph_modules=None, moe_shared_expert_overlap=False, cuda_graph_impl="none"
+    model,
+    *,
+    cuda_graph_modules=None,
+    moe_shared_expert_overlap=False,
+    cuda_graph_impl="none",
+    shared_expert_block_prefetch=False,
 ):
     """
     Register default prefetch chains and finalize their captured/eager boundaries.
 
     Explicit registrations take precedence. All other eligible weights use the same
     registration API, with dense, expert-FC1 and expert-FC2 defaults per process group
-    and model chunk.
+    and model chunk. ``shared_expert_block_prefetch``
+    (``TransformerConfig.gtp_shared_expert_block_prefetch``) adds shared-expert FC1 and FC2
+    defaults for eager MoE layers.
     Must be called once AFTER model build + DDP wrap and before the first forward (which
     lazily builds chain links).
     """
@@ -812,7 +838,7 @@ def classify_gtp_remat_chains(
     # Clear stale process-global chain state so a rebuilt model starts fresh.
     reset_gtp_state()
     models = model if isinstance(model, list) else [model]
-    _register_default_prefetch_chains(models)
+    _register_default_prefetch_chains(models, shared_expert_block_prefetch)
     for model_module in models:
         tag_gtp_params_with_names(model_module)
         classify_gtp_chains(model_module)
