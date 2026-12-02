@@ -43,7 +43,7 @@ from megatron.bridge.models.inkling.modeling_inkling2.ops import (
     residual_add,
     static_short_conv,
 )
-from megatron.bridge.models.kimi.kimi_k3_pipeline import bank_num_rows
+from megatron.bridge.utils.attn_res import num_attn_res_blocks_before
 from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.mappings import (
@@ -52,11 +52,6 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.transformer_layer import TransformerLayer
-
-
-def num_attn_res_blocks_before(block_index: int, block_size: int) -> int:
-    """Return the number of completed AttnRes blocks that decoder block ``block_index`` reads."""
-    return 0 if block_index == 0 else bank_num_rows(block_index, block_size)
 
 
 def unpack_attn_res_state(state: torch.Tensor, hidden_size: int, count: int) -> list[torch.Tensor]:

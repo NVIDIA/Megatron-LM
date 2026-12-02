@@ -287,18 +287,6 @@ def _model_omits_mtp(model_config: Any) -> bool:
     return not value
 
 
-def _check_plain_export_weight_dtype(bridge: Any, weight_dtype: Optional[torch.dtype]) -> None:
-    """Raise when ``bridge`` cannot write a plain export in ``weight_dtype``, before anything is written."""
-    if weight_dtype is None or bridge is None:
-        return
-    supported = getattr(type(bridge), "PLAIN_EXPORT_WEIGHT_DTYPES", None)
-    if supported is not None and weight_dtype not in supported:
-        raise ValueError(
-            f"{type(bridge).__name__} exports plain weights only in "
-            f"{', '.join(str(dtype) for dtype in supported)}; got {weight_dtype}."
-        )
-
-
 # Preformatted display string for error/help messages
 SUPPORTED_HF_ARCHITECTURES_DISPLAY = " or ".join(f"'{s}'" for s in SUPPORTED_HF_ARCHITECTURES)
 
@@ -1199,12 +1187,6 @@ class AutoBridge(Generic[MegatronModelT]):
             saves the configuration files, while weight saving is coordinated
             across all ranks.
         """
-        if weight_dtype is not None:
-            try:
-                plain_export_bridge = self._model_bridge
-            except (ValueError, NotImplementedError):
-                plain_export_bridge = None
-            _check_plain_export_weight_dtype(plain_export_bridge, weight_dtype)
         model_bridge = self._save_hf_artifacts(path, source_path)
 
         self.save_hf_weights(
@@ -1488,7 +1470,6 @@ class AutoBridge(Generic[MegatronModelT]):
         if is_distributed:
             dist.barrier()
         bridge = self._model_bridge
-        _check_plain_export_weight_dtype(bridge, weight_dtype)
         generator = bridge.stream_weights_megatron_to_hf(
             model,
             self.hf_pretrained,

@@ -79,6 +79,9 @@ _FLOAT32_PARAM_SUFFIXES = (
     ".output_res_query",
     ".mlp.router.expert_bias",
 )
+# The dtypes of a plain export: hf_quant_config.json lists plain tensors in BF16 or FP32 groups only
+# (align_precision_config).
+_PLAIN_EXPORT_WEIGHT_DTYPES = (torch.bfloat16, torch.float32)
 # Safetensors header dtypes of the tensors an Inkling2 checkpoint stores.
 _SAFETENSORS_DTYPES = {
     "BF16": "bfloat16",
@@ -189,8 +192,6 @@ class Inkling2Bridge(MegatronModelBridge):
         MegatronModelBridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES
         + tuple(f"{expert}{scale}" for expert in _EXPERT_SUFFIXES for scale in _SCALE_SUFFIXES)
     )
-    # The exported hf_quant_config.json lists plain tensors in BF16 or FP32 groups only (align_precision_config).
-    PLAIN_EXPORT_WEIGHT_DTYPES = (torch.bfloat16, torch.float32)
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Map the nested Inkling2 text configuration onto ``Inkling2ModelConfig`` kwargs."""
@@ -505,7 +506,16 @@ class Inkling2Bridge(MegatronModelBridge):
         A plain export casts each task's weights to the task's ``weight_dtype``. The AttnRes queries and router
         biases are FP32 in the model and in the release, whose ``hf_quant_config.json`` lists them as FP32, so
         their tasks export in FP32 whatever dtype the export requests.
+
+        Raises:
+            ValueError: If a plain export requests a dtype other than BF16 or FP32, which
+                ``hf_quant_config.json`` cannot list. The export then stops before writing any weight.
         """
+        if weight_dtype is not None and weight_dtype not in _PLAIN_EXPORT_WEIGHT_DTYPES:
+            raise ValueError(
+                "Inkling2 plain exports write BF16 or FP32, the dtypes hf_quant_config.json can list; "
+                f"got {weight_dtype}."
+            )
         tasks = super().build_conversion_tasks(
             hf_pretrained,
             megatron_model,

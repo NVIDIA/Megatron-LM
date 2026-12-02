@@ -442,8 +442,14 @@ def test_checkpoint_without_the_image_encoder_is_not_rebuilt(
         AutoBridge.from_auto_config(str(tmp_path / "checkpoint"), str(release_dir))
 
 
-def test_plain_export_writes_only_dtypes_the_precision_config_lists():
-    assert Inkling2Bridge.PLAIN_EXPORT_WEIGHT_DTYPES == (torch.bfloat16, torch.float32)
+def test_plain_export_writes_only_dtypes_the_precision_config_lists(monkeypatch):
+    """hf_quant_config.json lists plain tensors in BF16 or FP32 groups only, so another dtype fails first."""
+    monkeypatch.setattr(MegatronModelBridge, "build_conversion_tasks", lambda *args, **kwargs: [])
+
+    for dtype in (None, torch.bfloat16, torch.float32):
+        assert Inkling2Bridge().build_conversion_tasks(None, [], dtype) == []
+    with pytest.raises(ValueError, match="BF16 or FP32"):
+        Inkling2Bridge().build_conversion_tasks(None, [], torch.float16)
 
 
 @pytest.mark.parametrize(
