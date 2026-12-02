@@ -254,10 +254,12 @@ def _worker(
         res_losses, res_input_grads, res_main_grad, res_counts = res
         where = f"rank {rank}, iteration {iteration}"
 
-        # One gather per head and direction, not one per chunk.
+        # The chunked head gathers exactly as often as the plain one: at most once per head
+        # and direction, never once per chunk. Once GTP has planned an iteration's gathers it
+        # reuses a gathered weight across the heads, so later iterations need fewer.
         assert res_counts == ref_counts, f"{where}: GTP calls {res_counts} != {ref_counts}"
-        assert res_counts["all_gather_fwd"] == uses_per_iteration, f"{where}: {res_counts}"
-        assert res_counts["all_gather_bwd"] == uses_per_iteration, f"{where}: {res_counts}"
+        assert 1 <= res_counts["all_gather_fwd"] <= uses_per_iteration, f"{where}: {res_counts}"
+        assert res_counts.get("all_gather_bwd", 0) <= uses_per_iteration, f"{where}: {res_counts}"
         if wgrad_path == "bf16":
             # No accumulation on this branch: every backward reduce-scatters.
             assert res_counts["reduce_scatter"] == uses_per_iteration, f"{where}: {res_counts}"

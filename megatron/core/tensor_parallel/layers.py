@@ -8,7 +8,7 @@ import logging
 import os
 import warnings
 from functools import partial
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -1507,6 +1507,10 @@ class ColumnParallelLinear(torch.nn.Module):
             and not (offloading is not None and offloading.inside_context)
             # The loss is not a vocabulary partition that could be gathered.
             and not (gather_output and self.tp_group.size() > 1)
+            # A forward hook is given this layer's output and may need the logits (cached-logits
+            # distillation and logits saving do); the chunked head would hand it the loss.
+            and not self._forward_hooks
+            and not torch.nn.modules.module._global_forward_hooks
         )
 
     def forward_chunked_loss(
@@ -1525,10 +1529,24 @@ class ColumnParallelLinear(torch.nn.Module):
         Under sequence parallelism ``input_`` is the local slice, and the chunk bounds and the
         returned loss cover the full sequence.
 
+        Dispatches through ``__call__``, like the plain projection, so the layer's forward
+        pre-hooks run: the wait on an overlapped parameter all-gather and FSDP's parameter
+        unshard are such hooks, and the weight is not current before them.
+
         Returns:
             The per-token loss, [b, s].
         """
-        weight = self.weight if weight is None else weight
+        return self(input_, weight=weight, chunked_loss=(chunk_loss_fn, upstream, num_chunks))
+
+    def _forward_chunked_loss(
+        self,
+        input_: torch.Tensor,
+        weight: torch.Tensor,
+        chunk_loss_fn: Callable[[torch.Tensor, int, int], torch.Tensor],
+        upstream: Optional[torch.Tensor],
+        num_chunks: int,
+    ) -> torch.Tensor:
+        """``forward`` for a chunked loss; see ``forward_chunked_loss``."""
         assert self.supports_chunked_loss(weight, runtime_gather_output=False)
         bias = self.bias if not self.skip_bias_add else None
         if self.allreduce_dgrad or self.sequence_parallel or self.disable_grad_reduce:
@@ -1562,7 +1580,8 @@ class ColumnParallelLinear(torch.nn.Module):
         runtime_gather_output: Optional[bool] = None,
         inference_tp_ag_barrier: bool = False,
         output_dtype: Optional[torch.dtype] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        chunked_loss: Optional[tuple] = None,
+    ) -> Union[Tuple[torch.Tensor, Optional[torch.Tensor]], torch.Tensor]:
         """Forward of ColumnParallelLinear
 
         Args:
@@ -1580,10 +1599,15 @@ class ColumnParallelLinear(torch.nn.Module):
                 (``megatron.core.inference.communication.torch_symm_triton.collectives``).
             output_dtype (torch.dtype, optional): GEMM output dtype for this call.
                 Default None means the `output_dtype` arg in the constructor will be used.
+            chunked_loss (tuple, optional): ``(chunk_loss_fn, upstream, num_chunks)``, set by
+                ``forward_chunked_loss`` only. The projection is then fused with its loss and
+                the per-token loss is returned in place of the logits.
 
         Returns:
             - output
             - bias
+
+            With ``chunked_loss``, the per-token loss, [b, s], alone.
 
         """
         if weight is None:
@@ -1605,6 +1629,9 @@ class ColumnParallelLinear(torch.nn.Module):
                     f"supplied weight's shape is {tuple(weight.shape)}, "
                     f"not {expected_shape} as expected"
                 )
+
+        if chunked_loss is not None:
+            return self._forward_chunked_loss(input_, weight, *chunked_loss)
 
         bias = self.bias if not self.skip_bias_add else None
 

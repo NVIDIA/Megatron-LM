@@ -241,8 +241,8 @@ class LanguageModule(MegatronModule):
         elif supports is None or not supports(output_weight, runtime_gather_output):
             reason = (
                 "the output layer does not support it here (frozen or detached weight, output "
-                "gathered across tensor-parallel ranks, deferred embedding wgrad or CPU "
-                "offloading)"
+                "gathered across tensor-parallel ranks, deferred embedding wgrad, CPU "
+                "offloading or a forward hook that is given the logits)"
             )
         elif is_observing_tensor("output_logits"):
             reason = "the output logits are being observed"
@@ -289,7 +289,10 @@ class LanguageModule(MegatronModule):
             )
 
         upstream = None
-        if torch.is_grad_enabled() and hidden_states.requires_grad:
+        head_weight = self.output_layer.weight if output_weight is None else output_weight
+        # The head weight alone can need the gradient: hidden states that arrive detached
+        # still train it.
+        if torch.is_grad_enabled() and (hidden_states.requires_grad or head_weight.requires_grad):
             # The loss function sums loss * loss_mask and the schedule scales that sum by
             # grad_scale_func, so this is the gradient that will reach the per-token loss.
             upstream = loss_mask.to(torch.float32)
