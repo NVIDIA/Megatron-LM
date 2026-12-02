@@ -3072,6 +3072,10 @@ class ParamAndGradBuffer:
                                         fp8_discard_transpose_cache(_param)
                     # Raise error if a meta parameter still exists after initialization.
                     assert not p.is_meta, (self.param_to_name[p], module_reset_flag)
+                    # DEBUG ONLY (007): sharding-independent init when MCORE_DBG_DET_INIT=1.
+                    from megatron.core import det_init_debug as _dbg_det_init
+
+                    _dbg_det_init.apply(self.param_to_name[p], p)
 
                     p_local = to_local_if_dtensor(p)
 

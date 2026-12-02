@@ -114,6 +114,55 @@ def test_quantized_dbuffer_quantization_matches_te(
 
 
 @requires_mxfp8
+def test_quantized_dbuffer_quantize_rounds_to_source_dtype_first(distributed_setup):
+    """source_dtype matches TE's quantize_master_weights(): FP32 -> model dtype -> MXFP8.
+
+    The master holds BF16 values, about 1/16 of which sit exactly on E4M3 rounding
+    ties, plus updates far below half a BF16 ULP. Rounding to BF16 first discards the
+    updates, so the codes equal those of the BF16 values; quantizing the FP32 master
+    directly breaks the ties toward the update.
+    """
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    shapes = [(128, 128), (128, 128), (64, 64), (32, 64)]
+    quantized = QuantizedDBuffer.empty(mesh, [Replicate()], shapes, device).view(
+        (BlockAtomic(32),)
+    )
+    main_weight = DBuffer(
+        mesh, (BlockAtomic(32),), quantized.rowwise_data.layout, torch.float32, device
+    )
+    torch.manual_seed(1234 + distributed_setup.rank)
+    bf16_values = torch.randn_like(main_weight.local_buffer).bfloat16().float()
+    # 2^-12 relative is below half a BF16 ULP (at least 2^-9 relative).
+    signs = torch.randint_like(bf16_values, 2) * 2 - 1
+    main_weight.local_buffer.copy_(bf16_values + signs * bf16_values.abs() * 2.0**-12)
+    assert torch.equal(main_weight.local_buffer.bfloat16().float(), bf16_values)
+
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
+    references = [
+        quantizer(main_weight.get_tensor_view(index).bfloat16()) for index in range(len(shapes))
+    ]
+    attributes = ("_rowwise_data", "_columnwise_data", "_rowwise_scale_inv", "_columnwise_scale_inv")
+
+    quantized.quantize_(main_weight, source_dtype=torch.bfloat16)
+    for index, reference in enumerate(references):
+        view = quantized.get_tensor_view(index)
+        for attribute in attributes:
+            actual, expected = getattr(view, attribute), getattr(reference, attribute)
+            torch.testing.assert_close(
+                actual, expected[: actual.shape[0], : actual.shape[1]], rtol=0, atol=0
+            )
+
+    # Without source_dtype, the sub-ULP updates break ties and change some codes.
+    quantized.quantize_(main_weight)
+    changed = torch.zeros((), dtype=torch.int64, device=device)
+    for index, reference in enumerate(references):
+        changed += quantized.get_tensor_view(index)._rowwise_data.ne(reference._rowwise_data).sum()
+    torch.distributed.all_reduce(changed)
+    assert changed.item() > 0
+
+
+@requires_mxfp8
 def test_quantized_dbuffer_updated_tensor_supports_gemm(distributed_setup):
     """Compute tensors prepare gathered scales for rowwise and columnwise GEMMs."""
     device = distributed_setup.device

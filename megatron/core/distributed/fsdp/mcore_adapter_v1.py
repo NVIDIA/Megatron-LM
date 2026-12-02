@@ -253,6 +253,9 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
         )
         self.param_and_grad_buffer = self.module.param_and_grad_buffer
         self.no_sync = self.module.no_sync
+        from megatron.core import det_init_debug as _dbg_det_init  # DEBUG ONLY (007)
+
+        _dbg_det_init.report("v1 init")
         self.start_param_sync = self.module.start_param_sync
         self.start_grad_sync = self.module.start_grad_sync
         self.finish_grad_sync = self.module.finish_grad_sync
