@@ -3220,9 +3220,9 @@ def _add_tokenizer_args(parser):
 def _add_data_args(parser):
     from megatron.training.config import DataloaderConfig
 
-    # The loader options (--dataloader-type, --num-workers, --no-data-sharding, --no-pin-memory,
-    # --no-persistent-workers) come from DataloaderConfig's fields; drop_last stays config-only
-    # until the loader consumers read it.
+    # The loader options (--dataloader-type, --num-workers, --dataloader-prefetch-factor,
+    # --no-data-sharding, --no-pin-memory, --no-persistent-workers) come from DataloaderConfig's
+    # fields; drop_last stays config-only until the loader consumers read it.
     ArgumentGroupFactory(DataloaderConfig, exclude=["drop_last"]).build_group(parser, "dataloader")
 
     group = parser.add_argument_group(title='data and dataloader')
