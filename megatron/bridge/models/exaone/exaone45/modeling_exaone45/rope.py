@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.transformer_config import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.transformer_config import (
     Exaone45TransformerConfig,
 )
 from megatron.core.models.common.embeddings.rope_utils import (

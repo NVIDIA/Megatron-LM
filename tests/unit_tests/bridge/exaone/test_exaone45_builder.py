@@ -28,7 +28,7 @@ from megatron.bridge.models.common.te_layers import TERowParallelLinearLayerNorm
 from megatron.bridge.models.exaone.exaone45.exaone45_bridge import Exaone45Bridge
 from megatron.bridge.models.exaone.exaone45.exaone45_builder import Exaone45ModelBuilder
 from megatron.bridge.models.exaone.exaone45.exaone45_config import Exaone45ModelConfig
-from megatron.bridge.models.exaone.exaone45.exaone45_layer_spec import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.exaone45_layer_spec import (
     exaone_45_transformer_layer_spec,
 )
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
@@ -37,7 +37,7 @@ from megatron.core.transformer import TransformerLayer
 from megatron.training.models.gpt import GPTModelBuilder
 
 _BUILDER_MODULE = "megatron.bridge.models.exaone.exaone45.exaone45_builder"
-_MODEL_MODULE = "megatron.bridge.models.exaone.exaone45.modelling_exaone45.model"
+_MODEL_MODULE = "megatron.bridge.models.exaone.exaone45.modeling_exaone45.model"
 
 
 def _make_hf_config(*, mtp_num_layers: int = 0) -> Exaone4_5_Config:

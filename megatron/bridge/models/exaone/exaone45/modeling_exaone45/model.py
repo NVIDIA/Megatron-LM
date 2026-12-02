@@ -20,13 +20,13 @@ from typing import TYPE_CHECKING, Optional
 import torch
 from transformers.models.exaone4_5.configuration_exaone4_5 import Exaone4_5_Config
 
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.rope import get_rope_index
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.text_model import Exaone45GPTModel
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.transformer_config import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.rope import get_rope_index
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.text_model import Exaone45GPTModel
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.transformer_config import (
     Exaone45TransformerConfig,
     get_vision_model_config,
 )
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.utils import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.utils import (
     AllGatherVisionEmbeddings,
     Exaone45_cp_split,
     PatchMergerSubmodules,
@@ -35,7 +35,7 @@ from megatron.bridge.models.exaone.exaone45.modelling_exaone45.utils import (
     reorganize_inputs,
     split_data_cp_rank,
 )
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.vision_model import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.vision_model import (
     Exaone45VisionModel,
 )
 from megatron.core import InferenceParams, tensor_parallel
@@ -171,7 +171,7 @@ class Exaone45Model(MegatronModule):
             language_transformer_config.mtp_num_layers is not None
             and language_transformer_config.mtp_num_layers >= 1
         ):
-            from megatron.bridge.models.exaone.exaone45.exaone45_layer_spec import (
+            from megatron.bridge.models.exaone.exaone45.modeling_exaone45.exaone45_layer_spec import (
                 exaone_45_mtp_block_spec,
             )
 

@@ -34,11 +34,11 @@ from megatron.bridge.models.conversion.model_bridge import get_model_bridge
 from megatron.bridge.models.conversion.param_mapping import AutoMapping
 from megatron.bridge.models.exaone.exaone45.exaone45_bridge import Exaone45Bridge
 from megatron.bridge.models.exaone.exaone45.exaone45_config import Exaone45ModelConfig
-from megatron.bridge.models.exaone.exaone45.exaone45_layer_spec import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.exaone45_layer_spec import (
     exaone_45_mtp_block_spec,
     exaone_45_transformer_layer_spec,
 )
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.transformer_config import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.transformer_config import (
     get_vision_model_config,
 )
 from megatron.bridge.models.transformer_config import TransformerConfig

@@ -26,19 +26,19 @@ from transformers.models.exaone4_5.configuration_exaone4_5 import Exaone4_5_Conf
 
 from megatron.bridge.models.exaone.exaone45.exaone45_bridge import Exaone45Bridge
 from megatron.bridge.models.exaone.exaone45.exaone45_builder import Exaone45ModelBuilder
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.model import Exaone45Model
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.rope import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.model import Exaone45Model
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.rope import (
     Exaone45MultimodalRotaryEmbedding,
 )
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.text_model import Exaone45GPTModel
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.transformer_block import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.text_model import Exaone45GPTModel
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.transformer_block import (
     Exaone45VisionTransformerBlock,
 )
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.utils import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.utils import (
     Exaone45VisionPatchMerger,
     PatchMergerSubmodules,
 )
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.vision_model import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.vision_model import (
     Exaone45VisionModel,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -48,8 +48,8 @@ from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
-_MODELLING = "megatron.bridge.models.exaone.exaone45.modelling_exaone45"
-_VISION_MODULE = f"{_MODELLING}.vision_model"
+_MODELING = "megatron.bridge.models.exaone.exaone45.modeling_exaone45"
+_VISION_MODULE = f"{_MODELING}.vision_model"
 
 IMAGE, VIDEO, VISION_START, VISION_END = 67, 68, 73, 74
 # One image (2 placeholders) and one video (1 placeholder) between text tokens.
@@ -102,7 +102,7 @@ def test_patch_merger_builds_its_linears_in_its_tensor_parallel_group():
     )
     tp_group = object()
 
-    with patch(f"{_MODELLING}.utils.build_module") as build_module:
+    with patch(f"{_MODELING}.utils.build_module") as build_module:
         Exaone45VisionPatchMerger(config, submodules, tp_group=tp_group)
 
     built = {call.args[0]: call.kwargs for call in build_module.call_args_list}
@@ -505,7 +505,7 @@ class TestVisionUniformRecompute:
     def test_every_layer_runs_once_in_order(self, monkeypatch, depth, recompute_num_layers):
         # Run each chunk directly: the chunk boundaries are under test, not checkpointing.
         monkeypatch.setattr(
-            f"{_MODELLING}.transformer_block.tensor_parallel",
+            f"{_MODELING}.transformer_block.tensor_parallel",
             SimpleNamespace(checkpoint=lambda function, _distribute, *args: function(*args)),
         )
         calls = []

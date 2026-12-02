@@ -20,13 +20,13 @@ from typing import Optional
 import torch
 from torch.nn import functional as F
 
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.transformer_block import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.transformer_block import (
     Exaone45VisionTransformerBlock,
 )
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.transformer_config import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.transformer_config import (
     Exaone45TransformerConfig,
 )
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.utils import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.utils import (
     Exaone45VisionPatchEmbed,
     Exaone45VisionPatchMerger,
     Exaone45VisionRotaryEmbedding,

@@ -22,7 +22,7 @@ from typing import Optional, Union
 import torch
 from torch import nn
 
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.transformer_config import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.transformer_config import (
     Exaone45TransformerConfig,
 )
 from megatron.core import mpu

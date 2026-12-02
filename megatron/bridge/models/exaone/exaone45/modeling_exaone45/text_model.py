@@ -23,7 +23,7 @@ from typing import Literal, Optional
 import torch
 from torch import Tensor
 
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.rope import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.rope import (
     Exaone45MultimodalRotaryEmbedding,
 )
 from megatron.bridge.models.logit_dtype import logit_dtype_kwarg

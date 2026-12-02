@@ -32,10 +32,10 @@ from megatron.bridge.models.conversion.param_mapping import (
     ReplicatedMapping,
 )
 from megatron.bridge.models.exaone.exaone45.exaone45_config import Exaone45ModelConfig
-from megatron.bridge.models.exaone.exaone45.exaone45_layer_spec import (
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.exaone45_layer_spec import (
     exaone_45_transformer_layer_spec,
 )
-from megatron.bridge.models.exaone.exaone45.modelling_exaone45.model import Exaone45Model
+from megatron.bridge.models.exaone.exaone45.modeling_exaone45.model import Exaone45Model
 
 # TERowParallelLinearLayerNorm is a row-parallel linear with a post-layernorm on its output.
 AutoMapping.register_module_type("TERowParallelLinearLayerNorm", "row")
