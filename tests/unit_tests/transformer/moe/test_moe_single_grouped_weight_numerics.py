@@ -35,7 +35,11 @@ from megatron.training.global_vars import (
 from megatron.training.training import force_param_sync, setup_model_and_optimizer
 from megatron.training.utils import get_device_arch_version
 from tests.unit_tests.dist_checkpointing import TempNamedDir
-from tests.unit_tests.test_utilities import Utils, sync_checkpoint_config
+from tests.unit_tests.test_utilities import (
+    Utils,
+    sync_checkpoint_config,
+    te_reads_legacy_grouped_env,
+)
 
 try:
     from transformer_engine.pytorch.fp8 import check_fp8_support, check_nvfp4_support
@@ -47,6 +51,33 @@ except ImportError:
     _NO_FP8_REASON = "Transformer Engine FP8 support is unavailable"
     _NVFP4_AVAILABLE = False
     _NO_NVFP4_REASON = "Transformer Engine NVFP4 support is unavailable"
+
+
+def _process_groups():
+    """Return the process groups currently registered with torch.distributed."""
+    if not torch.distributed.is_initialized():
+        return set()
+    return set(torch.distributed.distributed_c10d._world.pg_map)
+
+
+def _destroy_process_groups_created_since(groups_before):
+    """Destroy the process groups created after groups_before was taken.
+
+    parallel_state.destroy_model_parallel() only drops its references to the NCCL groups (see
+    #6897), so each model-parallel lifetime in a shared pytest process leaves its communicators
+    behind. On GB200 the GPU memory they keep (outside the PyTorch allocator) eventually makes a
+    later collective fail with "Invalid access of peer GPU memory over nvlink". Only this test's
+    groups are destroyed: earlier groups may still be referenced by global state, such as
+    Transformer Engine's FP8 amax reduction buffers. Every rank destroys the groups in the same
+    order. Remove once #7029 lands.
+    """
+    if not torch.distributed.is_initialized():
+        return
+    default_group = torch.distributed.distributed_c10d._get_default_group()
+    torch.cuda.synchronize()
+    for group in list(torch.distributed.distributed_c10d._world.pg_map):
+        if group is not default_group and group not in groups_before:
+            torch.distributed.destroy_process_group(group)
 
 
 _SEED = 1234
@@ -94,6 +125,14 @@ def _skip_if_unsupported(precision: str) -> None:
         pytest.skip(_NO_NVFP4_REASON)
 
 
+def _bf16_grouped_mlp_fusion_supported() -> bool:
+    """Require the real hardware and cuDNN capability check when TE exposes BF16 fusion."""
+    from transformer_engine.pytorch.ops.fused import grouped_mlp
+
+    fused_cls = getattr(grouped_mlp, "GroupedMLP_CuTeGEMMGLUBf16", None)
+    return fused_cls is not None and fused_cls.is_supported()
+
+
 class TestMoESingleGroupedWeightNumerics:
     """Numerical parity tests for MoE single grouped weights under DistOpt."""
 
@@ -105,12 +144,15 @@ class TestMoESingleGroupedWeightNumerics:
         self._old_single_param_env = os.environ.get("NVTE_GROUPED_LINEAR_SINGLE_PARAM")
         self._old_cutedsl_fused_grouped_mlp_env = os.environ.get("NVTE_CUTEDSL_FUSED_GROUPED_MLP")
         os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
-        os.environ["NVTE_GROUPED_LINEAR_SINGLE_PARAM"] = "1"
-        os.environ["NVTE_CUTEDSL_FUSED_GROUPED_MLP"] = "1"
+        if te_reads_legacy_grouped_env():
+            os.environ["NVTE_GROUPED_LINEAR_SINGLE_PARAM"] = "1"
+            os.environ["NVTE_CUTEDSL_FUSED_GROUPED_MLP"] = "1"
+        self._process_groups_before = _process_groups()
 
     def teardown_method(self, method):
         try:
             self._cleanup()
+            _destroy_process_groups_created_since(self._process_groups_before)
         finally:
             if self._old_single_param_env is None:
                 os.environ.pop("NVTE_GROUPED_LINEAR_SINGLE_PARAM", None)
@@ -333,7 +375,11 @@ class TestMoESingleGroupedWeightNumerics:
         assert num_checked > 0, f"Did not find any {precision} grouped params to verify"
 
     def assert_execution_path_is_exercised(
-        self, model, use_transformer_engine_op_fuser: bool, after_forward: bool = False
+        self,
+        model,
+        use_transformer_engine_op_fuser: bool,
+        after_forward: bool = False,
+        precision: str | None = None,
     ):
         grouped_mlps = [
             module for module in model.modules() if module.__class__.__name__ == "TEGroupedMLP"
@@ -347,6 +393,19 @@ class TestMoESingleGroupedWeightNumerics:
                 (module._fused_ops is not None) == use_transformer_engine_op_fuser
                 for module in grouped_mlps
             ), "Unexpected TEGroupedMLP fused-op construction state"
+            if (
+                use_transformer_engine_op_fuser
+                and precision == "bf16"
+                and _bf16_grouped_mlp_fusion_supported()
+            ):
+                for module in grouped_mlps:
+                    (sequence,) = module._fused_ops
+                    selected = [
+                        (type(op).__name__, tuple(indices))
+                        for group in sequence._module_groups
+                        for op, indices in group._forward_ops
+                    ]
+                    assert selected == [("GroupedMLP_CuTeGEMMGLUBf16", (0, 1, 2))], selected
 
     def run_training_case(
         self,
@@ -403,7 +462,7 @@ class TestMoESingleGroupedWeightNumerics:
             losses.append(loss.detach().float().cpu())
 
         self.assert_execution_path_is_exercised(
-            model[0], use_transformer_engine_op_fuser, after_forward=True
+            model[0], use_transformer_engine_op_fuser, after_forward=True, precision=precision
         )
         return torch.stack(losses)
 
@@ -736,10 +795,13 @@ class TestMoESingleGroupedWeightNumerics:
     )
     @pytest.mark.parametrize("gradient_accumulation_fusion", [False, True])
     def test_single_grouped_weight_parity_with_primary_param_gather(
-        self, precision, gradient_accumulation_fusion
+        self, precision, gradient_accumulation_fusion, monkeypatch
     ):
         """Compare single vs discrete MoE weights with primary param gather enabled if applicable."""
         _skip_if_unsupported(precision)
+        if precision == "bf16" and _bf16_grouped_mlp_fusion_supported():
+            # Tolerance-based parity exercises the fused BF16 scale-gradient atomics.
+            monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
         self.run_parity_case(
             precision=precision,
             primary_param_gather=True,
@@ -765,10 +827,13 @@ class TestMoESingleGroupedWeightNumerics:
     )
     @pytest.mark.parametrize("gradient_accumulation_fusion", [False, True])
     def test_single_grouped_weight_parity_without_primary_param_gather(
-        self, precision, gradient_accumulation_fusion
+        self, precision, gradient_accumulation_fusion, monkeypatch
     ):
         """Compare single vs discrete MoE weights when primary weights stay BF16."""
         _skip_if_unsupported(precision)
+        if precision == "bf16" and _bf16_grouped_mlp_fusion_supported():
+            # Tolerance-based parity exercises the fused BF16 scale-gradient atomics.
+            monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "1")
         self.run_parity_case(
             precision=precision,
             primary_param_gather=False,

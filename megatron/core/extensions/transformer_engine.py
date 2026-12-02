@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import enum
+import functools
 import importlib
 import inspect
 import io
@@ -26,6 +27,8 @@ from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedState
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
 from megatron.core.model_parallel_config import ModelParallelConfig
+from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
+from megatron.core.ops.linear.ordered import tp_shard_row_linear
 from megatron.core.ops.norm.torch_norm import LayerNormInterface
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.parallel_state import (
@@ -48,13 +51,18 @@ from megatron.core.tensor_parallel.layers import (
     _initialize_affine_weight_cpu,
     set_tensor_model_parallel_attributes,
 )
-from megatron.core.tensor_parallel.mappings import gather_from_tensor_model_parallel_region
+from megatron.core.tensor_parallel.mappings import (
+    gather_from_tensor_model_parallel_region,
+    reduce_from_tensor_model_parallel_region,
+    reduce_scatter_to_sequence_parallel_region,
+)
 from megatron.core.tensor_parallel.random import (
     get_cuda_rng_tracker,
     get_data_parallel_rng_tracker_name,
     get_expert_parallel_rng_tracker_name,
 )
 from megatron.core.tensor_parallel.utils import divide
+from megatron.core.transformer.custom_layers import batch_invariant_kernels as bi_kernels
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.module import is_first_microbatch_tracked
@@ -1298,6 +1306,14 @@ class TENorm:
         return cast(LayerNormInterface, instance)
 
 
+class _BITPForward(enum.Enum):
+    """How a row-parallel TELinear does its forward TP reduction (see TELinear.__init__)."""
+
+    TE = enum.auto()  # TE's linear and reduction (stock; also batch-invariant at TP <= 2)
+    ORDERED_REDUCE = enum.auto()  # TE's local GEMM, then Megatron's ordered reduction
+    SHARD_GEMMS = enum.auto()  # Megatron's shard GEMMs and shard-order reduction
+
+
 class TELinear(te.pytorch.Linear):
     """Wrapper for the Transformer-Engine's `Linear` layer.
 
@@ -1462,6 +1478,38 @@ class TELinear(te.pytorch.Linear):
                 tp_size = 1
                 tp_group_for_te = None
 
+        # Batch-invariant row-parallel forward (ops/linear/ordered.py):
+        # - SHARD_GEMMS (batch_invariant_tp_shards > TP): the K dim is cut into fixed shards and
+        #   forward() computes this rank's shard GEMMs and folds all shards in order, so the bits
+        #   do not depend on the TP size (the backward stays the stock row-parallel one).
+        # - ORDERED_REDUCE (TP >= 3): NCCL's summation order for an element depends on where it
+        #   sits in the message, so TE runs the local GEMM only and Megatron reduces with the
+        #   fixed rank-order sum. TP = 2 is a single commutative addition and stays in TE.
+        tp_shards = self.config.batch_invariant_tp_shards
+        bi_row = parallel_mode == "row" and not is_expert and self.config.batch_invariant_mode
+        self._bi_tp_local_shards = divide(tp_shards, tp_size) if bi_row and tp_shards else 1
+        if self._bi_tp_local_shards > 1:
+            self._bi_tp_forward = _BITPForward.SHARD_GEMMS
+        elif bi_row and tp_size >= 3:
+            self._bi_tp_forward = _BITPForward.ORDERED_REDUCE
+        else:
+            self._bi_tp_forward = _BITPForward.TE
+        # Set by a caller that runs the TP communication itself (shared-expert overlap): the
+        # forward then returns this rank's partial and the caller reduces it.
+        self.bi_tp_reduce_by_caller = False
+        if self._bi_tp_forward is not _BITPForward.TE:
+            input_size = divide(input_size, tp_size)
+            te_parallel_mode = None
+            tp_size = 1
+            tp_group_for_te = None
+            # TE runs the local GEMM only (or nothing, with shard GEMMs): it must not reduce
+            # (userbuffers / symmetric all-reduce) nor add the bias before the reduction; the
+            # bias is added after it in forward().
+            extra_kwargs.pop("symmetric_ar_type", None)
+            for key in ("ub_overlap_rs", "ub_overlap_ag", "ub_split_rs", "ub_atomic_gemm_rs"):
+                if key in extra_kwargs:
+                    extra_kwargs[key] = False
+
         self.te_quant_params: Optional[TEQuantizationParams] = None
         quant_config = get_quant_config_or_none(name, config.quant_recipe)
         self.finish_init(quant_config)
@@ -1492,7 +1540,8 @@ class TELinear(te.pytorch.Linear):
                 ),
                 init_method=condition_init_method(config, init_method),
                 bias=bias,
-                return_bias=self.te_return_bias,
+                return_bias=self.te_return_bias
+                or (self._bi_tp_forward is _BITPForward.ORDERED_REDUCE and bias),
                 parallel_mode=te_parallel_mode,
                 **extra_kwargs,
             )
@@ -1513,6 +1562,95 @@ class TELinear(te.pytorch.Linear):
         tp_group = get_tensor_model_parallel_group_if_none(tp_group, is_expert=is_expert)
         self._tp_group = tp_group
 
+    def _set_bi_row_parallel_attributes(self):
+        """Restore row-parallel parameter metadata on a layer built with TE parallel_mode=None.
+
+        TE marks a parallel_mode=None weight as split along dim 0; the weight is the dim-1
+        shard of a row-parallel layer. The bias is replicated, and under sequence
+        parallelism its gradient is reduced over TP like the one TE's row mode marks.
+        """
+        self.weight.tensor_model_parallel = True
+        self.weight.partition_dim = 1
+        self.weight.partition_stride = 1
+        if self.use_bias:
+            self.bias.tensor_model_parallel = False
+            self.bias.sequence_parallel = self.config.sequence_parallel
+
+    def reset_parameters(self, defer_init=False):
+        """Reset parameters (keeping the row-parallel metadata, see above)."""
+        super().reset_parameters(defer_init=defer_init)
+        if self._bi_tp_forward is not _BITPForward.TE and not defer_init:
+            self._set_bi_row_parallel_attributes()
+
+    def _bi_tp_can_direct(self) -> bool:
+        """Whether this execution mode can use direct-output TE GEMMs and stock TP backward.
+
+        MXFP8 compute keeps TE's quantizers and autograd, then reduces its BF16 partials
+        through the ordered collective fallback. The direct path accepts unquantized GEMMs.
+        """
+        return (
+            self._bi_tp_forward is _BITPForward.ORDERED_REDUCE
+            and not self.config.cpu_offloading
+            and not self.config.delay_wgrad_compute
+            and (
+                not bi_kernels.is_batch_invariant_mode_enabled()
+                or bi_kernels.get_batch_invariant_backend() == "te_native"
+            )
+            and not self.bi_tp_reduce_by_caller
+            and _resolve_is_first_microbatch(self) is None
+            and not getattr(self.weight, "overwrite_main_grad", False)
+            and not getattr(self, "is_fsdp2", False)
+            and self.te_quant_params is None
+            and not self.config.fp8_param
+            and not self.config.fp4_param
+            and not FP8GlobalStateManager.is_fp8_enabled()
+        )
+
+    def _bi_tp_reduce(self, out):
+        """Batch-invariant forward TP reduction of the local GEMM output (see __init__).
+
+        Called from forward() in ORDERED_REDUCE mode (TP >= 3): the ordered
+        reduce-scatter (SP) or all-reduce of ``mappings.py``, then the bias.
+        """
+        bias = None
+        if self.use_bias:
+            out, bias = out
+        if self.config.sequence_parallel:
+            out = reduce_scatter_to_sequence_parallel_region(
+                out, group=self._tp_group, ordered=use_ordered_tp_reduce(self._tp_group, out.dtype)
+            )
+        else:
+            out = reduce_from_tensor_model_parallel_region(
+                out, group=self._tp_group, ordered=use_ordered_tp_reduce(self._tp_group, out.dtype)
+            )
+        return self._bi_finish_bias(out, bias)
+
+    def _bi_finish_bias(self, out, bias):
+        """Return the bias (te_return_bias) or add it once, after the TP reduction.
+
+        As stock row-parallel TE does; shared by _bi_tp_reduce and _bi_tp_row_forward.
+        """
+        if self.te_return_bias or bias is None:
+            return out, bias
+        return out + bias, None
+
+    def _bi_tp_row_forward(self, x):
+        """Local or fixed-shard GEMMs into symmetric scratch, followed by ordered pull.
+
+        The one-partial path uses TE GEMMs for forward and backward; fixed shards keep
+        their existing batched GEMM definition. Unavailable scratch falls back to all-to-all.
+        """
+        out = tp_shard_row_linear(
+            x,
+            self.weight,
+            self._tp_group,
+            self._bi_tp_local_shards,
+            self.config.sequence_parallel,
+            wgrad_into_main_grad=self.config.gradient_accumulation_fusion,
+            use_te_gemm=self._bi_tp_forward is _BITPForward.ORDERED_REDUCE,
+        )
+        return self._bi_finish_bias(out, self.bias if self.use_bias else None)
+
     def finish_init(self, quantization_config: QuantizationConfig):
         """Post-init of quantization override"""
         if quantization_config is None:
@@ -1528,14 +1666,34 @@ class TELinear(te.pytorch.Linear):
             self.te_quant_params, self.training, is_context_quantized
         )
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Forward."""
+    def _te_forward(self, x: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Run TE's linear; inference padding wraps this before any caller-side TP reduction."""
         _is_first_microbatch = _resolve_is_first_microbatch(self)
         quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
 
         with quant_context:
             out = super().forward(x, is_first_microbatch=_is_first_microbatch)
         self.is_first_microbatch = False
+        return out
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Forward."""
+        if self._bi_tp_forward is _BITPForward.SHARD_GEMMS:
+            return self._bi_tp_row_forward(x)
+        if (
+            self._bi_tp_can_direct()
+            and x.dtype in (torch.bfloat16, torch.float32)
+            and self.weight.dtype == x.dtype
+            and not torch.is_autocast_enabled()
+        ):
+            return self._bi_tp_row_forward(x)
+        out = self._te_forward(x)
+
+        if self._bi_tp_forward is _BITPForward.ORDERED_REDUCE:
+            if self.bi_tp_reduce_by_caller:
+                assert not self.use_bias, "the caller-side TP reduction does not add the bias"
+                return out, None
+            return self._bi_tp_reduce(out)
 
         # TE only returns a tuple when return_bias is True, otherwise
         # it returns a single Tensor, we always want to return two
@@ -2347,6 +2505,11 @@ class TEGatedDeltaNetAttention(torch.nn.Module):
 _te_dpa_supports_softcap = (
     "softcap" in inspect.signature(te.pytorch.DotProductAttention.__init__).parameters
 )
+_te_dpa_supports_no_load_balance = (
+    hasattr(getattr(te.pytorch, "CPLoadBalancingStrategy", None), "NO_LOAD_BALANCE")
+    and "load_balancing_strategy"
+    in inspect.signature(te.pytorch.DotProductAttention.set_context_parallel_group).parameters
+)
 
 
 class TEDotProductAttention(te.pytorch.DotProductAttention):
@@ -2435,6 +2598,30 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
 
         if is_te_min_version("0.12.0", check_equality=False):
             self.te_forward_mask_type = True
+
+        # Batch-invariant CP is TE's all-gather CP: each local query chunk runs one FA4 call
+        # (num_splits=1) on the gathered K/V prefix, the same per-row computation as at CP=1.
+        if self.config.batch_invariant_mode and self.config.context_parallel_size > 1:
+            assert cp_comm_type == "all_gather", (
+                "Batch-invariant context parallelism supports only cp_comm_type='all_gather', "
+                f"got {cp_comm_type!r}."
+            )
+            assert is_te_min_version("2.20.0"), (
+                "Batch-invariant all-gather context parallelism needs FlashAttention 4 in TE's "
+                f"context-parallel attention (Transformer-Engine >= 2.20.0), found "
+                f"v{get_te_version()}."
+            )
+            assert self.config.flash_attention_version == 4, (
+                "Batch-invariant all-gather context parallelism supports only "
+                f"flash_attention_version=4, got {self.config.flash_attention_version}."
+            )
+            assert (
+                self.config.softmax_type == "vanilla"
+            ), "Batch-invariant context parallelism supports only softmax_type='vanilla'."
+            assert not (self.config.qk_clip or self.config.log_max_attention_logit), (
+                "Batch-invariant context parallelism does not support qk_clip or "
+                "log_max_attention_logit."
+            )
 
         # This check is important as CP config can be disabled while having a valid CP group
         # Example - Disabling CP for encoder while a valid CP group exists for decoder
@@ -2568,6 +2755,60 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             **extra_kwargs,
         )
 
+        # TE creates a head-sharded learnable softmax_offset but does not mark it TP.
+        # Mark it so clip-norm includes every rank's sink grads. The helper asserts
+        # that TE has not already set the tensor-parallel attributes.
+        if self.config.softmax_type == "learnable":
+            set_tensor_model_parallel_attributes(self.softmax_offset, True, 0, 1)
+
+        if self.config.attention_cp_layout == "contiguous":
+            self.fused_attention.register_forward_hook(
+                self._make_fused_cp_grad_contiguous, with_kwargs=True
+            )
+            cp_comm_type = cp_comm_type or self.cp_comm_type
+            cp_groups = self.cp_group if isinstance(self.cp_group, list) else [self.cp_group]
+            if any(get_pg_size(group) > 1 for group in cp_groups):
+                if cp_comm_type != "all_gather":
+                    raise ValueError("Contiguous attention CP requires cp_comm_type='all_gather'.")
+                if not _te_dpa_supports_no_load_balance:
+                    raise RuntimeError(
+                        "Contiguous attention CP requires a Transformer Engine build with "
+                        "CPLoadBalancingStrategy.NO_LOAD_BALANCE support."
+                    )
+                if self.attention_type != "self":
+                    raise ValueError("Contiguous attention CP only supports self-attention.")
+            self.set_context_parallel_group(
+                self.cp_group, self.cp_global_ranks, self.cp_stream, cp_comm_type
+            )
+
+    @staticmethod
+    def _make_fused_cp_grad_contiguous(_module, _inputs, kwargs, output):
+        """Work around TE's fused THD all-gather backward ignoring gradient strides."""
+        if (
+            kwargs.get("qkv_layout", "").startswith("t")
+            and kwargs.get("cp_comm_type") == "all_gather"
+            and get_pg_size(kwargs.get("cp_group")) > 1
+        ):
+            output = output[0] if isinstance(output, tuple) else output
+            if output.requires_grad:
+                output.register_hook(lambda grad: grad.contiguous())
+
+    def set_context_parallel_group(
+        self, cp_group, cp_global_ranks, cp_stream, cp_comm_type="p2p", load_balancing_strategy=None
+    ):
+        """Keep TE's partition strategy consistent when a caller rebinds the CP group."""
+        cp_groups = cp_group if isinstance(cp_group, list) else [cp_group]
+        if self.config.attention_cp_layout == "contiguous" and any(
+            get_pg_size(group) > 1 for group in cp_groups
+        ):
+            load_balancing_strategy = te.pytorch.CPLoadBalancingStrategy.NO_LOAD_BALANCE
+        kwargs = {}
+        if load_balancing_strategy is not None:
+            kwargs["load_balancing_strategy"] = load_balancing_strategy
+        super().set_context_parallel_group(
+            cp_group, cp_global_ranks, cp_stream, cp_comm_type, **kwargs
+        )
+
     @contextmanager
     def _temporary_runtime_context_parallel_group(
         self, packed_seq_params: Optional[PackedSeqParams]
@@ -2586,11 +2827,11 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             if runtime_cp_group.size() == 1:
                 # Dynamic CP metadata retains the singleton group, while TE
                 # must see CP disabled for this microbatch.
-                super().set_context_parallel_group(None, None, None, self.cp_comm_type)
+                self.set_context_parallel_group(None, None, None, self.cp_comm_type)
             else:
                 if TEDotProductAttention.cp_stream is None:
                     TEDotProductAttention.cp_stream = torch.cuda.Stream()
-                super().set_context_parallel_group(
+                self.set_context_parallel_group(
                     runtime_cp_group,
                     torch.distributed.get_process_group_ranks(runtime_cp_group),
                     TEDotProductAttention.cp_stream,
@@ -2599,9 +2840,9 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             yield
         finally:
             if original_cp_group is None or original_cp_group.size() == 1:
-                super().set_context_parallel_group(None, None, None, self.cp_comm_type)
+                self.set_context_parallel_group(None, None, None, self.cp_comm_type)
             else:
-                super().set_context_parallel_group(
+                self.set_context_parallel_group(
                     original_cp_group,
                     original_cp_global_ranks,
                     TEDotProductAttention.cp_stream,
@@ -2661,6 +2902,48 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             else {}
         )
         qkv_format = packed_seq_kwargs.get('qkv_format', self.qkv_format)
+
+        if self.config.attention_cp_layout == "contiguous" and get_pg_size(self.cp_group) > 1:
+            if attention_bias is not None:
+                raise ValueError("Contiguous attention CP does not support attention bias.")
+            if qkv_format == "sbhd":
+                if attn_mask_type != AttnMaskType.causal:
+                    raise ValueError(
+                        "Padded contiguous attention CP requires THD sequence metadata."
+                    )
+                # Adapt dense inputs to the THD format required by TE's no-load-balance CP.
+                from transformer_engine.pytorch.attention.dot_product_attention.utils import (
+                    get_full_cu_seqlens,
+                )
+
+                seq_length = query.size(0) * self.cp_group.size()
+                cu_seqlens = get_full_cu_seqlens(1, seq_length, query.device)
+                sample_params = PackedSeqParams(
+                    qkv_format="thd",
+                    cu_seqlens_q=cu_seqlens,
+                    cu_seqlens_kv=cu_seqlens,
+                    cu_seqlens_q_padded=cu_seqlens,
+                    cu_seqlens_kv_padded=cu_seqlens,
+                    max_seqlen_q=seq_length,
+                    max_seqlen_kv=seq_length,
+                    pad_between_seqs=False,
+                )
+                outputs = [
+                    self._forward(
+                        q.contiguous(),
+                        k.contiguous(),
+                        v.contiguous(),
+                        None,
+                        attn_mask_type,
+                        packed_seq_params=sample_params,
+                        num_splits=num_splits,
+                        bf16_backward=bf16_backward,
+                    )
+                    for q, k, v in zip(query.unbind(1), key.unbind(1), value.unbind(1))
+                ]
+                return outputs[0].unsqueeze(1) if len(outputs) == 1 else torch.stack(outputs, dim=1)
+            if qkv_format != "thd":
+                raise ValueError("Contiguous attention CP requires SBHD or THD input.")
 
         attention_bias_kwargs = {}
         if attention_bias is not None:
@@ -2840,6 +3123,18 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
             tp_size = get_pg_size(tp_group)
             tp_group_for_te = tp_group
             gtp_remat_group = pg_collection.expt_gtp_remat
+            # TE finalizes GTP-sharded weight gradients inside backward, so their GEMM cannot
+            # be deferred: TE >= 2.21 raises there, and older TE finalized unwritten buffers.
+            if (
+                self.delay_wgrad_compute
+                and gtp_remat_group is not None
+                and gtp_remat_group.size() > 1
+            ):
+                raise ValueError(
+                    "delay_wgrad_compute and overlap_dispatch_backward_with_experts_wgrad are "
+                    "not supported with GTP-sharded grouped expert weights. Disable them or "
+                    "expert GTP weight sharding."
+                )
 
             self.explicit_expert_comm = is_expert and (tp_size > 1 or self.expert_parallel)
 
@@ -4111,6 +4406,9 @@ try:
     _TE_FUSED_PARALLEL_CE_RETURN_ARGMAX = (
         "return_argmax" in inspect.signature(parallel_cross_entropy).parameters
     )
+    _TE_FUSED_PARALLEL_CE_GRAD_QUANTIZER = (
+        "grad_quantizer" in inspect.signature(parallel_cross_entropy).parameters
+    )
     current_te_version = get_te_version()
 
     def te_parallel_cross_entropy(
@@ -4120,11 +4418,15 @@ try:
         is_cg_capturable: bool = False,
         overwrite_input: bool = True,
         return_argmax: bool = False,
+        grad_fp8_format: Optional[str] = None,
     ):
         """Wrapper function for TE's Cross Entropy Loss kernel
 
         With ``return_argmax``, returns ``(loss, argmax)``: the argmax of each row over the full
         vocabulary, found by the loss kernel, or None if this TE version cannot return it.
+
+        With ``grad_fp8_format`` ('e4m3' or 'e5m2'), backward returns the gradient of the logits
+        as an MXFP8 tensor in that format, for an MXFP8 LM head.
         """
         parallel_cross_entropy_kwargs = {
             "label_smoothing": 0.0,
@@ -4140,11 +4442,29 @@ try:
             parallel_cross_entropy_kwargs["is_cg_capturable"] = is_cg_capturable
             # According to TE CrossEntropyFunction, ignore_idx defaults to -100
             parallel_cross_entropy_kwargs["ignore_idx"] = -100
+        if grad_fp8_format is not None:
+            parallel_cross_entropy_kwargs["grad_quantizer"] = _mxfp8_grad_quantizer(grad_fp8_format)
         if return_argmax:
             if not _TE_FUSED_PARALLEL_CE_RETURN_ARGMAX:
                 return parallel_cross_entropy(logits, labels, **parallel_cross_entropy_kwargs), None
             parallel_cross_entropy_kwargs["return_argmax"] = True
         return parallel_cross_entropy(logits, labels, **parallel_cross_entropy_kwargs)
+
+    @functools.lru_cache(maxsize=None)
+    def _mxfp8_grad_quantizer(grad_fp8_format: str):
+        """MXFP8 quantizer (row-wise and column-wise) for the gradient of the logits."""
+        if not _TE_FUSED_PARALLEL_CE_GRAD_QUANTIZER:
+            raise RuntimeError(
+                "An MXFP8 cross entropy gradient (cross_entropy_mxfp8_grad) requires a "
+                "Transformer Engine whose parallel_cross_entropy accepts grad_quantizer."
+            )
+        import transformer_engine_torch as tex
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+        fp8_dtypes = {"e4m3": tex.DType.kFloat8E4M3, "e5m2": tex.DType.kFloat8E5M2}
+        if grad_fp8_format not in fp8_dtypes:
+            raise ValueError(f"grad_fp8_format must be 'e4m3' or 'e5m2', got {grad_fp8_format!r}")
+        return MXFP8Quantizer(fp8_dtypes[grad_fp8_format], rowwise=True, columnwise=True)
 
 except ImportError:
     te_parallel_cross_entropy = None  # type: ignore[assignment, misc]
@@ -4158,10 +4478,13 @@ def te_cross_entropy(
     cuda_graph_capturable: bool = False,
     overwrite_input: bool = True,
     return_argmax: bool = False,
+    grad_fp8_format: str | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
     """Adapt TE cross entropy to the backend target signature and required label stride.
 
     With ``return_argmax``, returns ``(loss, argmax)`` as ``te_parallel_cross_entropy`` does.
+    With ``grad_fp8_format``, backward returns an MXFP8 gradient of the logits, as
+    ``te_parallel_cross_entropy`` does.
     """
     if te_parallel_cross_entropy is None:
         raise RuntimeError("Trying to use a TE block when it's not present.")
@@ -4173,6 +4496,7 @@ def te_cross_entropy(
         cuda_graph_capturable,
         overwrite_input=overwrite_input,
         return_argmax=return_argmax,
+        grad_fp8_format=grad_fp8_format,
     )
 
 
@@ -4238,12 +4562,15 @@ if HAVE_TE and is_te_min_version("2.7.0.dev"):
         fused_topk_with_score_function,
     )
 
-    try:
-        from transformer_engine.pytorch.router import (  # pylint: disable=unused-import
-            mark_qb_bin_bounds_validated,
-        )
-    except ImportError:
-        mark_qb_bin_bounds_validated = None
+    # TE >= 2.21 no longer validates QB bin bounds and keeps this marker only as a deprecated no-op.
+    mark_qb_bin_bounds_validated = None
+    if not is_te_min_version("2.21.0"):
+        try:
+            from transformer_engine.pytorch.router import (  # pylint: disable=unused-import
+                mark_qb_bin_bounds_validated,
+            )
+        except ImportError:
+            pass
 
     try:
         _fused_topk_sig = inspect.signature(fused_topk_with_score_function)
