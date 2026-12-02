@@ -459,6 +459,8 @@ class TestExaoneMoeContextParallelForward:
     def test_context_parallel_logits_match(self, tmp_path_dist_ckpt, cp_comm_type):
         if Utils.world_size % 2:
             pytest.skip("Needs a multiple of 2 ranks.")
+        # TempNamedDir synchronizes the ranks, and the input goes to this rank's device.
+        Utils.initialize_distributed()
         config = _toy_config("k_exaone_2", "bfloat16")
         config.update(
             head_dim=128,
