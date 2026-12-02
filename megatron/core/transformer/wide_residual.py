@@ -27,6 +27,7 @@ from megatron.core.fusions.wide_residual_shortcut.residual_replay import column_
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.residual_connection import (
+    ResidualBranchInput,
     ResidualBranchOutput,
     ResidualConnection,
     ResidualConnectionOperation,
@@ -36,6 +37,7 @@ from megatron.core.transformer.residual_recompute import (
     ResidualStreamRecomputeContext,
     build_recompute_block_end_plan,
 )
+from megatron.core.transformer.residual_streams import ResidualStreamHandoff
 from megatron.core.transformer.streamwise_residual_ops import (
     streamwise_sigmoid_read,
     streamwise_sigmoid_writeback,
@@ -511,7 +513,9 @@ def wide_residual_recompute_enabled(config: TransformerConfig, training: bool) -
 class _FusedWideResidualConnection(StreamwiseSigmoidWideResidualConnection):
     def __init__(self, config, *args, **kwargs):
         if not config.moe_shortcut_wide_residual_norm_fusion:
-            raise ValueError("a fused residual spec requires moe_shortcut_wide_residual_norm_fusion")
+            raise ValueError(
+                "a fused residual spec requires moe_shortcut_wide_residual_norm_fusion"
+            )
         super().__init__(config, *args, **kwargs)
 
 
@@ -543,7 +547,8 @@ class WriteReadNorm(_FusedWideResidualConnection):
         # Stack links must not register neighboring layers as checkpoint submodules.
         self.consumers, self.previous_read = (), None
         self.consumer_formats = ()
-        self.interval = self.pending = None
+        self.interval = None
+        self.handoff = ResidualStreamHandoff()
         self.starts_replay = True
 
     def resolve_formats(self, gemm_format) -> None:
@@ -573,19 +578,6 @@ class WriteReadNorm(_FusedWideResidualConnection):
         if slot is None:
             raise RuntimeError("an MXFP8 consumer took a fused read emitted without gradients")
         install_columns(output, operand, slot)
-
-    def hand(self, item) -> None:
-        """Hand a deferred write or a completed (branch_input, state) pair to this read."""
-        if self.pending is not None:
-            raise RuntimeError("a deferred residual write for this read was not applied")
-        self.pending = item
-
-    def take(self):
-        """Take the item handed to this read, leaving it empty."""
-        item, self.pending = self.pending, None
-        if item is None:
-            raise RuntimeError("no deferred residual write was handed to this fused read")
-        return item
 
     def _open_interval(self) -> ReplayInterval:
         """Start a linked replay interval or continue the previous read's interval."""
@@ -654,9 +646,9 @@ class WriteReadNorm(_FusedWideResidualConnection):
         # Fused seams own their residual replay intervals.
         del hidden_states, fp32_residual_connection, branch_input_dtype
         del execution_context, recompute_context
-        item = self.take()
-        if isinstance(item, tuple):
-            return item
+        item = self.handoff.take()
+        if isinstance(item, ResidualBranchInput):
+            return item.branch_input, item.state
         residual, branch_input = self.apply_write(item)
         return branch_input, (residual,)
 
@@ -675,23 +667,22 @@ class ShortcutAddWideResidualWriteReadNorm(WriteReadNorm):
         compute_read = self.compute_read
         # This seam is the compute read's (its replay interval and epsilon).
         residual, branch_input, shortcut_input = compute_read.apply_write(
-            compute_read.take(), shortcut=self
+            compute_read.handoff.take(), shortcut=self
         )
-        compute_read.hand((branch_input, (residual,)))
+        compute_read.handoff.put(ResidualBranchInput(branch_input, (residual,)))
         return residual, shortcut_input
 
 
 class DeferredWrite(_FusedWideResidualConnection):
     """Hand branch updates to the next layer's read and return the unwritten residual."""
 
-    target: nn.Module | None = None
     # Shortcut adds supply both producers in forward argument order (routed, shared).
     producers: tuple = ()
     update_formats: tuple | None = None
 
-    def link(self, target, layer, gemm_format) -> None:
+    def link(self, handoff, layer, gemm_format) -> None:
         """Bind the next read and resolve each update's gradient format."""
-        object.__setattr__(self, "target", target)
+        self.handoff = handoff
         producers = self.producers or (layer.seam_output_projection(),)
         self.update_formats = tuple(gemm_format(p, layer, gradients=True) for p in producers)
         # Shared updates use one gradient. Compact scales also work for a local GEMM.
@@ -726,7 +717,7 @@ class DeferredWrite(_FusedWideResidualConnection):
             update_formats=self.update_formats,
             compact_grad_scales_for_tp=self.compact_grad_scales_for_tp,
         )
-        self.target.hand(pending)
+        self.handoff.put(pending)
         return state[0]
 
 
@@ -812,6 +803,9 @@ def link_residual_seams(stack, *, prefix: str) -> None:
     have already linked their individual consumers.
     """
     from megatron.core.quantization.utils import get_quant_config_or_none
+    from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
+        DSGroupedSelfAttention,
+    )
     from megatron.core.transformer.moe.moe_layer import MoELayer
 
     # Grouping changes recipe paths. Apply the stack recipe to the final names before
@@ -822,6 +816,7 @@ def link_residual_seams(stack, *, prefix: str) -> None:
             if hasattr(module, "finish_init"):
                 module.finish_init(get_quant_config_or_none(path, recipe))
 
+    # A shortcut block contains two physical layers. Each has its own read and write.
     connections = []
     for layer in stack.physical_layers():
         if not hasattr(layer, "seam_connections"):
@@ -831,6 +826,7 @@ def link_residual_seams(stack, *, prefix: str) -> None:
         except ValueError:
             raise _unfused_error(layer) from None
 
+    # The consumer GEMM determines the activation format, and the producer GEMM the gradient format.
     def gemm_format(linear, layer, *, gradients=False):
         if linear is not None and takes_mxfp8(
             linear,
@@ -861,7 +857,7 @@ def link_residual_seams(stack, *, prefix: str) -> None:
             raise _unfused_error(layer)
         if not isinstance(read, WriteReadNorm):
             raise _unfused_error(successor)
-        write.link(read, layer, gemm_format)
+        write.link(read.handoff, layer, gemm_format)
         object.__setattr__(read, "previous_read", last_read)
         read.starts_replay = start
         last_read = read
@@ -872,8 +868,12 @@ def link_residual_seams(stack, *, prefix: str) -> None:
                 location = successor.get_input_layernorm_module(successor.submodules_config)
                 if len(location) != 2:
                     raise _unfused_error(successor)
-                branch, projection = location
-                consumer = getattr(getattr(successor, branch), projection)
+                branch_name, projection = location
+                consumer = getattr(successor, branch_name)
+                # DSA shares this input with an indexer that runs in BF16. Let QKV quantize
+                # inside its own GEMM so the indexer receives the original BF16 activation.
+                if not isinstance(consumer, DSGroupedSelfAttention):
+                    consumer = getattr(consumer, projection)
             read.consumers = ((consumer, successor),)
         for fused in (read, getattr(read, "shortcut", None)):
             if fused is not None:
@@ -885,9 +885,12 @@ def link_residual_seams(stack, *, prefix: str) -> None:
                 "moe_shortcut_wide_residual_norm_fusion requires at least two layers: the "
                 f"write of layer {layer.layer_number} is deferred to no following read"
             )
+        # The final write hooks the output gradient so the last interval can replay before its GEMMs.
         if last_read is not None:
             write.register_forward_hook(
                 lambda module, args, output: (
-                    output if last_read.interval is None else last_read.interval.replay_before(output)
+                    output
+                    if last_read.interval is None
+                    else last_read.interval.replay_before(output)
                 )
             )

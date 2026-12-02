@@ -795,8 +795,11 @@ def _shortcut_fusion_layer_specs(spec: ModuleSpec) -> tuple[ModuleSpec, ModuleSp
     return first, middle, last
 
 
-def _get_shortcut_fusion_stack_spec(stack_spec: ModuleSpec) -> ModuleSpec:
-    """Build a static wide-residual spec that fuses each interior seam."""
+_shortcut_fusion_specs: list[tuple[ModuleSpec, ModuleSpec]] = []
+
+
+def register_shortcut_fusion_stack_spec(stack_spec: ModuleSpec) -> ModuleSpec:
+    """Build the static fused counterpart and associate it with this exact wide-residual spec."""
     submodules = stack_spec.submodules
     first, middle, last = {}, {}, {}
     for name, layer in vars(submodules).items():
@@ -805,7 +808,7 @@ def _get_shortcut_fusion_stack_spec(stack_spec: ModuleSpec) -> ModuleSpec:
             WideResidualTransformerLayer,
         ):
             first[name], middle[name], last[name] = _shortcut_fusion_layer_specs(layer)
-    return replace(
+    fused = replace(
         stack_spec,
         submodules=replace(
             submodules,
@@ -814,32 +817,29 @@ def _get_shortcut_fusion_stack_spec(stack_spec: ModuleSpec) -> ModuleSpec:
             last_layer_submodules=replace(submodules, **last),
         ),
     )
+    _shortcut_fusion_specs.append((stack_spec, fused))
+    return fused
 
 
-wide_residual_fused_hybrid_stack_spec = _get_shortcut_fusion_stack_spec(
+wide_residual_fused_hybrid_stack_spec = register_shortcut_fusion_stack_spec(
     wide_residual_hybrid_stack_spec
 )
-wide_residual_fused_gated_delta_product_stack_spec = _get_shortcut_fusion_stack_spec(
+wide_residual_fused_gated_delta_product_stack_spec = register_shortcut_fusion_stack_spec(
     wide_residual_gated_delta_product_stack_spec
 )
-wide_residual_fused_hybrid_inference_stack_spec = _get_shortcut_fusion_stack_spec(
+wide_residual_fused_hybrid_inference_stack_spec = register_shortcut_fusion_stack_spec(
     wide_residual_hybrid_inference_stack_spec
 )
-wide_residual_fused_gated_delta_product_inference_stack_spec = _get_shortcut_fusion_stack_spec(
+wide_residual_fused_gated_delta_product_inference_stack_spec = register_shortcut_fusion_stack_spec(
     wide_residual_gated_delta_product_inference_stack_spec
 )
 
 
 def shortcut_fusion_stack_spec(stack_spec: ModuleSpec) -> ModuleSpec:
-    """Select the fused counterpart of a built-in wide spec. Custom specs own their seams."""
-    if stack_spec is wide_residual_hybrid_stack_spec:
-        return wide_residual_fused_hybrid_stack_spec
-    if stack_spec is wide_residual_gated_delta_product_stack_spec:
-        return wide_residual_fused_gated_delta_product_stack_spec
-    if stack_spec is wide_residual_hybrid_inference_stack_spec:
-        return wide_residual_fused_hybrid_inference_stack_spec
-    if stack_spec is wide_residual_gated_delta_product_inference_stack_spec:
-        return wide_residual_fused_gated_delta_product_inference_stack_spec
+    """Select a registered fused counterpart. Other specs own their seams."""
+    for wide, fused in _shortcut_fusion_specs:
+        if stack_spec is wide:
+            return fused
     return stack_spec
 
 
