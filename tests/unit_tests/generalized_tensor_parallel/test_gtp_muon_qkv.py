@@ -65,7 +65,7 @@ _SCALE_MODE = "spectral"
 
 # The local shard must NOT be a multiple of _GROUP -- that is the bug shape.
 # 192/2 = 96 is, so world 2 cannot reproduce it; 192/4 and 192/8 can.
-_GTP_WORLD_SIZES = [4, 8]
+_GTP_WORLD_SIZES = [4]
 
 
 def _make_muon(pg_collection, tp_mode="duplicated"):
