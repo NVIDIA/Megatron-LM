@@ -315,6 +315,12 @@ def test_partial_cuda_graph_moe_matches_eager(
                             patch.setattr(model.config, "tensor_model_parallel_size", 2)
                             with pytest.raises(ValueError, match="TP=1"):
                                 helper.create_cudagraphs()
+                        # Offload groups outside the attention graph stay rejected.
+                        with monkeypatch.context() as patch:
+                            patch.setattr(model.config, "fine_grained_activation_offloading", True)
+                            patch.setattr(model.config, "offload_modules", ["mlp_norm"])
+                            with pytest.raises(ValueError, match="outside the attention graph"):
+                                helper.create_cudagraphs()
                         assert not cuda_graphs.is_graph_capturing()
                     rng = _rng_contents()
                     helper.create_cudagraphs()

@@ -3599,12 +3599,17 @@ class TECudaGraphHelper:
             or self.config.overlap_moe_expert_parallel_comm
             or self.config.delay_wgrad_compute
             or self.config.recompute_granularity == "full"
-            or self.config.fine_grained_activation_offloading
+            or (
+                self.config.fine_grained_activation_offloading
+                and not set(self.config.offload_modules or [])
+                <= {"core_attn", "attn_proj", "qkv_linear"}
+            )
         ):
             raise ValueError(
                 "MFSDP v2 partial CUDA graphs currently support fixed-shape BF16 or MXFP8 "
                 "attention, dense MLP, and MoE router/preprocess capture with TP=1, "
-                "without FP4, full recompute, offload, or delayed/overlapped expert backward."
+                "without FP4, full recompute, offload outside the attention graph "
+                "(core_attn, attn_proj, qkv_linear), or delayed/overlapped expert backward."
             )
 
     def create_cudagraphs(self):
