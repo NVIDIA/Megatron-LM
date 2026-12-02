@@ -1359,3 +1359,86 @@ for index, entry in enumerate(json.loads(os.environ['BUCKETS'])):
             assert matches[0]["plan_artifact"] == upload["name"]
     assert any("/empty/" in upload["plan"]["bucket"] for upload in uploads)
     assert all(entry["plan_artifact"] == "" for entry in matrix if entry["mode"] == "full")
+
+
+def _plan_with_stubs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, buckets: list[dict]
+) -> list[dict]:
+    """Run the planner with stub selection that reports every planned bucket as full."""
+    spec = importlib.util.spec_from_file_location(
+        "select_unit_tests", ROOT / ".github/scripts/select_unit_tests.py"
+    )
+    assert spec is not None and spec.loader is not None
+    selector = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(selector)
+    monkeypatch.chdir(tmp_path)
+    for key, value in {
+        "BUCKETS": json.dumps(buckets),
+        "RECIPE_PLATFORM": "dgx_h100",
+        "SOURCE_SHA": "a" * 40,
+        "TARGET_BRANCH": "main",
+        "TESTMON_GENERATION": "",
+        "PR_FILES_DIR": str(tmp_path),
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_RUN_ID": "123",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    def python(script: str, args: list[str]) -> dict[str, str]:
+        if script == "testmon_cache.py":
+            return {"cache_prefix": "prefix-"}
+        return {"mode": "full", "has_tests": "true"}
+
+    def actions(operation: str, *args: str) -> None:
+        assert operation == "restore"
+        Path(args[3]).write_text("")
+
+    monkeypatch.setattr(selector, "_python", python)
+    monkeypatch.setattr(selector, "_actions", actions)
+    selector.main()
+    outputs = dict(line.split("=", 1) for line in (tmp_path / "outputs").read_text().splitlines())
+    return json.loads(outputs["matrix"])
+
+
+@pytest.mark.parametrize("recipe_source", ["staged", "checkout", "missing"])
+def test_cpu_selection_without_a_staged_recipe(
+    tmp_path: Path,
+    recipe_source: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # PR workflows from before the staging step run main's planner without staging the recipe.
+    opt_out = {"bucket": "tests/unit_tests/test_opt_out.py", "timeout": 20}
+    recipe = {"products": [{"test_case": [opt_out["bucket"]], "testmon": False}]}
+    if recipe_source == "staged":
+        (tmp_path / "unit-tests.yaml").write_text(json.dumps(recipe))
+    elif recipe_source == "checkout":
+        checkout = tmp_path / "tests/test_utils/recipes/h100/unit-tests.yaml"
+        checkout.parent.mkdir(parents=True)
+        checkout.write_text(json.dumps(recipe))
+    matrix = _plan_with_stubs(tmp_path, monkeypatch, [opt_out])
+    if recipe_source == "missing":
+        assert matrix == [{**opt_out, "mode": "full", "plan_artifact": ""}]
+        assert "No unit-test recipe" in caplog.text
+    else:
+        assert matrix == [{**opt_out, "mode": "testmon-disabled"}]
+        assert ("was not staged" in caplog.text) == (recipe_source == "checkout")
+
+
+def test_cpu_selection_skips_only_the_empty_yq_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # yq object construction emits the constant mode field alone for a recipe without opt-outs.
+    (tmp_path / "unit-tests.yaml").write_text(json.dumps({"products": []}))
+    bucket = {"bucket": "tests/unit_tests/test_case.py"}
+    matrix = _plan_with_stubs(tmp_path, monkeypatch, [{"mode": "testmon-disabled"}, bucket])
+    assert matrix == [{**bucket, "mode": "full", "plan_artifact": ""}]
+    assert "Skipping unit-test entry without a bucket" in caplog.text
+    (tmp_path / "outputs").unlink()
+    # Any other entry without a bucket may have lost one, so it still fails.
+    with pytest.raises(ValueError, match="has no bucket"):
+        _plan_with_stubs(tmp_path, monkeypatch, [{"test_case": bucket["bucket"]}])
+    assert not (tmp_path / "outputs").exists()

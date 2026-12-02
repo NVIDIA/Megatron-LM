@@ -41,6 +41,19 @@ def _disabled_buckets(recipe: Path) -> set[str]:
     }
 
 
+def _pr_disabled_buckets(staged: Path, checkout: Path) -> set[str]:
+    if staged.is_file():
+        return _disabled_buckets(staged)
+    # PR workflows that predate the recipe staging step still run this planner from main.
+    if checkout.is_file():
+        logger.warning("%s was not staged; reading Testmon opt-outs from %s", staged, checkout)
+        return _disabled_buckets(checkout)
+    logger.warning(
+        "No unit-test recipe at %s or %s; no bucket opts out of Testmon", staged, checkout
+    )
+    return set()
+
+
 def main() -> None:
     """Restore each baseline, run the existing selector, and upload its plan."""
     if os.environ["TARGET_BRANCH"] != "main":
@@ -49,12 +62,10 @@ def main() -> None:
     generation = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
     baseline_generation = os.environ.get("TESTMON_GENERATION", "")
     temporary = Path(os.environ["RUNNER_TEMP"])
-    testmon_disabled_buckets = _disabled_buckets(temporary / "unit-tests.yaml")
+    recipe = Path("tests/test_utils/recipes") / platform.removeprefix("dgx_") / "unit-tests.yaml"
+    testmon_disabled_buckets = _pr_disabled_buckets(temporary / "unit-tests.yaml", recipe)
     if baseline_generation:
         # Either checkout can opt out, including when the baseline predates the recipe flag.
-        recipe = (
-            Path("tests/test_utils/recipes") / platform.removeprefix("dgx_") / "unit-tests.yaml"
-        )
         testmon_disabled_buckets.update(_disabled_buckets(recipe))
     cache_dir = Path("assets_dir/testmon")
     plan = "assets_dir/testmon-plan/plan.json"
@@ -68,6 +79,13 @@ def main() -> None:
 
     # Restore sequentially: the path is part of the existing cache version.
     for entry in json.loads(os.environ["BUCKETS"]):
+        if "bucket" not in entry:
+            # Older cicd-main workflows build BUCKETS with yq, which emits this entry alone
+            # when the recipe has no opt-outs. It names no tests, so nothing is lost.
+            if entry == {"mode": "testmon-disabled"}:
+                logger.warning("Skipping unit-test entry without a bucket: %s", entry)
+                continue
+            raise ValueError(f"Unit-test entry has no bucket: {entry}")
         bucket = entry["bucket"]
         if bucket in testmon_disabled_buckets:
             matrix.append({**entry, "mode": "testmon-disabled"})
