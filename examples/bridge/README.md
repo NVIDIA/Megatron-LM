@@ -16,6 +16,11 @@ experts. Export GPT-OSS with a BF16 checkpoint such as `unsloth/gpt-oss-20b-BF16
 `--hf-model`, since the MXFP4 checkpoint's tensor names do not match the exported ones.
 DeepSeek-V3 imports dequantize its FP8 block-scaled weights to BF16, and exports write BF16
 weights without the `*_scale_inv` tensors, so the FP8 checkpoint itself can be `--hf-model`.
+MiniCPM-o 4.5 builds its vision and audio modules from the checkpoint's own code, so its import
+and export need `--trust-remote-code`, and that code imports the `minicpmo` package even with TTS
+off (`pip install --no-deps minicpmo-utils==1.0.7`). Only the understanding stage converts: TTS
+weights are not imported, exports set `init_tts` to false, and the model runs with PP=1, CP=1 and
+no sequence parallelism.
 When comparing Nemotron 3.5 Lightning outputs with Transformers 5.23, note that Transformers
 floors the Mamba `dt` at `time_step_min`, which NVIDIA's remote code and Megatron Core do not.
 Transformers' logits therefore differ from Megatron's even though the weights convert exactly;
