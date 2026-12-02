@@ -3628,6 +3628,32 @@ class TextGenerationController(MTPControllerMixin):
         Returns:
             DynamicBatchControllerStepResult: One controller-step result.
         """
+        result = await self._run_dynamic_batch_step(
+            skip_bookkeeping,
+            run_async_overlap=run_async_overlap,
+            schedule_waiting_requests=schedule_waiting_requests,
+            finalize_requests=finalize_requests,
+        )
+        # The step ran no forward: it had no active request and admitted none, e.g.
+        # because pending KV handoffs hold every recurrent-state slot. The engine
+        # stepped because it reported work to its EP peers, so a peer may now be in
+        # a forward waiting on this rank's MoE collectives: join it.
+        if result.output is None and not result.primer_only and self._moe_dispatch_spans_ranks():
+            self.dummy_forward()
+        return result
+
+    async def _run_dynamic_batch_step(
+        self,
+        skip_bookkeeping: Optional[bool] = False,
+        *,
+        run_async_overlap: bool = True,
+        schedule_waiting_requests: Optional[Callable[[], None]] = None,
+        finalize_requests: Optional[Callable[..., None]] = None,
+    ) -> DynamicBatchControllerStepResult:
+        """Dispatch one step to the legacy or async-scheduling path.
+
+        See `async_generate_output_tokens_dynamic_batch` for the arguments.
+        """
         context = self.inference_wrapped_model.inference_context
         mode = context.config.async_sched_mode
 

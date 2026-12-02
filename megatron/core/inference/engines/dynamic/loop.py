@@ -711,11 +711,13 @@ class EngineLoopMixin:
                     or self.has_admittable_kv_import
                 ):
                     await self.async_step()
-                else:
+                if self.context.get_active_request_count() == 0:
                     # Reached when there is no model work to step but a handoff transfer is
-                    # still pending. Handles expose polling rather than an async completion
-                    # callback, so yield briefly to avoid busy-spinning while keeping decode
-                    # admission responsive when the transfer completes.
+                    # still pending, or when the step admitted none of the waiting requests,
+                    # e.g. because pending handoffs hold every recurrent-state slot. Such a
+                    # step returns without awaiting. Handles expose polling rather than an
+                    # async completion callback, so yield briefly to avoid busy-spinning
+                    # while keeping admission responsive when capacity is released.
                     await asyncio.sleep(0.001)
         except asyncio.CancelledError:
             pass

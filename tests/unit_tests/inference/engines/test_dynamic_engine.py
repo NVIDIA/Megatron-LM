@@ -112,6 +112,61 @@ except ImportError:
     HAVE_TORCH_MEMORY_SAVER = False
 
 
+class _BlockedAdmissionEngine(DynamicInferenceEngine):
+    """One waiting request and nothing running. Each step admits nothing, standing in for a
+    request whose recurrent-state slot a pending KV handoff holds, until capacity is freed.
+    Like the real step in that case, it returns without awaiting."""
+
+    has_admittable_kv_import = False
+    pending_kv_import_count = 0
+    pending_kv_push_count = 0
+
+    def __init__(self) -> None:
+        self.state = EngineState.RUNNING
+        self.context = types.SimpleNamespace(get_active_request_count=lambda: 0)
+        self.waiting_request_ids = deque([1])
+        self.capacity_freed = False
+        self.steps_without_yield = 0
+
+    def _poll_pending_kv_imports(self):
+        pass
+
+    def _poll_pending_kv_pushes(self):
+        pass
+
+    async def async_step(self):
+        self.steps_without_yield += 1
+        assert self.steps_without_yield < 100, "engine loop spun without yielding"
+        if self.capacity_freed:
+            # Admitted, and finished within the step to keep the fake small.
+            self.waiting_request_ids.popleft()
+
+
+def test_run_engine_yields_while_waiting_requests_cannot_be_admitted():
+    """The standalone loop lets other tasks run, here the one that frees capacity, while a
+    waiting request cannot be admitted, then admits it."""
+
+    async def run():
+        engine = _BlockedAdmissionEngine()
+        engine._cond = asyncio.Condition()
+        engine_task = asyncio.create_task(engine.run_engine())
+        try:
+            for _ in range(20):
+                await asyncio.sleep(0.001)
+                engine.steps_without_yield = 0
+            assert not engine_task.done(), engine_task.exception()
+            engine.capacity_freed = True
+            for _ in range(100):
+                if not engine.waiting_request_ids:
+                    break
+                await asyncio.sleep(0.001)
+            assert not engine.waiting_request_ids
+        finally:
+            engine_task.cancel()
+
+    asyncio.run(run())
+
+
 class _ImageOnlyCapabilityWrapper:
     supports_text = True
     supports_image = True
