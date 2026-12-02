@@ -360,11 +360,14 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         if not hasattr(pg_collection, 'dp_cp'):
             raise ValueError("MFSDP v2 requires an explicit dp_cp process group.")
 
-        if "residual_stream" in (config.recompute_modules or []):
-            # Stack-managed replay can run before the owning layer gathers its weights.
+        if (
+            "residual_stream" in (config.recompute_modules or [])
+            and config.residual_stream_recompute_num_layers != 1
+        ):
+            # Larger blocks (including None) still replay outside the FSDP owner.
             raise ValueError(
-                "MFSDP v2 does not support residual_stream recomputation (#7777). "
-                "Remove it from recompute_modules and clear residual_stream_recompute_num_layers."
+                "MFSDP v2 residual_stream recomputation requires "
+                "residual_stream_recompute_num_layers=1."
             )
 
         if config.mtp_detach_heads:
@@ -431,18 +434,19 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             )
         if (
             ddp_config.expert_outer_dp_sharding_strategy != "no_shard"
-            and ddp_config.num_distributed_optimizer_instances <= 1
+            and ddp_config.expert_num_distributed_optimizer_instances <= 1
         ):
             raise ValueError(
                 "MFSDP v2 expert_outer_dp_sharding_strategy="
                 f"{ddp_config.expert_outer_dp_sharding_strategy!r} requires "
-                "num_distributed_optimizer_instances > 1."
+                "expert_num_distributed_optimizer_instances > 1."
             )
         if config.gradient_accumulation_fusion:
             raise ValueError("MFSDP v2 does not currently support gradient accumulation fusion.")
         if config.calculate_per_token_loss and (
             config.pipeline_model_parallel_size != 1
             or ddp_config.num_distributed_optimizer_instances != 1
+            or ddp_config.expert_num_distributed_optimizer_instances != 1
         ):
             raise ValueError(
                 "MFSDP v2 per-token loss has not been tested with PP>1 "
@@ -628,11 +632,11 @@ def _build_expert_mesh_and_placements(
 
     inner_strategy = get_sharding_strategy(ddp_config, is_expert_param=True)
 
-    if ddp_config.num_distributed_optimizer_instances > 1:
-        # Match v1 topology: dense and expert parameters share the outer DP axis,
-        # while experts use the existing expert-DP inner group. Only placements differ.
+    if ddp_config.expert_num_distributed_optimizer_instances > 1:
+        # Experts use the expert-DP inner and inter-instance groups. With equal instance counts
+        # this matches v1, where dense and experts share the outer axis.
         dp_mesh = _build_hybrid_dp_mesh(
-            pg_collection.inter_dist_opt, pg_collection.intra_expt_dp, device_type
+            pg_collection.inter_expt_dist_opt, pg_collection.intra_expt_dp, device_type
         )
         inner = _DATA_PARALLEL_PLACEMENTS[inner_strategy]
         outer = _DATA_PARALLEL_PLACEMENTS[ddp_config.expert_outer_dp_sharding_strategy]

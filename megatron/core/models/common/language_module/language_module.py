@@ -28,7 +28,7 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.multi_token_prediction import tie_word_embeddings_state_dict
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group, set_attention_backend
-from megatron.core.utils import get_pg_rank, make_tp_sharded_tensor_for_checkpoint
+from megatron.core.utils import get_pg_rank, get_pg_size, make_tp_sharded_tensor_for_checkpoint
 
 
 def _validate_supplied_collection(owner: str, pg_collection: ProcessGroupCollection) -> None:
@@ -79,26 +79,30 @@ class LanguageModule(MegatronModule):
             ``embd`` field, is deprecated: an omitted collection falls back to the global
             groups in ``megatron.core.parallel_state`` without these checks, and an omitted
             ``embd`` is treated as None. Both warn and become errors in Megatron Core 0.23.
-            With tied output weights or MTP across pipeline stages, a stage that holds the
-            word embeddings or a copy of them needs a usable ``embd`` group once distributed
+            With tied output weights or MTP across distributed pipeline ranks, a stage holding
+            the word embeddings or a copy of them needs a usable ``embd`` group once distributed
             is initialized; ``embd=None`` there also warns until 0.23 (T5 raises already).
+        require_embedding_group (bool): Require this stage to participate in the resolved
+            embedding group, including when the collection is omitted.
     """
 
     def __init__(
-        self, config: TransformerConfig, pg_collection: Optional[ProcessGroupCollection] = None
+        self,
+        config: TransformerConfig,
+        pg_collection: Optional[ProcessGroupCollection] = None,
+        *,
+        require_embedding_group: bool = False,
     ) -> None:
         super().__init__(config=config)
-        # Checks that need the subclass's stage layout run later, on a caller's collection only.
         self._pg_collection_supplied = pg_collection is not None
         if pg_collection is None:
             # The global grid is only a compatibility default: a model built on independent grids
             # (vision encoder + LLM, GTP, MIMO) would get the wrong groups from it. The deprecated
-            # path keeps main's behavior, so only a caller's collection is validated below.
+            # path skips the collection-wide checks applied to a caller's collection.
             warn_global_process_group_fallback(type(self).__name__)
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         else:
             _validate_supplied_collection(type(self).__name__, pg_collection)
-        set_attention_backend(self.config)
         self.pg_collection = pg_collection
         self.cp_group = pg_collection.cp
         self.tp_group = pg_collection.tp
@@ -106,6 +110,15 @@ class LanguageModule(MegatronModule):
         # A collection without an embd field is deprecated and treated as embd=None, whatever
         # object carries the groups.
         self.embd_group = getattr(pg_collection, 'embd', None)
+        if require_embedding_group and self.embd_group in (
+            None,
+            torch.distributed.GroupMember.NON_GROUP_MEMBER,
+        ):
+            raise ValueError(
+                f"{type(self).__name__} tied pipeline embedding/output stages "
+                "require a usable embd group"
+            )
+        set_attention_backend(self.config)
         self.vp_stage = None
         self.vp_size = self.config.virtual_pipeline_model_parallel_size
         # Choose the cross entropy implementation once, here, rather than on every forward.
@@ -180,14 +193,17 @@ class LanguageModule(MegatronModule):
         # [b s] => [s b]
         labels = labels.transpose(0, 1).contiguous()
         argmax = None
-        if return_argmax and (
-            "return_argmax" in inspect.signature(self.vocab_parallel_cross_entropy).parameters
-        ):
+        parameters = inspect.signature(self.vocab_parallel_cross_entropy).parameters
+        kwargs = {}
+        if "batch_invariant_tp_shards" in parameters:
+            # The batch-invariant softmax denominator uses the row-parallel shard definition.
+            kwargs["batch_invariant_tp_shards"] = self.config.batch_invariant_tp_shards
+        if return_argmax and "return_argmax" in parameters:
             loss, argmax = self.vocab_parallel_cross_entropy(
-                logits, labels, self.tp_group, return_argmax=True
+                logits, labels, self.tp_group, return_argmax=True, **kwargs
             )
         else:
-            loss = self.vocab_parallel_cross_entropy(logits, labels, self.tp_group)
+            loss = self.vocab_parallel_cross_entropy(logits, labels, self.tp_group, **kwargs)
         # [s b] => [b, s]
         loss = loss.transpose(0, 1).contiguous()
         if return_argmax:
@@ -332,6 +348,10 @@ class LanguageModule(MegatronModule):
             or self.embd_group is not None
             or not torch.distributed.is_initialized()
         ):
+            return
+        if torch.distributed.get_world_size() < get_pg_size(self.pp_group):
+            # Checkpoint converters build all target stages in one process using fake groups
+            # larger than the executing world, and populate each tied copy themselves.
             return
         keeps_copy = (self.post_process and self.share_embeddings_and_output_weights) or getattr(
             self, 'mtp_process', False

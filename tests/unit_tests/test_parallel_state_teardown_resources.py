@@ -251,10 +251,12 @@ def test_gtp_teardown_discards_pending_gradients_and_cache(recorded_teardown, mo
     ps.register_model_parallel_teardown(ps.TeardownStage.RESET_STATE, gtp._destroy_gtp_state)
 
     ps.destroy_model_parallel()
+    # Check before the fence below, which lazily creates the next lifetime's cache.
+    assert gtp._GTP_CACHE is None
 
-    # A later non-GTP model can reach this fence without constructing a GTP model
-    # (which would reset the cursors). It must not flush the previous model's gradient.
-    gtp._close_wgrad_accumulation_windows()
+    # The next model's gradient fence must not wait on or flush the old model's reductions.
+    gtp.wait_for_gtp_grad_reduction_on_current_stream()
+    param._wait_reduce_scatter.assert_not_called()
     param.flush_accumulated_wgrad.assert_not_called()
     assert param._wgrad_accum_buf is None
     assert not gtp._GTP_PENDING_WGRAD_ACCUM
@@ -264,7 +266,6 @@ def test_gtp_teardown_discards_pending_gradients_and_cache(recorded_teardown, mo
     assert not gtp._AG_STREAMS and not gtp._RS_STREAMS and not gtp._wgrad_buf_pool
     assert not gtp_cuda_graphs._GRAPH_WGRAD_RINGS
     assert gtp_cuda_graphs._CG_MEMPOOL is None
-    assert gtp._GTP_CACHE is None
     assert gtp.get_global_GTP_cache() is not cache
     assert not gtp.get_global_GTP_cache()._slots
 

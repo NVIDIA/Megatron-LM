@@ -19,6 +19,7 @@ from tests.unit_tests.test_utilities import (
     reset_transient_process_state,
     restore_process_state,
     snapshot_process_state,
+    te_reads_legacy_grouped_env,
 )
 
 
@@ -51,6 +52,26 @@ def pytest_addoption(parser):
     )
 
 
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    """Keep this shard's share of the selected tests when run_ci_test.sh packs shards.
+
+    UNIT_TEST_SHARD="<index>/<count>" keeps every count-th selected test, starting at
+    index. It runs after marker and keyword deselection, and every rank of a shard
+    collects the same items in the same order, so the shards split the selection
+    without overlap and each test still runs on all ranks of its shard.
+    """
+    shard = os.environ.get("UNIT_TEST_SHARD")
+    if not shard:
+        return
+    index, count = (int(part) for part in shard.split("/"))
+    kept = [item for position, item in enumerate(items) if position % count == index]
+    dropped = [item for position, item in enumerate(items) if position % count != index]
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+        items[:] = kept
+
+
 def pytest_runtest_logreport(report):
     if report.failed:
         rank = os.environ.get("RANK", "?")
@@ -76,14 +97,18 @@ def grouped_mlp_fusions(monkeypatch):
         register_forward_backward_fusion,
     )
 
-    checks = (
+    checks = [
         grouped_mlp._GroupedMLP_CuTeGEMMBase.is_supported,
         grouped_mlp.GroupedMLP_CuTeGEMMUnary.is_supported,
-        grouped_mlp._grouped_gemm_dsrelu_backward_supported,
-    )
+    ]
+    # TE 2.22 removed the separate dSReLU support cache.
+    legacy_check = getattr(grouped_mlp, "_grouped_gemm_dsrelu_backward_supported", None)
+    if legacy_check is not None:
+        checks.append(legacy_check)
     try:
         with monkeypatch.context() as patch:
-            patch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
+            if te_reads_legacy_grouped_env():
+                patch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
             # Older TE caches a disabled flag and omits registration during import.
             # Re-evaluate its real support checks and keep registry changes test-local.
             patch.setattr(
@@ -201,10 +226,13 @@ def tmp_path_dist_ckpt(tmp_path_factory) -> Path:
     """Common directory for saving the checkpoint.
 
     Can't use pytest `tmp_path_factory` directly because directory must be shared between processes.
+    The ranks of one launch share it; packed shards (UNIT_TEST_SHARD) run concurrently on the same
+    node, so each gets its own.
     """
 
     tmp_dir = tmp_path_factory.mktemp('ignored', numbered=False)
-    tmp_dir = tmp_dir.parent.parent / 'tmp_dist_ckpt'
+    shard = os.environ.get("UNIT_TEST_SHARD", "").split("/")[0]
+    tmp_dir = tmp_dir.parent.parent / (f'tmp_dist_ckpt_shard{shard}' if shard else 'tmp_dist_ckpt')
 
     if Utils.rank == 0:
         with TempNamedDir(tmp_dir, sync=False):
