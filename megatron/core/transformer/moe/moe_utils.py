@@ -1542,6 +1542,47 @@ def maybe_move_tensor_to_cpu(
     return tensor
 
 
+# DEBUG ONLY: with MCORE_DBG_ROUTER_RESEED=1, reseed the expert-parallel RNG stream right
+# before the first forced-balancing router call, so runs that consumed a different number of
+# values from it during model construction (e.g. MFSDP v1 vs v2) draw identical random routing.
+# The seed follows model_parallel_cuda_manual_seed: seed + 1024 + 100 * ep_rank + etp_rank, with
+# seed from MCORE_DBG_ROUTER_RESEED_SEED (default 1234).
+_DBG_RESEEDED = [False]
+
+
+def _dbg_reseed_expert_rng_once():
+    import os
+
+    if _DBG_RESEEDED[0] or os.environ.get("MCORE_DBG_ROUTER_RESEED") != "1":
+        return
+    if torch.cuda.is_current_stream_capturing():
+        return
+    _DBG_RESEEDED[0] = True
+    from megatron.core import parallel_state
+
+    seed = int(os.environ.get("MCORE_DBG_ROUTER_RESEED_SEED", "1234"))
+    seed = (
+        seed
+        + 1024
+        + 100 * parallel_state.get_expert_model_parallel_rank()
+        + parallel_state.get_expert_tensor_parallel_rank()
+    )
+    tracker = get_cuda_rng_tracker()
+    name = get_expert_parallel_rng_tracker_name()
+    states = tracker.get_states()
+    state = states[name]
+    if isinstance(state, torch.Generator):
+        state.manual_seed(seed)  # graph-safe generator: reseed in place
+    else:
+        orig = torch.cuda.get_rng_state()
+        torch.cuda.manual_seed(seed)
+        states[name] = torch.cuda.get_rng_state()
+        torch.cuda.set_rng_state(orig)
+        tracker.set_states(states)
+    if torch.distributed.get_rank() == 0:
+        print(f"[dbg-rng] reseeded {name} with {seed} ({type(state).__name__})", flush=True)
+
+
 @internal_api
 class RandomSTE(torch.autograd.Function):
     """
@@ -1562,6 +1603,7 @@ class RandomSTE(torch.autograd.Function):
         Returns:
             torch.Tensor: The random logits.
         """
+        _dbg_reseed_expert_rng_once()  # DEBUG ONLY
         with get_cuda_rng_tracker().fork(get_expert_parallel_rng_tracker_name()):
             random_logits = logits.clone().normal_()
         return random_logits
