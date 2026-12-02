@@ -128,19 +128,26 @@ class ExaoneMoeBridge(MegatronModelBridge):
 
     @classmethod
     def megatron_to_hf_config(cls, provider: ExaoneMoeModelConfig) -> dict:
-        """Export the per-layer schedules and EXAONE's physical and repeated MTP layers."""
+        """Export the per-layer schedules and EXAONE's physical and repeated MTP layers.
+
+        A model without MTP layers exports none, whatever MTP layers it was imported with.
+        """
         hf_config = super().megatron_to_hf_config(provider)
         mtp_num_speculative_steps = int(getattr(provider, "mtp_num_layers", 0) or 0)
         mtp_layer_types = getattr(provider, "mtp_layer_types", None)
-        if mtp_layer_types is not None:
+        if not mtp_num_speculative_steps:
+            physical_mtp_layers = 0
+        elif mtp_layer_types is not None:
             physical_mtp_layers = len(mtp_layer_types)
-        elif getattr(provider, "mtp_use_repeated_layer", False) and mtp_num_speculative_steps:
+        elif getattr(provider, "mtp_use_repeated_layer", False):
             physical_mtp_layers = 1
         else:
             physical_mtp_layers = mtp_num_speculative_steps
         hf_config["num_nextn_predict_layers"] = physical_mtp_layers
         hf_config["mtp_num_speculative_steps"] = mtp_num_speculative_steps
         hf_config.update(_hf_layer_schedules(provider))
+        if not physical_mtp_layers:
+            hf_config.update(mtp_layer_types=[], mtp_sliding_windows=[])
         return hf_config
 
     def dtype_from_hf(
@@ -284,6 +291,13 @@ class ExaoneMoeBridge(MegatronModelBridge):
             physical_mtp_layers = int(getattr(hf_config, "num_nextn_predict_layers", 0) or 0)
             mtp_layer_types = ["full_attention"] * physical_mtp_layers
             mtp_sliding_windows = [0] * physical_mtp_layers
+        if physical_mtp_layers > 1:
+            raise ValueError(
+                "K-EXAONE conversion supports at most one physical MTP layer, got "
+                f"{physical_mtp_layers}. K-EXAONE checkpoints have one MTP input projection and "
+                "one set of MTP norms (mtp.fc, mtp.pre_fc_norm_*, mtp.norm), while Megatron Core "
+                "builds them for each MTP layer."
+            )
 
         for layer_idx, (layer_type, layer_window) in enumerate(
             zip(mtp_layer_types, mtp_sliding_windows)

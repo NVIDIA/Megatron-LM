@@ -39,10 +39,29 @@ class ExaoneMoeTransformerConfig(TransformerConfig):
     """K-EXAONE decoder fields not represented by MCore's base config."""
 
     layer_types: list[str] | None = None
+    """Attention type of each decoder layer of the whole model, in order: `"sliding_attention"` or
+    `"full_attention"`. Sliding-window layers apply RoPE; full-attention layers use no position
+    embedding."""
+
     sliding_windows: list[int] | None = None
+    """Attention window, in tokens, of each decoder layer of the whole model, in order. A window
+    `w > 0` lets each token attend to itself and the `w - 1` tokens before it; `0` means full
+    attention."""
+
     mtp_layer_types: list[str] | None = None
+    """Attention type of each physical MTP layer, as in `layer_types`. Entry `i` describes MTP
+    layer `i`; MTP layers are numbered from zero, separately from the decoder layers. Conversion
+    supports at most one physical MTP layer, which `mtp_use_repeated_layer` repeats over the
+    `mtp_num_layers` speculative steps."""
+
     mtp_sliding_windows: list[int] | None = None
+    """Attention window of each physical MTP layer, as in `sliding_windows`; `0` means full
+    attention."""
+
     swiglu_limits: list[float] | None = None
+    """SwiGLU clamp of each decoder layer of the whole model, in order. A limit `L > 0` clamps the
+    gate projection to at most `L` and the up projection to `[-L, L]` before computing
+    `silu(gate) * up`; `0` means no clamp. MTP layers are not clamped."""
 
 
 def _sliding_window_layer_numbers(config: ExaoneMoeTransformerConfig) -> list[int]:
@@ -62,15 +81,18 @@ class ExaoneMoeModelConfig(BridgeGPTModelConfig):
     transformer_config_class: ClassVar[type[TransformerConfig]] = ExaoneMoeTransformerConfig
 
     def finalize(self) -> None:
-        """Check context parallelism against the sliding-window layers, then finalize.
+        """Check the per-layer settings against parallelism and the activation, then finalize.
 
         Transformer Engine runs sliding-window attention under context parallelism only with the
         ``all_gather`` and ``a2a`` communication types. With any other, including ``p2p`` (Megatron
-        Core's default), a sliding-window layer's first forward raises.
+        Core's default), a sliding-window layer's first forward raises. Its activation modules
+        cannot clamp. Megatron Core rejects ``use_te_activation_func`` with a model-wide SwiGLU
+        clamp, but K-EXAONE's clamps are set per layer, after that check.
 
         Raises:
-            ValueError: If a sliding-window layer would run with dynamic context parallelism, or
-                with context parallelism over another communication type.
+            ValueError: If a sliding-window layer would run with dynamic context parallelism or
+                with context parallelism over another communication type, or if a layer with a
+                SwiGLU clamp would use Transformer Engine's activation.
         """
         transformer = self.transformer
         sliding_layer_numbers = _sliding_window_layer_numbers(transformer)
@@ -98,6 +120,13 @@ class ExaoneMoeModelConfig(BridgeGPTModelConfig):
                     f"{' or '.join(SLIDING_WINDOW_CP_COMM_TYPES)} on every sliding-window layer, "
                     f"found {found}."
                 )
+        if transformer.use_te_activation_func and any(
+            limit > 0.0 for limit in transformer.swiglu_limits or []
+        ):
+            raise ValueError(
+                "K-EXAONE's SwiGLU clamps need use_te_activation_func=False: Transformer Engine's "
+                "activation modules cannot clamp."
+            )
         super().finalize()
 
 

@@ -532,7 +532,16 @@ class TestExaoneMoeBridge:
             ({"sliding_window": None}, "sliding_windows or sliding_window"),
             ({"sliding_windows": [128]}, "sliding_windows"),
             ({"swiglu_limits": [7.0]}, "swiglu_limits"),
-            ({"mtp_num_speculative_steps": 4, "num_nextn_predict_layers": 2}, "repeated MTP"),
+            ({"mtp_num_speculative_steps": 4, "num_nextn_predict_layers": 0}, "repeated MTP"),
+            ({"num_nextn_predict_layers": 2}, "at most one physical MTP layer"),
+            (
+                {"mtp_num_speculative_steps": 4, "num_nextn_predict_layers": 2},
+                "at most one physical MTP layer",
+            ),
+            (
+                {"mtp_layer_types": ["sliding_attention"] * 2, "mtp_sliding_windows": [128, 128]},
+                "at most one physical MTP layer",
+            ),
             ({"mtp_layer_types": ["sliding_attention"]}, "mtp_sliding_windows"),
             (
                 {"mtp_layer_types": ["sliding_attention"], "mtp_sliding_windows": []},
@@ -839,6 +848,30 @@ class TestExaoneMoeReleaseConfigs:
         source.pop("_name_or_path")
         assert exported == source
 
+    @pytest.mark.parametrize(
+        "release_config", [_release_k_exaone_236b_config, _release_k_exaone_2_0_config]
+    )
+    @pytest.mark.parametrize("disabled_mtp", [0, None])
+    def test_export_keeps_disabled_mtp_disabled(self, release_config, disabled_mtp, tmp_path):
+        reference = release_config()
+        model_config = ExaoneMoeBridge().hf_config_to_model_config(ExaoneMoeConfig(**reference))
+        _overridden(model_config, mtp_num_layers=disabled_mtp)
+
+        exported = _exported_config(model_config, reference, tmp_path)
+
+        assert exported["num_nextn_predict_layers"] == 0
+        assert (exported["mtp_layer_types"], exported["mtp_sliding_windows"]) == ([], [])
+        # Only the 2.0 release config names its speculative steps.
+        assert exported.get("mtp_num_speculative_steps", 0) == 0
+        bridge = ExaoneMoeBridge()
+        bridge.hf_config = ExaoneMoeConfig(**exported)
+        assert bridge.hf_config_to_model_config(bridge.hf_config).mtp_num_layers is None
+        assert not [
+            mapping.megatron_param
+            for mapping in bridge.mapping_registry().mappings
+            if mapping.megatron_param.startswith("mtp.")
+        ]
+
     def test_k_exaone_236b_layers(self):
         model_config = ExaoneMoeBridge().hf_config_to_model_config(
             ExaoneMoeConfig(**_release_k_exaone_236b_config())
@@ -981,3 +1014,39 @@ class TestExaoneMoeContextParallel:
         model_config.finalize()
 
         assert model_config.cp_comm_type == "p2p"
+
+
+class TestExaoneMoeSwigluClamps:
+    """finalize() keeps K-EXAONE's per-layer SwiGLU clamps on an activation that applies them."""
+
+    def test_rejects_te_activation_for_clamped_layers(self):
+        model_config = ExaoneMoeBridge().hf_config_to_model_config(_make_k_exaone_2_0_config())
+        _overridden(model_config, use_te_activation_func=True, bias_activation_fusion=False)
+
+        with pytest.raises(ValueError, match="use_te_activation_func=False"):
+            model_config.finalize()
+
+    def test_accepts_te_activation_without_clamps(self):
+        model_config = ExaoneMoeBridge().hf_config_to_model_config(
+            _make_k_exaone_2_0_config(swiglu_limits=[0.0] * 4)
+        )
+        _overridden(model_config, use_te_activation_func=True, bias_activation_fusion=False)
+
+        model_config.finalize()
+
+        assert model_config.use_te_activation_func
+
+    def test_default_activation_keeps_the_clamps(self):
+        model_config = ExaoneMoeBridge().hf_config_to_model_config(_make_k_exaone_2_0_config())
+
+        model_config.finalize()
+
+        transformer = model_config.transformer
+        assert not transformer.use_te_activation_func
+        clamps = [
+            _layer_specific_config(
+                transformer, layer_idx=index, is_mtp_layer=False
+            ).activation_func_clamp_value
+            for index in range(transformer.num_layers)
+        ]
+        assert clamps == [None, None, 7.0, 7.0]
