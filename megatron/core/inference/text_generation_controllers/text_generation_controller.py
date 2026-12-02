@@ -3634,12 +3634,16 @@ class TextGenerationController(MTPControllerMixin):
             schedule_waiting_requests=schedule_waiting_requests,
             finalize_requests=finalize_requests,
         )
-        # The step ran no forward: it had no active request and admitted none, e.g.
-        # because pending KV handoffs hold every recurrent-state slot. The engine
-        # stepped because it reported work to its EP peers, so a peer may now be in
-        # a forward waiting on this rank's MoE collectives: join it.
+        # The step ran no forward: this rank has no active request and admitted none,
+        # either because it has no work or because, e.g., pending KV handoffs hold every
+        # recurrent-state slot. The engine steps whenever an EP peer has work, and that
+        # peer's forward waits on this rank's MoE collectives: join it.
         if result.output is None and not result.primer_only and self._moe_dispatch_spans_ranks():
+            nvtx_range_push("EP-dummy-forward")
             self.dummy_forward()
+            # Wait for the dummy forward, as the engine loop did before stepping idle ranks.
+            torch.cuda.current_stream().synchronize()
+            nvtx_range_pop("EP-dummy-forward")
         return result
 
     async def _run_dynamic_batch_step(
