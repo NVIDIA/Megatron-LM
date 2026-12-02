@@ -307,33 +307,35 @@ class CoordinatorMixin:
             # Empty registration is the aggregated coordinator protocol.
             registration = b""
 
-        # The DEALER to the DP coordinator and the MP request broadcast live behind
-        # the async client on a private context; it broadcasts the bind addresses
-        # within each group, so the engine holds no coordinator sockets itself.
+        # MoE dispatch collectives span the expert tensor-and-model-parallel (tp_ep)
+        # group, so every rank in it must step in lockstep. With ETP == 1 this is
+        # the EP group; with ETP > 1 it also includes the expert-TP peers.
+        # Falls back to the EP group for pg_collections built without tp_ep.
+        tp_ep_group = getattr(self.pg_collection, "tp_ep", self.pg_collection.ep)
+
+        # The DEALER to the DP coordinator, the MP request broadcast and the EP channel
+        # live behind the async client on a private context; it broadcasts the bind
+        # addresses within each group, so the engine holds none of these sockets itself.
         self.coordinator_client = EngineCoordinatorClient(
             is_mp_coordinator=self.is_mp_coordinator,
             dp_addr=dp_addr,
             identity=identity,
             dp_group=dp_group,
             mp_group=mp_group,
+            tp_ep_group=tp_ep_group,
             bind_host=hostname,
             registration=registration,
         )
         if self.is_mp_coordinator:
             dp_addr = self.coordinator_client.dp_addr
-            # A publish before the followers' subscriptions have landed is dropped.
-            await self.coordinator_client.wait_for_followers()
+        # A publish before the followers' subscriptions have landed is dropped.
+        await self.coordinator_client.wait_for_followers()
 
         self._setup_handoff_completion_tracking(hostname)
 
         torch.distributed.barrier(mp_group)
 
         # initialize zmq-based EP communicator.
-        # MoE dispatch collectives span the expert tensor-and-model-parallel (tp_ep)
-        # group, so every rank in it must step in lockstep. With ETP == 1 this is
-        # the EP group; with ETP > 1 it also includes the expert-TP peers.
-        # Falls back to the EP group for pg_collections built without tp_ep.
-        tp_ep_group = getattr(self.pg_collection, "tp_ep", self.pg_collection.ep)
         self.tp_ep_rank = get_pg_rank(tp_ep_group)
         self.tp_ep_world_size = get_pg_size(tp_ep_group)
         self._ep_consensus_loop_counter = 0

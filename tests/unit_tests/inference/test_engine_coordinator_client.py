@@ -1,8 +1,8 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Unit tests for EngineCoordinatorClient: TP-broadcast framing, and the MP
-coordinator's and a follower's channels against a stand-in DP coordinator over real
-sockets. torch.distributed is replaced by stand-in process groups."""
+"""Unit tests for EngineCoordinatorClient: TP-broadcast framing, the MP coordinator's and a
+follower's channels against a stand-in DP coordinator, and the EP channel of three EP peers,
+all over real sockets. torch.distributed is replaced by stand-in process groups."""
 
 import asyncio
 from types import SimpleNamespace
@@ -26,6 +26,7 @@ from megatron.core.inference import async_zmq_endpoint
 from megatron.core.inference.engines import engine_coordinator_client
 from megatron.core.inference.engines.engine_coordinator_client import (
     EngineCoordinatorClient,
+    EPChannel,
     pack_tp_broadcast,
     unpack_tp_broadcast,
 )
@@ -50,14 +51,18 @@ def coordinator():
 
 @pytest.fixture
 def process_group(monkeypatch):
-    """Factory of stand-in process groups; a group's leader broadcast reaches its followers."""
-    broadcasts = {}
+    """Factory of stand-in process groups; a follower's n-th broadcast in a group receives
+    what the group's leader broadcast n-th."""
+    broadcasts, received = {}, {}
 
     def broadcast_object_list(objects, group_src, group):
+        sent = broadcasts.setdefault(group.name, [])
         if group.rank == group_src:
-            broadcasts[group.name] = list(objects)
+            sent.append(list(objects))
         else:
-            objects[:] = broadcasts[group.name]
+            index = received.get((group.name, group.rank), 0)
+            received[group.name, group.rank] = index + 1
+            objects[:] = sent[index]
 
     monkeypatch.setattr(async_zmq_endpoint.dist, "broadcast_object_list", broadcast_object_list)
     monkeypatch.setattr(engine_coordinator_client, "get_pg_rank", lambda group: group.rank)
@@ -108,6 +113,7 @@ async def test_engine_coordinator_client_exchanges_batches(coordinator, process_
         identity="mp-coord-0",
         dp_group=process_group("dp", 0, 1),
         mp_group=process_group("mp", 0, 2),
+        tp_ep_group=process_group("ep", 0, 1),
         bind_host="127.0.0.1",
     )
     follower = make_client(
@@ -116,9 +122,11 @@ async def test_engine_coordinator_client_exchanges_batches(coordinator, process_
         identity="unused",
         dp_group=process_group("dp", 0, 1),
         mp_group=process_group("mp", 1, 2),
+        tp_ep_group=process_group("ep", 0, 1),
         bind_host="127.0.0.1",
     )
     assert leader.dp_addr == address and follower.dp_addr is None
+    assert leader.ep_channel is None  # no EP peers
     await leader.wait_for_followers(timeout=10.0)
     await follower.wait_for_registration(timeout=0.01)  # nothing to await on a follower
 
@@ -160,6 +168,66 @@ async def test_engine_coordinator_client_exchanges_batches(coordinator, process_
     leader.shutdown()  # idempotent
 
 
+async def test_ep_channel_carries_signals_and_reductions(coordinator, process_group, make_client):
+    """Three MP coordinators that are EP peers. A signal reaches every peer, raises the step
+    they read and is news to their clients; a reduction's result is on every rank once the
+    last row is posted, whatever the order, and is taken once; a pause's result is news."""
+    _, address = coordinator
+    clients = [
+        make_client(
+            is_mp_coordinator=True,
+            dp_addr=address,
+            identity=f"mp-coord-{rank}",
+            dp_group=process_group("dp", 0, 1),
+            mp_group=process_group(f"mp-{rank}", 0, 1),
+            tp_ep_group=process_group("ep", rank, 3),
+            bind_host="127.0.0.1",
+        )
+        for rank in range(3)
+    ]
+    channels = [client.ep_channel for client in clients]
+    for client in clients:
+        await client.wait_for_followers(timeout=10.0)
+        client.ep_channel.start()
+
+    # A follower's signal goes through the leader to every rank; it is news to its peers.
+    waiting = [asyncio.ensure_future(client.readable()) for client in clients]
+    await asyncio.sleep(0.1)
+    assert not any(wait.done() for wait in waiting)
+    channels[1].signal(4)
+    await asyncio.wait_for(asyncio.gather(waiting[0], waiting[2]), timeout=5.0)
+    assert [channel.peer_step for channel in channels] == [4, -1, 4]
+    assert not waiting[1].done()
+    # News stays until its reader clears it; a signal for an earlier step is none.
+    await asyncio.wait_for(clients[0].readable(), timeout=5.0)
+    channels[0].news.clear()
+    channels[2].news.clear()
+    channels[0].signal(3)
+    await asyncio.wait_for(waiting[1], timeout=5.0)
+
+    # Rows posted in any order: no result while one is missing, the MAX of each value after,
+    # and a pause's result is news to every client.
+    channels[1].news.clear()
+    channels[2].post(EPChannel.PAUSE, 7, 5, 1, 0)
+    channels[0].post(EPChannel.PAUSE, 7, 2, 9, 0)
+    await asyncio.sleep(0.1)
+    assert [channel.reduced(EPChannel.PAUSE, 7) for channel in channels] == [None] * 3
+    channels[1].post(EPChannel.PAUSE, 7, 3, 3, 1)
+    await asyncio.wait_for(asyncio.gather(*(client.readable() for client in clients)), 5.0)
+    reduce = [channel.reduce(EPChannel.PAUSE, 7) for channel in channels]
+    assert await asyncio.wait_for(asyncio.gather(*reduce), timeout=5.0) == [(5, 9, 1)] * 3
+    # The leader's signal for step 3 preceded its row on the same sockets.
+    assert [channel.peer_step for channel in channels] == [4, 3, 4]
+
+    # A taken reduction is over, and a rank posts to a reduction once.
+    assert channels[0].reduced(EPChannel.PAUSE, 7) is None
+    with pytest.raises(RuntimeError, match="already took"):
+        channels[0].post(EPChannel.PAUSE, 7, 1, 1, 0)
+    channels[0].post(EPChannel.PAUSE, 8, 1, 1, 0)
+    with pytest.raises(RuntimeError, match="posted twice"):
+        channels[0].post(EPChannel.PAUSE, 8, 1, 1, 0)
+
+
 @pytest.mark.parametrize(
     "reply, error",
     [
@@ -179,6 +247,7 @@ async def test_role_registration_handshake(coordinator, process_group, make_clie
         identity="prefill-0",
         dp_group=process_group("dp", 0, 1),
         mp_group=process_group("mp", 0, 1),
+        tp_ep_group=process_group("ep", 0, 1),
         bind_host="127.0.0.1",
         registration=registration,
     )
