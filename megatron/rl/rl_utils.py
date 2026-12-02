@@ -2738,6 +2738,8 @@ def prepare_data_for_update(
 
             if is_batch_invariant_mode_enabled():
                 dtype = torch.float32
+            elif getattr(args, "logit_dtype", None) is not None:
+                dtype = args.logit_dtype
             else:
                 dtype = (
                     torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else torch.float32)
