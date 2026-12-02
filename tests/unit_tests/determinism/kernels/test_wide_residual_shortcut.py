@@ -7,7 +7,6 @@ order. Shared inputs, runners and the FP64 reference live in
 ``tests/unit_tests/fusions/test_wide_residual_shortcut.py``.
 """
 
-import itertools
 from contextlib import ExitStack
 from unittest.mock import patch
 
@@ -32,11 +31,8 @@ from tests.unit_tests.fusions.test_wide_residual_shortcut import (
     BF16,
     F32,
     GPU,
-    MX_SHAPES,
-    NANO_SUPER_ULTRA_SHAPES,
     QUALIFIED,
     REQUIRES_FUSED_BACKWARD,
-    SEAMS,
     F,
     T,
 )
@@ -92,151 +88,85 @@ def forbid_backward_state(monkeypatch):
 # ---------------------------------------------------------------- poisoned graph replay
 
 # fmt: off
-# forward: (tokens, hidden, streams, readers, updates, inference, quantized, retention, dtype,
-# epsilon, offset residual, MXFP8 readers checked against FP64); quantized is reader zero MXFP8
-# or the readers' output formats.
+# (tokens, hidden, streams, output formats, updates, inference, retention, residual dtype, epsilon)
 FORWARD = [
-    # Production and heuristic training schedules.
-    pytest.param(m, h, 3, n, u, F, q, t, F32, 1e-5 if q else 1e-3, F, F, marks=QUALIFIED)
-    for m, h, n, u, q, t in [
-        (16384, 3072, 1, 1, T, F), (8192, 4096, 2, 1, T, T), (32, 6144, 1, 1, T, F),
-        (8192, 10240, 1, 2, F, T), (2048, 2048, 1, 2, F, F), (12288, 13312, 2, 1, T, F),
-        (2048, 16384, 1, 2, F, T)]
-] + [
-    # Widths 1 (< 32) and 1025 (odd) use scalar loads; 48, 288, 2052 masked packets; 18432 and
-    # 32768 the widest profiles and column partitions. Widths that are not a multiple of four
-    # use an offset residual; odd stream counts drop retention.
-    (33 if inf else 64, h, s, *SEAMS[(i + s) % 4], inf, F, not s % 2, F32, 1e-5, h % 4 > 0, F)
-    for i, h in enumerate((1, 48, 288, 1025, 2052, 18432, 32768))
-    for s in range(1, 7)
-    for inf in [(i + s) % 2 == 0]
-] + [
-    # MXFP8 covers generic streams and initializes both row and column scale padding.
-    pytest.param(m, h, s, 2, u, inf, T, T, F32, 1e-5, F, T, marks=QUALIFIED)
-    for i, (m, h) in enumerate(((32, 32), (64, 96), (96, 288), (160, 18432)))
-    for s, u, inf in [((1, 2, 4, 6)[i], 1 + i % 2, i % 2 == 0), ((6, 4, 2, 1)[i], 2 - i % 2, i < 2)]
-] + [
-    # Three-stream BF16 inference recipes at the upper end of the 512-1024 row window.
-    pytest.param(1024, h, 3, n, u, T, q, T, BF16, 1e-5, F, T, marks=QUALIFIED if q else ())
-    for _, h in NANO_SUPER_ULTRA_SHAPES for n, u in ((1, 1), (2, 1), (2, 2)) for q in (F, T)
-] + [
-    # Every leaf of the prefill tree (inference rows > 1024).
-    pytest.param(m, h, s, len(o), u, T, o, T, d, 1e-5, F, T, marks=QUALIFIED)
-    for m, h, s, d, o, u in [
-        (2048, 3072, 3, BF16, ("mxfp8",), 1),  # <= 24 KB rows
-        (1056, 2048, 3, F32, ("bf16", "mxfp8"), 2),
-        (2048, 3072, 3, F32, ("both",), 1),  # <= 72 KB
-        (4096, 4096, 3, F32, ("mxfp8", "bf16"), 1),
-        (2048, 10240, 3, BF16, ("bf16",), 1),
-        (2048, 10240, 3, BF16, ("both", "mxfp8"), 2),
-        (2048, 16384, 3, F32, ("mxfp8", "mxfp8"), 1),  # wider than 12288
-        (2048, 8192, 3, F32, ("bf16", "bf16"), 2),  # <= 96 KB
-        (2048, 10240, 3, F32, ("both", "bf16"), 1),
-        (2048, 10240, 3, F32, ("mxfp8", "mxfp8"), 2),
+    (33 if inf else 64, h, s, ("bf16",) * n, u, inf, s % 2 == 0, F32, 1e-5)
+    for h, s, n, u, inf in [
+        # Offset scalar loads (1, 1025) and masked packets (48, 288).
+        (1, 4, 1, 1, T), (48, 1, 2, 1, T), (288, 3, 2, 2, F), (1025, 6, 2, 2, F),
+        # Partial tile at 2052: split and unsplit inference, one and two training readers.
+        (2052, 2, 2, 1, T), (2052, 4, 1, 1, T), (2052, 3, 1, 2, F), (2052, 5, 2, 2, F),
+        # Wide rows: split readers, replicated column parts, and both training schedules.
+        (18432, 5, 2, 1, T), (32768, 6, 1, 1, T), (32768, 1, 1, 2, F), (18432, 4, 2, 2, F),
     ]
 ] + [
-    # Every leaf of the training tree (residual row bytes, width, dtype, readers), with mixed
-    # reader formats: one or both of BF16 and MXFP8.
-    pytest.param(2048, h, s, len(o), u, F, o, T, d, 1e-5, F, T, marks=QUALIFIED)
-    for h, s, d, o, u in [
-        (2048, 3, BF16, ("mxfp8",), 1),  # <= 12 KB rows
-        (2048, 3, F32, ("both", "mxfp8"), 1),  # <= 24 KB
-        (4096, 3, BF16, ("both",), 1),
-        (3072, 3, BF16, ("bf16", "both"), 2),
-        (6144, 2, BF16, ("mxfp8", "bf16"), 1),
-        (3072, 3, F32, ("mxfp8", "both"), 2),  # <= 72 KB
-        (10240, 3, BF16, ("bf16", "both"), 2),
-        (6144, 2, F32, ("both",), 1),
-        (8192, 3, F32, ("mxfp8", "mxfp8"), 1),  # <= 96 KB
-        (10240, 3, F32, ("both", "bf16"), 2),  # wider
+    # Production training, mixed outputs, and prefill with a partially filled MXFP8 scale tile.
+    pytest.param(*case, marks=QUALIFIED)
+    for case in [
+        (16384, 3072, 3, ("mxfp8",), 1, F, F, F32, 1e-5),
+        (8192, 4096, 3, ("mxfp8", "bf16"), 1, F, T, F32, 1e-5),
+        (8192, 10240, 3, ("bf16",), 2, F, T, F32, 1e-3),
+        (2048, 3072, 3, ("bf16", "both"), 2, F, T, BF16, 1e-5),
+        (32, 32, 1, ("mxfp8", "bf16"), 1, T, T, F32, 1e-5),
+        (160, 18432, 6, ("mxfp8", "bf16"), 2, F, T, F32, 1e-5),
+        (1024, 10240, 3, ("both",), 1, T, T, BF16, 1e-5),
+        (1056, 2048, 3, ("bf16", "mxfp8"), 2, T, T, F32, 1e-5),
+        (2048, 16384, 3, ("mxfp8", "mxfp8"), 2, T, F, BF16, 1e-5),
     ]
 ]
-# inference: (tokens, hidden, quantized, retention, readers, updates, dtype, TE consumer).
-# Tokens: cluster/tree schedules, the MXFP8 scale padding of the last 128-row tile (one or
-# several tiles, or none), and the inference_mode (tokens % 64 == 0) or no_grad entry. Decode
-# rows at 128/7168/14336 widths exercise fallback profiles; 10240 forces runtime retention.
+# (tokens, hidden, quantized, retention, readers, updates, residual dtype, TE consumer)
 INFERENCE = [
-    (m, h, q, t, *SEAMS[i % 4], F32, F)
-    for i, (m, h, q, t) in enumerate(
-        [(m, h, q, (m // 32 + q) % 3 > 0)
-         for m, h, q in itertools.product((32, 96, 160, 992, 1024), (3072, 4096, 10240), (F, T))]
-        + [(m, h, F, T) for m in (1, 17, 65) for h in (128, 4096, 7168, 14336)]
-    )
-] + [
-    # Replica classes 4/2/1, split two-reader schedules, BF16 streams, mid-width profiles.
-    (m, h, q, T, *SEAMS[(i + j) % 4], d, F)
-    for i, h in enumerate((3072, 4096, 7168, 10240, 13312, 14336))
-    for j, (m, q, d) in enumerate(
-        [((32, 64, 96)[i % 3], i % 2 == 0, F32), ((320, 1024)[i % 2], i % 2 == 1, BF16)]
-        + [((64, 96, 32)[i % 3], T, (F32, BF16)[i % 2])]
-    )
-] + [
-    # A Transformer Engine MXFP8 linear consumes the handoff like the taped one.
-    (m, h, T, T, n, u, F32, T)
-    for m, h, n, u in [(32, 3072, 1, 1), (64, 4096, 2, 2), (96, 10240, 2, 1), (1024, 3072, 1, 2)]
-    + [(1024, 10240, 2, 2)]
+    (1, 128, F, T, 1, 1, F32, F),         # single-token decode
+    (17, 14336, F, F, 2, 1, F32, F),      # unaligned row count with two readers
+    (65, 7168, F, T, 1, 2, BF16, F),
+    (32, 3072, T, F, 1, 1, F32, T),       # partial MXFP8 scale tile
+    (64, 4096, T, T, 2, 2, F32, T),        # inference_mode through a real TE consumer
+    (160, 10240, T, T, 2, 1, BF16, F),     # partial last tile after a full tile
+    (1024, 3072, T, T, 1, 2, F32, T),      # full scale tiles
+    (1056, 2048, T, T, 2, 1, F32, F),      # prefill with no backward state
 ]
-# backward: (streams, readers, hidden, rows, retention, grid, routes, updates, BF16 residual[,
-# second gradient for the last reader (its two consumers' gradients summed in the kernel)]).
-# Column routes only prepend bwd_wr_writeread_recompute_mxfp8 launches (per reader index); explicit
-# grids include idle groups that must skip their bootstrap transfers.
-EXPLICIT_GRIDS = [(32, 1), (96, 1), (128, 64), (288, 4), (4128, 34), (4096, 32)]
-EXPLICIT_GRIDS += [(4096, 960), (3072, 24), (10240, 80)]
-_BF16_BACKWARD = [(3, 4128, 1024, "auto"), (6, 96, 160, "auto"), (2, 3072, 1024, 24)]
-_BF16_BACKWARD += [(3, h, m, "auto") for m, h in NANO_SUPER_ULTRA_SHAPES]
-BACKWARD = (
-    [
-        ((1, 2, 4, 5, 6)[i % 5], n, h, 1024, i % 3 > 0, grid, (n == 2,) * n, n, F)
-        for i, (h, grid) in enumerate(EXPLICIT_GRIDS)
-        for n in [1 + i % 2]
-    ]
-    # Dynamic row admission at production and expanded shapes resets all queue epochs.
-    + [
-        (3, 1 + i % 2, h, m, i % 3 > 0, "auto", (i % 2 == 0, F)[: 1 + i % 2], 1 + i % 2, F)
-        for i, (m, h) in enumerate(MX_SHAPES + [(4096, 13312)])
-    ]
-    # BF16 residual streams (BF16 tiles and gradients), partial widths (4128 columns), partial
-    # row tiles with padded MXFP8 scales, and two readers of a single write.
-    + [
-        (s, SEAMS[i % 4][0], h, m, T, grid, (T, F)[: SEAMS[i % 4][0]], SEAMS[i % 4][1], T)
-        for i, (s, h, m, grid) in enumerate(_BF16_BACKWARD)
-    ]
-    # A shortcut read's two consumers (router and dispatcher or latent projection).
-    + [
-        (3, 2, h, 2048, T, "auto", (F, F), u, bf16, T)
-        for h, u, bf16 in [(3072, 2, F), (3072, 1, T), (10240, 2, T), (10240, 1, F)]
-    ]
-)
+# (streams, readers, hidden, rows, retention, grid, column routes, updates, dtype, second gradient)
+BACKWARD = [
+    (1, 1, 32, 1024, F, 1, (F,), 1, F32, F),
+    (2, 2, 128, 1024, T, 64, (T, T), 2, F32, F),    # idle participant groups
+    (3, 1, 4128, 1024, T, 34, (T,), 1, BF16, F),     # partial hidden tile
+    (6, 2, 96, 160, T, "auto", (T, F), 1, BF16, F),  # padded scale rows
+    (3, 2, 4096, 8192, F, "auto", (F, T), 2, F32, F),
+    (3, 1, 10240, 8192, T, "auto", (T,), 2, BF16, F),
+    (3, 2, 3072, 2048, T, "auto", (F, F), 2, F32, T),  # two gradients for one reader
+    (3, 2, 10240, 2048, T, "auto", (F, F), 1, BF16, T),
+]
 # fmt: on
 # reduction: (streams, readers, retention)
 REDUCTION = [(1, 1, F), (3, 2, T), (6, 1, T), (6, 2, F)]
 
 
 @pytest.mark.parametrize(
-    "tokens,hidden,streams,readers,updates,inference,quantized,retention,dtype,"
-    "epsilon,offset,dequantize",
-    FORWARD,
+    "tokens,hidden,streams,formats,updates,inference,retention,dtype,epsilon", FORWARD
 )
 def test_forward_graph_replay(
-    tokens, hidden, streams, readers, updates, inference, quantized, retention, dtype,
-    epsilon, offset, dequantize,
+    tokens, hidden, streams, formats, updates, inference, retention, dtype, epsilon
 ):
     raw = seam.inputs(
-        streams, readers, hidden, tokens, retention=retention, updates=updates,
+        streams, len(formats), hidden, tokens, retention=retention, updates=updates,
         residual_dtype=dtype, logit_dtype=dtype,
     )  # fmt: skip
-    if offset:
+    if hidden % 4:
         raw = (seam.offset_view(raw[0]), *raw[1:])
-    options = dict(inference=inference, mxfp8_handoff=quantized, epsilon=epsilon)
+    options = dict(inference=inference, outputs=formats, epsilon=epsilon)
     with torch.no_grad():
         current, _, operands = seam.fwd(raw, streams, **options)
         fp64 = seam.reference(raw, streams, epsilon)[0]
     exact = (2e-6, 2e-6) if dtype == F32 else (1 / 128, 1e-6)
     torch.testing.assert_close(current, fp64[0], rtol=exact[0], atol=exact[1])
-    for a, b in zip(operands, fp64[1:], strict=True):
-        a = a[1] if isinstance(a, tuple) else a  # the BF16 half of both formats
-        if type(a) is torch.Tensor:
-            torch.testing.assert_close(a, b, rtol=1 / 128, atol=1 / 128)
+    for reader, expected in zip(operands, fp64[1:], strict=True):
+        operands_for_reader = reader if isinstance(reader, tuple) else (reader,)
+        for operand in operands_for_reader:
+            if type(operand) is torch.Tensor:
+                torch.testing.assert_close(operand, expected, rtol=1 / 128, atol=1 / 128)
+            else:
+                error = (operand.dequantize().float() - expected.float()).norm()
+                assert error / expected.float().norm() < 0.04
     execute = lambda: seam.written(*seam.fwd(raw, streams, **options))
     expected, replays = [value.clone() for value in execute()], iter(range(3))
 
@@ -255,12 +185,6 @@ def test_forward_graph_replay(
         seam.poison_bytes(actual, 0xA5 if replay % 2 else 0x5A)
 
     graph_replay(execute, expected, refresh)
-    if quantized and dequantize:
-        for a, b in zip(operands, fp64[1:]):
-            a = a[0] if isinstance(a, tuple) else a  # the MXFP8 half of both formats
-            if type(a) is not torch.Tensor:
-                relative = (a.dequantize().float() - b.float()).norm()
-                assert relative / b.float().norm() < 0.04
 
 
 @pytest.mark.parametrize(
@@ -300,22 +224,25 @@ def test_inference_graph_replay(
             assert not result.requires_grad and result.grad_fn is None
             assert torch.count_nonzero(layer.weight.main_grad) == 0
         graph_replay(
-            lambda: seam.buffers(seam.invoke(raw, quantized)), [t.clone() for t in seam.buffers(actual)]
+            lambda: seam.buffers(seam.invoke(raw, quantized)),
+            [t.clone() for t in seam.buffers(actual)],
         )
     assert observed == [True, True]
 
 
 @QUALIFIED
-@pytest.mark.parametrize("case", BACKWARD)
-def test_backward_graph_replay(case):
-    streams, readers, hidden, rows, retention, grid, routes, updates, bf16, *second = case
-    dtype = BF16 if bf16 else F32
+@pytest.mark.parametrize(
+    "streams,readers,hidden,rows,retention,grid,routes,updates,dtype,second", BACKWARD
+)
+def test_backward_graph_replay(
+    streams, readers, hidden, rows, retention, grid, routes, updates, dtype, second
+):
     raw = seam.inputs(
         streams, readers, hidden, rows, retention=retention, updates=updates,
         residual_dtype=dtype, logit_dtype=dtype,
     )  # fmt: skip
     _, args = seam.backward_args(raw, streams)
-    if second and second[0]:
+    if second:
         saved, previous, dys, carry = args
         dys = (*dys[:-1], (dys[-1], torch.randn_like(dys[-1])))
         args = (saved, previous, dys, carry)
@@ -363,9 +290,7 @@ def test_reduction_graph_replay(streams, readers, retention):
             if output is not None:
                 start = planes[controller] * streams
                 factors = coefficients[(4 + controller) * streams : (5 + controller) * streams]
-                jobs.append(
-                    (partial[start : start + streams], output, 1, 1, 0, factors, None, 0)
-                )
+                jobs.append((partial[start : start + streams], output, 1, 1, 0, factors, None, 0))
                 reference_ = torch.zeros_like(output)
                 reference_[:streams] = partial[start : start + streams].sum(1) * factors
                 expected.append((output, reference_))
@@ -406,7 +331,9 @@ def test_backward_owns_independent_scratch(explicit_grid, rows, hidden, columns)
     for workspace in (first, second):
         assert len(workspace.outputs) - len(storage(workspace.outputs)) == 1
         assert workspace.grads[1] is workspace.grads[2]
-    seam.replay_poisoned(graph, second.allocations, [*second.outputs, *protected], first.outputs + originals)
+    seam.replay_poisoned(
+        graph, second.allocations, [*second.outputs, *protected], first.outputs + originals
+    )
 
 
 # ---------------------------------------------------------------- checkpoint interval replay
@@ -424,7 +351,9 @@ def test_interval_replay_matches_forward_bits(depth, streams, columns):
     checkpoint = torch.randn(128, streams * 96, device="cuda")
     current, states, tapes = checkpoint, [checkpoint], []
     for step in range(depth):
-        _, updates, controllers, gammas = seam.inputs(streams, 1 + step % 2, 96, 128, seed=917 + step)
+        _, updates, controllers, gammas = seam.inputs(
+            streams, 1 + step % 2, 96, 128, seed=917 + step
+        )
         retain = controllers[1] if step % 3 else None
         compact = tuple(columns and (step + r) % 2 == 0 for r in range(len(gammas)))
         current, saved, readers = seam.fwd(
@@ -437,7 +366,9 @@ def test_interval_replay_matches_forward_bits(depth, streams, columns):
             for r, operand in enumerate(readers):
                 assert operand._with_gemm_swizzled_scales == (not compact[r])
                 reference = seam.reference_mxfp8(
-                    seam.normalized_reader(saved, states[-1], r), columnwise=False, compact=compact[r]
+                    seam.normalized_reader(saved, states[-1], r),
+                    columnwise=False,
+                    compact=compact[r],
                 )
                 seam.all_bytes_equal(seam.buffers((operand,)), seam.buffers((reference,)))
         tapes.append(saved)

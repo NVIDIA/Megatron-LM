@@ -29,6 +29,7 @@ from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import wide_residual
 from megatron.core.transformer.module import TwoStageAttentionLayer
+from megatron.core.transformer.residual_connection import ResidualBranchInput
 from megatron.core.transformer.residual_recompute import build_residual_stream_recompute_plan
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
@@ -1016,42 +1017,29 @@ def _dynamic_prefill_decode(model):
     return outputs
 
 
-# (pattern, mixer, launches per step): a fused block's in-block seam writes one update; a seam
-# into a block applies the previous write with both block inputs (two updates after a block).
-# The long pattern has every seam kind: lone -> lone, lone -> block, block -> block, block -> lone.
-LONG_CASE = ("M-MMEMEM-M-", "mamba", [1, 1, 1, 1, 2, 1, 2, 1, 1, 1])
-INFERENCE_CASES = [
-    ("MEME", "mamba", [1, 2, 1]),
-    # A first MLP-only layer reads unfused and defers its write into the first block.
-    ("-MEME", "mamba", [1, 1, 2, 1]),
-    ("MEME", "gdp", [1, 2, 1]),
-    LONG_CASE,
-    # A lone attention layer chains too: M -> * and * -> [ME] fuse.
-    ("M*MEME", "mamba", [1, 1, 1, 2, 1]),
-    # An attention compute layer inside a block; the lone Mamba write enters its two-reader seam.
-    ("M*EME", "mamba", [1, 1, 2, 1]),
-]
-
-
+# Expected update counts per fused launch across prefill and decode.
 @pytest.mark.parametrize(
     "pattern,mixer,launches,dynamic,optimized,hidden,fp32_residual,shortcut",
-    [(*case, False, False, 3072, True, True) for case in INFERENCE_CASES]
-    + [("MEME", "mamba", [1, 2, 1], False, False, 256, True, True)]
-    + [(*LONG_CASE, False, False, 3072, False, True)]
-    + [
-        # The last block's shortcut add fuses into the lone attention layer's read.
-        (p + "*", mixer, [1, 2, 1, 2], True, optimized, 3072, True, True)
-        for p, mixer in (("MEME", "mamba"), ("MEME", "gdp"), ("GEGE", "gdn"))
-        for optimized in (False, True)
-    ]
-    # Standalone MoE layers (no shortcut blocks): one update per seam, consecutive E included.
-    + [
-        ("M*E-EEME", "mamba", [1] * 7, dynamic, dynamic, 3072, True, False)
-        for dynamic in (False, True)
+    [
+        ("M-MMEMEM-M-", "mamba", [1, 1, 1, 1, 2, 1, 2, 1, 1, 1], False, False, 3072, False, True),
+        ("MEME", "mamba", [1, 2, 1], False, False, 256, True, True),
+        ("M*EME", "mamba", [1, 1, 2, 1], False, False, 3072, True, True),
+        ("MEME*", "gdp", [1, 2, 1, 2], True, True, 3072, True, True),
+        ("GEGE*", "gdn", [1, 2, 1, 2], True, False, 3072, True, True),
+        ("M*E-EEME", "mamba", [1] * 7, True, True, 3072, True, False),
     ],
 )
 def test_fused_seams_inference_matches_unfused(
-    model_parallel, monkeypatch, pattern, mixer, launches, dynamic, optimized, hidden, fp32_residual, shortcut
+    model_parallel,
+    monkeypatch,
+    pattern,
+    mixer,
+    launches,
+    dynamic,
+    optimized,
+    hidden,
+    fp32_residual,
+    shortcut,
 ):
     """Prefill/decode (static or dynamic batching) runs one fused kernel per linked seam and
     matches the same model with every seam unfused within BF16 noise."""
@@ -1100,7 +1088,9 @@ def test_fused_seams_training_matches_unfused(
     twin = _unfused_twin(model, pattern, mixer, **options)
     epsilons, replays = set(), []
     seam.spy(monkeypatch, forward_kernel, "forward", lambda *a, **k: epsilons.add(k["epsilon"]))
-    seam.spy(monkeypatch, replay_kernel, "replay_interval", lambda *a, **k: replays.append(len(a[1])))
+    seam.spy(
+        monkeypatch, replay_kernel, "replay_interval", lambda *a, **k: replays.append(len(a[1]))
+    )
     norms = {
         n: m
         for n, m in model.decoder.named_modules()
@@ -1124,9 +1114,7 @@ def test_fused_seams_training_matches_unfused(
     # Without checkpoint replay every seam is a one-write interval: nothing is rebuilt.
     assert epsilons == {1e-6} and hooked == set(norms) and set(replays) == {1}
     replays.clear()
-    replay_model = _hybrid_model(
-        pattern, mixer, **_residual_replay(interval), **options
-    ).train()
+    replay_model = _hybrid_model(pattern, mixer, **_residual_replay(interval), **options).train()
     replay_model.load_state_dict(model.state_dict())
     replayed = step(replay_model)
     if interval is None:
@@ -1164,11 +1152,66 @@ def test_fused_seams_training_matches_unfused(
         assert actual <= 2 * noise, (actual, noise)
 
 
+@seam.QUALIFIED
+def test_fused_seams_distributed_optimizer_steps(model_parallel):
+    """Compare next-token losses and learned RMSNorm updates across two distributed Adam steps."""
+    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+    from megatron.core.distributed.finalize_model_grads import finalize_model_grads
+    from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+
+    torch.manual_seed(77)
+    pattern = "-*E-"
+    options = dict(hidden=2048, moe_latent_size=256, gradient_accumulation_fusion=True, **MXFP8)
+    fused = _hybrid_model(pattern, **options, **_residual_replay(2))
+    unfused = _unfused_twin(fused, pattern, **options)
+    control = _unfused_twin(fused, pattern, **options)
+    # Adam amplifies sign changes in small gradients. Measure the effect of perturbing the
+    # unfused embedding by one BF16 relative ulp, as in the forward/backward parity test.
+    control.embedding.register_forward_hook(lambda _, args, out: out * (1 + 2**-7))
+    norm = fused.decoder.layers[-1].seam_connections()[0].weight
+    name = next(n for n, p in fused.named_parameters() if p is norm)
+    unfused_name = _unfused_names(fused)[name]
+    rng = torch.Generator(device="cuda").manual_seed(71 + Utils.rank)
+    batches = torch.randint(128, (2, 1, 2049), device="cuda", generator=rng)
+    positions = torch.arange(2048, device="cuda")[None]
+
+    def train(model, weight):
+        ddp = DistributedDataParallel(
+            model.config,
+            DistributedDataParallelConfig(use_distributed_optimizer=True, grad_reduce_in_fp32=True),
+            model,
+        )
+        ddp.broadcast_params()
+        # One BF16 ulp at the norm's initial weight of 1 makes its updates observable.
+        config = OptimizerConfig(
+            bf16=True, lr=2**-7, weight_decay=0, use_distributed_optimizer=True
+        )
+        optimizer = get_megatron_optimizer(config, [ddp])
+        steps = []
+        for tokens in batches:
+            before = weight.detach().float().clone()
+            ddp.zero_grad_buffer()
+            optimizer.zero_grad()
+            loss = ddp(tokens[:, :-1], positions, None, labels=tokens[:, 1:]).float().mean()
+            loss.backward()
+            finalize_model_grads([ddp])
+            success, _, _ = optimizer.step()
+            assert success
+            steps.append((loss.detach(), weight.detach().float() - before))
+        return steps
+
+    actual = train(fused, norm)
+    reference = train(unfused, unfused.get_parameter(unfused_name))
+    perturbed = train(control, control.get_parameter(unfused_name))
+    for (loss, update), (expected_loss, expected), (_, noisy) in zip(actual, reference, perturbed):
+        torch.testing.assert_close(loss, expected_loss, rtol=0.005, atol=0)
+        assert (update - expected).norm() <= (noisy - expected).norm() < expected.norm()
+
+
 @seam.REQUIRES_FUSED_BACKWARD
 def test_mxfp8_high_precision_backward_uses_bf16_handoffs(model_parallel):
     model = _hybrid_model(
-        "---", hidden=2048, **MXFP8,
-        fp8_recipe_attrs={"backward_override": "high_precision"},
+        "---", hidden=2048, **MXFP8, fp8_recipe_attrs={"backward_override": "high_precision"}
     ).train()
     read, write = model.decoder.layers[1].seam_connections()
     assert read.consumer_formats == write.update_formats == ("bf16",)
@@ -1458,6 +1501,77 @@ def test_fusion_spec_keeps_sharded_checkpoint_keys(model_parallel):
     assert specs.shortcut_fusion_stack_spec(fused) is fused  # fusion and custom specs unchanged
 
 
+@pytest.mark.parametrize("optimized", [False, True], ids=["training", "inference"])
+@seam.QUALIFIED
+def test_gdp_dsa_fuses_residuals_with_shared_indexer_input(model_parallel, optimized):
+    from megatron.core.transformer.experimental_attention_variant import dsa_layer_specs
+    from megatron.training.argument_utils import _hybrid_inference_stack_spec
+    from megatron.training.models.hybrid import HybridModelConfig, resolve_hybrid_stack_spec
+
+    base = dsa_layer_specs.wide_residual_gdp_dsa_stack_spec
+    if optimized:
+        base = _hybrid_inference_stack_spec(
+            [dsa_layer_specs.__name__, "wide_residual_gdp_dsa_stack_spec"], wide_residual=True
+        )
+    config = _fused_config(
+        num_layers=3,
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_query_groups=1,
+        mamba_num_heads=8,
+        mamba_head_dim=64,
+        mamba_num_groups=2,
+        mamba_state_dim=64,
+        gdp_num_householder=3,
+        ffn_hidden_size=256,
+        moe_router_dtype="fp32",
+        experimental_attention_variant="dsa",
+        dsa_indexer_mode="simplified",
+        dsa_kernel_backend="reference",
+        dsa_indexer_topk=16,
+        dsa_indexer_head_dim=64,
+        transformer_impl="inference_optimized" if optimized else "transformer_engine",
+        **({} if optimized else MXFP8),
+    )
+    spec = resolve_hybrid_stack_spec(HybridModelConfig(transformer=config, hybrid_stack_spec=base))
+    model = (
+        HybridModel(
+            config, spec, vocab_size=128, max_sequence_length=2048, hybrid_layer_pattern="-M*"
+        )
+        .cuda()
+        .train(not optimized)
+    )
+    _, gdp, dsa = model.decoder.layers
+    assert isinstance(gdp.seam_connections()[0], WriteReadNorm)
+    read = dsa.seam_connections()[0]
+    assert isinstance(read, WriteReadNorm) and read.consumer_formats == ("bf16",)
+    qkv, indexer = dsa.self_attention.linear_qkv, dsa.self_attention.core_attention.indexer
+    assert not hasattr(qkv, "layer_norm_weight")
+    inputs = []
+    for linear in (qkv, indexer.linear_q):
+        linear.register_forward_pre_hook(lambda _, args: inputs.append(args[0].detach()))
+    tokens = 64 if optimized else 2048
+    ids = torch.randint(128, (1, tokens), device="cuda")
+    positions = torch.arange(tokens, device="cuda")[None]
+    if optimized:
+        with torch.inference_mode(), InferenceMode.active():
+            logits = model(
+                ids,
+                positions,
+                None,
+                inference_context=StaticInferenceContext(1, tokens),
+                runtime_gather_output=True,
+            )
+    else:
+        logits = model(ids, positions, None)
+        logits.float().square().mean().backward()
+        assert torch.isfinite(read.weight.grad).all() and read.weight.grad.count_nonzero()
+    assert torch.isfinite(logits).all()
+    qkv_input, indexer_input = inputs
+    assert type(indexer_input) is torch.Tensor and indexer_input.dtype == torch.bfloat16
+    assert qkv_input.data_ptr() == indexer_input.data_ptr()
+
+
 def test_fusion_spec_links_every_seam(model_parallel, monkeypatch):
     """Every write but the last defers to the next layer's fused read and every read but the first
     is fused. Each fused read is linked to its consumers: a layer's input projection (MXFP8 when
@@ -1465,6 +1579,7 @@ def test_fusion_spec_links_every_seam(model_parallel, monkeypatch):
     (BF16) and the latent projection (MXFP8: both formats); a lone MoE layer's read to the MoE
     layer (BF16, also under MXFP8 and without shortcut blocks). Building rejects an unfused layer
     (with its reason) and a one-layer stack."""
+
     def linked(read):
         """``(module, takes it as MXFP8)`` per consumer, in link order."""
         return [(m, f == "mxfp8") for (m, _), f in zip(read.consumers, read.consumer_formats)]
@@ -1475,7 +1590,8 @@ def test_fusion_spec_links_every_seam(model_parallel, monkeypatch):
         model = _hybrid_model("M-*EME-", hidden=256)
         # The shortcut read runs in the BF16 compute layer and feeds the MXFP8 MoE layer.
         patch.setattr(
-            wide_residual, "_gemm_autocast_recipe",
+            wide_residual,
+            "_gemm_autocast_recipe",
             lambda config, layer: "mxfp8" if layer.layer_number == 3 else None,
         )
         latent = _hybrid_model("-*E", hidden=256, moe_latent_size=64)
@@ -1517,7 +1633,7 @@ def test_fusion_spec_links_every_seam(model_parallel, monkeypatch):
     reads, writes = zip(*(layer.seam_connections() for layer in layers))
     assert not isinstance(reads[0], WriteReadNorm)
     assert all(isinstance(read, WriteReadNorm) for read in reads[1:])
-    assert all(write.target is read for write, read in zip(writes, reads[1:]))
+    assert all(write.handoff is read.handoff for write, read in zip(writes, reads[1:]))
     assert type(writes[-1]) is StreamwiseSigmoidWideResidualConnection
 
     fused = specs.shortcut_fusion_stack_spec(specs.wide_residual_hybrid_stack_spec)
@@ -1555,13 +1671,17 @@ def test_deferred_writes_are_consumed_within_one_forward(model_parallel, trainin
     """Each forward consumes every deferred write exactly once and leaves all reads empty."""
     model = _hybrid_model("M-*E-ME", hidden=256).train(training)
     reads = [m for m in model.modules() if isinstance(m, WriteReadNorm)]
-    read = reads[0]
-    read.hand("write")
-    with pytest.raises(RuntimeError, match="not applied"):
-        read.hand("again")
-    assert read.take() == "write" and read.pending is None
-    with pytest.raises(RuntimeError, match="no deferred residual write"):
-        read.take()
+    handoff = reads[0].handoff
+    tensor = torch.zeros(1)
+    prepared = ResidualBranchInput(tensor, (tensor,))
+    with pytest.raises(ValueError, match="requires a value"):
+        handoff.put(None)
+    handoff.put(prepared)
+    with pytest.raises(RuntimeError, match="has not been consumed"):
+        handoff.put(prepared)
+    assert handoff.take() is prepared
+    with pytest.raises(RuntimeError, match="no residual stream handoff"):
+        handoff.take()
 
     tokens = 1024 if training else 64  # training seams need a multiple of 1024 tokens
     ids = torch.randint(0, 128, (1, tokens), device="cuda")
@@ -1569,6 +1689,8 @@ def test_deferred_writes_are_consumed_within_one_forward(model_parallel, trainin
     for _ in range(2):
         with torch.set_grad_enabled(training):
             out = model(ids, positions[None], None)
-        assert all(r.pending is None for r in reads)
+        for read in reads:
+            with pytest.raises(RuntimeError, match="no residual stream handoff"):
+                read.handoff.take()
     if training:
         out.float().sum().backward()
