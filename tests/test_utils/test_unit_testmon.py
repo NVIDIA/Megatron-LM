@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -514,6 +515,48 @@ def test_profile_launches_follow_the_packing_switch(tmp_path, pack):
     else:
         expected = ["delayed devices= shard=", "blockwise devices= shard=", "pairs devices= shard="]
     assert sorted(result.stdout.splitlines()) == sorted(expected)
+
+
+def test_single_rank_lane_accepts_ids_selected_at_full_width(tmp_path):
+    # Testmon selects at full width, where a world-size parametrization has more cases than
+    # the one-GPU single_rank lane collects. The lane must not reject the selection.
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\nmarkers =\n    single_rank\n    experimental\n    flaky\n"
+    )
+    (tmp_path / "test_world.py").write_text(textwrap.dedent("""
+            import os
+
+            import pytest
+
+            WORLD = [n for n in (1, 2) if n <= int(os.environ["WORLD_SIZE"])]
+
+            @pytest.mark.single_rank
+            @pytest.mark.parametrize("n", WORLD)
+            def test_single(n):
+                print(f"RAN single[{n}] at {os.environ['WORLD_SIZE']}")
+
+            @pytest.mark.parametrize("n", WORLD)
+            def test_wide(n):
+                print(f"RAN wide[{n}] at {os.environ['WORLD_SIZE']}")
+            """))
+    runner = _source("tests/unit_tests/run_ci_test.sh")
+    pytest_cmd = f"'{sys.executable}' -m pytest -c pytest.ini -p no:cacheprovider"
+    result = _run_runner_functions(
+        runner,
+        tmp_path,
+        "IGNORE_ARGS=() DISTRIBUTED_ARGS=() MARKER_ARG='not flaky'",
+        "PACK_SHARDS=1 PACK_SINGLE_RANK=true NODE_GPUS=2 GPUS_PER_NODE=2",
+        # One one-rank pytest stands in for the lane's shards, a two-rank one for the launch.
+        f'run_sharded() {{ shift 2; WORLD_SIZE=1 {pytest_cmd} "$@"; }}',
+        'run_test_cmd() { while [[ "$1" != pytest ]]; do shift; done; shift; '
+        f'WORLD_SIZE=2 {pytest_cmd} "$@"; }}',
+        _functions(runner, "run_prod_tests"),
+        "run_prod_tests test_world.py::test_single[1] "
+        "test_world.py::test_wide[1] test_world.py::test_wide[2]",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    ran = sorted(re.findall(r"RAN \S+ at \d", result.stdout))
+    assert ran == ["RAN single[1] at 1", "RAN wide[1] at 2", "RAN wide[2] at 2"]
 
 
 def test_selected_test_failure_does_not_run_full_bucket(tmp_path):

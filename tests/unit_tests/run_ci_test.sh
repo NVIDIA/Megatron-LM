@@ -543,9 +543,21 @@ run_prod_tests() {
         return
     fi
     if [[ "$PACK_SINGLE_RANK" == true ]]; then
+        # Testmon selects node ids at GPUS_PER_NODE ranks, and a test may parametrize on the
+        # world size (e.g. tp * pp * ep <= world_size). A parameter id that only exists at the
+        # full width is unknown at one rank, and pytest rejects an unknown node id (exit 4)
+        # before markers apply. Hand this lane each test without its parameter id; the
+        # single_rank marker still keeps it to single_rank tests, and the full-width launch
+        # below keeps the exact ids.
+        local -a single_rank_targets=()
+        local target
+        while IFS= read -r target; do
+            single_rank_targets+=("$target")
+        done < <(printf '%s\n' "$@" | sed 's/\[.*$//' | awk '!seen[$0]++')
         echo "Running single_rank prod tests as $NODE_GPUS one-GPU shards."
         run_sharded 1 "$NODE_GPUS" "${args[@]}" \
-            -m "not experimental and single_rank and ${MARKER_ARG}" "$@" || return
+            -m "not experimental and single_rank and ${MARKER_ARG}" \
+            "${single_rank_targets[@]}" || return
         args+=(-m "not experimental and not single_rank and ${MARKER_ARG}")
     else
         args+=(-m "not experimental and ${MARKER_ARG}")
