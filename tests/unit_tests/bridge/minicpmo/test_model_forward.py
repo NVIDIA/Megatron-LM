@@ -12,7 +12,7 @@ from megatron.bridge.models.minicpmo.modeling_minicpmo import MiniCPMOModel
 class _RecordingDecoder(torch.nn.Module):
     """Stand-in for the GPT decoder that records the call instead of running attention."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.config = SimpleNamespace()
         self.pre_process = True
