@@ -52,8 +52,8 @@ class FsdpModule:
     _trainable_parameter_countdown: Countdown
     _num_trainable_parameters: int
     _schedule_policy: SchedulePolicy
-    # Recorded after allocating partial_grad and zeroing it when fusion requires it.
-    _partial_grad_allocated: torch.cuda.Event
+    # Recorded after preallocating and zeroing fused partial_grad buffers.
+    _partial_grad_preallocated: torch.cuda.Event
     # ``phase`` is FORWARD between pre_forward() and post_forward(), BACKWARD
     # between pre_backward() and post_backward(), and RESTING otherwise. The only
     # exception is non-reentrant activation recomputation: it runs between pre_backward()
@@ -80,7 +80,7 @@ class FsdpModule:
                 See ``fully_shard``.
         """
         self._context = context
-        self._partial_grad_allocated = torch.cuda.Event()
+        self._partial_grad_preallocated = torch.cuda.Event()
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
         owned_parameters = _collect_owned_parameters(self)
@@ -398,7 +398,7 @@ class FsdpModule:
             ):
                 with torch.cuda.stream(inner_reduction_stream):
                     group.allocate_partial_grad_buffer()
-                    inner_reduction_stream.record_event(self._partial_grad_allocated)
+                    inner_reduction_stream.record_event(self._partial_grad_preallocated)
 
     def post_forward(self) -> None:
         """Return parameters to their sharded resting state after forward compute."""
@@ -477,10 +477,8 @@ class FsdpModule:
         # the first module allocates its own. Wait even when the previous module is this one's
         # parent, whose reductions have not run yet.
         self._preallocate_partial_grads()
-        # Unfused groups allocate later. Their previous allocation event may belong to
-        # uncaptured warmup work, which cannot be waited on during CUDA graph capture.
-        if any(group.partial_grad is not None for group in self._parameter_groups):
-            context.current_stream().wait_event(self._partial_grad_allocated)
+        # With no fused reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
+        context.current_stream().wait_event(self._partial_grad_preallocated)
         for group in self._parameter_groups:
             if group.fuse_wgrad_accumulation:
                 group.bind_main_grad()
@@ -560,8 +558,7 @@ class FsdpModule:
         if group.partial_grad is None:
             with torch.cuda.stream(inner_reduction_stream):
                 group.allocate_partial_grad_buffer()
-                inner_reduction_stream.record_event(self._partial_grad_allocated)
-            current_stream.wait_event(self._partial_grad_allocated)
+            current_stream.wait_stream(inner_reduction_stream)
         group.copy_gradients_to_partial_buffer()
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
