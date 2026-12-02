@@ -655,7 +655,9 @@ class FsdpParameterGroup:
             if fsdp_parameter.unsharded.grad is None:
                 raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
 
-        self._check_for_cleared_grads()
+        if not self._has_sharded_grads():
+            self._main_grad_is_stale = True
+
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             grad = fsdp_parameter.unsharded.grad
             destination = self.main_grad.get_tensor_view(index)
@@ -671,8 +673,8 @@ class FsdpParameterGroup:
             self._install_sharded_grads(self.main_grad)
             self._main_grad_is_stale = False
 
-    def _check_for_cleared_grads(self) -> None:
-        """Mark main_grad stale if the optimizer dropped the sharded .grad views."""
+    def _has_sharded_grads(self) -> bool:
+        """Return whether the sharded parameters have .grad views installed."""
         has_any_grad = False
         has_any_missing_grad = False
         for fsdp_parameter in self.fsdp_parameters:
@@ -682,8 +684,7 @@ class FsdpParameterGroup:
                 has_any_grad = True
         if has_any_grad and has_any_missing_grad:
             raise RuntimeError("FSDP sharded gradients must be either all set or all None.")
-        if not has_any_grad:
-            self._main_grad_is_stale = True
+        return has_any_grad
 
     def reduce_inner_gradients(self, partial_grad: DBuffer) -> None:
         """Reduce a packed partial gradient across DP-inner and accumulate into main_grad.
@@ -697,7 +698,9 @@ class FsdpParameterGroup:
         """
         assert self.main_grad is not None
 
-        self._check_for_cleared_grads()
+        if not self._has_sharded_grads():
+            self._main_grad_is_stale = True
+
         if self._main_grad_is_stale and partial_grad.dtype == self.main_grad.dtype:
             partial_grad.redistribute(self.main_grad.placements, out=self.main_grad)
             reduced_grad = self.main_grad
