@@ -1506,7 +1506,8 @@ def process_mtp_loss(
             elif supports_chunked_loss is None or not supports_chunked_loss(output_weight, False):
                 blocker = (
                     "the output layer does not support it here (frozen or detached weight, "
-                    "deferred embedding wgrad or CPU offloading)"
+                    "deferred embedding wgrad, CPU offloading or a forward hook that is given "
+                    "the logits)"
                 )
             else:
                 blocker = None

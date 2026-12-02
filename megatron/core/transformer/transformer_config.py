@@ -155,7 +155,9 @@ class TransformerConfig(ModelParallelConfig):
     computed during the forward pass, which needs the loss reduction to be known there, so
     this requires ``calculate_per_token_loss=True`` and, with MTP, ``mtp_loss_early_backward``
     and ``mtp_normalize_loss_by_main_tokens`` with cross entropy as the only MTP loss and
-    undetached heads."""
+    undetached heads. A head whose output layer has a forward hook (cached-logits
+    distillation, logits saving, an FSDP post-forward hook) keeps the plain path, because
+    the hook is given the layer's output."""
 
     mtp_hybrid_override_pattern: Optional[str] = None
     """DEPRECATED: Use unified hybrid_layer_pattern instead.
