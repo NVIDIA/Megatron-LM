@@ -126,7 +126,8 @@ class MiniCPMOPerception(torch.nn.Module):
         embeddings, occupied = insert_media_embeddings(
             embeddings, vision, data.get("image_bound", empty_bounds), occupied=occupied
         )
-        if len(data.get("audio_features", [])):
+        has_audio = bool(len(data.get("audio_features", [])))
+        if has_audio:
             if self.apm is None:
                 raise ValueError("Audio input requires an enabled audio encoder.")
             audio = self.encode_audio_samples(facade, data, batch_size=batch)
@@ -135,7 +136,37 @@ class MiniCPMOPerception(torch.nn.Module):
         embeddings, _ = insert_media_embeddings(
             embeddings, audio, data.get("audio_bounds", empty_bounds), occupied=occupied
         )
-        return embeddings
+        return self._keep_absent_modalities_in_backward(
+            embeddings, has_image=has_image, has_audio=has_audio
+        )
+
+    def _keep_absent_modalities_in_backward(
+        self, embeddings: torch.Tensor, *, has_image: bool, has_audio: bool
+    ) -> torch.Tensor:
+        """Give the trainable parameters of a modality the batch lacks zero gradients.
+
+        In training, the checkpoint's own MiniCPMO runs a dummy image or clip through an unused
+        encoder and adds its output times zero. Overlapped gradient reduction expects a gradient
+        for every trainable parameter on each step, so here an unfrozen encoder or projector of
+        an absent modality joins backward through a zero contribution of its parameters.
+        Frozen modules and forwards without gradients are unchanged.
+        """
+        if not (self.training and torch.is_grad_enabled()):
+            return embeddings
+        absent = ([] if has_image else [self.vpm, self.resampler]) + (
+            [] if has_audio else [self.apm, self.audio_projection_layer]
+        )
+        trainable = [
+            parameter
+            for module in absent
+            if module is not None
+            for parameter in module.parameters()
+            if parameter.requires_grad
+        ]
+        if not trainable:
+            return embeddings
+        zero = sum(parameter.reshape(-1)[:1].sum() for parameter in trainable) * 0
+        return embeddings + zero.to(embeddings.dtype)
 
     def encode_audio_samples(
         self, facade: Any, data: dict[str, Any], *, batch_size: int
