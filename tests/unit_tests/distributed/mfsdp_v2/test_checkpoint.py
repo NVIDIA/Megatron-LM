@@ -7,6 +7,7 @@ comparing resumed losses with uninterrupted training.
 """
 
 import math
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
@@ -43,8 +44,17 @@ from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
-from megatron.core.transformer.fsdp_dtensor_checkpoint import handle_experts_in_state_dict
+from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.utils import unwrap_model
+from megatron.training import checkpointing
+from megatron.training.checkpointing import preprocess_fsdp_dtensor_state_dict
+from megatron.training.config import (
+    CheckpointConfig,
+    InferenceConfigContainer,
+    InferenceSetupConfig,
+)
+from megatron.training.models import GPTModelConfig
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
     run_forward_backward_on_microbatches,
@@ -493,8 +503,56 @@ def test_metadata_attach_issues_no_collectives(
     assert model_state_dict.keys() == dict(model.named_parameters()).keys()
 
 
+@pytest.mark.parametrize("saved_version", [None, 1, 2], ids=["legacy-v1", "v1", "v2"])
+def test_inference_load_without_ddp_config(
+    distributed_setup, tmp_path_dist_ckpt, monkeypatch, saved_version
+):
+    """Inference restores weights using the saved FSDP version without a training wrapper."""
+    device = distributed_setup.device
+    init_device_mesh(device.type, (distributed_setup.world_size,))
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=8,
+        num_attention_heads=2,
+        gated_linear_unit=saved_version == 2,
+        activation_func=torch.nn.functional.silu,
+    )
+    inference_config = InferenceConfigContainer(
+        model=GPTModelConfig(transformer=config, seq_length=8, vocab_size=16),
+        checkpoint=CheckpointConfig(ckpt_format="fsdp_dtensor", ckpt_step=7, load_rng=False),
+        inference=InferenceSetupConfig(),
+    )
+    monkeypatch.setattr(checkpointing, "get_run_config", lambda: inference_config)
+    model = nn.Module()
+    model.mlp = nn.Module()
+    model.mlp.linear_fc1 = nn.Linear(8, 16, bias=False, device=device)
+    expected = torch.arange(128, device=device, dtype=torch.float32).reshape(16, 8)
+    saved_args = Namespace()
+    if saved_version is not None:
+        saved_args.megatron_fsdp_version = saved_version
+
+    with TempNamedDir(tmp_path_dist_ckpt / "inference", sync=True) as path:
+        checkpoint_path = checkpointing.get_checkpoint_name(path, 7, return_base_dir=True)
+        dcp.save(
+            {"args": saved_args, "model": {"mlp.linear_fc1.weight": expected}},
+            checkpoint_id=checkpoint_path,
+        )
+        with torch.no_grad():
+            model.mlp.linear_fc1.weight.zero_()
+        checkpointing._load_base_checkpoint(
+            str(path),
+            args=Namespace(),
+            sharded_state_dict={"model": model.state_dict(), "_model": [model]},
+            use_megatron_fsdp=True,
+        )
+        torch.testing.assert_close(model.mlp.linear_fc1.weight, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("ep_size", [1, 2, 4])
-def test_ep_fsdp_checkpoint_roundtrip(distributed_setup, tmp_path_dist_ckpt, ep_size):
+@pytest.mark.parametrize("mixed_precision_wrapper", [False, True], ids=["bare", "bf16-wrapper"])
+def test_ep_fsdp_checkpoint_roundtrip(
+    distributed_setup, tmp_path_dist_ckpt, ep_size, mixed_precision_wrapper
+):
     """MCore checkpoint save/load reproduces uninterrupted BF16 MoE training.
 
     Use MCore's existing global expert names and optimizer checkpoint format.
@@ -524,6 +582,8 @@ def test_ep_fsdp_checkpoint_roundtrip(distributed_setup, tmp_path_dist_ckpt, ep_
                 moe_grouped_gemm=True,
                 moe_ffn_hidden_size=128,
                 add_bias_linear=False,
+                gated_linear_unit=True,
+                activation_func=torch.nn.functional.silu,
                 gradient_accumulation_fusion=False,
                 # GPU initialization uses the expert-parallel RNG stream.
                 use_cpu_initialization=False,
@@ -541,6 +601,8 @@ def test_ep_fsdp_checkpoint_roundtrip(distributed_setup, tmp_path_dist_ckpt, ep_
                 hybrid_layer_pattern="*E",
                 pg_collection=groups,
             ).cuda()
+            if mixed_precision_wrapper:
+                model = Float16Module(config, model)
             model = FullyShardedDataParallel(
                 config=config,
                 ddp_config=DistributedDataParallelConfig(
@@ -597,13 +659,15 @@ def test_ep_fsdp_checkpoint_roundtrip(distributed_setup, tmp_path_dist_ckpt, ep_
 
         def checkpoint_state(model, optimizer, *, is_loading=False):
             state = {
-                "model": handle_experts_in_state_dict(
-                    model.state_dict_for_save_checkpoint(), model.config.num_moe_experts
-                ),
+                "model": model.state_dict_for_save_checkpoint(),
                 "optimizer": optimizer.sharded_state_dict({}, is_loading=is_loading),
             }
-            preprocess_state_dict_for_uneven_dtensor(state)
-            return state
+            return preprocess_fsdp_dtensor_state_dict(
+                model.config,
+                state,
+                unwrap_model(model),
+                megatron_fsdp_version=model.ddp_config.megatron_fsdp_version,
+            )
 
         train(source, source_optimizer)
         with TempNamedDir(tmp_path_dist_ckpt / f"ep{ep_size}_mcore_roundtrip", sync=True) as path:
