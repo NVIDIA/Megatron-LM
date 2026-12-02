@@ -143,10 +143,12 @@ def test_inherited_dense_mlp_mapping_keeps_gate_before_up_in_each_direction():
 @pytest.mark.unit
 @pytest.mark.parametrize("init_tts", [True, False])
 def test_export_preserves_remote_tokenizer_schema_without_reverting_model_config(
-    tmp_path, init_tts
+    tmp_path, monkeypatch, init_tts
 ):
     from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 
+    # The writer saves from rank 0 only; run it as one process under a distributed launch too.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     source = tmp_path / "source"
     source.mkdir()
     original = {
@@ -215,7 +217,9 @@ def test_export_preserves_remote_tokenizer_schema_without_reverting_model_config
 
 @pytest.mark.unit
 @pytest.mark.parametrize("tts_config", [{"init_tts": True}, {"init_tts": False}, {}])
-def test_config_only_python_export_disables_tts(tmp_path, tts_config):
+def test_config_only_python_export_disables_tts(tmp_path, monkeypatch, tts_config):
+    # The writer saves from rank 0 only; run it as one process under a distributed launch too.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     config = PretrainedConfig(architectures=["MiniCPMO"], **tts_config)
     original = deepcopy(config.to_dict())
     bridge = AutoBridge.from_hf_config(config)
