@@ -723,6 +723,14 @@ def _streamwise_sigmoid_write_backward_triton(
         torch.empty_like(write_partials) if retention_logits is not None else write_partials
     )
     retention_arg = write_logits if retention_logits is None else retention_logits
+    # Eight warps reduce register pressure for the qualified FP32 training widths.
+    if (
+        grad_output_flat.dtype == torch.float32
+        and stream_width in (1408, 2048, 2688)
+        and num_streams == 3
+        and num_warps == 4
+    ):
+        num_warps = 8
     grid = (math.ceil(batch / block_batch), num_width_blocks)
     _streamwise_write_bwd_kernel[grid](
         residual_flat,

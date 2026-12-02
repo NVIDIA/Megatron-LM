@@ -332,7 +332,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_streamwise_residual_ops.py", K + "test_inference_triton_pdl.py"),
         kind="triton",
         notes="Fused streamwise read/write with fixed-order controller-gradient reductions; "
-        "replay covers identity carry and learned retention.",
+        "replay covers identity carry and learned retention, including FP32 three-stream "
+        "1408/2048/2688-wide eight-warp backward launches.",
     ),
     # ---------------------------------------------------------------- apex CUDA extensions and local TP layers
     KernelEntry(

@@ -566,12 +566,12 @@ def test_fused_cuda_read_output_dtype_matches_fp32_reference(input_dtype, output
 )
 @pytest.mark.parametrize("update_dtype", [torch.bfloat16, torch.float16], ids=("bf16", "fp16"))
 @pytest.mark.parametrize("use_retention", [False, True], ids=("identity", "retention"))
-def test_fused_cuda_mixed_write_matches_fp32_reference(update_dtype, use_retention):
+@pytest.mark.parametrize("stream_width", [64, 1408, 2048, 2688])
+def test_fused_cuda_mixed_write_matches_fp32_reference(update_dtype, use_retention, stream_width):
     """The mixed write promotes its update in registers for FP32 residual arithmetic."""
 
     torch.manual_seed(8642)
     num_streams = 3
-    stream_width = 64
     residual = torch.randn(
         256, num_streams * stream_width, device="cuda", dtype=torch.float32, requires_grad=True
     )
