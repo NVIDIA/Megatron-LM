@@ -35,7 +35,7 @@ from megatron.bridge.models.exaone.exaone_moe.exaone_moe_config import (
     ExaoneMoeModelConfig,
     ExaoneMoeTransformerConfig,
 )
-from megatron.bridge.models.exaone.exaone_moe.exaone_moe_layer_spec import (
+from megatron.bridge.models.exaone.exaone_moe.modeling_exaone_moe.layer_spec import (
     ExaoneMoeDecoderLayer,
     _layer_specific_config,
     build_exaone_moe_layer_spec,

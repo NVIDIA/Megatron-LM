@@ -30,7 +30,7 @@ from megatron.bridge.models.conversion.model_bridge import (
 )
 from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping, QKVMapping
 from megatron.bridge.models.exaone.exaone_moe.exaone_moe_config import ExaoneMoeModelConfig
-from megatron.bridge.models.exaone.exaone_moe.exaone_moe_layer_spec import (
+from megatron.bridge.models.exaone.exaone_moe.modeling_exaone_moe.layer_spec import (
     build_exaone_moe_layer_spec,
     build_exaone_moe_mtp_layer_spec,
 )
