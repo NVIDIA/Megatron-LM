@@ -42,9 +42,8 @@ def _model(*, use_mup=False):
 
 @pytest.fixture
 def distributed_groups():
-    Utils.initialize_model_parallel(1, 1)
-    yield
-    Utils.destroy_model_parallel()
+    # Parameter-group alignment gathers keys across the default process group.
+    Utils.initialize_distributed()
 
 
 @pytest.mark.parametrize("mode", ["extend", "replace"])
