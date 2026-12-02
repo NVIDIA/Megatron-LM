@@ -74,7 +74,7 @@ class TestCountZerosFp32UnderCudaGraphCapture:
         Utils.destroy_model_parallel()
 
     def test_returns_host_number_outside_capture(self):
-        grad = torch.zeros(8, 4, device='cuda')
+        grad = torch.zeros(8, 4, device="cuda")
         grad[0, 0] = 1.0
         param = torch.nn.Parameter(torch.zeros_like(grad))
         param.grad = grad
@@ -87,7 +87,7 @@ class TestCountZerosFp32UnderCudaGraphCapture:
         assert num_zeros == grad.numel() - 1
 
     def test_returns_device_tensor_refreshed_by_replay(self, monkeypatch):
-        grad = torch.zeros(8, 4, device='cuda')
+        grad = torch.zeros(8, 4, device="cuda")
         grad[0, 0] = 1.0
         param = torch.nn.Parameter(torch.zeros_like(grad))
         param.grad = grad
