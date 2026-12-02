@@ -309,6 +309,36 @@ def test_mxfp8_mlp_training_on_2d_mesh_matches_reference(
 
 @pytest.mark.launch_on_gb200
 @requires_mxfp8
+@pytest.mark.parametrize("placements", _MXFP8_PLACEMENTS)
+def test_mxfp8_sync_rounds_main_weights_to_model_dtype(distributed_setup, placements):
+    """Refresh MXFP8 compute weights like TE's quantize_master_weights(): FP32 -> BF16 -> MXFP8.
+
+    Main weights start from BF16 initial values, which put some elements exactly on E4M3
+    rounding ties. An update far below a BF16 ULP must not change any code; quantizing
+    the FP32 main weight directly would break those ties toward the update instead.
+    """
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    with te.quantized_model_init(recipe=MXFP8BlockScaling(), preserve_high_precision_init_val=True):
+        torch.manual_seed(2026)
+        model = _make_mlp(device)
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model, mesh=mesh, placements=placements)
+    [group] = [g for g in model.parameter_groups if isinstance(g.model_weight, QuantizedDBuffer)]
+    assert group.compute_dtype == torch.bfloat16
+
+    planes = group.post_optimizer_model_weight.planes
+    before = [plane.local_buffer.clone() for plane in planes]
+    main_weight = group.main_weight.local_buffer
+    # 2^-12 relative is below half a BF16 ULP (at least 2^-9 relative).
+    main_weight.add_(main_weight * 2.0**-12)
+    group.sync_model_weight_from_main_weight()
+    for plane, expected in zip(planes, before):
+        torch.testing.assert_close(plane.local_buffer, expected, rtol=0, atol=0)
+
+
+@pytest.mark.launch_on_gb200
+@requires_mxfp8
 def test_mxfp8_unshard_gathers_rowwise_for_forward_and_columnwise_for_backward(distributed_setup):
     """Forward unshards and prefetches only rowwise planes; backward only columnwise ones.
 

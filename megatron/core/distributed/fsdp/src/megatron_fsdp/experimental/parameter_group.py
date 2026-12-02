@@ -99,6 +99,9 @@ class FsdpParameterGroup:
     fsdp_parameters: tuple[FsdpParameter, ...]
     mesh: DeviceMesh
     dtype: torch.dtype
+    # Nominal dtype of the parameters, e.g. BF16 for an MXFP8 group whose storage dtype
+    # is uint8. Main weights round to it before MXFP8 quantization.
+    compute_dtype: torch.dtype
     requires_grad: bool
     main_weight: DBuffer
     model_weight: DBuffer | QuantizedDBuffer
@@ -168,6 +171,7 @@ class FsdpParameterGroup:
         parameter_to_fqns, self.dtype, self.requires_grad = self._collect_parameter_metadata(
             fqn_to_parameter
         )
+        self.compute_dtype = next(iter(parameter_to_fqns)).dtype
         self._owning_module = ref(owning_module)
         self._unshard_events = {}
         self.mesh = mesh
@@ -224,6 +228,11 @@ class FsdpParameterGroup:
                 raise ValueError(
                     f"Expected parameter {fqns!r} to have dtype {dtype}, "
                     f"got {effective_dtype(parameter)}."
+                )
+            if parameter.dtype != first_parameter.dtype:
+                raise ValueError(
+                    f"Expected parameter {fqns!r} to have nominal dtype "
+                    f"{first_parameter.dtype}, got {parameter.dtype}."
                 )
             if parameter.requires_grad != requires_grad:
                 raise ValueError(
@@ -456,7 +465,9 @@ class FsdpParameterGroup:
                 self.post_optimizer_model_weight.dtype, out=self.post_optimizer_model_weight
             )
         else:
-            self.post_optimizer_model_weight.quantize_(self.main_weight)
+            self.post_optimizer_model_weight.quantize_(
+                self.main_weight, source_dtype=self.compute_dtype
+            )
         self._model_weight_is_stale = (
             self.post_optimizer_model_weight.placements != self.model_weight.placements
         )

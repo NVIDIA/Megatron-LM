@@ -289,8 +289,17 @@ class QuantizedDBuffer:
             device=data.device,
         )
 
-    def quantize_(self, main_weight: DBuffer) -> None:
-        """Quantize a local master shard with matching mesh, placements, layout, and device."""
+    def quantize_(self, main_weight: DBuffer, *, source_dtype: torch.dtype | None = None) -> None:
+        """Quantize a local master shard with matching mesh, placements, layout, and device.
+
+        Args:
+            main_weight: Master shard to quantize.
+            source_dtype: If set, round each master tensor to this dtype before the MXFP8
+                cast, as TE's ``quantize_master_weights()`` does with the model dtype. A
+                master weight initialized from BF16 values puts some elements exactly on
+                E4M3 rounding ties; quantizing FP32 directly lets any update, however much
+                smaller than a BF16 ULP, break those ties toward the update direction.
+        """
         for attribute in ("mesh", "placements", "layout", "device"):
             expected = getattr(self.rowwise_data, attribute)
             actual = getattr(main_weight, attribute)
@@ -313,10 +322,14 @@ class QuantizedDBuffer:
             # quantize into padded scales and copy the compact region back. Once TE
             # quantizes into compact scales in bounds, this loop body reduces to:
             #   self.get_tensor_view(index).quantize_(main_weight.get_tensor_view(index))
+            source = main_weight.get_tensor_view(index)
+            if source_dtype is not None:
+                # One tensor at a time keeps the temporary at a single tensor's shard.
+                source = source.to(source_dtype)
             tensor = self.get_tensor_view(index)
             tensor._rowwise_scale_inv = _pad_rowwise_scale(tensor._rowwise_scale_inv)
             tensor._columnwise_scale_inv = _pad_columnwise_scale(tensor._columnwise_scale_inv)
-            tensor.quantize_(main_weight.get_tensor_view(index))
+            tensor.quantize_(source)
             for plane, padded in (
                 (self.rowwise_scale, tensor._rowwise_scale_inv),
                 (self.columnwise_scale, tensor._columnwise_scale_inv),
