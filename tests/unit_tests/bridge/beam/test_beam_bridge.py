@@ -45,7 +45,7 @@ from megatron.bridge.models.beam.beam_mappings import (
     merge_qkv_gate_weights,
     split_qkv_gate_weights,
 )
-from megatron.bridge.models.beam.modeling_beam import BeamOutputLayer, beam_logit_softcapping
+from megatron.bridge.models.beam.modeling_beam.model import BeamOutputLayer, beam_logit_softcapping
 from megatron.bridge.models.conversion.param_mapping import AutoMapping, QKVGMapping
 from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 

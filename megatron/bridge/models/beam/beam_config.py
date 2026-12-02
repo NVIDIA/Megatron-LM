@@ -21,7 +21,7 @@
 from dataclasses import dataclass
 from typing import ClassVar, Optional
 
-from megatron.bridge.models.beam.modeling_beam import validate_beam_config
+from megatron.bridge.models.beam.modeling_beam.model import validate_beam_config
 from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
 from megatron.bridge.models.transformer_config import TransformerConfig
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols

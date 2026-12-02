@@ -26,9 +26,9 @@ from unittest import mock
 import pytest
 import torch
 
-from megatron.bridge.models.beam import modeling_beam
 from megatron.bridge.models.beam.beam_config import BeamTransformerConfig
-from megatron.bridge.models.beam.modeling_beam import (
+from megatron.bridge.models.beam.modeling_beam import model as modeling_beam
+from megatron.bridge.models.beam.modeling_beam.model import (
     AttentionOutputGateBias,
     BeamMLPLayer,
     BeamMoETransformerLayer,

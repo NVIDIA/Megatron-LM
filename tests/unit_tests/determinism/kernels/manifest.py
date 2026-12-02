@@ -262,7 +262,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="beam_output_gate_and_router_gemm",
-        sources=("megatron/bridge/models/beam/modeling_beam.py",),
+        sources=("megatron/bridge/models/beam/modeling_beam/model.py",),
         tests=(K + "test_beam_kernels.py",),
         kind="torch.compile",
         notes="Beam's apply_output_gate (jit_fuser) gates the attention output with "
