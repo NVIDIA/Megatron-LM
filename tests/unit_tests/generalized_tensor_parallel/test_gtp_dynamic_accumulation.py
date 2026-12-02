@@ -12,6 +12,7 @@ from torch.utils.checkpoint import checkpoint
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.enums import ModelType
+from megatron.core.full_cuda_graph import FullCudaGraphWrapper
 from megatron.core.pipeline_parallel.schedules import forward_backward_no_pipelining
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 from megatron.core.tensor_parallel.gtp_wgrad_accumulation import WgradAccumulationWindow
@@ -189,6 +190,61 @@ def test_forward_boundary_fallback_resets(model, trigger):
     torch.testing.assert_close(
         weight.main_grad, torch.full_like(weight.main_grad, 2), rtol=0, atol=0
     )
+
+
+def test_full_iteration_replay_delivers_fence_flushed_gradient(model, monkeypatch):
+    """A whole-step graph replays every accumulated use and the fence's one reduce-scatter."""
+    model.heads = 3
+    # Classification sets the module's full-iteration mode; the patch restores it afterwards.
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+    monkeypatch.setattr("megatron.core.full_cuda_graph.get_all_rng_states", lambda: {})
+    gtp.classify_gtp_remat_chains(model, cuda_graph_impl="full_iteration")
+    weight = model.output_layer.weight
+    weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+    rs = Mock(wraps=weight._reduce_scatter)
+    monkeypatch.setattr(weight, "_reduce_scatter", rs)
+    source = torch.empty(2, 1, 64, device="cuda", dtype=torch.bfloat16)
+    remat_ranks = torch.distributed.get_process_group_ranks(
+        parallel_state.get_gtp_weight_remat_group()
+    )
+    capturing = []
+
+    def forward_backward_func(**_):
+        weight.main_grad.zero_()
+        model(source.clone().requires_grad_()).sum().backward()
+        # No forward-count boundary, so all three uses are still owed to the fence.
+        assert rs.call_count == 0
+        gtp.wait_for_gtp_grad_reduction_on_current_stream()
+        capturing.append(torch.cuda.is_current_stream_capturing())
+        return [{"loss": weight.main_grad}]
+
+    wrapper = FullCudaGraphWrapper(forward_backward_func, cuda_graph_warmup_steps=1)
+    wrapper.reset_cuda_graph()
+    kwargs = dict(
+        model=[torch.nn.Identity()],
+        data_iterator=None,
+        num_microbatches=1,
+        seq_length=2,
+        forward_only=False,
+    )
+    try:
+        for step in range(1, 6):  # eager warmup, capture, three replays
+            source.fill_((torch.distributed.get_rank() + 1) * step)
+            rs.reset_mock()
+            result = wrapper(**kwargs)
+            torch.cuda.synchronize()
+            # Two tokens times the mean rank factor of the two ranks sharing the weight (so
+            # their sum), over head factors 1 + 2 + 3.
+            expected = sum(rank + 1 for rank in remat_ranks) * step * 6
+            torch.testing.assert_close(
+                result[0]["loss"], torch.full_like(weight.main_grad, expected), rtol=0, atol=0
+            )
+            # Replays run the captured reduce-scatter; Python issues it at capture only.
+            assert rs.call_count == (1 if step <= 2 else 0)
+        assert capturing == [False, True]
+    finally:
+        torch.cuda.synchronize()
+        wrapper.reset_cuda_graph()
 
 
 def test_forward_after_completion_raises():
