@@ -152,13 +152,14 @@ def is_checkpointing():
     return IS_CHECKPOINTING
 
 
-# A native checkpoint's first pass and replay both set IS_CHECKPOINTING. GTP needs
-# to distinguish the replay from both the first pass and the ensuing backward.
+# A native checkpoint's first pass and replay both set IS_CHECKPOINTING, and a
+# CheckpointWithoutOutput region without a quantization recipe replays outside TE's recompute
+# context. GTP needs to recognize both replays, but not the first pass or the ensuing backward.
 _ACTIVATION_RECOMPUTE_PHASE = ContextVar("mcore_activation_recompute_phase", default=False)
 
 
 def is_recomputing_activations() -> bool:
-    """Whether this context is replaying a native checkpoint's forward operations."""
+    """Whether this context is replaying a checkpointed region's forward operations."""
     return _ACTIVATION_RECOMPUTE_PHASE.get()
 
 
@@ -477,7 +478,12 @@ class _RecomputeRegion:
         leaves = self._unstash_inputs()
         with _tp_random()._fork_rng():
             _tp_random()._set_all_rng_states(*self._rng_states)
-            with torch.enable_grad(), self._te_context.second_pass(), suspend_tensor_observations():
+            with (
+                torch.enable_grad(),
+                self._te_context.second_pass(),
+                suspend_tensor_observations(),
+                _activation_recompute_phase(),
+            ):
                 outputs = _as_tuple(self._function(*self._layout.rebuild(leaves)))
 
         self._share_rebuilt_storages(outputs)

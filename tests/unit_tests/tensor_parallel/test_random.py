@@ -482,8 +482,13 @@ def test_checkpoint_without_output_multiple_hook_tensors():
         Utils.destroy_model_parallel()
 
 
-def test_native_checkpoint_marks_only_forward_replay():
-    """Replay routing must not leak into the first forward or the replayed region's dgrad."""
+@pytest.mark.parametrize("checkpoint_kind", ["checkpoint", "without_output"])
+def test_native_checkpoint_marks_only_forward_replay(checkpoint_kind):
+    """Replay routing must not leak into the first forward or the replayed region's dgrad.
+
+    ``CheckpointWithoutOutput(fp8=None)`` is the BF16 path of callers that pass their quantization
+    recipe; it replays without TE's recompute context, like ``checkpoint``.
+    """
     Utils.initialize_model_parallel()
     try:
         phases = []
@@ -496,11 +501,16 @@ def test_native_checkpoint_marks_only_forward_replay():
             return x.square()
 
         x = torch.ones(16, device="cuda", requires_grad=True)
-        output = checkpoint(function, False, x)
+        if checkpoint_kind == "checkpoint":
+            output = checkpoint(function, False, x)
+        else:
+            region = CheckpointWithoutOutput(fp8=None)
+            output = region.checkpoint(function, x) * 2
+            region.discard_output_and_register_recompute(output)
         assert phases == [False]
         assert not is_recomputing_activations()
         output.sum().backward()
-        torch.testing.assert_close(x.grad, 2 * x)
+        torch.testing.assert_close(x.grad, (2 if checkpoint_kind == "checkpoint" else 4) * x)
         assert phases == [False, True]
         assert backward_phases == [False]
         assert not is_recomputing_activations()
