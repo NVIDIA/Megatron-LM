@@ -108,7 +108,7 @@ class FsdpParameterGroup:
     # view; the remaining model_weight slices must be all-gathered before compute.
     _model_weight_is_stale: bool
     main_grad: DBuffer | None
-    # Unreduced gradients, allocated before backward for fused wgrads and released after reduction.
+    # Aliases main_grad for local accumulation. Inner reduction uses a temporary buffer.
     partial_grad: DBuffer | None
     # Optimizer-layout view into main_grad storage, avoiding a second allocation.
     # This is None exactly when main_grad is None.
@@ -129,7 +129,7 @@ class FsdpParameterGroup:
     # Padded (equal) or unpadded (unequal) segments for RowAtomic/BlockAtomic layouts.
     shard_layout: ShardLayout
     # Whether any parameter owner has fuse_wgrad_accumulation=True, independent of requires_grad.
-    # See bind_fused_wgrad() for how gradient buffers are exposed to Transformer Engine.
+    # See bind_partial_gradients() for how gradient buffers are exposed to Transformer Engine.
     fuse_wgrad_accumulation: bool
 
     def __init__(
@@ -395,6 +395,8 @@ class FsdpParameterGroup:
             dtype=grad_dtype,
             device=self.main_weight.device,
         )
+        if not self.requires_inner_reduction:
+            self.partial_grad = self.main_grad
         self.pre_optimizer_main_grad = self.main_grad.view(main_weight_placements)
 
     def _build_fsdp_parameters(
@@ -646,7 +648,7 @@ class FsdpParameterGroup:
             self.partial_grad.local_buffer.zero_()
         return self.partial_grad
 
-    def bind_fused_wgrad(self) -> None:
+    def bind_partial_gradients(self) -> None:
         """Bind TE's fused wgrad output views through each parameter's ``main_grad`` attribute.
 
         Like Megatron's DDP, every parameter gets one; TE uses it only for fused weights. They are
@@ -654,7 +656,7 @@ class FsdpParameterGroup:
         undo main_grad's scaling so TE can accumulate raw gradients directly into it.
         accumulate_local_gradients() restores scaling after this backward's contributions.
         """
-        buffer = self.partial_grad if self.requires_inner_reduction else self.main_grad
+        buffer = self.partial_grad
         assert buffer is not None
         if buffer is self.main_grad:
             # Shared invocations can enter backward before the group's gradients are complete.

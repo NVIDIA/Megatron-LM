@@ -402,10 +402,10 @@ class FsdpModule:
                 group.allocate_partial_grad_buffer()
                 inner_reduction_stream.record_event(self._partial_grad_preallocated)
 
-    def _bind_fused_wgrads(self) -> None:
+    def _bind_partial_gradients(self) -> None:
         for group in self._parameter_groups:
             if group.requires_grad and group.fuse_wgrad_accumulation:
-                group.bind_fused_wgrad()
+                group.bind_partial_gradients()
 
     def post_forward(self) -> None:
         """Return parameters to their sharded resting state after forward compute."""
@@ -484,7 +484,7 @@ class FsdpModule:
         # the first module allocates its own. Wait even when the previous module is this one's
         # parent, whose reductions have not run yet.
         self._preallocate_partial_grads()
-        self._bind_fused_wgrads()
+        self._bind_partial_gradients()
         # With no fused reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
         context.current_stream().wait_event(self._partial_grad_preallocated)
         # Allocate the next module's while prefetching, ahead of this module's reduce-scatter, so

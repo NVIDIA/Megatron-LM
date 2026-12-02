@@ -481,7 +481,9 @@ def test_fused_wgrad_releases_buffers(distributed_setup, caller_managed_grad_syn
             context.finish_grad_sync()
         optimizer.step()
         assert all(
-            group.partial_grad is None for layer in model for group in layer.parameter_groups
+            group.partial_grad is None or group.partial_grad is group.main_grad
+            for layer in model
+            for group in layer.parameter_groups
         )
         torch.cuda.synchronize(device)
         allocated.append(torch.cuda.memory_allocated(device))
