@@ -187,8 +187,10 @@ def test_report_write_failure_preserves_production_result(mini_suite, tmp_path):
     [
         ("plain", ["prod", "prod"]),
         ("experimental", ["prod", "experimental", "prod", "experimental"]),
-        ("missing-second-report", ["prod", "prod", "experimental"]),
+        ("missing-second-report", ["prod", "prod", "prod", "prod", "experimental"]),
         ("unavailable-report-dir", ["prod", "experimental", "prod", "experimental"]),
+        ("profile", ["prod", "profile-prod", "profile-experimental"] * 2),
+        ("empty-profile", ["prod", "profile-prod"] * 2),
     ],
 )
 def test_full_runner_uses_fresh_reports_each_repeat(tmp_path, scenario, expected_phases):
@@ -207,10 +209,20 @@ def test_full_runner_uses_fresh_reports_each_repeat(tmp_path, scenario, expected
         'def pytest_sessionfinish(session, exitstatus):\n'
         '    if exitstatus == 5: session.exitstatus = 0\n'
     )
-    source = "def test_production(): pass\n"
-    if scenario == "experimental":
-        source += "import pytest\n@pytest.mark.experimental\ndef test_experimental(): pass\n"
-    (suite / "tests/unit_tests/test_example.py").write_text(source)
+    prod = "def test_production(): pass\n"
+    experimental = "from pytest import mark\n@mark.experimental\ndef test_experimental(): pass\n"
+    target = suite / "tests/unit_tests"
+    bucket = "tests/unit_tests"
+    if scenario in ("profile", "empty-profile"):
+        target /= "inference"
+        bucket = "tests/unit_tests/inference/**/*.py"
+        (target / "isolated").mkdir(parents=True)
+        (target / "isolated/test_batch_invariant_fp8.py").write_text(
+            prod + (experimental if scenario == "profile" else "")
+        )
+    (target / "test_example.py").write_text(
+        prod + (experimental if scenario == "experimental" else "")
+    )
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     uv = bin_dir / "uv"
@@ -222,13 +234,14 @@ if [[ "$1 ${2:-}" != "-m torch.distributed.run" ]]; then
 fi
 phase=experimental
 if [[ " $* " == *" -m coverage "* ]]; then phase=prod; fi
+if [[ -n "${UNIT_TEST_JUNIT_DIR:-}" ]]; then
+    phase=profile-$phase
+    set -- "$@" "--junitxml=$UNIT_TEST_JUNIT_DIR/rank-0.xml"
+fi
 printf '%s %s\n' "$phase" "${UNIT_TEST_EXPERIMENTAL_REPORT_DIR:-}" >> "$SMOKE_LAUNCHES"
-if [[ "$SMOKE_SCENARIO" == missing-second-report && "$phase" == prod ]]; then
-    count=0
-    while read -r launched_phase rest; do
-        if [[ "$launched_phase" == prod ]]; then count=$((count + 1)); fi
-    done < "$SMOKE_LAUNCHES"
-    if [[ "$count" -gt 1 ]]; then unset UNIT_TEST_EXPERIMENTAL_REPORT_DIR; fi
+if [[ "$SMOKE_SCENARIO" == missing-second-report && "${UNIT_TEST_SHARD:-}" == 1/2 ]]; then
+    if [[ -f "$SMOKE_LAUNCHES.seen" ]]; then unset UNIT_TEST_EXPERIMENTAL_REPORT_DIR; fi
+    touch "$SMOKE_LAUNCHES.seen"
 fi
 while [[ "$1 ${2:-}" != "-m pytest" ]]; do shift; done
 shift 2
@@ -249,6 +262,9 @@ RANK=0 "$SMOKE_PYTHON" -m pytest -p "$SMOKE_PLUGIN" -c "$SMOKE_REPO/pytest.ini" 
         "PYTHONPATH": str(REPO_ROOT),
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         "UNIT_TESTMON_MODE": "full",
+        "UNIT_TEST_PACK": "1",
+        "UNIT_TEST_PROFILES": "delayed",
+        "CUDA_VISIBLE_DEVICES": "0,1" if scenario == "missing-second-report" else "0",
         "GPUS_PER_NODE": "1",
         "NUM_NODES": "1",
         "SMOKE_REPO": str(suite),
@@ -270,7 +286,7 @@ RANK=0 "$SMOKE_PYTHON" -m pytest -p "$SMOKE_PLUGIN" -c "$SMOKE_REPO/pytest.ini" 
             "--environment",
             "dev",
             "--bucket",
-            "tests/unit_tests",
+            bucket,
             "--unit-test-repeat",
             "2",
             "--log-dir",

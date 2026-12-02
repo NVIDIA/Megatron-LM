@@ -178,6 +178,7 @@ class TestInferenceTopKRouter:
             .to(torch.bfloat16)
         )
 
+    @pytest.mark.single_rank
     def test_init_rejects_num_groups(self):
         """InferenceTopKRouter requires moe_router_num_groups=None."""
         with pytest.raises(AssertionError, match="moe_router_num_groups"):
@@ -208,6 +209,7 @@ class TestInferenceTopKRouter:
         )
         assert router is not None
 
+    @pytest.mark.single_rank
     def test_training_mode_forward_returns_sparse(self):
         """In training mode, forward delegates to parent and returns sparse tensors."""
         router = self._make_router()
@@ -405,6 +407,13 @@ class TestNVLSAllGatherVDispatcher:
 
     @classmethod
     def setup_class(cls):
+        from megatron.core.transformer.moe.token_dispatcher_inference import (
+            NVLSAllGatherVDispatcher,
+        )
+
+        # Contexts built by earlier tests leave class-level dispatcher state, such as the
+        # real-token count that masks padded routing rows; start from a clean dispatcher.
+        NVLSAllGatherVDispatcher._delete_buffers()
         Utils.initialize_model_parallel(1, 1, expert_model_parallel_size=Utils.world_size)
         _set_random_seed(seed_=123, data_parallel_random_init=False)
 
@@ -624,7 +633,10 @@ class TestNVLSAllGatherVDispatcher:
         expected_combined = (global_hidden[start:end].float() * ep_size).bfloat16()
         torch.testing.assert_close(graph_combined, expected_combined, atol=0, rtol=0)
 
-    def test_cuda_graph_batch_invariant_moe_layer_uses_ordered_rsv(self, monkeypatch):
+    @pytest.mark.parametrize("ep_invariant_combine", [False, True])
+    def test_cuda_graph_batch_invariant_moe_layer_uses_ordered_rsv(
+        self, monkeypatch, ep_invariant_combine
+    ):
         """A real inference MoE layer should use ordered RSV combine in batch-invariant mode.
 
         This catches the production branch in InferenceGroupedMLP: mcore_fused_moe
@@ -635,7 +647,6 @@ class TestNVLSAllGatherVDispatcher:
         from megatron.core.models.gpt.moe_module_specs import get_inference_optimized_moe_spec
         from megatron.core.parallel_state import get_expert_model_parallel_group
         from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
-            HAVE_DEEPGEMM_BF16,
             set_batch_invariant_mode,
         )
         from megatron.core.transformer.moe.token_dispatcher_inference import (
@@ -646,8 +657,6 @@ class TestNVLSAllGatherVDispatcher:
             pytest.skip("NVLS RSV branch test requires expert-parallel world_size > 1.")
         if Utils.world_size & (Utils.world_size - 1):
             pytest.skip("NVLS Triton symmetric-memory barrier requires power-of-two EP size.")
-        if not HAVE_DEEPGEMM_BF16:
-            pytest.skip("Batch-invariant torch MoE path requires DeepGEMM bf16 grouped kernels.")
 
         torch.manual_seed(2027)
         torch.cuda.manual_seed(2027)
@@ -661,6 +670,7 @@ class TestNVLSAllGatherVDispatcher:
             flash_attention_version=4,
             attention_dropout=0.0,
             moe_shared_expert_intermediate_size=None,
+            moe_ep_invariant_combine=ep_invariant_combine,
         )
         ep_group = get_expert_model_parallel_group()
         NVLSAllGatherVDispatcher.allocate_buffers(
@@ -668,6 +678,7 @@ class TestNVLSAllGatherVDispatcher:
             topk=config.moe_router_topk,
             hidden_size=config.hidden_size,
             tp_ep_group=ep_group,
+            ep_invariant_combine=ep_invariant_combine,
         )
 
         layer = get_inference_optimized_moe_spec()(config=config).cuda().eval()
@@ -692,6 +703,7 @@ class TestNVLSAllGatherVDispatcher:
 
         def _tracked_ordered_reduce_scatter_v(*args, **kwargs):
             ordered_calls["value"] += 1
+            assert kwargs.get("pairwise_tree", False) == ep_invariant_combine
             return orig_ordered_reduce_scatter_v(*args, **kwargs)
 
         monkeypatch.setattr(
@@ -736,6 +748,11 @@ class TestNVLSAllGatherVDispatcher:
                 graph_output = _run_expert_and_combine()
 
             graph.replay()
+            expected = graph_output.clone()
+            graph.replay()
+            assert torch.equal(
+                graph_output.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)
+            )
 
         assert used_rsv["value"]
         assert ordered_calls["value"] > 0
@@ -782,7 +799,6 @@ class TestNVLSAllGatherVDispatcher:
         from megatron.core.models.gpt.moe_module_specs import get_inference_optimized_moe_spec
         from megatron.core.parallel_state import get_expert_model_parallel_group
         from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
-            HAVE_DEEPGEMM_BF16,
             set_batch_invariant_mode,
         )
         from megatron.core.transformer.moe.token_dispatcher_inference import (
@@ -793,12 +809,6 @@ class TestNVLSAllGatherVDispatcher:
             pytest.skip("Training-to-inference MoE parity requires expert parallelism.")
         if Utils.world_size & (Utils.world_size - 1):
             pytest.skip("NVLS Triton symmetric-memory barrier requires power-of-two EP size.")
-        if (
-            inference_grouped_gemm_backend == "torch"
-            and not mxfp8_swiglu
-            and not HAVE_DEEPGEMM_BF16
-        ):
-            pytest.skip("Batch-invariant torch MoE path requires DeepGEMM bf16 grouped kernels.")
         if mxfp8_swiglu:
             from megatron.core.fp8_utils import get_fp8_context
             from megatron.core.inference.moe.fused_moe import HAVE_SCALED_GMM
@@ -862,6 +872,7 @@ class TestNVLSAllGatherVDispatcher:
             topk=config.moe_router_topk,
             hidden_size=config.hidden_size,
             tp_ep_group=get_expert_model_parallel_group(),
+            ep_invariant_combine=config.moe_ep_invariant_combine,
         )
 
         if mxfp8_swiglu:
@@ -935,7 +946,55 @@ class TestNVLSAllGatherVDispatcher:
                 with InferenceMode.active():
                     inference_output, _ = layer(hidden_states.clone())
 
-        torch.testing.assert_close(inference_output, training_output, atol=0, rtol=0)
+        assert torch.equal(
+            inference_output.contiguous().view(torch.uint8),
+            training_output.contiguous().view(torch.uint8),
+        )
+
+    # vLLM runs MXFP8 experts through the MCore grouped GEMM, which "torch" covers.
+    @pytest.mark.parametrize(
+        "grouped_gemm_backend,mxfp8_swiglu", [("torch", False), ("torch", True), ("vllm", False)]
+    )
+    def test_ep_invariant_combine_moe_matches_training(
+        self, monkeypatch, grouped_gemm_backend, mxfp8_swiglu
+    ):
+        """moe_ep_invariant_combine: the engine's subtree partials and pairwise RSV combine
+        match the training AllToAll combine tree bitwise.
+
+        Sums of a few bf16 rows are often exact in fp32 in any order, so the layer-level
+        equality alone can pass on the default combine; also require the engine to run the
+        tree (bit sensitivity is in test_moe_ep_invariant_combine.py).
+        """
+        import importlib
+
+        from megatron.core.inference.moe import batch_invariant as inference_bi
+
+        # The package re-exports the function under the module's name.
+        vllm_moe = importlib.import_module("megatron.core.inference.moe.vllm_fused_moe")
+
+        calls = []
+        for module, name in (
+            (inference_bi, "tree_combine_forward"),
+            (vllm_moe, "tree_combine_topk_forward"),
+        ):
+            real = getattr(module, name)
+
+            def spy(*args, _real=real, _name=name, **kwargs):
+                calls.append(_name)
+                return _real(*args, **kwargs)
+
+            monkeypatch.setattr(module, name, spy)
+        self.test_batch_invariant_moe_matches_training(
+            grouped_gemm_backend,
+            None,
+            mxfp8_swiglu,
+            False,
+            config_overrides={"moe_ep_invariant_combine": True},
+        )
+        expected = {"torch": "tree_combine_forward", "vllm": "tree_combine_topk_forward"}[
+            grouped_gemm_backend
+        ]
+        assert expected in calls, calls
 
     @staticmethod
     def _make_nvfp4_inference_layer(**overrides):
@@ -1324,6 +1383,7 @@ class TestMaskRoutingPadding:
     def _real_token_count(self, count):
         return torch.tensor([count], dtype=torch.int32, device="cuda")
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize("n_rows, real_count", [(16, 10), (128, 1), (7, 7), (64, 0)])
     def test_masks_rows_past_real_count(self, n_rows, real_count):
         """Rows >= real_count become -1; rows < real_count are untouched (tp_rank=0)."""
@@ -1359,6 +1419,7 @@ class TestMaskRoutingPadding:
         torch.testing.assert_close(routing_map[:3], original[:3])
         assert torch.all(routing_map[3:] == -1)
 
+    @pytest.mark.single_rank
     def test_sp_rank_fully_masked(self):
         """An SP rank entirely beyond real_count is fully masked.
 

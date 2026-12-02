@@ -14,8 +14,8 @@ REPORT_DIR_ENV = "UNIT_TEST_EXPERIMENTAL_REPORT_DIR"
 _COLLECTED_ITEMS = pytest.StashKey[tuple[pytest.Item, ...]]()
 
 
-@pytest.hookimpl(hookwrapper=True, tryfirst=True)
-def pytest_collection_modifyitems(session, items):
+@pytest.hookimpl(specname="pytest_collection_modifyitems", hookwrapper=True, tryfirst=True)
+def pytest_capture_experimental_items(session, items):
     """Retain original items across marker and deselection hooks."""
     if not os.environ.get(REPORT_DIR_ENV):
         yield
@@ -41,7 +41,14 @@ def pytest_collection_finish(session):
                 item.get_closest_marker("experimental") is not None for item in original_items
             ),
         }
-        (Path(report_dir) / f"rank-{rank}.json").write_text(json.dumps(report))
+        directory = Path(report_dir)
+        shard = os.environ.get("UNIT_TEST_SHARD")
+        if shard:
+            # Concurrent torchrun shards each start at rank zero.
+            index, _ = map(int, shard.split("/"))
+            directory /= f"shard-{index}"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"rank-{rank}.json").write_text(json.dumps(report))
     except (KeyError, OSError, ValueError) as error:
         # Reporting must never change the production test result. An absent or
         # incomplete report makes the runner keep the experimental launch.
@@ -71,8 +78,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report_dir", type=Path)
     parser.add_argument("expected_ranks", type=int)
+    parser.add_argument("--shards", type=int, default=1)
     args = parser.parse_args()
-    return 0 if can_skip_experimental(args.report_dir, args.expected_ranks) else 1
+    if args.shards < 1:
+        return 1
+    for index in range(args.shards):
+        directory = args.report_dir if args.shards == 1 else args.report_dir / f"shard-{index}"
+        if not can_skip_experimental(directory, args.expected_ranks):
+            return 1
+    return 0
 
 
 if __name__ == "__main__":

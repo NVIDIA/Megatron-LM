@@ -62,6 +62,9 @@ class RowAtomic(Shard):
         # PyTorch Shard.__eq__ compares only dim; DBuffer placements compare by type.
         return isinstance(other, RowAtomic)
 
+    def __hash__(self) -> int:
+        return hash(RowAtomic)
+
 
 class BlockAtomic(Shard):
     """Flattened dim-0 shard placement that keeps ``block_size`` rows together."""
@@ -76,6 +79,9 @@ class BlockAtomic(Shard):
         # PyTorch Shard.__eq__ compares only dim, so preserve the block size as well.
         return isinstance(other, BlockAtomic) and self.block_size == other.block_size
 
+    def __hash__(self) -> int:
+        return hash((BlockAtomic, self.block_size))
+
     def __repr__(self) -> str:
         return f"BlockAtomic(block_size={self.block_size})"
 
@@ -84,7 +90,7 @@ class TensorAtomic(Shard):
     """Dim-0 shard placement that assigns each logical tensor as a whole to one rank.
 
     With ``fully_shard``, use ``TensorAtomic()`` in ``Placements`` and supply only
-    ``fully_shard_context(parameter_to_owner=...)``. Each parameter group derives
+    ``FsdpContext(parameter_to_owner=...)``. Each parameter group derives
     its tensor owners from that mapping and passes them to
     ``layout_builder.build_for_tensor_atomic``. Ownership is encoded by the layout's
     offsets; this placement stores no owner assignments.
@@ -95,6 +101,9 @@ class TensorAtomic(Shard):
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, TensorAtomic)
+
+    def __hash__(self) -> int:
+        return hash(TensorAtomic)
 
     def __repr__(self) -> str:
         return "TensorAtomic()"
