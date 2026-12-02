@@ -2,6 +2,7 @@
 
 """Tests for config construction before training runtime initialization."""
 
+import io
 import logging
 import runpy
 from argparse import ArgumentParser, Namespace
@@ -10,7 +11,7 @@ from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -209,9 +210,17 @@ def test_tp_user_buffers_use_config_and_explicit_batch_shape(
 
 @pytest.mark.parametrize("dist_ag", [False, True])
 @pytest.mark.parametrize("ag_source", ["config", "cli"])
-@pytest.mark.parametrize("external_mapping", [None, False, True])
+@pytest.mark.parametrize(
+    "external_mapping,bind_to_numa_node",
+    [
+        pytest.param(None, True, id="None"),
+        pytest.param(False, True, id="False"),
+        pytest.param(True, True, id="True"),
+        pytest.param(None, False, id="no-numa-binding"),
+    ],
+)
 def test_distributed_initialization_prefers_config_to_args(
-    monkeypatch, run_config, dist_ag, ag_source, external_mapping
+    monkeypatch, run_config, dist_ag, ag_source, external_mapping, bind_to_numa_node
 ):
     parser = ArgumentParser()
     arguments.add_megatron_arguments(parser)
@@ -245,11 +254,14 @@ def test_distributed_initialization_prefers_config_to_args(
         ).create_separate_param_all_gather_groups
     if external_mapping is not None:
         run_config.dist.external_gpu_device_mapping = external_mapping
+    run_config.dist.bind_to_gpu_numa_node = bind_to_numa_node
     monkeypatch.setattr(initialize, "get_args", lambda: args)
     monkeypatch.setattr(initialize, "print_rank_0", Mock())
     monkeypatch.setattr(initialize.torch.cuda, "device_count", lambda: 2)
-    set_device = Mock()
+    device_calls = Mock()
+    set_device = device_calls.set_device
     monkeypatch.setattr(initialize.torch.cuda, "set_device", set_device)
+    monkeypatch.setattr(initialize, "_bind_to_device_numa_node", device_calls.bind)
     monkeypatch.setattr(initialize.torch.distributed, "is_initialized", lambda: False)
     pg_collection = ProcessGroupCollection()
     pg_collection.dp_cp_ag = object() if dist_ag else None
@@ -275,6 +287,9 @@ def test_distributed_initialization_prefers_config_to_args(
 
     expected_device = 0 if external_mapping else 1
     set_device.assert_called_once_with(expected_device)
+    # The rank is bound to its GPU's NUMA node before the device is selected, unless turned off.
+    bind = [call.bind(expected_device, 0)] if bind_to_numa_node else []
+    assert device_calls.mock_calls == bind + [call.set_device(expected_device)]
     force_init.assert_called_once_with(torch.device(f"cuda:{expected_device}"))
     init_pg.assert_called_once_with(
         backend="gloo", store=store, world_size=4, rank=0, timeout=timedelta(minutes=37)
@@ -290,6 +305,44 @@ def test_distributed_initialization_prefers_config_to_args(
     assert kwargs["sharp_enabled_group"] == "dp_replica"
     assert kwargs["create_gloo_process_groups"] is False
     assert vars(args) == original_args
+
+
+@pytest.mark.parametrize("case", ["bound", "lazy-callback", "no-numa-binding", "no-gpu"])
+def test_numa_binding_uses_active_device_of_initialized_group(monkeypatch, run_config, case):
+    parser = ArgumentParser()
+    arguments.add_megatron_arguments(parser)
+    args = parser.parse_args([])
+    args.rank = 0
+    run_config.dist.lazy_mpu_init = case == "lazy-callback"
+    run_config.dist.bind_to_gpu_numa_node = case != "no-numa-binding"
+    monkeypatch.setattr(run_config, "finalize", Mock())
+    monkeypatch.setattr(initialize, "get_args", lambda: args)
+    for name in ("initialize_runtime_services", "setup_logging", "set_default_log_ranks"):
+        monkeypatch.setattr(initialize, name, Mock())
+    monkeypatch.setattr(initialize.tuning, "install", Mock())
+    for name in ("set_tensor_model_parallel_world_size", "set_tensor_model_parallel_rank"):
+        monkeypatch.setattr(initialize.mpu, name, Mock())
+    # The group's owner selected device 1 for rank 3.
+    calls = Mock()
+    calls.current_device.return_value = 1
+    monkeypatch.setattr(initialize.torch.cuda, "device_count", lambda: 0 if case == "no-gpu" else 2)
+    monkeypatch.setattr(initialize.torch.cuda, "current_device", calls.current_device)
+    monkeypatch.setattr(initialize.torch.cuda, "set_device", calls.set_device)
+    monkeypatch.setattr(initialize, "_bind_to_device_numa_node", calls.bind)
+    monkeypatch.setattr(initialize.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(initialize.torch.distributed, "get_rank", lambda: 3)
+    monkeypatch.setattr(initialize.torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(initialize.torch.distributed, "init_process_group", calls.init_pg)
+
+    finish = initialize.initialize_megatron(
+        allow_no_cuda=True, skip_model_parallel_init=True, skip_random_seed=True
+    )
+    if case == "lazy-callback":
+        finish()
+
+    # Only the binding is added, on the active device: no device is selected, no group created.
+    bind = [call.current_device(), call.bind(1, 3)] if case in ("bound", "lazy-callback") else []
+    assert calls.mock_calls == bind
 
 
 @pytest.mark.parametrize(
@@ -373,6 +426,95 @@ def test_pretrain_keeps_bootstrap_groups_out_of_default_pipeline_schedule(
         training.pretrain(
             run_config, Mock(), None, Mock(), pg_collection=supplied, p2p_communicator=communicator
         )
+
+
+@pytest.mark.parametrize(
+    "numa_node,rank_cpus,level,outcome",
+    [
+        pytest.param(
+            "1\n",
+            {0, 1, 2, 3, 8},
+            logging.INFO,
+            "bound 2 threads to CPUs 2-3,8-11 of NUMA node 1, kept 3 of 5 CPUs",
+            id="bound",
+        ),
+        # An even spread of 10 CPUs over the machine's 24 puts 2.5 on the node; 1 is under half.
+        pytest.param(
+            "1\n",
+            {0, 1, 4, 5, 6, 7, 8, 12, 13, 14},
+            logging.WARNING,
+            "CPU affinity unchanged (only 1 of 10 CPUs are on the GPU's NUMA node 1, "
+            "CPUs 2-3,8-11)",
+            id="few-cpus-on-the-node",
+        ),
+        pytest.param(
+            "1\n",
+            {20, 21},
+            logging.WARNING,
+            "CPU affinity unchanged (only 0 of 2 CPUs are on the GPU's NUMA node 1, "
+            "CPUs 2-3,8-11)",
+            id="no-cpus-on-the-node",
+        ),
+        pytest.param(
+            "-1\n",
+            {0, 1, 2, 3, 8},
+            logging.INFO,
+            "CPU affinity unchanged (the GPU reports no NUMA node)",
+            id="no-numa-node",
+        ),
+        pytest.param(
+            None,
+            {0, 1, 2, 3, 8},
+            logging.INFO,
+            "CPU affinity unchanged (FileNotFoundError: [Errno 2] No such file or directory: "
+            "'/sys/bus/pci/devices/0008:06:00.0/numa_node')",
+            id="unreadable",
+        ),
+    ],
+)
+def test_numa_binding_narrows_each_thread_and_never_raises(
+    monkeypatch, caplog, numa_node, rank_cpus, level, outcome
+):
+    files = {"/sys/devices/system/node/node1/cpulist": "2-3,8-11\n"}
+    if numa_node is not None:
+        files["/sys/bus/pci/devices/0008:06:00.0/numa_node"] = numa_node
+    # Thread 1 is the rank's main thread. Thread 3 has exited since it was listed; thread 4 was
+    # bound elsewhere by its launcher.
+    affinity = {1: rank_cpus, 2: {8, 9}, 4: {20}}
+    expected = dict(affinity)
+    if outcome.startswith("bound"):
+        # Each thread keeps the CPUs it already had on the node; none gains a CPU.
+        expected[1] = {2, 3, 8}
+
+    def read(path):
+        if path not in files:
+            raise FileNotFoundError(2, "No such file or directory", path)
+        return io.StringIO(files[path])
+
+    def affinity_of(thread):
+        thread = thread or 1  # 0 is the calling thread
+        if thread not in affinity:
+            raise ProcessLookupError(thread)
+        return affinity[thread]
+
+    properties = SimpleNamespace(pci_domain_id=8, pci_bus_id=6, pci_device_id=0)
+    monkeypatch.setattr(initialize.torch.cuda, "get_device_properties", lambda index: properties)
+    monkeypatch.setattr(initialize, "open", read, raising=False)
+    listdir = initialize.os.listdir
+    monkeypatch.setattr(
+        initialize.os,
+        "listdir",
+        lambda path: ["1", "2", "3", "4"] if path == "/proc/self/task" else listdir(path),
+    )
+    monkeypatch.setattr(initialize.os, "sysconf", lambda name: 24)
+    monkeypatch.setattr(initialize.os, "sched_getaffinity", affinity_of)
+    monkeypatch.setattr(initialize.os, "sched_setaffinity", affinity.__setitem__)
+
+    with caplog.at_level(logging.INFO, logger=initialize.logger.name):
+        initialize._bind_to_device_numa_node(1, 5)
+    assert affinity == expected
+    # Every outcome is one line; only a rank left off its GPU's node by its CPUs is a warning.
+    assert caplog.record_tuples == [(initialize.logger.name, level, f"rank 5, cuda:1: {outcome}")]
 
 
 @pytest.mark.parametrize("experimental", [False, True])
