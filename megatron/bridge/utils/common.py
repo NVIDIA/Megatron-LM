@@ -14,8 +14,16 @@
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/53c20f81cb575f19af34ff0ae1749fb13b07999b/src/megatron/bridge/utils/common_utils.py
 # Source license: Apache-2.0.
+# resolve_path ported from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c0d0e9aed1c15cbcf44d53eca6ba6c5d0dec2a0c/src/megatron/bridge/utils/common_utils.py
+# Source license: Apache-2.0.
 
 import re
+from pathlib import Path
+
+
+def resolve_path(path: str) -> Path:
+    """Resolve a path to an absolute path."""
+    return Path(path).expanduser().absolute().resolve()
 
 
 def extract_expert_number_from_param(param_name: str) -> int:
