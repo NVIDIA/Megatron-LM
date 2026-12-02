@@ -1,6 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import math
+from functools import lru_cache
 from typing import List, Optional, Tuple, Union
 
 import torch
@@ -66,10 +67,43 @@ else:
     fused_topk_with_score_function_supports_qb = False
 
 
+@lru_cache(maxsize=1)
+def te_supports_tensor_moe_aux_loss_token_count() -> bool:
+    """Whether fused_moe_aux_loss takes the token count as a device tensor without reading it.
+
+    Older TE binds the count to a C++ int, so a tensor is read back to the host: a sync that
+    also fails under CUDA graph capture.
+    """
+    if fused_moe_aux_loss is None:
+        return False
+    try:
+        import transformer_engine_torch as tex
+    except ImportError:
+        return False
+    return hasattr(tex, "fused_moe_aux_loss_fwd_graph_safe")
+
+
+def _mul_by_count_ratio(
+    value: torch.Tensor, numerator: float, denominator: torch.Tensor
+) -> torch.Tensor:
+    """Return ``value * (numerator / denominator)`` for an integer tensor ``denominator``.
+
+    Gives the same bits as ``value * (numerator / int(denominator))`` without reading the count
+    back to the host: the ratio is formed in float64 like the Python float, then applied in the
+    dtype PyTorch uses for a Python scalar (float64 for float64 values, float32 otherwise).
+    """
+    # torch.full is a device-side fill; torch.tensor(float, device=cuda) is a host copy.
+    ratio = torch.full((), numerator, dtype=torch.float64, device=denominator.device).div(
+        denominator.to(torch.float64)
+    )
+    compute_dtype = torch.float64 if value.dtype == torch.float64 else torch.float32
+    return (value.to(compute_dtype) * ratio.to(compute_dtype)).to(value.dtype)
+
+
 def switch_load_balancing_loss_func(
     probs: torch.Tensor,
     tokens_per_expert: torch.Tensor,
-    total_num_tokens: int,
+    total_num_tokens: Union[int, torch.Tensor],
     topk: int,
     num_experts: int,
     moe_aux_loss_coeff: float,
@@ -120,7 +154,13 @@ def switch_load_balancing_loss_func(
                               Shape in [num_tokens, num_experts].
         tokens_per_expert (torch.Tensor): Number of tokens assigned to each expert in the batch.
                                           Shape in [num_experts]
-        total_num_tokens (int): Total number of tokens in the batch.
+        total_num_tokens (int or torch.Tensor): Total number of tokens in the batch. A 0-d
+                                                integer tensor is never read back to the host.
+                                                It gives the same bits as the equal int on the
+                                                unfused path and with TE that takes a tensor
+                                                count. With older TE the fused loss applies
+                                                1 / T^2 on the device, which matches the int
+                                                only to rounding.
         topk (int): The number of experts selected for each token.
         num_experts (int): The number of experts.
         moe_aux_loss_coeff (float): The coefficient for the auxiliary loss.
@@ -158,18 +198,46 @@ def switch_load_balancing_loss_func(
                 "or set moe_router_aux_loss_fusion=False (--no-moe-router-aux-loss-fusion)."
             )
         deterministic_kwargs = {"deterministic": deterministic} if supports_deterministic else {}
-        return fused_moe_aux_loss(
-            probs=probs,
+        tensor_count_on_host_api = (
+            isinstance(total_num_tokens, torch.Tensor)
+            and not te_supports_tensor_moe_aux_loss_token_count()
+        )
+        if not tensor_count_on_host_api:
+            return fused_moe_aux_loss(
+                probs=probs,
+                tokens_per_expert=tokens_per_expert,
+                total_num_tokens=total_num_tokens,
+                topk=topk,
+                num_experts=num_experts,
+                coeff=moe_aux_loss_coeff,
+                **deterministic_kwargs,
+            )
+        # The loss and its gradient scale with 1 / T^2, so run older TE with T = 1 and apply
+        # the count on the device. TE returns the loss in the probs dtype; float32 keeps the
+        # unscaled loss and the scaled gradient from overflowing or underflowing in fp16.
+        aux_loss = fused_moe_aux_loss(
+            probs=probs.float(),
             tokens_per_expert=tokens_per_expert,
-            total_num_tokens=total_num_tokens,
+            total_num_tokens=1,
             topk=topk,
             num_experts=num_experts,
             coeff=moe_aux_loss_coeff,
             **deterministic_kwargs,
         )
+        aux_loss = _mul_by_count_ratio(
+            aux_loss, 1.0, total_num_tokens.to(torch.int64) * total_num_tokens
+        )
+        return aux_loss.to(probs.dtype)
 
     aggregated_probs_per_expert = probs.sum(dim=0)
-    aux_loss = torch.sum(aggregated_probs_per_expert * tokens_per_expert) * (
+    weighted_sum = torch.sum(aggregated_probs_per_expert * tokens_per_expert)
+    if isinstance(total_num_tokens, torch.Tensor):
+        return _mul_by_count_ratio(
+            weighted_sum,
+            num_experts * moe_aux_loss_coeff,
+            topk * total_num_tokens.to(torch.int64) * total_num_tokens,
+        )
+    aux_loss = weighted_sum * (
         num_experts * moe_aux_loss_coeff / (topk * total_num_tokens * total_num_tokens)
     )
     return aux_loss
@@ -294,14 +362,19 @@ def get_capacity(
 def get_tokens_per_expert_and_token_count(
     routing_map: torch.Tensor,
     reduce_group: Union[torch.distributed.ProcessGroup, Tuple[torch.distributed.ProcessGroup, ...]],
-    topk: int = None,
+    topk: Optional[int] = None,
     with_padding_mask: bool = False,
-) -> torch.Tensor:
+) -> Tuple[torch.Tensor, Union[int, torch.Tensor], Union[int, torch.Tensor]]:
     """
     Compute global_tokens_per_expert, local_num_tokens and total_num_tokens with padding mask.
 
     ``reduce_group`` accepts one group or an ordered tuple of orthogonal groups
     (for example runtime CP followed by TP). The single-group positional API is preserved.
+
+    With ``topk`` set, total_num_tokens is a 0-d tensor derived from the reduced counts, so
+    every rank in the group gets the same total even when ranks differ in row count or in
+    whether they pass a padding mask. Without ``topk`` (unmasked only), it is the local row
+    count times the group size, which assumes every rank has the same number of rows.
     """
     local_tokens_per_expert = routing_map.sum(dim=0)
     reduce_groups = reduce_group if isinstance(reduce_group, tuple) else (reduce_group,)
@@ -318,9 +391,13 @@ def get_tokens_per_expert_and_token_count(
 
     if with_padding_mask:
         local_num_tokens = local_tokens_per_expert.sum() // topk
-        total_num_tokens = global_tokens_per_expert.sum() // topk
     else:
         local_num_tokens = routing_map.shape[0]
+    if topk is not None:
+        # Each valid row routes to exactly topk experts and padded rows route to none, so the
+        # reduced counts give the group-wide token total.
+        total_num_tokens = global_tokens_per_expert.sum() // topk
+    else:
         total_num_tokens = local_num_tokens * reduce_world_size
     return global_tokens_per_expert, local_num_tokens, total_num_tokens
 

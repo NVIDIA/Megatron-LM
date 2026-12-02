@@ -15,6 +15,7 @@ from megatron.core.transformer.moe.moe_utils import (
     clear_aux_losses_tracker,
     get_default_pg_collection,
     get_moe_layer_wise_logging_tracker,
+    get_tokens_per_expert_and_token_count,
 )
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -927,6 +928,119 @@ class TestPaddingMaskAuxLoss:
             clear_aux_losses_tracker()
         finally:
             # Always cleanup model parallel
+            Utils.destroy_model_parallel()
+
+    def _run_router(self, router, loss_name, hidden_states, padding_mask):
+        clear_aux_losses_tracker()
+        if router.config.moe_router_load_balancing_type == "global_aux_loss":
+            router.reset_global_aux_loss_tracker()
+        router.weight.grad = None
+        scores, _ = router(hidden_states, padding_mask=padding_mask)
+        scores.backward(torch.zeros_like(scores))
+        loss = get_moe_layer_wise_logging_tracker()[loss_name]["values"][0].clone()
+        return loss, router.weight.grad.clone()
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize(
+        "aux_loss_type,tp_size,ep_size,cp_size",
+        [
+            (aux_loss_type, *sizes)
+            for aux_loss_type in ("aux_loss", "seq_aux_loss", "global_aux_loss")
+            for sizes in ((8, 1, 1), (2, 1, 4), (2, 2, 2))
+        ]
+        # aux_loss and seq_aux_loss reduce over TP x CP; only the global loss spans DP.
+        + [("global_aux_loss", 1, 1, 1)],
+    )
+    def test_mixed_padding_mask_presence(self, aux_loss_type, tp_size, ep_size, cp_size):
+        """Ranks without a padding mask agree with masked peers on the token total.
+
+        Even ranks pad half their tokens and odd ranks pass no mask. The result must match the
+        run where every rank passes a mask (all-False on the odd ranks).
+        """
+        self.setup_model_parallel(tp_size=tp_size, ep_size=ep_size, cp_size=cp_size)
+        try:
+            router = self.new_router(
+                moe_router_load_balancing_type=aux_loss_type,
+                moe_aux_loss_coeff=1.0,
+                moe_router_dtype="fp32",
+            ).cuda()
+            loss_name = {
+                "aux_loss": "load_balancing_loss",
+                "seq_aux_loss": "seq_load_balancing_loss",
+                "global_aux_loss": "global_load_balancing_loss",
+            }[aux_loss_type]
+            seq_len, batch_size = 32, 2
+            hidden_states = torch.randn(
+                (seq_len, batch_size, router.config.hidden_size),
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            padding_mask = torch.zeros((seq_len, batch_size), dtype=torch.bool, device="cuda")
+            has_mask = torch.distributed.get_rank() % 2 == 0
+            if has_mask:
+                padding_mask[seq_len // 2 :, :] = True
+
+            expected = self._run_router(router, loss_name, hidden_states, padding_mask)
+            actual = self._run_router(
+                router, loss_name, hidden_states, padding_mask if has_mask else None
+            )
+
+            assert torch.equal(actual[0], expected[0]), f"{actual[0]} vs {expected[0]}"
+            assert torch.equal(actual[1], expected[1])
+        finally:
+            clear_aux_losses_tracker()
+            Utils.destroy_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("tp_size,ep_size,cp_size", [(1, 1, 1), (2, 2, 2)])
+    def test_global_aux_loss_with_uneven_dp_rows(self, tp_size, ep_size, cp_size, monkeypatch):
+        """Unmasked DP ranks with different row counts all use the true global token total."""
+        self.setup_model_parallel(tp_size=tp_size, ep_size=ep_size, cp_size=cp_size)
+        try:
+            totals = []
+
+            def record_token_count(*args, **kwargs):
+                counts = get_tokens_per_expert_and_token_count(*args, **kwargs)
+                totals.append(counts[2])
+                return counts
+
+            monkeypatch.setattr(
+                "megatron.core.transformer.moe.router.get_tokens_per_expert_and_token_count",
+                record_token_count,
+            )
+            router = self.new_router(
+                moe_router_load_balancing_type="global_aux_loss",
+                moe_aux_loss_coeff=1.0,
+                moe_router_dtype="fp32",
+            ).cuda()
+            loss_name = "global_load_balancing_loss"
+            batch_size = 2
+            dp_rank = parallel_state.get_data_parallel_rank()
+            max_len = 8 * parallel_state.get_data_parallel_world_size()
+            valid_len = 8 * (dp_rank + 1)
+            hidden_states = torch.randn(
+                (max_len, batch_size, router.config.hidden_size),
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+
+            actual = self._run_router(router, loss_name, hidden_states[:valid_len], None)
+            # Reference: pad every rank to the same length and mask the tail.
+            padding_mask = (torch.arange(max_len, device="cuda") >= valid_len).unsqueeze(1)
+            padding_mask = padding_mask.expand(max_len, batch_size).contiguous()
+            expected = self._run_router(router, loss_name, hidden_states, padding_mask)
+
+            local_rows = torch.tensor(valid_len * batch_size, device="cuda")
+            torch.distributed.all_reduce(local_rows, group=router.tp_dp_cp_group)
+            assert totals[0].item() == local_rows.item()
+            assert totals[1].item() == local_rows.item()
+            # Padding rows change the reduction order, so compare with a tolerance.
+            torch.testing.assert_close(actual[0], expected[0])
+            torch.testing.assert_close(actual[1], expected[1])
+        finally:
+            clear_aux_losses_tracker()
             Utils.destroy_model_parallel()
 
     @pytest.mark.internal

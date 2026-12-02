@@ -869,6 +869,98 @@ def test_switch_load_balancing_loss_replays(fused, all_padding, torch_enabled):
         )
 
 
+def _aux_loss_and_grad(probs, tokens_per_expert, total_num_tokens, topk, coeff, fused=False):
+    probs = probs.detach().clone().requires_grad_(True)
+    loss = moe_utils.switch_load_balancing_loss_func(
+        probs,
+        tokens_per_expert,
+        total_num_tokens,
+        topk,
+        probs.shape[-1],
+        coeff,
+        fused=fused,
+        deterministic=fused and HAVE_TE_DETERMINISTIC_AUX_LOSS,
+    )
+    loss.backward()
+    return loss.detach(), probs.grad
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.bfloat16])
+@pytest.mark.parametrize("coeff", [1e-3, 0.0123, 1.0])
+@pytest.mark.parametrize("total", [1, 3, 4096, 1_000_003, 50_331_648])
+def test_switch_load_balancing_loss_tensor_count_matches_int(dtype, coeff, total):
+    """A 0-d device token count gives the same loss and gradient bits as the equal int."""
+    seeded()
+    routing_map, probs = _routing(num_tokens=4096, num_experts=64, topk=6)
+    tokens_per_expert = routing_map.sum(dim=0)
+    expected = _aux_loss_and_grad(probs.to(dtype), tokens_per_expert, total, 6, coeff)
+    actual = _aux_loss_and_grad(
+        probs.to(dtype), tokens_per_expert, torch.tensor(total, device="cuda"), 6, coeff
+    )
+    assert bytes_equal(expected[0], actual[0]), f"loss {expected[0]} vs {actual[0]}"
+    assert bytes_equal(expected[1], actual[1])
+
+
+@pytest.mark.skipif(not HAVE_TE_ROUTER, reason="TE>=2.7 needed")
+@pytest.mark.parametrize("tensor_count_api", [False, True])
+@pytest.mark.parametrize("total_int", [65536, 65535, 1_000_003, 50_331_648])
+def test_fused_aux_loss_tensor_count(tensor_count_api, total_int, monkeypatch):
+    """Fused aux loss with a device token count matches the int count, eager and in a graph.
+
+    TE without the tensor API runs with T = 1 and scales by 1 / T^2 on the device, which
+    rounds differently from TE's host-side coefficient but must not read the count back.
+    """
+    if tensor_count_api and not moe_utils.te_supports_tensor_moe_aux_loss_token_count():
+        pytest.skip("TE fused_moe_aux_loss does not take a tensor token count")
+    monkeypatch.setattr(
+        moe_utils, "te_supports_tensor_moe_aux_loss_token_count", lambda: tensor_count_api
+    )
+    # Without deterministic TE the loss sums block partials with atomics, so its last bits vary.
+    exact = HAVE_TE_DETERMINISTIC_AUX_LOSS
+
+    def check(actual, expected, bit_exact):
+        if bit_exact:
+            assert bytes_equal(actual, expected), f"{actual} vs {expected}"
+        else:
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=0)
+
+    seeded()
+    routing_map, probs = _routing(num_tokens=65536, num_experts=256, topk=8)
+    tokens_per_expert = routing_map.sum(dim=0)
+    total = torch.tensor(total_int, device="cuda")
+    expected = _aux_loss_and_grad(probs, tokens_per_expert, total_int, 8, 1e-2, fused=True)
+    actual = _aux_loss_and_grad(probs, tokens_per_expert, total, 8, 1e-2, fused=True)
+    check(actual[0], expected[0], exact and tensor_count_api)
+    check(actual[1], expected[1], exact and tensor_count_api)
+
+    def forward():
+        return moe_utils.switch_load_balancing_loss_func(
+            probs, tokens_per_expert, total, 8, 256, 1e-2, fused=True, deterministic=exact
+        )
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            forward()
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = forward()
+    graph.replay()
+    torch.cuda.synchronize()
+    check(captured, actual[0], exact)
+
+    # The graph reads the count at replay time rather than baking in the captured value.
+    total.fill_(total_int + 7)
+    graph.replay()
+    torch.cuda.synchronize()
+    eager = moe_utils.switch_load_balancing_loss_func(
+        probs, tokens_per_expert, total, 8, 256, 1e-2, fused=True, deterministic=exact
+    )
+    check(captured, eager, exact)
+
+
 @pytest.mark.skipif(not HAVE_TE_ROUTER, reason="TE>=2.7 needed")
 @pytest.mark.xfail(
     strict=False,

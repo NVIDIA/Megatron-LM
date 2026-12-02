@@ -271,6 +271,29 @@ def test_token_count_reduction_preserves_positional_api(monkeypatch):
     assert total_tokens == 2
 
 
+def test_unmasked_token_total_comes_from_reduced_counts(monkeypatch):
+    """An unmasked rank sums its peers' real token counts instead of assuming equal rows."""
+    group = _ProcessGroup(2)
+    # The peer has three single-route rows, this rank has two.
+    monkeypatch.setattr(
+        "megatron.core.transformer.moe.moe_utils.reduce_from_tensor_model_parallel_region",
+        lambda value, pg: value + torch.tensor([2, 1]),
+    )
+    routing_map = torch.tensor([[True, False], [False, True]])
+
+    counts, local_tokens, total_tokens = get_tokens_per_expert_and_token_count(
+        routing_map, group, topk=1
+    )
+
+    assert torch.equal(counts, torch.tensor([3, 2]))
+    assert local_tokens == 2 and isinstance(local_tokens, int)
+    assert isinstance(total_tokens, torch.Tensor) and total_tokens.item() == 5
+
+    # Without topk the total can only assume every rank has this rank's row count.
+    _, _, legacy_total = get_tokens_per_expert_and_token_count(routing_map, group)
+    assert legacy_total == 4
+
+
 def test_fine_grained_router_receives_runtime_cp(monkeypatch):
     packed = PackedSeqParams(qkv_format="thd", local_cp_size=2, cp_group=_ProcessGroup(2))
     hidden = torch.randn(4, 1, 8)
