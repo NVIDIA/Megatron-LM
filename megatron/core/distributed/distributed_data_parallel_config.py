@@ -119,6 +119,9 @@ class DistributedDataParallelConfig:
     """Overlap MFSDP v2's last-microbatch outer-DP gradient reduction with inner-DP
     reductions on a separate CUDA stream."""
 
+    fsdp_rs_window_size: int = 1
+    """Maximum number of microbatch gradients to combine per inner reduce-scatter."""
+
     use_custom_fsdp: bool = False
     """
     NOTE: The flag `use_custom_fsdp` is deprecated and will be removed in future versions.
@@ -430,6 +433,14 @@ class DistributedDataParallelConfig:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP.")
             if self.megatron_fsdp_version != 2:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP v2.")
+
+        if self.fsdp_rs_window_size < 1:
+            raise ValueError("The FSDP RS window size must be positive.")
+        if self.fsdp_rs_window_size > 1:
+            if not self.use_megatron_fsdp or self.megatron_fsdp_version != 2:
+                raise ValueError("FSDP RS windows require Megatron-FSDP v2.")
+            if self.nccl_ub:
+                raise ValueError("FSDP RS windows require ordinary buffers.")
 
         if self.nccl_ub and not is_torch_min_version("2.11.0a0"):
             if 'expandable_segments:True' in os.getenv('PYTORCH_CUDA_ALLOC_CONF', '').split(','):

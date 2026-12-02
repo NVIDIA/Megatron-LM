@@ -52,3 +52,6 @@ class RuntimePolicy:
     Recording currently requires the ordinary module hooks; combined 1F1B
     bypasses them. Discard the context if the recorded pass raises.
     """
+
+    rs_window_size: int = 1
+    """Maximum microbatch contributions per inner RS for each parameter group."""

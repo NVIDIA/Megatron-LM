@@ -187,6 +187,13 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             config, ddp_config, module, pg_collection, disable_bucketing
         )
 
+        active_context = current_fully_shard_context()
+        if config.overlap_moe_expert_parallel_comm and (
+            ddp_config.fsdp_rs_window_size > 1
+            or (active_context is not None and active_context.rs_window_size > 1)
+        ):
+            raise ValueError("FSDP RS windows require MoE EP overlap to be disabled.")
+
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)
 
@@ -280,7 +287,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # Join the caller's ambient context when one is active (VPP chunks); otherwise
         # open and finalize our own. MCore's finalize_model_grads() owns the wait
         # after the schedule completes, including delayed wgrad and custom 1F1B work.
-        active_context = current_fully_shard_context()
         if active_context is None:
             construction_context = fully_shard_context(
                 FsdpContext(
@@ -289,6 +295,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     runtime_policy=RuntimePolicy(
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
+                        rs_window_size=ddp_config.fsdp_rs_window_size,
                     ),
                 )
             )

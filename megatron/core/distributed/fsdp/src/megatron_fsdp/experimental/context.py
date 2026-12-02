@@ -17,6 +17,7 @@
 import enum
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import TYPE_CHECKING, NamedTuple
 from weakref import WeakKeyDictionary
 
 import torch
@@ -25,6 +26,10 @@ from torch import nn
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .phase import Phase
 from .runtime_policy import PrefetchOrder, RuntimePolicy
+
+if TYPE_CHECKING:
+    from .dbuffer import DBuffer
+    from .module import FsdpModule
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -36,7 +41,7 @@ class GradientFinalizationMode(enum.Enum):
     | REDUCE_OUTER | Launch as gradients become ready | No |
     | REDUCE_OUTER_AND_WAIT (default) | Launch as gradients become ready | Yes |
 
-    Inner reduction or local accumulation runs in every mode. The automatic wait
+    Gradient accumulation runs in every mode. The automatic wait
     covers both inner and outer reductions. The default applies outside a
     ``finalize_gradients()`` scope.
     """
@@ -49,6 +54,14 @@ class GradientFinalizationMode(enum.Enum):
 
     REDUCE_OUTER_AND_WAIT = enum.auto()
     """Launch outer reduction and wait for all gradient reductions at autograd completion."""
+
+
+class _OpenGradWindow(NamedTuple):
+    """Live packed inputs and the last write for one module's inner reduction."""
+
+    buffers: tuple["DBuffer", ...]
+    count: int
+    ready: torch.cuda.Event
 
 
 class FsdpContext:
@@ -107,6 +120,12 @@ class FsdpContext:
 
         self._gradient_finalization_mode = gradient_finalization_mode
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
+        self.rs_window_size = runtime_policy.rs_window_size
+        if self.rs_window_size < 1:
+            raise ValueError("The RS window size must be positive.")
+        if self.rs_window_size > 1 and self.use_symmetric_memory:
+            raise ValueError("RS windows require ordinary buffers.")
+        self.rs_windows: dict[FsdpModule, _OpenGradWindow] = {}
         self.execution_order = ExecutionOrder()
         self.prefetch_order = runtime_policy.prefetch_order
         self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
@@ -274,6 +293,10 @@ class FsdpContext:
         # Restore bindings and clear its gather state so the next iteration
         # materializes fresh weights. All backward work, including delayed wgrad,
         # must be complete here.
+        if self.rs_windows:
+            raise RuntimeError(
+                "Finish the last backward of each FSDP module with outer reduction enabled."
+            )
         for module in self._module_names:
             module.reshard()
         self.current_stream().wait_stream(self.inner_reduction_stream)
