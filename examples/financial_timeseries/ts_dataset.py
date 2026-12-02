@@ -52,12 +52,7 @@ ALL_KEYS = _FLOAT_KEYS + _INT_KEYS
 # Split-file stem -> Megatron Split. Megatron's loader builder reads ``dataset.index_split`` to pick
 # the eval micro-batch size and the full-validation sampler for valid/test (see
 # megatron/training/datasets/data_samplers.py), exactly as it does for GPTDataset.
-SPLIT_BY_NAME = {
-    "train": Split.train,
-    "val": Split.valid,
-    "valid": Split.valid,
-    "test": Split.test,
-}
+SPLIT_BY_NAME = {"train": Split.train, "val": Split.valid, "valid": Split.valid, "test": Split.test}
 
 
 # --------------------------------------------------------------------------- #

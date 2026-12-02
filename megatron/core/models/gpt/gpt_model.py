@@ -93,6 +93,7 @@ def _cross_entropy_mxfp8_grad_format(config: TransformerConfig) -> str:
         )
     return grad_formats[recipe.fp8_format]
 
+
 class GPTPostProcessBlock(ChunkCudaGraphPostProcessBlock):
     """``GPTModel._postprocess`` (MTP block, LM head, loss) as a chunk CUDA graph callable."""
 

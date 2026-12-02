@@ -141,7 +141,6 @@ jobs:
   populate-testmon-cache:
     name: "Testmon ${{ matrix.platform }} / ${{ matrix.bucket }}"
     needs: parse-unit-tests
-    if: needs.parse-unit-tests.outputs.matrix != '[]'
     strategy:
       fail-fast: false
       matrix:

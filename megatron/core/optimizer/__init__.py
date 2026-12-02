@@ -1223,14 +1223,16 @@ def _get_megatron_fsdp_emerging_optimizer(
         raise NotImplementedError("MFSDP v2 Muon requires muon_split_qkv=False.")
     if config.muon_scalar_optimizer != 'adam':
         raise NotImplementedError("MFSDP v2 Muon supports only Adam for non-matrix parameters.")
-    # FsdpMuon updates only 2D shards. A Muon matrix stored as a higher-rank tensor (marked with
-    # ``muon_matrix_shape``, e.g. DSv4's TE BatchedLinear output projection) would be skipped by
-    # FsdpMuon or routed to Adam, silently changing its optimizer.
+    # FsdpMuon updates only 2D shards. A trainable Muon matrix stored as a higher-rank tensor
+    # (marked with ``muon_matrix_shape``, e.g. DSv4's TE BatchedLinear output projection) would be
+    # skipped by FsdpMuon or routed to Adam, silently changing its optimizer. Frozen parameters
+    # never enter the optimizer, so they do not block Muon.
     grouped_matrix_names = [
         name
         for model_chunk in model_chunks
         for name, param in model_chunk.named_parameters()
-        if getattr(param, 'muon_matrix_shape', None) is not None
+        if param.requires_grad
+        and getattr(param, 'muon_matrix_shape', None) is not None
         and getattr(param, 'use_muon', True)
     ]
     if grouped_matrix_names:

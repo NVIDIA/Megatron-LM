@@ -2017,15 +2017,6 @@ def validate_args(args, defaults={}):
                 'torch format gathers the optimizer state through Gloo.'
             )
 
-            if args.dist_ckpt_optim_fully_reshardable:
-                assert (
-                    not args.distrib_optim_fully_reshardable_mem_efficient
-                ), '--distrib-optim-fully-reshardable-mem-efficient requires -enable-gloo-process-groups'
-
-        # The layer-wise path (other optimizers such as Muon with the distributed optimizer)
-        # builds a separate DistributedOptimizer for their non-matrix parameters; its
-        # memory-efficient fully reshardable save gathers over Gloo as well. The optimizer
-        # resolution above already moved such runs to use_layer_wise_distributed_optimizer.
         if (
             args.dist_ckpt_optim_fully_reshardable
             and (args.use_distributed_optimizer or will_be_layer_wise)

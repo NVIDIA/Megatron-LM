@@ -1233,6 +1233,11 @@ def test_deleting_te_cuda_graphs_releases_the_captured_mok_weight_views(
     # NOTE(nightly-sync 2026-11-24): dev's delete_cuda_graphs also drops block-owned route
     # arenas for every chunk with a decoder; this stand-in chunk has none.
     helper.chunks_with_decoder = [None]
+    # Dev's delete_cuda_graphs also reads the helper config to release chunk-wise graph state;
+    # these per-layer TE graphs are not chunk-wise.
+    helper.config = SimpleNamespace(
+        cuda_graph_impl="transformer_engine", cuda_graph_modules=cuda_graph_modules
+    )
     helper.tp_group = helper.dp_cp_group = None
     helper._graphs_created = True
     # Only the deletion log needs a process group.

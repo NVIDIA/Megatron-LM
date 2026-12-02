@@ -158,9 +158,11 @@ _Ts = TypeVarTuple('_Ts')
 class CheckpointFunction(torch.autograd.Function):
     """Checkpoint Function
 
-    This function is adapted from torch.utils.checkpoint with two main changes:
+    This function is adapted from torch.utils.checkpoint with three main changes:
     1) torch.cuda.set_rng_state is replaced with `_set_cuda_rng_state`
     2) the states in the model parallel tracker are also properly tracked/set/reset.
+    3) the FP8 autocast state active at the forward is recorded and re-entered for the
+       recompute, which backward() runs outside the caller's autocast.
     """
 
     # pylint: disable=missing-function-docstring
@@ -185,7 +187,18 @@ class CheckpointFunction(torch.autograd.Function):
         # Copy the rng states.
         ctx.rng_states = _tp_random()._get_all_rng_states()
 
-        with torch.no_grad():
+        # Record the FP8 autocast state: backward() recomputes outside the caller's fp8_autocast,
+        # so the recompute has to re-enter the same state (as CheckpointWithoutOutput and TE's
+        # checkpoint do). Otherwise a TE module in the region recomputes in BF16 while its forward
+        # ran in FP8, or dequantizes FP8 parameters and loses their wgrad-fusion ``main_grad``.
+        ctx.fp8 = bool(HAVE_TE and FP8GlobalStateManager.is_fp8_enabled())
+        ctx.fp8_recipe = FP8GlobalStateManager.get_fp8_recipe() if ctx.fp8 else None
+        fwd_ctx = (
+            activation_recompute_forward(activation_recompute=True, recompute_phase=False)
+            if ctx.fp8
+            else contextlib.nullcontext()
+        )
+        with torch.no_grad(), fwd_ctx:
             outputs = run_function(*args)
 
         # Divide hidden states across model parallel group and only keep
@@ -227,7 +240,7 @@ class CheckpointFunction(torch.autograd.Function):
             # Set the states to what it used to be before the forward pass.
             _tp_random()._set_all_rng_states(*ctx.rng_states)
 
-            # Compute the forward pass.
+            # Compute the forward pass under the FP8 state recorded in forward().
             detached_inputs = detach_variable(inputs)
             autocast_context = torch.autocast(
                 device_type="cuda",
@@ -235,7 +248,21 @@ class CheckpointFunction(torch.autograd.Function):
                 enabled=ctx.autocast_enabled,
                 cache_enabled=ctx.autocast_cache_enabled,
             )
-            with torch.enable_grad(), autocast_context, suspend_tensor_observations():
+            if ctx.fp8:
+                recompute_ctx = activation_recompute_forward(
+                    activation_recompute=True, recompute_phase=True
+                )
+                fp8_ctx = fp8_autocast(enabled=True, fp8_recipe=ctx.fp8_recipe)
+            else:
+                recompute_ctx = contextlib.nullcontext()
+                fp8_ctx = contextlib.nullcontext()
+            with (
+                torch.enable_grad(),
+                autocast_context,
+                fp8_ctx,
+                recompute_ctx,
+                suspend_tensor_observations(),
+            ):
                 outputs = ctx.run_function(*detached_inputs)
 
         if isinstance(outputs, torch.Tensor):
@@ -264,7 +291,11 @@ def checkpoint(
     # run inside a captured graph.
     if is_graph_warmup() or is_graph_capturing():
         return function(*args)
-    return CheckpointFunction.apply(function, distribute_saved_activations, *args)
+    from megatron.core.utils import with_current_cuda_device
+
+    return CheckpointFunction.apply(
+        with_current_cuda_device(function), distribute_saved_activations, *args
+    )
 
 
 class _RegionState(enum.Enum):
@@ -284,7 +315,7 @@ def _as_tuple(value: Any) -> tuple:
 class _ArgLayout:
     """Positional layout of a call: tensors travel through autograd, other values stay here."""
 
-    def __init__(self, args: tuple):
+    def __init__(self, args: tuple) -> None:
         self.tensor_positions = tuple(
             i for i, arg in enumerate(args) if isinstance(arg, torch.Tensor)
         )
@@ -310,7 +341,7 @@ class _TERecomputeContext:
     ``recompute_phase=True``.
     """
 
-    def __init__(self, enabled: bool):
+    def __init__(self, enabled: bool) -> None:
         self.enabled = enabled and HAVE_TE
         self.fp8_enabled = self.enabled and FP8GlobalStateManager.is_fp8_enabled()
         self.fp8_recipe = FP8GlobalStateManager.get_fp8_recipe() if self.fp8_enabled else None
@@ -389,12 +420,22 @@ class _RecomputeRegion:
     """
 
     def __init__(
-        self, function: Callable, args: tuple, use_te_context: bool, retain_input_tensors: bool
-    ):
+        self,
+        function: Callable,
+        args: tuple,
+        use_te_context: bool,
+        retain_input_tensors: bool,
+        output_slot: Optional[Any] = None,
+    ) -> None:
         self.state: Optional[_RegionState] = None
         self._function = function
         self._layout = _ArgLayout(args)
-        # Taken before the function draws any random number.
+        # Taken before the function draws any random number. The snapshot is per checkpoint,
+        # not per recompute group, and has to stay that way: each checkpoint's recompute must
+        # rewind to the offsets its own forward saw. Sharing one group-level snapshot would
+        # rewind every member to the first checkpoint's state, so any RNG the group consumed
+        # in between would replay the wrong draw. The cost is one clone_state() per tracked
+        # state per checkpoint.
         self._rng_states = _tp_random()._get_all_rng_states()
         self._te_context = _TERecomputeContext(use_te_context)
         self._retained_storage_ptrs = (
@@ -402,6 +443,8 @@ class _RecomputeRegion:
             if retain_input_tensors
             else frozenset()
         )
+        # Optional MHCRecomputeArenaSlot that the function writes its single output into.
+        self._output_slot = output_slot
         self._stash: Optional[torch.Tensor] = None
         self._output_aliases: tuple = ()
         # (rebuilt outputs, rebuilt input leaves), kept from the rebuild until backward.
@@ -420,6 +463,11 @@ class _RecomputeRegion:
         with torch.no_grad(), self._te_context.first_pass():
             return self._function(*self._layout.rebuild(tensors))
 
+    @property
+    def awaits_rebuild(self) -> bool:
+        """Whether `rebuild()` would still re-run the function."""
+        return self.state in (_RegionState.RECORDED, _RegionState.RELEASED)
+
     def release(self, outputs: tuple) -> None:
         """Free the output storages; tensors and views over them stay valid handles."""
         if self.state is not _RegionState.RECORDED:
@@ -427,21 +475,28 @@ class _RecomputeRegion:
         self._output_aliases = tuple(
             output.detach() if isinstance(output, torch.Tensor) else None for output in outputs
         )
-        for alias in self._output_aliases:
-            if alias is None:
-                continue
-            storage = alias.untyped_storage()
-            # Outputs sharing storage with a retained input (e.g. TE.ops.Sequential operations
-            # with MakeExtraOutput) keep their data: the rebuild reads that input.
-            if storage.data_ptr() not in self._retained_storage_ptrs:
-                storage.resize_(0)
+        if self._output_slot is not None:
+            # This storage is the captured consumer input. It is already a mandatory CUDA
+            # Graph allocation and must retain its address; the producer output is discarded
+            # logically, then overwritten in place by recompute.
+            for output in outputs:
+                self._output_slot.validate_output(output)
+        else:
+            for alias in self._output_aliases:
+                if alias is None:
+                    continue
+                storage = alias.untyped_storage()
+                # Outputs sharing storage with a retained input (e.g. TE.ops.Sequential
+                # operations with MakeExtraOutput) keep their data: the rebuild reads that input.
+                if storage.data_ptr() not in self._retained_storage_ptrs:
+                    storage.resize_(0)
         self.state = _RegionState.RELEASED
 
     def rebuild(self) -> None:
         """Re-run the function with grad enabled and give the released outputs the new data."""
         from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
 
-        if self.state not in (_RegionState.RECORDED, _RegionState.RELEASED) or is_graph_warmup():
+        if not self.awaits_rebuild or is_graph_warmup():
             return
         if not torch.autograd._is_checkpoint_valid() and not is_graph_capturing():
             raise RuntimeError(
@@ -455,6 +510,10 @@ class _RecomputeRegion:
             with torch.enable_grad(), self._te_context.second_pass(), suspend_tensor_observations():
                 outputs = _as_tuple(self._function(*self._layout.rebuild(leaves)))
 
+        if self._output_slot is not None:
+            if len(outputs) != 1:
+                raise ValueError("mHC arena slots currently support one recompute output")
+            self._output_slot.validate_output(outputs[0])
         self._share_rebuilt_storages(outputs)
         self._rebuilt = (outputs, leaves)
         self._function = self._layout = self._rng_states = self._te_context = None
@@ -487,12 +546,19 @@ class _RecomputeRegion:
         #   - ALL views / reshapes that reference the output's StorageImpl see the data
         #     (e.g. TE GroupedLinear's inp.reshape() + torch.split() saved for backward)
         #   - No tensor version-counter bump (no autograd complaint)
-        share_storage = _get_share_storage()
+        # This remains necessary with a graph bridge: a later eager checkpoint
+        # in the same recompute group may consume this logical output.
         for alias, output in zip(self._output_aliases, outputs):
             if alias is None or not isinstance(output, torch.Tensor):
                 continue
-            # Outputs viewing one buffer share a storage that is re-pointed only once.
-            if alias.untyped_storage().data_ptr() != output.untyped_storage().data_ptr():
+            # NOTE: deliberate private-API dependency -- ``_cdata`` is storage object
+            # *identity*, which is the question being asked here, and it has no public
+            # equivalent. ``data_ptr()`` is not a substitute: the released output has been
+            # discarded (``resize_(0)``), and a freed storage reports ``data_ptr() == 0``,
+            # so two independently-freed storages would compare equal and the rebind
+            # would be skipped. Grep for ``_cdata`` on a torch upgrade.
+            if alias.untyped_storage()._cdata != output.untyped_storage()._cdata:
+                share_storage = _get_share_storage()
                 share_storage(alias, output)
 
     def backpropagate(self, grad_outputs: tuple) -> tuple:
@@ -577,6 +643,137 @@ class CheckpointWithoutOutputManager:
         _register_rebuild_hook(hook_tensor, rebuild_in_forward_order)
 
 
+class MHCCheckpointManager(CheckpointWithoutOutputManager):
+    """Manage mHC checkpoints that are recomputed together across transformer layers.
+
+    This manager enables unified recomputation for checkpoint operations with sequential
+    dependencies, such as when one checkpoint's output is the next checkpoint's input.
+
+    Specific to manifold hyper-connections, and named for it: it owns an
+    ``MHCRecomputeArena``, validates slot addresses before every replay, and its
+    phase argument is ``MHCRecomputePhase``. Every construction site in the tree
+    is an mHC one. It subclasses ``CheckpointWithoutOutputManager`` so callers typed
+    against the shared manager contract, such as the recompute-plan adapters, accept
+    it; it overrides every base-class method.
+
+    Examples:
+        ckpt_manager = MHCCheckpointManager()
+        ckpt_function = CheckpointWithoutOutput(ckpt_manager=ckpt_manager)
+        ckpt_function.checkpoint(run_function, *args)
+        # other checkpointed operations
+
+        # Hook-driven path:
+        ckpt_manager.discard_all_outputs_and_register_unified_recompute(final_output)
+
+        # Or scheduler-driven path:
+        ckpt_manager.discard_all_outputs()
+        ckpt_manager.recompute_now()
+    """
+
+    def __init__(self):
+        from megatron.core.transformer.mhc_recompute import MHCRecomputeArena
+
+        self.checkpoints = []
+        self._outputs_discarded = False
+        self._recomputed = False
+        self.mhc_arena = MHCRecomputeArena()
+        # Set by TransformerBlock before each layer forward.
+        # When True, the layer should keep block-boundary output uncheckpointed.
+        self.is_last_layer_in_recompute_block = False
+
+    def add_checkpoint(self, ckpt):
+        """Add a checkpoint to the manager."""
+        from megatron.core.transformer.mhc_recompute import MHCRecomputePhase
+
+        if not isinstance(ckpt, CheckpointWithoutOutput):
+            raise TypeError("Expected CheckpointWithoutOutput object")
+        if ckpt.outputs is None:
+            raise ValueError("CheckpointWithoutOutput must call checkpoint() before adding")
+        # Make the deferred-partitioning invariant executable rather than
+        # documentary: recompute_until() filters on recompute_phase, but every
+        # checkpoint sits at BEFORE_COMBINE_BWD today, so both call sites replay
+        # the whole group. The first checkpoint registered at another phase is
+        # where that filter starts to matter -- fail there instead of quietly
+        # changing what gets replayed. See MHCRecomputePhase's TODO.
+        if ckpt.recompute_phase is not MHCRecomputePhase.BEFORE_COMBINE_BWD:
+            raise NotImplementedError(
+                "mHC recompute phase partitioning is not implemented: every checkpoint "
+                f"must register at BEFORE_COMBINE_BWD, got {ckpt.recompute_phase!r}"
+            )
+        self.checkpoints.append(ckpt)
+
+    def discard_all_outputs_and_register_unified_recompute(self, hook_tensor):
+        """Discard all checkpoint outputs to save memory and register unified recompute hook."""
+        self.discard_all_outputs()
+        _register_rebuild_hook(hook_tensor, self.recompute_now)
+
+    def discard_all_outputs(self) -> None:
+        """Discard all managed checkpoint outputs without registering a backward hook.
+
+        This operation is idempotent; calls after the first successful discard are no-ops.
+        """
+        if self._outputs_discarded:
+            return
+
+        for ckpt in self.checkpoints:
+            # Honor retain_input_tensors: outputs aliasing checkpoint inputs keep storage.
+            # Outputs written into an mHC arena slot keep it too (see _RecomputeRegion.release).
+            ckpt._release_outputs()
+        self._outputs_discarded = True
+
+    def recompute_until(self, phase) -> None:
+        """Replay checkpoints needed up to an explicit backward consumer phase.
+
+        The first implementation assigns existing checkpoints to the earliest
+        phase, preserving the conservative all-group ordering. The phase API is
+        nevertheless schedule-owned now, so later dependency partitioning does
+        not need another autograd-hook protocol change.
+        """
+        from megatron.core.transformer.mhc_recompute import MHCRecomputePhase
+
+        phase = MHCRecomputePhase(phase)
+        if self._recomputed:
+            return
+        if not self._outputs_discarded:
+            raise RuntimeError("MHCCheckpointManager.recompute_until() requires discarded outputs.")
+        self.mhc_arena.validate_addresses()
+        # NOTE: arena slots are deliberately never released in this method.
+        # The recompute node is not the last reader of the group -- the
+        # compute-stream mhc_post backward and the captured attention backward
+        # both still read these slots afterwards -- so releasing a slot here
+        # lets a later tenant's write land before those reads, and training
+        # diverges from the baseline loss series. Slot recycling needs the real
+        # last-consumer point, not the recompute point. (This held when mHC post
+        # ran on the communication stream and still holds now that it has its own
+        # compute-stream node: the ordering problem is the extra readers, not
+        # which stream they are on.)
+        regions = [ckpt._current_region() for ckpt in self.checkpoints]
+        for ckpt, region in zip(self.checkpoints, regions):
+            # This filter cannot discriminate yet: add_checkpoint rejects any
+            # phase other than BEFORE_COMBINE_BWD, so it admits every checkpoint
+            # for either barrier argument. Both call sites therefore replay the
+            # whole group. See MHCRecomputePhase's TODO.
+            if region is not None and ckpt.recompute_phase <= phase:
+                region.rebuild()
+        self._recomputed = not any(
+            region is not None and region.awaits_rebuild for region in regions
+        )
+
+    def recompute_now(self) -> None:
+        """Eagerly replay all managed checkpoints in their original forward order.
+
+        This operation is idempotent; calls after the first successful replay are no-ops.
+
+        Raises:
+            RuntimeError: If the managed outputs have not been discarded before replay.
+        """
+        from megatron.core.transformer.mhc_recompute import MHCRecomputePhase
+
+        # Guards live in recompute_until; duplicating them here lets the two
+        # error paths drift apart.
+        self.recompute_until(MHCRecomputePhase.BEFORE_ATTN_BWD)
+
+
 class CheckpointWithoutOutput:
     """
     Checkpoint a model or part of the model and release the output.
@@ -591,7 +788,14 @@ class CheckpointWithoutOutput:
     discarded output tensors are directly saved in the following modules for backward computation.
     """
 
-    def __init__(self, fp8=False, ckpt_manager=None, retain_input_tensors=False):
+    def __init__(
+        self,
+        fp8=False,
+        ckpt_manager=None,
+        output_slot=None,
+        recompute_phase=None,
+        retain_input_tensors=False,
+    ):
         """
         Initialize CheckpointWithoutOutput.
 
@@ -605,16 +809,29 @@ class CheckpointWithoutOutput:
                  bookkeeping, so do NOT "fix" this to `bool(fp8)` here — tightening
                  it changes FP8 numerics and needs its own PR with FP8
                  functional-test evidence.
-            ckpt_manager: Optional CheckpointWithoutOutputManager instance. When provided,
-                         checkpoint() will auto-register to the manager, and
-                         discard_output_and_register_recompute() will only discard
+            ckpt_manager: Optional MHCCheckpointManager or CheckpointWithoutOutputManager
+                         instance. When provided, checkpoint() will auto-register to the
+                         manager, and discard_output_and_register_recompute() will only discard
                          output without registering individual hooks.
+            output_slot: Optional MHCRecomputeArenaSlot written directly by the
+                         producer and consumed at its captured address.
+            recompute_phase: Earliest explicit backward barrier that needs this
+                             checkpoint. Defaults to the conservative first phase.
             retain_input_tensors: Whether outputs sharing storage with checkpoint inputs
                                   should be retained when discarding outputs.
         """
+        from megatron.core.transformer.mhc_recompute import MHCRecomputeArenaSlot, MHCRecomputePhase
+
+        # Preserve the upstream default TE recompute context and FP8 amax bookkeeping.
         self.fp8 = fp8 is not None
         self.ckpt_manager = ckpt_manager
         self.retain_input_tensors = retain_input_tensors
+        if output_slot is not None and not isinstance(output_slot, MHCRecomputeArenaSlot):
+            raise TypeError("output_slot must be an MHCRecomputeArenaSlot")
+        self.output_slot = output_slot
+        self.recompute_phase = MHCRecomputePhase(
+            MHCRecomputePhase.BEFORE_COMBINE_BWD if recompute_phase is None else recompute_phase
+        )
         # Outputs of the latest checkpoint() call, as a tuple, until they are released.
         self.outputs = None
         self._region: Optional[_RecomputeRegion] = None
@@ -646,10 +863,17 @@ class CheckpointWithoutOutput:
             self._region = self._released_region = None
             return run_function(*args)
 
-        region = _RecomputeRegion(run_function, args, self.fp8, self.retain_input_tensors)
+        region = _RecomputeRegion(
+            run_function, args, self.fp8, self.retain_input_tensors, self.output_slot
+        )
         result = region.record(args)
         self._region, self._released_region = region, None
         self.outputs = _as_tuple(result)
+
+        if self.output_slot is not None:
+            if len(self.outputs) != 1:
+                raise ValueError("mHC arena slots currently support one checkpoint output")
+            self.output_slot.validate_output(self.outputs[0])
 
         # Offload group commits can run before discard_output_and_register_recompute().
         # Mark the output storages now so activation offload does not copy or release
@@ -672,12 +896,18 @@ class CheckpointWithoutOutput:
         """
         region = self._region
         if region is None:
-            return self._released_region() if self._released_region is not None else None
+            return self._current_region()
         if self.outputs is not None:
             region.release(self.outputs)
         self.outputs = None
         self._region, self._released_region = None, weakref.ref(region)
         return region
+
+    def _current_region(self) -> Optional[_RecomputeRegion]:
+        """Return the region of the latest checkpoint() call, whether released or not."""
+        if self._region is not None:
+            return self._region
+        return self._released_region() if self._released_region is not None else None
 
     def discard_output_and_register_recompute(self, hook_tensor):
         """
@@ -701,6 +931,64 @@ class CheckpointWithoutOutput:
             _register_rebuild_hook(hook_tensor, region.rebuild)
 
 
+from megatron.core import tensor_parallel
+
+
+def use_te_checkpoint(config: 'TransformerConfig') -> bool:
+    """Whether activation checkpointing goes through Transformer Engine's ``checkpoint``.
+
+    Quantized (FP8/FP4) recompute of the MLP / MoE / MTP regions uses TE's checkpoint
+    (``precision_aware_checkpoint``). Chunk-wise Transformer Engine CUDA graphs
+    (``cuda_graph_impl == "chunk_wise"``) use it for every precision: the captured block contains
+    the checkpointed forward and its recompute as one unit, whereas ``tensor_parallel.checkpoint``
+    runs the function without a checkpoint node while a graph is warmed up or captured, which
+    would keep every activation of the block alive inside the graph.
+
+    TE's checkpoint does not skip graph warm-up / capture and restores graph-safe RNG states from
+    live handles (no rewind), so paths that must work with per-layer graphs and dropout keep
+    Megatron's ``tensor_parallel.checkpoint`` outside chunk-wise graphs; see
+    ``use_te_checkpoint_for_core_attention``.
+    """
+    if config.fp8 or config.fp4:
+        return True
+    return getattr(config, "cuda_graph_impl", "none") == "chunk_wise"
+
+
+def use_te_checkpoint_for_core_attention(config: 'TransformerConfig') -> bool:
+    """Whether the selective core-attention recompute goes through TE's ``checkpoint``.
+
+    Only under chunk-wise CUDA graphs, where the recompute has to be captured with the block.
+    Everywhere else the core attention keeps ``tensor_parallel.checkpoint`` for every precision:
+    it records and re-enters the FP8/FP4 autocast of the forward, it skips itself while a
+    per-layer graph is warmed up or captured (TE's checkpoint would raise in the local warm-up's
+    ``torch.autograd.grad`` and capture a second recompute), and it clones the graph-safe RNG
+    states before the recompute so attention dropout draws the forward's mask again (TE's
+    checkpoint restores from live generator handles, a no-op with ``te_rng_tracker``).
+    """
+    return getattr(config, "cuda_graph_impl", "none") == "chunk_wise"
+
+
+def core_attention_checkpoint(
+    function: Callable[..., Any],
+    config: 'TransformerConfig',
+    tp_group: Optional[torch.distributed.ProcessGroup],
+    /,
+    *args: Any,
+) -> Any:
+    """Checkpoint the core attention with the implementation chunk-wise graphs need.
+
+    See ``use_te_checkpoint_for_core_attention``; ``distribute_saved_activations`` is always
+    False here, as it was for the core attention before.
+    """
+    if use_te_checkpoint_for_core_attention(config):
+        from megatron.core.extensions.transformer_engine import te_checkpoint
+
+        return te_checkpoint(
+            function, False, tensor_parallel.random.get_cuda_rng_tracker, tp_group, *args
+        )
+    return tensor_parallel.checkpoint(function, False, *args)
+
+
 def precision_aware_checkpoint(
     function: Callable[..., Any],
     config: 'TransformerConfig',
@@ -713,12 +1001,14 @@ def precision_aware_checkpoint(
     """Activation-checkpoint ``function`` with the implementation its precision requires.
 
     FP8 and FP4 recompute must go through Transformer Engine's checkpoint, because FP4 is
-    also implemented with TE's ``fp8_autocast`` (see ``fp4_utils.get_fp4_context``). Other
-    precisions use ``tensor_parallel.checkpoint``.
+    also implemented with TE's ``fp8_autocast`` (see ``fp4_utils.get_fp4_context``); so does
+    every precision inside chunk-wise CUDA graphs (see ``use_te_checkpoint``). Other
+    configurations use ``tensor_parallel.checkpoint``.
 
     Args:
         function: Callable to checkpoint.
-        config: Transformer config whose ``fp8`` and ``fp4`` fields select the implementation.
+        config: Transformer config whose ``fp8``, ``fp4`` and ``cuda_graph_impl`` fields select
+            the implementation.
         tp_group: Tensor-parallel group for Transformer Engine's checkpoint.
         *args: Positional arguments for ``function``.
         distribute_saved_activations: Passed through to the checkpoint implementation.
@@ -727,9 +1017,7 @@ def precision_aware_checkpoint(
     Returns:
         The output of ``function``.
     """
-    from megatron.core import tensor_parallel
-
-    if config.fp8 or config.fp4:
+    if use_te_checkpoint(config):
         # Imported lazily to avoid a circular import.
         from megatron.core.extensions.transformer_engine import te_checkpoint
 

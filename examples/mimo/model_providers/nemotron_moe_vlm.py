@@ -184,9 +184,7 @@ def nemotron_language_config(
     config.context_parallel_size = cp_size
     config.tensor_parallel_num_weight_shards, config.gtp_weight_remat_size = (
         resolve_tensor_parallel_weight_shards(
-            tp_size,
-            config.tensor_parallel_num_weight_shards,
-            config.gtp_weight_remat_size,
+            tp_size, config.tensor_parallel_num_weight_shards, config.gtp_weight_remat_size
         )
     )
     config.expert_tensor_parallel_num_weight_shards, config.expert_gtp_weight_remat_size = (
