@@ -393,6 +393,49 @@ class Exaone45Model(MegatronModule):
             mtp_input_mask = split_data_cp_rank(mtp_input_mask, cp_size, 1, cp_rank)
         return input_ids, position_ids, mtp_input_mask
 
+    def _get_language_position_ids(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor | None,
+        *,
+        image_grid_thw: torch.Tensor | None,
+        video_grid_thw: torch.Tensor | None,
+        packed_seq_params: PackedSeqParams | None,
+    ) -> torch.Tensor | None:
+        """Position IDs for the language model.
+
+        RoPE takes its positions from the sequence length, so this returns None. MRoPE keeps the
+        caller's ``[3, batch, seq_len]`` position IDs and otherwise derives them from the tokens and
+        vision grids, counting every token as valid: the forward accepts no attention mask or the
+        causal mask, and neither marks padding.
+
+        Args:
+            input_ids (torch.Tensor): Token IDs [batch, seq_len].
+            position_ids (torch.Tensor, optional): The caller's position IDs.
+            image_grid_thw (torch.Tensor, optional): Image grid sizes [num_images, 3].
+            video_grid_thw (torch.Tensor, optional): Video grid sizes [num_videos, 3].
+            packed_seq_params (PackedSeqParams, optional): Packed sequence parameters.
+
+        Returns:
+            torch.Tensor | None: None with RoPE, MRoPE position IDs [3, batch, seq_len] otherwise.
+        """
+        if self.position_embedding_type != "mrope":
+            return None
+        if position_ids is not None and position_ids.ndim == 3:
+            return position_ids
+        position_ids, _ = get_rope_index(
+            spatial_merge_size=self.spatial_merge_size,
+            image_token_id=self.image_token_id,
+            video_token_id=self.video_token_id,
+            vision_start_token_id=self.vision_start_token_id,
+            input_ids=input_ids,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            attention_mask=None,
+            packed_seq_params=packed_seq_params,
+        )
+        return position_ids
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -427,7 +470,8 @@ class Exaone45Model(MegatronModule):
         Args:
             image_data (torch.Tensor): input image of shape [total_thw_size, n_features].
             input_ids (torch.Tensor): input text ids [batch, text_seq_len].
-            position_ids (torch.Tensor): input text position ids [batch, text_seq_len].
+            position_ids (torch.Tensor, optional): MRoPE position IDs [3, batch, text_seq_len],
+                derived from the tokens when not given; unused with RoPE.
             attention_mask (torch.Tensor): attention mask for the language model [batch, 1, combined_seq_len,
                 combined_seq_len].
             labels (torch.Tensor): Optional target text labels [batch, combined_seq_len].
@@ -535,22 +579,13 @@ class Exaone45Model(MegatronModule):
         torch.cuda.nvtx.range_pop()
         torch.cuda.nvtx.range_push("Exaone45Model.forward.language_model")
 
-        if self.position_embedding_type == "mrope" and (
-            position_ids is None or position_ids.ndim == 2
-        ):
-            position_ids, _ = get_rope_index(
-                spatial_merge_size=self.spatial_merge_size,
-                image_token_id=self.image_token_id,
-                video_token_id=self.video_token_id,
-                vision_start_token_id=self.vision_start_token_id,
-                input_ids=input_ids,
-                image_grid_thw=image_grid_thw,
-                video_grid_thw=video_grid_thw,
-                attention_mask=attention_mask,
-                packed_seq_params=packed_seq_params,
-            )
-        else:
-            position_ids = None
+        position_ids = self._get_language_position_ids(
+            input_ids,
+            position_ids,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            packed_seq_params=packed_seq_params,
+        )
 
         # The decoder reads combined_embeddings; only the stage that runs MTP needs the token IDs.
         lm_input_ids = None

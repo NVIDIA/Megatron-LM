@@ -328,6 +328,18 @@ class TestExaone45ModelConfig:
         assert model_config.window_attn_skip_freq == [0, 0, 0, 0]
         assert model_config.window_size is None
 
+    def test_full_attention_with_a_sliding_window_drops_rope_on_every_layer(self):
+        # Transformers skips RoPE on global layers whenever sliding_window is set.
+        model_config = Exaone45Bridge().hf_config_to_model_config(
+            _hf_config(layer_types=["full_attention"] * 4, sliding_window=8)
+        )
+
+        assert model_config.no_rope_freq == [1, 1, 1, 1]
+        # The window is kept, and window_attn_skip_freq applies it to no layer.
+        assert model_config.window_attn_skip_freq == [0, 0, 0, 0]
+        assert model_config.window_size == (7, 0)
+        model_config.finalize()
+
     @pytest.mark.parametrize("tie_word_embeddings", [True, False])
     def test_weight_tying_follows_the_top_level_config(self, tie_word_embeddings):
         hf_config = _hf_config(tie_word_embeddings=tie_word_embeddings)
@@ -456,6 +468,21 @@ class TestExaone45ExportConfig:
         assert text_config["rope_parameters"] == {"rope_type": "default", "rope_theta": 500000.0}
         assert exported["image_token_id"] == 70
         assert exported["vision_config"]["depth"] == 28
+
+    def test_export_keeps_the_sliding_window_when_every_layer_is_global(self, tmp_path):
+        hf_config = _hf_config(layer_types=["full_attention"] * 4, sliding_window=8)
+        model_config = Exaone45Bridge().hf_config_to_model_config(hf_config)
+        model_config.finalize()
+
+        exported = _exported_config(model_config, hf_config, tmp_path)
+
+        assert exported["text_config"]["layer_types"] == ["full_attention"] * 4
+        assert exported["text_config"]["sliding_window"] == 8
+        # Importing the export gives the same layout: global layers without RoPE.
+        reimported = Exaone45Bridge().hf_config_to_model_config(Exaone4_5_Config(**exported))
+        assert reimported.no_rope_freq == [1, 1, 1, 1]
+        assert reimported.window_attn_skip_freq == [0, 0, 0, 0]
+        assert reimported.window_size == (7, 0)
 
     def test_export_rejects_a_rope_layout_transformers_cannot_describe(self):
         model_config = Exaone45Bridge().hf_config_to_model_config(_hf_config())

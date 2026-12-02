@@ -15,7 +15,7 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c67c6336235e790d7cd3c5b48b58f8b57baf32/tests/unit_tests/models/exaone45/test_vision_model.py
 # Source license: Apache-2.0.
 
-"""Unit tests for the EXAONE 4.5 model: process groups, freezing, masks and MTP inputs."""
+"""EXAONE 4.5 model tests: process groups, freezing, masks, positions, MTP inputs and recompute."""
 
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -31,6 +31,13 @@ from megatron.bridge.models.exaone.exaone45.modelling_exaone45.rope import (
     Exaone45MultimodalRotaryEmbedding,
 )
 from megatron.bridge.models.exaone.exaone45.modelling_exaone45.text_model import Exaone45GPTModel
+from megatron.bridge.models.exaone.exaone45.modelling_exaone45.transformer_block import (
+    Exaone45VisionTransformerBlock,
+)
+from megatron.bridge.models.exaone.exaone45.modelling_exaone45.utils import (
+    Exaone45VisionPatchMerger,
+    PatchMergerSubmodules,
+)
 from megatron.bridge.models.exaone.exaone45.modelling_exaone45.vision_model import (
     Exaone45VisionModel,
 )
@@ -41,7 +48,8 @@ from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
-_VISION_MODULE = "megatron.bridge.models.exaone.exaone45.modelling_exaone45.vision_model"
+_MODELLING = "megatron.bridge.models.exaone.exaone45.modelling_exaone45"
+_VISION_MODULE = f"{_MODELLING}.vision_model"
 
 IMAGE, VIDEO, VISION_START, VISION_END = 67, 68, 73, 74
 # One image (2 placeholders) and one video (1 placeholder) between text tokens.
@@ -49,26 +57,57 @@ INPUT_IDS = torch.tensor([[11, VISION_START, IMAGE, IMAGE, VISION_END, VIDEO, 12
 TEXT_POSITIONS = [[True, True, False, False, True, False, True, True]]
 
 
-def test_default_process_groups_are_stored_on_the_vision_model():
+@pytest.mark.parametrize("explicit", [False, True], ids=["mpu_groups", "explicit_groups"])
+def test_vision_model_builds_its_decoder_and_merger_in_its_process_groups(explicit):
     config = SimpleNamespace(hidden_size=64, num_attention_heads=4, patch_size=14)
     process_groups = SimpleNamespace(tp=Mock(), cp=Mock())
+    # The global groups are the default; a model given a collection must not read them.
+    mpu_groups = (
+        {"side_effect": AssertionError("used the global groups")}
+        if explicit
+        else {"return_value": process_groups}
+    )
 
     with (
         patch(f"{_VISION_MODULE}.VisionModule.__init__", return_value=None),
-        patch(
-            f"{_VISION_MODULE}.ProcessGroupCollection.use_mpu_process_groups",
-            return_value=process_groups,
-        ),
+        patch(f"{_VISION_MODULE}.ProcessGroupCollection.use_mpu_process_groups", **mpu_groups),
         patch(f"{_VISION_MODULE}.Exaone45VisionPatchEmbed"),
         patch(f"{_VISION_MODULE}.Exaone45VisionRotaryEmbedding"),
-        patch(f"{_VISION_MODULE}.Exaone45VisionTransformerBlock"),
-        patch(f"{_VISION_MODULE}.Exaone45VisionPatchMerger"),
+        patch(f"{_VISION_MODULE}.Exaone45VisionTransformerBlock") as decoder,
+        patch(f"{_VISION_MODULE}.Exaone45VisionPatchMerger") as merger,
     ):
-        model = Exaone45VisionModel(config, Mock(), Mock(), pg_collection=None)
+        model = Exaone45VisionModel(
+            config, Mock(), Mock(), pg_collection=process_groups if explicit else None
+        )
 
     assert model.pg_collection is process_groups
     assert model.tp_group is process_groups.tp
     assert model.cp_group is process_groups.cp
+    assert decoder.call_args.kwargs["pg_collection"] is process_groups
+    assert merger.call_args.kwargs.get("tp_group") is process_groups.tp
+
+
+def test_patch_merger_builds_its_linears_in_its_tensor_parallel_group():
+    config = SimpleNamespace(
+        hidden_size=8,
+        spatial_merge_size=2,
+        layernorm_epsilon=1e-6,
+        init_method=None,
+        output_layer_init_method=None,
+        add_bias_linear=True,
+        out_hidden_size=16,
+    )
+    submodules = PatchMergerSubmodules(
+        patch_norm=object(), linear_fc1=object(), linear_fc2=object()
+    )
+    tp_group = object()
+
+    with patch(f"{_MODELLING}.utils.build_module") as build_module:
+        Exaone45VisionPatchMerger(config, submodules, tp_group=tp_group)
+
+    built = {call.args[0]: call.kwargs for call in build_module.call_args_list}
+    assert built[submodules.linear_fc1]["tp_group"] is tp_group
+    assert built[submodules.linear_fc2]["tp_group"] is tp_group
 
 
 class TestFreeze:
@@ -370,6 +409,143 @@ class TestMTPInputs:
         # Position i embeds token i + 1, so it trains only when that token is text and inside the sequence.
         trained = (hidden_states.grad[seq_len:, 0, 0] != 0).tolist()
         assert trained == [True, False, False, True, False, True, True, False]
+
+
+def _causal_mask(sequence: int) -> torch.Tensor:
+    return torch.ones(sequence, sequence, dtype=torch.bool).triu(1)[None, None]
+
+
+# A 4 x 4-patch image (4 placeholders after 2 x 2 merging) between text tokens.
+_IMAGE_GRID = torch.tensor([[1, 4, 4]])
+_IMAGE_PROMPT = torch.tensor([[5, VISION_START] + [IMAGE] * 4 + [VISION_END, 9]])
+
+
+@pytest.mark.usefixtures("_no_nvtx")
+class TestMRoPEPositions:
+    """With MRoPE, the language model gets the caller's positions or ones made from all tokens."""
+
+    @pytest.mark.parametrize("mtp_process", [False, True], ids=["no_mtp", "mtp"])
+    def test_precomputed_positions_reach_the_language_model(self, mtp_process):
+        model = _later_stage(mtp_process=mtp_process, position_embedding_type="mrope")
+        position_ids = torch.arange(3 * INPUT_IDS.numel()).reshape(3, 1, -1)
+
+        model.forward(input_ids=INPUT_IDS, position_ids=position_ids)
+
+        assert model.language_model.kwargs["position_ids"] is position_ids
+
+    @pytest.mark.parametrize("mtp_process", [False, True], ids=["no_mtp", "mtp"])
+    @pytest.mark.parametrize(
+        ("input_ids", "image_grid_thw", "expected"),
+        [
+            (torch.tensor([[5, 6, 7, 8]]), None, [[[0, 1, 2, 3]]] * 3),
+            (
+                _IMAGE_PROMPT,
+                _IMAGE_GRID,
+                # Temporal, height and width positions: the merged patches share the temporal one.
+                [
+                    [[0, 1, 2, 2, 2, 2, 4, 5]],
+                    [[0, 1, 2, 2, 3, 3, 4, 5]],
+                    [[0, 1, 2, 3, 2, 3, 4, 5]],
+                ],
+            ),
+        ],
+        ids=["text", "image"],
+    )
+    def test_missing_positions_are_derived_from_the_tokens(
+        self, mtp_process, input_ids, image_grid_thw, expected
+    ):
+        model = _later_stage(mtp_process=mtp_process, position_embedding_type="mrope")
+
+        model.forward(input_ids=input_ids, image_grid_thw=image_grid_thw)
+
+        assert model.language_model.kwargs["position_ids"].tolist() == expected
+
+    @pytest.mark.parametrize(
+        ("input_ids", "image_grid_thw"),
+        [
+            (torch.tensor([[5, 6, 7, 8]]), None),
+            (_IMAGE_PROMPT, _IMAGE_GRID),
+            (_IMAGE_PROMPT[:, :-2], _IMAGE_GRID),
+        ],
+        ids=["text", "image", "ends_in_image"],
+    )
+    def test_causal_mask_leaves_the_positions_unchanged(self, input_ids, image_grid_thw):
+        model = _later_stage(mtp_process=False, position_embedding_type="mrope")
+        model.forward(input_ids=input_ids, image_grid_thw=image_grid_thw)
+        without_mask = model.language_model.kwargs["position_ids"]
+
+        model.forward(
+            input_ids=input_ids,
+            image_grid_thw=image_grid_thw,
+            attention_mask=_causal_mask(input_ids.shape[1]),
+        )
+
+        assert torch.equal(model.language_model.kwargs["position_ids"], without_mask)
+
+
+class _RecordingVisionLayer:
+    def __init__(self, index: int, calls: list):
+        self.index = index
+        self.layer_number = index + 1
+        self.calls = calls
+
+    def __call__(self, hidden_states, *, context, packed_seq_params, **_kwargs):
+        self.calls.append((self.index, packed_seq_params))
+        return hidden_states * 2 + self.index, context
+
+
+class TestVisionUniformRecompute:
+    """Uniform recompute runs each vision layer once, whatever the language model's chunk size."""
+
+    @pytest.mark.parametrize(
+        ("depth", "recompute_num_layers"),
+        [(3, 2), (28, 6), (4, 2)],
+        ids=["3_layers_by_2", "28_layers_by_6", "divisible"],
+    )
+    def test_every_layer_runs_once_in_order(self, monkeypatch, depth, recompute_num_layers):
+        # Run each chunk directly: the chunk boundaries are under test, not checkpointing.
+        monkeypatch.setattr(
+            f"{_MODELLING}.transformer_block.tensor_parallel",
+            SimpleNamespace(checkpoint=lambda function, _distribute, *args: function(*args)),
+        )
+        calls = []
+        layers = [_RecordingVisionLayer(index, calls) for index in range(depth)]
+        block = SimpleNamespace(
+            config=SimpleNamespace(
+                recompute_method="uniform",
+                recompute_num_layers=recompute_num_layers,
+                fullatt_block_indexes=[depth - 1],
+                fp8=False,
+                distribute_saved_activations=False,
+            ),
+            num_layers_per_pipeline_rank=depth,
+            _get_layer=lambda index: layers[index],
+        )
+        windowed, full = object(), object()  # Packed-sequence parameters per attention type.
+
+        output = Exaone45VisionTransformerBlock._checkpointed_forward(
+            block,
+            hidden_states=torch.ones(1),
+            attention_mask=None,
+            context=None,
+            context_mask=None,
+            rotary_pos_emb=None,
+            attention_bias=None,
+            packed_seq_params=windowed,
+            packed_seq_params_full=full,
+            use_inner_fp8_context=False,
+        )
+
+        # The result of running the layers one after another without recompute.
+        expected = torch.ones(1)
+        for layer in layers:
+            expected = expected * 2 + layer.index
+        assert torch.equal(output, expected)
+        assert [index for index, _ in calls] == list(range(depth))
+        # Only the last layer is a full-attention block.
+        assert [params is full for _, params in calls] == [
+            index == depth - 1 for index in range(depth)
+        ]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")

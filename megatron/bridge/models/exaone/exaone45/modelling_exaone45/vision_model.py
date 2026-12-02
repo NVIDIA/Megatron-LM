@@ -108,7 +108,10 @@ class Exaone45VisionModel(VisionModule):
         self.merger = None
         if self.post_process:
             self.merger = Exaone45VisionPatchMerger(
-                transformer_config, patch_merger_spec, use_postshuffle_norm=False
+                transformer_config,
+                patch_merger_spec,
+                use_postshuffle_norm=False,
+                tp_group=self.tp_group,
             )
 
         self.input_tensor = None

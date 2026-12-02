@@ -162,9 +162,12 @@ class Exaone45VisionTransformerBlock(TransformerBlock):
             layer_idx = 0
 
             while layer_idx < self.num_layers_per_pipeline_rank:
-                hidden_states, context = checkpoint_handler(
-                    custom(layer_idx, layer_idx + self.config.recompute_num_layers)
+                # The vision config copies the language model's chunk size, which need not divide
+                # this tower's depth, so the last chunk stops at the last layer.
+                chunk_end = min(
+                    layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank
                 )
+                hidden_states, context = checkpoint_handler(custom(layer_idx, chunk_end))
 
                 layer_idx += self.config.recompute_num_layers
 

@@ -139,20 +139,18 @@ class Exaone45Bridge(MegatronModelBridge):
         window_attn_skip_freq, no_rope_freq = [], []
         layer_types = getattr(text_config, "layer_types", None) or []
         sliding_window = getattr(text_config, "sliding_window", None)
-        has_sliding_attention = False
         for layer_idx in range(text_config.num_hidden_layers):
             layer_type = (
                 layer_types[layer_idx] if layer_idx < len(layer_types) else "sliding_attention"
             )
             is_sliding = layer_type == "sliding_attention"
-            has_sliding_attention = has_sliding_attention or is_sliding
             # Transformers drops RoPE on the global layers only when a sliding window is configured.
             no_rope_freq.append(0 if is_sliding or sliding_window is None else 1)
             window_attn_skip_freq.append(1 if is_sliding else 0)
 
-        window_size = None
-        if has_sliding_attention and sliding_window is not None:
-            window_size = (sliding_window - 1, 0)
+        # window_attn_skip_freq applies the window to the sliding layers only. Keep it even when
+        # every layer is global: it is what turns their RoPE off, and export writes it back.
+        window_size = None if sliding_window is None else (sliding_window - 1, 0)
 
         rope_parameters = text_config.rope_parameters
         rope_scaling_factor = _exaone45_rope_scaling_factor(rope_parameters)
