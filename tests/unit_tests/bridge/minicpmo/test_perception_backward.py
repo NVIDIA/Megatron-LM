@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from megatron.bridge.models.minicpmo.modeling_minicpmo import MiniCPMOPerception
+from tests.unit_tests.test_utilities import Utils
 
 HIDDEN = 4
 MODULES = ("vpm", "resampler", "apm", "audio_projection_layer")
@@ -51,9 +52,9 @@ def _gradients(model):
     }
 
 
-def _image_batch():
+def _image_batch(device="cpu"):
     data = {
-        "pixel_values": [[torch.randn(2, HIDDEN)], []],
+        "pixel_values": [[torch.randn(2, HIDDEN, device=device)], []],
         "tgt_sizes": [torch.tensor([[1, 2]]), []],
         "image_bound": [torch.tensor([[1, 3]]), torch.empty(0, 2, dtype=torch.long)],
     }
@@ -115,3 +116,34 @@ def test_forwards_without_training_gradients_are_unchanged(mode):
     assert torch.equal(output, embeddings)
     # No zero contribution ties the output to the encoders' trainable parameters.
     assert not output.requires_grad
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="Wraps the perception in Megatron Core's DDP on GPU."
+)
+class TestOverlappedGradReduceWithAnAbsentModality:
+    """Unfrozen encoders keep each bucket's gradient reduction issued when their modality is absent."""
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    def test_image_then_text_only_steps_finish_gradient_reduction(self):
+        from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+        from megatron.core.transformer import TransformerConfig
+
+        config = TransformerConfig(num_attention_heads=1, num_layers=1, hidden_size=HIDDEN)
+        ddp_config = DistributedDataParallelConfig(
+            use_distributed_optimizer=False, overlap_grad_reduce=True
+        )
+        model = DistributedDataParallel(config, ddp_config, _perception().cuda())
+
+        # The first step records each parameter's gradient count; later steps must match it
+        # for the bucket to start its reduction, which finish_grad_sync then requires.
+        for data in (_image_batch("cuda"), {}, _image_batch("cuda"), {}):
+            embeddings = torch.randn(2, 6, HIDDEN, device="cuda", requires_grad=True)
+            model(data, embeddings).sum().backward()
+            model.finish_grad_sync()
+            model.zero_grad_buffer()
