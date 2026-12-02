@@ -56,12 +56,9 @@ try:
 except ImportError:
     HAVE_TRITON = False
 
-pytestmark = [
-    pytest.mark.skipif(
-        not (torch.cuda.is_available() and HAVE_TRITON), reason="needs a GPU and Triton"
-    ),
-    pytest.mark.single_rank,
-]
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and HAVE_TRITON), reason="needs a GPU and Triton"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -105,6 +102,7 @@ def _assert_pinned(*tuners):
 
 
 @pytest.mark.parametrize("mixer_type", ["mamba", "gdp"])
+@pytest.mark.single_rank
 def test_mixer_rmsnorm_gamma_replays(mixer_type):
     """Actual mixer constructors mark gamma without changing gated norm forward/backward."""
     if mamba_mixer_module.mamba_chunk_scan_combined is None:
@@ -139,6 +137,7 @@ def test_mixer_rmsnorm_gamma_replays(mixer_type):
 
 
 @pytest.mark.parametrize("clamp_value", [None, 2.0])
+@pytest.mark.single_rank
 def test_gdp_gating_replays(clamp_value):
     """GDP's beta and log-decay gating, with and without the optional decay clamp."""
     from tests.unit_tests.ssm.test_gated_delta_product import HAVE_GDP_DEPS
@@ -171,6 +170,7 @@ def test_gdp_gating_replays(clamp_value):
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 def test_mamba_chunk_scan_combined_varlen_replays():
     from megatron.core.ssm.ops.mamba2.ssd_combined import mamba_chunk_scan_combined_varlen
 
@@ -224,6 +224,7 @@ def test_mamba_chunk_scan_combined_varlen_replays():
 @pytest.mark.launch_on_gb200
 @pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "batch-invariant"])
 @pytest.mark.parametrize("packed", [False, True], ids=["batched", "packed"])
+@pytest.mark.single_rank
 def test_cudnn_mamba_split_conv1d_scan_combined_replays(monkeypatch, packed, batch_invariant):
     """The ``mamba_kernel_backend='cudnn'`` training op: conv, cuDNN scan and their backward.
 
@@ -284,6 +285,7 @@ def test_cudnn_mamba_split_conv1d_scan_combined_replays(monkeypatch, packed, bat
     )
 
 
+@pytest.mark.single_rank
 def test_batch_invariant_decode_step_replays():
     """One buffered batch-invariant decode step (chunk scan in target-rows mode, gated by the
     current token's z) replays bit-exact, including a slot that crosses a chunk boundary."""
@@ -339,6 +341,7 @@ def test_batch_invariant_decode_step_replays():
     )
 
 
+@pytest.mark.single_rank
 def test_selective_state_update_replays():
     from megatron.core.ssm.ops.mamba2.mamba_ssm import selective_state_update
 
@@ -376,6 +379,7 @@ def test_selective_state_update_replays():
 
 
 @pytest.mark.parametrize("act_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+@pytest.mark.single_rank
 def test_replayssm_spec_step_replays(act_dtype):
     """One ReplaySSM speculative step: the fused scatter + B.C precompute, the verify and flush
     launches, and the cursor commit, with verify, flush, and padding rows in one batch."""
@@ -512,6 +516,7 @@ def test_replayssm_spec_step_replays(act_dtype):
 # --- causal conv (Megatron Triton variants) ---------------------------------------------------
 
 
+@pytest.mark.single_rank
 def test_causal_conv1d_update_replays():
     from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
 
@@ -531,6 +536,7 @@ def test_causal_conv1d_update_replays():
     )
 
 
+@pytest.mark.single_rank
 def test_mixer_inference_param_caches_match_per_call_casts():
     """Inference reads the FP32 conv weight/bias and A from the mixer's caches.
 
@@ -583,6 +589,7 @@ def test_mixer_inference_param_caches_match_per_call_casts():
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 def test_causal_conv1d_update_spec_decode_replays():
     """Speculative decode: several tokens per request, with the rollback snapshots.
 
@@ -630,6 +637,7 @@ def test_causal_conv1d_update_spec_decode_replays():
 
 
 @pytest.mark.parametrize("cache_autotuning", [False, True], ids=["no_cache", "autotune_cache"])
+@pytest.mark.single_rank
 def test_causal_conv1d_varlen_replays(monkeypatch, cache_autotuning):
     from megatron.core.ssm.ops.common import causal_conv1d_varlen
 
@@ -675,7 +683,9 @@ def test_causal_conv1d_varlen_replays(monkeypatch, cache_autotuning):
 
 
 @pytest.mark.launch_on_gb200
-@pytest.mark.parametrize("cp_size", [1, 4], ids=["non-cp", "packed-cp4"])
+@pytest.mark.parametrize(
+    "cp_size", [pytest.param(1, marks=pytest.mark.single_rank), 4], ids=["non-cp", "packed-cp4"]
+)
 def test_cudnn_gdp_forward_backward_replays(cp_size):
     """Replay the real cuDNN dispatch with strided Q/K/V and all five input gradients."""
     if torch.cuda.get_device_capability()[0] != 10:
@@ -793,6 +803,7 @@ def _gdp_case(M=2):
     return fn, (q, k, v, g, beta, initial_state)
 
 
+@pytest.mark.single_rank
 def test_chunk_gated_delta_product_varlen_is_pinned(monkeypatch):
     """Runtime pinning covers the GDP autotuners, which training imports before determinism."""
     from megatron.core.ssm.ops.gdp import chunk_h, chunk_o
@@ -817,6 +828,7 @@ def test_chunk_gated_delta_product_varlen_is_pinned(monkeypatch):
     "model owners; not gated until root-caused.",
 )
 @pytest.mark.parametrize("M", [1, 2])  # M=1 is GDN's dynamic-inference prefill
+@pytest.mark.single_rank
 def test_chunk_gated_delta_product_varlen_replays(M):
     fn, args = _gdp_case(M)
     assert_replays_bit_exact(
@@ -825,6 +837,7 @@ def test_chunk_gated_delta_product_varlen_replays(M):
 
 
 @pytest.mark.parametrize("gate_in_kernel", [False, True])
+@pytest.mark.single_rank
 def test_fused_recurrent_gated_delta_rule_update_replays(gate_in_kernel):
     from megatron.core.ssm.ops.gdp.fused_recurrent import fused_recurrent_gated_delta_rule_update
 
@@ -871,6 +884,7 @@ def test_fused_recurrent_gated_delta_rule_update_replays(gate_in_kernel):
 
 @pytest.mark.parametrize("M", [2, 3])
 @pytest.mark.parametrize("compact_output", [False, True])
+@pytest.mark.single_rank
 def test_fused_recurrent_gated_delta_rule_update_spec_decode_replays(M, compact_output):
     """Speculative decode: ``S`` draft tokens of ``M`` Householder steps each.
 
@@ -923,6 +937,7 @@ def test_fused_recurrent_gated_delta_rule_update_spec_decode_replays(M, compact_
     )
 
 
+@pytest.mark.single_rank
 def test_fused_recurrent_gated_delta_rule_update_padding_replays():
     """Single-token decode whose ``-1`` padding rows hold NaN/Inf inputs.
 
@@ -973,6 +988,7 @@ def test_fused_recurrent_gated_delta_rule_update_padding_replays():
 
 @pytest.mark.parametrize("S", [1, 4])
 @pytest.mark.parametrize("M", [1, 2, 3])
+@pytest.mark.single_rank
 def test_gdp_decode_prepare_replays(S, M):
     """Replay all copy-index paths in plain and speculative decode."""
     from megatron.core.ssm.ops.gdp.prepare import gdp_decode_prepare
@@ -995,6 +1011,7 @@ def test_gdp_decode_prepare_replays(S, M):
 
 
 @pytest.mark.parametrize("T", [1, 4096])
+@pytest.mark.single_rank
 def test_gdp_prefill_prepare_replays(T):
     """``T`` is the packed token count of a prefill step."""
     from megatron.core.ssm.ops.gdp.prepare import gdp_prefill_prepare
@@ -1016,6 +1033,7 @@ def test_gdp_prefill_prepare_replays(T):
     )
 
 
+@pytest.mark.single_rank
 def test_gdp_l2norm_and_cumsum_replay():
     from megatron.core.ssm.ops.gdp.common import l2norm_fwd
     from megatron.core.ssm.ops.gdp.cumsum import chunk_local_cumsum
@@ -1039,6 +1057,7 @@ def test_gdp_l2norm_and_cumsum_replay():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("head_dim", [32, 128])
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.single_rank
 def test_gdn_torch_l2norm_matches_fla_and_replays(dtype, head_dim, compiled):
     """Preserve FLA's output/gradient contract while removing autotune-dependent rounding."""
     from fla.modules.l2norm import l2norm
@@ -1075,6 +1094,7 @@ def test_gdn_torch_l2norm_matches_fla_and_replays(dtype, head_dim, compiled):
 @pytest.mark.parametrize("sequence_length", [64, 65])
 @pytest.mark.parametrize("with_initial_state", [False, True])
 @pytest.mark.parametrize("output_final_state", [False, True])
+@pytest.mark.single_rank
 def test_torch_chunk_gated_delta_rule_cuda_graph(
     dtype, sequence_length, with_initial_state, output_final_state
 ):
@@ -1134,6 +1154,7 @@ def test_torch_chunk_gated_delta_rule_cuda_graph(
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
+@pytest.mark.single_rank
 def test_torch_chunk_gated_delta_rule_replays_fwd_bwd():
     """The path ``--deterministic-mode`` selects for GDN (FLA is not deterministic)."""
     from megatron.core.ssm.gated_delta_net.gdn import torch_chunk_gated_delta_rule
@@ -1164,6 +1185,7 @@ def test_torch_chunk_gated_delta_rule_replays_fwd_bwd():
     assert_replays_bit_exact(fn, (q, k, v, g, beta), replays=3, what="torch_chunk_gated_delta_rule")
 
 
+@pytest.mark.single_rank
 def test_kda_gate_jit_path_replays_fwd_bwd():
     """KDA's jit-fused gate reshaping and beta activation replay bit-exactly."""
     from types import SimpleNamespace
@@ -1191,6 +1213,7 @@ def test_kda_gate_jit_path_replays_fwd_bwd():
     assert_replays_bit_exact(fn, (raw_g, beta), replays=3, what="KDA gate JIT path")
 
 
+@pytest.mark.single_rank
 def test_kda_fp8_opt_out_scope_is_replay_safe():
     """KDA-only FP8 initialization selection remains stable across the dispatch path."""
     from megatron.core.ssm.gated_delta_net.common import _kda_fp8_disabled
@@ -1207,6 +1230,7 @@ def test_kda_fp8_opt_out_scope_is_replay_safe():
 @pytest.mark.xfail(
     strict=False, reason="FLA chunk_gated_delta_rule is documented non-deterministic; recorded"
 )
+@pytest.mark.single_rank
 def test_fla_chunk_gated_delta_rule_replays_fwd_bwd():
     fla_ops = pytest.importorskip("fla.ops.gated_delta_rule")
     seeded()
@@ -1231,6 +1255,7 @@ def test_fla_chunk_gated_delta_rule_replays_fwd_bwd():
 
 @pytest.mark.skipif(mamba_mixer_module.mamba_chunk_scan_combined is None, reason="needs mamba_ssm")
 @pytest.mark.parametrize("batch_invariant", [True, False], ids=["batch-invariant", "default"])
+@pytest.mark.single_rank
 def test_unfused_mixer_applies_the_gate_exactly_once(monkeypatch, batch_invariant):
     """Batch-invariant mode gates inside the scan (as ssm_prefill does), else in the norm.
 
@@ -1273,6 +1298,7 @@ def test_unfused_mixer_applies_the_gate_exactly_once(monkeypatch, batch_invarian
 
 
 @requires_deterministic_conv1d
+@pytest.mark.single_rank
 def test_batch_invariant_unfused_mixer_replays_bit_exactly(monkeypatch):
     """Forward and backward through the batch-invariant unfused training path replay bitwise."""
     monkeypatch.setenv("MAMBA_DETERMINISTIC", "1")
