@@ -21,6 +21,7 @@ from megatron.core.distributed.torch_fully_sharded_data_parallel_config import (
 )
 from megatron.core.msc_utils import maybe_msc
 from megatron.core.num_microbatches_calculator import (
+    StepBatchsizeNumMicroBatchesCalculator,
     get_current_global_batch_size,
     update_num_microbatches,
 )
@@ -58,6 +59,7 @@ from megatron.training.config.utils import (
 )
 from megatron.training.config.yaml_utils import safe_yaml_representers
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
+from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import (
     BertModelConfig,
     LLaVAModelConfig,
@@ -442,6 +444,37 @@ class PretrainConfigContainer(ConfigContainerBase):
                     self.scheduler.lr_wsd_decay_iters = horizon
             elif self.scheduler.lr_decay_iters is None:
                 self.scheduler.lr_decay_iters = self.train.train_iters
+            if self.train.step_batch_size_schedule is not None:
+                # Each step advances the scheduler by the scheduled global batch size, so convert
+                # iteration counts into the samples the schedule consumes over those iterations.
+                # finalize() runs before the global calculator exists, so walk a private one.
+                calculator = _build_step_batch_size_calculator(self)
+                self.scheduler.lr_decay_steps = _get_samples_for_iterations(
+                    calculator, self.scheduler.lr_decay_iters
+                )
+                self.scheduler.wd_incr_steps = _get_samples_for_iterations(
+                    calculator, self.train.train_iters if horizon is None else horizon
+                )
+                self.scheduler.wsd_decay_steps = None
+                if self.scheduler.lr_wsd_decay_iters is not None:
+                    # The WSD anneal covers the last lr_wsd_decay_iters iterations of the decay.
+                    anneal_start_samples = _get_samples_for_iterations(
+                        calculator,
+                        self.scheduler.lr_decay_iters - self.scheduler.lr_wsd_decay_iters,
+                    )
+                    self.scheduler.wsd_decay_steps = (
+                        self.scheduler.lr_decay_steps - anneal_start_samples
+                    )
+                if self.scheduler.lr_warmup_fraction is not None:
+                    lr_warmup_iters = (
+                        self.scheduler.lr_warmup_fraction * self.scheduler.lr_decay_iters
+                    )
+                else:
+                    lr_warmup_iters = self.scheduler.lr_warmup_iters
+                self.scheduler.lr_warmup_steps = _get_samples_for_iterations(
+                    calculator, lr_warmup_iters
+                )
+                return
             self.scheduler.lr_decay_steps = self.scheduler.lr_decay_iters * self.train.global_batch_size
             self.scheduler.wd_incr_steps = (
                 self.train.train_iters if horizon is None else horizon
@@ -563,9 +596,16 @@ class PretrainConfigContainer(ConfigContainerBase):
         if (
             self.train.rampup_batch_size is not None
             or self.train.step_batch_size_schedule is not None
+            or self.train.decrease_batch_size_if_needed
         ):
-            raise ValueError("Offline distillation requires a fixed global batch size.")
+            raise ValueError(
+                "Offline distillation requires a fixed global batch size (no rampup_batch_size, "
+                "step_batch_size_schedule or decrease_batch_size_if_needed)."
+            )
         if offline_kd_cfg.teacher_save is not None:
+            # Logits are flushed with each checkpoint save, and resuming reads progress from save.
+            if self.checkpoint.save is None:
+                raise ValueError("teacher_save requires checkpoint.save.")
             if not self.checkpoint.async_save or not self.checkpoint.use_persistent_ckpt_worker:
                 raise ValueError(
                     "teacher_save requires checkpoint.async_save and use_persistent_ckpt_worker."
@@ -1019,6 +1059,18 @@ class PretrainConfigContainer(ConfigContainerBase):
                 )
             for name in enabled:
                 setattr(self.optimizer, name, False)
+        offline_kd_cfg = self.offline_distillation
+        if (
+            offline_kd_cfg is not None
+            and offline_kd_cfg.teacher_save is not None
+            and not self.train.freeze_all_layers
+        ):
+            logger.warning(
+                "offline_distillation.teacher_save without train.freeze_all_layers: the LM loss "
+                "is still computed and gradients update the model while logits are saved. This "
+                "is intended only when saving logits during active training; for a frozen "
+                "teacher, set train.freeze_all_layers (--freeze-all-layers)."
+            )
         self.ddp.overlap_param_gather = self.optimizer.overlap_param_gather
         self.ddp.reuse_grad_buf_for_mxfp8_param_ag = (
             self.optimizer.reuse_grad_buf_for_mxfp8_param_ag
@@ -1091,7 +1143,6 @@ class PretrainConfigContainer(ConfigContainerBase):
                 iteration for iteration in skipped if iteration not in self.train.iterations_to_skip
             ]
         self.scheduler.finalize_scheduler_config(self.optimizer.weight_decay)
-        self._resolve_scheduler_step_fields()
         if dataset is not None:
             # Fields other sections own (CONTAINER_WRITTEN_FIELDS): the validation flags
             # from the validation config, the layout from the required model config.
@@ -1109,10 +1160,52 @@ class PretrainConfigContainer(ConfigContainerBase):
             dataset.dynamic_context_parallel = bool(
                 getattr(transformer, "dynamic_context_parallel", False)
             )
+        # After the dataset fields: a token-based batch size schedule reads the SFT pack width.
+        self._resolve_scheduler_step_fields()
         self.data.finalize()
         if self.rl.requires_grad_buffer_offload:
             self.ddp.grad_buffer_offload = True
         self.ddp.finalize()
+
+
+def _build_step_batch_size_calculator(
+    cfg: PretrainConfigContainer,
+) -> StepBatchsizeNumMicroBatchesCalculator:
+    """Build a private calculator for ``cfg.train.step_batch_size_schedule``.
+
+    ``finalize()`` runs before ``initialize_training_runtime_services`` creates the global
+    calculator. This one takes the same inputs.
+    """
+    train = cfg.train
+    return StepBatchsizeNumMicroBatchesCalculator(
+        micro_batch_size=train.micro_batch_size,
+        data_parallel_size=cfg.get_batch_parallel_size(),
+        decrease_batch_size_if_needed=train.decrease_batch_size_if_needed,
+        # Rank 0 logs the schedule. The global calculator does that at startup.
+        rank=-1,
+        schedule=train.step_batch_size_schedule,
+        seq_length=get_training_data_sequence_length(cfg),
+    )
+
+
+def _get_samples_for_iterations(
+    calculator: StepBatchsizeNumMicroBatchesCalculator, num_iterations: float
+) -> float:
+    """Return the samples consumed by the first ``num_iterations`` training iterations.
+
+    Walks ``calculator`` the way the training loop advances the global one. The fractional
+    part of ``num_iterations`` uses the next iteration's batch and a negative count uses the
+    first batch, so a one-entry schedule gives ``num_iterations * global_batch_size``.
+    """
+    full_iterations = max(int(num_iterations), 0)
+    consumed_samples = 0
+    for _ in range(full_iterations):
+        calculator.update(consumed_samples, consistency_check=False)
+        consumed_samples += calculator.get_current_global_batch_size()
+    calculator.update(consumed_samples, consistency_check=False)
+    next_batch_size = calculator.get_current_global_batch_size()
+    consumed_samples += (num_iterations - full_iterations) * next_batch_size
+    return consumed_samples
 
 
 def update_train_iters(train: TrainingConfig) -> None:
