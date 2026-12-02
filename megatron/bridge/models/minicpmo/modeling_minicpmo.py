@@ -219,19 +219,38 @@ class MiniCPMOModel(MegatronModule):
         output_processor: Any = None,
         output_processor_context: Any = None,
     ) -> Any:
-        """Compose dense per-sample inputs and preserve the decoder's output API."""
+        """Compose dense per-sample inputs and preserve the decoder's output API.
+
+        The decoder applies causal attention only, so ``attention_mask`` must be
+        None or the boolean ``[batch, 1, sequence, sequence]`` causal mask (True
+        above the diagonal). Its causal kernels would drop any other restriction,
+        such as padding or document boundaries, so such masks raise instead.
+        """
         if packed_seq_params is not None or inference_params is not None:
             raise NotImplementedError("MiniCPM-o currently exposes dense training forwards only.")
-        if attention_mask is not None and (
-            attention_mask.ndim != 4 or attention_mask.dtype != torch.bool
-        ):
-            raise ValueError(
-                "Use a Megatron boolean [batch, 1, query, key] attention mask, not an HF padding mask."
-            )
         if input_ids.ndim != 2 or position_ids.shape != input_ids.shape:
             raise ValueError(
                 "MiniCPM-o requires dense [batch, sequence] IDs and matching positions."
             )
+        if attention_mask is not None:
+            batch, sequence = input_ids.shape
+            if (
+                attention_mask.ndim != 4
+                or attention_mask.dtype != torch.bool
+                or attention_mask.shape[0] not in (1, batch)
+                or tuple(attention_mask.shape[1:]) != (1, sequence, sequence)
+            ):
+                raise ValueError(
+                    "Use a Megatron boolean [batch, 1, query, key] attention mask, not an HF padding mask."
+                )
+            causal = torch.ones(
+                (sequence, sequence), dtype=torch.bool, device=attention_mask.device
+            ).triu(1)
+            if not torch.equal(attention_mask, causal.expand_as(attention_mask)):
+                raise ValueError(
+                    "MiniCPM-o's decoder applies causal attention only, so attention_mask must be None "
+                    "or the causal mask; pad on the right instead of masking padding."
+                )
         embeddings = self.language_model.embedding.word_embeddings(input_ids)
         embeddings = self.perception(media or {}, embeddings)
         embeddings = self.language_model.embedding.embedding_dropout(embeddings)
