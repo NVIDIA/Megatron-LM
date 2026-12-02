@@ -397,6 +397,41 @@ class TestDdpWrap:
         mock_ddp.assert_not_called()
         mock_torch_fsdp.assert_not_called()
 
+    @patch("megatron.training.models.dist_utils.FullyShardedDataParallel")
+    @patch("megatron.training.models.dist_utils.get_model_config")
+    @patch("torch.cuda.stream", new_callable=MagicMock)
+    @patch("torch.cuda.current_stream")
+    @patch("torch.cuda.Stream")
+    def test_megatron_fsdp_v2_chunks_share_a_caller_finalized_context(
+        self, mock_stream, mock_curr, mock_ctx, mock_cfg, mock_fsdp
+    ):
+        """MFSDP v2 chunks share one context that leaves the final gradient wait to
+        finalize_model_grads(), so reductions after autograd (delayed wgrad, EP overlap) work."""
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+            GradientFinalizationMode,
+        )
+        from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.fully_shard import (
+            current_fully_shard_context,
+        )
+
+        mock_ctx.return_value.__enter__ = Mock(return_value=None)
+        mock_ctx.return_value.__exit__ = Mock(return_value=False)
+        self.ddp_config.megatron_fsdp_version = 2
+        contexts = []
+
+        def record_active_context(*args, **kwargs):
+            # The real adapter joins the active context; record what it would join.
+            contexts.append(current_fully_shard_context())
+            return Mock()
+
+        mock_fsdp.side_effect = record_active_context
+        _ddp_wrap(
+            self.model, False, self.ddp_config, False, use_megatron_fsdp=True, pg_collection=self.pg
+        )
+
+        assert len(contexts) == 2 and contexts[0] is contexts[1]
+        assert contexts[0].gradient_finalization_mode is GradientFinalizationMode.REDUCE_OUTER
+
     @patch("megatron.training.models.dist_utils.TorchFullyShardedDataParallel")
     @patch("megatron.training.models.dist_utils.FullyShardedDataParallel")
     @patch("megatron.training.models.dist_utils.DistributedDataParallel")
