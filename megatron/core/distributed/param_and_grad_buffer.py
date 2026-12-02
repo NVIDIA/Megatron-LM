@@ -1834,7 +1834,8 @@ class _ParamAndGradBuffer:
         if move_params and self.param_data is not None and self.param_data.storage().size() > 0:
             self.param_data_size = self.param_data.storage().size()
             if self.param_data_cpu is not None:
-                self.param_data_cpu.copy_(self.param_data, non_blocking=True)
+                # Wait for the copy before releasing its source storage below.
+                self.param_data_cpu.copy_(self.param_data, non_blocking=False)
             else:
                 self.param_data_cpu = self.param_data.cpu().pin_memory()
             self.param_data.storage().resize_(0)
