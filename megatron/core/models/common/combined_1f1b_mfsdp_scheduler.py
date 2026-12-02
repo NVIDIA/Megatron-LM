@@ -47,6 +47,16 @@ def _module_post_forward_hook(module: FsdpModule, _args, _output) -> None:
 def post_fsdp_backward(module: FsdpModule) -> None:
     """Reshard the unit and submit gradient reductions after its last backward use."""
     module.reshard()
+    # Delayed layer wgrads can stage another batch before the root packs its input.
+    if (
+        module.context.grad_staging_on_compute_stream
+        and module.is_root()
+        and any(
+            group.requires_grad and group.requires_inner_reduction
+            for group in module.parameter_groups
+        )
+    ):
+        module.context._release_grad_buffers()
     module.post_accumulate_grad()
 
 
