@@ -66,7 +66,7 @@ jobs:
           MESSAGE: >-
             Returned to draft. Request Autobot approval on the latest commit with
             `/review-approve <sha>` or `/review-approve <sha> reset=true`, or apply
-            `skip-bot-approval`, then mark the PR ready again.
+            the `skip-bot-approval` label, then mark the PR ready again.
         run: |
           gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$MESSAGE"
 

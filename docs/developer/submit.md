@@ -52,7 +52,7 @@ Post each command on one line, as its own top-level PR comment:
    for a full review. Drafts aren't copied to `pull-request/<number>` automatically, so pass the
    head SHA and Autobot copies it first.
    Address the findings and request another review. Once Autobot approves the current commit,
-   click **Ready for review**. To use the exemption, apply `skip-bot-approval` before clicking.
+   click **Ready for review**. To use the exemption, apply the `skip-bot-approval` label before clicking.
    Without approval or the label, automation will return a member's PR to draft.
 3. On a successful transition, the review groups for your changed files will review the PR.
 
