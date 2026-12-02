@@ -60,6 +60,7 @@ Both `GTP_remat` collectives are prefetched one step ahead, so they overlap the 
         - [Recompute-forward prefetch chain  *(GTP\_remat + activation recompute)*](#recompute-forward-prefetch-chain--gtp_remat--activation-recompute)
     - [3.2 DDP buckets with (E)GTP\_remat](#32-ddp-buckets-with-egtp_remat)
       - [Ordering invariants](#ordering-invariants)
+      - [NaN/Inf checks before GTP reduce-scatter](#naninf-checks-before-gtp-reduce-scatter)
       - [Why this design works](#why-this-design-works)
       - [Bucketing and gradient scaling](#bucketing-and-gradient-scaling)
     - [3.3 Distributed checkpointing (DCP)](#33-distributed-checkpointing-dcp)
@@ -260,6 +261,7 @@ The table below covers every GTP-related CLI flag and Python knob. "Required" me
 | `weight_prefetch` | `True` | Disable only to debug the synchronous cold-start path. |
 | `async_reduction` | `True` | Async wgrad reduce-scatter; disable for easier debugging. |
 | `calculate_per_token_loss` | `False` | Must mirror `config.calculate_per_token_loss` (SUM vs MEAN RS). |
+| `check_for_nan_in_wgrad` | `False` | Records non-finite local wgrad norms before GTP reduce-scatter; controlled by the training loss/gradient check setting (see [§3.2](#naninf-checks-before-gtp-reduce-scatter)). |
 | `graph_wgrad_ring_size` | `2` | Persistent wgrad ring slots per scheduling domain (§3.6). Increase if capture rejects same-key writers. |
 | `eager_wgrad_ring_size` | `2` | Persistent eager wgrad slots per scheduling/shape domain. Increase to delay buffer reuse at the cost of memory; set before the first backward. |
 
@@ -612,12 +614,13 @@ Under **full-iteration CUDA graphs** the recompute-forward is captured; `wait_as
 
 GTP_remat weights use the existing DDP buffers and optimizer paths. DDP reduces over
 weight replicas, while GTP_remat completes reductions across weight shards. This also
-applies when those ranks process sequence partitions. The integration has four parts:
+applies when those ranks process sequence partitions. The integration has five parts:
 
 1. **finalize all-reduce** (`_allreduce_replicated_grads_over_gtp_remat_group`) — completes the gtp_remat axis for *replicated* (non-GTP_remat) params (SUM under `calculate_per_token_loss`, AVG otherwise; see §3.2 table); a no-op when GTP_remat is inactive.
 2. **`is_gtp_weight_remat` / `allreduce` tags** propagated onto the optimizer's master shards — consumed only by the grad-norm dedup filter.
 3. **grad-ready hook routing** (`DistributedDataParallel.__init__`) — for a GTP_remat param, DDP registers its backward post-hook via GTP_remat's `register_grad_accum_hook` instead of autograd's `AccumulateGrad`. GTP_remat fires it from `_handle_megatron_grad_accum` **after** the per-param `{wgrad RS → main_grad add}`. This enforces the invariant below; a no-op (plain autograd path) when GTP_remat is inactive.
 4. **expert-buffer prescale correction** (`expert_gradient_scaling_factor`, `DistributedDataParallel.__init__`) — only applies when `calculate_per_token_loss=False` (the SUM/`÷total_global_tokens` path needs no such correction; see §3.2 table). On that path, expert params can't recover the DDP pre-scale's `1/gtp_remat` shrinkage via the finalize AVG above (ranks within one gtp_remat group hold *different* experts, so averaging their grads would be wrong); they instead recover only `expert_gtp_remat`'s worth via the analogous EGTP-remat finalize, so the prescale folds in an `egtp_remat/gtp_remat` correction to make up the rest. `1.0` — a no-op — when `gtp_remat == egtp_remat` or GTP_remat is inactive.
+5. **NaN/Inf checks** (`_ParamAndGradBucketGroup.check_grads`) — validates the ready bucket group's pre-GTP-reduce-scatter flags; see [below](#naninf-checks-before-gtp-reduce-scatter).
 
 #### Ordering invariants
 
@@ -642,6 +645,20 @@ The request goes through a **backend-agnostic** hook:
 - **Cost**: publishing early can *start* an undispatched gather and chain-dispatch the next bucket, draining it about one block earlier than the pre-hook would — so that bucket loses some gather/compute overlap. Negligible when the gather was already dispatched early, as `--align-param-gather` and `--overlap-param-gather-with-optimizer-step` do.
 - **Not covered — CUDA-graph capture**: no collective may be issued during capture, so the callback no-ops and the captured gather carries no dependency on DDP's. A consumer that captures its reads must publish before launching.
 
+#### NaN/Inf checks before GTP reduce-scatter
+
+- **What:** Detects non-finite local weight-gradient norms before GTP reduce-scatter and
+  reports the originating rank and weight names through the rerun state machine.
+- **When and why:** Use when diagnosing NaN/Inf gradients in GTP training. Checking before
+  the collective helps locate the source before non-finite values spread to other ranks.
+- **Enable:** Megatron training enables this by default with its loss/gradient checks;
+  omit `--no-check-for-nan-in-loss-and-grad`. For direct API use, pass
+  `check_for_nan_in_wgrad=True` to `configure_gtp_remat_from_recipe(...)` before model
+  construction (the API default is `False`).
+
+Under `--cuda-graph-impl=full_iteration` the tracker is not attached: the step's gradient
+checks are captured with it, and a check is a no-op during capture.
+
 #### Why this design works
 
 Everything else — bucketing, the reduce-scatter/all-reduce schedule and its overlap, master-state sharding, grad clipping, the checkpoint format — is unchanged and unaware of GTP_remat.
@@ -649,7 +666,7 @@ Everything else — bucketing, the reduce-scatter/all-reduce schedule and its ov
 - **Free reuse of a mature stack.** GTP_remat inherits DDP's bucketing + comm/compute overlap, the distributed optimizer's fp32-master + Adam-moment sharding, grad-norm/clip, and the existing checkpoint format — no parallel re-implementation to write or maintain (contrast FSDP, which replaces all of these).
 - **Orthogonal composability.** Because GTP_remat is a rank-grid sub-axis cut along `out_features` (dim 0, whichever axis TP used), it composes with TP/EP/CP/PP and the DistOpt the same way TP does — no special nesting logic.
 - **Zero-cost when off.** With GTP_remat disabled the gtp_remat axis is size-1 and the hooks become no-ops, so non-GTP_remat runs hit byte-identical behavior — GTP_remat can be toggled without forking the DDP/optimizer code paths.
-- **Small, auditable surface.** These four hooks are the whole integration contract, which is what makes the correctness argument below tractable.
+- **Small, auditable surface.** These five integration points define the contract, which is what makes the correctness argument below tractable.
 
 #### Bucketing and gradient scaling
 

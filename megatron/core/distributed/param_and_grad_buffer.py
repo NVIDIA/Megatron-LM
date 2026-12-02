@@ -263,6 +263,10 @@ class _ParamAndGradBucketGroup:
             for param in bucket.params_list:
                 self.param_to_bucket[param] = bucket
                 self.params.add(param)
+        # GTP's pre-reduce-scatter NaN/Inf trackers reachable from this group's params (normally
+        # one per model), paired with only this bucket group's slots. GTP attaches them after
+        # DDP is built, so they are resolved on the first check_grads call.
+        self._nonfinite_wgrad_trackers = None
 
         self.next_param_gather_bucket_group = None
         # Set in DistributedDataParallel.__init__ when reduce_scatter_with_fp32_accumulation is on:
@@ -406,6 +410,23 @@ class _ParamAndGradBucketGroup:
         all-reduce / reduce-scatter.
         """
         rerun_state_machine = get_rerun_state_machine()
+        if check_for_nan_or_inf:
+            # Report pre-GTP-reduce-scatter failures before DDP's norm check identifies peers.
+            # Only this bucket group's weights are ready; other slots may still be written.
+            if self._nonfinite_wgrad_trackers is None:
+                tracker_slots = {}
+                for param in self.params:
+                    tracker = getattr(param, "_nonfinite_wgrad_tracker", None)
+                    if tracker is not None:
+                        tracker_slots.setdefault(tracker, set()).add(param._nonfinite_wgrad_slot)
+                self._nonfinite_wgrad_trackers = {
+                    tracker: torch.tensor(
+                        sorted(slots), dtype=torch.int64, device=tracker.flags.device
+                    )
+                    for tracker, slots in tracker_slots.items()
+                }
+            for tracker, slots in self._nonfinite_wgrad_trackers.items():
+                tracker.check(slots)
         for i in range(len(self.buckets)):
             grad_norm = self.buckets[i].grad_data.norm(p=2)
             # check for NaN, Inf and unexpectedly large grads
