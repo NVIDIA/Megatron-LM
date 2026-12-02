@@ -669,6 +669,7 @@ class FsdpParameterGroup:
                     destination.mul_(self.grad_scale)
         if self._main_grad_is_stale:
             self._install_sharded_grads(self.main_grad)
+            self._main_grad_is_stale = False
 
     def _check_for_cleared_grads(self) -> None:
         """Mark main_grad stale if the optimizer dropped the sharded .grad views."""
@@ -716,6 +717,7 @@ class FsdpParameterGroup:
 
         if self._main_grad_is_stale:
             self._install_sharded_grads(self.main_grad)
+            self._main_grad_is_stale = False
 
     def reduce_outer_gradients(self) -> None:
         """Finalize the deferred DP-outer reduction into the optimizer-layout view.
@@ -734,15 +736,16 @@ class FsdpParameterGroup:
             # Optimizer layout equals the accumulation layout (e.g. plain DP): no
             # DP-outer axis to reduce, so grads already rest finalized.
             self._install_sharded_grads(self.main_grad)
+            self._main_grad_is_stale = False
             return
         self.main_grad.redistribute(self.main_weight.placements, out=self.pre_optimizer_main_grad)
         self._install_sharded_grads(self.pre_optimizer_main_grad)
+        self._main_grad_is_stale = True
 
     def _install_sharded_grads(self, grad_buffer: DBuffer) -> None:
         """Bind each sharded parameter's ``.grad`` to the given reduced gradient buffer."""
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.sharded.grad = grad_buffer.get_dtensor(index)
-        self._main_grad_is_stale = grad_buffer is not self.main_grad
 
 
 def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGroup | None:
