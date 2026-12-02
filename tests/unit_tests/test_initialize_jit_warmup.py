@@ -14,6 +14,7 @@ historical shapes and order regardless of arguments. Only the RNG-free
 bias_swiglu/bias_gelu/bias_geglu kernel calls may be skipped.
 """
 
+from functools import partial
 from unittest import mock
 
 import pytest
@@ -147,6 +148,49 @@ def test_calls_bias_swiglu_when_fusion_enabled(
     assert mock_swiglu.call_count == 10  # zip([True,True],[False,True]) × range(5)
     mock_gelu.assert_not_called()
     mock_geglu.assert_not_called()
+    assert mock_dropout.call_count == 10  # unconditional for RNG parity
+    assert mock_torch_rand.call_count == 5  # all draws unconditional
+
+
+@mock.patch("megatron.training.initialize.bias_dropout_add_fused_train")
+@mock.patch("megatron.training.initialize.bias_geglu")
+@mock.patch("megatron.training.initialize.bias_swiglu")
+@mock.patch("megatron.training.initialize.torch.cuda.empty_cache")
+@mock.patch("megatron.training.initialize.torch.rand", side_effect=_fake_rand)
+@mock.patch("megatron.training.initialize.bias_gelu")
+@mock.patch("megatron.training.initialize.get_args")
+def test_calls_bias_gelu_for_tanh_gelu(
+    mock_get_args, mock_gelu, mock_torch_rand, _empty_cache, mock_swiglu, mock_geglu, mock_dropout
+):
+    """The MLP fuses tanh-approximate GELU with bias_gelu, so its warmup runs it too."""
+    config = _config(activation_func=partial(torch.nn.functional.gelu, approximate="tanh"))
+    _warmup_jit_function(config, sequence_length=8, micro_batch_size=1)
+    assert mock_gelu.call_count == 10  # zip([True,True],[False,True]) × range(5)
+    mock_swiglu.assert_not_called()
+    mock_geglu.assert_not_called()
+    assert mock_dropout.call_count == 10  # unconditional for RNG parity
+    assert mock_torch_rand.call_count == 5  # all draws unconditional
+
+
+@mock.patch("megatron.training.initialize.bias_dropout_add_fused_train")
+@mock.patch("megatron.training.initialize.bias_gelu")
+@mock.patch("megatron.training.initialize.bias_swiglu")
+@mock.patch("megatron.training.initialize.torch.cuda.empty_cache")
+@mock.patch("megatron.training.initialize.torch.rand", side_effect=_fake_rand)
+@mock.patch("megatron.training.initialize.bias_geglu")
+@mock.patch("megatron.training.initialize.get_args")
+def test_calls_bias_geglu_for_gated_tanh_gelu(
+    mock_get_args, mock_geglu, mock_torch_rand, _empty_cache, mock_swiglu, mock_gelu, mock_dropout
+):
+    """The gated MLP fuses tanh-approximate GELU with bias_geglu, so its warmup runs it too."""
+    config = _config(
+        activation_func=partial(torch.nn.functional.gelu, approximate="tanh"),
+        gated_linear_unit=True,
+    )
+    _warmup_jit_function(config, sequence_length=8, micro_batch_size=1)
+    assert mock_geglu.call_count == 10  # zip([True,True],[False,True]) × range(5)
+    mock_swiglu.assert_not_called()
+    mock_gelu.assert_not_called()
     assert mock_dropout.call_count == 10  # unconditional for RNG parity
     assert mock_torch_rand.call_count == 5  # all draws unconditional
 
