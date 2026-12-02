@@ -1027,9 +1027,20 @@ def test_fp32_router_matches_hf_gating_and_expert_selection(matmul_precision):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize(
+    "router_dtype", [torch.float32, torch.bfloat16], ids=["fp32_router", "bf16_router"]
+)
 @pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
-def test_router_gating_backward_accepts_expanded_grad_output(weight_dtype):
-    """A stride-0 gradient from sum().backward() must match the contiguous case."""
+def test_router_gating_backward_accepts_expanded_grad_output(weight_dtype, router_dtype):
+    """A stride-0 gradient from sum().backward() must match the contiguous case.
+
+    An FP32 router dtype runs Torch GEMMs. A BF16 one runs Transformer Engine's general_gemm,
+    which reads raw storage, so that path relies on the backward making the gradient contiguous.
+    """
+    from megatron.core.transformer.moe import moe_utils
+
+    if router_dtype is torch.bfloat16 and moe_utils.te_general_gemm is None:
+        pytest.skip("Transformer Engine's general_gemm is not available")
     x = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], device="cuda").bfloat16()
     w0 = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], device="cuda").to(weight_dtype)
     expected_w = torch.tensor([[5.0, 7.0, 9.0], [5.0, 7.0, 9.0]], device="cuda")
@@ -1037,7 +1048,7 @@ def test_router_gating_backward_accepts_expanded_grad_output(weight_dtype):
     for kind in ("contiguous", "expanded"):
         w = w0.clone().requires_grad_(True)
         xi = x.clone().requires_grad_(True)
-        out = beam_router_gating_linear(xi, w, None, torch.float32)
+        out = beam_router_gating_linear(xi, w, None, router_dtype)
         if kind == "contiguous":
             out.backward(torch.ones_like(out))
         else:
