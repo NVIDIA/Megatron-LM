@@ -27,7 +27,7 @@ from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl, weighted_b
 from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_config import TransformerConfig, is_tanh_gelu
 from megatron.core.transformer.utils import (
     cat_with_oom_fallback,
     ensure_metadata_has_dp_cp_group,
@@ -335,7 +335,7 @@ class MLP(MegatronModule):
                         "Only support fusion of swiglu and quick_gelu with per_token_scale in MLP."
                     )
             else:
-                if self.activation_func == F.gelu:
+                if self.activation_func == F.gelu or is_tanh_gelu(self.activation_func):
                     if self.config.gated_linear_unit:
                         intermediate_parallel = bias_geglu_impl(
                             intermediate_parallel, bias_parallel
