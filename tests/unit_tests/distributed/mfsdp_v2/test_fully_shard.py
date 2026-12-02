@@ -28,6 +28,9 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard_optimizer,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+    get_containing_parameter_group,
+)
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.phase import Phase
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement import (
     RowAtomic,
@@ -930,3 +933,69 @@ def test_fully_shard_tensor_atomic_losses_match_baseline(
         torch.stack(baseline_losses),
         msg="TensorAtomic sharded losses did not match baseline losses.",
     )
+
+
+class _ExternalWgradMatmul(torch.autograd.Function):
+    """``x @ weight.T`` whose weight gradient a custom backward writes, as MoK does."""
+
+    @staticmethod
+    def forward(ctx, x, weight):
+        ctx.save_for_backward(x, weight)
+        return x @ weight.t()
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, weight = ctx.saved_tensors
+        gradient = get_containing_parameter_group(weight).allocate_external_wgrad(weight)
+        # Accumulate, as MoK does into the buffer it is given.
+        gradient.add_(grad_output.float().t() @ x.float())
+        return grad_output @ weight, torch.zeros_like(weight)
+
+
+class _ExternalWgradLinear(nn.Linear):
+    def forward(self, x):
+        return _ExternalWgradMatmul.apply(x, self.weight)
+
+
+@pytest.mark.parametrize("direct", [True, False], ids=["into_reduce_scatter_input", "separate"])
+def test_external_weight_gradients_match_autograd(distributed_setup, direct):
+    """External weight gradients written into the reduce-scatter input reduce like autograd's."""
+    device = distributed_setup.device
+    world_size = distributed_setup.world_size
+    mesh = init_device_mesh(device.type, (world_size,))
+    placements = Placements(
+        dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)]
+    )
+    policy = MixedPrecisionPolicy(main_params_dtype=torch.float32, main_grads_dtype=torch.float32)
+    torch.manual_seed(2026)
+    reference = nn.Linear(16, 32, bias=False, device=device)
+    external = _ExternalWgradLinear(16, 32, bias=False, device=device)
+    with torch.no_grad():
+        external.weight.copy_(reference.weight)
+    for module in (reference, external):
+        with fully_shard_context(FsdpContext(device=device)):
+            fully_shard(module, mesh=mesh, placements=placements, mixed_precision_policy=policy)
+    group = external.parameter_groups[0]
+    if not direct:
+        group.partial_grad_source = None
+    into_input = []
+    allocate = group.allocate_external_wgrad
+
+    def record(parameter):
+        gradient = allocate(parameter)
+        into_input.append(group._direct_partial_grad is not None)
+        return gradient
+
+    group.allocate_external_wgrad = record
+    torch.manual_seed(7 + dist.get_rank())
+    for _ in range(2):
+        x = torch.randn(8, 16, device=device)
+        for module in (reference, external):
+            module.zero_grad(set_to_none=True)
+            module(x).square().sum().backward()
+        torch.testing.assert_close(
+            external.weight.grad.to_local(), reference.weight.grad.to_local()
+        )
+    assert into_input and all(flag == direct for flag in into_input)
+    assert not group._external_wgrads and not group._direct_wgrad_parameters
+

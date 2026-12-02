@@ -14,7 +14,7 @@
 
 """Parameter-group runtime state for the minimal Megatron-FSDP path."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from weakref import ReferenceType, ref
@@ -373,6 +373,14 @@ class FsdpParameterGroup:
         # Weight gradients written by a custom backward (MoK) instead of autograd; see
         # allocate_external_wgrad.
         self._external_wgrads: dict[nn.Parameter, torch.Tensor] = {}
+        # Set by the owning FsdpModule: returns this backward's reduce-scatter input and its
+        # readiness event. allocate_external_wgrad then hands out views of that input, which the
+        # reduction consumes without packing them.
+        self.partial_grad_source: Callable[[], tuple[DBuffer, torch.cuda.Event | None]] | None = (
+            None
+        )
+        self._direct_partial_grad: DBuffer | None = None
+        self._direct_wgrad_parameters: set[nn.Parameter] = set()
         grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
         self.grad_comm_dtype = mixed_precision_policy.grad_comm_dtype or grad_dtype
         if not self.requires_grad:
@@ -629,25 +637,39 @@ class FsdpParameterGroup:
         """Allocate the unreduced reduce-scatter input buffer."""
         assert self.main_grad is not None
 
-        grads: list[torch.Tensor] = []
-        for fsdp_parameter in self.fsdp_parameters:
-            if fsdp_parameter.unsharded.grad is None:
-                raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
-            grads.append(fsdp_parameter.unsharded.grad)
+        # External weight gradients may take this input before backward produces the other
+        # gradients, so their presence is checked when they are packed.
         with self._symmetric_memory_context():
             return DBuffer(
                 mesh=self.mesh,
                 placements=[Partial("avg")] * self.mesh.ndim,
                 layout=self.main_weight.layout,
                 dtype=self.grad_comm_dtype,
-                device=grads[0].device,
+                device=self.main_weight.local_buffer.device,
             )
+
+    def take_direct_partial_grad(self) -> DBuffer | None:
+        """The reduce-scatter input that external weight gradients were written into, if any."""
+        partial_grad = self._direct_partial_grad
+        self._direct_partial_grad = None
+        return partial_grad
 
     def copy_gradients_to_partial_buffer(self, partial_grad: DBuffer) -> None:
         """Pack full local gradients on compute into the reduce-scatter input buffer."""
+        for fsdp_parameter in self.fsdp_parameters:
+            if fsdp_parameter.unsharded.grad is None:
+                raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
+        direct = self._direct_wgrad_parameters
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            partial_grad.get_tensor_view(index).copy_(self._take_unsharded_gradient(fsdp_parameter))
+            if fsdp_parameter.unsharded in direct:
+                # A custom backward already wrote this gradient into the input in place.
+                direct.discard(fsdp_parameter.unsharded)
+            else:
+                partial_grad.get_tensor_view(index).copy_(
+                    self._take_unsharded_gradient(fsdp_parameter)
+                )
             fsdp_parameter.unsharded.grad = None
+        assert not direct, "External weight gradients were written into another input."
 
     def allocate_external_wgrad(self, parameter: nn.Parameter) -> torch.Tensor:
         """Allocate the FP32 gradient a custom backward writes for one unsharded parameter.
@@ -658,8 +680,28 @@ class FsdpParameterGroup:
         """
         if self.main_grad is None or self.main_grad.dtype != torch.float32:
             raise ValueError("External weight gradients require FP32 main gradients.")
-        if parameter in self._external_wgrads:
+        if parameter in self._external_wgrads or parameter in self._direct_wgrad_parameters:
             raise RuntimeError("An external weight gradient for this parameter is still pending.")
+        index = next(
+            (i for i, p in enumerate(self.fsdp_parameters) if p.unsharded is parameter), None
+        )
+        if (
+            index is not None
+            and self.partial_grad_source is not None
+            and self.requires_inner_reduction
+            and self.grad_comm_dtype == torch.float32
+        ):
+            # Write the gradient straight into this backward's FP32 reduce-scatter input rather
+            # than into a separate buffer that the reduction would then copy into it.
+            if self._direct_partial_grad is None:
+                partial_grad, ready = self.partial_grad_source()
+                if ready is not None:
+                    torch.cuda.current_stream().wait_event(ready)
+                self._direct_partial_grad = partial_grad
+            gradient = self._direct_partial_grad.get_tensor_view(index).view(parameter.shape)
+            gradient.zero_()
+            self._direct_wgrad_parameters.add(parameter)
+            return gradient
         gradient = torch.zeros(parameter.shape, device=parameter.device, dtype=torch.float32)
         self._external_wgrads[parameter] = gradient
         return gradient

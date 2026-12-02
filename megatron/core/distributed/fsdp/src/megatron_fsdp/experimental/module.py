@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from typing import cast
 from weakref import ref
 
@@ -31,6 +32,7 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
+from .dbuffer import DBuffer
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
@@ -44,6 +46,11 @@ from .placement import BlockAtomic, RowAtomic, ShardLayout
 from .runtime_policy import PrefetchOrder
 from .schedule_policy import SchedulePolicy
 
+
+
+def _acquire_partial_grad_by_ref(module_ref, group_ref):
+    """Call FsdpModule._acquire_partial_grad through weak references."""
+    return module_ref()._acquire_partial_grad(group_ref())
 
 class FsdpModule:
     """Mixin attached to modules managed by the minimal FSDP path."""
@@ -108,6 +115,9 @@ class FsdpModule:
                 )
             )
         self._parameter_groups = tuple(parameter_groups)
+        for group in self._parameter_groups:
+            # Weak references: the group must not keep its module (or itself) alive.
+            group.partial_grad_source = partial(_acquire_partial_grad_by_ref, ref(self), ref(group))
         self._trainable_parameter_countdown = Countdown(
             schedule_policy.grad_accumulation_count
             if schedule_policy.grad_accumulation_count is not None
@@ -514,13 +524,26 @@ class FsdpModule:
         """
         current_stream = self.context.current_stream()
         inner_reduction_stream = self.context.inner_reduction_stream
-        with torch.cuda.stream(inner_reduction_stream):
-            partial_grad = group.allocate_partial_grad_buffer()
-        current_stream.wait_stream(inner_reduction_stream)
+        # External weight gradients (MoK) may already have been written into this input.
+        partial_grad = group.take_direct_partial_grad()
+        if partial_grad is None:
+            partial_grad, ready = self._acquire_partial_grad(group)
+            current_stream.wait_event(ready)
         group.copy_gradients_to_partial_buffer(partial_grad)
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients(partial_grad)
+
+    def _acquire_partial_grad(self, group: FsdpParameterGroup) -> tuple[DBuffer, torch.cuda.Event]:
+        """Allocate this backward's reduce-scatter input for ``group`` on the reduction stream.
+
+        Returns the input and the event the compute stream must wait on before writing it.
+        """
+        inner_reduction_stream = self.context.inner_reduction_stream
+        with torch.cuda.stream(inner_reduction_stream):
+            partial_grad = group.allocate_partial_grad_buffer()
+            ready = inner_reduction_stream.record_event()
+        return partial_grad, ready
 
     @property
     def parameter_groups(self) -> tuple[FsdpParameterGroup, ...]:
