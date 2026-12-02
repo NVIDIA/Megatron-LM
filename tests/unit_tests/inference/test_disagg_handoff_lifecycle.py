@@ -2164,7 +2164,8 @@ def test_control_signals_of_one_batch_are_taken_without_another_message():
     """An idle engine waits on its condition until a message arrives. Control signals that
     arrive together are then taken one per iteration with nothing else arriving: the loop
     waits only after an iteration that found nothing to do, and a PAUSE that changes nothing
-    does not hold up the signal behind it."""
+    does not hold up the signal behind it. The garbage the engine deferred is collected at each
+    pause, and nowhere else."""
     signals = (
         Headers.PAUSE,
         Headers.PAUSE,
@@ -2216,5 +2217,6 @@ def test_control_signals_of_one_batch_are_taken_without_another_message():
     asyncio.run(run())
     assert engine.state == EngineState.STOPPING and not engine._pending_signals
     assert (engine.suspend.call_count, engine.resume.call_count) == (1, 1)
+    assert engine._collect_gc_while_idle.call_count == 2
     # The engine waited once, before the signals, and not again between them.
     assert not arrivals and not batches

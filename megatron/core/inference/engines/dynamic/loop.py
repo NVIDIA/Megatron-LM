@@ -564,7 +564,7 @@ class EngineLoopMixin:
         """
         last_step_data = await self.async_forward()
         ret = await self.async_bookkeep(*last_step_data)
-        # The coordinator loop collects once every EP rank is idle instead.
+        # The coordinator loop collects at the pause instead.
         if (
             self.gc_mode == "defer_full"
             and not self.use_coordinator
@@ -788,6 +788,7 @@ class EngineLoopMixin:
                         if ep is not None:
                             await self._ep_finish_pause()
                         await self._world_barrier()
+                        self._collect_gc_while_idle()
                         self.state = EngineState.PAUSED
                         self._state_events[EngineState.PAUSED].set()
                     elif launch:
@@ -797,7 +798,6 @@ class EngineLoopMixin:
                             # Dummy forward to participate in the EP collective.
                             await self._launch_ep_dummy_forward()
                     else:
-                        self._collect_gc_while_idle()
                         idle = True
 
                 elif self.state in (EngineState.PAUSED, EngineState.SUSPENDED):
