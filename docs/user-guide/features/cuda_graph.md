@@ -300,8 +300,13 @@ above: its attention graph takes the fixed-capacity sequence offsets, while the 
 mHC operations and MLP receive the batch's packed metadata. GDN wrappers then run
 eagerly, as for any GDN layer with these batches.
 
-Activation offloading and expert-parallel communication overlap are rejected for
-these mHC graph modes. Packed THD input outside the attention graph split,
+Fine-grained activation offloading works with the attention graph split for the
+groups that start and commit inside the captured attention: `core_attn`,
+`attn_proj`, and `qkv_linear` (Transformer Engine graphs, without
+`fine_grained_offloading_max_inflight_offloads`). The graph records the offload
+streams' joins as for a plain attention graph. Groups around the eager mHC
+operations and MLP, CPU offloading, and the other mHC graph modes are rejected,
+as is expert-parallel communication overlap. Packed THD input outside the attention graph split,
 dynamic context parallelism, and inference capture are outside this training
 support. The existing pipeline-parallel and MTP placement requirements still
 apply. Nonzero dropout requires the graph-safe RNG implementation used by the
