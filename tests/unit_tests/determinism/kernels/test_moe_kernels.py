@@ -2176,6 +2176,7 @@ class TestMoEModules:
                 torch.utils.deterministic.fill_uninitialized_memory = prev_fill
         if config.moe_router_defer_global_aux_loss:
             layer.router.reset_global_aux_loss_tracker()
+            moe_utils.clear_aux_losses_tracker()
             assert deferred_finishes == [True] * 3
 
     @pytest.mark.parametrize("recompute", [False, True], ids=["no_recompute", "moe_recompute"])

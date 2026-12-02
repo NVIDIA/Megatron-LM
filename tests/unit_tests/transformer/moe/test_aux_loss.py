@@ -1220,7 +1220,8 @@ class TestDeferredGlobalAuxLoss:
             moe_layer = container.new_moe_layer(
                 moe_shared_expert_intermediate_size=1024, moe_shared_expert_overlap=True
             )
-            assert moe_layer.shared_expert_overlap
+            # The flex combine_postprocess adds the shared-expert output in place only if set.
+            assert moe_layer.token_dispatcher.shared_experts is not None
             torch.manual_seed(1000 + torch.distributed.get_rank())
             micro_batches = [
                 torch.randn((16, 4, 1024), device="cuda", dtype=torch.bfloat16) for _ in range(2)
