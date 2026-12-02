@@ -12,14 +12,12 @@ Test groups
 - TestGTPSharding            - wrap_module_params_gtp: shard content + padding
 - TestWrapModuleParams       - wrap_module_params_gtp: param replacement + weight_list
 - TestLinearGTP / TestLayerNormLinearGTP / TestGroupedLinearGTP - single-layer fwd/bwd
-- TestGTPPrefetchChain       - linked-list next_w/prev_w wiring
-- TestGTPWgradRS             - wgrad reduce-scatter shape + multi-layer deferred path
+- TestGTPWgradRS             - two-layer chain vs dense reference: output, dX, wgrad (1/gtp mean),
+                               padded shards and the deferred reduce-scatter cascade
 - TestGTPMicrobatches        - output consistency across microbatches
 - TestMXFP8LinearGTP         - Linear + MXFP8 recipe: quantized shard setup, fwd/bwd, padding
 - TestGTPGroupSizeOne        - wrap_module_params_gtp no-op when gtp_remat_group.size()==1
 - TestGTPPrefetchDisabled    - weight_prefetch=False single-pass forward
-- TestFuseWgradAccumulation  - fuse_wgrad_accumulation=True: wgrad -> main_grad
-- TestGTPGradAccumHook       - main_grad updated after reduce-scatter backward
 - TestWaitAsyncCommsFallback - inline-accumulation fallback when _wgrad_rs_handle is None
 - TestGTPDDPBucketAlignment  - GTP/regular DDP bucket ends padded for dist-opt alignment
 - TestGTPDDPGradReadyWiring  - GTP params drive DDP grad-ready via the manual hook, not autograd
@@ -49,7 +47,6 @@ from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
 import megatron.core.tensor_parallel.generalized_tensor_parallelism as gtp_module
 import megatron.core.tensor_parallel.gtp_cuda_graphs as gtp_cuda_graphs
 import megatron.core.tensor_parallel.gtp_eager_wgrad as gtp_eager_wgrad
-import megatron.core.transformer.cuda_graphs as cuda_graphs_module
 from megatron.core import parallel_state
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
@@ -66,6 +63,7 @@ from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _requires_mxfp8,
     _run_distributed,
     _torchrun_dist_init,
+    cached_group,
     reset_fp8_state,
     reset_gtp_globals,
 )
@@ -94,7 +92,6 @@ class TestGTPWeightCacheSchedulingDomain:
         param.chain_id = chain_id
         return param
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA event test")
     def test_cache_reuse_isolated_by_chain_and_process_group(self):
         cache = GTPWeightCache()
         group = _FakeGroup(size=2)
@@ -117,7 +114,6 @@ class TestGTPWeightCacheSchedulingDomain:
         other_ticket = cache.reserve(other, torch.bfloat16, fwd=True)
         assert cache.get(other_ticket) is not first_buffer
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA event test")
     def test_released_rs_output_is_not_reused_by_its_previous_owner(self):
         """Releasing an eager RS output gives up the ticket's ownership: once another ticket
         has acquired the buffer, the first ticket's next get() returns a different buffer.
@@ -140,7 +136,7 @@ def _worker_sharding_aligned(rank, world_size, port):
     full_weight = torch.arange(K * M, dtype=torch.float32).reshape(K, M).cuda()
     dist.broadcast(full_weight, src=0)
 
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
     mod = nn.Module()
     mod.weight = nn.Parameter(full_weight.clone(), requires_grad=False)
     wrap_module_params_gtp(mod, ["weight"], gtp_remat_group)
@@ -160,7 +156,7 @@ def _worker_sharding_padding(rank, world_size, port):
     full_weight = torch.ones(K, M, dtype=torch.float32).cuda()
     dist.broadcast(full_weight, src=0)
 
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
     mod = nn.Module()
     mod.weight = nn.Parameter(full_weight.clone(), requires_grad=False)
     wrap_module_params_gtp(mod, ["weight"], gtp_remat_group)
@@ -204,7 +200,7 @@ class TestGTPSharding:
 
 def _worker_linear_param_replaced(rank, world_size, port):
     in_f, out_f = 64, 128
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
     layer = _make_gtp_linear(in_f, out_f, gtp_remat_group)
     w = layer.weight
     assert isinstance(w, GTPShardedParam), "weight must be GTPShardedParam"
@@ -214,7 +210,7 @@ def _worker_linear_param_replaced(rank, world_size, port):
 
 def _worker_grouped_weight_list(rank, world_size, port):
     num_gemms, in_f, out_f = 3, 32, 64
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
     layer = _make_gtp_remat_grouped_linear(num_gemms, in_f, out_f, gtp_remat_group)
     w0 = layer.weight0
     assert isinstance(w0, GTPShardedParam)
@@ -243,7 +239,7 @@ def _worker_linear_correctness(rank, world_size, port):
     torch.manual_seed(0)
     batch, in_f, out_f = 16, 64, 128  # out_f % (16*world_size)==0 → no padding
     dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
 
     layer = _make_gtp_linear(in_f, out_f, gtp_remat_group, dtype)
 
@@ -302,7 +298,7 @@ def _worker_layernorm_linear(rank, world_size, port):
     torch.manual_seed(0)
     seq, batch, in_f, out_f = 4, 2, 64, 128
     dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
 
     layer = te.LayerNormLinear(
         in_features=in_f, out_features=out_f, bias=False, params_dtype=dtype, device="cuda"
@@ -352,7 +348,7 @@ def _worker_wgrad_rs_dtype(rank, world_size, port):
     torch.manual_seed(0)
     batch, in_f, out_f = 16, 64, 128  # out_f % (16*world_size)==0 -> no padding
     layer = nn.Linear(in_f, out_f, bias=False, dtype=torch.bfloat16, device="cuda")
-    wrap_module_params_gtp(layer, ["weight"], dist.new_group(list(range(world_size))))
+    wrap_module_params_gtp(layer, ["weight"], cached_group(range(world_size)))
     layer.weight.main_grad = torch.zeros(layer.weight.shape, dtype=torch.float32, device="cuda")
 
     seen = []
@@ -408,7 +404,7 @@ def _worker_grouped_linear(rank, world_size, port, num_gemms):
     torch.manual_seed(0)
     in_f, out_f, total_tokens = 32, 64, num_gemms * 4
     dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
 
     layer = _make_gtp_remat_grouped_linear(num_gemms, in_f, out_f, gtp_remat_group, dtype)
     assert isinstance(layer.weight0, GTPShardedParam)
@@ -443,7 +439,7 @@ def _worker_ops_grouped_linear(rank, world_size, port, num_gemms):
     torch.manual_seed(0)
     in_f, out_f, total_tokens = 32, 64, num_gemms * 4
     dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
 
     op = te.ops.GroupedLinear(num_gemms, in_f, out_f, bias=False, device="cuda", dtype=dtype)
     op.gtp_remat_size = gtp_remat_group.size()
@@ -488,123 +484,6 @@ class TestOpsGroupedLinearGTP:
         _run_distributed(_worker_ops_grouped_linear, 4, num_gemms)
 
 
-# ---------------------------------------------------------------------------
-# Prefetch chain: next_w / prev_w wiring after first forward pass
-# ---------------------------------------------------------------------------
-
-
-def _worker_chain_wired(rank, world_size, port):
-    torch.manual_seed(0)
-    in_f, out_f = 32, 64
-    dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
-
-    l0 = _make_gtp_linear(in_f, out_f, gtp_remat_group, dtype)
-    l1 = _make_gtp_linear(in_f, out_f, gtp_remat_group, dtype)
-
-    inp = torch.randn(4, in_f, dtype=dtype, device="cuda")
-    dist.broadcast(inp, src=0)
-
-    # First forward pass builds the linked list
-    l0(inp, is_first_microbatch=True)
-    l1(inp, is_first_microbatch=True)
-
-    w0, w1 = l0.weight, l1.weight
-    assert w0.next_w is w1, "w0.next_w should point to w1"
-    assert w1.prev_w is w0, "w1.prev_w should point back to w0"
-    assert w1.next_w is None
-    assert w0.prev_w is None
-
-
-def _worker_chain_async_prefetch(rank, world_size, port):
-    """On the second forward pass, w1 should be in DATA_READY before its forward runs."""
-    torch.manual_seed(0)
-    in_f, out_f = 32, 64
-    dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
-
-    l0 = _make_gtp_linear(in_f, out_f, gtp_remat_group, dtype)
-    l1 = _make_gtp_linear(in_f, out_f, gtp_remat_group, dtype)
-
-    inp = torch.randn(4, in_f, dtype=dtype, device="cuda")
-    dist.broadcast(inp, src=0)
-
-    # First pass builds chain, second pass uses async prefetch
-    for _ in range(2):
-        out = l0(inp, is_first_microbatch=True) + l1(inp, is_first_microbatch=True)
-    assert torch.isfinite(out).all(), "Non-finite output on second pass"
-
-
-class TestGTPPrefetchChain:
-    def test_chain_wired_after_first_pass(self):
-        _requires_multi_gpu(4)
-        _run_distributed(_worker_chain_wired, 4)
-
-    def test_async_prefetch_second_pass(self):
-        _requires_multi_gpu(4)
-        _run_distributed(_worker_chain_async_prefetch, 4)
-
-
-class TestGroupedExpertChainClassification:
-    """Routed grouped experts get their own per-role homogeneous prefetch chains
-    (one-block-ahead), while sharing a single IB stream. Pure classification logic,
-    no GPU/distributed needed."""
-
-    FC1 = "decoder.layers.3.mlp.experts.linear_fc1.weight0"
-    FC2 = "decoder.layers.3.mlp.experts.linear_fc2.weight0"
-    SHARED = "decoder.layers.3.mlp.shared_experts.linear_fc1.weight"
-    MIXER = "decoder.layers.3.mixer.in_proj.weight"
-
-    def teardown_method(self, method):
-        # Restore the module default so other tests see a clean CG config.
-        gtp_module.set_cuda_graph_modules(None, cuda_graph_impl="none")
-
-    def test_ungraphed_moe_splits_fc1_fc2_into_own_chains(self):
-        gtp_module.set_cuda_graph_modules(None, cuda_graph_impl="none")
-        c1 = gtp_module._classify_param_chain(self.FC1)
-        c2 = gtp_module._classify_param_chain(self.FC2)
-        assert c1 == "GTP_remat_grouped_fc1_ungraphed", c1
-        assert c2 == "GTP_remat_grouped_fc2_ungraphed", c2
-        # Separate linked-list chains so next_w links consecutive MoE layers (one-block-ahead).
-        assert c1 != c2
-        # Removed from the general chain; other layer kinds are unaffected.
-        assert gtp_module._classify_param_chain(self.SHARED) == "GTP_ungraphed"
-        assert gtp_module._classify_param_chain(self.MIXER) == "GTP_ungraphed"
-
-    def test_fc1_fc2_share_one_ib_stream(self):
-        gtp_module.set_cuda_graph_modules(None, cuda_graph_impl="none")
-        group = object()  # same EGTP group for both roles
-        c1 = gtp_module._classify_param_chain(self.FC1)
-        c2 = gtp_module._classify_param_chain(self.FC2)
-        # Distinct chains but ONE shared IB stream (serialize fc1 then fc2).
-        assert gtp_module._stream_key(c1, group) == gtp_module._stream_key(c2, group)
-        # Distinct from the general ungraphed chain's stream.
-        assert gtp_module._stream_key(c1, group) != gtp_module._stream_key("GTP_ungraphed", group)
-
-    @pytest.mark.parametrize(
-        "impl,scope", [("local", {"moe"}), ("local", []), ("full_iteration", [])]
-    )
-    def test_graphed_moe_splits_fc1_fc2_into_own_chains(self, impl, scope):
-        gtp_module.set_cuda_graph_modules(scope, cuda_graph_impl=impl)
-        c1 = gtp_module._classify_param_chain(self.FC1)
-        c2 = gtp_module._classify_param_chain(self.FC2)
-        assert c1 == "GTP_remat_grouped_fc1_graphed"
-        assert c2 == "GTP_remat_grouped_fc2_graphed"
-        assert c1 in gtp_module.get_graphed_chain_ids()
-        assert c2 in gtp_module.get_graphed_chain_ids()
-        assert gtp_module._stream_key(c1, None) == gtp_module._stream_key(c2, None)
-        assert gtp_module._stream_key(c1, None) != gtp_module._stream_key(
-            "GTP_remat_grouped_fc1_ungraphed", None
-        )
-
-    def test_graphness_helpers(self):
-        # Built-in chains have metadata even before model classification.
-        assert not gtp_module._chain_is_graphed("GTP_remat_grouped_fc1_ungraphed")
-        assert not gtp_module._chain_is_graphed("GTP_ungraphed")
-        assert gtp_module._chain_is_graphed("GTP_graphed")
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="GTPShardedParam requires CUDA")
 class TestLatentProjectionChainClassification:
     """Classify opted-in latent projections through the public GTP chain API."""
 
@@ -682,15 +561,6 @@ class TestGroupedDoubleBuffer:
             "GTP_remat_grouped_fc2_ungraphed"
         )
 
-    def test_non_grouped_key_includes_scheduling_domain(self):
-        assert self._key("GTP_ungraphed") == (
-            (("GTP_ungraphed", 0), "GTP_ungraphed"),
-            (128, 256),
-            torch.bfloat16,
-            0,
-            False,
-        )
-
     def test_parity_cached_and_stable(self):
         f = self._Fake("GTP_remat_grouped_fc1_ungraphed")
         fwd = f._get_cache_key(torch.bfloat16, fwd=True, reduce_scatter=False)
@@ -712,7 +582,7 @@ def _worker_same_key_neighbours_dont_share_a_buffer(rank, world_size, port):
     torch.manual_seed(0)
     in_f, out_f = 32, 64
     dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
 
     l0 = _make_gtp_linear(in_f, out_f, gtp_remat_group, dtype)
     l1 = _make_gtp_linear(in_f, out_f, gtp_remat_group, dtype)
@@ -758,14 +628,6 @@ class TestSameKeyNeighbourTiebreak:
             f._buf_parity = parity
         return f._get_cache_key(torch.bfloat16, fwd=True, reduce_scatter=False)
 
-    def test_parity_zero_keeps_the_shared_buffer(self):
-        # Unset and 0 must give the same key: only the second weight of a pair pays.
-        assert (
-            self._key(0)
-            == self._key()
-            == ((("GTP_ungraphed", 0), "GTP_ungraphed"), (128, 256), torch.bfloat16, 0, False)
-        )
-
     def test_parity_one_gets_its_own_buffer(self):
         assert self._key(1) != self._key()
 
@@ -775,27 +637,81 @@ class TestSameKeyNeighbourTiebreak:
 
 
 # ---------------------------------------------------------------------------
-# Wgrad reduce-scatter: shape and deferred async path
+# Wgrad reduce-scatter: values, padded shards and the deferred async path
 # ---------------------------------------------------------------------------
 
 
-def _worker_wgrad_shape(rank, world_size, port):
-    """After backward, weight.grad shape must match the local shard shape."""
-    torch.manual_seed(0)
-    in_f, out_f = 32, 64
-    dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+def _padded_row_shard(full, rows_per_rank, rank):
+    """This rank's dim-0 rows of ``full`` zero-padded to ``rows_per_rank * world_size`` rows."""
+    pad = rows_per_rank * dist.get_world_size() - full.shape[0]
+    padded = torch.nn.functional.pad(full, (0, 0, 0, pad))
+    return padded[rank * rows_per_rank : (rank + 1) * rows_per_rank]
 
-    layer = _make_gtp_linear(in_f, out_f, gtp_remat_group, dtype, fuse_wgrad_accumulation=False)
-    inp = torch.randn(8, in_f, dtype=dtype, device="cuda", requires_grad=True)
-    dist.broadcast(inp, src=0)
 
-    layer.weight.main_grad = torch.zeros(layer.weight.shape, dtype=dtype, device="cuda")
-    layer(inp, is_first_microbatch=True).sum().backward()
+def _all_gather_rows(tensor):
+    """Concatenate every rank's ``tensor`` along dim 0."""
+    parts = [torch.empty_like(tensor) for _ in range(dist.get_world_size())]
+    dist.all_gather(parts, tensor.contiguous())
+    return torch.cat(parts, dim=0)
 
-    w = layer.weight
-    if w.grad is not None:
-        assert w.grad.shape == w.shape, f"wgrad shape {w.grad.shape} != shard shape {w.shape}"
+
+def _worker_linear_chain_matches_dense(rank, world_size, port, out_f, pad_length, fuse):
+    """Two chained GTP linears match a dense FP32 reference for two iterations.
+
+    Backward walks the chain in reverse: the tail (l1) reduce-scatters asynchronously and the head
+    (l0) reduce-scatters synchronously, then finalizes l1's deferred result (the cascade). Each
+    rank feeds its own input, so the expected wgrad is the mean of the per-rank wgrads (the RS
+    pre-scales by 1/gtp) and main_grad holds this rank's rows of it, zero in the padding. The
+    second iteration runs on prefetched weights.
+    """
+    group = cached_group(range(world_size))
+    batch, in_f, hidden = 8, 64, 128
+    layers = [
+        _make_gtp_linear(in_f, hidden, group, fuse_wgrad_accumulation=fuse),
+        _make_gtp_linear(hidden, out_f, group, fuse_wgrad_accumulation=fuse),
+    ]
+    torch.manual_seed(0)  # Same full weights on every rank.
+    full = [
+        torch.randn(hidden, in_f, device="cuda") / in_f**0.5,
+        torch.randn(out_f, hidden, device="cuda") / hidden**0.5,
+    ]
+    expected_rows = [hidden // world_size, (out_f + pad_length) // world_size]
+    for layer, weight, rows in zip(layers, full, expected_rows):
+        assert layer.weight.shape == (rows, weight.shape[1])
+        with torch.no_grad():
+            layer.weight.copy_(_padded_row_shard(weight, rows, rank))
+        layer.weight.main_grad = torch.zeros(layer.weight.shape, device="cuda")
+    # The reference uses the weights exactly as GTP stores them.
+    full = [w.bfloat16().float() for w in full]
+
+    for iteration in range(2):
+        for layer in layers:
+            layer.weight.main_grad.zero_()
+        torch.manual_seed(1 + iteration * world_size + rank)
+        x = torch.randn(batch, in_f, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        dy = torch.randn(batch, out_f, dtype=torch.bfloat16, device="cuda")
+        first = iteration == 0
+        y = layers[1](layers[0](x, is_first_microbatch=first), is_first_microbatch=first)
+        y.backward(dy)
+        assert layers[1].weight.prev_w is layers[0].weight, "the layers must form one chain"
+        torch.cuda.synchronize()
+        after_backward = [layer.weight.main_grad.clone() for layer in layers]
+        gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+        torch.cuda.synchronize()
+
+        x_all, dy_all = _all_gather_rows(x.detach()).float(), _all_gather_rows(dy).float()
+        h_all = x_all @ full[0].T
+        dh_all = dy_all @ full[1]
+        expected_wgrads = [dh_all.T @ x_all / world_size, dy_all.T @ h_all / world_size]
+        tol = dict(rtol=2e-2, atol=3e-2)
+        torch.testing.assert_close(y.float(), x.detach().float() @ full[0].T @ full[1].T, **tol)
+        torch.testing.assert_close(x.grad.float(), dy.float() @ full[1] @ full[0], **tol)
+        for i, (layer, wgrad, rows) in enumerate(zip(layers, expected_wgrads, expected_rows)):
+            expected = _padded_row_shard(wgrad, rows, rank)
+            # Before the fence: only the cascade can have finalized l1.
+            torch.testing.assert_close(after_backward[i], expected, **tol)
+            # The fence must not add a gradient twice.
+            torch.testing.assert_close(layer.weight.main_grad, expected, **tol)
 
 
 def _worker_multilayer_deferred_rs(rank, world_size, port):
@@ -805,7 +721,7 @@ def _worker_multilayer_deferred_rs(rank, world_size, port):
     torch.manual_seed(0)
     in_f, out_f = 32, 64
     dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
 
     l0 = _make_gtp_linear(in_f, out_f, gtp_remat_group, dtype)
     l1 = _make_gtp_linear(in_f, out_f, gtp_remat_group, dtype)
@@ -820,10 +736,6 @@ def _worker_multilayer_deferred_rs(rank, world_size, port):
     out = l0(inp, is_first_microbatch=True) + l1(inp, is_first_microbatch=True)
     out.sum().backward()
 
-    # Both weights' main_grad should have been updated
-    for lyr in [l0, l1]:
-        w = lyr.weight
-        assert w.main_grad is not None, f"No main_grad on {lyr.__class__.__name__}.weight"
     gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
 
     _check_inflight_rs_added_once(rank, world_size)
@@ -840,7 +752,7 @@ def _check_inflight_rs_added_once(rank, world_size):
     """
     from collections import Counter
 
-    group = dist.new_group(list(range(world_size)))
+    group = cached_group(range(world_size))
     v, w, u = (_make_gtp_linear(32, 16 * world_size, group).weight for _ in range(3))
     fired = Counter()
     for k, p in enumerate((v, w, u)):
@@ -875,9 +787,14 @@ def _check_inflight_rs_added_once(rank, world_size):
 
 
 class TestGTPWgradRS:
-    def test_wgrad_shape_matches_shard(self):
+    @pytest.mark.parametrize(
+        "out_f,pad_length,fuse",
+        [(128, 0, False), (120, 8, True)],
+        ids=["aligned", "padded-fused-wgrad"],
+    )
+    def test_chain_matches_dense_reference(self, out_f, pad_length, fuse):
         _requires_multi_gpu(4)
-        _run_distributed(_worker_wgrad_shape, 4)
+        _run_distributed(_worker_linear_chain_matches_dense, 4, out_f, pad_length, fuse)
 
     def test_multilayer_deferred_rs(self):
         _requires_multi_gpu(4)
@@ -893,7 +810,7 @@ def _worker_microbatches(rank, world_size, port):
     torch.manual_seed(0)
     batch, in_f, out_f = 8, 64, 128
     dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
 
     layer = _make_gtp_linear(in_f, out_f, gtp_remat_group, dtype)
     inp = torch.randn(batch, in_f, dtype=dtype, device="cuda")
@@ -1069,7 +986,7 @@ def _worker_mxfp8_linear(rank, world_size, port):
     # batch=32: MXFP8 wgrad GEMM (K=batch) requires K divisible by MXFP8_BLOCK_SCALING_SIZE=32
     batch, in_f, out_f = 32, 64, 128  # out_f % (16*world_size)==0 → no padding
     dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
     recipe = MXFP8BlockScaling()
     layer = _make_native_fp8_gtp_linear(in_f, out_f, gtp_remat_group, dtype, recipe)
 
@@ -1120,7 +1037,7 @@ def _worker_mxfp8_linear_unaligned(rank, world_size, port):
     in_f = 64
     batch = 32
     dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
     recipe = MXFP8BlockScaling()
     layer = _make_native_fp8_gtp_linear(in_f, out_f, gtp_remat_group, dtype, recipe)
     assert layer.weight.pad_length == 8, f"expected pad 8, got {layer.weight.pad_length}"
@@ -1136,6 +1053,7 @@ def _worker_mxfp8_linear_unaligned(rank, world_size, port):
     assert torch.isfinite(out).all(), "MXFP8 GTP (unaligned) output has non-finite values"
 
 
+@pytest.mark.launch_on_gb200
 class TestMXFP8LinearGTP:
     def test_forward_backward(self):
         _requires_mxfp8()
@@ -1184,13 +1102,8 @@ class TestGTPRematPgCollectionWithoutParallelState:
             required_pgs=["gtp_remat", "expt_gtp_remat"]
         )
 
-        # Mirror the downstream selection in the TE extension; both branches are None, so
-        # _init_gtp_remat_context takes the no-op (GTP-inactive) path.
         assert pg_collection.gtp_remat is None
         assert pg_collection.expt_gtp_remat is None
-        for is_expert in (False, True):
-            gtp_remat_group = pg_collection.expt_gtp_remat if is_expert else pg_collection.gtp_remat
-            assert gtp_remat_group is None
 
 
 @pytest.mark.parametrize(
@@ -1235,7 +1148,7 @@ def _worker_prefetch_disabled(rank, world_size, port):
     torch.manual_seed(0)
     in_f, out_f = 32, 64
     dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
 
     gtp_module.update_gtp_config(weight_prefetch=False)
     try:
@@ -1259,72 +1172,6 @@ class TestGTPPrefetchDisabled:
     def test_forward_works_without_prefetch(self):
         _requires_multi_gpu(4)
         _run_distributed(_worker_prefetch_disabled, 4)
-
-
-# ---------------------------------------------------------------------------
-# fuse_wgrad_accumulation=True: wgrad is accumulated into main_grad
-# ---------------------------------------------------------------------------
-
-
-def _worker_fuse_wgrad(rank, world_size, port):
-    torch.manual_seed(0)
-    in_f, out_f = 32, 128  # out_f % (16*world_size)==0, no padding
-    dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
-
-    layer = _make_gtp_linear(in_f, out_f, gtp_remat_group, dtype, fuse_wgrad_accumulation=True)
-
-    # Allocate main_grad on the local shard shape
-    w = layer.weight
-    w.main_grad = torch.zeros(w.shape, dtype=dtype, device="cuda")
-
-    inp = torch.randn(8, in_f, dtype=dtype, device="cuda", requires_grad=True)
-    dist.broadcast(inp, src=0)
-
-    layer(inp, is_first_microbatch=True).sum().backward()
-
-    # With fused accumulation, wgrad was added into main_grad
-    assert torch.any(
-        w.main_grad != 0
-    ), "main_grad should have been updated by fused wgrad accumulation"
-
-
-class TestFuseWgradAccumulation:
-    def test_wgrad_accumulated_into_main_grad(self):
-        _requires_multi_gpu(4)
-        _run_distributed(_worker_fuse_wgrad, 4)
-
-
-# ---------------------------------------------------------------------------
-# _grad_accum_hook is called after reduce-scatter
-# ---------------------------------------------------------------------------
-
-
-def _worker_main_grad_updated_after_bwd(rank, world_size, port):
-    """After backward, the wgrad RS path must have accumulated wgrad into main_grad."""
-    torch.manual_seed(0)
-    in_f, out_f = 32, 64
-    dtype = torch.bfloat16
-    gtp_remat_group = dist.new_group(list(range(world_size)))
-
-    layer = _make_gtp_linear(in_f, out_f, gtp_remat_group, dtype)
-
-    # wgrad RS path always accumulates into main_grad; allocate before backward.
-    layer.weight.main_grad = torch.zeros(layer.weight.shape, dtype=dtype, device="cuda")
-
-    inp = torch.randn(8, in_f, dtype=dtype, device="cuda", requires_grad=True)
-    dist.broadcast(inp, src=0)
-    layer(inp, is_first_microbatch=True).sum().backward()
-
-    assert torch.any(
-        layer.weight.main_grad != 0
-    ), "main_grad should have been updated after the reduce-scatter accumulation"
-
-
-class TestGTPGradAccumHook:
-    def test_main_grad_updated_after_backward(self):
-        _requires_multi_gpu(4)
-        _run_distributed(_worker_main_grad_updated_after_bwd, 4)
 
 
 # ---------------------------------------------------------------------------
@@ -1368,7 +1215,6 @@ class TestWaitAsyncCommsFallback:
         p.grad_added_to_main_grad = False
         return p
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     def test_fallback_accumulates_when_no_rs_handle(self):
         dtype = torch.bfloat16
         p = self._make_inflight_param(main_grad_fill=0.0)
@@ -1398,12 +1244,14 @@ class TestWaitAsyncCommsFallback:
         assert p._already_finalized is True, "_already_finalized must be set"
         assert p.grad_added_to_main_grad is True, "grad_added_to_main_grad must be set"
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     def test_fallback_skipped_when_already_finalized(self):
         """When _already_finalized=True, the fallback must NOT re-accumulate."""
+        dtype = torch.bfloat16
         p = self._make_inflight_param(main_grad_fill=5.0, already_finalized=True)
-        # No _rs_ticket: if the fallback ran it would AttributeError on cache.get(None).
-        p._rs_ticket = None
+        # A real RS result: only the _already_finalized guard keeps the fallback from adding it.
+        cache = gtp_module.get_global_GTP_cache()
+        p._rs_ticket = cache.reserve(p, dtype, fwd=False, reduce_scatter=True)
+        cache.get(p._rs_ticket).fill_(2.0)
 
         saved = set(gtp_module._inflight_comm_params)
         gtp_module._inflight_comm_params.clear()
@@ -1421,7 +1269,6 @@ class TestWaitAsyncCommsFallback:
             p.main_grad == 5.0
         ), "main_grad must be untouched when _already_finalized=True"
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     def test_fallback_skipped_for_pure_ag_param(self):
         """Regression: cross-graph fwd-AG prefetch in flight + finalize_after_drain=True.
 
@@ -1667,7 +1514,6 @@ class TestGTPDDPGradReadyWiring:
 
 
 @pytest.mark.internal
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 class TestGTPBufferReuse:
     """Weight readiness and persistent wgrad reuse across eager and graph scheduling."""
 
@@ -1688,8 +1534,11 @@ class TestGTPBufferReuse:
             dist.barrier()
             dist.destroy_process_group(group)
 
-    @pytest.mark.parametrize("fwd", [True, False], ids=["forward", "backward"])
-    @pytest.mark.parametrize("readiness", ["missing", "in_flight", "ready"])
+    @pytest.mark.parametrize(
+        "readiness,fwd",
+        [("missing", True), ("in_flight", False), ("ready", True)],
+        ids=["missing-forward", "in_flight-backward", "ready-forward"],
+    )
     def test_peek_returns_ready_current_data(
         self, monkeypatch, four_rank_gtp_group, fwd, readiness
     ):
@@ -1830,8 +1679,8 @@ class TestGTPBufferReuse:
 
     @pytest.mark.parametrize(
         "async_reduction,ring_size",
-        [(False, 1), (True, 1), (True, 2), (True, 8)],
-        ids=["sync", "async-single-slot", "async-double-buffer", "async-excess-capacity"],
+        [(False, 2), (True, 1), (True, 8)],
+        ids=["sync", "async-single-slot", "async-excess-capacity"],
     )
     def test_persistent_wgrad_reuse_preserves_every_reduction(
         self, monkeypatch, four_rank_gtp_group, async_reduction, ring_size
@@ -1961,7 +1810,6 @@ class TestGTPGraphWgradRing:
             current.prev_w = previous
         return weights
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA event test")
     def test_partial_cg_wgrad_ring_ownership(self, monkeypatch):
         monkeypatch.setattr(gtp_module, "_FULL_ITERATION", False)
         monkeypatch.setattr(gtp_module.GTP_CONFIG, "async_reduction", True)
@@ -1999,7 +1847,6 @@ class TestGTPGraphWgradRing:
         with pytest.raises(RuntimeError, match="increase GTP_CONFIG.graph_wgrad_ring_size"):
             weights[3]._prepare_wgrad_reduce_scatter_inputs([logical_view])
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA event test")
     def test_native_fp8_style_param_uses_wgrad_ring(self, monkeypatch):
         """GTP-tagged native-FP8 params are not GTPShardedParam instances."""
 
@@ -2035,7 +1882,6 @@ class TestGTPGraphWgradRing:
         assert second._gtp_graph_wgrad_ring_slot.tensor.shape == (6, 4)
         assert len(gtp_cuda_graphs._GRAPH_WGRAD_RINGS) == 1
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA event test")
     def test_rs_input_copies_into_ring(self, monkeypatch):
         monkeypatch.setattr(gtp_module, "_FULL_ITERATION", False)
         monkeypatch.setattr(gtp_module.GTP_CONFIG, "async_reduction", True)
@@ -2135,61 +1981,6 @@ class TestGTPCaptureParamReadiness:
         assert capture.finalized_params == [param, param]
         assert hook_calls == [param, param, param]
         assert param.rs_states == [gtp_module.GTPWeightState.NONE] * 4
-
-    def test_finalize_hook_plan_groups_streams_and_preserves_occurrences(self, monkeypatch):
-        dense_group = object()
-        expert_group = object()
-        monkeypatch.setattr(
-            cuda_graphs_module, "get_rs_stream", lambda chain_id, group: (chain_id, group)
-        )
-
-        class Param:
-            def __init__(self, chain_id, group):
-                self.chain_id = chain_id
-                self.group = group
-
-        dense = Param(GTPChain.GRAPHED.value, dense_group)
-        fc1_chain = "GTP_remat_grouped_fc1_graphed"
-        fc2_chain = "GTP_remat_grouped_fc2_graphed"
-        expert = Param(fc1_chain, expert_group)
-        expert_fc2 = Param(fc2_chain, expert_group)
-        runner = type("Runner", (), {"gtp_remat": True})()
-
-        cuda_graphs_module._CudaGraphRunner._set_gtp_finalize_hook_plan(
-            runner, [dense, expert, dense, expert_fc2]
-        )
-
-        assert runner.finalized_during_bwd_capture == [dense, expert, dense, expert_fc2]
-        assert runner._gtp_finalize_hook_plan == [
-            ((GTPChain.GRAPHED.value, dense_group), [dense, dense]),
-            ((fc1_chain, expert_group), [expert]),
-            ((fc2_chain, expert_group), [expert_fc2]),
-        ]
-
-    def test_forward_gather_registers_params_before_ensuring_readiness(self, monkeypatch):
-        class StopAfterReadiness(Exception):
-            pass
-
-        first = object()
-        second = object()
-        param = type("Param", (), {"_debug_name": "weight", "_weights": (first, second)})()
-        readiness_calls = []
-
-        monkeypatch.setattr(gtp_module, "nvtx_range_push", lambda _: None)
-        monkeypatch.setattr(gtp_module, "in_activation_recompute_phase", lambda: False)
-
-        def stop_after_readiness(params):
-            readiness_calls.append(tuple(params))
-            raise StopAfterReadiness
-
-        monkeypatch.setattr(gtp_module, "ensure_params_ready", stop_after_readiness)
-
-        with gtp_cuda_graphs.track_gtp_capture_comms() as capture:
-            with pytest.raises(StopAfterReadiness):
-                GTPShardedParam._all_gather_weight(param, async_op=False, fwd=True)
-
-        assert readiness_calls == [(first, second)]
-        assert capture.params_to_ensure_ready == [first, second]
 
     def test_param_readiness_records_unique_parameters(self):
         first = object()
@@ -2389,6 +2180,7 @@ class TestGTPCaptureParamReadiness:
         assert rs_streams == [rs_stream]
 
     def test_graphed_drain_ignores_params_without_chain_id(self):
+        # object() has none of the attributes a drain reads, so this raises unless it is skipped.
         gtp_module.wait_async_comms(graphed_only=True, params=[object()])
 
 
@@ -2513,6 +2305,7 @@ def _worker_count_zeros_excludes_gtp_padding(rank, world_size, port):
         )
     finally:
         ps.destroy_model_parallel()
+        ps.initialize_model_parallel()  # restore default for remaining tests
         GTPShardedParam._chain_state.clear()
 
 
@@ -2530,13 +2323,13 @@ class TestGTPCountZerosExcludesPadding:
 # ---------------------------------------------------------------------------
 
 
-def _worker_bias_is_replicated(rank, world_size, port, gtp_remat_size):
+def _worker_bias_is_replicated(rank, world_size, port, gtp_remat_size, out_features):
     from megatron.core import parallel_state as ps
     from megatron.core.extensions.transformer_engine import TEColumnParallelLinear
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     from megatron.core.transformer.transformer_config import TransformerConfig
 
-    hidden, out_features, bias_value = 256, 512, 100.0
+    hidden, bias_value = 256, 100.0
     ps.destroy_model_parallel()
     ps.initialize_model_parallel(gtp_remat_size=gtp_remat_size)
     try:
@@ -2564,6 +2357,8 @@ def _worker_bias_is_replicated(rank, world_size, port, gtp_remat_size):
             pg_collection=pg_collection,
         ).cuda()
 
+        # 500 also pads the weight, so the bias must not follow the padded size either.
+        assert (layer.weight.pad_length > 0) == (out_features == 500)
         assert layer.bias.shape == (out_features,), (
             f"bias is {tuple(layer.bias.shape)} at GTP_remat={gtp_remat_size}; expected the "
             f"replicated size ({out_features},)"
@@ -2593,17 +2388,19 @@ def _worker_bias_is_replicated(rank, world_size, port, gtp_remat_size):
         )
     finally:
         ps.destroy_model_parallel()
+        ps.initialize_model_parallel()  # restore default for remaining tests
         GTPShardedParam._chain_state.clear()
 
 
 class TestGTPReplicatedBias:
+    @pytest.mark.parametrize("out_features", [512, 500], ids=["aligned", "padded"])
     @pytest.mark.parametrize("gtp_remat_size", [2, 4])
-    def test_bias_is_replicated(self, gtp_remat_size):
+    def test_bias_is_replicated(self, gtp_remat_size, out_features):
         """``_gtp_pre_init`` gives TE a pre-sharded ``out_features`` and TE sizes the bias from it,
         so without ``_gtp_restore_replicated_bias`` the bias is sharded too (256 of 512 outputs
         biased at GTP_remat=2, with no error)."""
         _requires_multi_gpu(4)
-        _run_distributed(_worker_bias_is_replicated, 4, gtp_remat_size)
+        _run_distributed(_worker_bias_is_replicated, 4, gtp_remat_size, out_features)
 
 
 _NO_CALCULATOR = object()

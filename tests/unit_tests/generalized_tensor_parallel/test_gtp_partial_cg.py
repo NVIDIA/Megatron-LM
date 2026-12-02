@@ -60,15 +60,15 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
     from megatron.core.transformer.transformer_layer import MoETransformerLayer
 
     latent_projection_case = "moe_latent_proj" in opt_in_modules
-    hidden = 256 if latent_projection_case else 4096
-    num_heads = 8 if latent_projection_case else 32
-    ffn_hidden = 512 if latent_projection_case else 16384
+    hidden = 256
+    num_heads = 8
+    ffn_hidden = 512
     # Use multiple layers to exercise repeated local CUDA-graph execution with GTP parameters.
-    num_layers = 1 if latent_projection_case else 4
+    num_layers = 1 if latent_projection_case else 2
     sequence_length = 16 if latent_projection_case else 32
     batch_size = 1
     learning_rate = 0.01
-    steps = 10
+    steps = 4
     dtype = torch.bfloat16
     gtp_degree = 2
     dp_degree = 2

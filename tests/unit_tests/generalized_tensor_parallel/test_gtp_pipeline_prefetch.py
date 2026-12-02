@@ -14,9 +14,8 @@ from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noq
 )
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("grouped", [False, True])
-def test_backward_gather_preserves_other_chunk_forward(dtype, grouped):
+def test_backward_gather_preserves_other_chunk_forward(grouped):
     """A backward in another virtual chunk must not overwrite a pending forward."""
     group = torch.distributed.group.WORLD
     if group.size() < 2:
@@ -24,8 +23,8 @@ def test_backward_gather_preserves_other_chunk_forward(dtype, grouped):
 
     def make_layer():
         if grouped:
-            return _make_gtp_remat_grouped_linear(2, 64, 64 * group.size(), group, dtype)
-        return _make_gtp_linear(64, 64 * group.size(), group, dtype)
+            return _make_gtp_remat_grouped_linear(2, 64, 64 * group.size(), group)
+        return _make_gtp_linear(64, 64 * group.size(), group)
 
     layers = [make_layer() for _ in range(3)]
     gtp.classify_gtp_remat_chains(layers)

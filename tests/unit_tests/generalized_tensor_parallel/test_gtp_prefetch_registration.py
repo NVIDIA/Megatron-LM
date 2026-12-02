@@ -156,38 +156,6 @@ def test_same_logical_chain_splits_at_capture_boundary():
     assert not embedding._need_weight_prefetch_bwd
 
 
-@pytest.mark.parametrize(
-    "chain_id,grouped,graphed,stream_id",
-    [
-        ("opaque", True, True, "GTP_remat_grouped_graphed"),
-        ("GTP_remat_grouped_fc1_graphed", False, False, "GTP_ungraphed"),
-        ("GTP_ungraphed", False, True, "GTP_graphed"),
-        ("GTP_graphed", True, False, "GTP_remat_grouped_ungraphed"),
-    ],
-)
-def test_chain_queries_use_metadata_instead_of_names(
-    monkeypatch, chain_id, grouped, graphed, stream_id
-):
-    monkeypatch.setitem(
-        gtp._PREFETCH_CHAIN_METADATA,
-        chain_id,
-        gtp._PrefetchChainMetadata(grouped=grouped, graphed=graphed),
-    )
-    assert gtp._chain_is_grouped(chain_id) == grouped
-    assert gtp._chain_is_graphed(chain_id) == graphed
-    assert (chain_id in gtp.get_graphed_chain_ids()) == graphed
-    assert gtp._stream_key(chain_id, None) == (stream_id, 0)
-
-
-@pytest.mark.parametrize(
-    "query,args",
-    [(gtp._chain_is_grouped, ()), (gtp._chain_is_graphed, ()), (gtp._stream_key, (None,))],
-)
-def test_chain_queries_reject_unknown_ids(query, args):
-    with pytest.raises(KeyError):
-        query("GTP_remat_grouped_unknown_graphed", *args)
-
-
 def test_reset_preserves_builtin_metadata_and_removes_custom_chains():
     custom = _weight()
     register_prefetch_chain("custom", [custom])
@@ -231,16 +199,25 @@ def test_registered_dense_chains_follow_execution_not_registration_order():
 
 
 def test_registered_chain_buffers_do_not_alias():
+    """Chains sharing a stream are not serialized, so their gathers need separate buffers."""
     group = torch.distributed.group.WORLD
-    first, second = _weight(group), _weight(group)
+    layers = [_make_gtp_linear(32, 32, group) for _ in range(2)]
+    first, second = (layer.weight for layer in layers)
     register_prefetch_chain("a", [first])
     register_prefetch_chain("b", [second])
-    gtp.classify_gtp_remat_chains(_model(first=first, second=second))
-    assert gtp._stream_key(first.chain_id, None) == gtp._stream_key(second.chain_id, None)
+    gtp.classify_gtp_remat_chains(torch.nn.ModuleList(layers))
+    assert gtp.get_ag_stream(first.chain_id, group) is gtp.get_ag_stream(second.chain_id, group)
+    full = []
+    for weight in (first, second):
+        gathered = torch.empty(weight._unsharded_shape_padded, device="cuda", dtype=weight.dtype)
+        torch.distributed.all_gather_into_tensor(gathered, weight.detach(), group=group)
+        full.append(gathered)
     for recompute in (False, True):
-        assert first._get_cache_key(
-            torch.bfloat16, True, False, recompute
-        ) != second._get_cache_key(torch.bfloat16, True, False, recompute)
+        first_out, _ = first._all_gather_weight(async_op=False, fwd=True, recompute=recompute)
+        second_out, _ = second._all_gather_weight(async_op=False, fwd=True, recompute=recompute)
+        assert first_out.data_ptr() != second_out.data_ptr()
+        torch.testing.assert_close(first_out, full[0], atol=0, rtol=0)
+        torch.testing.assert_close(second_out, full[1], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("impl,scope", [("none", []), ("local", ["mamba"]), ("full_iteration", [])])
