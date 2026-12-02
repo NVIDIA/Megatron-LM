@@ -1,5 +1,5 @@
 # Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 from functools import partial
 
 from megatron.core.extensions.transformer_engine import (
@@ -17,9 +17,11 @@ from megatron.core.models.gpt.moe_module_specs import (
     get_moe_module_spec,
 )
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
+from megatron.core.ops.norm.backends import get_norm_module_spec
 from megatron.core.ops.ssm.gated_delta.common import GatedDeltaNetSubmodules
 from megatron.core.ops.ssm.gated_delta.gdn import GatedDeltaNet
 from megatron.core.ops.ssm.gated_delta.gdn2 import GatedDeltaNet2
+from megatron.core.ops.ssm.gated_delta.kda import KimiDeltaAttention, KimiDeltaAttentionSubmodules
 from megatron.core.ops.ssm.gdp.mixer import GatedDeltaProductMixer, GatedDeltaProductMixerSubmodules
 from megatron.core.ops.ssm.mamba2.mixer import MambaMixer, MambaMixerSubmodules
 from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
@@ -32,6 +34,9 @@ from megatron.core.tensor_parallel import (
 )
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
 from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.experimental_attention_variant import (
+    deepseek_v4_hybrid_attention_module_specs as dsv4_hybrid_specs,
+)
 from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
     AbsorbedMLASelfAttention,
     AbsorbedMLASelfAttentionSubmodules,
@@ -96,6 +101,7 @@ _csa_indexer = partial(
     ),
 )
 _csa_qk_norm = TESpecProvider().layer_norm(for_qk=True)
+_dsv4_o_group_proj = dsv4_hybrid_specs.get_dsv4_o_group_proj_spec()
 
 
 # MTP block spec - provides norms and projection only.
@@ -179,6 +185,30 @@ hybrid_stack_spec = ModuleSpec(
                 self_attn_bda=get_bias_dropout_add,
             ),
         ),
+        kda_layer=ModuleSpec(
+            module=TransformerLayer,
+            submodules=TransformerLayerSubmodules(
+                input_layernorm=TENorm,
+                self_attention=ModuleSpec(
+                    module=KimiDeltaAttention,
+                    submodules=KimiDeltaAttentionSubmodules(
+                        in_proj=TEColumnParallelLinear,
+                        beta_proj=TEColumnParallelLinear,
+                        # Two-stage low-rank gates (GLM-5.3-Flash); only used when
+                        # config.kda_two_stage_gates=True, else IdentityOp.
+                        # f_a/g_a are replicated (TELinear parallel_mode="duplicated");
+                        # f_b/g_b are TP-sharded column-parallel.
+                        f_a_proj=TELinear,
+                        f_b_proj=TEColumnParallelLinear,
+                        g_a_proj=TELinear,
+                        g_b_proj=TEColumnParallelLinear,
+                        out_norm=TENorm,
+                        out_proj=TERowParallelLinear,
+                    ),
+                ),
+                self_attn_bda=get_bias_dropout_add,
+            ),
+        ),
         # Started with spec from gpt_layer_specs.py (with MLP removed)
         # Using the TE spec because we had problems getting the non-TE spec
         # working
@@ -249,6 +279,7 @@ hybrid_stack_spec = ModuleSpec(
                                 compressor=_csa_compressor, indexer=_csa_indexer
                             ),
                         ),
+                        linear_o_group_proj=_dsv4_o_group_proj,
                         linear_proj=TERowParallelLinear,
                         q_layernorm=IdentityOp,
                         kv_layernorm=IdentityOp,
@@ -275,6 +306,7 @@ hybrid_stack_spec = ModuleSpec(
                                 compressor=_csa_compressor, indexer=_csa_indexer
                             ),
                         ),
+                        linear_o_group_proj=_dsv4_o_group_proj,
                         linear_proj=TERowParallelLinear,
                         q_layernorm=_csa_qk_norm,
                         kv_layernorm=_csa_qk_norm,
@@ -366,6 +398,7 @@ gated_delta_product_stack_spec = ModuleSpec(
         ),
         gdn_layer=hybrid_stack_spec.submodules.gdn_layer,
         gdn2_layer=hybrid_stack_spec.submodules.gdn2_layer,
+        kda_layer=hybrid_stack_spec.submodules.kda_layer,
         attention_layer=hybrid_stack_spec.submodules.attention_layer,
         dsa_layer=hybrid_stack_spec.submodules.dsa_layer,
         mlp_layer=hybrid_stack_spec.submodules.mlp_layer,
@@ -412,6 +445,30 @@ hybrid_inference_stack_spec = ModuleSpec(
                     module=GatedDeltaNet2,
                     submodules=GatedDeltaNetSubmodules(
                         in_proj=InferenceLayerNormColumnParallelLinear,
+                        out_norm=TENorm,
+                        out_proj=InferenceRowParallelLinear,
+                    ),
+                ),
+                self_attn_bda=get_bias_dropout_add,
+            ),
+        ),
+        kda_layer=ModuleSpec(
+            module=TransformerLayer,
+            submodules=TransformerLayerSubmodules(
+                input_layernorm=TENorm,
+                self_attention=ModuleSpec(
+                    module=KimiDeltaAttention,
+                    submodules=KimiDeltaAttentionSubmodules(
+                        in_proj=InferenceColumnParallelLinear,
+                        beta_proj=InferenceColumnParallelLinear,
+                        # Two-stage low-rank gates (GLM-5.3-Flash); only used when
+                        # config.kda_two_stage_gates=True, else IdentityOp.
+                        # f_a/g_a replicated (TELinear parallel_mode="duplicated");
+                        # f_b/g_b TP-sharded inference column-parallel.
+                        f_a_proj=TELinear,
+                        f_b_proj=InferenceColumnParallelLinear,
+                        g_a_proj=TELinear,
+                        g_b_proj=InferenceColumnParallelLinear,
                         out_norm=TENorm,
                         out_proj=InferenceRowParallelLinear,
                     ),
@@ -575,6 +632,7 @@ gated_delta_product_inference_stack_spec = ModuleSpec(
         ),
         gdn_layer=hybrid_inference_stack_spec.submodules.gdn_layer,
         gdn2_layer=hybrid_inference_stack_spec.submodules.gdn2_layer,
+        kda_layer=hybrid_inference_stack_spec.submodules.kda_layer,
         attention_layer=hybrid_inference_stack_spec.submodules.attention_layer,
         dsa_layer=hybrid_inference_stack_spec.submodules.dsa_layer,
         mlp_layer=hybrid_inference_stack_spec.submodules.mlp_layer,
@@ -634,6 +692,44 @@ wide_residual_hybrid_inference_stack_spec = _get_wide_residual_hybrid_stack_spec
 wide_residual_gated_delta_product_inference_stack_spec = _get_wide_residual_hybrid_stack_spec(
     gated_delta_product_inference_stack_spec
 )
+
+
+def _replace_norm(spec, norm):
+    """Return ``spec`` with every ``TENorm`` slot, at any depth, naming ``norm`` instead."""
+    if spec is TENorm:
+        return norm
+    if isinstance(spec, ModuleSpec):
+        return replace(
+            spec,
+            module=_replace_norm(spec.module, norm),
+            submodules=_replace_norm(spec.submodules, norm),
+        )
+    if isinstance(spec, partial):
+        return partial(
+            spec.func,
+            *(_replace_norm(arg, norm) for arg in spec.args),
+            **{key: _replace_norm(value, norm) for key, value in spec.keywords.items()},
+        )
+    if isinstance(spec, (list, tuple)):
+        return type(spec)(_replace_norm(item, norm) for item in spec)
+    if is_dataclass(spec) and not isinstance(spec, type):
+        return replace(
+            spec,
+            **{f.name: _replace_norm(getattr(spec, f.name), norm) for f in fields(spec) if f.init},
+        )
+    return spec
+
+
+def with_norm_backend(stack_spec: ModuleSpec, norm_backend: str = "te") -> ModuleSpec:
+    """Return ``stack_spec`` with its norms built by ``norm_backend`` (a ``rmsnorm_impl`` value).
+
+    Every norm slot that names ``TENorm`` (layer, QK, MoE pre-MLP, MTP and final norms) names
+    ``get_norm_module_spec(norm_backend)`` instead; ``"te"`` returns ``stack_spec`` itself.
+    Norms fused into Transformer Engine linears are not separate slots and stay TE.
+    """
+    if norm_backend == "te":
+        return stack_spec
+    return _replace_norm(stack_spec, get_norm_module_spec(norm_backend))
 
 
 # Backward-compatible aliases

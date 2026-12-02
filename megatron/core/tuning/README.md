@@ -91,6 +91,11 @@ ops and fusions such as the MLA RoPE and mHC kernels) is covered, including thos
 imported before model configuration. Override `modules` to include another
 package; this replaces the default list.
 
+SSM kernel scopes, `config_invariant` names, and tuned tables recorded under
+`megatron.core.ssm.ops.{common,gdp,mamba2}` also match kernels at
+`megatron.core.ops.ssm.{common,gdp,mamba2}`. New recordings use the canonical
+names. A matching canonical table entry takes precedence over a historical one.
+
 Some covered kernels produce the same values whatever configuration they run.
 `config_invariant` lists them by qualified name (`module.function`); they keep
 Triton's timed choice under pinning, since pinning would only cost throughput,

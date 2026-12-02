@@ -4,4 +4,6 @@
 
 from megatron.core.ops._compat import deprecated_module
 
-__getattr__, __dir__ = deprecated_module(__name__, "megatron.core.ops.ssm.mamba2.ssd_chunk_state")
+__getattr__, __dir__ = deprecated_module(
+    __name__, "megatron.core.ops.ssm.mamba2.ssd_chunk_state", removal_version="0.24"
+)

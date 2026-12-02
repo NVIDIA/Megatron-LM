@@ -65,6 +65,18 @@ def kernel_module(autotuner) -> str:
     return getattr(fn, "__module__", "") or ""
 
 
+def kernel_module_names(autotuner) -> tuple[str, ...]:
+    """Names accepted by module scopes and tuned tables, canonical name first."""
+    module = kernel_module(autotuner)
+    prefix = "megatron.core.ops.ssm."
+    if module.startswith(prefix):
+        suffix = module.removeprefix(prefix)
+        if suffix.startswith(("common.", "gdp.", "mamba2.")):
+            # These kernel families retained their relative module names in the SSM move.
+            return module, f"megatron.core.ssm.ops.{suffix}"
+    return (module,)
+
+
 def tuning_key(autotuner, args, kwargs) -> str:
     """Shape/dtype signature for one autotuner invocation.
 
@@ -140,15 +152,15 @@ def deterministic_choice(
     block-size override, then the cheapest config.
     """
     name = kernel_name(autotuner)
-    qualified = f"{kernel_module(autotuner)}.{name}"
+    qualified_names = [f"{module}.{name}" for module in kernel_module_names(autotuner)]
+    qualified = qualified_names[0]
     if table is not None:
         key = tuning_key(autotuner, args, kwargs)
-        # Recordings name kernels by module; older tables use the bare function name.
-        tuned = table.lookup(qualified, key, candidates)
-        if tuned is None:
-            tuned = table.lookup(name, key, candidates)
-        if tuned is not None:
-            return tuned
+        # Prefer the current qualified name, then historical qualified and bare names.
+        for recorded_name in (*qualified_names, name):
+            tuned = table.lookup(recorded_name, key, candidates)
+            if tuned is not None:
+                return tuned
     filtered = filter_configs_by_block_sizes(candidates, block_sizes)
     if filtered:
         return filtered[0]

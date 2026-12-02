@@ -5,5 +5,5 @@
 from megatron.core.ops._compat import deprecated_module
 
 __getattr__, __dir__ = deprecated_module(
-    __name__, "megatron.core.ops.ssm.common.causal_conv1d_varlen"
+    __name__, "megatron.core.ops.ssm.common.causal_conv1d_varlen", removal_version="0.24"
 )

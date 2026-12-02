@@ -16,6 +16,7 @@ from typing_extensions import override
 
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.model_parallel_config import ModelParallelConfig
+from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
 from megatron.core.parallel_state import (
     get_expert_gtp_weight_remat_rank,
     get_global_memory_buffer,
@@ -505,21 +506,29 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         if self.reduce_scatter_embeddings:
             # Data format change to avoid explicit tranposes : [b s h] --> [s b h].
-            output_parallel = output_parallel.transpose(0, 1).contiguous()
+            output_parallel = output_parallel.transpose(0, 1)
             if self.use_inference_optimized_reduce_scatter and InferenceMode.is_active():
                 # Deferred to avoid circular import: inference_layers → TE → layers.
                 from .inference_layers import inference_reduce_scatter_to_sequence_parallel_region
 
+                # Passes the transposed view: the symmetric-memory paths copy it into their
+                # buffer in [s b h] layout directly, without a separate contiguous copy.
                 output = inference_reduce_scatter_to_sequence_parallel_region(
                     output_parallel, self.tp_group, self.config
                 )
             else:
                 output = reduce_scatter_to_sequence_parallel_region(
-                    output_parallel, group=self.tp_group
+                    output_parallel.contiguous(),
+                    group=self.tp_group,
+                    ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
                 )
         elif self.tp_group.size() > 1:
             # Reduce across all the model parallel GPUs.
-            output = reduce_from_tensor_model_parallel_region(output_parallel, group=self.tp_group)
+            output = reduce_from_tensor_model_parallel_region(
+                output_parallel,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
+            )
         else:
             output = output_parallel
         return output
@@ -615,13 +624,14 @@ def _linear_forward(
     )
     # Cross entropy transforms FP32 logits in place. Have TE write through a 2-D view of
     # the final-shaped allocation, then return the owning tensor rather than that view.
+    # cuBLASLt reads the bias in the output dtype, and TE >= 2.21 rejects any other bias dtype.
     te_general_gemm(
         weight,
         input_2d,
         out_dtype=output_dtype,
         layout="TN",
         out=output.view(-1, weight.size(0)),
-        bias=bias,
+        bias=None if bias is None else bias.to(output_dtype),
     )
     return output
 
@@ -1098,6 +1108,8 @@ def linear_with_grad_accumulation_and_async_allreduce(
                 )
                 linear_with_grad_accumulation_and_async_allreduce.warned = True
 
+    if gtp_remat_size > 1 and weight.requires_grad:
+        weight.record_wgrad_forward()
     return LinearWithGradAccumulationAndAsyncCommunication.apply(*args)
 
 
@@ -1356,6 +1368,7 @@ class ColumnParallelLinear(torch.nn.Module):
         weight: Optional[torch.Tensor] = None,
         runtime_gather_output: Optional[bool] = None,
         inference_tp_ag_barrier: bool = False,
+        output_dtype: Optional[torch.dtype] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Forward of ColumnParallelLinear
 
@@ -1372,6 +1385,8 @@ class ColumnParallelLinear(torch.nn.Module):
                 can copy-out the previous AG output. For more information, refer to
                 ``barrier_before`` in ``multimem_all_gather``
                 (``megatron.core.inference.communication.torch_symm_triton.collectives``).
+            output_dtype (torch.dtype, optional): GEMM output dtype for this call.
+                Default None means the `output_dtype` arg in the constructor will be used.
 
         Returns:
             - output
@@ -1446,7 +1461,7 @@ class ColumnParallelLinear(torch.nn.Module):
             ),
             tp_group=self.tp_group,
             gtp_remat_size=self.gtp_remat_size,
-            output_dtype=self.output_dtype,
+            output_dtype=self.output_dtype if output_dtype is None else output_dtype,
         )
 
         gather_output = self.gather_output
@@ -1760,10 +1775,16 @@ class RowParallelLinear(torch.nn.Module):
             output_ = output_parallel
         elif self.sequence_parallel:
             output_ = reduce_scatter_to_sequence_parallel_region(
-                output_parallel, group=self.tp_group
+                output_parallel,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
             )
         else:
-            output_ = reduce_from_tensor_model_parallel_region(output_parallel, group=self.tp_group)
+            output_ = reduce_from_tensor_model_parallel_region(
+                output_parallel,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
+            )
         if not self.skip_bias_add:
             output = (output_ + self.bias) if self.bias is not None else output_
             output_bias = None

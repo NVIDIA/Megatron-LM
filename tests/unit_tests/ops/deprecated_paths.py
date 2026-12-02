@@ -6,8 +6,12 @@ Generated alongside the forwarder modules; keep the two in sync.
 """
 
 FORWARDED = {
+    "megatron.core.tensor_parallel.cross_entropy": ("megatron.core.ops.loss.cross_entropy",),
+    "megatron.core.fusions.fused_cross_entropy": ("megatron.core.ops.loss.fused_cross_entropy",),
+    "megatron.core.fusions.fused_layer_norm": ("megatron.core.ops.norm.fused_layer_norm",),
+    "megatron.core.transformer.torch_norm": ("megatron.core.ops.norm.torch_norm",),
     "megatron.core.ssm.causal_conv1d": ("megatron.core.ops.ssm.common.causal_conv1d_cp",),
-    "megatron.core.ssm.utils": ("megatron.core.ops.ssm.common.checkpointing",),
+    "megatron.core.ssm.utils": ("megatron.core.ops.ssm.common.sharding",),
     "megatron.core.ssm.ssm_inference": ("megatron.core.ops.ssm.common.inference",),
     "megatron.core.ssm.packed_seq_helpers": ("megatron.core.ops.ssm.common.packed_seq",),
     "megatron.core.ssm.triton_cache_manager": ("megatron.core.ops.ssm.triton_cache_manager",),
@@ -34,7 +38,11 @@ FORWARDED = {
     "megatron.core.ssm.ops.mamba2.batch_invariant_decode_rows": (
         "megatron.core.ops.ssm.mamba2.batch_invariant_decode_rows",
     ),
+    "megatron.core.ssm.ops.mamba2.cudnn_ssd": ("megatron.core.ops.ssm.mamba2.cudnn_ssd",),
     "megatron.core.ssm.ops.mamba2.mamba_ssm": ("megatron.core.ops.ssm.mamba2.mamba_ssm",),
+    "megatron.core.ssm.ops.mamba2.mamba_ssm_replay": (
+        "megatron.core.ops.ssm.mamba2.mamba_ssm_replay",
+    ),
     "megatron.core.ssm.ops.mamba2.ssd_bmm": ("megatron.core.ops.ssm.mamba2.ssd_bmm",),
     "megatron.core.ssm.ops.mamba2.ssd_chunk_scan": ("megatron.core.ops.ssm.mamba2.ssd_chunk_scan",),
     "megatron.core.ssm.ops.mamba2.ssd_chunk_state": (
@@ -60,6 +68,7 @@ FORWARDED = {
     "megatron.core.ssm.gated_delta_net.common": ("megatron.core.ops.ssm.gated_delta.common",),
     "megatron.core.ssm.gated_delta_net.gdn": ("megatron.core.ops.ssm.gated_delta.gdn",),
     "megatron.core.ssm.gated_delta_net.gdn2": ("megatron.core.ops.ssm.gated_delta.gdn2",),
+    "megatron.core.ssm.gated_delta_net.kda": ("megatron.core.ops.ssm.gated_delta.kda",),
     "megatron.core.ssm.context_parallel": ("megatron.core.ops.ssm.context_parallel",),
     "megatron.core.ssm.context_parallel.chunkwise": (
         "megatron.core.ops.ssm.context_parallel.chunkwise",
@@ -68,14 +77,31 @@ FORWARDED = {
     "megatron.core.ssm.context_parallel.gdp_common": (
         "megatron.core.ops.ssm.context_parallel.gdp_common",
     ),
-    "megatron.core.ssm.context_parallel.gdp_cutedsl": (
-        "megatron.core.ops.ssm.context_parallel.gdp_cutedsl",
+    "megatron.core.ssm.context_parallel.gdp_cudnn": (
+        "megatron.core.ops.ssm.context_parallel.gdp_cudnn",
     ),
 }
 
 # Names each historical package re-exported, and the module that defines each. The
 # canonical packages export nothing; these stay available on the deprecated paths only.
 EXPORTS = {
+    "megatron.core.ssm.ssm_inference": {
+        "annotations": "megatron.core.ops.ssm.common.inference",
+        "List": "megatron.core.inference.config",
+        "NamedTuple": "megatron.core.inference.config",
+        "Optional": "megatron.core.ops.ssm.common.inference",
+        "Sequence": "megatron.core.inference.config",
+        "Tuple": "megatron.core.ops.ssm.common.inference",
+        "torch": "megatron.core.ops.ssm.common.inference",
+        "DynamicInferenceContext": "megatron.core.ops.ssm.common.inference",
+        "tensor_get_slice_after": "megatron.core.ops.ssm.common.inference",
+        "tensor_merge": "megatron.core.ops.ssm.common.inference",
+        "is_batch_invariant_mode_enabled": "megatron.core.ops.ssm.common.inference",
+        "is_using_quantization_scales": "megatron.core.ops.ssm.common.inference",
+        "SSMChunking": "megatron.core.inference.config",
+        "ssm_chunking": "megatron.core.inference.config",
+        "SSMDynamicInferenceMixin": "megatron.core.ops.ssm.common.inference",
+    },
     "megatron.core.ssm.ops": {
         "mamba_chunk_scan_combined_varlen": "megatron.core.ops.ssm.mamba2.ssd_combined",
         "causal_conv1d_varlen_fn": "megatron.core.ops.ssm.common.causal_conv1d_varlen",
@@ -91,10 +117,13 @@ EXPORTS = {
     "megatron.core.ssm.gated_delta_net": {
         "HAVE_FLA": "megatron.core.ops.ssm.gated_delta.common",
         "HAVE_FLA_GDN2": "megatron.core.ops.ssm.gated_delta.gdn2",
+        "HAVE_FLA_KDA": "megatron.core.ops.ssm.gated_delta.kda",
         "HAVE_TE_GDN": "megatron.core.extensions.transformer_engine",
         "GatedDeltaNet": "megatron.core.ops.ssm.gated_delta.gdn",
         "GatedDeltaNet2": "megatron.core.ops.ssm.gated_delta.gdn2",
         "GatedDeltaNetSubmodules": "megatron.core.ops.ssm.gated_delta.common",
+        "KimiDeltaAttention": "megatron.core.ops.ssm.gated_delta.kda",
+        "KimiDeltaAttentionSubmodules": "megatron.core.ops.ssm.gated_delta.kda",
         "causal_conv1d": "megatron.core.ops.ssm.gated_delta.common",
         "chunk_gated_delta_rule": "megatron.core.ops.ssm.gated_delta.common",
         "chunk_gdn2": "megatron.core.ops.ssm.gated_delta.gdn2",

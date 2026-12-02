@@ -3,16 +3,87 @@
 import warnings
 from dataclasses import InitVar, dataclass, field, replace
 from enum import Enum
-from typing import TYPE_CHECKING, List, Literal, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, List, Literal, NamedTuple, Optional, Sequence, Tuple, Union
 
 import torch
 
+from megatron.core.enums import Fp8Recipe
+from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import get_attr_wrapped_model
 
 if TYPE_CHECKING:
     from megatron.core.inference.shards_spec import InferenceShardSpec
+
+
+class SSMChunking(NamedTuple):
+    """Chunk-related facts shared by every SSM layer in a stack."""
+
+    chunk_size: int
+    """The mixer's configured chunk size."""
+
+    inference_chunk_size: int
+    """The chunk length the dynamic-inference prefill kernels actually run at."""
+
+    num_householder: int
+    """Householder copies for GDP, 1 for GDN, and 0 for other mixers."""
+
+
+def ssm_chunking(layer_type_list: List[str], layers: Sequence) -> Optional[SSMChunking]:
+    """Returns the chunking every SSM layer in a stack shares, or None.
+
+    None means the stack holds no recurrent layer, which happens on a pipeline
+    stage made up entirely of attention and MLP layers.
+
+    The stack is assumed homogeneous: one mixer type, one chunking. A mixed
+    stack would need a per-mixer alignment quantum and per-mixer chunk
+    descriptors, and nothing downstream models that, so it is rejected here
+    rather than silently taking the first layer's answer for every layer.
+
+    Args:
+        layer_type_list: Per-layer symbols, positionally matching `layers`. See
+            `megatron/core/models/hybrid/hybrid_layer_allocation.py`.
+        layers: The stack's layers.
+
+    Returns:
+        The shared `SSMChunking`, or None if no layer is recurrent.
+    """
+    from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+
+    chunking = None
+    first_layer_idx = None
+    for layer_idx, (layer_type, layer) in enumerate(zip(layer_type_list, layers)):
+        # Mamba-family mixers (including Gated Delta Product) hang off `.mixer`;
+        # Gated Delta Net registers its recurrent mixer in the attention slot.
+        if layer_type == Symbols.MAMBA:
+            mixer = getattr(layer, 'mixer', None)
+        elif layer_type == Symbols.GDN:
+            mixer = getattr(layer, 'self_attention', None)
+        else:
+            continue
+        if mixer is None:
+            continue
+
+        layer_chunking = SSMChunking(
+            chunk_size=mixer.chunk_size,
+            # The chunk length the inference kernels actually run at, which is
+            # not always `chunk_size`: the forked Gated Delta Product prefill
+            # kernels chunk at a fixed 64. Falls back to chunk_size for any
+            # mixer predating the property.
+            inference_chunk_size=getattr(mixer, 'ssm_inference_chunk_size', mixer.chunk_size),
+            # GDP and GDN (one Householder update) share the persistent chunk
+            # descriptors consumed by the inference prefill kernels.
+            num_householder=getattr(mixer, 'num_householder', 0) or 0,
+        )
+        if chunking is None:
+            chunking, first_layer_idx = layer_chunking, layer_idx
+        else:
+            assert layer_chunking == chunking, (
+                f"every SSM layer must share one chunking; layer {first_layer_idx} has "
+                f"{chunking} but layer {layer_idx} has {layer_chunking}"
+            )
+    return chunking
 
 
 @dataclass
@@ -79,7 +150,6 @@ class MambaInferenceStateConfig:
     ) -> Optional["MambaInferenceStateConfig"]:
         """Return recurrent inference state config for a Mamba or GDN hybrid model."""
         from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
-        from megatron.core.ops.ssm.common.inference import ssm_chunking
 
         decoder = get_attr_wrapped_model(model, "decoder")
         layer_type_list = getattr(decoder, "layer_type_list", None)
@@ -546,15 +616,16 @@ class InferenceConfig:
     Reserve one recurrent-state buffer for expert-parallel dummy forwards.
 
     Disaggregated handoff can retain every request-owned recurrent-state slot after its request
-    leaves the active batch. An idle EP rank still needs a state buffer for the dummy forward that
-    joins its peers' expert collectives. The reserved entry is outside normal request capacity and
-    is only allocated for hybrid models with expert parallelism.
+    leaves the active batch. An idle tp_ep rank still needs a state buffer for the dummy forward
+    that joins its peers' collectives. The reserved entry is outside normal request capacity and
+    is only allocated for hybrid models whose tp_ep group (expert TP x EP) has more than one rank.
     """
 
     max_tokens: Optional[int] = None
     """
     Max number of tokens to use for forward passes. This is primarily limited by prefill activation
-    memory usage. (Defaults to 16384).
+    memory usage. Must be divisible by the tensor parallel size. Batch-invariant inference also
+    requires alignment to the dynamic context's token rounding size. (Defaults to 16384).
     """
 
     unified_memory_level: int = 0
@@ -570,6 +641,14 @@ class InferenceConfig:
     """
     Mode used to determine how large tensors are handled by the allocate and deallocate methods.
     See `KVCacheManagementMode` for options.
+    """
+
+    start_suspended: bool = False
+    """
+    Construct the engine in the `SUSPENDED` state instead of `RUNNING`, so it can be built
+    before its weights are in place. CUDA-graph capture waits for the first `resume()`.
+    The inference-state buffers are still allocated at construction and are then held or
+    released according to `kv_cache_management_mode`, as after a regular `suspend()`.
     """
 
     # =================================
@@ -667,6 +746,24 @@ class InferenceConfig:
 
     num_speculative_tokens: int = 0
     """The number of speculative tokens to generate for decode steps."""
+
+    mamba_replay_ssm: bool = False
+    """For Mamba speculative decoding: enable ReplaySSM-style state management
+    (https://tridao.me/blog/2026/replayssm/). Instead of writing the SSM state to HBM every decode
+    step (and checkpointing per-draft states for rollback), keep a checkpoint state plus a small
+    per-(layer, slot) ring buffer of cached SSM inputs (post-conv `x`/`B` and raw `dt`).
+    Decode outputs are computed directly from the checkpoint and the cached inputs without
+    materializing intermediate states; the checkpoint is re-materialized only on (early-)flush
+    steps, and speculative rollback becomes a device-side ring-pointer move. Requires a per-head
+    scalar `A` (Mamba-2 / TIE_HDIM). Only affects the SSM state; conv-state rollback is
+    unchanged. No effect when `num_speculative_tokens == 0`."""
+
+    mamba_replay_buffer_len: int = 16
+    """ReplaySSM committed-history buffer length `B` (tokens). The logical flush threshold is
+    `L = B + W` where `W = 1 + num_speculative_tokens` is the verification-window length, and
+    the physical ring buffer is padded to the next power of two of `L`. A flush is scheduled one
+    window early (`write_pos + 2W > L`) so a full window always fits. Must satisfy `B >= W`.
+    Only used when `mamba_replay_ssm` is True."""
 
     enable_prefix_caching: bool = False
     """Whether to enable prefix caching for KV cache block sharing."""
@@ -766,6 +863,15 @@ class InferenceConfig:
     kv_transport_backend: Literal["nixl", "nccl"] = "nixl"
     """Backend for disaggregated KV and recurrent-state transfers."""
 
+    disaggregation_role: Optional[Literal["prefill", "decode"]] = None
+    """This engine's side of a prefill/decode split, or None when not disaggregated.
+
+    Must be set before the context is built: a decode context drops
+    ``prefix_caching_mamba_gb``, so one config can serve both roles. Native disaggregation
+    sets it from ``disaggregation_shards``; callers that build their own context set it
+    directly.
+    """
+
     # =================================
     # Logging config
     # =================================
@@ -807,6 +913,15 @@ class InferenceConfig:
     async_sched_mode: AsyncScheduleMode = AsyncScheduleMode.ASYNC
     """Mode used to schedule dynamic batching inference work. Defaults to async scheduling; use
     ``AsyncScheduleMode.LEGACY`` to disable it."""
+
+    gc_mode: Literal["default", "defer_full"] = "defer_full"
+    """Python garbage collection policy while the engine serves requests.
+
+    `default` keeps CPython's automatic collection unchanged.
+    `defer_full` keeps its collections of young objects and defers its full collections
+    (which would walk every live object of the process including the in-flight request states)
+    until the engine is idle, suspended, or shut down. Defaults to `defer_full`.
+    """
 
     logprobs_mode: Literal['raw_logprobs', 'processed_logprobs'] = 'raw_logprobs'
     """Whether log-probs of engine-sampled tokens are modified by the sampling parameters.
@@ -850,8 +965,93 @@ class InferenceConfig:
     only when model weights are guaranteed not to change across those boundaries.
     """
 
+    inference_shortcut_moe_overlap: bool = False
+    """Overlap routed Shortcut MoE work with the ordinary predecessor forward."""
+
+    def validate_shortcut_moe_model(self, model_config) -> None:
+        """Validate model compatibility before engine setup and CUDA graph capture."""
+        if not self.inference_shortcut_moe_overlap:
+            return
+        if not model_config.moe_shortcut_connection:
+            raise ValueError("inference_shortcut_moe_overlap requires Shortcut MoE")
+
+        if model_config.transformer_impl != "inference_optimized":
+            raise ValueError(
+                "inference_shortcut_moe_overlap requires "
+                "transformer_impl='inference_optimized' for the language model"
+            )
+        if model_config.params_dtype != torch.bfloat16:
+            raise ValueError("inference_shortcut_moe_overlap requires BF16 model parameters")
+        if model_config.fp4:
+            raise ValueError("Shortcut MoE overlap with FP4 requires further testing")
+        if model_config.fp8 and (
+            model_config.fp8_recipe != Fp8Recipe.mxfp8
+            or model_config.inference_grouped_gemm_backend != InferenceGroupedGemmBackend.FLASHINFER
+        ):
+            raise ValueError(
+                "Shortcut MoE overlap with FP8 requires fp8_recipe='mxfp8' and "
+                "inference_grouped_gemm_backend='flashinfer'. Other backends are intended for "
+                "testing, not performance. Other FP8 recipes require further testing."
+            )
+        if model_config.fp8 and model_config.activation_func_tanh_clamp_scale is None:
+            raise ValueError(
+                "MXFP8 shortcut overlap requires activation_func_tanh_clamp_scale "
+                "for FlashInfer CUTLASS; the routed path is not yet validated."
+            )
+        if model_config.context_parallel_size != 1:
+            raise ValueError("inference_shortcut_moe_overlap requires CP=1")
+        # TP > 1 is safe because every TP-group collective stays on the main stream: see
+        # ShortcutMoEBlock._forward_inference_overlap. These checks keep it that way.
+        if model_config.tensor_model_parallel_size > 1 and not model_config.sequence_parallel:
+            raise ValueError("inference_shortcut_moe_overlap with TP>1 requires sequence_parallel")
+        if model_config.moe_shared_expert_overlap:
+            # Would run the shared expert's TP collectives on a third stream.
+            raise ValueError(
+                "inference_shortcut_moe_overlap requires moe_shared_expert_overlap=False"
+            )
+        if model_config.inference_fuse_tp_communication:
+            # Its fused reduce-scatter writes the residual (the pair input) in place on the
+            # main stream while the shortcut stream reads that input.
+            raise ValueError(
+                "inference_shortcut_moe_overlap requires inference_fuse_tp_communication=False"
+            )
+        if model_config.inference_moe_token_dispatcher_type != "nvls":
+            raise ValueError("inference_shortcut_moe_overlap requires the NVLS dispatcher")
+        if model_config.inference_disable_triton_nvls_kernels:
+            raise ValueError("inference_shortcut_moe_overlap requires Triton NVLS kernels")
+        if model_config.fine_grained_activation_offloading:
+            raise ValueError(
+                "inference_shortcut_moe_overlap requires "
+                "fine_grained_activation_offloading=False"
+            )
+        if model_config.batch_invariant_mode:
+            raise ValueError(
+                "inference_shortcut_moe_overlap requires further testing with batch-invariant mode"
+            )
+
+    def resolve_pg_collection(self) -> ProcessGroupCollection:
+        """Return the configured process groups, falling back to the MPU globals.
+
+        This is the compatibility boundary for inference: engines and wrappers call it and can then
+        assume a collection, instead of each re-deriving one from global state. Resolution is lazy
+        so it happens after ``initialize_model_parallel``, not at config construction.
+
+        The fallback is returned without being stored on the config. ``pg_collection`` stays
+        ``None`` unless the caller set it, because the inference context and controller read that
+        field and treat ``None`` as "no explicit collection". Storing the global groups would
+        change which branch they take depending on which component resolved first, and would pin
+        the groups of one parallel-state initialization onto a long-lived config.
+        """
+        if self.pg_collection is not None:
+            return self.pg_collection
+        return ProcessGroupCollection.use_mpu_process_groups()
+
     def __post_init__(self, verbose: bool):
         self._verbose = verbose
+        if self.inference_shortcut_moe_overlap and self.num_speculative_tokens:
+            raise ValueError(
+                "Shortcut MoE overlap with speculative decoding requires further testing"
+            )
         self.async_sched_mode = AsyncScheduleMode(self.async_sched_mode)
         # Not capped at 1: alpha stopped being a blend weight when the score became
         # cache_score - alpha * relative_load, and values above 1 are meaningful --
@@ -871,6 +1071,11 @@ class InferenceConfig:
             raise ValueError(
                 f"Unsupported logprobs_mode {self.logprobs_mode!r}. "
                 "Supported modes: raw_logprobs, processed_logprobs."
+            )
+
+        if self.gc_mode not in ("default", "defer_full"):
+            raise ValueError(
+                f"Unsupported gc_mode {self.gc_mode!r}. Supported modes: default, defer_full."
             )
 
         # The speculative log-probs path does not yet apply processed-logprobs.

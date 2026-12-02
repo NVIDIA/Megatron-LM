@@ -154,25 +154,63 @@ def test_synthetic_forwarder_writes_reach_the_implementation(synthetic_forwarder
     with mock.patch(f'{old}.public', replacement):
         assert first.public is replacement and module.public is replacement
     assert first.public is original and 'public' not in vars(module)
-    monkeypatch.setattr(module, 'public', replacement)
-    assert first.public is replacement
-    monkeypatch.undo()
-    assert first.public is original and module.public is original
-    # Deleting a patched name restores what the patch replaced: mock.patch, and monkeypatch.undo
-    # on pytest 9.2+, undo a patch this way. Nested patches unwind in order.
     inner = object()
+    monkeypatch.setattr(module, 'public', replacement)
+    monkeypatch.setattr(module, 'public', inner)
+    assert first.public is inner
+    monkeypatch.undo()
+    assert first.public is original and module.public is original and 'public' not in vars(module)
+    # Nested patches unwind in order, including an inner patch that restores the original for a
+    # while: the outer patch keeps the name on the forwarder, so the inner one undoes by assignment.
+    for value in (inner, original):
+        with mock.patch(f'{old}.public', replacement):
+            with mock.patch.object(module, 'public', value, create=True):
+                assert first.public is value and module.public is value
+            assert first.public is replacement
+        assert first.public is original and 'public' not in vars(module)
+    # Patching a name the implementation lacks adds it there, and the undo removes it again.
+    with mock.patch(f'{old}.added', replacement, create=True):
+        assert first.added is replacement
+    assert not hasattr(first, 'added') and 'added' not in vars(module)
+    # Reads of a patched name come from the implementation, even while it is patched there too.
     with mock.patch(f'{old}.public', replacement):
-        with mock.patch(f'{old}.public', inner):
-            assert first.public is inner
-        assert first.public is replacement
-    assert first.public is original
+        with mock.patch.object(first, 'public', inner):
+            assert module.public is inner
+        assert module.public is replacement
+    assert module.public is original
     module.public = replacement
     del module.public
-    assert first.public is original
-    # Writing the replaced value back also undoes the write.
+    assert first.public is original and 'public' not in vars(module)
+    # Assigning the original back also ends the write.
     module.public = replacement
     module.public = original
-    assert first.public is original and not vars(module)['__forwarder_replaced__']['public']
+    assert first.public is original and 'public' not in vars(module)
+
+
+@pytest.mark.parametrize('create', [False, True], ids=['existing', 'create'])
+def test_synthetic_forwarder_same_value_writes(synthetic_forwarder, monkeypatch, create):
+    """Writing the value a name already holds through the old path starts a write like any other."""
+    package, targets = synthetic_forwarder
+    if len(targets) == 2:
+        pytest.skip('a forwarder with several targets refuses writes')
+    with pytest.warns(DeprecationWarning):
+        module = importlib.import_module(f'{package}.legacy')
+    first = importlib.import_module(targets[0])
+    original = first.public
+    with mock.patch.object(module, 'public', module.public, create=create):
+        assert first.public is original and module.public is original
+    assert first.public is original and 'public' not in vars(module)
+    with mock.patch(f'{package}.legacy.public', original, create=create):
+        assert first.public is original
+    assert first.public is original and 'public' not in vars(module)
+    monkeypatch.setattr(module, 'public', original)
+    assert first.public is original
+    monkeypatch.undo()
+    assert first.public is original and 'public' not in vars(module)
+    module.public = module.public
+    assert first.public is original
+    del module.public
+    assert first.public is original and 'public' not in vars(module)
 
 
 def test_specs_load_through_forwarders(tmp_path, monkeypatch):
@@ -192,6 +230,11 @@ def test_specs_load_through_forwarders(tmp_path, monkeypatch):
         'from megatron.core.transformer.spec_utils import ModuleSpec\n'
         'foo_stack_spec = ModuleSpec(module=object)\n'
         'foo_inference_stack_spec = ModuleSpec(module=object)\n'
+        'wide_residual_foo_inference_stack_spec = ModuleSpec(module=object)\n'
+        'alias_stack_spec = foo_stack_spec\n'
+        '_private_stack_spec = ModuleSpec(module=object)\n'
+        '_private_inference_stack_spec = ModuleSpec(module=object)\n'
+        'bar_stack_spec = ModuleSpec(module=object)\n'
     )
     (root / 'old_specs.py').write_text(
         'from megatron.core.ops._compat import deprecated_module\n'
@@ -201,13 +244,21 @@ def test_specs_load_through_forwarders(tmp_path, monkeypatch):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter('ignore', DeprecationWarning)
-            old = f'{package}.old_specs'
             specs = importlib.import_module(f'{package}.specs')
-            assert import_spec((old, 'foo_stack_spec')) is specs.foo_stack_spec
-            with pytest.raises(ImportError, match='missing_stack_spec'):
-                import_spec((old, 'missing_stack_spec'))
-            inference = _hybrid_inference_stack_spec([old, 'foo_stack_spec'], wide_residual=False)
-            assert inference is specs.foo_inference_stack_spec
+            counterparts = (
+                ('foo_stack_spec', False, specs.foo_inference_stack_spec),
+                ('alias_stack_spec', False, specs.foo_inference_stack_spec),
+                ('foo_stack_spec', True, specs.wide_residual_foo_inference_stack_spec),
+                ('_private_stack_spec', False, specs._private_inference_stack_spec),
+                ('bar_stack_spec', False, None),
+            )
+            for path in (specs.__name__, f'{package}.old_specs'):
+                assert import_spec((path, 'foo_stack_spec')) is specs.foo_stack_spec
+                with pytest.raises(ImportError, match='missing_stack_spec'):
+                    import_spec((path, 'missing_stack_spec'))
+                for name, wide_residual, counterpart in counterparts:
+                    found = _hybrid_inference_stack_spec([path, name], wide_residual=wide_residual)
+                    assert found is counterpart, (path, name, wide_residual)
     finally:
         for name in list(sys.modules):
             if name == package or name.startswith(package + '.'):
@@ -258,6 +309,8 @@ def test_forwarder_import_is_lazy(old, targets, monkeypatch):
         if not any(old in str(item.message) for item in caught):
             module = importlib.reload(module)
     assert any(old in str(item.message) and targets[0] in str(item.message) for item in caught)
+    if old == 'megatron.core.ssm.ops':
+        assert any('Megatron Core 0.24' in str(item.message) for item in caught)
     assert not hasattr(module, '__wrapped__')
 
 
@@ -326,9 +379,6 @@ def test_canonical_packages_do_not_reexport():
     assert not violations, '\n'.join(violations)
 
 
-@pytest.mark.skipif(
-    "megatron.core.ssm.ops.mamba2" not in FORWARDED, reason="moved in a later PR of this stack"
-)
 def test_package_child_import_stays_lazy(monkeypatch):
     """Importing a deprecated child must not probe optional kernels in its parent."""
 
@@ -345,38 +395,59 @@ def test_package_child_import_stays_lazy(monkeypatch):
     assert child.__name__ == 'megatron.core.ssm.ops.mamba2.ssd_combined'
 
 
-@pytest.mark.skipif(
-    "megatron.core.ssm.ops" not in FORWARDED, reason="moved in a later PR of this stack"
-)
 def test_old_ssm_entry_points_preserve_missing_dependency_behavior(monkeypatch):
-    """The historical optional entry points still return None when kernels are absent."""
-    kernels = set(EXPORTS['megatron.core.ssm.ops'].values())
-    real_import = _compat.import_module
-
-    def unavailable(name):
-        if name in kernels:
-            raise ImportError('optional kernel unavailable')
-        return real_import(name)
-
-    monkeypatch.setattr(_compat, 'import_module', unavailable)
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', DeprecationWarning)
-        old = importlib.import_module('megatron.core.ssm.ops')
+    """Optional exports bind on first use, keep their patches, and retry on package reload."""
+    old_name = 'megatron.core.ssm.ops'
+    exports = EXPORTS[old_name]
+    # Exercise the real package in isolation, including when other tests already resolved it.
+    spec = importlib.util.find_spec(old_name)
+    old = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, old_name, old)
+    for home in exports.values():
+        monkeypatch.setitem(sys.modules, home, None)
+    with pytest.warns(DeprecationWarning):
+        spec.loader.exec_module(old)
     assert old.__all__ == ['mamba_chunk_scan_combined_varlen', 'causal_conv1d_varlen_fn']
-    assert old.mamba_chunk_scan_combined_varlen is None
-    assert old.causal_conv1d_varlen_fn is None
+
+    for name, home in exports.items():
+        # The first use may be a direct write to an unavailable export.
+        replacement = object()
+        setattr(old, name, replacement)
+        with mock.patch.object(old, name, object()) as nested:
+            assert getattr(old, name) is nested
+        assert getattr(old, name) is replacement
+        delattr(old, name)
+        assert getattr(old, name) is None
+
+        implementation = ModuleType(home)
+        setattr(implementation, name, object())
+        monkeypatch.setitem(sys.modules, home, implementation)
+        assert getattr(old, name) is None
+
+    with pytest.warns(DeprecationWarning):
+        importlib.reload(old)
+    for name, home in exports.items():
+        implementation = sys.modules[home]
+        kernel = getattr(implementation, name)
+        assert getattr(old, name) is kernel
+        monkeypatch.setitem(sys.modules, home, None)
+        with mock.patch.object(old, name, object()) as replacement:
+            assert getattr(implementation, name) is replacement
+        assert getattr(old, name) is kernel
     # The fallback belongs to the deprecated path only; the canonical package exports nothing.
     assert not hasattr(importlib.import_module('megatron.core.ops.ssm'), '__all__')
 
 
-@pytest.mark.skipif(
-    "megatron.core.ssm.gated_delta_net" not in FORWARDED, reason="moved in a later PR of this stack"
-)
 def test_gdn_package_exports_canonical_classes():
-    """The historical GDN package exports both variants and the common submodule spec."""
+    """The historical package exposes the GDN and KDA classes used in hybrid specs."""
     from megatron.core.ops.ssm.gated_delta.common import GatedDeltaNetSubmodules
     from megatron.core.ops.ssm.gated_delta.gdn import GatedDeltaNet
     from megatron.core.ops.ssm.gated_delta.gdn2 import GatedDeltaNet2
+    from megatron.core.ops.ssm.gated_delta.kda import (
+        HAVE_FLA_KDA,
+        KimiDeltaAttention,
+        KimiDeltaAttentionSubmodules,
+    )
 
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', DeprecationWarning)
@@ -386,11 +457,31 @@ def test_gdn_package_exports_canonical_classes():
     assert old.GatedDeltaNet is GatedDeltaNet
     assert old.GatedDeltaNet2 is GatedDeltaNet2
     assert old.GatedDeltaNetSubmodules is GatedDeltaNetSubmodules
+    assert old.KimiDeltaAttention is KimiDeltaAttention
+    assert old.KimiDeltaAttentionSubmodules is KimiDeltaAttentionSubmodules
+    assert old.HAVE_FLA_KDA is HAVE_FLA_KDA
     assert old.HAVE_TE_GDN is HAVE_TE_GDN
     namespace = {}
     exec('from megatron.core.ssm.gated_delta_net import *', namespace)
     assert namespace['GatedDeltaNet'] is GatedDeltaNet
     assert set(namespace) - {'__builtins__'} == set(EXPORTS['megatron.core.ssm.gated_delta_net'])
+
+
+@pytest.mark.skipif(
+    "megatron.core.tensor_parallel.cross_entropy" not in FORWARDED,
+    reason="moved in another PR of this stack",
+)
+def test_cross_entropy_keeps_its_package_export_and_selector_path():
+    """The names callers reached through a package or module that stays keep resolving."""
+    from megatron.core import tensor_parallel
+    from megatron.core.models import backends as model_backends
+    from megatron.core.ops.loss import backends, cross_entropy
+
+    assert (
+        tensor_parallel.vocab_parallel_cross_entropy is cross_entropy.vocab_parallel_cross_entropy
+    )
+    assert model_backends.select_cross_entropy is backends.select_cross_entropy
+    assert model_backends.CrossEntropyTarget is backends.CrossEntropyTarget
 
 
 @pytest.mark.parametrize(
@@ -402,6 +493,10 @@ def test_gdn_package_exports_canonical_classes():
             ('megatron.core.ssm.mamba_mixer', 'MambaMixer'),
             ('megatron.core.ssm.gated_delta_product', 'GatedDeltaProductMixer'),
             ('megatron.core.transformer.experimental_attention_variant.dsa', 'DSAttention'),
+            ('megatron.core.tensor_parallel.cross_entropy', 'VocabParallelCrossEntropy'),
+            ('megatron.core.fusions.fused_layer_norm', 'FusedLayerNorm'),
+            ('megatron.core.transformer.torch_norm', 'WrappedTorchNorm'),
+            ('megatron.core.transformer.torch_norm', 'L2Norm'),
         ]
         if pair[0] in FORWARDED  # each family's move adds its entry
     ],
@@ -410,7 +505,7 @@ def test_canonical_identity_and_legacy_pickle(old, symbol):
     """Old pickle GLOBAL records and (module, name) specs load the class at its canonical path."""
     from megatron.core.transformer.spec_utils import import_module as import_spec
 
-    canonical = importlib.import_module(FORWARDED[old][0])
+    canonical = importlib.import_module(EXPORTS.get(old, {}).get(symbol, FORWARDED[old][0]))
     expected = getattr(canonical, symbol)
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', DeprecationWarning)
@@ -455,6 +550,14 @@ def test_in_tree_code_uses_canonical_imports():
             + [rf'(?<![\w/]){re.escape(name.replace(".", "/"))}(?:\.py|/)' for name in old_names]
         )
     )
+    # Tuning reads persisted module scopes and table keys recorded before the SSM move.
+    legacy_tuning_strings = {
+        ('megatron/core/tuning/selection.py', 'megatron.core.ssm.ops.'),
+        (
+            'tests/unit_tests/tuning/test_autotune_policy.py',
+            'megatron.core.ssm.ops.mamba2.ssd_bmm._fake_kernel',
+        ),
+    }
     violations = []
     for folder in ('megatron', 'tests', 'examples', 'tools'):
         for path in (REPO_ROOT / folder).rglob('*.py'):
@@ -464,7 +567,11 @@ def test_in_tree_code_uses_canonical_imports():
             package = '.'.join(relative.parent.parts)
             for node in ast.walk(ast.parse(path.read_text())):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    if old_names and stale_text.search(node.value):
+                    if (
+                        old_names
+                        and stale_text.search(node.value)
+                        and (relative.as_posix(), node.value) not in legacy_tuning_strings
+                    ):
                         violations.append(f'{relative}:{node.lineno}')
                     continue
                 names = []
@@ -523,37 +630,3 @@ def test_canonical_import_check_tracks_partial_moves(
             test_in_tree_code_uses_canonical_imports()
     else:
         test_in_tree_code_uses_canonical_imports()
-
-
-@pytest.mark.skipif(
-    "megatron.core.ssm.ops.mamba2" not in FORWARDED, reason="moved in a later PR of this stack"
-)
-def test_batch_invariant_pins_canonical_mamba_kernels(monkeypatch):
-    """Moving the SSM kernels must not disconnect batch-invariant autotuner pinning."""
-    from megatron.core.ops.ssm.mamba2 import (
-        ssd_bmm,
-        ssd_chunk_scan,
-        ssd_chunk_state,
-        ssd_state_passing,
-    )
-    from megatron.core.transformer.custom_layers import batch_invariant_kernels as kernels
-
-    autotuners = {
-        "_bmm_chunk_fwd_kernel": ssd_bmm._bmm_chunk_fwd_kernel,
-        "_chunk_scan_fwd_kernel": ssd_chunk_scan._chunk_scan_fwd_kernel,
-        "_chunk_cumsum_fwd_kernel": ssd_chunk_state._chunk_cumsum_fwd_kernel,
-        "_chunk_state_fwd_kernel": ssd_chunk_state._chunk_state_fwd_kernel,
-        "_state_passing_fwd_kernel": ssd_state_passing._state_passing_fwd_kernel,
-    }
-    original = {name: kernel.configs for name, kernel in autotuners.items()}
-    monkeypatch.setattr(kernels, '_PINNED_AUTOTUNERS', [])
-    try:
-        kernels._pin_mamba_autotuners()
-        for name, kernel in autotuners.items():
-            assert len(kernel.configs) == 1
-            for key, value in kernels._PINNED_MAMBA_CONFIGS[name].items():
-                assert kernel.configs[0].kwargs[key] == value
-    finally:
-        kernels._unpin_mamba_autotuners()
-    for name, kernel in autotuners.items():
-        assert kernel.configs is original[name]

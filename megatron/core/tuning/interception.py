@@ -55,13 +55,16 @@ def active_policy() -> AutotunePolicy | None:
 def _scope(autotuner, policy: AutotunePolicy):
     scope = _scopes.get(autotuner)
     if scope is None:
-        module = selection.kernel_module(autotuner)
+        modules = selection.kernel_module_names(autotuner)
         name = selection.kernel_name(autotuner)
-        qualified = f"{module}.{name}"
         in_scope = any(
-            module == prefix or module.startswith(prefix + ".") for prefix in policy.modules
+            module == prefix or module.startswith(prefix + ".")
+            for module in modules
+            for prefix in policy.modules
         )
-        scope = (module, name, qualified, in_scope, qualified in policy.config_invariant)
+        invariant = any(f"{module}.{name}" in policy.config_invariant for module in modules)
+        module = modules[0]
+        scope = (module, name, f"{module}.{name}", in_scope, invariant)
         _scopes[autotuner] = scope
     return scope
 

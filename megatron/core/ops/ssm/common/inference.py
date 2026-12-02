@@ -48,7 +48,7 @@ it does not pollute the dynamic decode/prefill hooks defined here.
 
 from __future__ import annotations
 
-from typing import List, NamedTuple, Optional, Sequence, Tuple
+from typing import Optional, Tuple
 
 import torch
 
@@ -61,75 +61,6 @@ from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
 from megatron.core.utils import is_using_quantization_scales
-
-
-class SSMChunking(NamedTuple):
-    """Chunk-related facts shared by every SSM layer in a stack."""
-
-    chunk_size: int
-    """The mixer's configured chunk size."""
-
-    inference_chunk_size: int
-    """The chunk length the dynamic-inference prefill kernels actually run at."""
-
-    num_householder: int
-    """Householder copies for GDP, 1 for GDN, and 0 for other mixers."""
-
-
-def ssm_chunking(layer_type_list: List[str], layers: Sequence) -> Optional[SSMChunking]:
-    """Returns the chunking every SSM layer in a stack shares, or None.
-
-    None means the stack holds no recurrent layer, which happens on a pipeline
-    stage made up entirely of attention and MLP layers.
-
-    The stack is assumed homogeneous: one mixer type, one chunking. A mixed
-    stack would need a per-mixer alignment quantum and per-mixer chunk
-    descriptors, and nothing downstream models that, so it is rejected here
-    rather than silently taking the first layer's answer for every layer.
-
-    Args:
-        layer_type_list: Per-layer symbols, positionally matching `layers`. See
-            `megatron/core/models/hybrid/hybrid_layer_allocation.py`.
-        layers: The stack's layers.
-
-    Returns:
-        The shared `SSMChunking`, or None if no layer is recurrent.
-    """
-    from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
-
-    chunking = None
-    first_layer_idx = None
-    for layer_idx, (layer_type, layer) in enumerate(zip(layer_type_list, layers)):
-        # Mamba-family mixers (including Gated Delta Product) hang off `.mixer`;
-        # Gated Delta Net registers its recurrent mixer in the attention slot.
-        if layer_type == Symbols.MAMBA:
-            mixer = getattr(layer, 'mixer', None)
-        elif layer_type == Symbols.GDN:
-            mixer = getattr(layer, 'self_attention', None)
-        else:
-            continue
-        if mixer is None:
-            continue
-
-        layer_chunking = SSMChunking(
-            chunk_size=mixer.chunk_size,
-            # The chunk length the inference kernels actually run at, which is
-            # not always `chunk_size`: the forked Gated Delta Product prefill
-            # kernels chunk at a fixed 64. Falls back to chunk_size for any
-            # mixer predating the property.
-            inference_chunk_size=getattr(mixer, 'ssm_inference_chunk_size', mixer.chunk_size),
-            # GDP and GDN (one Householder update) share the persistent chunk
-            # descriptors consumed by the inference prefill kernels.
-            num_householder=getattr(mixer, 'num_householder', 0) or 0,
-        )
-        if chunking is None:
-            chunking, first_layer_idx = layer_chunking, layer_idx
-        else:
-            assert layer_chunking == chunking, (
-                f"every SSM layer must share one chunking; layer {first_layer_idx} has "
-                f"{chunking} but layer {layer_idx} has {layer_chunking}"
-            )
-    return chunking
 
 
 class SSMDynamicInferenceMixin:
@@ -147,6 +78,7 @@ class SSMDynamicInferenceMixin:
         batch_indices: torch.Tensor,
         intermediate_conv_state: torch.Tensor = None,
         intermediate_ssm_state: torch.Tensor = None,
+        replay_context: Optional[DynamicInferenceContext] = None,
     ) -> torch.Tensor:
         """Run the single-token-per-request decode kernels.
 
@@ -161,6 +93,10 @@ class SSMDynamicInferenceMixin:
                 intermediate sequence steps (speculative decoding).
             intermediate_ssm_state: Optional buffer for storing SSM states at
                 intermediate sequence steps (speculative decoding).
+            replay_context: The dynamic inference context when ReplaySSM is enabled
+                (`context.mamba_replay` is set), else None. Mamba-2 reads its ring buffers
+                and cursors from `context.mamba_replay`; other variants must assert it is
+                None.
 
         Returns `[decode_req_count, seq_len, d_inner]`; updates state in place.
         Variants that do not yet support speculative decoding should assert
@@ -244,10 +180,12 @@ class SSMDynamicInferenceMixin:
                 batch_indices=context.mamba_metadata.batch_indices_decode,
                 intermediate_conv_state=int_conv_state,
                 intermediate_ssm_state=int_ssm_state,
+                replay_context=(
+                    context if getattr(context, "mamba_replay", None) is not None else None
+                ),
             )
-            # Flatten back to [N*S, 1, d] to match the merge logic. reshape, not view: with
-            # speculative decoding, some kernels (e.g. GatedDeltaProduct) return a
-            # non-contiguous [N, S, d].
+            # Flatten back to [N*S, 1, d] to match the merge logic. reshape, not view: a
+            # decode kernel may return a non-contiguous [N, S, d].
             y_decode = y_decode.reshape(decode_token_count, 1, -1)
 
         # --- Prefill partition -------------------------------------------

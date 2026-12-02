@@ -1,14 +1,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Gated Delta Net (GDN) family of operations.
+"""Gated DeltaNet (GDN), GDN2 and Kimi Delta Attention (KDA) operations.
 
-``common`` holds the shared base class, submodule spec, context-parallel all-to-alls
-and ``GatedDeltaRuleInterface``, the keyword call surface both recurrences share.
-``gdn`` (scalar gates) and ``gdn2`` (channel-wise gates) hold the two variants and
-their Torch reference recurrences. Each module owns its parameters, context-parallel
-execution and checkpoint mappings; global inference-cache allocation stays outside.
-
-Inputs use BTHD layout and optional initial/final states are BHKV. FLA supplies the
-packed training kernels and GDN's recurrent inference; the Torch references back
-deterministic mode and reject packed ``cu_seqlens``.
+The recurrences consume Q, K and V in batch, sequence, head, channel order.
+GDN uses scalar gates, GDN2 and KDA use channel-wise gates. The mixers own
+their projections and checkpoint mappings. With headwise context parallelism,
+they exchange sequence shards for head shards using the supplied process group.
 """

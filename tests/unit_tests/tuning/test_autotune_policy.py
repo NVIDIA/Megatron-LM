@@ -440,6 +440,43 @@ def test_default_scope_covers_in_tree_kernels_and_exempts_invariant_ones():
         assert kernel not in policy.config_invariant
 
 
+@pytest.mark.parametrize(
+    "scope_suffix,expected", [("", True), (".ops.gdp", True), (".ops.gd", False)]
+)
+def test_moved_ssm_kernel_keeps_explicit_scope_and_invariant(scope_suffix, expected):
+    from megatron.core.tuning import interception
+
+    legacy_root = "megatron.core.ssm"
+    module = "megatron.core.ops.ssm.gdp.chunk_h"
+    tuner = _Autotuner([CHEAP, FAST], module=module)
+    policy = AutotunePolicy(
+        modules=(legacy_root + scope_suffix,),
+        config_invariant=(f"{legacy_root}.ops.gdp.chunk_h._fake_kernel",),
+    )
+    _, _, qualified, in_scope, invariant = interception._scope(tuner, policy)
+    assert qualified == f"{module}._fake_kernel"
+    assert in_scope is expected
+    assert invariant
+
+
+def test_moved_ssm_kernel_uses_legacy_tuning_table(tmp_path):
+    module = "megatron.core.ops.ssm.mamba2.ssd_bmm"
+    tuner = _Autotuner([CHEAP, FAST], module=module)
+    legacy = "megatron.core.ssm.ops.mamba2.ssd_bmm._fake_kernel"
+    entries = {
+        f"{module}._fake_kernel": {"seqlen=4096": selection.config_data(CHEAP)},
+        legacy: {"*": selection.config_data(FAST)},
+    }
+    table_mod.write("test_arch", entries, tmp_path / "test_arch.json")
+    table = table_mod.load("test_arch", table_path=(tmp_path,))
+    assert (
+        selection.deterministic_choice(tuner, tuner.configs, (None, 8192), {}, table=table) is FAST
+    )
+    assert (
+        selection.deterministic_choice(tuner, tuner.configs, (None, 4096), {}, table=table) is CHEAP
+    )
+
+
 def test_record_path_is_expanded_and_must_be_a_prefix(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     assert AutotunePolicy(record_path="~/rec").record_path == os.path.join(str(tmp_path), "rec")

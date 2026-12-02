@@ -33,16 +33,20 @@ megatron/core/ops/
 ├── _backends.py           require(): construction-time optional-dependency checks
 ├── _compat.py             deprecated_module(): forwarders for moved import paths
 ├── ssm/
-│   ├── common/            causal_conv1d_cp, packing, checkpointing, inference mixin
+│   ├── common/            causal_conv1d_cp, packing, sharding, inference mixin
 │   ├── mamba2/            mixer.py, context_parallel.py, SSD kernels
-│   ├── gated_delta/       common.py, gdn.py, gdn2.py
+│   ├── gated_delta/       common.py, gdn.py, gdn2.py, kda.py
 │   ├── gdp/               mixer.py, context_parallel.py, kernels
-│   └── context_parallel/  chunkwise CP protocol and the FLA / CuTeDSL GDP adapters
-└── attention/
-    ├── dsa/               modules.py, layout/masking, kernels/, TileLang & cuDNN adapters
-    ├── csa/               modules.py
-    ├── mla.py             absorbed MLA
-    └── dsv4.py            DeepSeek-v4 hybrid attention
+│   └── context_parallel/  chunkwise CP protocol and the FLA / cuDNN GDP adapters
+├── attention/
+│   ├── dsa/               modules.py, layout/masking, kernels/, TileLang & cuDNN adapters
+│   ├── csa/               modules.py
+│   ├── mla.py             absorbed MLA
+│   └── dsv4.py            DeepSeek-v4 hybrid attention
+├── collectives/           ordered rank/shard folds and symmetric-memory pulls
+├── linear/                ordered row-parallel GEMMs, scratch ownership, and autograd
+├── loss/                  vocab-parallel cross entropy, fixed-order sums, and selectors
+└── norm/                  norm builder protocols, Torch and Apex norm modules
 ```
 
 A family gains `backends.py` and `reference.py` when it adopts the selector pattern
@@ -50,9 +54,9 @@ below; until then its module carries the availability checks it had before the m
 
 | Location | Contents |
 | --- | --- |
-| `ssm/common` | Convolution, packing, checkpoint helpers and per-operation inference execution |
+| `ssm/common` | Convolution, packing, head and checkpoint sharding, and per-operation inference execution |
 | `ssm/mamba2` | `mixer.py`, context-parallel transforms, SSD training and inference kernels |
-| `ssm/gated_delta` | GDN/GDN2 modules, reference recurrences and FLA adapters |
+| `ssm/gated_delta` | GDN, GDN2 and KDA mixers, reference recurrences and backend adapters |
 | `ssm/gdp` | `mixer.py`, context-parallel transforms, training adapters and inference kernels |
 | `ssm/context_parallel` | Chunkwise SSM communication and GDP backend implementations |
 | `attention/dsa` | `modules.py`, layout/masking, indexer loss, reference and fused adapters |
@@ -60,6 +64,8 @@ below; until then its module carries the availability checks it had before the m
 | `attention/csa` | `modules.py` with compressor/indexer/attention modules and reference kernels |
 | `attention/mla.py` | Absorbed MLA operation and its projection/layout helpers |
 | `attention/dsv4.py` | DeepSeek-v4 hybrid attention operation |
+| `loss` | `backends.py` (`select_cross_entropy` and the `CrossEntropyTarget` contract), eager and `jit_fuser` vocab-parallel cross entropy |
+| `norm` | `torch_norm.py` (builder protocols, `WrappedTorchNorm`, `L2Norm`) and Apex's `FusedLayerNorm` |
 
 Within a family the file roles are fixed:
 
@@ -238,6 +244,46 @@ Say DSA gains a third fused backend, `flashinfer`, next to `tilelang` and `cudnn
    `reference.py` for the new hooks, and run the existing DSA suites with the new
    backend name.
 
+## Liger vocab-parallel cross entropy
+
+Install `liger-kernel>=0.8.5` (the dev image has it) and select
+`--cross-entropy-loss-fusion --cross-entropy-fusion-impl liger`. Full-iteration CUDA
+graphs can capture it: it makes no host syncs.
+
+## Adding a cross-entropy or normalization backend
+
+These two families are chosen through `BackendSpecProvider` (see Selection
+below), not by an operation constructor. Say a library `foo` provides both.
+
+- **Cross entropy.** Write `loss/foo_cross_entropy.py` with a target of the
+  `CrossEntropyTarget` shape, `loss = target(logits, labels, tp_group)`; the
+  target owns every reduction over `tp_group`. Add `"foo"` to the accepted values
+  of `cross_entropy_fusion_impl` and give it a branch in `select_cross_entropy`
+  (`loss/backends.py`) that checks the library with `require`, so the other
+  values never import it. Every provider asks that selector, so the choice does
+  not depend on which provider builds the rest of the model.
+- **Normalization.** Write `norm/foo_norm.py` with a module built as a
+  `LayerNormBuilder` (`config=`, `hidden_size=`, `eps=`) and satisfying
+  `LayerNormInterface`. Use the parameter names the existing norms use (`weight`,
+  and `bias` for LayerNorm) so a checkpoint loads under either backend. The
+  provider that offers it returns it from `layer_norm(rms_norm=..., for_qk=...,
+  has_residual=...)`; providers stay in `models/` and `extensions/`. A backend that
+  `rmsnorm_impl` selects is also a branch in `get_norm_module_spec` (`norm/backends.py`),
+  which `with_norm_backend` puts in every norm slot of a HybridModel stack spec.
+- **Tests:** parity against `cross_entropy.vocab_parallel_cross_entropy` or the
+  Torch norm, including backward and TP > 1 for cross entropy; a missing library
+  is an `ImportError` naming the backend when it is selected; the existing values
+  never import it.
+
+## Liger RMSNorm
+
+Install `liger-kernel>=0.8.5` (the dev image has it) and select `--normalization RMSNorm
+--rmsnorm-impl liger` for HybridModel; GPTModel rejects it. The Hybrid builders then build the
+stack spec with `with_norm_backend(spec, "liger")`, whose norm slots (layer, QK, MoE pre-MLP,
+MTP and final norms) name Liger's RMSNorm. Norms fused into a Transformer Engine linear, Mamba's
+gated norm and norms built outside the spec stay Transformer Engine. It is not a speedup: Liger
+is usually slower than Transformer Engine's norms.
+
 ## Dependency checks
 
 Optional kernel libraries are checked once, at construction, with
@@ -285,7 +331,9 @@ directly. This is the pattern used by the new-operation recipe above.
 
 `BackendSpecProvider` in `megatron/core/models/backends.py` supplies the existing
 model-spec components, such as parallel linear layers, normalization, attention,
-and cross entropy. It does not currently provide SSM or sparse-attention kernel
+and cross entropy. Its cross-entropy slot asks `loss/backends.py`'s
+`select_cross_entropy`, and its `layer_norm` slot returns a `norm` module or
+Transformer Engine's. It does not currently provide SSM or sparse-attention kernel
 slots. Keep operation-local kernel selection in the family until an extension
 to that provider interface and its callers is implemented together.
 
@@ -311,20 +359,20 @@ A forwarder provides the following compatibility behavior:
   `__module__` keep working, and every object is the canonical one.
 - Writes go where reads come from. Assigning a name on a forwarder, including
   `mock.patch` and `monkeypatch.setattr` on the old path, changes the module that
-  defines it. Deleting the name, which is how those tools undo a patch, restores
-  the value the write replaced, so nested patches unwind in order. A forwarder with
-  several targets has no single home for a name, so writing through it raises
-  `AttributeError`.
-- The forwarders are scheduled for removal in the version recorded by
-  `_compat.REMOVAL_VERSION`. In-tree code must use canonical paths, in imports
-  and in strings such as patch targets; a unit test enforces this.
+  defines it, and reads of the name still come from there. Until the write is
+  undone the forwarder also holds the name, as a patched module would, so those
+  tools undo nested patches by assignment and the outermost one by deletion, which
+  restores what the implementation held before. A forwarder with several targets
+  has no single home for a name, so writing through it raises `AttributeError`.
+- The deprecation warning names the removal version for that path. In-tree code must use
+  canonical paths in imports and in strings such as patch targets; a unit test enforces this.
 
 A historical package that re-exported names from its modules passes them as
 `exports={name: defining_module}`. Those names resolve from their defining modules
 and form the forwarder's `__all__`, and they are recorded in the table's `EXPORTS`.
-The canonical package does not re-export them, and any compatibility fallback, such
-as an optional entry point that was `None` without its kernels, stays in the
-forwarder.
+The canonical package does not re-export them. If an entry point historically
+returned `None` when its defining module could not be imported, list it in
+`optional_exports={name: defining_module}` on the forwarder.
 
 Module `__file__` names the forwarder; use the canonical module when inspecting
 implementation source.

@@ -4,4 +4,6 @@
 
 from megatron.core.ops._compat import deprecated_module
 
-__getattr__, __dir__ = deprecated_module(__name__, "megatron.core.ops.ssm.common.causal_conv1d_cp")
+__getattr__, __dir__ = deprecated_module(
+    __name__, "megatron.core.ops.ssm.common.causal_conv1d_cp", removal_version="0.24"
+)

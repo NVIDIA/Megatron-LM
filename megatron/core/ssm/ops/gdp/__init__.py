@@ -18,4 +18,5 @@ __getattr__, __dir__ = deprecated_module(
         "build_gdp_chunk_descriptors": "megatron.core.ops.ssm.gdp.metadata",
         "max_gdp_chunk_counts": "megatron.core.ops.ssm.gdp.metadata",
     },
+    removal_version="0.24",
 )
