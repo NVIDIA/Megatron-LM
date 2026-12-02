@@ -19,6 +19,8 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from weakref import WeakKeyDictionary
 
+from typing import Any
+
 import torch
 from torch import nn
 
@@ -141,6 +143,11 @@ class FsdpContext:
             if overlap_outer_communication
             else self.inner_reduction_stream
         )
+        # With a separate all-gather stream, parameter groups on different meshes (for example
+        # dense parameters gathered over NVLink and experts over the network) each get their
+        # own, so their gathers do not queue behind each other.
+        self._separate_allgather_streams = overlap_allgather_reduction
+        self._allgather_streams: dict[tuple, torch.cuda.Stream] = {}
 
     @property
     def gradient_finalization_mode(self) -> GradientFinalizationMode:
@@ -222,6 +229,33 @@ class FsdpContext:
     def current_stream(self) -> torch.cuda.Stream:
         """Current stream on this context's device."""
         return torch.cuda.current_stream(self.allgather_stream.device)
+
+    def allgather_stream_for(self, mesh: Any) -> torch.cuda.Stream:
+        """All-gather stream for parameter groups on ``mesh`` (keyed by its shape and ranks).
+
+        The first mesh uses ``allgather_stream``; with a separate all-gather stream, each other
+        mesh gets its own.
+        """
+        if not self._separate_allgather_streams or mesh is None:
+            return self.allgather_stream
+        key = (tuple(mesh.mesh.shape), tuple(mesh.mesh.flatten().tolist()))
+        stream = self._allgather_streams.get(key)
+        if stream is None:
+            stream = (
+                self.allgather_stream
+                if not self._allgather_streams
+                else torch.cuda.Stream(self.allgather_stream.device)
+            )
+            self._allgather_streams[key] = stream
+        return stream
+
+    def allgather_streams(self) -> list[torch.cuda.Stream]:
+        """Every all-gather stream in use, the default one first."""
+        streams = [self.allgather_stream]
+        for stream in self._allgather_streams.values():
+            if stream is not self.allgather_stream:
+                streams.append(stream)
+        return streams
 
     @contextmanager
     def finalize_gradients(

@@ -355,7 +355,8 @@ class FsdpModule:
             try:
                 for group in self._parameter_groups:
                     group._retain_unsharded_storage = True
-                self.context.allgather_stream.wait_stream(self.context.current_stream())
+                for stream in self.context.allgather_streams():
+                    stream.wait_stream(self.context.current_stream())
                 if weight_slot is not None:
                     weight_slot.bind(self)
                     self._cuda_graph_weight_slot = weight_slot
@@ -470,7 +471,8 @@ class FsdpModule:
         torch.cuda.nvtx.range_push(self._nvtx_label("forward"))
 
         if self.is_root():
-            context.allgather_stream.wait_stream(context.current_stream())
+            for stream in context.allgather_streams():
+                stream.wait_stream(context.current_stream())
 
         if context.is_recording_execution_order:
             # The first iteration is training. Include recomputation so replay
@@ -505,7 +507,8 @@ class FsdpModule:
         External schedulers invoking this directly (rather than through the
         automatic ``pre_forward`` hook) must first synchronize the all-gather
         stream on the root by calling
-        ``context.allgather_stream.wait_stream(context.current_stream())``
+        ``stream.wait_stream(context.current_stream())`` for every stream in
+        ``context.allgather_streams()``
         before this when ``self.is_root()``; the automatic forward path
         performs that root sync in ``pre_forward()`` immediately before this.
         """
@@ -573,7 +576,7 @@ class FsdpModule:
         # weights serve both phases already.
         if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
             phase = None
-        allgather_stream = self.context.allgather_stream
+        allgather_stream = self._allgather_stream
         # Storage that outlived the last release may still be read by the compute before it;
         # refresh or gather into it only after that. A capture cannot wait on events recorded
         # before it; its start already orders the all-gather stream after earlier compute.
@@ -626,7 +629,7 @@ class FsdpModule:
             groups_to_release = self._parameter_groups
         if not groups_to_release:
             return
-        allgather_stream = self.context.allgather_stream
+        allgather_stream = self._allgather_stream
         compute_stream = self.context.current_stream()
         slot = self._cuda_graph_weight_slot
         policy = self._schedule_policy
@@ -766,6 +769,12 @@ class FsdpModule:
     def parameter_groups(self) -> tuple[FsdpParameterGroup, ...]:
         """Parameter groups owned by this FsdpModule."""
         return self._parameter_groups
+
+    @property
+    def _allgather_stream(self) -> torch.cuda.Stream:
+        """All-gather stream for this FsdpModule's mesh; see ``FsdpContext.allgather_stream_for``."""
+        mesh = self._parameter_groups[0].mesh if self._parameter_groups else None
+        return self.context.allgather_stream_for(mesh)
 
     @property
     def num_parameter_elements(self) -> int:

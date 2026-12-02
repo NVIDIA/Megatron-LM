@@ -496,6 +496,36 @@ def test_communication_stream_assignment(
         assert context.outer_reduction_stream != context.allgather_stream
 
 
+@pytest.mark.parametrize("overlap_allgather_reduction", [False, True])
+def test_each_mesh_gets_its_own_allgather_stream(distributed_setup, overlap_allgather_reduction):
+    """With a separate all-gather stream, units on different meshes gather on different streams."""
+    world_size = distributed_setup.world_size
+    if world_size < 2 or world_size % 2:
+        pytest.skip("Requires an even number of ranks for a second, smaller mesh.")
+    device = distributed_setup.device
+    full_mesh = init_device_mesh(device.type, (world_size,))
+    half_mesh = init_device_mesh(device.type, (world_size // 2, 2), mesh_dim_names=("a", "b"))["b"]
+    model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8)).to(device)
+    context = FsdpContext(
+        device=device,
+        runtime_policy=RuntimePolicy(overlap_allgather_reduction=overlap_allgather_reduction),
+    )
+    with fully_shard_context(context):
+        fully_shard(model[0], full_mesh, _default_placements())
+        fully_shard(model[1], half_mesh, _default_placements())
+        fully_shard(model, full_mesh, _default_placements())
+    first, second, root = model[0], model[1], model
+    assert first._allgather_stream is context.allgather_stream
+    assert root._allgather_stream is context.allgather_stream
+    if overlap_allgather_reduction:
+        assert second._allgather_stream is not context.allgather_stream
+        assert context.allgather_streams() == [context.allgather_stream, second._allgather_stream]
+    else:
+        assert second._allgather_stream is context.allgather_stream
+        assert context.allgather_streams() == [context.allgather_stream]
+    model(torch.randn(4, 8, device=device)).sum().backward()
+
+
 def test_delayed_wgrad_requires_explicit_grad_wait(distributed_setup):
     """Delayed weight gradients require explicit gradient synchronization."""
     device = distributed_setup.device
