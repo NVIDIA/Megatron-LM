@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Tests for parameter layout computation functions.
+"""Tests for parameter layout computation and DDP gradient-buffer alignment.
 
 These tests verify the pure-computation layout functions without requiring
 GPU or distributed setup:
@@ -20,6 +20,7 @@ import torch
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.param_and_grad_buffer import (
     _compute_default_per_buffer_param_layout,
+    _ParamAndGradBuffer,
     group_params_for_buffers,
 )
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
@@ -29,6 +30,35 @@ from megatron.core.optimizer.param_layout import (
     pad_param_start,
     pad_to_divisor,
 )
+from megatron.core.process_groups_config import ProcessGroupCollection
+from tests.unit_tests.test_utilities import Utils
+
+
+@pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float32])
+def test_fp4_fused_wgrad_buffer_alignment(grad_dtype):
+    Utils.initialize_distributed()
+    dp = torch.distributed.group.WORLD
+    params = {
+        torch.nn.Parameter(torch.empty(n, device="cuda", dtype=torch.bfloat16)): f"p{n}"
+        for n in (3, 5)
+    }
+    buffer = _ParamAndGradBuffer(
+        DistributedDataParallelConfig(use_distributed_optimizer=False),
+        torch.bfloat16,
+        grad_dtype,
+        list(params.items()),
+        dp,
+        None,
+        params,
+        1.0,
+        [0, 1],
+        False,
+        pg_collection=ProcessGroupCollection(tp=None, dp_cp=dp),
+        align_fp4_wgrad=True,
+    )
+    assert buffer.numel > buffer.numel_unpadded > 8
+    assert all(param.main_grad.data_ptr() % 16 == 0 for param in params)
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -208,6 +238,24 @@ class TestDefaultParamLayout:
 
         assert layout.param_index_map[params[0]] == (0, 256, 0)
         assert layout.bucket_indices == [(0, 256)]
+
+    @pytest.mark.parametrize("bucket_size", [None, 100])
+    @pytest.mark.parametrize("alignment", [4, 8])
+    def test_aligned_layout_preserves_parameter_counts(self, bucket_size, alignment):
+        params = _make_params((97,), (103,), (3,))
+        layout = _compute_default_per_buffer_param_layout(params, bucket_size, alignment=alignment)
+
+        assert all(
+            start % alignment == 0 and end % alignment == 0 for start, end in layout.bucket_indices
+        )
+        assert all(start % alignment == 0 for start, _, _ in layout.param_index_map.values())
+        assert all(
+            end - start == param.numel()
+            for param, (start, end, _) in layout.param_index_map.items()
+        )
+        for bucket_id, (start, _) in enumerate(layout.bucket_indices):
+            last_end = max(end for _, end, b in layout.param_index_map.values() if b == bucket_id)
+            assert layout.per_bucket_numel_unpadded[bucket_id] == last_end - start
 
 
 # ---------------------------------------------------------------------------
