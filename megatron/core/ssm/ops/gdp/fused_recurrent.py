@@ -90,7 +90,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     """Walk one sequence token by token, carrying the `[K, V]` state."""
     if USE_PDL:
         gdc_wait()
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_v, i_nh = tl.program_id(0), tl.program_id(1).to(tl.int64)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
 
@@ -221,7 +221,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
                     p_int = (
                         intermediate_states
                         + int_offset
-                        + (i_t // STEPS_PER_TOKEN) * int_token_stride
+                        + tl.cast(i_t // STEPS_PER_TOKEN, tl.int64) * int_token_stride
                         + o_k[:, None] * V
                         + o_v[None, :]
                     )
@@ -290,7 +290,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
                     p_int = (
                         intermediate_states
                         + int_offset
-                        + (i_t // STEPS_PER_TOKEN) * int_token_stride
+                        + tl.cast(i_t // STEPS_PER_TOKEN, tl.int64) * int_token_stride
                         + o_k[:, None] * V
                         + o_v[None, :]
                     )

@@ -57,3 +57,58 @@ def test_causal_conv1d_update_slot_past_2pow31():
         [sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=900
     )
     assert r.returncode == 0 and "PROBE_OK" in r.stdout, (r.stdout[-600:], r.stderr[-1500:])
+
+
+def test_gdp_chunk_scan_row_past_2pow31():
+    """A Gated Delta Product row whose keys start past 2^31 elements of a packed launch must
+    read as the same row launched alone (bitwise). Needs ~19 GiB of GPU memory."""
+    H, K, V, T = 8, 256, 64, 133  # T: two chunks and a partial one
+    lead = (2**31) // (H * K)
+    device = int(os.environ.get("LOCAL_RANK", "0")) % torch.cuda.device_count()
+    torch.cuda.set_device(device)
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < 21 * 2**30:
+        pytest.skip("not enough free GPU memory")
+    code = f"""
+        import torch
+        from megatron.core.tuning import AutotunePolicy, install
+        # One candidate a kernel, untimed: both launches run the same compiled kernels.
+        install(AutotunePolicy(mode="pinned"))
+        from megatron.core.ssm.ops.gdp.chunk import chunk_gated_delta_product_varlen
+        torch.cuda.set_device({device})
+        H, K, V, T = {H}, {K}, {V}, {T}
+        assert {lead} * H * K >= 2**31
+        g = torch.Generator(device="cuda").manual_seed(2)
+        rand = lambda *shape: torch.randn(*shape, device="cuda", generator=g)
+        qk = torch.nn.functional.normalize(rand(1, T, H, K), dim=-1).bfloat16()
+        v, beta = rand(1, T, H, V).bfloat16(), rand(1, T, H).sigmoid().bfloat16()
+        decay, h0 = -rand(1, T, H).abs(), 0.1 * rand(1, H, K, V)
+
+        def scan(lead):
+            # The row behind `lead` tokens of zeros, which are a sequence of their own.
+            def packed(x):
+                full = x.new_zeros(1, lead + T, *x.shape[2:])
+                full[:, lead:] = x
+                return full
+            lengths = [lead, T] if lead else [T]
+            cu = torch.tensor([0, *lengths], device="cuda").cumsum(0).to(torch.int32)
+            states = h0.new_zeros(len(lengths), H, K, V)
+            states[-1] = h0[0]
+            pqk = packed(qk)
+            o, final = chunk_gated_delta_product_varlen(
+                pqk, pqk, packed(v), packed(decay), packed(beta), 1, cu,
+                initial_state=states, output_final_state=True,
+            )
+            return o[:, lead:].clone(), final[-1].clone()
+
+        o_small, s_small = scan(0)
+        o_big, s_big = scan({lead})
+        torch.cuda.synchronize()
+        assert torch.equal(o_big, o_small)
+        assert torch.equal(s_big, s_small)
+        print("PROBE_OK")
+        """
+    r = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=900
+    )
+    assert r.returncode == 0 and "PROBE_OK" in r.stdout, (r.stdout[-600:], r.stderr[-1500:])
