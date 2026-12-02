@@ -391,14 +391,15 @@ class FsdpModule:
         inner_reduction_stream = self.context.inner_reduction_stream
         for group in self._parameter_groups:
             if (
-                group.requires_grad
-                and group.fuse_wgrad_accumulation
-                and group.requires_inner_reduction
-                and group.partial_grad is None
+                not group.requires_grad
+                or not group.fuse_wgrad_accumulation
+                or not group.requires_inner_reduction
+                or group.partial_grad is not None
             ):
-                with torch.cuda.stream(inner_reduction_stream):
-                    group.allocate_partial_grad_buffer()
-                    inner_reduction_stream.record_event(self._partial_grad_preallocated)
+                continue
+            with torch.cuda.stream(inner_reduction_stream):
+                group.allocate_partial_grad_buffer()
+                inner_reduction_stream.record_event(self._partial_grad_preallocated)
 
     def post_forward(self) -> None:
         """Return parameters to their sharded resting state after forward compute."""
@@ -480,8 +481,8 @@ class FsdpModule:
         # With no fused reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
         context.current_stream().wait_event(self._partial_grad_preallocated)
         for group in self._parameter_groups:
-            if group.fuse_wgrad_accumulation:
-                group.bind_main_grad()
+            if group.requires_grad and group.fuse_wgrad_accumulation:
+                group.bind_fused_wgrad()
         # Allocate the next module's while prefetching, ahead of this module's reduce-scatter, so
         # that they are freed right after their own. unshard() advanced the order to that module.
         if prefetch:

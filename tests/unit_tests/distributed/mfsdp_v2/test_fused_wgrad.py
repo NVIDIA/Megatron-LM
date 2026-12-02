@@ -54,7 +54,7 @@ def _hsdp_placements() -> Placements:
 
 
 def test_fuse_wgrad_accumulation_follows_te_modules(distributed_setup):
-    """A group fuses wgrads when a trainable TE module in it has fuse_wgrad_accumulation=True."""
+    """Fusion follows the TE setting, including for frozen groups that only compute input grads."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     mixed = nn.Sequential(
@@ -64,13 +64,17 @@ def test_fuse_wgrad_accumulation_follows_te_modules(distributed_setup):
     unfused = te.Linear(16, 16, device=device, fuse_wgrad_accumulation=False)
     frozen = te.Linear(16, 16, device=device, fuse_wgrad_accumulation=True)
     frozen.requires_grad_(False)
-    with fully_shard_context(FsdpContext(device=device)):
-        for model in (mixed, unfused, frozen):
+    for model in (mixed, unfused, frozen):
+        with fully_shard_context(FsdpContext(device=device)):
             fully_shard(model, mesh=mesh, placements=_default_placements())
 
     assert [group.fuse_wgrad_accumulation for group in mixed.parameter_groups] == [True]
     assert [group.fuse_wgrad_accumulation for group in unfused.parameter_groups] == [False]
-    assert [group.fuse_wgrad_accumulation for group in frozen.parameter_groups] == [False]
+    assert [group.fuse_wgrad_accumulation for group in frozen.parameter_groups] == [True]
+
+    x = torch.randn(4, 16, device=device, requires_grad=True)
+    frozen(x).sum().backward()
+    assert x.grad is not None
 
 
 class _FusedWgradModel(nn.Module):

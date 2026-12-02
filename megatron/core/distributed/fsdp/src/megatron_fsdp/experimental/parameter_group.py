@@ -128,9 +128,8 @@ class FsdpParameterGroup:
     grad_scale: float
     # Padded (equal) or unpadded (unequal) segments for RowAtomic/BlockAtomic layouts.
     shard_layout: ShardLayout
-    # Whether any of these trainable parameters belongs to a Transformer Engine module built with
-    # fuse_wgrad_accumulation=True, which writes its weight gradients into ``main_grad`` (see
-    # bind_main_grad()).
+    # Whether any parameter owner has fuse_wgrad_accumulation=True, independent of requires_grad.
+    # See bind_fused_wgrad() for how gradient buffers are exposed to Transformer Engine.
     fuse_wgrad_accumulation: bool
 
     def __init__(
@@ -182,7 +181,7 @@ class FsdpParameterGroup:
                 "ShardLayout.UNPADDED is incompatible with use_symmetric_memory: NCCL "
                 "symmetric-memory collectives require equal shard sizes."
             )
-        self.fuse_wgrad_accumulation = self.requires_grad and any(
+        self.fuse_wgrad_accumulation = any(
             getattr(get_parameter_owner(owning_module, fqn)[0], "fuse_wgrad_accumulation", False)
             for fqn in fqn_to_parameter
         )
@@ -647,8 +646,8 @@ class FsdpParameterGroup:
             self.partial_grad.local_buffer.zero_()
         return self.partial_grad
 
-    def bind_main_grad(self) -> None:
-        """Expose the views TE accumulates fused wgrads into as each parameter's ``main_grad``.
+    def bind_fused_wgrad(self) -> None:
+        """Bind TE's fused wgrad output views through each parameter's ``main_grad`` attribute.
 
         Like Megatron's DDP, every parameter gets one; TE uses it only for fused weights. They are
         partial_grad's views when the group needs a DP-inner reduction. Otherwise temporarily
