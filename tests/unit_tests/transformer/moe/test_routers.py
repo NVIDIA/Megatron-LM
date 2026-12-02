@@ -387,9 +387,10 @@ def test_seq_aux_loss_restores_batch_size_for_per_token_scaling(monkeypatch):
         ),
     )
 
+    # Reduced per-expert counts of 10 tokens routed to topk=2 experts each.
     monkeypatch.setattr(
         "megatron.core.transformer.moe.router.get_tokens_per_expert_and_token_count",
-        lambda **_kwargs: (torch.tensor([4, 6]), 5, 10),
+        lambda **_kwargs: (torch.tensor([8, 12]), 5, 10),
     )
     monkeypatch.setattr(
         "megatron.core.transformer.moe.router.switch_load_balancing_loss_func",
@@ -411,7 +412,8 @@ def test_seq_aux_loss_restores_batch_size_for_per_token_scaling(monkeypatch):
     router._apply_seq_aux_loss(probs, probs, routing_map, seq_length=seq_length, bsz=batch_size)
 
     assert captured["valid_token_count"] == 10
-    assert "aux_loss_scale_num_tokens" not in captured
+    # The reduced token count comes from the reduced counts, without another all-reduce.
+    assert captured["aux_loss_scale_num_tokens"] == 10
 
 
 class TestDynamicCPRouterDistributed:

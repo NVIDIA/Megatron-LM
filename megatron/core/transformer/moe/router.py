@@ -726,6 +726,9 @@ class TopKRouter(Router):
             / bsz
         )
 
+        # Every valid token has exactly topk entries in routing_map, so the token count summed
+        # over the loss-reduce groups follows from the counts already reduced above; this saves
+        # a second all-reduce per layer with the same value.
         probs = self.attach_and_log_load_balancing_loss(
             probs,
             seq_aux_loss_coeff,
@@ -737,6 +740,7 @@ class TopKRouter(Router):
             valid_token_count=num_valid_tokens,
             aux_loss_logging_reduce_groups=aux_loss_groups.metric_pre_reduce_groups,
             aux_loss_scale_reduce_groups=aux_loss_groups.loss_reduce_groups,
+            aux_loss_scale_num_tokens=global_tokens_per_expert.sum() // self.topk,
         )
         return probs
 
