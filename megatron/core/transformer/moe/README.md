@@ -370,7 +370,7 @@ The router's logical expert selections and probabilities are preserved; remappin
 the selected experts execute. Replica gradients return to the original parameters, which retain
 optimizer and checkpoint ownership. Replicas have no separate optimizer state.
 
-Requirements and limits:
+The following requirements apply to the HybridEP dispatcher. The [MoK backend](#bf16-mok-with-moonep) uses its own physical expert descriptors and CUDA symmetric-memory transport.
 
 - Triton 3.5 or newer is required for launch-scoped descriptor allocation.
 - Use EP sizes 2–64, up to 8,192 experts evenly divided across EP ranks, top-k from 1 to
@@ -658,13 +658,50 @@ structure selects routed-only MOK in `auto` mode. Activation selection is indepe
 | Routed precision | BF16, or MXFP8 with `fp8_param=True` and native TE rowwise/columnwise payloads and scales |
 | Router precision | `moe_router_dtype=None` or `"fp32"`; FP64 routing/weighted averaging is unsupported |
 | Shared experts | Optional; fused shared experts use BF16 and the routed intermediate size, with optional sigmoid output gate via `moe_shared_expert_gate`; native shared experts retain MCore's precision and structure |
-| Activation | SwiGLU or SiTU-GLU, without a linear offset or tanh clamp |
+| Activation | SwiGLU or SiTU-GLU. Gated SiLU with both gate and up tanh scales represents SiTU-GLU. |
 | Routed weight layout | Per-expert non-single weights, or single-grouped weights with `moe_use_grouped_tensor=True` and Transformer Engine 2.14+ |
 | Parallelism | Expert TP=1; TP>1 requires sequence parallelism and native shared execution; EP in {1, 4, 8, 16, 32, 64}; each EP group must fit within one NVLink domain supporting PyTorch symmetric memory and multicast |
 | Shapes | Hidden and expert intermediate sizes divisible by 256; at least 512 local tokens per rank, divisible by 256; identical token, hidden, and top-k shapes across EP ranks |
 | Recomputation | Whole-MoE activation recompute; shared-expert-only recompute when shared execution is native |
-| CUDA Graph | Full-iteration capture |
+| CUDA Graph | Full-iteration capture with owner-only MoK. Virtual expert placement requires eager execution. |
 | Checkpointing | Save/resume with unchanged backend, weight layout, and parallel configuration |
+
+#### BF16 MoK with MoonEP
+
+MoonEP maps a logical expert to one or more physical MoK slots across the EP group. The router still selects the logical experts and their gate weights. Before each grouped operation MCore publishes the selected expert weights and combines replica weight gradients on their logical owners. The optimizer and distributed checkpoint continue to refer to the owner parameters. Use a single NVLink domain with CUDA symmetric memory and multicast for every EP group.
+
+For the routed-only SiTU-GLU path, build the [tested public MoK source](https://github.com/QiZhangNV/mixture-of-kittens/tree/ee7bdaba515fd3d557105d71809ec74cd523d5a1) in a CUDA development environment. The helper needs Git, uv, a CUDA toolkit with nvcc and cuobjdump, and an active Python environment with PyTorch and the wheel build prerequisites. It prepares the pinned ThunderKittens submodule.
+
+```bash
+# From the Megatron-LM checkout, with a Python virtual environment active.
+export UV_PROJECT_ENVIRONMENT="$VIRTUAL_ENV"
+MOK_ARCH=SM103 bash docker/common/install_mok.sh \
+  ee7bdaba515fd3d557105d71809ec74cd523d5a1 "$(mktemp -d)"
+```
+
+A standalone MoK build with bounded workspace support also accepts a capacity.
+Set `max_local_tokens` in `moe_megakernel_backend_config` to the largest
+physical input row count per EP rank per microbatch, after sharding and padding.
+Each rank reserves that capacity on first use. Dispatch, combine, and backward
+use the current row count, which must match on all ranks of the EP group for
+each call. Inputs exceeding the configured limit raise an error. The kernel's
+`macrobatch_size` independently controls internal work scheduling.
+
+On a GB300 NVL72, run the following two checks with four GPUs per node. The first exercises the physical placement of masked routes. The second compares real kernel output, input and gate gradients, and every routed expert's owner gradient through checkpoint replay.
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m pytest -q \
+  tests/unit_tests/transformer/moe/test_virtual_experts.py::test_mok_virtual_expert_plan_preserves_masked_routes \
+  tests/unit_tests/transformer/moe/test_mok_virtual_experts.py
+```
+
+Set `moe_megakernel_backend="mok"` and `moe_virtual_expert_load_balance=True`
+to use the standalone MoK replica transport. Install the [standalone MoK descriptor API](https://github.com/jingqiny-99/mixture-of-kittens/tree/codex/routed-weights-workspace-bf16),
+which provides `mok.functional.split_grouped_routed_weight` and
+`mok.functional.make_split_routed_weight` for constructing physical expert tables.
+Set `moe_virtual_expert_load_balance=False` for owner-only execution with the existing
+supported packages. See the [Megatron-Bridge training example](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7000)
+for the optional workspace backport, model configuration, and launch instructions.
 
 Wgrad GEMMs accumulate in FP32. The destination `main_grad` dtype selects the reduction-store
 precision: FP32 retains FP32 contributions, while BF16 rounds each contribution before adding it

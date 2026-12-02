@@ -1287,6 +1287,12 @@ class TransformerConfig(ModelParallelConfig):
     The routing decision is based on the sum of the routing scores and the expert bias.
     See https://arxiv.org/abs/2408.15664 for details."""
 
+    moe_router_bias_bf16_counts: bool = False
+    """Use BF16 token-count accumulation, global reduction and update-scale arithmetic for
+    compatibility with checkpoints trained using BF16 expert-bias counters. This can change
+    ties near the average expert load and makes the update sensitive to token and rank layout.
+    The default uses exact integer counts. Applies only to the count-based expert bias."""
+
     moe_router_bias_update_rate: float = 1e-3
     """The expert bias is updated based on the number of assigned tokens to each expert
     in a global batch, where the bias is increased for the experts with less assigned tokens
@@ -1410,7 +1416,7 @@ class TransformerConfig(ModelParallelConfig):
     TransformerEngine's transformer_engine.pytorch.ep API."""
 
     moe_virtual_expert_load_balance: bool = False
-    """Balance MoE routes by materializing virtual experts over HybridEP."""
+    """Balance physical expert placement using HybridEP or the MoK megakernel."""
 
     moe_permute_fusion_into_hybridep: bool = False
     """Fuse token rearrangement ops during token dispatching for HybridEP."""
@@ -4011,8 +4017,11 @@ class TransformerConfig(ModelParallelConfig):
             ), "moe_shortcut_parallel requires MoE to be enabled (num_moe_experts > 0)"
 
         if self.moe_virtual_expert_load_balance:
-            if self.moe_megakernel_backend in ("mok", "cutemok"):
-                raise ValueError("MOK does not support MoonEP (moe_virtual_expert_load_balance)")
+            if self.moe_megakernel_backend == "cutemok":
+                raise ValueError(
+                    "CuteMoK does not support MoonEP (moe_virtual_expert_load_balance)"
+                )
+            mok = self.moe_megakernel_backend == "mok"
             MAX_VIRTUAL_EXPERT_EP_SIZE = 64
 
             def require(condition: bool, message: str) -> None:
@@ -4020,21 +4029,15 @@ class TransformerConfig(ModelParallelConfig):
                     raise ValueError(f"Virtual-expert load balancing requires {message}.")
 
             required_values = {
-                "moe_token_dispatcher_type": "flex",
-                "moe_flex_dispatcher_backend": "hybridep",
-                "moe_hybridep_routing_map_mode": "indices",
                 "bf16": True,
                 "params_dtype": torch.bfloat16,
                 "fp4": None,
                 "add_bias_linear": False,
                 "moe_grouped_gemm": True,
-                "moe_single_grouped_weight": False,
                 "moe_expert_rank_capacity_factor": None,
                 "moe_paged_stash": False,
-                "moe_use_grouped_tensor": True,
                 "gradient_accumulation_fusion": True,
                 "moe_router_dtype": "fp32",
-                "moe_router_enable_expert_bias": False,
                 "expert_tensor_parallel_size": 1,
                 "delay_wgrad_compute": False,
                 "overlap_dispatch_backward_with_experts_wgrad": False,
@@ -4045,6 +4048,21 @@ class TransformerConfig(ModelParallelConfig):
                 "moe_token_dropping": False,
                 "moe_apply_probs_on_input": False,
             }
+            if mok:
+                # The planner runs after the logical router. MoK owns dispatch,
+                # materializes no TE expert slots, and consumes logical router bias normally.
+                required_values["cuda_graph_impl"] = "none"
+            else:
+                required_values.update(
+                    {
+                        "moe_token_dispatcher_type": "flex",
+                        "moe_flex_dispatcher_backend": "hybridep",
+                        "moe_hybridep_routing_map_mode": "indices",
+                        "moe_single_grouped_weight": False,
+                        "moe_use_grouped_tensor": True,
+                        "moe_router_enable_expert_bias": False,
+                    }
+                )
             for name, value in required_values.items():
                 require(getattr(self, name) == value, f"{name}={value!r}")
             require(
@@ -4068,15 +4086,17 @@ class TransformerConfig(ModelParallelConfig):
                 "sinkhorn" not in ((routing,) if isinstance(routing, str) else routing),
                 "no sinkhorn routing",
             )
-            require(
-                (self.gated_linear_unit and self.activation_func in (F.silu, quick_gelu))
-                or (
-                    not self.gated_linear_unit
-                    and self.activation_func == squared_relu
-                    and self.use_fused_weighted_squared_relu
-                ),
-                "fused SwiGLU, quick-GeGLU, or weighted squared-ReLU activation",
-            )
+            if not mok:
+                # MoK validates its own fused activations below, with or without replicas.
+                require(
+                    (self.gated_linear_unit and self.activation_func in (F.silu, quick_gelu))
+                    or (
+                        not self.gated_linear_unit
+                        and self.activation_func == squared_relu
+                        and self.use_fused_weighted_squared_relu
+                    ),
+                    "fused SwiGLU, quick-GeGLU, or weighted squared-ReLU activation",
+                )
             require(
                 (self.moe_latent_size or self.hidden_size) % 128 == 0,
                 "moe_latent_size (or hidden_size) divisible by 128",
@@ -4149,8 +4169,19 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError("MOK does not support moe_apply_probs_on_input")
             if self.glu_linear_offset != 0.0:
                 raise ValueError("MOK requires glu_linear_offset=0.0")
-            if self.activation_func_tanh_clamp_scale is not None:
-                raise ValueError("MOK does not support activation_func_tanh_clamp_scale")
+            # Gated silu with both tanh clamp scales is SiTU-GLU, the function situlu computes;
+            # MOK runs it with situ_beta=(scale, scale_linear). MOK always clamps the up half.
+            if self.activation_func_tanh_clamp_scale is not None and (
+                not self.gated_linear_unit
+                or self.activation_func is not F.silu
+                or self.activation_func_tanh_clamp_scale_linear is None
+                or self.activation_func_clamp_value is not None
+            ):
+                raise ValueError(
+                    "MOK supports activation_func_tanh_clamp_scale only as SiTU-GLU: gated silu "
+                    "with activation_func_tanh_clamp_scale_linear set and no "
+                    "activation_func_clamp_value"
+                )
             mok_bf16 = (
                 self.bf16
                 and not self.fp16
@@ -4229,6 +4260,12 @@ class TransformerConfig(ModelParallelConfig):
             and "quantile_balancing" in self.moe_router_load_balancing_type
         ):
             raise ValueError("quantile_balancing must be the sole moe_router_load_balancing_type.")
+        if self.moe_router_bias_bf16_counts and (
+            not self.bf16 or not self.moe_router_enable_expert_bias
+        ):
+            raise ValueError(
+                "moe_router_bias_bf16_counts requires BF16 and count-based expert bias."
+            )
         if self.moe_router_load_balancing_type == "quantile_balancing":
             aux_coeffs = (
                 self.moe_aux_loss_coeff

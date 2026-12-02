@@ -248,9 +248,7 @@ class TopKRouter(Router):
                 'local_tokens_per_expert',
                 torch.zeros(
                     self.config.num_moe_experts,
-                    # Keep token counts exact through accumulation and cross-rank reduction.
-                    # Float16Module leaves integer buffers in their original dtype.
-                    dtype=torch.int64,
+                    dtype=torch.bfloat16 if config.moe_router_bias_bf16_counts else torch.int64,
                     device=torch.cuda.current_device(),
                 ),
                 persistent=False,
@@ -598,6 +596,9 @@ class TopKRouter(Router):
         )
         backend = config.moe_flex_dispatcher_backend
 
+        if config.moe_virtual_expert_load_balance and config.moe_megakernel_backend == "mok":
+            # MoK compacts its logical routing map in its autograd route adapter.
+            return None
         if config.moe_virtual_expert_load_balance:
             # The MoonEP planner consumes int64 IDs for every routing mode.
             return torch.int64
@@ -1019,9 +1020,12 @@ class TopKRouter(Router):
                     # which would be a data-dependent shape (nonzero + host sync) inside this
                     # compiled function and inside the moe_router CUDA graph scope.
                     expert_indices = routing_map.reshape(-1).to(torch.long)
-                    token_counts = torch.ones_like(
-                        expert_indices, dtype=self.local_tokens_per_expert.dtype
-                    )
+                    # Count each microbatch exactly before accumulating it into a BF16 counter.
+                    # Direct BF16 scatter-add could stop incrementing a hot expert at 256 tokens.
+                    counter = self.local_tokens_per_expert
+                    if counter.dtype == torch.bfloat16:
+                        counter = torch.zeros_like(counter, dtype=torch.int64)
+                    token_counts = torch.ones_like(expert_indices, dtype=counter.dtype)
                     if padding_mask is not None:
                         valid = (~flat_mask).unsqueeze(-1).expand(-1, routing_map.shape[-1])
                         token_counts = token_counts * valid.reshape(-1).to(token_counts.dtype)
@@ -1029,9 +1033,11 @@ class TopKRouter(Router):
                     expert_indices = expert_indices.masked_fill(invalid_routes, 0)
                     token_counts = token_counts.masked_fill(invalid_routes, 0)
                     if torch.are_deterministic_algorithms_enabled():
-                        self.local_tokens_per_expert.index_add_(0, expert_indices, token_counts)
+                        counter.index_add_(0, expert_indices, token_counts)
                     else:
-                        self.local_tokens_per_expert.scatter_add_(0, expert_indices, token_counts)
+                        counter.scatter_add_(0, expert_indices, token_counts)
+                    if self.local_tokens_per_expert.dtype == torch.bfloat16:
+                        self.local_tokens_per_expert += counter
                 else:
                     self.local_tokens_per_expert += routing_map.sum(dim=0)
 
@@ -1217,7 +1223,11 @@ class TopKRouter(Router):
                 # identical across activation-checkpoint recompute, evaluation and inference.
                 allow_batch_invariant_sigmoid_topk=not self.use_quantile_balancing,
             )
-            if self.config.moe_virtual_expert_load_balance and fused:
+            if (
+                self.config.moe_virtual_expert_load_balance
+                and self.config.moe_megakernel_backend is None
+                and fused
+            ):
                 # TE returns compact IDs but full-width probabilities; normalize the pair.
                 probs = probs.gather(1, routing_map)
 

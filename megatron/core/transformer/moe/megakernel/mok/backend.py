@@ -25,6 +25,7 @@ from megatron.core.transformer.moe.megakernel.mok.package import (
 )
 from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
 from megatron.core.transformer.moe.megakernel.mok.runtime import _MoKAutograd
+from megatron.core.transformer.moe.megakernel.mok.virtual_layout import MoKVirtualLayout
 from megatron.core.transformer.moe.megakernel.mok.weights import (
     _native_single_grouped_weight_view,
     _native_split_weight_view,
@@ -50,6 +51,8 @@ def _address_table(tensors) -> torch.Tensor:
 class MoKMegakernel(MegakernelBackend):
     """Execute MOK using trainable parameters owned by native MCore modules."""
 
+    virtual_layout: MoKVirtualLayout | None = None
+
     def __init__(
         self,
         config: TransformerConfig,
@@ -64,7 +67,16 @@ class MoKMegakernel(MegakernelBackend):
         # "mok" (deprecated; runs as "cutemok" when available): our MCore-integration version of
         # MOK: https://github.com/QiZhangNV/mixture-of-kittens/tree/qizhang/mcore-integration
         backend = getattr(config, "moe_megakernel_backend", None)
-        self._use_cutemok = resolve_mok_backend(backend) == "cutemok"
+        _, backend_options = split_megakernel_backend_config(config)
+        virtual_experts = getattr(config, "moe_virtual_expert_load_balance", False)
+        # MoonEP uses the standalone package's symmetric transport and split-weight tables.
+        # Its patched workspace also implements the max_local_tokens capacity contract.
+        requires_standalone = virtual_experts or backend_options.get("max_local_tokens") is not None
+        if requires_standalone and backend == "cutemok":
+            raise ValueError("MoK virtual experts and max_local_tokens require the 'mok' backend")
+        self._use_cutemok = not requires_standalone and resolve_mok_backend(backend) == "cutemok"
+        if self._use_cutemok:
+            backend_options.pop("max_local_tokens", None)
         try:
             if self._use_cutemok:
                 MoKConfig = cutemok_api().CuteMoKConfig
@@ -76,7 +88,7 @@ class MoKMegakernel(MegakernelBackend):
                 "(cudnn.moe_ep.cutemok, NVIDIA/cudnn-frontend#2767); see the CuTe MoK "
                 "installation instructions in megatron/core/transformer/moe/README.md"
                 if self._use_cutemok
-                else "moe_megakernel_backend='mok' requires cuDNN frontend with CuTe MoK or the "
+                else "The selected standalone MoK backend requires the "
                 "MCore integration fork of mixture-of-kittens; see the MOK installation "
                 "instructions in megatron/core/transformer/moe/README.md"
             ) from exc
@@ -105,16 +117,21 @@ class MoKMegakernel(MegakernelBackend):
             )
         self.topk = config.moe_router_topk
         self.swiglu_limit = config.activation_func_clamp_value
-        self.situ_beta = (
-            (config.situ_glu_beta1, config.situ_glu_beta2)
-            if config.activation_func == situlu
-            else None
-        )
+        if config.activation_func == situlu:
+            self.situ_beta = (config.situ_glu_beta1, config.situ_glu_beta2)
+        elif getattr(config, "activation_func_tanh_clamp_scale", None) is not None:
+            # Gated silu with both tanh clamp scales: s*tanh(g/s)*sigmoid(g) * l*tanh(u/l), the
+            # same function as situlu(x, s, l). TransformerConfig rejects the other spellings.
+            self.situ_beta = (
+                config.activation_func_tanh_clamp_scale,
+                config.activation_func_tanh_clamp_scale_linear,
+            )
+        else:
+            self.situ_beta = None
         self.use_mxfp8_weights = bool(
             config.fp8 is not None and config.fp8_recipe == "mxfp8" and config.fp8_param
         )
         self.native_single_grouped_weights = bool(config.moe_single_grouped_weight)
-        _, backend_options = split_megakernel_backend_config(config)
         try:
             self.mok_config = MoKConfig(**backend_options)
         except TypeError as exc:
@@ -178,6 +195,9 @@ class MoKMegakernel(MegakernelBackend):
         # once per optimizer iteration while retaining graph-captured addresses.
         self._routed_weight_view_cache = None
         self._split_main_grad_descriptor_cache = None
+        self.virtual_layout = (
+            MoKVirtualLayout(config, ep_group, num_local_experts) if virtual_experts else None
+        )
 
     @property
     def cutemok(self):
@@ -372,6 +392,8 @@ class MoKMegakernel(MegakernelBackend):
         del missing_keys, unexpected_keys, error_msgs
         self._routed_weight_view_cache = None
         self._split_main_grad_descriptor_cache = None
+        if self.virtual_layout is not None:
+            self.virtual_layout.clear()
         self.is_first_microbatch = True
 
     def _apply(self, *args, **kwargs):
@@ -408,6 +430,8 @@ class MoKMegakernel(MegakernelBackend):
         # Device/dtype conversion invalidates cached storage views and descriptors.
         self._routed_weight_view_cache = None
         self._split_main_grad_descriptor_cache = None
+        if self.virtual_layout is not None:
+            self.virtual_layout.clear()
         self.is_first_microbatch = True
         return out
 
