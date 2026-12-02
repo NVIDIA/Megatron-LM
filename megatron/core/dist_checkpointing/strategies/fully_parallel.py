@@ -195,6 +195,10 @@ class FullyParallelLoadStrategyWrapper:
         pg_cache_path: Optional[str] = None,
         pg_cache_create: bool = False,
     ):
+        if exchange_algo == 'gather_rounds':
+            raise NotImplementedError(
+                "The gather_rounds checkpoint exchange was removed. Use broadcast or gather_object."
+            )
         self.base_strategy = strategy
         if parallelization_group is None:
             parallelization_group = (

@@ -88,6 +88,11 @@ class MockLoadStrategy(TorchDistLoadShardedStrategy):
         pass
 
 
+def test_retired_gather_rounds_rejected_before_load():
+    with pytest.raises(NotImplementedError, match='gather_rounds'):
+        FullyParallelLoadStrategyWrapper(mock.Mock(), exchange_algo='gather_rounds')
+
+
 class TestFullyParallelSaveAndLoad:
     def setup_method(self, method):
         pass
