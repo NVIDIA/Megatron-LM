@@ -1,7 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """General utilities."""
-import json
 import os
 import sys
 import warnings
@@ -15,7 +14,7 @@ import torch
 from megatron.core._rank_utils import safe_get_rank as _safe_get_rank
 from megatron.core._slurm_utils import resolve_slurm_local_rank
 from megatron.core.dist_checkpointing.strategies.nvrx import has_nvrx_async_support
-from megatron.core.msc_utils import MultiStorageClientFeature, maybe_msc
+from megatron.core.msc_utils import MultiStorageClientFeature
 
 try:
     from transformer_engine.pytorch.optimizers import multi_tensor_applier, multi_tensor_l2norm
@@ -36,7 +35,6 @@ except ImportError:
         )
 
 from megatron.core import mpu
-from megatron.core.datasets.utils import get_blend_from_list
 from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
 from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
@@ -662,51 +660,17 @@ def get_device_arch_version():
 
 
 def get_blend_and_blend_per_split(args):
-    """Get blend and blend_per_split from passed-in arguments."""
-    use_data_path = args.data_path is not None or args.data_args_path is not None
-    use_per_split_data_path = (
-        any(
-            elt is not None
-            for elt in [args.train_data_path, args.valid_data_path, args.test_data_path]
-        )
-        or args.per_split_data_args_path is not None
+    """Adapt legacy path arguments to the shared args-free blend parser."""
+    from megatron.training.datasets.utils import get_blend_and_blend_per_split as parse_blends
+
+    return parse_blends(
+        data_paths=args.data_path,
+        data_args_path=args.data_args_path,
+        train_data_paths=args.train_data_path,
+        valid_data_paths=args.valid_data_path,
+        test_data_paths=args.test_data_path,
+        per_split_data_args_path=args.per_split_data_args_path,
     )
-
-    blend = None
-    blend_per_split = None
-    if use_data_path:
-        if args.data_args_path is not None:
-            assert args.data_path is None
-            with maybe_msc.open(args.data_args_path, 'r') as f:
-                blend = get_blend_from_list(f.read().split())
-        else:
-            assert args.data_path is not None
-            blend = get_blend_from_list(args.data_path)
-    elif use_per_split_data_path:
-        if args.per_split_data_args_path is not None:
-            with maybe_msc.open(args.per_split_data_args_path, 'r') as f:
-                per_split_data_args = json.load(f)
-                # Each element in blend_per_split should be a list of files (and optional
-                # weights), so split string if needed.
-                for split in ["train", "valid", "test"]:
-                    if isinstance(per_split_data_args[split], str):
-                        per_split_data_args[split] = per_split_data_args[split].split()
-
-                blend_per_split = [
-                    get_blend_from_list(per_split_data_args["train"]),
-                    get_blend_from_list(per_split_data_args["valid"]),
-                    get_blend_from_list(per_split_data_args["test"]),
-                ]
-        else:
-            blend_per_split = [
-                get_blend_from_list(args.train_data_path),
-                get_blend_from_list(args.valid_data_path),
-                get_blend_from_list(args.test_data_path),
-            ]
-    else:
-        blend, blend_per_split = None, None
-
-    return blend, blend_per_split
 
 
 def update_use_dist_ckpt(args):
