@@ -6,21 +6,15 @@ This directory provides Hugging Face import/export examples backed by
 ## Supported models and scope
 
 The registered families are DeepSeek-V3 (including checkpoints that declare its architecture,
-such as Kimi-K2 and Moonlight), GPT-OSS, Llama (including Llama 3.1 RoPE scaling), MiniCPM-o 4.5
-(`openbmb/MiniCPM-o-4_5`, whose vision and audio encoders come from the checkpoint's remote code),
-Nemotron-H (including Nemotron 3.5 Lightning), Nemotron 3.5 Super VL, Qwen3 dense text models, and
-the Qwen 3.5 family's dense/MoE text and vision-language models, including Qwen 3.8 checkpoints
-such as the dense `Qwen/Qwen3.8-27B`. Other Bridge model families are not registered by this package.
+such as Kimi-K2 and Moonlight), GPT-OSS, Llama (including Llama 3.1 RoPE scaling), Nemotron-H
+(including Nemotron 3.5 Lightning), Nemotron 3.5 Super VL, and the Qwen 3.5 family's dense/MoE
+text and vision-language models, including Qwen 3.8 checkpoints such as the dense
+`Qwen/Qwen3.8-27B`. Other Bridge model families are not registered by this package.
 GPT-OSS imports dequantize MXFP4 expert weights to BF16, and exports always write BF16
 experts. Export GPT-OSS with a BF16 checkpoint such as `unsloth/gpt-oss-20b-BF16` as
 `--hf-model`, since the MXFP4 checkpoint's tensor names do not match the exported ones.
 DeepSeek-V3 imports dequantize its FP8 block-scaled weights to BF16, and exports write BF16
 weights without the `*_scale_inv` tensors, so the FP8 checkpoint itself can be `--hf-model`.
-MiniCPM-o 4.5 builds its vision and audio modules from the checkpoint's own code, so its import
-and export need `--trust-remote-code`. Loaded from the Hub, that code also requires the `minicpmo`
-package it imports, even with TTS off (`pip install --no-deps minicpmo-utils==1.0.7`). Only the
-understanding stage converts: TTS weights are not imported, exports set `init_tts` to false, and
-the model runs with PP=1, CP=1 and no sequence parallelism.
 When comparing Nemotron 3.5 Lightning outputs with Transformers 5.23, note that Transformers
 floors the Mamba `dt` at `time_step_min`, which NVIDIA's remote code and Megatron Core do not.
 Transformers' logits therefore differ from Megatron's even though the weights convert exactly;
