@@ -341,19 +341,15 @@ def test_grad_sync(
         assert param in param_to_bucket_group
         bucket_group = param_to_bucket_group[param]
         finish_grad_sync_context = contextlib.nullcontext()
-        if (
-            i < (len(params) - 1)
-            and overlap_grad_reduce
-            and num_distributed_optimizer_instances == 1
-        ):
+        if i < (len(params) - 1) and overlap_grad_reduce:
             # Can't finish grad sync until all params have been registered ready.
-            finish_grad_sync_context = pytest.raises(AssertionError)
+            finish_grad_sync_context = pytest.raises(RuntimeError, match="has not been issued")
 
         with register_grad_sync_context:
             bucket_group.register_grad_ready(param)
 
         with finish_grad_sync_context:
-            # When overlap_grad_reduce is True, this should throw an assertion error until all
+            # When overlap_grad_reduce is True, this should raise an error until all
             # params in the model have registered their grad above.
             # When overlap_grad_reduce is False, the collective is forced through.
             bucket_group.finish_grad_sync()
@@ -367,6 +363,48 @@ def test_grad_sync(
             # Reset grad_data for subsequent collectives.
             param_and_grad_buffer.grad_data.data.fill_(1.0)
 
+    Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("reduction_started", [False, True])
+def test_grad_ready_count_above_first_step_raises(reduction_started: bool):
+    """A gradient hook that runs more often than in the first step raises.
+
+    The overlapped reduction of a bucket starts once every hook has run as often as in the first
+    step, so a later contribution could reach main_grad after the reduction read it.
+    """
+    Utils.initialize_model_parallel()
+    model, _, _ = get_model_and_buffers(
+        input_dim=100,
+        output_dim=100,
+        num_layers=2,
+        bias=True,
+        shared_embedding=False,
+        bucket_size=None,
+        use_distributed_optimizer=False,
+        overlap_grad_reduce=True,
+        average_in_collective=False,
+    )
+    param_to_bucket_group = {
+        param: bucket_group for bucket_group in model.bucket_groups for param in bucket_group.params
+    }
+    params = list(model.parameters())
+    # The first step records how often each hook runs in the last microbatch.
+    for param in params:
+        param_to_bucket_group[param].register_grad_ready(param)
+    for bucket_group in model.bucket_groups:
+        bucket_group.reset()
+
+    # Either the reduction of every bucket has started, or the extra call comes before that.
+    registered = params if reduction_started else params[:1]
+    for param in registered:
+        param_to_bucket_group[param].register_grad_ready(param)
+    with pytest.raises(RuntimeError, match="ran 2 times"):
+        param_to_bucket_group[params[0]].register_grad_ready(params[0])
+
+    if reduction_started:
+        for bucket_group in model.bucket_groups:
+            bucket_group.finish_grad_sync()
     Utils.destroy_model_parallel()
 
 

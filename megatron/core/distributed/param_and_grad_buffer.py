@@ -306,7 +306,8 @@ class _ParamAndGradBucketGroup:
         # When overlap_grad_reduce is True, communication (all-reduce or reduce-scatter)
         # is issued when per_param_grad_ready_counts equals golden_per_param_grad_ready_counts.
         # In other words, communication is dispatched as soon as all gradients in this bucket
-        # are *ready*, as marked by the backward hook.
+        # are *ready*, as marked by the backward hook. A later step must not count more calls for
+        # a parameter than the first step did.
         # The set of keys in per_param_grad_ready_counts should be equal to `params`.
         self.golden_per_param_grad_ready_counts = {}
         self.per_param_grad_ready_counts = {}
@@ -321,6 +322,8 @@ class _ParamAndGradBucketGroup:
         # bucket group early-drain its predecessor without the end-of-step finalize loop
         # double-waiting. Reset by `reset()`.
         self.grad_reduce_finished = False
+        # Per-iteration flag: True once start_grad_sync has run this step. Reset by `reset()`.
+        self.grad_reduce_started = False
 
         # Each time a local shard is created from bucket.param_data or bucket.grad_data, it
         # introduces some CPU overheads. We use these two lists to cache the created local
@@ -342,6 +345,7 @@ class _ParamAndGradBucketGroup:
         self.per_param_grad_ready_counts = {}
         self.is_last_microbatch = True
         self.grad_reduce_finished = False
+        self.grad_reduce_started = False
 
     def _post_param_sync(self):
         """Run post-processing after param all-gather completes."""
@@ -672,6 +676,7 @@ class _ParamAndGradBucketGroup:
             # Make this start_grad_sync call a no-op if in first batch and collective has
             # already been dispatched.
             return
+        self.grad_reduce_started = True
 
         # Drain the predecessor bucket group's reduce-scatter before allocating ours. Only
         # linked under reduce_scatter_with_fp32_accumulation, which holds an intermediate
@@ -876,6 +881,15 @@ class _ParamAndGradBucketGroup:
         # populated at the end of this first batch.
         if self.is_first_batch:
             self.start_grad_sync(force_all_reduce=force_all_reduce)
+        # With several DistOpt instances there is no communication handle, so a bucket whose
+        # reduction never started would otherwise go unreduced without an error.
+        if not self.grad_reduce_started:
+            raise RuntimeError(
+                "Communication call has not been issued for this bucket "
+                f"({len(self.per_param_grad_ready_counts)}/{len(self.params)} params have grad "
+                "available): the gradient hooks of its parameters ran fewer times in the last "
+                "microbatch of this step than in that of the first step."
+            )
         # When using multiple DistOpt instances, we don't need to sync here as we launch
         # communications on a separate communication stream.
         if self.ddp_config.num_distributed_optimizer_instances > 1:
@@ -931,6 +945,9 @@ class _ParamAndGradBucketGroup:
         When the number of microbatches is greater than 1, we only want to register
         grads as ready when processing the last microbatch and ddp_config.overlap_grad_reduce
         is True.
+
+        Raises RuntimeError when the hook of ``param`` runs more often in the last microbatch
+        than in that of the first step.
         """
         assert (
             self.ddp_config.overlap_grad_reduce
@@ -942,6 +959,20 @@ class _ParamAndGradBucketGroup:
             self.per_param_grad_ready_counts[param] += 1
             # If all params in bucket group have grads available, issue communication call.
             if not self.is_first_batch:
+                count = self.per_param_grad_ready_counts[param]
+                expected = self.golden_per_param_grad_ready_counts[param]
+                if count > expected:
+                    # The reduction starts once every hook has run as often as in the first
+                    # step, so this gradient may reach main_grad after the reduction read it.
+                    raise RuntimeError(
+                        f"The gradient hook of a parameter of shape {tuple(param.shape)} ran "
+                        f"{count} times in the last microbatch of this step and {expected} times "
+                        "in the last microbatch of the first step, the count the overlapped "
+                        "reduction of its bucket waits for: the reduction may have started before "
+                        "its gradient was complete. A model whose parameters receive gradients "
+                        "from a varying number of backward passes or hook calls per step needs "
+                        "overlap_grad_reduce=False."
+                    )
                 if self.per_param_grad_ready_counts == self.golden_per_param_grad_ready_counts:
                     assert len(self.per_param_grad_ready_counts) == len(self.params)
                     self.start_grad_sync(force_all_reduce=force_all_reduce)
