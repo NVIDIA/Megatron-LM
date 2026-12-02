@@ -221,10 +221,12 @@ class MiniCPMOModel(MegatronModule):
     ) -> Any:
         """Compose dense per-sample inputs and preserve the decoder's output API.
 
-        The decoder applies causal attention only, so ``attention_mask`` must be
-        None or the boolean ``[batch, 1, sequence, sequence]`` causal mask (True
-        above the diagonal). Its causal kernels would drop any other restriction,
-        such as padding or document boundaries, so such masks raise instead.
+        The decoder's attention uses the causal mask type. Whether a caller's
+        other restrictions, such as padding or document boundaries, then take
+        effect depends on the attention backend and the sequence length
+        (Transformer Engine's fused and flash kernels ignore them), so
+        ``attention_mask`` must be None or the boolean ``[batch, 1, sequence,
+        sequence]`` causal mask (True above the diagonal), and other masks raise.
         """
         if packed_seq_params is not None or inference_params is not None:
             raise NotImplementedError("MiniCPM-o currently exposes dense training forwards only.")
