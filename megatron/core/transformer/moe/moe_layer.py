@@ -47,6 +47,7 @@ from megatron.core.transformer.moe.token_dispatcher_inference import (
 from megatron.core.transformer.moe.training_matches_inference import (
     training_matches_inference_forward,
 )
+from megatron.core.transformer.moe.virtual_expert_load_balancer import VirtualExpertLoadBalancer
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import precision_aware_checkpoint
 from megatron.core.typed_torch import apply_module, not_none
@@ -421,8 +422,9 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             name=(name + ".experts") if name is not None else None,
         )
 
-        if self.config.moe_virtual_expert_load_balance:
-            self.token_dispatcher._comm_manager.bind_experts(self.experts)
+        comm_manager = getattr(self.token_dispatcher, "_comm_manager", None)
+        if isinstance(comm_manager, VirtualExpertLoadBalancer):
+            comm_manager.bind_experts(self.experts)
 
         # Initialize shared experts
         if self.use_shared_expert:
