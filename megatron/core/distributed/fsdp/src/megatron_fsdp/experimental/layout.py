@@ -178,11 +178,17 @@ class GlobalLayout:
             placements: Per-mesh-axis placements.
             rank: Global process rank belonging to ``mesh``.
         """
+        placements = tuple(placements)
+        # The layout fixes ownership; only which mesh axes are sharded matters here.
+        key = (mesh, tuple(isinstance(placement, Shard) for placement in placements), rank)
+        cache = self.__dict__.setdefault("_rank_range_cache", {})
+        if key in cache:
+            return cache[key]
+
         coordinates = (mesh.mesh == rank).nonzero(as_tuple=False)
         if coordinates.size(0) == 0:
             raise ValueError(f"Global rank {rank} is not in the device mesh.")
         coordinate = coordinates[0].tolist()
-        placements = tuple(placements)
         # Innermost Shard axis is the most significant digit of the shard index.
         shard_index = 0
         num_shards = 1
@@ -202,7 +208,9 @@ class GlobalLayout:
         first = shard_index * segments_per_rank
         last = first + segments_per_rank - 1
         start = self.rank_to_offset[first]
-        return Range(start, self.rank_to_offset[last] + self.rank_size(last) - start)
+        result = Range(start, self.rank_to_offset[last] + self.rank_size(last) - start)
+        cache[key] = result
+        return result
 
     def get_local_range(self, mesh: DeviceMesh, placements: Iterable[Placement]) -> Range:
         """Return this rank's element range in the global buffer for ``placements``."""
