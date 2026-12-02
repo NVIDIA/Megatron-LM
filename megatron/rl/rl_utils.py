@@ -210,6 +210,7 @@ def _torch_saver_swap_inference_model(*, to_cpu: bool) -> None:
             print_rank_0(f"torch_memory_saver: paused  {tag}, after:  {device_memory_summary()}")
     else:
         if _INFERENCE_MODEL_IS_PAUSED:
+            torch.cuda.empty_cache()
             print_rank_0(f"torch_memory_saver: resuming {tag}, before: {device_memory_summary()}")
             torch_memory_saver.resume(tag)
             _INFERENCE_MODEL_IS_PAUSED = False
@@ -237,6 +238,8 @@ def _maybe_prefetch_separate_inference_model_weights(model_core, *, to_cpu: bool
 
     # UVM-based path (when UVM level is 1)
     device = -1 if to_cpu else int(torch.cuda.current_device())
+    if not to_cpu:
+        torch.cuda.empty_cache()
     # Note: include_buffers=False because buffers created with explicit device= in register_buffer()
     # are not allocated via the UVM mempool and will fail UVM operations. Only parameters are UVM-allocated.
     advise_managed_module_parameters_preferred_location(model_core, device=device, include_buffers=False)
@@ -1080,7 +1083,7 @@ class _VocabParallelSelectiveLogProbs(torch.autograd.Function):
     """`selective_log_softmax` over vocab-parallel (TP-sharded) logits."""
 
     @staticmethod
-    def forward(ctx, vocab_parallel_logits, target, tp_group, chunk_tokens, out_dtype):
+    def forward(ctx, vocab_parallel_logits, target, tp_group, chunk_tokens, out_dtype, owns_logits):
         """See `vocab_parallel_selective_log_softmax` for the contract."""
         orig_shape = target.shape
         partition_vocab_size = vocab_parallel_logits.size(-1)
@@ -1153,6 +1156,7 @@ class _VocabParallelSelectiveLogProbs(torch.autograd.Function):
 
         ctx.save_for_backward(vocab_parallel_logits, global_lse, target_mask, masked_target)
         ctx.vp_chunk = chunk
+        ctx.vp_owns_logits = owns_logits
         return logprobs.view(orig_shape).to(out_dtype)
 
     @staticmethod
@@ -1165,7 +1169,16 @@ class _VocabParallelSelectiveLogProbs(torch.autograd.Function):
         n = logits_2d.size(0)
 
         grad_out_1d = grad_output.reshape(-1).float()
-        grad_input = torch.empty_like(vocab_parallel_logits)
+        base = vocab_parallel_logits._base
+        if (
+            vocab_parallel_logits.is_contiguous()
+            and vocab_parallel_logits.grad_fn is not None
+            and (base is None or base.grad_fn is not None)
+            and ctx.vp_owns_logits
+        ):
+            grad_input = vocab_parallel_logits.detach()
+        else:
+            grad_input = torch.empty_like(vocab_parallel_logits)
         grad_2d = grad_input.reshape(-1, partition_vocab_size)
 
         chunk = ctx.vp_chunk
@@ -1180,15 +1193,18 @@ class _VocabParallelSelectiveLogProbs(torch.autograd.Function):
             # so no device-host sync (CUDA-graph-capture-safe).
             arange = torch.arange(e - s, device=sm.device)
             sm[arange, masked_target[s:e]] += go * (~target_mask[s:e]).to(go.dtype)
+            # A row with zero upstream gradient gets none, even if its softmax is not finite.
+            sm.masked_fill_(go.unsqueeze(-1) == 0, 0.0)
             grad_2d[s:e] = sm.to(grad_input.dtype)
-        return grad_input, None, None, None, None
+        return grad_input, None, None, None, None, None
 
 
 def vocab_parallel_selective_log_softmax(
     vocab_parallel_logits,
     index,
     tp_group=None,
-    chunk_tokens=None
+    chunk_tokens=None,
+    owns_logits=False
 ):
     """Vocab-parallel, sequence-chunked drop-in for `selective_log_softmax`.
 
@@ -1198,6 +1214,7 @@ def vocab_parallel_selective_log_softmax(
         index: target token ids.
         tp_group: process group over which the vocab dimension is sharded.
         chunk_tokens: tokens per chunk; used to restrict size of the temporary buffers.
+        owns_logits: the caller allows the logits to be modified.
 
     Returns:
         Logprobs with the same shape as `index`; fp32 under `--batch-invariant-mode`,
@@ -1206,7 +1223,7 @@ def vocab_parallel_selective_log_softmax(
     # Same dtype contract as selective_log_softmax; compute_logprobs_batch asserts it.
     out_dtype = torch.float32 if is_batch_invariant_mode_enabled() else vocab_parallel_logits.dtype
     return _VocabParallelSelectiveLogProbs.apply(
-        vocab_parallel_logits, index, tp_group, chunk_tokens, out_dtype
+        vocab_parallel_logits, index, tp_group, chunk_tokens, out_dtype, owns_logits
     )
 
 
@@ -1419,9 +1436,10 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
         logits = logits_or_hidden_states
         tp_group = pg_collection.tp
         with nvtx_range("rl/log-softmax", time=True):
+            # No one else reads the logits, the model's backward pass included: hand them over.
             if cp_size > 1:
                 local_logprobs = vocab_parallel_selective_log_softmax(
-                    logits, local_labels, tp_group
+                    logits, local_labels, tp_group, owns_logits=True
                 )
                 # Differentiable all-gather so training pass can backprop through the reassembly.
                 # With no-grad, this acts as a plain all_gather.
@@ -1432,10 +1450,12 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
                 # Drop the dummy boundary position appended by the label shift.
                 logprobs = full[:, :-1]
             else:
-                # We do not need logprobs for the n+1 token.
+                # We do not need logprobs for the n+1 token: the last position gets a dummy
+                # label and its logprob is dropped, as with context parallelism above.
+                labels = torch.cat([tokens[:, 1:], tokens[:, -1:]], dim=1)
                 logprobs = vocab_parallel_selective_log_softmax(
-                    logits[:, :-1, :], tokens[:, 1:], tp_group
-                )
+                    logits, labels, tp_group, owns_logits=True
+                )[:, :-1]
         return logprobs
 
 
@@ -3316,6 +3336,8 @@ def megatron_rl_inference_mode(
 
         if cuda_graph_impl != "none" and not cfg.rl.rl_training_cuda_graphs:
             toggle_cuda_graphs(lang_module, cuda_graph_impl)
+
+        torch.cuda.empty_cache()
 
         inference_interface = get_inference_interface(args, loop, model)
         inference_interface.set_generation_epoch(train_state.iteration)
