@@ -18,6 +18,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.optimizer import (
     OptimizerStateHostOffload,
+    _pinned_host_bytes,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
 
@@ -206,6 +207,20 @@ def test_optimizer_post_step_syncs_once_per_parameter_group(distributed_setup, m
         assert all(sync_count == step for sync_count in sync_counts.values())
         optimizer.step()
         assert all(sync_count == step + 1 for sync_count in sync_counts.values())
+
+
+def test_pinned_host_bytes_are_exact_and_copy_asynchronously(distributed_setup):
+    """Offload buffers are pinned at their exact size, small ones next to each other included."""
+    device = distributed_setup.device
+    sizes = (1, 100, 4095, 4096, 4097, 3 * 2**20 + 5)
+    buffers = [_pinned_host_bytes(nbytes) for nbytes in sizes]
+    for nbytes, host in zip(sizes, buffers):
+        assert host.numel() == nbytes and host.is_pinned()
+        source = torch.randint(0, 256, (nbytes,), dtype=torch.uint8, device=device)
+        host.copy_(source, non_blocking=True)
+        target = torch.empty_like(source)
+        target.copy_(host, non_blocking=True)
+        torch.testing.assert_close(target, source, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(

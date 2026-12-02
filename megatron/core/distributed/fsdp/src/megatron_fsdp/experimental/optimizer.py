@@ -14,6 +14,7 @@
 
 """Optimizer adapter for the minimal Megatron-FSDP path."""
 
+import weakref
 from itertools import chain
 from typing import Any, NamedTuple
 
@@ -149,6 +150,33 @@ def fully_shard_optimizer(
     optimizer.register_step_post_hook(step_post_hook)
 
 
+_PAGE_BYTES = 4096
+
+
+def _pinned_host_bytes(nbytes: int) -> torch.Tensor:
+    """Return ``nbytes`` of page-locked host memory, pinned in whole pages of its own.
+
+    PyTorch's pinned host allocator rounds every request up to a power of two. For the
+    thousands of main-weight and optimizer-state shards of a large model that adds about a
+    third to the host memory, so register an ordinary host allocation instead. The
+    registered pages hold nothing else, because CUDA rejects registering a page twice.
+    """
+    size = -(-nbytes // _PAGE_BYTES) * _PAGE_BYTES
+    backing = torch.empty(size + _PAGE_BYTES, dtype=torch.uint8)
+    offset = -backing.data_ptr() % _PAGE_BYTES
+    host = backing[offset : offset + nbytes]
+    cudart = torch.cuda.cudart()
+    address = host.data_ptr()
+    error = cudart.cudaHostRegister(address, size, 0)
+    if error != cudart.cudaError.success:
+        raise RuntimeError(
+            f"cudaHostRegister of {size} bytes failed: {cudart.cudaGetErrorString(error)}"
+        )
+    # Unregister before the bytes are freed: only the returned view holds them.
+    weakref.finalize(host, cudart.cudaHostUnregister, address)
+    return host
+
+
 class OptimizerStateHostOffload:
     """Keep an FSDP optimizer's main weights and state in pinned host memory between steps.
 
@@ -220,7 +248,7 @@ class OptimizerStateHostOffload:
                 nbytes = storage.nbytes()
                 _, host = self._host.get(storage._cdata, (None, None))
                 if host is None or host.numel() != nbytes:
-                    host = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+                    host = _pinned_host_bytes(nbytes)
                 host_buffers[storage._cdata] = (storage, host)
                 device_bytes = torch.empty(0, dtype=torch.uint8, device=storage.device)
                 device_bytes.set_(storage, 0, (nbytes,), (1,))
