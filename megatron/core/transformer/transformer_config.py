@@ -1251,6 +1251,14 @@ class TransformerConfig(ModelParallelConfig):
         is large enough for the all-gather to amortize.
     """
 
+    gtp_shared_expert_block_prefetch: bool = False
+    """GTP_remat: give the shared-expert linear_fc1 and linear_fc2 weights of MoE layers that are
+    not captured by a CUDA graph one prefetch chain per role, as the routed experts have. Each
+    all-gather is then issued while the previous MoE layer's same weight is consumed, a whole
+    layer ahead instead of one GEMM ahead. The gathered bytes and the numerics are unchanged;
+    the cost is memory, since each role gathers into buffers of its own. No effect without
+    GTP_remat."""
+
     moe_flex_dispatcher_num_sms: Optional[int] = None
     """Number of SMs for the flex token dispatcher's dispatch/combine communication, for all
     backends (deepep, deepepv2, hybridep, ncclep). None lets each backend use its own default.

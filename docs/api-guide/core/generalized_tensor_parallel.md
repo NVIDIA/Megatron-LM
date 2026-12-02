@@ -65,6 +65,7 @@ Both `GTP_remat` collectives are prefetched one step ahead, so they overlap the 
     - [3.3 Distributed checkpointing (DCP)](#33-distributed-checkpointing-dcp)
     - [3.4 Prefetch-chain construction and its design assumptions](#34-prefetch-chain-construction-and-its-design-assumptions)
       - [Grouped-expert chains (one-block-ahead)](#grouped-expert-chains-one-block-ahead)
+      - [Shared-expert chains (opt-in)](#shared-expert-chains-opt-in)
     - [3.5 GTP\_remat + Multi-Token Prediction (MTP)](#35-gtp_remat--multi-token-prediction-mtp)
       - [What MTP does to the chain](#what-mtp-does-to-the-chain)
       - [How the chain supports it](#how-the-chain-supports-it)
@@ -247,6 +248,7 @@ The table below covers every GTP-related CLI flag and Python knob. "Required" me
 | `--gtp-remat-nccl-ub [ag] [rs]` | **Optional** | For enabling symmetric-memory NCCL kernels on supported systems | off | Enables symmetric memory registration on the dense gtp_remat group. Takes a subset of `{ag, rs}`: `ag` covers the weight all-gather buffers (except the NVFP4 backward gather), `rs` the wgrad reduce-scatter send buffers; bare flag enables both. `rs` takes precedence over fp32-accum on its group; incompatible with `--disable-symmetric-registration`. [§2.7](#27-nccl-symmetric-memory-gtp-communication-optional) |
 | `--gtp-expert-remat-nccl-ub [ag] [rs]` | **Optional** | For enabling symmetric-memory NCCL kernels on supported systems | off | Like `--gtp-remat-nccl-ub` but for the routed-expert egtp_remat group. [§2.7](#27-nccl-symmetric-memory-gtp-communication-optional) |
 | `--gtp-remat-opt-in-modules` | **Optional** | MoE models with large `--moe-latent-size` | `[]` | Space-separated list of module tokens to opt in to GTP_remat sharding. Currently supported: `moe_latent_proj` (shards `fc1_latent_proj` / `fc2_latent_proj`; only beneficial when the latent size is large enough to amortize the all-gather). [§1.5](#15-opt-in-minimally-invasive-integration) |
+| `--gtp-shared-expert-block-prefetch` | **Optional** | MoE models whose shared-expert all-gathers are exposed | off | Gives the shared-expert FC1 and FC2 weights of eager MoE layers one prefetch chain per role, so each all-gather is issued one MoE layer ahead instead of one GEMM ahead. Same gathers and numerics; costs up to two extra gather buffers per role. [§3.4](#shared-expert-chains-opt-in) |
 | `--fp8-param-gather` | **Required** | GTP + `--fp8-recipe mxfp8` | off | Gathers native MXFP8 shard directly; without it the grad-buffer reuse path is unavailable and `arguments.py` asserts. Always paired with `--reuse-grad-buf-for-mxfp8-param-ag`. [§1.3](#13-low-precision-gather-native-fp8--nvfp4-param) |
 | `--reuse-grad-buf-for-mxfp8-param-ag` | **Required** | GTP + `--fp8-recipe mxfp8` | off | Reuses the grad buffer for the MXFP8 all-gather (MXFP8 cannot map into the contiguous param buffer). Must accompany `--fp8-param-gather`. [§1.3](#13-low-precision-gather-native-fp8--nvfp4-param) |
 | `--fp4-param-gather` | **Required** | GTP + `--fp4-format` | off | Gathers native NVFP4 shard directly; without it NVFP4 weights fall back to a BF16 gather that fails the backward GEMM. [§1.3 → GTP + NVFP4](#gtp--nvfp4-native-nvfp4-param) |
@@ -851,6 +853,19 @@ Three consequences:
   - captured RS outputs retain exclusive ownership, and local-graph wgrad rings keep FC1/FC2 storage separate even when their shapes match;
   - forward links connect the same role in the next block; backward links reverse that order. The chain heads still gather on demand. The available overlap depends on computation and communication duration; it is not a guarantee that all communication is hidden.
 
+#### Shared-expert chains (opt-in)
+
+*Problem.* Shared experts are dense weights, so they sit on the dense chain, where a layer's `linear_fc1` and `linear_fc2` are neighbours. FC2's all-gather is issued when FC1 is consumed, so it has one GEMM of runway, and a large shared expert's FC2 gather can outlast that GEMM in every MoE layer.
+
+*Design.* `--gtp-shared-expert-block-prefetch` (`TransformerConfig.gtp_shared_expert_block_prefetch`) applies the grouped-expert role split to shared experts. `classify_gtp_remat_chains(shared_expert_block_prefetch=...)` takes the option explicitly. When a caller leaves it out, each model chunk's own config decides, so an integrator that forwards only the CUDA-graph settings needs no change. Default registration gives the eager shared-expert FC1 and FC2 weights one chain per role, process group and model chunk (`default_shared_expert_fc1` / `default_shared_expert_fc2`). Consuming layer *N*'s FC2 then issues layer *N+1*'s FC2 gather, a whole MoE layer of runway. The new chains are ordinary dense chains:
+
+- **Buffers.** A role chain is same-key throughout, so `_ensure_no_shared_buffer_with` alternates neighbours between two forward buffers. The chain's buffers are its own, not the dense chain's. Each role therefore holds up to three gather buffers where the dense chain held one per shape: two alternating in forward, and a third in backward, because the chain's last weight keeps its backward buffer. It holds two recompute buffers instead of one when the shared experts are recomputed. Those buffers, and up to one more reduce-scatter in flight per role, are the memory cost.
+- **Streams.** The chains share the dense AG/RS streams, so their gathers still serialize with the dense chain's on the same process group.
+- **Plans and residency** (*Construction*, step 2). Each chain records and plans its own list. From the third iteration on, a chain's first gather is a cold start issued at the direction's first consume, so the first MoE layer's pair is prefetched too.
+- **Reduce-scatters.** Each chain drains its own queue, so an RS stays in flight for a layer instead of a GEMM. The chain head, the first MoE layer, reduces synchronously, as every chain head does.
+
+A shared expert captured by a local CUDA graph keeps the dense chain: the graph drains the gathers it issued before the next graph runs (§3.6), so a gather one layer ahead would gain little there. Under full-iteration capture every shared expert is captured, so the option has no effect.
+
 ### 3.5 GTP_remat + Multi-Token Prediction (MTP)
 
 **The one thing to know:** MTP consumes `embedding` and `output_layer` **`1 + mtp_num_layers` times per forward**, not once. Everything below follows from that.
@@ -1107,6 +1122,7 @@ done
 | `test_gtp_muon_dcp.py` | Muon optimizer-state DCP roundtrip (§1.6): `replica_id` fold + native-FP8 backfill matching. |
 | `test_gtp_muon_qkv.py` | Layout-invariant split-QKV (§1.6): the decision uses the across-shards row count (with the production shape that a shard-local test rejected), the split runs after the all-gather so the GTP_remat shard equals TP1's result restricted to this rank's rows, and `blockwise`/`distributed` fall back to whole-matrix Newton–Schulz bitwise, warning once. |
 | `test_gtp_recompute_chain.py` | Recompute-chain buffers (§3.1): adjacent nodes never share a gather buffer, dense and grouped, plus dgrad/wgrad parity vs no-recompute. |
+| `test_gtp_shared_expert_block_prefetch.py` | Opt-in shared-expert chains (§3.4): logits and main_grads bitwise equal to the dense chain over four steps (links, then plans), FC2 gathered a layer ahead, two alternating forward buffers per role, and own chains only for eager shared experts. |
 | `test_gtp_mtp.py` | GTP_remat + MTP shared weights (§3.5), 28 cases over `mtp_use_repeated_layer` × dense/MoE. Guards three silent hazards: a stale gather, a dropped reduce-scatter, and a wrong `output_layer` consume count under pre-RS wgrad accumulation. |
 | `test_gtp_fp8_param_gather.py` | Native-FP8 GTP_remat (§1.3): fp8-vs-BF16 loss parity (TP1/TP2, MoE), post-save-spike guard. |
 | `test_gtp_ddp_param_sync_race.py` | Parameter-readiness ordering (§3.2): GTP_remat's ahead-of-consume prefetch must not read a bucket DDP has not published. Structural and numerical (stale-value) guards on the default one-weight-ahead chain, the grouped-expert one-block-ahead chain, and the recompute exclusion. |

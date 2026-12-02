@@ -2617,6 +2617,7 @@ def setup_model_and_optimizer(
             cuda_graph_modules=cfg.model.transformer.cuda_graph_modules,
             moe_shared_expert_overlap=cfg.model.transformer.moe_shared_expert_overlap,
             cuda_graph_impl=cfg.model.transformer.cuda_graph_impl,
+            shared_expert_block_prefetch=cfg.model.transformer.gtp_shared_expert_block_prefetch,
         )
 
     offline_kd_cfg = cfg.offline_distillation

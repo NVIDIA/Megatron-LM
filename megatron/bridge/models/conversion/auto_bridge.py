@@ -2023,6 +2023,9 @@ class AutoBridge(Generic[MegatronModelT]):
                     cuda_graph_modules=transformer_config.cuda_graph_modules,
                     moe_shared_expert_overlap=transformer_config.moe_shared_expert_overlap,
                     cuda_graph_impl=transformer_config.cuda_graph_impl,
+                    shared_expert_block_prefetch=(
+                        transformer_config.gtp_shared_expert_block_prefetch
+                    ),
                 )
             for model in models:
                 model.model_config = model_config
