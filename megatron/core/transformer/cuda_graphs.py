@@ -633,21 +633,6 @@ def _preserve_parameter_grads_during_backward_capture(runner):
                 param.grad_added_to_main_grad = grad_added_to_main_grad
 
 
-@contextmanager
-def _eval_mode_for_capture(module):
-    """Capture a validation graph in eval mode, then restore every submodule's training flag."""
-    training_flags = [(m, m.training) for m in module.modules()]
-    # Use train() rather than flags, so modules can prepare eval state (see MambaMixer.train).
-    module.train(False)
-    try:
-        yield
-    finally:
-        module.train(training_flags[0][1])
-        # train() is recursive; restore submodules whose mode differed from the root's.
-        for m, training in training_flags:
-            m.training = training
-
-
 class _CudagraphGlobalRecord:
     """A global datastructure that records of the ordering of all _CudaGraphRunner's
     first fwd or bwd passes. 'create_cudagraphs' will use this to create
@@ -745,10 +730,10 @@ class _CudagraphGlobalRecord:
     @classmethod
     def _create_cudagraphs(cls):
         """Iterate through 'cudagraph_record' creating graphs in the order in which
-        they were recorded, then through 'cudagraph_val_record'."""
+        they were recorded."""
         # Cudagraphs have already been created, check that no cudagraphed modules ran in eager mode
         if cls.cudagraph_created:
-            assert len(cls.cudagraph_record) == 0 and len(cls.cudagraph_val_record) == 0, (
+            assert len(cls.cudagraph_record) == 0, (
                 "One or more _CudaGraphRunners requested to create a graph after cudagraphs",
                 "were already created!",
             )
@@ -760,26 +745,29 @@ class _CudagraphGlobalRecord:
 
         # Validation runs between training steps. Capture its forward-only graphs after all
         # training backwards have released their activations, so both can share the pool.
-        records = cls.cudagraph_record + cls.cudagraph_val_record
+        cls.cudagraph_record.extend(cls.cudagraph_val_record)
+        cls.cudagraph_val_record = []
 
         # Otherwise, create all the recorded cudagraphs.
         has_te_modules = False
         if HAVE_TE_GRAPHS:
-            for g in records:
+            for g in cls.cudagraph_record:
                 base_module = g[0].base_module
                 has_te_modules = has_te_modules or any(
                     [isinstance(m, TransformerEngineBaseModule) for m in base_module.modules()]
                 )
 
-        progress_bar = enumerate(records)
+        progress_bar = enumerate(cls.cudagraph_record)
         time_start = time.time()
         mem_stats_start = torch.cuda.memory_stats()
 
         if torch.distributed.get_rank() == 0:
             if HAVE_TQDM:
-                progress_bar = tqdm(progress_bar, "create cuda graphs", total=len(records))
+                progress_bar = tqdm(
+                    progress_bar, "create cuda graphs", total=len(cls.cudagraph_record)
+                )
 
-            logger.info(f"Creating {len(records)} CUDA graphs")
+            logger.info(f"Creating {len(cls.cudagraph_record)} CUDA graphs")
             if not HAVE_TE_GRAPHS:
                 logger.warning(
                     "Transformer Engine was not detected while capturing training cudagraphs."
@@ -791,7 +779,7 @@ class _CudagraphGlobalRecord:
                     "https://github.com/NVIDIA/TransformerEngine/blob/v2.10/transformer_engine/pytorch/utils.py#L759"  # pylint: disable=line-too-long
                 )
 
-        gtp_active = any(r[0].gtp_remat for r in records)
+        gtp_active = any(r[0].gtp_remat for r in cls.cudagraph_record)
         if gtp_active:
             # GTP buffer reuse during capture trips the param-state debug asserts; disable them.
             GTP_CONFIG.check_param_states = False
@@ -830,8 +818,8 @@ class _CudagraphGlobalRecord:
                 )
                 if HAVE_TQDM:
                     progress_bar.set_description(progress_str)
-                elif g_idx % 100 == 0 or g_idx == len(records) - 1:
-                    logger.info(f"{g_idx}/{len(records)}. {progress_str}")
+                elif g_idx % 100 == 0 or g_idx == len(cls.cudagraph_record) - 1:
+                    logger.info(f"{g_idx}/{len(cls.cudagraph_record)}. {progress_str}")
 
             runner, graph_type = g[0:2]
             if graph_type == 'fwd':
@@ -839,10 +827,16 @@ class _CudagraphGlobalRecord:
                 if runner.training:
                     runner.create_fwd_graph(args, kwargs, out, clone_inputs=True)
                 else:
-                    with _eval_mode_for_capture(runner.base_module):
+                    # Validation graphs capture eval-mode forwards.
+                    module = runner.base_module
+                    was_training = module.training
+                    module.train(False)
+                    try:
                         runner.create_fwd_graph(
                             args, kwargs, out, clone_inputs=True, preserve_model_state=True
                         )
+                    finally:
+                        module.train(was_training)
             else:
                 assert fwd_buffer_reuse_ref_count == 0
                 runner.create_bwd_graph()
@@ -868,7 +862,7 @@ class _CudagraphGlobalRecord:
             "> built %d cuda graph(s) in %.2f sec, with total memory usage: "
             "allocated %s, reserved %s."
             % (
-                len(records),
+                len(cls.cudagraph_record),
                 capture_stats["time"],
                 format_mem_bytes(capture_stats["allocated_bytes"]),
                 format_mem_bytes(capture_stats["reserved_bytes"]),
@@ -876,14 +870,13 @@ class _CudagraphGlobalRecord:
         )
 
         # Mark cuda graphs as created.
-        for g in records:
+        for g in cls.cudagraph_record:
             runner = g[0]
             runner.cudagraph_created = True
 
         # Reset global record.
         cls.cudagraph_created = True
         cls.cudagraph_record = []
-        cls.cudagraph_val_record = []
 
         # Finished capturing.
         _set_capture_end()
@@ -2221,12 +2214,6 @@ class CudaGraphManager(torch.nn.Module):
                 # Only hooks from Mcore DDP, which take no args, should be called at this point.
                 hook(module)
 
-    def _call_eager(self, megatron_module, args, kwargs):
-        """Run the wrapped function or module forward without CUDA graphs."""
-        if self.func is not None:
-            return self.func(*args, **kwargs)
-        return super(MegatronModule, megatron_module).__call__(*args, **kwargs)
-
     def _record_validation_graph(self, megatron_module, training_runner, args, kwargs):
         """Record a forward-only graph for eval-mode calls with a training input signature."""
         # With PP, each microbatch records its own training runner with the same signature.
@@ -2378,7 +2365,9 @@ class CudaGraphManager(torch.nn.Module):
             if is_validation and not self.capture_eval_graphs:
                 # Replaying a training graph would repeat its training-only branches and buffer
                 # updates, such as MoE router token counts, so run eval-mode calls eagerly.
-                return self._call_eager(megatron_module, args, kwargs)
+                if self.func is not None:
+                    return self.func(*args, **kwargs)
+                return super(MegatronModule, megatron_module).__call__(*args, **kwargs)
             if self.training and torch.is_grad_enabled():
                 # Trigger Mcore DDP pre-forward hooks
                 self.call_ddp_preforward_hook(megatron_module)
@@ -2463,7 +2452,10 @@ class CudaGraphManager(torch.nn.Module):
             else:
                 # No cudagraphs were found in training mode with grad disabled, so fallback to
                 # eager since autograd is needed to correctly trace the backward graph.
-                return self._call_eager(megatron_module, args, kwargs)
+                if self.func is not None:
+                    return self.func(*args, **kwargs)
+                else:
+                    return super(MegatronModule, megatron_module).__call__(*args, **kwargs)
 
         self.is_first_microbatch = False
         # If forward only, next replay should be a forward pass as well

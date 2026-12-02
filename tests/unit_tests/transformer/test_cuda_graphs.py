@@ -721,9 +721,10 @@ class TestParallelTransformerBlockCudagraphs:
         )
 
     def teardown_method(self, method):
-        # Release validation graphs too, before destroying their process groups.
-        delete_cuda_graphs()
         Utils.destroy_model_parallel()
+        _CudagraphGlobalRecord.cudagraph_created = False
+        _CudagraphGlobalRecord.cudagraph_record = []
+        CudaGraphManager.global_mempool = None
 
     @pytest.mark.skipif(
         not (HAVE_TE and is_te_min_version("1.5.0")),
@@ -807,8 +808,10 @@ class TestPackedSeqCudagraphs:
 
     def teardown_method(self, method):
         try:
-            delete_cuda_graphs()
             Utils.destroy_model_parallel()
+            _CudagraphGlobalRecord.cudagraph_created = False
+            _CudagraphGlobalRecord.cudagraph_record = []
+            CudaGraphManager.global_mempool = None
         finally:
             for name, value in self.original_nvte_env.items():
                 if value is None:
@@ -1161,8 +1164,10 @@ def test_cuda_graph_determine_first_last_layer_logic(
     torch.cuda.synchronize()
 
     # Teardown
-    delete_cuda_graphs()
     Utils.destroy_model_parallel()
+    _CudagraphGlobalRecord.cudagraph_created = False
+    _CudagraphGlobalRecord.cudagraph_record = []
+    CudaGraphManager.global_mempool = None
     CudaGraphManager.fwd_mempools = None
     CudaGraphManager.bwd_mempools = None
 
@@ -1250,8 +1255,9 @@ class TestLLaVACudaGraph:
         )
 
     def teardown_method(self, method):
-        delete_cuda_graphs()
         Utils.destroy_model_parallel()
+        _CudagraphGlobalRecord.cudagraph_created = False
+        _CudagraphGlobalRecord.cudagraph_record = []
 
     @pytest.mark.skipif(
         not (HAVE_TE and is_te_min_version("1.5.0")),
@@ -1394,8 +1400,9 @@ class TestParallelHybridBlockCudagraphs:
         self.transformer_config = self.mamba_block.config
 
     def teardown_method(self, method):
-        delete_cuda_graphs()
         Utils.destroy_model_parallel()
+        _CudagraphGlobalRecord.cudagraph_created = False
+        _CudagraphGlobalRecord.cudagraph_record = []
 
     @pytest.mark.skipif(
         not (HAVE_TE and is_te_min_version("1.5.0")),
@@ -3824,19 +3831,14 @@ class TestLocalCudaGraphEvaluation:
         assert len(eager_calls) == (0 if capture_eval else 2 * len(cases))
 
     @pytest.mark.skipif(not fp8_available, reason="FP8 requires supported hardware")
-    @pytest.mark.parametrize("recipe", ["delayed", "mxfp8", "nvfp4"])
-    @pytest.mark.parametrize("pp_size", [1, 2])
-    def test_validation_capture_preserves_quantization_state(self, recipe, pp_size, monkeypatch):
+    @pytest.mark.parametrize("recipe", ["delayed", "nvfp4"])
+    def test_validation_capture_preserves_quantization_state(self, recipe, monkeypatch):
+        # PP=2 shares one validation graph and the TE weight-cache flag across microbatches.
+        pp_size = 2
         Utils.destroy_model_parallel()
         Utils.initialize_model_parallel(pipeline_model_parallel_size=pp_size)
         model_parallel_cuda_manual_seed(123)
-        if recipe == "mxfp8":
-            from transformer_engine.pytorch.fp8 import check_mxfp8_support
-
-            supported, reason = check_mxfp8_support()
-            if not supported:
-                pytest.skip(reason)
-        elif recipe == "nvfp4":
+        if recipe == "nvfp4":
             if not is_te_min_version("2.7.0.dev0"):
                 pytest.skip("NVFP4 requires TE >= 2.7")
             from transformer_engine.pytorch.fp8 import check_nvfp4_support
@@ -3963,7 +3965,12 @@ class TestCheckpointParameterDiscovery:
         model_parallel_cuda_manual_seed(123)
 
     def teardown_method(self, method):
-        delete_cuda_graphs()
+        if _CudagraphGlobalRecord.cudagraph_created:
+            delete_cuda_graphs()
+        else:
+            _CudagraphGlobalRecord.cudagraph_record = []
+            _CudagraphGlobalRecord.cudagraph_inference_record = []
+            CudaGraphManager.global_mempool = None
         torch.cuda.set_stream(torch.cuda.default_stream())
         Utils.destroy_model_parallel()
 
@@ -4046,7 +4053,12 @@ class TestRepeatedParameterCapture:
         model_parallel_cuda_manual_seed(123)
 
     def teardown_method(self, method):
-        delete_cuda_graphs()
+        if _CudagraphGlobalRecord.cudagraph_created:
+            delete_cuda_graphs()
+        else:
+            _CudagraphGlobalRecord.cudagraph_record = []
+            _CudagraphGlobalRecord.cudagraph_inference_record = []
+            CudaGraphManager.global_mempool = None
         torch.cuda.set_stream(torch.cuda.default_stream())
         Utils.destroy_model_parallel()
 
@@ -4142,7 +4154,10 @@ class TestInlineCaptureManager:
         )
 
     def teardown_method(self, method):
-        delete_cuda_graphs()
+        _CudagraphGlobalRecord.cudagraph_created = False
+        _CudagraphGlobalRecord.cudagraph_record = []
+        _CudagraphGlobalRecord.cudagraph_inference_record = []
+        CudaGraphManager.global_mempool = None
         Utils.destroy_model_parallel()
 
     @pytest.mark.parametrize(

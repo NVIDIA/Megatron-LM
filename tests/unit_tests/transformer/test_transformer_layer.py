@@ -28,7 +28,6 @@ from megatron.core.transformer.cuda_graphs import (
     _CudagraphGlobalRecord,
     _CudaGraphRunner,
     create_cudagraphs,
-    delete_cuda_graphs,
 )
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope
 from megatron.core.transformer.hyper_connection_transformer_layer import (
@@ -488,8 +487,10 @@ def _make_cuda_graph_gpt_block(**config_kwargs):
 
 
 def _reset_cudagraph_state():
+    _CudagraphGlobalRecord.cudagraph_created = False
+    _CudagraphGlobalRecord.cudagraph_record = []
+    CudaGraphManager.global_mempool = None
     torch.cuda.synchronize()
-    delete_cuda_graphs()
 
 
 def _all_layers_have_manager(block) -> bool:
@@ -557,8 +558,8 @@ class TestTransformerLayerCudaGraphManagers:
         model_parallel_cuda_manual_seed(123)
 
     def teardown_method(self, method):
-        _reset_cudagraph_state()
         Utils.destroy_model_parallel()
+        _reset_cudagraph_state()
         gc.collect()
 
     def test_moe_router_partial_cudagraph_forward_matches_eager(self):
