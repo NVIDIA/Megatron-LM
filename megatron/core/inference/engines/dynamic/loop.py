@@ -670,7 +670,7 @@ class EngineLoopMixin:
             except Exception:
                 pass
         for socket in getattr(self, 'zmq_sockets', []):
-            socket.close(linger=0)
+            socket.close(linger=100 if socket is sock else 0)
         if hasattr(self, 'zmq_sockets'):
             self.zmq_sockets.clear()
         if hasattr(self, "expert_parallel_zmq_communicator"):
