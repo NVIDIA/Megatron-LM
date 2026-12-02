@@ -595,6 +595,21 @@ class TestYarnRopeFusionSoftmaxScale(_GpuTestFixtureBase):
 
     FACTOR = 0.1 * math.log(32.0) + 1.0
 
+    @pytest.fixture(scope='class', autouse=True)
+    def model_parallel(self):
+        # Once per class: teardown keeps each init's NCCL groups alive (destroy_nccl_process_groups
+        # is False), and the whole test bucket runs in one process.
+        if not torch.cuda.is_available():
+            pytest.skip("GPU required")
+        Utils.initialize_model_parallel(1, 1)
+        yield
+        Utils.destroy_model_parallel()
+
+    @pytest.fixture(scope='function', autouse=True)
+    def setup_and_teardown(self, model_parallel):
+        model_parallel_cuda_manual_seed(123)
+        yield
+
     @pytest.mark.parametrize("softmax_scale", [None, 0.042])
     def test_factor_moves_into_softmax_scale(self, softmax_scale):
         unfused = _make_yarn_self_attention(False, softmax_scale)
