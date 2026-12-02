@@ -16,6 +16,7 @@
 
 import bisect
 import dataclasses
+import functools
 import itertools
 from collections.abc import Iterable
 from typing import TypeAlias
@@ -178,13 +179,11 @@ class GlobalLayout:
             placements: Per-mesh-axis placements.
             rank: Global process rank belonging to ``mesh``.
         """
-        placements = tuple(placements)
-        # The layout fixes ownership; only which mesh axes are sharded matters here.
-        key = (mesh, tuple(isinstance(placement, Shard) for placement in placements), rank)
-        cache = self.__dict__.setdefault("_rank_range_cache", {})
-        if key in cache:
-            return cache[key]
+        sharded = tuple(isinstance(placement, Shard) for placement in placements)
+        return self._get_rank_range(mesh, sharded, rank)
 
+    @functools.cache
+    def _get_rank_range(self, mesh: DeviceMesh, sharded: tuple[bool, ...], rank: int) -> Range:
         coordinates = (mesh.mesh == rank).nonzero(as_tuple=False)
         if coordinates.size(0) == 0:
             raise ValueError(f"Global rank {rank} is not in the device mesh.")
@@ -193,8 +192,8 @@ class GlobalLayout:
         shard_index = 0
         num_shards = 1
         shard_axes: list[int] = []
-        for axis in reversed(range(len(placements))):
-            if not isinstance(placements[axis], Shard):
+        for axis in reversed(range(len(sharded))):
+            if not sharded[axis]:
                 continue
             shard_axes.append(axis)
             shard_index = shard_index * mesh.size(axis) + coordinate[axis]
@@ -208,9 +207,7 @@ class GlobalLayout:
         first = shard_index * segments_per_rank
         last = first + segments_per_rank - 1
         start = self.rank_to_offset[first]
-        result = Range(start, self.rank_to_offset[last] + self.rank_size(last) - start)
-        cache[key] = result
-        return result
+        return Range(start, self.rank_to_offset[last] + self.rank_size(last) - start)
 
     def get_local_range(self, mesh: DeviceMesh, placements: Iterable[Placement]) -> Range:
         """Return this rank's element range in the global buffer for ``placements``."""
