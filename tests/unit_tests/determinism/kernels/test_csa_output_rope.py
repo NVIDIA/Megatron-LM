@@ -113,9 +113,10 @@ def test_output_rope_shared_expanded_gradient():
 
 @pytest.mark.parametrize("missing_triton", [False, True])
 def test_csa_output_rope_optional_import(missing_triton):
-    # Other existing package imports (e.g. paged-stash) require Triton. Initialize
-    # those normally, then reload the actual MLA/helper/CSA modules with Triton
-    # blocked. No module under test is replaced by a stub.
+    # Other existing package imports (e.g. paged-stash, and the attention-variant specs
+    # that TransformerConfig imports lazily, with the SSM kernels behind them) require
+    # Triton. Initialize those normally, then reload the actual MLA/helper/CSA modules
+    # with Triton blocked. No module under test is replaced by a stub.
     script = r"""
 import importlib
 import importlib.abc
@@ -124,10 +125,13 @@ from types import SimpleNamespace
 
 import torch
 
+from megatron.core.transformer.transformer_config import TransformerConfig
+
 mla_name = "megatron.core.fusions.fused_mla_yarn_rope_apply"
 helper_name = "megatron.core.ops.attention.csa.output_rope"
 csa_name = "megatron.core.transformer.experimental_attention_variant.csa"
 importlib.import_module(csa_name)
+TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=2, use_cpu_initialization=True)
 if not importlib.import_module(mla_name).HAVE_TRITON:
     sys.exit(77)  # The normal-dependency control requires a supported Triton version.
 
@@ -159,7 +163,6 @@ assert csa.OutputRopeParams is helper.OutputRopeParams
 assert bool(helper.HAVE_TRITON) != missing
 
 # Exercise the real native, fusion-disabled RoPE fallback on CPU.
-from megatron.core.transformer.transformer_config import TransformerConfig
 config = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=2,
                            apply_rope_fusion=False, use_cpu_initialization=True)
 # Supply CPU frequencies: the ordinary RotaryEmbedding cache migrates to CUDA.
