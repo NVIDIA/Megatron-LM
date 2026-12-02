@@ -77,22 +77,15 @@ if not HAVE_FA3:
     except ImportError as e:
         pass
 
-# The FA4 version is tracked by the `flash-attn-4` distribution metadata,
-# not `flash_attn.__version__` (which reports the 2.x version) or
-# `flash_attn.cute.__version__` (which is 0.0.0), so we cannot use
-# `is_fa_min_version` here.
+# FA4 is its own flash-attn-4 distribution, installed into the flash_attn namespace;
+# family=4 reads its version (flash_attn.__version__ is FA2's).
 _MIN_FA4_VERSION = "4.0.0b20"
 flash_attn4_varlen_func = None
 try:
-    from importlib.metadata import PackageNotFoundError
-    from importlib.metadata import version as _get_dist_version
-
-    from packaging.version import Version as _Version
-
-    HAVE_FA4 = _Version(_get_dist_version("flash-attn-4")) >= _Version(_MIN_FA4_VERSION)
+    HAVE_FA4 = is_fa_min_version(_MIN_FA4_VERSION, family=4)
     if HAVE_FA4:
         from flash_attn.cute import flash_attn_varlen_func as flash_attn4_varlen_func
-except (ImportError, PackageNotFoundError):
+except ImportError:
     HAVE_FA4 = False
 
 try:

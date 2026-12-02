@@ -3,7 +3,6 @@
 """Utilities for transformer layers."""
 
 import gc
-import importlib.metadata
 import logging
 import os
 from operator import itemgetter
@@ -17,9 +16,11 @@ from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedState
 from megatron.core.jit import jit_fuser
 from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.utils import (
+    get_fa_version,
     get_pg_rank,
     get_te_version,
     get_tensor_model_parallel_group_if_none,
+    is_fa_min_version,
     make_sharded_tensor_for_checkpoint,
     make_tp_sharded_tensor_for_checkpoint,
 )
@@ -35,14 +36,6 @@ logger = logging.getLogger(__name__)
 # passes FlashAttention-4 None instead (TransformerEngine PRs #3532 and #3540).
 _TE_FA4_WINDOW_FIXED_VERSION = "2.21.0"
 _FA4_LITERAL_WINDOW_VERSION = "4.0.0b30"
-
-
-def _installed_fa4_version() -> Optional[str]:
-    """The installed flash-attn-4's version, read as attention.HAVE_FA4 reads it, or None."""
-    try:
-        return importlib.metadata.version("flash-attn-4")
-    except importlib.metadata.PackageNotFoundError:
-        return None
 
 
 def check_te_flash_attention_4_window(
@@ -74,13 +67,13 @@ def check_te_flash_attention_4_window(
         return
     if get_te_version() >= PkgVersion(_TE_FA4_WINDOW_FIXED_VERSION):
         return
-    fa4_version = _installed_fa4_version()
-    if fa4_version is None or PkgVersion(fa4_version) < PkgVersion(_FA4_LITERAL_WINDOW_VERSION):
+    if not is_fa_min_version(_FA4_LITERAL_WINDOW_VERSION, family=4):
         return
     raise RuntimeError(
         f"Transformer Engine {get_te_version()} cannot run causal attention on flash-attn-4 "
-        f"{fa4_version}: Transformer Engine before {_TE_FA4_WINDOW_FIXED_VERSION} passes "
-        "FlashAttention-4 -1 for an unbounded window, which flash-attn-4 "
+        f"{get_fa_version(family=4)}: Transformer Engine before "
+        f"{_TE_FA4_WINDOW_FIXED_VERSION} passes FlashAttention-4 -1 for an unbounded window, "
+        "which flash-attn-4 "
         f"{_FA4_LITERAL_WINDOW_VERSION} and later read as a literal offset, so causal attention "
         f"on its FlashAttention-4 backend would return zeros (layer {layer_number}, "
         f"{attn_mask_type.name} mask). Install Transformer Engine >= "
