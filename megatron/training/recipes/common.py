@@ -15,7 +15,7 @@
 # Adapted from NVIDIA-NeMo/Megatron-Bridge, Apache-2.0.
 # Source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c0d0e9aed1c15cbcf44d53eca6ba6c5d0dec2a0c/src/megatron/bridge/recipes/common.py
 
-"""Shared pretraining settings; model-specific recipes supply the model config."""
+"""Shared pretraining and SFT settings; recipes supply native model and data configs."""
 
 import os
 
@@ -128,3 +128,44 @@ def _pretrain_common(
         ),
         rng=RNGConfig(seed=1234),
     )
+
+
+def _sft_common(
+    model: ModelConfig,
+    *,
+    data: DataConfig,
+    tokenizer: TokenizerConfig | None = None,
+    output_dir: str | os.PathLike | None = None,
+) -> PretrainConfigContainer:
+    """Build editable full-finetuning settings around an explicit native dataset.
+
+    Uses Bridge's full-SFT training defaults, without importing its SQuAD
+    preprocessing or offline-packing pipeline. The caller supplies the dataset,
+    loader and sequence-length settings through ``data`` (for example, an
+    SFTDatasetConfig for native messages JSONL). No data is downloaded or built.
+
+    Args:
+        model: Native model config, including transformer precision and capacity.
+        data: Native data config, retained by reference like model and tokenizer.
+            Recipes may edit these objects before runtime finalization.
+        tokenizer: Tokenizer config suitable for the supplied SFT dataset. If
+            omitted, configure the Hugging Face tokenizer before training.
+        output_dir: Run directory for checkpoints and TensorBoard, as in
+            _pretrain_common. Set cfg.checkpoint.pretrained_checkpoint to load
+            initial pretrained weights; cfg.checkpoint.load is the resume path.
+
+    Returns:
+        An unfinalized PretrainConfigContainer for full-parameter SFT, without PEFT.
+    """
+    cfg = _pretrain_common(model, tokenizer=tokenizer, output_dir=output_dir)
+    cfg.data = data
+    cfg.train = TrainingConfig(train_iters=1000, global_batch_size=128, micro_batch_size=1)
+    cfg.validation = ValidationConfig(eval_interval=100, eval_iters=32)
+    cfg.optimizer, cfg.scheduler = distributed_fused_adam_with_cosine_annealing(
+        lr_warmup_iters=50, lr_decay_iters=None, max_lr=5e-6, min_lr=0.0, adam_beta2=0.98
+    )
+    cfg.ddp = DistributedDataParallelConfig(check_for_nan_in_grad=True, grad_reduce_in_fp32=True)
+    cfg.logger.log_interval = 1
+    cfg.checkpoint.save_interval = 100
+    cfg.rng = RNGConfig(seed=5678)
+    return cfg

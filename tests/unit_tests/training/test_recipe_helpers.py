@@ -12,9 +12,10 @@ import torch
 from megatron.core.datasets.gpt_dataset import GPTDataset, MockGPTDataset
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.transformer import TransformerConfig
-from megatron.training.config import PretrainConfigContainer, TokenizerConfig
+from megatron.training.config import DataConfig, PretrainConfigContainer, TokenizerConfig
+from megatron.training.datasets.sft_dataset import SFTDataset, SFTDatasetConfig
 from megatron.training.models import GPTModelConfig, HybridModelConfig
-from megatron.training.recipes.common import _pretrain_common
+from megatron.training.recipes.common import _pretrain_common, _sft_common
 from megatron.training.recipes.utils.dataset_utils import get_blend_fields_from_data_paths
 from megatron.training.recipes.utils.optimizer_utils import (
     distributed_fused_adam_with_cosine_annealing,
@@ -24,27 +25,45 @@ from megatron.training.recipes.utils.optimizer_utils import (
 from megatron.training.utils import get_blend_and_blend_per_split
 
 
-def make_recipe(model_type=GPTModelConfig):
+def make_recipe(model_type=GPTModelConfig, sft=False):
     model = model_type(
         transformer=TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4),
         vocab_size=128,
         seq_length=256,
     )
-    return _pretrain_common(
-        model,
-        seq_length=64,
-        tokenizer=TokenizerConfig(tokenizer_type="NullTokenizer", vocab_size=128),
-    )
+    tokenizer = TokenizerConfig(tokenizer_type="NullTokenizer", vocab_size=128)
+    if sft:
+        data = DataConfig(
+            dataset=SFTDatasetConfig(
+                random_seed=5678,
+                sequence_length=64,
+                blend=(["/data/messages.jsonl"], None),
+                split="9999,8,2",
+                reset_attention_mask=False,
+                reset_position_ids=False,
+                eod_mask_loss=False,
+                create_attention_mask=False,
+            )
+        )
+        cfg = _sft_common(model, data=data, tokenizer=tokenizer)
+        assert cfg.data is data  # Later edits to the caller's config must affect the recipe.
+        return cfg
+    return _pretrain_common(model, seq_length=64, tokenizer=tokenizer)
 
 
 @pytest.mark.parametrize(
-    "model_type,real_data", [(GPTModelConfig, False), (HybridModelConfig, True)]
+    "model_type,real_data,sft",
+    [
+        (GPTModelConfig, False, False),
+        (HybridModelConfig, True, False),
+        (GPTModelConfig, True, True),
+    ],
 )
 def test_recipe_edits_survive_validation_serialization_and_finalization(
-    model_type, real_data, tmp_path
+    model_type, real_data, sft, tmp_path
 ):
-    cfg = make_recipe(model_type)
-    other = make_recipe(model_type)
+    cfg = make_recipe(model_type, sft)
+    other = make_recipe(model_type, sft)
     # Recipe edits happen before runtime finalization, not in construction hooks.
     cfg.model.transformer.bf16 = True
     cfg.model.transformer.params_dtype = torch.bfloat16
@@ -61,7 +80,10 @@ def test_recipe_edits_survive_validation_serialization_and_finalization(
 
     restored = PretrainConfigContainer.from_dict(before)
     restored.finalize()
-    assert restored.data.dataset_type is (GPTDataset if real_data else MockGPTDataset)
+    expected_dataset = SFTDataset if sft else (GPTDataset if real_data else MockGPTDataset)
+    assert restored.data.dataset_type is expected_dataset
+    if sft:
+        assert restored.data.dataset.packed_sequence_length == 32
     assert restored.data.dataset.tokenizer is None  # Runtime, not recipes, binds the tokenizer.
     assert restored.model.seq_length == 256  # Position capacity is not data length.
     assert restored.model.transformer.max_seq_length_per_sample == 32
