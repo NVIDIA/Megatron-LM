@@ -214,7 +214,7 @@ def expert_param_local_key(key: str, num_experts: int | None = None) -> str:
 
 
 # A ``layers.<index>.`` path segment, at the start of a path or after a ``.``.
-_LAYER_INDEX_SEGMENT = re.compile(r'(?<![^.])layers\.\d+\.')
+_LAYER_INDEX_SEGMENT = re.compile(r"(?<![^.])layers\.\d+\.")
 
 
 def _rename_layer_prefix(path, prefix_map):
@@ -255,19 +255,19 @@ def get_pp_global_layer_prefixes(model):
     prefix_map = {}
     # Parents are visited before their children, so a nested list sees its parent's rename.
     for name, module in model.named_modules():
-        layers = getattr(module, 'layers', None)
+        layers = getattr(module, "layers", None)
         if not isinstance(layers, torch.nn.ModuleList):
             continue
         path = _strip_wrapper_prefixes(name)
-        parent = _rename_layer_prefix(f'{path}.', prefix_map) if path else ''
-        local_base = f'{path}.layers.' if path else 'layers.'
-        global_base = f'{parent}layers.'
+        parent = _rename_layer_prefix(f"{path}.", prefix_map) if path else ""
+        local_base = f"{path}.layers." if path else "layers."
+        global_base = f"{parent}layers."
         for local_index, layer in enumerate(layers):
-            layer_number = getattr(layer, 'layer_number', None)
+            layer_number = getattr(layer, "layer_number", None)
             if not isinstance(layer_number, int) or isinstance(layer_number, bool):
                 continue
-            local_prefix = f'{local_base}{local_index}.'
-            global_prefix = f'{global_base}{layer_number - 1}.'
+            local_prefix = f"{local_base}{local_index}."
+            global_prefix = f"{global_base}{layer_number - 1}."
             if global_prefix != local_prefix:
                 prefix_map[local_prefix] = global_prefix
     return prefix_map
