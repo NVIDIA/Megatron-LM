@@ -129,10 +129,7 @@ def test_propagate_expert_allreduce_to_lsq_params():
 
 class TestLSQParamGroups:
     def setup_method(self, method):
-        Utils.initialize_model_parallel(1, 1)
-
-    def teardown_method(self, method):
-        Utils.destroy_model_parallel()
+        Utils.initialize_distributed()
 
     @pytest.mark.parametrize("minimum", [1e-6, 1e-4])
     def test_custom_minimum_is_validated_after_lsq_composition(self, minimum):

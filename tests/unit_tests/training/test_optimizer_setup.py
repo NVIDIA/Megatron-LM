@@ -40,6 +40,7 @@ class SetupModel(MegatronModule):
 
 @pytest.mark.parametrize("custom_factory", [False, True])
 def test_setup_constructs_distributed_adam_without_training_globals(monkeypatch, custom_factory):
+    monkeypatch.setattr(Utils, "destroy_nccl_process_groups", True)
     Utils.initialize_model_parallel(1, 1)
     try:
         groups = ProcessGroupCollection.use_mpu_process_groups()
@@ -149,12 +150,13 @@ def test_existing_scheduler_entry_point_remains_available(monkeypatch, run_confi
     assert optimizer.param_groups[0]["lr"] == 0.005
 
 
-def test_resume_legacy_decoupled_groups_with_equal_lr(tmp_path_dist_ckpt):
+def test_resume_legacy_decoupled_groups_with_equal_lr(tmp_path_dist_ckpt, monkeypatch):
     """Restore Adam moments written with the pre-recipe standard group policy."""
     from megatron.core import dist_checkpointing
     from megatron.core.optimizer import get_standard_config_overrides
     from tests.unit_tests.dist_checkpointing import TempNamedDir
 
+    monkeypatch.setattr(Utils, "destroy_nccl_process_groups", True)
     Utils.initialize_model_parallel(1, 1)
     try:
         groups = ProcessGroupCollection.use_mpu_process_groups()
