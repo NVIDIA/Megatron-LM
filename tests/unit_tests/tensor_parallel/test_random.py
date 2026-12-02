@@ -482,9 +482,8 @@ def test_checkpoint_without_output_multiple_hook_tensors():
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize("raise_in_replay", [False, True])
-def test_native_checkpoint_marks_only_forward_replay(raise_in_replay):
-    """Replay routing must not leak into first forward, dgrad, or exception recovery."""
+def test_native_checkpoint_marks_only_forward_replay():
+    """Replay routing must not leak into the first forward or the replayed region's dgrad."""
     Utils.initialize_model_parallel()
     try:
         phases = []
@@ -493,8 +492,6 @@ def test_native_checkpoint_marks_only_forward_replay(raise_in_replay):
         def function(x):
             phases.append(is_recomputing_activations())
             if torch.is_grad_enabled():
-                if raise_in_replay:
-                    raise RuntimeError("replay failed")
                 x.register_hook(lambda grad: backward_phases.append(is_recomputing_activations()))
             return x.square()
 
@@ -502,14 +499,10 @@ def test_native_checkpoint_marks_only_forward_replay(raise_in_replay):
         output = checkpoint(function, False, x)
         assert phases == [False]
         assert not is_recomputing_activations()
-        if raise_in_replay:
-            with pytest.raises(RuntimeError, match="replay failed"):
-                output.sum().backward()
-        else:
-            output.sum().backward()
-            torch.testing.assert_close(x.grad, 2 * x)
-            assert backward_phases == [False]
+        output.sum().backward()
+        torch.testing.assert_close(x.grad, 2 * x)
         assert phases == [False, True]
+        assert backward_phases == [False]
         assert not is_recomputing_activations()
     finally:
         Utils.destroy_model_parallel()

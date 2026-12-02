@@ -16,6 +16,8 @@ Test groups
 TestGTPRecomputeChainBuffers         - adjacent recompute nodes never share a gather buffer
 TestGTPRecomputeCorrectness          - recompute reproduces the non-recompute dgrad and wgrads
 TestGroupedGTPRecomputeChainBuffers  - same invariant per expert on a grouped chain
+TestNativeCheckpointPrefetch         - native checkpoint replay uses the recompute chain and
+                                       never prefetches a weight whose backward already ran
 """
 
 import pytest

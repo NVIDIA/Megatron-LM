@@ -2062,9 +2062,11 @@ class TestActivationRecomputePhaseFlag:
     def test_recompute_phase_flag_is_set_under_bf16(self):
         """``in_activation_recompute_phase`` must be True for BF16 recompute, not just FP8.
 
-        GTP aliases TE's ``in_fp8_activation_recompute_phase`` under a name without ``fp8``
-        because TE assigns the underlying global unconditionally. ``_all_gather_weight`` uses it
-        to skip publishing during recompute (see
+        GTP's ``in_activation_recompute_phase`` combines two sources: TE's
+        ``in_fp8_activation_recompute_phase``, which TE sets for TE-managed recompute regardless
+        of dtype (tested here), and the native checkpoint replay marker (tested by
+        ``test_random.py::test_native_checkpoint_marks_only_forward_replay``).
+        ``_all_gather_weight`` uses it to skip publishing during recompute (see
         ``test_gtp_ddp_param_sync_race.py::test_recompute_forward_does_not_request_publication``).
         If TE ever made it FP8-only, BF16 recompute would start asking DDP to publish inside
         backward -- silently, since the failure is a wrong-buffer gather rather than an error.
