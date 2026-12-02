@@ -133,13 +133,15 @@ def _make_wide_stack(config, pg_collection):
     )
 
 
-def _build_ddp(stack, calculate_per_token_loss=False):
+def _build_ddp(stack):
     """Wrap the stack in a NON-distributed-optimizer DDP so main_grad holds the
     full all-reduced gradient (no optimizer needed; no Adam scale-invariance to
     mask a scaling error)."""
     from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 
-    config = _make_config(calculate_per_token_loss=calculate_per_token_loss)
+    # The stack's own config: DDP's expert gradient scaling reads the GTP/EGTP/EP sizes off it
+    # (see _build_ddp_distopt_and_optim).
+    config = stack[0].config
     ddp_config = DistributedDataParallelConfig(
         use_distributed_optimizer=False, overlap_grad_reduce=False
     )
@@ -300,7 +302,7 @@ def _worker(rank, world_size, port, calculate_per_token_loss=False):
         dist.broadcast(p.data, src=0)
     saved = {n: p.data.clone() for n, p in base_stack.named_parameters()}
 
-    base_ddp = _build_ddp(base_stack, calculate_per_token_loss=calculate_per_token_loss)
+    base_ddp = _build_ddp(base_stack)
     _run_one_backward(base_ddp, rank, calculate_per_token_loss=calculate_per_token_loss)
     base_grads = _full_main_grads(base_stack)
 
@@ -330,7 +332,7 @@ def _worker(rank, world_size, port, calculate_per_token_loss=False):
         else:
             p.data.copy_(full)
 
-    gtp_ddp = _build_ddp(gtp_stack, calculate_per_token_loss=calculate_per_token_loss)
+    gtp_ddp = _build_ddp(gtp_stack)
     _run_one_backward(gtp_ddp, rank, calculate_per_token_loss=calculate_per_token_loss)
     gtp_grads = _full_main_grads(gtp_stack)
 
@@ -344,6 +346,8 @@ def _worker(rank, world_size, port, calculate_per_token_loss=False):
         for name in base_grads:
             bg, gg = base_grads[name], gtp_grads[name]
             assert bg.shape == gg.shape, f"{name}: {bg.shape} vs {gg.shape}"
+            # A NaN rel compares False below and would never be recorded as the worst error.
+            assert torch.isfinite(bg).all() and torch.isfinite(gg).all(), f"{name}: NaN/inf grad"
             err = (bg - gg).abs().max().item()
             denom = bg.abs().max().item() + 1e-8
             rel = err / denom
@@ -612,7 +616,12 @@ NUM_EXPERTS = 4
 MOE_FFN = 256
 
 
-def _make_moe_config(expert_model_parallel_size=1, gtp_remat_size=1, expert_gtp_remat_size=1):
+def _make_moe_config(
+    expert_model_parallel_size=1,
+    gtp_remat_size=1,
+    expert_gtp_remat_size=1,
+    calculate_per_token_loss=False,
+):
     """``expert_model_parallel_size``, ``gtp_remat_size``, and ``expert_gtp_remat_size`` must
     all match the values passed to ``parallel_state.initialize_model_parallel`` for this phase.
 
@@ -646,6 +655,7 @@ def _make_moe_config(expert_model_parallel_size=1, gtp_remat_size=1, expert_gtp_
         expert_model_parallel_size=expert_model_parallel_size,
         tensor_parallel_num_weight_shards=gtp_remat_size,
         expert_tensor_parallel_num_weight_shards=expert_gtp_remat_size,
+        calculate_per_token_loss=calculate_per_token_loss,
     )
 
 
@@ -863,6 +873,75 @@ def _worker_moe_gtp_egtp_mismatch(rank, world_size, port, gtp, egtp):
         # blowing the ratio far outside this tolerance (real MoE routing is noisier than the
         # dense-only case, hence the same rtol as above rather than something tighter).
         torch.testing.assert_close(torch.tensor(moe_gn), torch.tensor(base_gn), atol=0, rtol=1e-4)
+
+
+def _worker_moe_grads(rank, world_size, port, gtp, egtp, calculate_per_token_loss=False):
+    """EP=2 MoE reduced grads at (gtp, egtp) must match the GTP1/EGTP1 baseline per parameter.
+
+    The grad-norm tests above see only one scalar, so a shard landing on the wrong rank, or an
+    error on a few params, can hide in it. Non-dist-opt DDP keeps the full reduced gradient in
+    main_grad, so every param is compared. EP=2 as in _worker_moe_gtp_egtp_mismatch: only EP>1
+    tags expert weights allreduce=False and builds DDP's expert buffers.
+    """
+    from megatron.core import parallel_state as ps
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+
+    pgs = None
+    grads, saved = {}, None
+    for phase, (g, eg) in (("base", (1, 1)), ("gtp", (gtp, egtp))):
+        ps.destroy_model_parallel()
+        ps.initialize_model_parallel(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            expert_model_parallel_size=2,
+            gtp_remat_size=g,
+            expert_gtp_remat_size=eg,
+        )
+        model_parallel_cuda_manual_seed(42)
+        pgc = ProcessGroupCollection.use_mpu_process_groups(required_pgs=pgs)
+        stack = _make_moe_stack(
+            _make_moe_config(
+                expert_model_parallel_size=2,
+                gtp_remat_size=g,
+                expert_gtp_remat_size=eg,
+                calculate_per_token_loss=calculate_per_token_loss,
+            ),
+            pgc,
+        )
+        for layer in stack:
+            layer.cuda()
+        if phase == "base":
+            # Expert weights are EP-local and must stay rank-distinct.
+            for name, p in stack.named_parameters():
+                if not _is_expert_param(name, p):
+                    dist.broadcast(p.data, src=0)
+            saved = {n: p.data.clone() for n, p in stack.named_parameters()}
+        else:
+            n_sharded = sum(isinstance(p, GTPShardedParam) for p in stack.parameters())
+            assert n_sharded > 0, "no GTP_remat/EGTP_remat-sharded param found -- test setup bug"
+            _load_gtp_shards(stack, saved, moe=True)
+        ddp = _build_ddp(stack)
+        assert (
+            len(ddp.expert_parallel_buffers) > 0
+        ), "no expert buffer built at EP=2 -- test setup bug (would make the comparison vacuous)"
+        _run_one_backward(ddp, rank, calculate_per_token_loss=calculate_per_token_loss)
+        grads[phase] = _full_main_grads(stack)
+
+        ps.destroy_model_parallel()
+        GTPShardedParam._chain_state.clear()
+
+    # Every rank checks: expert grads are EP-local.
+    worst, worst_name = _max_rel_grad_diff(grads["base"], grads["gtp"])
+    print(
+        f"[moe gtp{gtp}-egtp{egtp} per_token={calculate_per_token_loss}] max relative grad "
+        f"error = {worst:.3e} ({worst_name})",
+        flush=True,
+    )
+    assert worst < 2e-2, (
+        f"MoE GTP{gtp}/EGTP{egtp} reduced gradient does not match the GTP1/EGTP1 baseline "
+        f"(max rel err {worst:.3e} on {worst_name})"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1119,10 +1198,14 @@ def _max_rel_grad_diff(reference, other):
     """Largest per-param relative gradient difference -> (value, param name).
 
     Relative, not absolute: max|grad| is ~1e-4 on this micro-model, so an absolute bound would
-    read benign rounding as a huge error. All-zero params are skipped.
+    read benign rounding as a huge error. All-zero params are skipped; NaN/inf fail outright.
     """
     worst, worst_name = 0.0, None
     for name, ref_grad in reference.items():
+        # A NaN rel compares False below and would never be recorded as the worst error.
+        assert (
+            torch.isfinite(ref_grad).all() and torch.isfinite(other[name]).all()
+        ), f"{name}: NaN/inf grad"
         denom = ref_grad.abs().max().item()
         if denom < 1e-30:
             continue
@@ -1336,3 +1419,25 @@ class TestGTPGradCorrectness:
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires 4 CUDA devices")
         _run_distributed(_worker_moe_gtp_egtp_mismatch, 4, gtp, egtp)
+
+    @pytest.mark.parametrize(
+        "gtp,egtp,per_token_loss",
+        [
+            (2, 2, False),
+            (4, 1, False),  # dense-only GTP_remat; experts stay EP-local, not EGTP-sharded
+            (1, 2, False),  # GTP_remat inactive; experts EGTP-sharded (the gtp<egtp direction)
+            # No DDP 1/dp prescale: the egtp axis must SUM expert grads, not average them.
+            (2, 2, True),
+        ],
+    )
+    def test_moe_egtp_grad_matches_baseline(self, gtp, egtp, per_token_loss):
+        """EP=2 MoE reduced grads at (gtp, egtp) must match GTP1/EGTP1 per parameter."""
+        if torch.cuda.device_count() < 4:
+            pytest.skip("Requires 4 CUDA devices")
+        from megatron.core.tensor_parallel.generalized_tensor_parallelism import update_gtp_config
+
+        update_gtp_config(calculate_per_token_loss=per_token_loss)
+        try:
+            _run_distributed(_worker_moe_grads, 4, gtp, egtp, per_token_loss)
+        finally:
+            update_gtp_config(calculate_per_token_loss=False)

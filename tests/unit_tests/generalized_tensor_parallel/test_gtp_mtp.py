@@ -436,8 +436,8 @@ def _worker_wgrad_accum_matches_per_backward_rs(
             if symm:
                 # The pool outlives the process group; the next phase reuses the name.
                 deregister_and_clear_gtp_symm_pools()
-            GTPShardedParam._chain_state = {}
-            GTPShardedParam._recompute_chain_state = {}
+            GTPShardedParam._chain_state.clear()
+            GTPShardedParam._recompute_chain_state.clear()
             GTPShardedParam._link_tables_flushed = False
     finally:
         GTPShardedParam._reduce_scatter = orig_rs
@@ -486,6 +486,8 @@ def _worker_wgrad_accum_matches_per_backward_rs(
     )
     max_err, worst = 0.0, None
     for n, g in ref.items():
+        # A NaN rel compares False below and would never be recorded as the worst error.
+        assert torch.isfinite(g).all() and torch.isfinite(test[n]).all(), f"non-finite grad in {n}"
         denom = g.abs().max().item()
         if denom < 1e-30:
             continue
@@ -502,50 +504,6 @@ def _worker_wgrad_accum_matches_per_backward_rs(
     assert (
         max_err < 2e-2
     ), f"wgrad accumulation changed gradients (max rel {max_err:.3e} on {worst})"
-
-
-def _worker_runs_end_to_end(rank, world_size, port, repeated_layer=False, moe=False):
-    """GTP + MTP completes a fwd+bwd at all (regression guard for the KeyError: None crash)."""
-    from megatron.core import parallel_state as ps
-    from megatron.core.tensor_parallel.generalized_tensor_parallelism import GTP_CONFIG
-    from megatron.core.tensor_parallel.gtp_api import classify_gtp_remat_chains
-    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-
-    saved_pad = GTP_CONFIG.pad_for_alignment
-    try:
-        GTP_CONFIG.pad_for_alignment = 0
-        ps.destroy_model_parallel()
-        ps.initialize_model_parallel(
-            tensor_model_parallel_size=1,
-            pipeline_model_parallel_size=1,
-            gtp_remat_size=world_size,
-            **_expert_parallel_kwargs(moe, world_size),
-        )
-        model_parallel_cuda_manual_seed(42)
-        torch.manual_seed(42)
-
-        model = _build_mtp_gpt_model(repeated_layer, moe)
-        classify_gtp_remat_chains([model])
-        mtp_gtp = [
-            n
-            for n, p in model.named_parameters()
-            if isinstance(p, GTPShardedParam) and ".mtp." in f".{n}"
-        ]
-        assert mtp_gtp, "no MTP parameter was GTP-sharded; test would be vacuous"
-        _assert_grouped_chains_used(model, moe)
-
-        loss = _forward_backward(model)
-        assert torch.isfinite(torch.tensor(loss)), f"non-finite loss {loss}"
-        for name, p in model.named_parameters():
-            assert torch.isfinite(p.main_grad).all(), f"non-finite grad in {name}"
-
-        del model
-        ps.destroy_model_parallel()
-        GTPShardedParam._chain_state.clear()
-        GTPShardedParam._recompute_chain_state.clear()
-        GTPShardedParam._link_tables_flushed = False
-    finally:
-        GTP_CONFIG.pad_for_alignment = saved_pad
 
 
 def _worker_repeated_consume_reads_current_weight(
@@ -773,6 +731,8 @@ def _worker_dummy_wgrad_not_leaked(rank, world_size, port, repeated_layer=False)
     from megatron.core.tensor_parallel.gtp_api import classify_gtp_remat_chains
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 
+    dummies = []
+
     def _train_one_step_with_poison(poison):
         """Build a fresh MTP model, poison the shared dummy, run fwd+bwd, return {name: grad}."""
         reset_gtp_state()  # reset_gtp_globals is an autouse FIXTURE; this is what it defers to
@@ -799,7 +759,8 @@ def _worker_dummy_wgrad_not_leaked(rank, world_size, port, repeated_layer=False)
         # hand back from _handle_megatron_grad_accum.
         for _, p in model.named_parameters():
             if getattr(p, "zero_out_wgrad", False):
-                get_dummy_wgrad(list(p.main_grad.shape), p.dtype).fill_(poison)
+                dummies.append(get_dummy_wgrad(list(p.main_grad.shape), p.dtype))
+                dummies[-1].fill_(poison)
 
         _forward_backward(model)
 
@@ -823,6 +784,9 @@ def _worker_dummy_wgrad_not_leaked(rank, world_size, port, repeated_layer=False)
         dirty, _ = _train_one_step_with_poison(DUMMY_POISON)
     finally:
         GTP_CONFIG.pad_for_alignment = saved_pad
+        # TE shares this buffer process-wide; leave it as clean as a fresh one reads.
+        for buf in dummies:
+            buf.zero_()
 
     for name in clean:
         delta = (dirty[name] - clean[name]).abs().max().item()
@@ -834,40 +798,19 @@ def _worker_dummy_wgrad_not_leaked(rank, world_size, port, repeated_layer=False)
 
 
 class TestGTPMTP:
-    def test_wgrad_accum_steady_state(self):
-        # Every iteration takes the early flush using its own forward count.
-        if torch.cuda.device_count() < 4:
-            pytest.skip("Requires 4 CUDA devices")
-        _run_distributed(_worker_wgrad_accum_matches_per_backward_rs, 4, False, False, False, 1, 3)
-
-    def test_wgrad_accum_spans_microbatches(self):
-        # finalize_model_grads runs once per ITERATION, so the accumulation window covers every
-        # microbatch, not one.
-        if torch.cuda.device_count() < 4:
-            pytest.skip("Requires 4 CUDA devices")
-        _run_distributed(_worker_wgrad_accum_matches_per_backward_rs, 4, False, False, False, 4)
-
     # symm = the zero-copy branch (--grad-reduce-in-bf16 + --gtp-remat-nccl-ub); default = the
-    # epilogue-widening branch. Both must collapse the RS.
+    # epilogue-widening branch. Both must collapse the RS. Accumulation is scoped to the dense
+    # output_layer, so MoE adds nothing here. 2 microbatches: finalize_model_grads runs once per
+    # ITERATION, so the window covers every microbatch. 2 iterations: the measured one takes the
+    # early flush using its own forward count.
     @pytest.mark.parametrize("symm", [False, True], ids=["widen", "zerocopy"])
-    @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
     @pytest.mark.parametrize("repeated_layer", [False, True])
-    def test_wgrad_accum_matches_per_backward_rs(self, repeated_layer, moe, symm):
+    def test_wgrad_accum_matches_per_backward_rs(self, repeated_layer, symm):
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires 4 CUDA devices")
-        _run_distributed(_worker_wgrad_accum_matches_per_backward_rs, 4, repeated_layer, moe, symm)
-
-    @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
-    @pytest.mark.parametrize("repeated_layer", [False, True])
-    def test_gtp_mtp_runs_end_to_end(self, repeated_layer, moe):
-        """GTP + MTP fwd+bwd must complete with finite loss and gradients.
-
-        Before the shared-weight fix this raised ``KeyError: None`` from the deferred
-        reduce-scatter finalize, because the embedding's backward runs out of chain order.
-        """
-        if torch.cuda.device_count() < 4:
-            pytest.skip("Requires 4 CUDA devices")
-        _run_distributed(_worker_runs_end_to_end, 4, repeated_layer, moe)
+        _run_distributed(
+            _worker_wgrad_accum_matches_per_backward_rs, 4, repeated_layer, False, symm, 2, 2
+        )
 
     @pytest.mark.parametrize("microbatches", [1, 3])
     @pytest.mark.parametrize("early_backward", [False, True], ids=["late_bwd", "early_bwd"])
@@ -883,6 +826,10 @@ class TestGTPMTP:
         ``moe`` variant additionally puts the MTP layer's experts on the grouped fc1/fc2 chains,
         which prefetch one block ahead into a shape-keyed double buffer. Compared bit for bit
         against all-synchronous GTP on the planned iteration.
+
+        Also the end-to-end guard: before the shared-weight fix this raised ``KeyError: None``
+        from the deferred reduce-scatter finalize, because the embedding's backward runs out of
+        chain order. Every rank compares, and a NaN gradient never equals itself.
         """
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires 4 CUDA devices")
