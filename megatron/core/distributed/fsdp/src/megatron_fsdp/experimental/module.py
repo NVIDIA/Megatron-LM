@@ -61,6 +61,9 @@ class CudaGraphWeightSlot:
         self._nbytes: dict[tuple, int] = {}
         self._storages: dict[tuple, torch.UntypedStorage] = {}
         self.owner: FsdpModule | None = None
+        # Recorded on compute when the last occupant released the slot; the next gather
+        # into the slot waits for it.
+        self.release_event: torch.cuda.Event | None = None
 
     @staticmethod
     def _planes(unit: FsdpModule) -> Iterator[tuple[tuple, DBuffer]]:
@@ -149,6 +152,10 @@ class FsdpModule:
         self._cuda_graph_nested_units: tuple[FsdpModule, ...] = ()
         # Storage shared with other captured units; see CudaGraphWeightSlot.
         self._cuda_graph_weight_slot: CudaGraphWeightSlot | None = None
+        # Recorded on compute when this unit last released its gathered weights. Storage that
+        # outlives the release (retained, slot-shared, or aliasing the compute weights) is
+        # refreshed in place by the next unshard, which waits for this event first.
+        self._release_event: torch.cuda.Event | None = None
         owned_parameters = _collect_owned_parameters(self)
         if grad_scale <= 0:
             raise ValueError(f"grad_scale must be positive, got {grad_scale}.")
@@ -566,7 +573,19 @@ class FsdpModule:
         # weights serve both phases already.
         if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
             phase = None
-        with torch.cuda.stream(self.context.allgather_stream):
+        allgather_stream = self.context.allgather_stream
+        # Storage that outlived the last release may still be read by the compute before it;
+        # refresh or gather into it only after that. A capture cannot wait on events recorded
+        # before it; its start already orders the all-gather stream after earlier compute.
+        pending = [self._release_event, slot.release_event if slot is not None else None]
+        if not torch.cuda.is_current_stream_capturing():
+            for event in pending:
+                if event is not None:
+                    allgather_stream.wait_event(event)
+        self._release_event = None
+        if slot is not None:
+            slot.release_event = None
+        with torch.cuda.stream(allgather_stream):
             for group in self._parameter_groups:
                 group.unshard_parameters(phase)
 
@@ -608,15 +627,40 @@ class FsdpModule:
         if not groups_to_release:
             return
         allgather_stream = self.context.allgather_stream
-        allgather_stream.wait_stream(self.context.current_stream())
-        # Release on the all-gather stream where unsharded storage was allocated,
-        # so no record_stream() call is required for the storage.
+        compute_stream = self.context.current_stream()
+        slot = self._cuda_graph_weight_slot
+        policy = self._schedule_policy
+        if (
+            self._fsdp_cuda_graph_capturing
+            or torch.cuda.is_current_stream_capturing()
+            or policy.forward_prefetch_size == policy.backward_prefetch_size == 0
+            or self.context.use_symmetric_memory
+        ):
+            # Order every later gather after this compute: events recorded in a capture cannot
+            # be waited on outside it; without prefetching this keeps at most one unit's
+            # weights gathered; and symmetric-memory allocations rendezvous across ranks, so
+            # whether freed memory is reused must not depend on each rank's event timing.
+            allgather_stream.wait_stream(compute_stream)
+            release_event = None
+        else:
+            # Do not make the all-gather stream wait for compute here: that would hold every
+            # gather issued after this release, prefetches included, until this unit's
+            # compute finishes. Freed memory waits for compute through the caching allocator
+            # (record_stream). Storage that outlives the release is refreshed in place by this
+            # unit's next unshard, or gathered into by the slot's next occupant; only those
+            # wait for this event.
+            release_event = compute_stream.record_event()
+        # Release on the all-gather stream where unsharded storage was allocated.
         with torch.cuda.stream(allgather_stream):
             for group in groups_to_release:
-                group.release_unsharded_storage(rowwise_only=rowwise_only)
-        slot = self._cuda_graph_weight_slot
+                group.release_unsharded_storage(
+                    rowwise_only=rowwise_only,
+                    read_on=None if release_event is None else compute_stream,
+                )
+        if release_event is not None:
+            self._release_event = release_event
         if not rowwise_only and slot is not None and slot.owner is self:
-            # The wait above orders later gathers into the slot after this unit's compute.
+            slot.release_event = release_event
             slot.owner = None
 
     def pre_backward(self) -> None:
