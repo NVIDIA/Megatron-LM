@@ -106,6 +106,7 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
             cuda_graph_impl="local" if partial_cg else "none",
             cuda_graph_modules=partial_cg_modules if partial_cg else [],
             cuda_graph_warmup_steps=2,
+            cuda_graph_capture_eval=partial_cg,
             **moe_options,
         )
 
@@ -325,7 +326,10 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
         create_cudagraphs()
         assert _CudagraphGlobalRecord.cudagraph_created
         managers = get_cudagraph_managers(partial_cg)
-        assert all(len(manager.cudagraph_runners) == 1 for manager in managers)
+        # Each manager has one training runner, followed by its forward-only validation runner.
+        assert all(
+            [r.training for r in manager.cudagraph_runners] == [True, False] for manager in managers
+        )
         runners = [manager.cudagraph_runners[0] for manager in managers]
         assert any(runner.gtp_remat for runner in runners)
 
@@ -380,7 +384,7 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
         torch.cuda.synchronize()
         managers = get_cudagraph_managers(partial_cg)
         for manager in managers:
-            for runner in manager.cudagraph_runners + manager.val_cudagraph_runners:
+            for runner in manager.cudagraph_runners:
                 if runner.fwd_graph is not None:
                     runner.fwd_graph.reset()
                 if runner.bwd_graph is not None:

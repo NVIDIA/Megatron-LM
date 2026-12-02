@@ -3689,7 +3689,10 @@ class TestLocalCudaGraphEvaluation:
         model_parallel_cuda_manual_seed(123)
 
         config = _base_cuda_graph_config(
-            use_cpu_initialization=True, cuda_graph_impl="local", cuda_graph_warmup_steps=0
+            use_cpu_initialization=True,
+            cuda_graph_impl="local",
+            cuda_graph_warmup_steps=0,
+            cuda_graph_capture_eval=True,
         )
         module = _make_evaluation_module(config, whole_module)
         if whole_module:
@@ -3726,13 +3729,15 @@ class TestLocalCudaGraphEvaluation:
 
         create_cudagraphs()
         assert module.local_tokens_per_expert.item() == 2
-        training_runners = list(manager.cudagraph_runners)
-        (val_runner,) = manager.val_cudagraph_runners
+        runners = list(manager.cudagraph_runners)
+        training_runners = [r for r in runners if r.training]
+        (val_runner,) = [r for r in runners if not r.training]
         assert len(training_runners) == pp_size
         assert not val_runner.grad_enabled
         assert val_runner.bwd_graph is None
         assert all(r.mempool == val_runner.mempool for r in training_runners)
         assert _CudagraphGlobalRecord.cudagraph_record == []
+        assert _CudagraphGlobalRecord.cudagraph_val_record == []
 
         # Validation must preserve accumulated training tokens, gradients, and runner order.
         ddp_model.eval()
@@ -3759,7 +3764,7 @@ class TestLocalCudaGraphEvaluation:
             ddp_model(test_input)
 
         assert module.local_tokens_per_expert.item() == 2
-        assert manager.cudagraph_runners == training_runners
+        assert manager.cudagraph_runners == runners
         torch.testing.assert_close(module.projection.weight.main_grad, training_reference[2])
 
         ddp_model.train()
@@ -3768,12 +3773,14 @@ class TestLocalCudaGraphEvaluation:
         assert module.local_tokens_per_expert.item() == 2 + 2 * len(training_runners)
 
         delete_cuda_graphs()
-        assert manager.cudagraph_runners == training_runners
+        assert [r for r in manager.cudagraph_runners if r.training] == training_runners
         assert all(r.fwd_graph is None and r.bwd_graph is None for r in training_runners)
-        assert manager.val_cudagraph_runners == []
         assert val_runner.fwd_graph is None and val_runner.mempool is None
+        # Validation runners stay with their manager, but release their pool-owned outputs.
+        assert val_runner.fwd_graph_outputs is None
 
-    def test_validation_graphs_match_method_and_inputs(self, monkeypatch):
+    @pytest.mark.parametrize("capture_eval", [True, False])
+    def test_validation_graphs_match_method_and_inputs(self, monkeypatch, capture_eval):
         class Module(MegatronModule):
             def project(self, x, scale):
                 return x * scale
@@ -3781,7 +3788,9 @@ class TestLocalCudaGraphEvaluation:
             def shift(self, x, scale):
                 return x + scale
 
-        config = _base_cuda_graph_config(cuda_graph_impl="local", cuda_graph_warmup_steps=0)
+        config = _base_cuda_graph_config(
+            cuda_graph_impl="local", cuda_graph_warmup_steps=0, cuda_graph_capture_eval=capture_eval
+        )
         module = Module(config)
         managers = [
             CudaGraphManager(config, base_module=module, function_name=name)
@@ -3792,13 +3801,17 @@ class TestLocalCudaGraphEvaluation:
             x = torch.randn(batch_size, config.hidden_size, device="cuda", requires_grad=True)
             getattr(module, name)(x, scale=scale).sum().backward()
         create_cudagraphs()
-        assert sum(len(m.val_cudagraph_runners) for m in managers) == len(cases)
+        val_runners = [r for m in managers for r in m.cudagraph_runners if not r.training]
+        assert len(val_runners) == (len(cases) if capture_eval else 0)
 
-        def fail_eager(*args, **kwargs):
-            pytest.fail("Recorded validation signatures must replay their graphs")
-
+        eager_calls = []
         for manager in managers:
-            monkeypatch.setattr(manager, "func", fail_eager)
+
+            def eager(*args, func=manager.func, **kwargs):
+                eager_calls.append(func)
+                return func(*args, **kwargs)
+
+            monkeypatch.setattr(manager, "func", eager)
         module.eval()
         with torch.no_grad():
             for name, batch_size, scale in cases * 2:
@@ -3806,6 +3819,9 @@ class TestLocalCudaGraphEvaluation:
                 output = getattr(module, name)(x, scale=scale)
                 expected = x * scale if name == "project" else x + scale
                 torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        # Recorded signatures replay validation graphs. Without them, eval-mode calls run
+        # eagerly rather than replaying training graphs.
+        assert len(eager_calls) == (0 if capture_eval else 2 * len(cases))
 
     @pytest.mark.skipif(not fp8_available, reason="FP8 requires supported hardware")
     @pytest.mark.parametrize("recipe", ["delayed", "mxfp8", "nvfp4"])
@@ -3832,6 +3848,7 @@ class TestLocalCudaGraphEvaluation:
         config = _base_cuda_graph_config(
             cuda_graph_impl="local",
             cuda_graph_warmup_steps=2,
+            cuda_graph_capture_eval=True,
             fp8="e4m3" if recipe != "nvfp4" else None,
             fp8_recipe=recipe if recipe != "nvfp4" else "delayed",
             fp4="e2m1" if recipe == "nvfp4" else None,
@@ -3914,7 +3931,9 @@ class TestLocalCudaGraphEvaluation:
             def project(self, x):
                 return x * 3 if self.training else x.mul_(3)
 
-        config = _base_cuda_graph_config(cuda_graph_impl="local", cuda_graph_warmup_steps=1)
+        config = _base_cuda_graph_config(
+            cuda_graph_impl="local", cuda_graph_warmup_steps=1, cuda_graph_capture_eval=True
+        )
         modules = [InplaceModule(config) for _ in range(2)]
         for module in modules:
             CudaGraphManager(config, base_module=module, function_name="project")
@@ -4081,7 +4100,6 @@ class TestRepeatedParameterCapture:
         create_cudagraphs()
 
         assert len(manager.cudagraph_runners) == 2
-        assert len(manager.val_cudagraph_runners) == 1
         torch.testing.assert_close(module.weight.main_grad, record_wgrad)
 
         ddp_model.zero_grad_buffer()
