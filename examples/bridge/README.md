@@ -6,10 +6,12 @@ This directory provides Hugging Face import/export examples backed by
 ## Supported models and scope
 
 The registered families are DeepSeek-V3 (including checkpoints that declare its architecture,
-such as Kimi-K2 and Moonlight), GPT-OSS, Llama (including Llama 3.1 RoPE scaling), Nemotron-H
-(including Nemotron 3.5 Lightning), Nemotron 3.5 Super VL, and the Qwen 3.5 family's dense/MoE
-text and vision-language models, including Qwen 3.8 checkpoints such as the dense
-`Qwen/Qwen3.8-27B`. Other Bridge model families are not registered by this package.
+such as Kimi-K2 and Moonlight), GPT-OSS, K-EXAONE (EXAONE MoE language models with their MTP
+layer, such as `LGAI-EXAONE/K-EXAONE-236B-A23B` and `LGAI-EXAONE/K-EXAONE-2.0-750B-A37B`), Llama
+(including Llama 3.1 RoPE scaling), Nemotron-H (including Nemotron 3.5 Lightning), Nemotron 3.5
+Super VL, and the Qwen 3.5 family's dense/MoE text and vision-language models, including Qwen 3.8
+checkpoints such as the dense `Qwen/Qwen3.8-27B`. Other Bridge model families are not registered
+by this package.
 GPT-OSS imports dequantize MXFP4 expert weights to BF16, and exports always write BF16
 experts. Export GPT-OSS with a BF16 checkpoint such as `unsloth/gpt-oss-20b-BF16` as
 `--hf-model`, since the MXFP4 checkpoint's tensor names do not match the exported ones.
