@@ -219,9 +219,9 @@ class TestGDPDecodeIntermediateStates:
                 f"{state_dtype})"
             )
 
-        assert torch.equal(state, replay_state), (
-            f"post-step state differs from serial decode (state cache dtype {state_dtype})"
-        )
+        assert torch.equal(
+            state, replay_state
+        ), f"post-step state differs from serial decode (state cache dtype {state_dtype})"
 
     @pytest.mark.parametrize("num_householder", _HOUSEHOLDER)
     def test_last_snapshot_is_the_final_state(self, num_householder):

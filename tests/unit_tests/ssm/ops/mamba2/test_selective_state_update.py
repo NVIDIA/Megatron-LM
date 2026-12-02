@@ -106,21 +106,13 @@ class TestSelectiveStateUpdateSnapshotContract:
         """One `seq_len`-token decode step plus an out-of-order slot map."""
         torch.manual_seed(1234)
         batch = 3
-        x = torch.randn(
-            batch, self.seq_len, self.nheads, self.headdim, device=device, dtype=dtype
-        )
+        x = torch.randn(batch, self.seq_len, self.nheads, self.headdim, device=device, dtype=dtype)
         # Per-element `dt` input rather than a broadcast bias, i.e. the general
         # non-tied-H-dim layout.
-        dt = torch.randn(
-            batch, self.seq_len, self.nheads, self.headdim, device=device, dtype=dtype
-        )
+        dt = torch.randn(batch, self.seq_len, self.nheads, self.headdim, device=device, dtype=dtype)
         A = -torch.rand(self.nheads, self.headdim, self.dstate, device=device) - 1.0
-        B = torch.randn(
-            batch, self.seq_len, self.ngroups, self.dstate, device=device, dtype=dtype
-        )
-        C = torch.randn(
-            batch, self.seq_len, self.ngroups, self.dstate, device=device, dtype=dtype
-        )
+        B = torch.randn(batch, self.seq_len, self.ngroups, self.dstate, device=device, dtype=dtype)
+        C = torch.randn(batch, self.seq_len, self.ngroups, self.dstate, device=device, dtype=dtype)
         D = torch.randn(self.nheads, self.headdim, device=device, dtype=dtype)
         dt_bias = torch.rand(self.nheads, self.headdim, device=device, dtype=dtype) - 4.0
         # Slots deliberately out of order, so a snapshot written at the batch
@@ -135,9 +127,7 @@ class TestSelectiveStateUpdateSnapshotContract:
     def test_snapshots_match_token_by_token_decode(self, state_dtype):
         """Snapshot `i` equals the cache after decoding tokens `0..i` serially."""
         device = "cuda"
-        x, dt, A, B, C, D, dt_bias, indices, initial_state = self._make_inputs(
-            device, state_dtype
-        )
+        x, dt, A, B, C, D, dt_bias, indices, initial_state = self._make_inputs(device, state_dtype)
 
         state = initial_state.clone()
         intermediate = torch.full(
@@ -146,32 +136,15 @@ class TestSelectiveStateUpdateSnapshotContract:
             device=device,
             dtype=state_dtype,
         )
-        common = dict(
-            z=None, dt_bias=dt_bias, dt_softplus=True, state_batch_indices=indices
-        )
+        common = dict(z=None, dt_bias=dt_bias, dt_softplus=True, state_batch_indices=indices)
         out = selective_state_update(
-            state,
-            x,
-            dt,
-            A,
-            B,
-            C,
-            D,
-            intermediate_ssm_states=intermediate,
-            **common,
+            state, x, dt, A, B, C, D, intermediate_ssm_states=intermediate, **common
         )
 
         replay_state = initial_state.clone()
         for token in range(self.seq_len):
             replay_out = selective_state_update(
-                replay_state,
-                x[:, token],
-                dt[:, token],
-                A,
-                B[:, token],
-                C[:, token],
-                D,
-                **common,
+                replay_state, x[:, token], dt[:, token], A, B[:, token], C[:, token], D, **common
             )
             assert torch.equal(intermediate[indices, token], replay_state[indices]), (
                 f"snapshot for token {token} does not match a serial decode that stopped "
@@ -188,6 +161,6 @@ class TestSelectiveStateUpdateSnapshotContract:
                     f"(state cache dtype {state_dtype})"
                 )
 
-        assert torch.equal(state, replay_state), (
-            f"post-step state differs from serial decode (state cache dtype {state_dtype})"
-        )
+        assert torch.equal(
+            state, replay_state
+        ), f"post-step state differs from serial decode (state cache dtype {state_dtype})"
