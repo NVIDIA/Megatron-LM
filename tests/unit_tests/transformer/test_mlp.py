@@ -1,10 +1,13 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
 
+from functools import partial
+
 import pytest
 import torch
+import torch.nn.functional as F
 
-from megatron.core.activations import squared_relu
+from megatron.core.activations import fast_gelu, squared_relu
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_submodules
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import mlp as mlp_module
@@ -162,3 +165,74 @@ class TestSquaredReluClampDispatch:
         fused_out, _ = fused_mlp(hidden_states)
         unfused_out, _ = unfused_mlp(hidden_states)
         torch.testing.assert_close(fused_out, unfused_out, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+class TestTanhGeluFusionDispatch:
+    """Pins that MLP.forward fuses the bias with tanh-approximate GELU.
+
+    With bias_activation_fusion, tanh-approximate GELU goes through bias_gelu_impl, or
+    bias_geglu_impl with a gated linear unit, and must match the unfused activation.
+    """
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.fixture(autouse=True)
+    def _restore_rng_state(self):
+        """Restore the global RNG after each test so the fixed seeds below do not leak."""
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            yield
+
+    @staticmethod
+    def _build_mlp(activation_func, gated_linear_unit, bias_activation_fusion):
+        model_parallel_cuda_manual_seed(123)
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=12,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            activation_func=activation_func,
+            gated_linear_unit=gated_linear_unit,
+            bias_activation_fusion=bias_activation_fusion,
+            add_bias_linear=True,
+        )
+        submodules = get_submodules(get_gpt_layer_local_submodules().mlp)
+        return MLP(config, submodules).cuda()
+
+    @pytest.mark.parametrize("activation_func", [partial(F.gelu, approximate="tanh"), fast_gelu])
+    @pytest.mark.parametrize("gated_linear_unit", [False, True])
+    def test_fused_matches_unfused(self, monkeypatch, activation_func, gated_linear_unit):
+        gelu = _CallRecorder(mlp_module.bias_gelu_impl)
+        geglu = _CallRecorder(mlp_module.bias_geglu_impl)
+        monkeypatch.setattr(mlp_module, "bias_gelu_impl", gelu)
+        monkeypatch.setattr(mlp_module, "bias_geglu_impl", geglu)
+
+        fused_mlp = self._build_mlp(activation_func, gated_linear_unit, True)
+        unfused_mlp = self._build_mlp(activation_func, gated_linear_unit, False)
+        unfused_mlp.load_state_dict(fused_mlp.state_dict())
+
+        torch.manual_seed(0)
+        hidden_states = torch.randn(8, 2, 12, device="cuda")
+        grad_output = torch.randn(8, 2, 12, device="cuda")
+        fused_in = hidden_states.clone().requires_grad_()
+        unfused_in = hidden_states.clone().requires_grad_()
+
+        fused_out, _ = fused_mlp(fused_in)
+        assert (gelu.calls, geglu.calls) == ((0, 1) if gated_linear_unit else (1, 0))
+        unfused_out, _ = unfused_mlp(unfused_in)
+        assert (gelu.calls, geglu.calls) == ((0, 1) if gated_linear_unit else (1, 0))
+        torch.testing.assert_close(fused_out, unfused_out, rtol=1e-5, atol=1e-5)
+
+        fused_out.backward(grad_output)
+        unfused_out.backward(grad_output)
+        torch.testing.assert_close(fused_in.grad, unfused_in.grad, rtol=1e-5, atol=1e-5)
+        unfused_params = dict(unfused_mlp.named_parameters())
+        # The MLP returns the bias of linear_fc2 instead of adding it, so neither gives it a grad.
+        for name, param in fused_mlp.named_parameters():
+            torch.testing.assert_close(
+                param.grad, unfused_params[name].grad, rtol=1e-5, atol=1e-5, msg=name
+            )

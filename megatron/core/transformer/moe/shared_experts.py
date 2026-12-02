@@ -31,7 +31,7 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.moe.moe_utils import ProcessGroupCollection
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_config import TransformerConfig, is_tanh_gelu
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import (
     is_te_min_version,
@@ -285,7 +285,7 @@ class SharedExpertMLP(MLP):
                     intermediate_parallel = intermediate_parallel + bias_parallel
                 intermediate_parallel = self.activation_func(intermediate_parallel)
             elif self.config.bias_activation_fusion:
-                if self.activation_func == F.gelu:
+                if self.activation_func == F.gelu or is_tanh_gelu(self.activation_func):
                     if self.config.gated_linear_unit:
                         intermediate_parallel = bias_geglu_impl(
                             intermediate_parallel, bias_parallel

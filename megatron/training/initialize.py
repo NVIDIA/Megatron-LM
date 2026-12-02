@@ -28,7 +28,7 @@ from megatron.core.rerun_state_machine import (
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     enable_batch_invariant_mode,
 )
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_config import TransformerConfig, is_tanh_gelu
 from megatron.core.utils import (
     get_pg_rank,
     get_pg_size,
@@ -711,14 +711,20 @@ def _warmup_jit_function(
 
     warmup_bias_gelu = (
         not use_te_activation_func
-        and config.activation_func is torch.nn.functional.gelu
+        and (
+            config.activation_func is torch.nn.functional.gelu
+            or is_tanh_gelu(config.activation_func)
+        )
         and not gated_linear_unit
         and config.bias_activation_fusion
     )
 
     warmup_bias_geglu = (
         not use_te_activation_func
-        and config.activation_func is torch.nn.functional.gelu
+        and (
+            config.activation_func is torch.nn.functional.gelu
+            or is_tanh_gelu(config.activation_func)
+        )
         and gated_linear_unit
         and config.bias_activation_fusion
     )
