@@ -199,3 +199,50 @@ def test_muon_batches_each_optimizer_group(distributed_setup, weight_decay_metho
     reference_losses = _train(reference, (reference_optimizer,), inputs)
     losses = _train(model, (optimizer,), inputs)
     torch.testing.assert_close(losses, reference_losses, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "fp32_matmul_prec,update_dtype",
+    [("medium", torch.bfloat16), ("highest", torch.float32)],
+    ids=["bf16_newton_schulz", "fp32_newton_schulz"],
+)
+def test_muon_scatters_bf16_updates_only_when_exact(
+    distributed_setup, fp32_matmul_prec, update_dtype
+):
+    """Updates travel in BF16 exactly when Newton-Schulz returns BF16 values, and match EO."""
+    world_size = distributed_setup.world_size
+    if world_size < 2 or world_size % 2:
+        pytest.skip("Requires an even number of ranks for two-rank DP meshes.")
+    mesh = init_device_mesh("cuda", (world_size // 2, 2), mesh_dim_names=("replica", "dp"))["dp"]
+    placements = Placements(
+        dp_axes=[0], parameter=[RowAtomic()], gradient=[RowAtomic()], optimizer=[RowAtomic()]
+    )
+    device = distributed_setup.device
+    torch.manual_seed(1234)
+    model = TinyModel().to(device=device)
+    reference = copy.deepcopy(model)
+    with fully_shard_context(FsdpContext(device=device)):
+        for layer in model.modules():
+            if isinstance(layer, nn.Linear):
+                fully_shard(layer, mesh=mesh, placements=placements)
+    kwargs = dict(lr=0.05, momentum=0.9, fp32_matmul_prec=fp32_matmul_prec)
+    names = [name for name, _ in model.named_parameters() if not name.startswith("block2.3")]
+    params = dict(model.named_parameters())
+    reference_params = dict(reference.named_parameters())
+    optimizer = muon.FsdpMuon([params[name] for name in names], **kwargs)
+    fully_shard_optimizer(optimizer, precision_aware=True)
+    assert all(
+        optimizer._update_dtype(pipeline.assignment) == update_dtype
+        for pipeline in optimizer._group_pipelines
+    )
+    reference_optimizer = Muon([reference_params[name] for name in names], **kwargs)
+    other = torch.optim.SGD([params[n] for n in params if n not in names], lr=0.01, foreach=False)
+    fully_shard_optimizer(other)
+    reference_other = torch.optim.SGD(
+        [reference_params[n] for n in reference_params if n not in names], lr=0.01
+    )
+    inputs = torch.randn(4, 4, 8, device=device)
+    reference_losses = _train(reference, (reference_optimizer, reference_other), inputs)
+    losses = _train(model, (optimizer, other), inputs)
+    torch.testing.assert_close(losses, reference_losses, atol=0, rtol=0)
+
