@@ -1743,6 +1743,108 @@ def _worker_gdp_inproj_optim_param_map(rank, world_size, port):
         GTPShardedParam._chain_state.clear()
 
 
+def _worker_split_factory_inproj_adam_fully_reshardable(rank, world_size, ckpt_base):
+    """State of a split-factory ``in_proj`` must pass Adam's ``fully_reshardable`` join.
+
+    The join matches a param to its model entry by identity, which the GTP split factory of the
+    GDP and GDN layers does not offer; it then saves the state per GTP shard, as the Muon path
+    does. Checked on a real GTP shard through a DCP save and load of the weight and one Adam
+    moment. Without GTP_remat the state keeps following the model's split factory.
+    """
+    from megatron.core.dist_checkpointing import load, save
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+    from megatron.core.ssm.gated_delta_product import _gtp_split_tensor_factory
+    from megatron.core.ssm.utils import _split_tensor_factory
+    from tests.unit_tests.dist_checkpointing import TempNamedDir
+
+    key = "mixer.in_proj.weight"
+    sections, names = [24, 24, 12], ["a", "b", "c"]
+    real_rows, in_features = sum(sections), 4
+
+    def _adam_moment_entry(param, model_sd, moment):
+        """The ``exp_avg`` entry the join builds for ``param`` from a flat state buffer."""
+        buffer = SimpleNamespace(buckets=[None], param_index_map={param: (0, param.numel(), 0)})
+        optimizer = SimpleNamespace(
+            gbuf_ranges=[{torch.float32: [None]}],
+            buffers=[buffer],
+            get_parameter_state_dp_zero=lambda **kwargs: {0: {torch.float32: {"exp_avg": moment}}},
+        )
+        state = DistributedOptimizer.sharded_param_state_fully_reshardable(
+            optimizer, model_sd, metadata={}
+        )
+        return state[0]["exp_avg"]
+
+    def _model_entry(weight, pg):
+        """The entry a GDP or GDN layer builds for a GTP-sharded ``in_proj.weight``."""
+        per_shard = make_sharded_tensors_for_checkpoint_with_gtp_remat(
+            {"in_proj.weight": weight},
+            prefix="mixer.",
+            tensor_parallel_layers_axis_map={"in_proj.weight": 0},
+            tp_group=pg.tp,
+            dp_cp_group=pg.dp_cp_gtp_remat,
+        )[key]
+        return _gtp_split_tensor_factory(
+            per_shard, sections, names, gtp_remat_rank=gtp_remat_rank, tp_rank=0, tp_size=1
+        )
+
+    ps.destroy_model_parallel()
+    ps.initialize_model_parallel(
+        tensor_model_parallel_size=1, pipeline_model_parallel_size=1, gtp_remat_size=2
+    )
+    try:
+        # 60 rows on two shards of 32: the boundary cuts section "b", the last 4 rows are pad.
+        update_gtp_config(pad_for_alignment=16)
+        pg = ProcessGroupCollection.use_mpu_process_groups(
+            required_pgs=["tp", "cp", "gtp_remat", "dp_cp", "dp_cp_gtp_remat"]
+        )
+        weight = _make_gtp_shard(real_rows, in_features, pg.gtp_remat, replica_group=pg.dp_cp)
+        weight._debug_name = "in_proj.weight"  # set in production by tag_gtp_params_with_names
+        gtp_remat_rank = torch.distributed.get_rank(weight.group)
+        local_rows = weight.shape[0]
+        assert local_rows == 32, tuple(weight.shape)
+        n_valid = min(local_rows, real_rows - gtp_remat_rank * local_rows)
+        golden = weight.data.clone()
+        # The replicas of a GTP shard hold the same state.
+        moment = torch.arange(weight.numel(), device=golden.device, dtype=torch.float32)
+        moment += 1000 * gtp_remat_rank
+
+        model_entry = _model_entry(weight, pg)
+        entry = _adam_moment_entry(weight, {key: model_entry}, moment)
+        assert isinstance(entry, ShardedTensor), type(entry)
+        assert entry.key == "optimizer.state.exp_avg.in_proj.weight", entry.key
+        assert entry.dtype == torch.float32
+        assert tuple(entry.local_shape) == tuple(weight.shape)
+        assert entry.global_offset[0] == gtp_remat_rank * local_rows, entry.global_offset
+        assert entry.global_shape[0] == local_rows * weight.group.size(), entry.global_shape
+
+        with TempNamedDir(ckpt_base / "gtp_split_factory_adam_state", sync=True) as ckpt_dir:
+            save({"model": {key: model_entry}, "optimizer": entry}, ckpt_dir)
+            with torch.no_grad():
+                weight.fill_(-999.0)  # scribble so a no-op load cannot pass
+            model_entry = _model_entry(weight, pg)
+            entry = _adam_moment_entry(weight, {key: model_entry}, torch.zeros_like(moment))
+            loaded = load({"model": {key: model_entry}, "optimizer": entry}, ckpt_dir)
+        merged = loaded["model"][key]
+        torch.testing.assert_close(merged[:n_valid].cpu(), golden[:n_valid].cpu(), rtol=0, atol=0)
+        assert torch.equal(merged[n_valid:], torch.zeros_like(merged[n_valid:]))
+        assert loaded["optimizer"].dtype == torch.float32
+        assert torch.equal(loaded["optimizer"].flatten().cpu(), moment.cpu())
+
+        # Without GTP_remat the model entry exposes the param, so the state follows its factory.
+        plain = torch.nn.Parameter(torch.zeros(real_rows, in_features, device=golden.device))
+        plain_entry = _split_tensor_factory(
+            ShardedTensor.from_rank_offsets(key, plain), sections, names, 0
+        )
+        moment = torch.zeros(plain.numel(), device=golden.device, dtype=torch.float32)
+        entry = _adam_moment_entry(plain, {key: plain_entry}, moment)
+        assert isinstance(entry, ShardedTensorFactory), type(entry)
+        assert entry.key == f"optimizer.state.exp_avg.{key}", entry.key
+    finally:
+        ps.destroy_model_parallel()
+        ps.initialize_model_parallel()
+        GTPShardedParam._chain_state.clear()
+
+
 def _worker_save_load_roundtrip_needs_gtp_inclusive_group(rank, world_size, ckpt_base):
     """Save->load roundtrip: save and load must use the gtp_remat-INCLUSIVE replica group.
 
@@ -2307,6 +2409,10 @@ class TestGtpDcpHelper:
     def test_gdp_inproj_optim_param_map(self):
         _require_world_size(4)
         _worker_gdp_inproj_optim_param_map(dist.get_rank(), 4, None)
+
+    def test_split_factory_inproj_adam_fully_reshardable(self, tmp_path_dist_ckpt):
+        _require_world_size(4)
+        _worker_split_factory_inproj_adam_fully_reshardable(dist.get_rank(), 4, tmp_path_dist_ckpt)
 
     def test_replicated_param_needs_gtp_inclusive_dp_cp(self):
         _require_world_size(4)

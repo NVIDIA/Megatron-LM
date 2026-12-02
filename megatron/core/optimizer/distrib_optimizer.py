@@ -68,6 +68,7 @@ from ..transformer.module import MegatronModule
 from .grad_scaler import MegatronGradScaler
 from .optimizer import (
     MixedPrecisionOptimizer,
+    _backfill_gtp_sharded_param_map,
     _missing_param_group_message,
     _zero_grad_group_helper,
     copy_optimizer_param_metadata,
@@ -2123,13 +2124,21 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     param_world_end,
                     bucket_id,
                 ) in buffer.param_index_map.items():
-                    try:
-                        sharded_metadata = param_to_sharded_metadata[id(model_param)]
-                    except KeyError as e:
+                    sharded_metadata = param_to_sharded_metadata.get(id(model_param))
+                    if sharded_metadata is None:
+                        # An SSM ``in_proj`` under GTP_remat is saved through a split factory
+                        # that does not expose the param: save its state per GTP shard, as the
+                        # Muon path does.
+                        gtp_metadata = {}
+                        _backfill_gtp_sharded_param_map(
+                            gtp_metadata, [[model_param]], model_sharded_state_dict
+                        )
+                        sharded_metadata = gtp_metadata.get(0)
+                    if sharded_metadata is None:
                         raise ValueError(
                             f"Model param {model_param} not in model_sharded_state_dict."
                             f" Hint: {KEEP_VARS_HINT}"
-                        ) from e
+                        )
                     assert (
                         sharded_metadata.flattened_range is None
                     ), f"Flattened model tensor not supported ({sharded_metadata})"
