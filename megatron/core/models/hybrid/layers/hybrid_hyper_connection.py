@@ -189,6 +189,13 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
             static_inputs = super().get_layer_static_inputs(seq_length, micro_batch_size)
         if self._uses_mhc_recompute_attn_cuda_graph_split():
             return static_inputs
+        group_tail = self._get_te_cuda_graph_group_tail()
+        if group_tail is not None:
+            tail_inputs = group_tail.inner_layer.get_layer_static_inputs(
+                seq_length, micro_batch_size
+            )
+            if "input_ids" in tail_inputs:
+                static_inputs["input_ids"] = tail_inputs["input_ids"]
         hs = static_inputs["hidden_states"]
         n = self.config.num_residual_streams
         static_inputs["hidden_states"] = torch.ones(
@@ -237,7 +244,8 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         """Reconstruct THD PackedSeqParams from tensor kwargs in the graph capture path."""
         if 'cu_seqlens_q' not in kwargs:
             return
-        max_seqlen = self.config.max_seqlen_per_dp_cp_rank * self.config.context_parallel_size
+        capture_cp_size, capture_cp_group = self._get_thd_cuda_graph_capture_cp()
+        max_seqlen = self.config.max_seqlen_per_dp_cp_rank * capture_cp_size
         from megatron.core.transformer.experimental_attention_variant import cp_balanced_indexer
 
         graph_dynamic_plan = cp_balanced_indexer.pop_graph_dynamic_plan_from_kwargs(
@@ -252,6 +260,8 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
             cu_seqlens_kv_padded=kwargs.pop('cu_seqlens_kv_padded'),
             max_seqlen_q=max_seqlen,
             max_seqlen_kv=max_seqlen,
+            local_cp_size=(capture_cp_size if self.config.dynamic_context_parallel else None),
+            cp_group=(capture_cp_group if self.config.dynamic_context_parallel else None),
             # This Python flag is baked into the captured graph and cannot vary
             # between replay batches. Use the conservative THD-safe branch.
             pad_between_seqs=True,
@@ -339,10 +349,11 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         """
         if not isinstance(next_layer, HyperConnectionHybridLayer):
             return False
+        # Dynamic CP converts CP layouts per microbatch even when the static CP size is 1.
         if (
             self.config.context_parallel_size > 1
-            and self.config.attention_cp_layout != next_layer.config.linear_cp_layout
-        ):
+            or getattr(self.config, "dynamic_context_parallel", False)
+        ) and self.config.attention_cp_layout != next_layer.config.linear_cp_layout:
             return False
         for field in ("params_dtype", "fp8", "fp8_recipe", "fp4", "fp4_recipe", "quant_recipe"):
             if getattr(self.config, field, None) != getattr(next_layer.config, field, None):
@@ -424,6 +435,10 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         CUDA-graph output).
         """
         self._reconstruct_packed_seq_params_from_kwargs(kwargs)
+        # Router-only captures carry no THD inputs. Set the dynamic-CP fallback at this outer
+        # boundary: the split, grouped and whole-wrapper paths run forward(), not the inner
+        # layer's capture entry.
+        self._set_dynamic_cp_capture_packed_seq_params(kwargs)
 
         # The Hybrid wrapper, not its inner TransformerLayer(s), is the TE graph
         # callable. Place the offload events at this outer boundary so every D2H/H2D
@@ -511,6 +526,9 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         change, so this wrapper must not enter or flush that queue around replay.
         """
         try:
+            # Select the CP graph bank before packed metadata is decomposed;
+            # both the split attention path and the wrapper graph replay it.
+            self._activate_dynamic_cp_cuda_graph(kwargs.get("packed_seq_params"))
             self._decompose_packed_seq_params_to_kwargs(kwargs)
             return self._te_cuda_graph_replay_impl(args, kwargs)
         finally:

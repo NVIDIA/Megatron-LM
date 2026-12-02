@@ -437,6 +437,7 @@ class HyperConnectionTransformerLayer(
             return super()._te_cuda_graph_capture(*args, **kwargs)
 
         self._reconstruct_packed_graph_inputs(kwargs)
+        self._set_dynamic_cp_capture_packed_seq_params(kwargs)
         return self._forward_mhc_attention_cuda_graph_consumer(*args, **kwargs)
 
     def _forward_mhc_attention_post_cuda_graph(
@@ -550,7 +551,9 @@ class HyperConnectionTransformerLayer(
         checkpoint_input_layernorm = self.recompute_input_layernorm or (
             mhc_recompute_manager is not None and self.mhc_checkpoint_input_layernorm
         )
-        attn_norm_manager = self.off_interface(self.offload_attn_norm, hidden_states, "attn_norm")
+        attn_norm_manager = self.off_interface(
+            self.offload_attn_norm, hidden_states, "attn_norm", owner=self
+        )
         if checkpoint_input_layernorm:
             self.input_layernorm_checkpoint = tensor_parallel.CheckpointWithoutOutput(
                 ckpt_manager=mhc_recompute_manager
@@ -693,7 +696,9 @@ class HyperConnectionTransformerLayer(
         checkpoint_pre_mlp_layernorm = self.recompute_pre_mlp_layernorm or (
             mhc_recompute_manager is not None and self.mhc_checkpoint_pre_mlp_layernorm
         )
-        self.mlp_norm_manager = self.off_interface(self.offload_mlp_norm, hidden_states, "mlp_norm")
+        self.mlp_norm_manager = self.off_interface(
+            self.offload_mlp_norm, hidden_states, "mlp_norm", owner=self
+        )
         if checkpoint_pre_mlp_layernorm:
             self.pre_mlp_norm_checkpoint = tensor_parallel.CheckpointWithoutOutput(
                 ckpt_manager=mhc_recompute_manager
@@ -844,7 +849,9 @@ class HyperConnectionTransformerLayer(
                 mhc_mlp_bda_recompute_manager,
             )
 
-        hidden_states = self.mlp_norm_manager.group_offload(hidden_states)
+        if self.mlp_norm_manager is not None:
+            hidden_states = self.mlp_norm_manager.group_offload(hidden_states)
+            self.mlp_norm_manager = None
 
         output = make_viewless_tensor(
             inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True
@@ -870,6 +877,8 @@ class HyperConnectionTransformerLayer(
         if delay_offload_until_cuda_graph:
             off_interface.enter_replay()
         try:
+            # The split bypasses the parent's dynamic-CP graph-bank selection.
+            self._activate_dynamic_cp_cuda_graph(kwargs.get("packed_seq_params"))
             return self._te_cuda_graph_replay_impl(args, kwargs, None)
         finally:
             self._te_cuda_graph_route_replay_state = None

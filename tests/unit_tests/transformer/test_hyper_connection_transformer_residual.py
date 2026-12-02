@@ -55,7 +55,7 @@ class _Norm(nn.LayerNorm):
         super().__init__(hidden_size, eps=eps)
 
 
-def _offload_interface(enabled, value, tag):
+def _offload_interface(enabled, value, tag, *, owner=None):
     assert not enabled
     return _NormContext(value)
 
