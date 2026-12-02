@@ -575,9 +575,9 @@ does NOT show.
      Start a new outer-loop iteration at step 1 with the new HEAD SHA.
    - If `RESULT=GREEN`: outer loop is done. Proceed to Phase 4.
 
-**Why not wait-for-run-to-register first?** `/ci <sha>` posts
-`/ok to test` for `copy-pr-bot`, which takes a few seconds to trigger the
-CI run, and then releases that run's `public-ci` gate. The `statusCheckRollup` poll in step 3
+**Why not wait-for-run-to-register first?** `/ci <sha>` copies the head
+to `pull-request/<PR_NUMBER>` when needed, which takes a few seconds to
+trigger the CI run, and then releases that run's `public-ci` gate. The `statusCheckRollup` poll in step 3
 will initially show checks in `PENDING` / `QUEUED`; that's fine — the
 inner loop treats those as "keep waiting" and will see them advance as
 CI progresses. No separate registration poll needed.
@@ -601,8 +601,8 @@ CI progresses. No separate registration poll needed.
   step owns your shell; when the step ends, every background process
   is killed and cannot resume.
 - **Do NOT push directly to `pull-request/<PR_NUMBER>` branches.**
-  The community bot manages those branches when it processes the
-  `/ok to test` that `/ci` posts. Pushing to them directly breaks the CI trigger
+  `copy-pr-bot` manages those branches when `/ci` copies the head.
+  Never post `/ok to test` yourself. Pushing to them directly breaks the CI trigger
   mechanism. Always push to your own sync branch (e.g.
   `main2dev/<DATE>`) instead.
 - **Do NOT forget the `Run functional tests` and `Run MBridge tests`

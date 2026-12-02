@@ -14,6 +14,11 @@ metadata:
 
 For PR-label or trigger questions, lead with the exact values:
 
+- `/ci <full-sha>` (PR comment, write access) starts CI on that head. Every new
+  commit needs a new `/ci`. `/review <full-sha>` or `/review-approve <full-sha>`
+  requests an Autobot review. Both copy the head to `pull-request/<N>` first
+  when needed; never post `/ok to test` yourself, because it only copies the
+  head and starts no costly CI.
 - `Run Merge-Queue jobs`: selects the actual merge-group configuration:
   `scope=L1`, `n_repeat=1`, `lightweight=false`, `cadence=mergegroup`, no cadence
   bypass, full unit buckets, dev images, AWS H100 routing, MBridge L1, no NeMo RL.
@@ -100,7 +105,8 @@ functional-test slot and are held when `ALLOW_PR_RUN_ALL_TESTS=false`.
 | **`Run NeMoRL tests`** | Also triggers NeMo RL's Megatron functional test suite outside merge-queue mode |
 
 Adding a label does not itself start `cicd-main.yml`; apply it before the next
-synthetic PR push or rerun the workflow after applying it.
+synthetic PR push or rerun the workflow after applying it. A rerun at the same
+head needs no new `/ci`.
 
 For combining queued changes into one validation PR, use
 [batch-and-test-mergequeue-prs](../batch-and-test-mergequeue-prs/SKILL.md).

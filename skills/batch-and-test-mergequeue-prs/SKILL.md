@@ -102,9 +102,11 @@ and no NeMo RL downstream run. Do not inherit source PR scope, image, or
 downstream labels. Platform eligibility and PR approval controls still apply.
 See [mcore-cicd](../mcore-cicd/SKILL.md) for the shared configuration reference.
 
-Apply labels before CI starts. Labels alone do not trigger the workflow. After
-pushing, post `/ci <full-batch-head-sha>` on the batch PR; it posts `/ok to test`
-for copy-pr-bot and releases the run's `public-ci` gate. Verify that a
+Apply labels before pushing the batch head: `configure` reads them when the run
+starts, before the `/ci` gate. If you label later, rerun the workflow. Labels
+alone do not trigger the workflow. After pushing, post `/ci <full-batch-head-sha>` on the batch PR. It copies the head to
+`pull-request/<batch PR>` when needed (never post `/ok to test` yourself) and
+releases the run's `public-ci` gate. Verify that a
 `CICD Megatron-LM` run appears on `pull-request/<batch PR>` for the pushed head.
 
 - Inspect the configure job's actual outputs: expect `merge_queue_jobs=true`,
