@@ -236,6 +236,31 @@ def test_nvtx_range(msg, suffix):
     util.configure_nvtx_profiling(False)
 
 
+def test_nvtx_range_names_itself_from_the_calling_frame(monkeypatch):
+    """Without a message a range is named `<module>.<function>` of its caller, read from the
+    frame alone: the source file is not looked at (a forward pass opens hundreds of ranges)."""
+    pushed = []
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", pushed.append)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
+
+    def _no_source_lookup(*args, **kwargs):
+        raise AssertionError("an NVTX range looked its caller up in the source")
+
+    monkeypatch.setattr(util.inspect, "getframeinfo", _no_source_lookup)
+    monkeypatch.setattr(util.inspect, "getmodule", _no_source_lookup)
+
+    def _a_caller():
+        util.nvtx_range_push(suffix="part")
+        util.nvtx_range_pop(suffix="part")
+
+    util.configure_nvtx_profiling(True)
+    try:
+        _a_caller()
+    finally:
+        util.configure_nvtx_profiling(False)
+    assert pushed == [f"{__name__}._a_caller.part"]
+
+
 def test_nvtx_decorator():
     # Track function execution
     execution_tracker = {'decorated': False, 'decorated_with_message': False}
@@ -348,8 +373,18 @@ def test_param_norm_linear(use_distributed_optimizer: bool):
     for param in model.parameters():
         assert param.requires_grad
     mock_args = SimpleNamespace(bf16=True)
+    # calc_params_l2_norm reads bf16 and use_megatron_fsdp from the run config.
+    mock_run_config = SimpleNamespace(
+        ddp=SimpleNamespace(use_megatron_fsdp=False),
+        model=SimpleNamespace(transformer=SimpleNamespace(bf16=True)),
+    )
 
-    with mock.patch('megatron.training.utils.common_utils.get_args', new=lambda: mock_args):
+    with (
+        mock.patch('megatron.training.utils.common_utils.get_args', new=lambda: mock_args),
+        mock.patch(
+            'megatron.training.utils.common_utils.get_run_config', new=lambda: mock_run_config
+        ),
+    ):
         # Make sure norm is correct when `main_param` attribute is not available.
         assert training_util.calc_params_l2_norm(
             model, force_create_fp32_copy=False
@@ -417,8 +452,18 @@ def test_param_norm_moe(use_distributed_optimizer: bool):
     for param in model.parameters():
         assert param.requires_grad
     mock_args = SimpleNamespace(bf16=True)
+    # calc_params_l2_norm reads bf16 and use_megatron_fsdp from the run config.
+    mock_run_config = SimpleNamespace(
+        ddp=SimpleNamespace(use_megatron_fsdp=False),
+        model=SimpleNamespace(transformer=SimpleNamespace(bf16=True)),
+    )
 
-    with mock.patch('megatron.training.utils.common_utils.get_args', new=lambda: mock_args):
+    with (
+        mock.patch('megatron.training.utils.common_utils.get_args', new=lambda: mock_args),
+        mock.patch(
+            'megatron.training.utils.common_utils.get_run_config', new=lambda: mock_run_config
+        ),
+    ):
         # Make sure norm is correct when `main_param` attribute is not available.
         norm_no_fp32_copy = training_util.calc_params_l2_norm(model, force_create_fp32_copy=False)
         norm_fp32_copy = training_util.calc_params_l2_norm(model, force_create_fp32_copy=True)

@@ -368,7 +368,11 @@ def test_seq_aux_loss_restores_batch_size_for_per_token_scaling(monkeypatch):
     router = TopKRouter.__new__(TopKRouter)
     object.__setattr__(router, "topk", 2)
     object.__setattr__(
-        router, "config", SimpleNamespace(num_moe_experts=2, moe_router_aux_loss_fusion=False)
+        router,
+        "config",
+        SimpleNamespace(
+            num_moe_experts=2, moe_router_aux_loss_fusion=False, deterministic_mode=False
+        ),
     )
     object.__setattr__(router, "get_aux_loss_coeff", lambda _name: 1.0)
     object.__setattr__(
@@ -547,6 +551,116 @@ class TestDynamicCPRouterDistributed:
             )
         expected_grad = 2 * aux_source.detach() * group_token_count
         torch.testing.assert_close(aux_source.grad, expected_grad)
+
+
+class TestPerTokenAuxLossCudaGraph:
+    """The per-token aux-loss scaling must stay capturable in a moe_router CUDA graph."""
+
+    @pytest.fixture(autouse=True)
+    def _private_metrics_tracker(self, monkeypatch):
+        # These routers record aux losses for a 2-layer model; keep those entries out of the
+        # global MoE metrics tracker that later tests read.
+        monkeypatch.setattr(
+            "megatron.core.transformer.moe.moe_logging._MOE_METRICS_TRACKER", MoEMetricsTracker()
+        )
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+        _set_random_seed(seed_=123, data_parallel_random_init=False)
+
+    def teardown_method(self, method):
+        MoEAuxLossAutoScaler.main_loss_backward_scale = None
+        Utils.destroy_model_parallel()
+
+    def _router(self, load_balancing_type):
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=12,
+            num_attention_heads=4,
+            num_moe_experts=4,
+            use_cpu_initialization=True,
+            moe_router_load_balancing_type=load_balancing_type,
+            moe_router_topk=2,
+            moe_aux_loss_coeff=1e-2,
+            calculate_per_token_loss=True,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            add_bias_linear=False,
+        )
+        submodules = get_submodules(
+            get_gpt_layer_local_submodules(num_experts=4, moe_grouped_gemm=False).mlp
+        )
+        assert isinstance(submodules, MoESubmodules)
+        layer = MoELayer(config, submodules, layer_number=1)
+        return cast(TopKRouter, layer.router).cuda().train()
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("load_balancing_type", ["aux_loss", "seq_aux_loss", "global_aux_loss"])
+    def test_router_forward_is_capturable(self, load_balancing_type):
+        router = self._router(load_balancing_type)
+        hidden = torch.randn((8, 2, 12), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+        # Warm up on a side stream first, as graph capture requires (this also creates the
+        # NCCL communicators used by the token-count reductions).
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            eager_probs, eager_routing_map = router(hidden)
+        torch.cuda.current_stream().wait_stream(stream)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+            graph_probs, graph_routing_map = router(hidden)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        torch.testing.assert_close(graph_probs, eager_probs)
+        assert torch.equal(graph_routing_map, eager_routing_map)
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_integer_token_count_scale_is_captured(self, monkeypatch):
+        router = self._router("global_aux_loss")
+        group = router.tp_dp_cp_group
+        scaled_aux_losses = []
+
+        def record_scaled_aux_loss(activation, scaled_aux_loss):
+            scaled_aux_losses.append(scaled_aux_loss)
+            return activation
+
+        monkeypatch.setattr(MoEAuxLossAutoScaler, "apply", record_scaled_aux_loss)
+        activation = torch.zeros(1, device="cuda", requires_grad=True)
+        aux_loss = torch.full((), 0.5, device="cuda")
+
+        def attach():
+            router.attach_and_log_load_balancing_loss(
+                activation,
+                aux_loss_coeff=1.0,
+                aux_loss=aux_loss,
+                aux_loss_name="per_token_graph_test",
+                reduce_group=None,
+                needs_dp_avg=False,
+                valid_token_count=7,
+                aux_loss_scale_reduce_groups=(group,),
+            )
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            attach()
+        torch.cuda.current_stream().wait_stream(stream)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+            attach()
+        scaled_aux_losses[-1].zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+
+        # The integer count is materialized on device, reduced over the group, and scales the loss.
+        expected = torch.full((), 0.5 * 7 * group.size(), device="cuda")
+        torch.testing.assert_close(scaled_aux_losses[-1], expected)
 
 
 class TestTop2Router:
@@ -737,15 +851,27 @@ class TestTop2Router:
     @pytest.mark.internal
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.parametrize("grad_enabled", [False, True])
-    def test_router_diagnostics_report_quantile_balancing_selection_bias(self, grad_enabled):
+    @pytest.mark.parametrize("estimation_scope", ["micro_batch", "global_batch"])
+    def test_router_diagnostics_report_quantile_balancing_selection_bias(
+        self, grad_enabled, estimation_scope
+    ):
         self.transformer_config.moe_router_load_balancing_type = "quantile_balancing"
+        self.transformer_config.moe_router_quantile_balancing_estimation_scope = estimation_scope
+        self.transformer_config.moe_router_score_function = "sigmoid"
         self.router = type(self.router)(
             self.transformer_config, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
         ).cuda()
         beta = torch.tensor([1.0, -2.0, 0.5, 3.0], device="cuda")
-        self.router.qb_beta.copy_(beta)
+        bias_buffer = (
+            self.router.qb_beta if estimation_scope == "micro_batch" else self.router.expert_bias
+        )
+        bias_buffer.copy_(beta)
         logits = torch.arange(64, dtype=torch.float32, device="cuda").reshape(8, 2, 4) / 32
-        expected_indices = (logits.reshape(-1, 4) - beta).topk(2, dim=-1).indices
+        selection_bias = -beta if estimation_scope == "micro_batch" else beta
+        selection_scores = logits if estimation_scope == "micro_batch" else logits.sigmoid()
+        expected_indices = (
+            (selection_scores.reshape(-1, 4) + selection_bias).topk(2, dim=-1).indices
+        )
         expected_map = torch.zeros_like(logits.reshape(-1, 4), dtype=torch.bool)
         expected_map.scatter_(1, expected_indices, True)
         observed = []
@@ -756,20 +882,22 @@ class TestTop2Router:
                 lambda *args: observed.append(args), frozenset({"router_diagnostics"})
             ),
         ):
-            _, routing_map = self.router.routing(logits)
+            for _ in range(2):
+                _, routing_map = self.router.routing(logits)
 
-        assert len(observed) == 1
+        assert len(observed) == 2
+        assert torch.equal(observed[0][3].view(torch.uint8), observed[1][3].view(torch.uint8))
         torch.testing.assert_close(routing_map, expected_map)
         diagnostics = observed[0][3]
         torch.testing.assert_close(
-            diagnostics[:, RouterDiagnosticChannel.EXPERT_BIAS], -beta.expand(2, -1)
+            diagnostics[:, RouterDiagnosticChannel.EXPERT_BIAS], selection_bias.expand(2, -1)
         )
         expected_load = expected_map.reshape(8, 2, 4).float().sum(dim=0) / 16
         torch.testing.assert_close(
             diagnostics[:, RouterDiagnosticChannel.ACTUAL_LOAD], expected_load
         )
         # The reported correction belongs to this batch, not the accumulated next-batch update.
-        torch.testing.assert_close(self.router.qb_beta, beta)
+        torch.testing.assert_close(bias_buffer, beta)
 
     @pytest.mark.internal
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
@@ -2025,7 +2153,7 @@ class TestHashRouting:
         hidden_states = torch.randn(8, 2, config.hidden_size, device="cuda", requires_grad=True)
         input_ids = torch.randint(0, config.hash_moe_vocab_size, (2, 8), device="cuda")
 
-        output, _ = layer(hidden_states=hidden_states, attention_mask=None, input_ids=input_ids)
+        output, _ = layer(hidden_states, attention_mask=None, input_ids=input_ids)
 
         assert layer.mlp.router.is_hash_layer
         assert output.shape == hidden_states.shape
