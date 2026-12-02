@@ -509,6 +509,109 @@ def test_falls_back_when_the_configuration_is_not_covered(tp_env, monkeypatch):
         assert LanguageModule.can_chunk_lm_head_loss(module, labels, mask, None, None)
 
 
+def _head_module(config, layer, compute_loss):
+    """The attributes of a ``LanguageModule`` that its chunked-head methods read."""
+    return types.SimpleNamespace(
+        config=config,
+        output_layer=layer,
+        _scale_logits=lambda logits: logits,
+        compute_language_model_loss=compute_loss,
+    )
+
+
+def test_forward_pre_hooks_run_for_every_chunked_head(tp_env, mtp_metrics):
+    """Forward pre-hooks make the weight current before the layer reads it: the wait on an
+    overlapped parameter all-gather and FSDP's parameter unshard are such hooks. A chunked
+    head must run them as often as a plain one."""
+    tp_size, tp_group, data_lane = tp_env
+    config = make_head_config(tp_size, False)
+    layer = _make_layer(config, *FP32, seed=300)
+    compute_loss = make_cross_entropy(tp_group)
+    hidden, labels, mask = make_batch(17 + data_lane, 1 + MTP_LAYERS, tp_size, False, FP32[0])
+    hook_calls = []
+    handle = layer.register_forward_pre_hook(lambda module, args: hook_calls.append(1))
+
+    def run(chunks: int) -> int:
+        set_lm_head_loss_chunks(config, chunks)
+        hook_calls.clear()
+        layer.weight.grad = None
+        hidden.grad = None
+        run_head_sequence(layer, config, compute_loss, hidden, labels, mask, tp_group)
+        return len(hook_calls)
+
+    try:
+        assert run(1) == 1 + MTP_LAYERS
+        assert run(4) == 1 + MTP_LAYERS
+    finally:
+        handle.remove()
+    # Otherwise the second run compared the plain path with itself.
+    assert layers.LinearCrossEntropyChunked.checks_left == 8 - (1 + MTP_LAYERS)
+
+
+def test_forward_hook_on_the_output_layer_keeps_the_plain_head(tp_env, monkeypatch):
+    """A forward hook is given the layer's output. Cached-logits distillation captures the
+    student logits that way, so the head must stay plain and hand it the logits."""
+    from megatron.training.distillation import cached_logits_loss
+
+    tp_size, tp_group, data_lane = tp_env
+    config = make_head_config(tp_size, False)
+    set_lm_head_loss_chunks(config, 4)
+    layer = _make_layer(config, *FP32)
+    compute_loss = make_cross_entropy(tp_group)
+    hidden, labels, mask = make_batch(19 + data_lane, 1, tp_size, False, FP32[0])
+    module = _head_module(config, layer, compute_loss)
+    assert LanguageModule.can_chunk_lm_head_loss(module, labels, mask, None, None)
+
+    # attach_hooks publishes the capture in a module global; restore it afterwards.
+    monkeypatch.setattr(cached_logits_loss, "_ACTIVE_STUDENT_LOGITS_CAPTURE", None)
+    monkeypatch.setattr(layers, "_lm_head_chunking_messages", set())
+    capture = cached_logits_loss.StudentLogitsCapture()
+    capture.attach_hooks(module)
+    try:
+        assert not layer.supports_chunked_loss(None, False)
+        assert not LanguageModule.can_chunk_lm_head_loss(module, labels, mask, None, None)
+        assert any("forward hook" in m for m in layers._lm_head_chunking_messages)
+        logits, _ = layer(hidden)
+        captured = capture.pop()
+        assert captured.shape == logits.shape and captured.requires_grad
+    finally:
+        capture.remove_hooks()
+    assert LanguageModule.can_chunk_lm_head_loss(module, labels, mask, None, None)
+
+
+def test_detached_input_still_trains_the_weight(tp_env):
+    """Hidden states that arrive detached still train the head weight, so the chunked head
+    must prepare the gradient to the logits for the weight alone."""
+    tp_size, tp_group, data_lane = tp_env
+    config = make_head_config(tp_size, False)
+    config.grad_scale_func = lambda loss: loss * 0.25
+    layer = _make_layer(config, *FP32)
+    compute_loss = make_cross_entropy(tp_group)
+    hidden, labels, mask = make_batch(23 + data_lane, 1, tp_size, False, FP32[0])
+    hidden = hidden.detach()
+    module = _head_module(config, layer, compute_loss)
+
+    def run(chunks: int):
+        set_lm_head_loss_chunks(config, chunks)
+        layer.weight.grad = None
+        if LanguageModule.can_chunk_lm_head_loss(module, labels, mask, None, None):
+            loss = LanguageModule.compute_chunked_lm_head_loss(module, hidden, labels, mask, None)
+        else:
+            logits, _ = layer(hidden)
+            loss = compute_loss(labels, logits)
+        config.grad_scale_func(torch.sum(loss.view(-1).float() * mask.view(-1))).backward()
+        return loss.detach().clone(), layer.weight.grad.clone()
+
+    reference = run(1)
+    result = run(4)
+
+    # The chunked head ran, and its assumed upstream gradient was verified in backward.
+    assert layers.LinearCrossEntropyChunked.checks_left == 7
+    assert reference[1].abs().sum() > 0
+    assert_matches(reference[0], result[0], torch.float32, "loss")
+    assert_matches(reference[1], result[1], torch.float32, "weight gradient")
+
+
 @requires_te_gemm
 @pytest.mark.parametrize("sequence_parallel", SEQUENCE_PARALLEL)
 @pytest.mark.parametrize("num_chunks", [4, 8])
