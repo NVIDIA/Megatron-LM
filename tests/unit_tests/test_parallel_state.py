@@ -1,5 +1,7 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
+from datetime import timedelta
+
 import pytest
 import torch
 
@@ -10,6 +12,46 @@ from tests.unit_tests.test_utilities import Utils
 rank = Utils.rank
 world_size = Utils.world_size
 test_parallel_order = ['tp-cp-ep-dp-pp', 'tp-cp-pp-ep-dp']
+
+
+@pytest.mark.parametrize(
+    "accessor, kwargs, group_name",
+    [
+        (ps.get_data_parallel_group_gloo, {}, '_DATA_PARALLEL_GROUP_GLOO'),
+        (
+            ps.get_data_parallel_group_gloo,
+            {'with_context_parallel': True},
+            '_DATA_PARALLEL_GROUP_WITH_CP_GLOO',
+        ),
+        (
+            ps.get_data_parallel_group_gloo,
+            {'with_context_parallel': True, 'partial_data_parallel': True},
+            '_INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO',
+        ),
+        (ps.get_expert_data_parallel_group_gloo, {}, '_EXPERT_DATA_PARALLEL_GROUP_GLOO'),
+        (
+            ps.get_expert_data_parallel_group_gloo,
+            {'partial_expert_data_parallel': True},
+            '_INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO',
+        ),
+    ],
+)
+def test_optional_gloo_group_accessors(monkeypatch, accessor, kwargs, group_name):
+    """Absent Gloo groups are optional only when initialization checks are disabled."""
+    monkeypatch.setattr(ps, group_name, None)
+    with pytest.raises(AssertionError, match='not initialized'):
+        accessor(**kwargs)
+    assert accessor(**kwargs, check_initialized=False) is None
+
+    group = object()
+    monkeypatch.setattr(ps, group_name, group)
+    assert accessor(**kwargs) is group
+    assert accessor(**kwargs, check_initialized=False) is group
+
+
+def test_optional_gloo_group_still_requires_cp_for_partial_dp():
+    with pytest.raises(AssertionError, match='needs to include CP'):
+        ps.get_data_parallel_group_gloo(partial_data_parallel=True, check_initialized=False)
 
 
 def test_inject_gtp_remat_axis():
@@ -590,12 +632,12 @@ def test_rank_generator_for_tp_dp_pp(nodes, num_gpu, tp, pp, cp, ep):
 
 
 @pytest.mark.parametrize(
-    "world_size, tp_size, cp_size, dp_size",
-    [(8, 1, 2, 4), (8, 1, 1, 8)],  # 8 GPUs, 1 TP, 2 CP, 4 DP  # 8 GPUs, 1 TP, 1 CP, 8 DP
+    "world_size, tp_size, cp_size, dp_size", [(8, 1, 2, 4), (8, 1, 1, 8), (8, 2, 2, 2)]
 )
 def test_dynamic_dp_cp_groups(world_size, tp_size, cp_size, dp_size):
     """
-    Test that every valid dynamic DPxCP group, including CP1, is created.
+    Test that every valid dynamic DPxCP group, including CP1, is created with the
+    configured timeout.
     """
     Utils.destroy_model_parallel()
 
@@ -607,6 +649,7 @@ def test_dynamic_dp_cp_groups(world_size, tp_size, cp_size, dp_size):
         tensor_model_parallel_size=tp_size,
         context_parallel_size=cp_size,
         dynamic_context_parallel=True,
+        distributed_timeout_minutes=45,
     )
 
     dp_cp_size = ps.get_data_parallel_world_size(with_context_parallel=True, with_gtp_remat=False)
@@ -614,6 +657,22 @@ def test_dynamic_dp_cp_groups(world_size, tp_size, cp_size, dp_size):
     for group_size in group_sizes:
         group = ps.get_dynamic_data_context_parallel_groups(group_size=group_size)
         assert group.size() == group_size
+        # distributed_timeout_minutes, not torch's default NCCL timeout (10 minutes)
+        assert group._get_backend(torch.device("cuda")).options._timeout == timedelta(minutes=45)
+        tp_dp_cp_group = ps.get_dynamic_tensor_data_context_parallel_group(group_size=group_size)
+        assert tp_dp_cp_group.size() == tp_size * group_size
+
+    Utils.destroy_model_parallel()
+
+
+def test_expert_data_parallel_gloo_group_timeout():
+    """
+    Test that the expert data parallel gloo group is created with the configured timeout.
+    """
+    Utils.initialize_model_parallel(distributed_timeout_minutes=45)
+
+    group = ps.get_expert_data_parallel_group_gloo()
+    assert group._get_backend(torch.device("cpu")).options._timeout == timedelta(minutes=45)
 
     Utils.destroy_model_parallel()
 
@@ -627,65 +686,51 @@ def test_valid_dynamic_cp_group_sizes():
         ps.get_valid_dynamic_context_parallel_group_sizes(0)
 
 
-def test_separate_all_gather_group():
-    """AG/RS overlap communicators live on ProcessGroupCollection (via create_all_gather_groups)."""
-    Utils.initialize_model_parallel(context_parallel_size=world_size)
-
-    dp_cp_group = ps.get_data_parallel_group(with_context_parallel=True)
-    dp_cp_ranks = torch.distributed.get_process_group_ranks(dp_cp_group)
-    dp_cp_ag_group, _expt_ag = ps.create_all_gather_groups(for_expert_parallelism=False)
-    assert dp_cp_ag_group is not None
-    ag_ranks = torch.distributed.get_process_group_ranks(dp_cp_ag_group)
-    assert ag_ranks == dp_cp_ranks, "AG group should have same ranks as dp-cp group"
-    assert dp_cp_ag_group != dp_cp_group, "AG group should be a different communicator"
-
-    pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-    pg_collection.dp_cp_ag = dp_cp_ag_group
+@pytest.mark.parametrize("create_on_init", [False, True])
+def test_separate_all_gather_group(create_on_init):
+    """Initialization returns ordinary groups plus optional AG groups without AG globals."""
+    pg_collection = Utils.initialize_model_parallel(
+        context_parallel_size=world_size, create_separate_param_all_gather_groups=create_on_init
+    )
+    assert isinstance(pg_collection, ProcessGroupCollection)
+    assert pg_collection.tp is ps.get_tensor_model_parallel_group()
+    assert pg_collection.pp is ps.get_pipeline_model_parallel_group()
+    if not create_on_init:
+        assert pg_collection.dp_cp_ag is None
+        assert pg_collection.expt_dp_ag is None
+        pg_collection.dp_cp_ag, pg_collection.expt_dp_ag = ps.create_all_gather_groups()
     assert pg_collection.dp_cp_ag is not None
-    assert pg_collection.dp_cp_ag == dp_cp_ag_group
-
+    assert torch.distributed.get_process_group_ranks(pg_collection.dp_cp_ag) == (
+        torch.distributed.get_process_group_ranks(pg_collection.dp_cp)
+    )
+    assert pg_collection.dp_cp_ag != pg_collection.dp_cp
+    assert pg_collection.expt_dp_ag is None
     Utils.destroy_model_parallel()
 
 
-def test_expert_all_gather_group():
-    """Test expert AG groups for MoE models with AG/RS overlap."""
-    # Initialize model parallel with expert parallelism
-    Utils.initialize_model_parallel(
-        expert_model_parallel_size=min(2, world_size),
-        context_parallel_size=max(1, world_size // 2) if world_size > 1 else 1,
+@pytest.mark.parametrize("create_on_init", [False, True])
+def test_expert_all_gather_group(create_on_init):
+    """The returned collection includes ordinary expert groups and optional expert AG."""
+    if world_size < 8 or world_size % 8:
+        pytest.skip("Requires a world size divisible by eight")
+    pg_collection = Utils.initialize_model_parallel(
+        pipeline_model_parallel_size=2,
+        expert_model_parallel_size=2,
+        create_separate_param_all_gather_groups=create_on_init,
     )
-
-    # Get ranks for both regular and expert AG groups
-    dp_cp_group = ps.get_data_parallel_group(with_context_parallel=True)
-    dp_cp_ranks = torch.distributed.get_process_group_ranks(dp_cp_group)
-    expt_dp_group = ps.get_expert_data_parallel_group()
-    expt_dp_ranks = torch.distributed.get_process_group_ranks(expt_dp_group)
-
-    # Create AG groups for both regular and expert parameters
-    dp_cp_ag_group = torch.distributed.new_group(ranks=dp_cp_ranks, backend='nccl')
-    expt_dp_ag_group = torch.distributed.new_group(ranks=expt_dp_ranks, backend='nccl')
-
-    # Create ProcessGroupCollection with AG groups
-    pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-    pg_collection.dp_cp_ag = dp_cp_ag_group
-    pg_collection.expt_dp_ag = expt_dp_ag_group
-
-    # Verify both AG groups are set
-    assert pg_collection.dp_cp_ag is not None
+    assert isinstance(pg_collection, ProcessGroupCollection)
+    assert pg_collection.expt_dp is ps.get_expert_data_parallel_group(with_gtp_remat=False)
+    if not create_on_init:
+        assert pg_collection.dp_cp_ag is None
+        assert pg_collection.expt_dp_ag is None
+        pg_collection.dp_cp_ag, pg_collection.expt_dp_ag = ps.create_all_gather_groups(
+            for_expert_parallelism=True
+        )
     assert pg_collection.expt_dp_ag is not None
-
-    # Verify expert AG group has same ranks as expert dp group
-    expt_dp_group = pg_collection.expt_dp
-    if expt_dp_group is not None:
-        expt_ag_ranks = torch.distributed.get_process_group_ranks(expt_dp_ag_group)
-        expt_dp_ranks_actual = torch.distributed.get_process_group_ranks(expt_dp_group)
-        assert (
-            expt_ag_ranks == expt_dp_ranks_actual
-        ), "Expert AG group should have same ranks as expert dp group"
-        assert (
-            expt_dp_ag_group != expt_dp_group
-        ), "Expert AG group should be a different communicator"
-
+    assert torch.distributed.get_process_group_ranks(pg_collection.expt_dp_ag) == (
+        torch.distributed.get_process_group_ranks(pg_collection.expt_dp)
+    )
+    assert pg_collection.expt_dp_ag != pg_collection.expt_dp
     Utils.destroy_model_parallel()
 
 

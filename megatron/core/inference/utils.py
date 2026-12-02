@@ -2,11 +2,12 @@
 
 import asyncio
 import contextlib
+import gc
 import logging
 import multiprocessing
 import sys
 from importlib.metadata import PackageNotFoundError, version
-from typing import Any
+from typing import Any, Optional
 
 import torch
 
@@ -26,7 +27,8 @@ def detokenize_tokens(
     Args:
         tokenizer: Tokenizer that supplies ``detokenize`` and optionally ``eod``.
         tokens: Token IDs to detokenize.
-        remove_EOD: Remove trailing EOD tokens before detokenization.
+        remove_EOD: Remove trailing end-of-sequence tokens before detokenization: every id in
+            ``model_eos_token_ids``, which also stops generation.
         skip_special_tokens: Pass special-token removal through when supported.
 
     Returns:
@@ -35,8 +37,9 @@ def detokenize_tokens(
     if not tokens:
         return ""
 
-    if remove_EOD and getattr(tokenizer, "eod", None) is not None:
-        while tokens and tokens[-1] == tokenizer.eod:
+    if remove_EOD:
+        eos_token_ids = model_eos_token_ids(tokenizer)
+        while tokens and tokens[-1] in eos_token_ids:
             tokens = tokens[:-1]
     if not tokens:
         return ""
@@ -44,6 +47,34 @@ def detokenize_tokens(
     if accepts_parameter(tokenizer.detokenize, "skip_special_tokens"):
         return tokenizer.detokenize(tokens, skip_special_tokens=skip_special_tokens)
     return tokenizer.detokenize(tokens)
+
+
+def get_language_model(model: torch.nn.Module) -> torch.nn.Module:
+    """Return the language model: the one a multimodal wrapper holds, or the model itself.
+
+    Multimodal wrappers (e.g. LLaVAModel) keep the language model under ``language_model``.
+    Inference code that reads language-model state (vocab size, MTP block, embedding) resolves
+    it here rather than checking for a specific wrapper class.
+    """
+    language_model = getattr(model, "language_model", None)
+    return model if language_model is None else language_model
+
+
+def lm_head_can_emit(output_layer: torch.nn.Module, dtype: torch.dtype) -> bool:
+    """Whether the LM head `output_layer` can emit logits in `dtype`."""
+    if dtype == output_layer.config.params_dtype:
+        return True
+    # Deferred to avoid import loops.
+    from megatron.core.extensions.transformer_engine import te_general_gemm
+    from megatron.core.tensor_parallel.layers import ColumnParallelLinear
+    from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+        is_batch_invariant_mode_enabled,
+    )
+
+    # Batch-invariant mode guarantees logits bitwise-identical to the training forward.
+    if is_batch_invariant_mode_enabled():
+        return False
+    return te_general_gemm is not None and isinstance(output_layer, ColumnParallelLinear)
 
 
 def model_eos_token_ids(tokenizer: Any) -> frozenset:
@@ -115,6 +146,61 @@ class InferenceMode:
             yield
         finally:
             cls.unset_active()
+
+
+class DeferredFullGC:
+    """Process-wide switch that stops CPython's automatic full garbage collections.
+
+    `defer_full` keeps CPython's automatic collection of young objects and stops its full
+    collections for as long as the engine serves. A full collection walks every live
+    container object of the process - that is to say, every request in flight, every record,
+    etcetera. This is on the host's critical path and takes a very long time.
+    Nothing is lost by skipping full garbage collection: young-object garbage collection
+    has been observed to be sufficient to avoid memory leaks.
+
+    An engine with `gc_mode="defer_full"` sets it at start and on `resume()`, and unsets it on
+    `suspend()` and `shutdown()`. The collector's thresholds are process-wide, so is this state.
+    """
+
+    # CPython's generation-2 threshold while full collections are deferred.
+    # This is meant to represent a very high-water mark.
+    DEFERRED_THRESHOLD: int = 2**31 - 1
+    # The generation-2 threshold that `set_active` replaced; None while inactive.
+    _replaced_threshold: Optional[int] = None
+
+    @classmethod
+    def is_active(cls) -> bool:
+        """Return True while automatic full collections are deferred."""
+        return cls._replaced_threshold is not None
+
+    @classmethod
+    def set_active(cls) -> None:
+        """Stop CPython's automatic full collections. Idempotent."""
+        if cls.is_active():
+            return
+        threshold0, threshold1, cls._replaced_threshold = gc.get_threshold()
+        gc.set_threshold(threshold0, threshold1, cls.DEFERRED_THRESHOLD)
+
+    @classmethod
+    def collect_if_due(cls) -> None:
+        """Run the deferred full collection, if one is due, while the engine is idle."""
+        if cls.is_active() and gc.get_count()[2] > cls._replaced_threshold:
+            gc.collect()
+
+    @classmethod
+    def unset_active(cls) -> int:
+        """Restore CPython's automatic full collections and run the deferred one. Idempotent.
+
+        Returns:
+            int: The number of unreachable objects the collection found; 0 when inactive.
+        """
+        if not cls.is_active():
+            return 0
+        threshold0, threshold1, _ = gc.get_threshold()
+        gc.set_threshold(threshold0, threshold1, cls._replaced_threshold)
+        cls._replaced_threshold = None
+        # Reference cycles that outlived the young generations have waited for this collection.
+        return gc.collect()
 
 
 def device_memory_summary() -> str:
@@ -311,7 +397,8 @@ def check_flashinfer_jit_cache_installed(log_version: bool = False):
         )
     elif cuda_major == "13":
         install_cmd = (
-            "Install it with:\n\npip install flashinfer-jit-cache "
+            "Install the 'inference' extra (e.g. `uv sync --extra inference`), or install "
+            "it with:\n\npip install flashinfer-jit-cache "
             "--index-url https://flashinfer.ai/whl/cu130\n"
         )
     else:

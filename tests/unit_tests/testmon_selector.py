@@ -1,10 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Generate a rank-zero Testmon baseline or select tests from a private copy."""
+"""Record Testmon baselines, select tests, and prepare CPU selection plans."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sys
@@ -47,6 +48,19 @@ def _copy_database(cache_dir: Path, phase: str, rank: int) -> Path:
     return destination
 
 
+def _without_testmon_options(pytest_args: list[str]) -> list[str]:
+    """Drop --testmon-env (a profile's Testmon environment) for a rank that runs without it."""
+    kept, skip = [], False
+    for arg in pytest_args:
+        if skip:
+            skip = False
+        elif arg == "--testmon-env":
+            skip = True
+        elif not arg.startswith("--testmon-env="):
+            kept.append(arg)
+    return kept
+
+
 def _testmon_dependency_override() -> str:
     from testmon_cache import is_tracked_package
 
@@ -77,9 +91,17 @@ def _run(args: argparse.Namespace) -> int:
 
     selection_plugin = None
     if args.mode == "baseline":
+        # pytest-cov combines its own files at exit; separate ranks so they never race.
+        os.environ["COVERAGE_FILE"] = f".coverage.unit_tests.rank{rank}"
+        if args.append and any(arg == "--cov" or arg.startswith("--cov=") for arg in pytest_args):
+            # pytest-cov erases that file when a session starts; keep the earlier launches' lines.
+            pytest_args.append("--cov-append")
         if rank == 0:
             database = _database(args.cache_dir, args.phase)
-            _clear_database_files(database)
+            if args.append:
+                validate_phase(args.cache_dir, args.phase)
+            else:
+                _clear_database_files(database)
             (database.parent / "metadata.json").unlink(missing_ok=True)
             os.environ["TESTMON_DATAFILE"] = str(database)
             pytest_args.extend(
@@ -87,6 +109,8 @@ def _run(args: argparse.Namespace) -> int:
             )
         else:
             os.environ.pop("TESTMON_DATAFILE", None)
+            # Other ranks run without Testmon, so they must not receive its options.
+            pytest_args = _without_testmon_options(pytest_args)
             pytest_args.extend(("-p", "no:testmon", "-p", "no:pytest-testmon"))
     else:
         validate_phase(args.cache_dir, args.phase)
@@ -120,17 +144,83 @@ def _run(args: argparse.Namespace) -> int:
     return 0 if result == 5 else result
 
 
+def _run_plan(argv: list[str]) -> int:
+    """Write a CPU selection or full-run decision and prepare it for execution."""
+    from testmon_plan import prepare, select
+
+    parser = argparse.ArgumentParser(description="Select tests on CPU or prepare a saved plan.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    select_parser = commands.add_parser("select")
+    select_parser.add_argument("--matched-key", required=True)
+    select_parser.add_argument("--pr-files-dir", type=Path, required=True)
+    select_parser.add_argument("--output", type=Path, required=True)
+    prepare_parser = commands.add_parser("prepare")
+    prepare_parser.add_argument("--plan", type=Path, required=True)
+    for child in (select_parser, prepare_parser):
+        child.add_argument("--cache-dir", type=Path, required=True)
+        child.add_argument("--bucket", required=True)
+        child.add_argument("--platform", required=True)
+        child.add_argument("--source-sha", required=True)
+    args = parser.parse_args(argv)
+    if args.command == "prepare":
+        try:
+            prepare(
+                json.loads(args.plan.read_text()),
+                args.cache_dir,
+                args.bucket,
+                args.platform,
+                args.source_sha,
+            )
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError) as error:
+            print(f"Unit Testmon plan unavailable: {error}", file=sys.stderr)
+            return 2
+        return 0
+    plan = select(
+        Path.cwd(),
+        args.cache_dir,
+        args.bucket,
+        args.platform,
+        args.source_sha,
+        args.matched_key,
+        args.pr_files_dir,
+    )
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(plan, sort_keys=True, indent=2) + "\n")
+    has_tests = plan["mode"] != "selected" or any(plan["phases"].values())
+    print(f"mode={plan['mode']}")
+    print(f"has_tests={str(has_tests).lower()}")
+    print(f"Unit Testmon CPU selection: {plan['reason']}", file=sys.stderr)
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="CPU commands: select --help, prepare --help. Distributed modes: --mode baseline|select.",
+    )
     parser.add_argument("--mode", choices=("baseline", "select"), required=True)
     parser.add_argument("--cache-dir", type=Path, required=True)
     parser.add_argument("--phase", choices=PHASES, required=True)
+    parser.add_argument(
+        "--append",
+        action="store_true",
+        help=(
+            "Record another baseline environment, keeping the completed phase database and each "
+            "rank's coverage."
+        ),
+    )
     parser.add_argument("pytest_args", nargs=argparse.REMAINDER)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("select", "prepare"):
+        return _run_plan(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.append and args.mode != "baseline":
+        parser.error("--append requires --mode baseline")
     try:
         return _run(args)
     except (OSError, RuntimeError, ValueError) as error:

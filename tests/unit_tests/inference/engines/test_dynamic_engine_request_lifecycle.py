@@ -15,6 +15,8 @@ from tests.unit_tests.inference.engines.request_lifecycle_test_utils import (
 )
 from tests.unit_tests.inference.engines.test_dynamic_engine_async_sched import _AsyncPairScenario
 
+pytestmark = pytest.mark.single_rank
+
 REQUEST_FIELD_POLICY = {
     "request_id": "checkpoint:preserve / merge:first",
     "uid": "checkpoint:regenerate-segment / merge:first",
@@ -26,6 +28,7 @@ REQUEST_FIELD_POLICY = {
     "prompt_length": "checkpoint:reset / merge:reset / wire:derive",
     "arrival_time": "checkpoint:reset / merge:reset",
     "status": "checkpoint:preserve / merge:last",
+    "finish_reason": "checkpoint:preserve / merge:last",
     "encoder_prompt": "checkpoint:drop / merge:drop",
     "generated_text": "checkpoint:reset / merge:reset / finalize:decode-concatenated-tokens",
     "segments": "checkpoint:drop / merge:drop-unsupported",
@@ -43,13 +46,14 @@ REQUEST_FIELD_POLICY = {
     "policy_epoch": "checkpoint:list-copy / merge:last-list-copy",
     "kv_cache_epoch": "checkpoint:reset-for-recompute / merge:last-list-copy",
     "latency": "checkpoint:record-owned / merge:record",
-    "routing_indices": "checkpoint:reset / merge:concatenate",
+    "routing_indices": "checkpoint:reset / merge:rows-beyond-earlier-segments",
     "finished_chunk_token_count": "checkpoint:reset / merge:reset",
     "stop_word_ids": "checkpoint:deep-copy / merge:drop-terminal-only",
     "cg_wait_iters": "checkpoint:reset-admission-local / merge:reset",
     "block_size_tokens": "checkpoint:preserve / merge:first",
     "enable_prefix_caching": "checkpoint:preserve / merge:first",
     "num_cached_tokens": "checkpoint:reset / merge:first-observation",
+    "cached_prompt_log_probs": "checkpoint:reset / merge:reset / wire:drop",
     "num_matched_prefix_blocks": "checkpoint:reset / merge:reset",
     "mtp_private_suffix_start": "checkpoint:reset / merge:reset",
     "block_hash_salt": "checkpoint:preserve / merge:first",
@@ -64,6 +68,7 @@ REQUEST_FIELD_POLICY = {
 }
 
 SAMPLING_FIELD_POLICY = {
+    "seed": "preserve",
     "temperature": "preserve",
     "top_k": "preserve",
     "top_p": "preserve",
@@ -77,6 +82,7 @@ SAMPLING_FIELD_POLICY = {
     "return_prompt_top_n_logprobs": "preserve-derived-policy",
     "add_BOS": "preserve",
     "stop_words": "deep-copy-preserve",
+    "stop_token_ids": "deep-copy-preserve",
     "detokenize_stop_sequence": "preserve",
     "detokenize_generations": "preserve",
     "return_prompt_tokens": "preserve",

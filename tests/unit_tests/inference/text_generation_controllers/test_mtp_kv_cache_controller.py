@@ -27,6 +27,9 @@ import torch
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
 from megatron.core.inference.contexts.mtp_context_mixin import MTPContextMixin
 from megatron.core.inference.contexts.mtp_metadata import MTPMetadata
+from megatron.core.inference.text_generation_controllers.mtp_controller_mixin import (
+    MTPControllerMixin,
+)
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
     TextGenerationController,
 )
@@ -86,6 +89,8 @@ def _make_context(
         mha_block_table=torch.zeros(
             (MAX_REQUESTS, MAX_KV_BLOCK_COUNT), dtype=torch.int32, device=DEVICE
         ),
+        # The step's GPU bookkeeping, which the EP dummy MTP forwards must leave intact.
+        _buf=torch.zeros(64, dtype=torch.uint8, device=DEVICE),
     )
 
     context = SimpleNamespace(
@@ -94,6 +99,12 @@ def _make_context(
         # end-of-phase cleanups (`end_forward`, releasing the hidden states) that these tests
         # assert on, and a no-op scope would drop them silently.
         active_attn_metadata=None,
+        graph_attn_metadata={
+            "mha_metadata": SimpleNamespace(state_data={}, _max_seqlen_q=0, _max_seqlen_k=0)
+        },
+        non_graph_attn_metadata={
+            "mha_metadata": SimpleNamespace(state_data={}, _max_seqlen_q=0, _max_seqlen_k=0)
+        },
         active_token_count=0,
         padded_active_token_count=0,
         _using_cuda_graph_this_step=False,
@@ -125,6 +136,9 @@ def _make_context(
         context.setup_prefill_calls.append(kwargs)
 
     context._mtp_setup_prefill_step = _setup_prefill_step
+    # Records draft-depth setups; their GPU writes are covered in
+    # tests/unit_tests/inference/contexts/test_dynamic_context_mtp_kv_cache.py.
+    context._mtp_setup_decode_step = mock.Mock()
     context.using_cuda_graph_this_step = lambda: False
 
     # A REAL MTPMetadata, so the chunk-boundary carry's id+position gating is exercised rather
@@ -203,6 +217,7 @@ def _make_controller(context, model, sp_enabled: bool = False, tp_size: int = 1)
         inference_context=context, tp_group=None, model=model
     )
     controller._unwrapped_model = model
+    controller._language_model = model
     controller._sp_enabled = sp_enabled
     controller._tp_size = tp_size
     controller._is_last_pp_stage = True
@@ -269,6 +284,39 @@ class TestMtpCommitPassDecode:
         token_ids = forward["next_token_ids"].view(-1).cpu().tolist()
         assert token_ids == [1001, 1002, 1004]
         assert context.finalize_prefill_calls == 1
+
+    def test_async_compaction_reads_each_request_from_its_own_forward_rows(self):
+        """After async compaction, rows come from the pending forward through the row map.
+
+        The pending forward ran requests A, B and C in rows 0-2, 3-5 and 6-8. A finished, and
+        compaction moved C into A's slot, so the batch is now (C, B) while the hidden states and
+        input tokens keep the forward's order. C must commit rows 6 and 7, not A's rows 0 and 1.
+        """
+        context = _make_context(num_decode_requests=2)
+        model = _make_model()
+        controller = _make_controller(context, model)
+        controller._accepted_token_counts_per_request[:2] = torch.tensor(
+            [2, 1], device=DEVICE, dtype=torch.int64
+        )
+        token_row_indices = torch.tensor([6, 7, 8, 3, 4, 5], device=DEVICE)
+
+        issued = controller._mtp_commit_pass(
+            context,
+            model,
+            _hidden(9),
+            num_decode_requests=2,
+            active_request_count=2,
+            base_position=torch.tensor([30, 7], device=DEVICE),
+            token_row_indices=token_row_indices,
+        )
+
+        assert issued is True
+        call = context.setup_prefill_calls[-1]
+        assert call["append_counts"].cpu().tolist() == [2, 1]
+        assert call["request_start_positions"].cpu().tolist() == [27, 5]
+        forward = model.mtp_layer_calls[-1]
+        assert _row_ids(forward["hidden_states"]) == [6, 7, 3]
+        assert forward["next_token_ids"].view(-1).cpu().tolist() == [1007, 1008, 1004]
 
     def test_request_with_no_accepted_drafts_contributes_nothing(self):
         """A rejected-everything request still occupies a row, with count 0."""
@@ -439,10 +487,11 @@ class TestMtpCommitPassPrefill:
     def test_a_carry_at_the_wrong_position_raises(self):
         """A carry only applies at the position it recorded, and a mismatch is a bug.
 
-        `_compute_prefix_match` gives up a carry-holding continuation chunk's entire prefix
-        match so its seam lands exactly at the carried position. Reaching the commit pass with a
-        mismatch means that back-off stopped holding, and skipping the seam would leave a
-        committed position unwritten -- a silent acceptance regression.
+        `_compute_prefix_match` takes no prefix skip for a carry-holding continuation chunk (it
+        may still inherit matched blocks contiguous with its inherited run; a match after a gap
+        is declined), so its seam lands exactly at the carried position. Reaching the commit
+        pass with a mismatch means that back-off stopped holding, and skipping the seam would
+        leave a committed position unwritten -- a silent acceptance regression.
         """
         context = _make_context(
             prefill_query_lengths=(3,), prefill_kv_offsets=(8,), request_ids=[42]
@@ -690,16 +739,25 @@ class TestMtpCommitPassSequenceParallel:
 class TestMtpDummyPrefillForward:
     """The EP-balance dummy that idle ranks run in place of a real commit pass."""
 
-    def test_runs_cache_free(self):
-        """`inference_context=None` keeps the dummy from appending to the idle rank's KV."""
-        context = _make_context()
+    def test_runs_through_the_context_on_the_dummy_block(self):
+        """The dummy attends through the inference context, staged only on the dummy block."""
+        context = _make_context(num_decode_requests=2)
         model = _make_model()
         controller = _make_controller(context, model)
 
         controller._mtp_dummy_prefill_forward(context, model)
 
         call = model.mtp_layer_calls[-1]
-        assert call["inference_context"] is None
+        assert call["inference_context"] is context
+        metadata = context.mtp_metadata
+        # Staged on the dummy block, never on the context's live requests' block tables.
+        assert metadata.block_table[:1].eq(metadata.dummy_block_idx).all()
+        assert metadata.offsets[:1].cpu().tolist() == [0]
+        assert metadata.graphed is False
+        context._mtp_setup_decode_step.assert_called_once()
+        # It leaves MTP-forward mode, like the real commit forward.
+        assert context.finalize_prefill_calls == 1
+        assert metadata.forward_active is False
         assert call["hidden_states"].shape == (1, 1, HIDDEN_SIZE)
         assert call["next_token_ids"].shape == (1, 1)
         assert torch.count_nonzero(call["next_token_ids"]) == 0
@@ -1060,11 +1118,46 @@ class TestMtpCudaGraphs:
             assert call["cache_key"] is None
             assert call["eager"] is True
 
-    def test_dummy_rank_replays_cache_free_keys(self):
-        """An idle rank has no live block table, even when its peers use draft KV."""
+    def test_dummy_rank_replays_kv_aware_keys_on_the_dummy_block(self):
+        """An idle rank replays its peers' KV-aware graphs, staged on the dummy block."""
         context = _make_context(num_decode_requests=2)
         controller, model, context = _make_draft_loop_controller(
             context, num_mtp_depths=2, active_request_count=2, graphed=True
+        )
+        controller.model_config.expert_model_parallel_size = 2
+        # The step's own forward runs after this and reads the bookkeeping the dummy overwrites.
+        context.gpu_view._buf.fill_(7)
+        step_mha = context.non_graph_attn_metadata["mha_metadata"]
+        step_mha._max_seqlen_q = 64
+
+        def clobber():
+            context.gpu_view._buf.fill_(0)
+            step_mha._max_seqlen_q = 1
+
+        context._mtp_setup_decode_step.side_effect = clobber
+
+        controller._run_dummy_serial_mtp_forward()
+
+        assert context.gpu_view._buf.eq(7).all()
+        assert step_mha._max_seqlen_q == 64
+        assert len(model.mtp_step_calls) == 2
+        for call in model.mtp_step_calls:
+            assert call["cache_key"] == ("mtp_kv", 2, None)
+            assert call["eager"] is False
+            assert call["mtp_inference_context"] is context
+        metadata = context.mtp_metadata
+        assert metadata.block_table[:2].eq(metadata.dummy_block_idx).all()
+        assert metadata.graphed is True
+        assert context._mtp_setup_decode_step.call_count == 2
+        assert metadata.advance_decode_step.call_count == 2
+        controller._mtp_dummy_prefill_forward.assert_called_once()
+        context._mtp_begin_decode.assert_not_called()
+
+    def test_dummy_rank_replays_cache_free_keys_when_the_kv_cache_is_off(self):
+        """Without the MTP KV cache neither rank passes the context."""
+        context = _make_context(num_decode_requests=2)
+        controller, model, context = _make_draft_loop_controller(
+            context, num_mtp_depths=2, active_request_count=2, graphed=True, mtp_kv_cache_on=False
         )
         controller.model_config.expert_model_parallel_size = 2
 
@@ -1073,8 +1166,9 @@ class TestMtpCudaGraphs:
         assert len(model.mtp_step_calls) == 2
         for call in model.mtp_step_calls:
             assert call["cache_key"] == ("mtp", 2, None)
-            assert call["eager"] is False
             assert "mtp_inference_context" not in call
+        controller._mtp_dummy_prefill_forward.assert_not_called()
+        context._mtp_setup_decode_step.assert_not_called()
 
     def test_block_scope_slices_the_persistent_hidden_buffer(self):
         """Block-scope graphs write a max_tokens-sized buffer; only this step's prefix is valid."""
@@ -1205,17 +1299,28 @@ def _build_step(
     # The real context's `_mtp_setup_decode_step` routes to graph or non-graph metadata and
     # RESTORES the live graph flag (which the eager commit pass clobbered to False). Emulate
     # that here so the depth loop's `eager=`/`cache_key=` decisions are exercised faithfully.
-    state = {"graphed": False, "positions": []}
+    state = {"graphed": False, "positions": [], "scratch": False, "scratch_setups": 0}
 
     def begin_decode(active_count, padded_count, start_positions, graphed=False):
+        state["scratch"] = False
         state["graphed"] = graphed
         state["begin"] = (active_count, padded_count, start_positions.clone())
         state["offsets"] = start_positions.clone()
         context._using_cuda_graph_this_step = graphed
 
+    def begin_decode_for_capture(padded_count, graphed=True):
+        # The EP placeholder's staging: every row on the dummy block at position 0.
+        state["scratch"] = True
+        state["graphed"] = graphed
+        state["offsets"] = torch.zeros(padded_count, dtype=torch.int64, device=DEVICE)
+        context._using_cuda_graph_this_step = graphed
+
     def setup_decode_step():
         context._using_cuda_graph_this_step = state["graphed"]
-        state["positions"].append(state["offsets"].cpu().tolist())
+        if state["scratch"]:
+            state["scratch_setups"] += 1
+        else:
+            state["positions"].append(state["offsets"].cpu().tolist())
 
     def advance_decode_step():
         state["offsets"] = state["offsets"] + 1
@@ -1227,6 +1332,7 @@ def _build_step(
     context.using_cuda_graph_this_step = lambda: context._using_cuda_graph_this_step
     context._mtp_begin_decode = mock.Mock(side_effect=begin_decode)
     context._mtp_setup_decode_step = mock.Mock(side_effect=setup_decode_step)
+    context.mtp_metadata.begin_decode_for_capture = mock.Mock(side_effect=begin_decode_for_capture)
     context.mtp_metadata.advance_decode_step = mock.Mock(side_effect=advance_decode_step)
     context.mtp_metadata.end_forward = mock.Mock()
     # The commit pass drives real prefill metadata; keep recording it.
@@ -1271,8 +1377,8 @@ class TestSerialMtpCacheReadBounds:
                 return prefix.mean()
 
             def commit_forward(**kwargs):
-                if kwargs["inference_context"] is None:
-                    return  # Empty commit pass: the EP placeholder must not touch the cache.
+                if state["scratch"]:
+                    return  # Empty commit pass: the EP placeholder writes only the dummy block.
                 metadata = context.setup_prefill_calls[-1]
                 start = int(metadata["request_start_positions"][0])
                 count = int(metadata["append_counts"][0])
@@ -1394,7 +1500,8 @@ class TestExpertParallelForwardParity:
         # The commit pass issued nothing, so the EP-balance dummy slot ran in its place.
         assert len(model.all_forwards) == 3
         assert model.all_forwards[0][0] == "mtp_layer"
-        assert model.all_forwards[0][1]["inference_context"] is None
+        assert model.all_forwards[0][1]["inference_context"] is context
+        context.mtp_metadata.begin_decode_for_capture.assert_called_once_with(1, graphed=False)
         dummy = self._dummy_rank_forwards(2, graphed=False, kv_cache_on=True)
         assert len(dummy) == len(model.all_forwards)
 
@@ -1574,11 +1681,16 @@ class TestMtpKvCacheCombinations:
             assert all(kw["eager"] is True for kw in steps)
 
         # 3. Draft writes: one setup+advance per forward, positions strictly +1 per depth.
-        assert context._mtp_setup_decode_step.call_count == num_mtp_depths
+        # An empty commit pass runs the EP placeholder, which stages one scratch depth instead.
+        placeholder_ran = not context.setup_prefill_calls
+        assert state["scratch_setups"] == int(placeholder_ran)
+        assert context._mtp_setup_decode_step.call_count == num_mtp_depths + int(placeholder_ran)
         assert context.mtp_metadata.advance_decode_step.call_count == num_mtp_depths
         # One `end_forward` closes each MTP forward phase: the draft loop always, plus the
-        # commit pass whenever it had rows to write (one `_mtp_setup_prefill_step` per forward).
-        assert context.mtp_metadata.end_forward.call_count == 1 + len(context.setup_prefill_calls)
+        # commit-pass slot (one `_mtp_setup_prefill_step` per forward, or the placeholder).
+        assert context.mtp_metadata.end_forward.call_count == 1 + len(
+            context.setup_prefill_calls
+        ) + int(placeholder_ran)
         positions = state["positions"]
         assert positions[0] == (base_position - 1).cpu().tolist()
         for earlier, later in zip(positions, positions[1:]):
@@ -1614,3 +1726,114 @@ class TestMtpKvCacheCombinations:
             f"{scenario_name}: real rank issued {len(model.all_forwards)} MTP forwards, "
             f"idle rank issued {len(dummy)}"
         )
+
+
+class TestMoeDispatchSpansRanks:
+    """Idle-rank dummy forwards are gated on the dispatch (tp_ep) group, not on EP alone."""
+
+    @staticmethod
+    def _controller(ep_size, etp_size, group=None):
+        context = SimpleNamespace(expert_tensor_and_model_parallel_group=group)
+        return SimpleNamespace(
+            inference_wrapped_model=SimpleNamespace(inference_context=context),
+            model_config=SimpleNamespace(
+                expert_model_parallel_size=ep_size, expert_tensor_parallel_size=etp_size
+            ),
+        )
+
+    @pytest.mark.parametrize(
+        "ep_size, etp_size, expected",
+        [(1, 1, False), (2, 1, True), (1, 4, True), (2, 2, True)],
+        ids=["no-moe-parallelism", "ep-only", "etp-only", "ep-and-etp"],
+    )
+    def test_falls_back_to_config_without_a_group(self, ep_size, etp_size, expected):
+        controller = self._controller(ep_size, etp_size)
+        assert MTPControllerMixin._moe_dispatch_spans_ranks(controller) is expected
+
+    @pytest.mark.parametrize("group_size, expected", [(1, False), (4, True)])
+    def test_uses_the_tp_ep_group_size_when_available(self, group_size, expected):
+        # The group decides even when the config alone would say otherwise.
+        controller = self._controller(ep_size=1, etp_size=1, group=object())
+        with mock.patch(
+            "megatron.core.inference.text_generation_controllers.mtp_controller_mixin.get_pg_size",
+            return_value=group_size,
+        ):
+            assert MTPControllerMixin._moe_dispatch_spans_ranks(controller) is expected
+
+    @pytest.mark.parametrize("kv_cache_on", [False, True])
+    def test_idle_rank_runs_dummy_forwards_under_expert_tp_only(self, kv_cache_on):
+        """EP == 1, ETP > 1: the idle rank must still issue its dummy MTP forwards."""
+        context = _make_context(num_decode_requests=0)
+        context.enable_mtp_kv_cache = kv_cache_on
+        model = _make_model()
+
+        def compute_mtp_single_step(**kwargs):
+            model.all_forwards.append(("mtp_step", kwargs))
+            hidden = kwargs["hidden_states"]
+            n = hidden.shape[0] if hidden is not None else 1
+            return hidden, torch.zeros((n, 1, VOCAB_SIZE), device=DEVICE)
+
+        model.compute_mtp_single_step = compute_mtp_single_step
+        controller = _make_controller(context, model)
+        controller.num_mtp_depths = 2
+        controller.model_config.expert_model_parallel_size = 1
+        controller.model_config.expert_tensor_parallel_size = 4
+        controller._mtp_resolved_padded_count = None
+        context.expert_tensor_and_model_parallel_group = None
+
+        patches = _identity_sp_patches()
+        with patches[0], patches[1]:
+            controller._run_dummy_serial_mtp_forward()
+
+        assert len(model.all_forwards) == 2 + (1 if kv_cache_on else 0)
+
+    @pytest.mark.parametrize("sp_enabled, tp_size", [(False, 1), (True, 2)])
+    def test_eager_pp_stages_agree_on_the_logits_broadcast_shape(self, sp_enabled, tp_size):
+        """EP == 1, ETP > 1, PP > 1, eager: every stage joins the PP broadcast at one shape.
+
+        Non-final stages hold no MTP layer, so they never build the dummy tensors, but they
+        still receive the last stage's per-depth logits broadcast.
+        """
+        num_mtp_depths = 2
+        shapes = {}
+        for is_last_stage in (True, False):
+            context = _make_context(num_decode_requests=0)
+            context.enable_mtp_kv_cache = False
+            model = _make_model()
+
+            def compute_mtp_single_step(**kwargs):
+                hidden = kwargs["hidden_states"]
+                return hidden, torch.zeros((hidden.shape[0], 1, VOCAB_SIZE), device=DEVICE)
+
+            model.compute_mtp_single_step = compute_mtp_single_step
+            controller = _make_controller(context, model, sp_enabled=sp_enabled, tp_size=tp_size)
+            controller.num_mtp_depths = num_mtp_depths
+            controller.model_config.expert_model_parallel_size = 1
+            controller.model_config.expert_tensor_parallel_size = 4
+            context.expert_tensor_and_model_parallel_group = None
+            controller._mtp_resolved_padded_count = None
+            controller._is_last_pp_stage = is_last_stage
+            controller.model_is_pipeline_parallel = True
+            controller.pp_group = None
+            controller._logits_dtype = torch.float32
+
+            broadcast = mock.Mock(side_effect=lambda size, **kwargs: kwargs["tensor"])
+            patches = _identity_sp_patches()
+            with (
+                patches[0],
+                patches[1],
+                mock.patch(
+                    "megatron.core.inference.text_generation_controllers.mtp_controller_mixin."
+                    "broadcast_from_last_pipeline_stage",
+                    broadcast,
+                ),
+            ):
+                controller._run_dummy_serial_mtp_forward()
+
+            assert broadcast.call_count == num_mtp_depths
+            shapes[is_last_stage] = [call.args[0] for call in broadcast.call_args_list]
+            if not is_last_stage:
+                assert all(call.kwargs["tensor"] is None for call in broadcast.call_args_list)
+
+        expected = [[tp_size if sp_enabled else 1, VOCAB_SIZE]] * num_mtp_depths
+        assert shapes[True] == shapes[False] == expected

@@ -7,6 +7,10 @@ from typing import Optional, Tuple
 import torch
 from torch import Tensor
 
+from megatron.core.inference.text_generation_controllers.mtp_utils_triton import (
+    HAVE_TRITON,
+    mtp_draft_step_metadata,
+)
 from megatron.core.inference.utils import tensor_swap
 
 from .gpu_view import ContextGPUView
@@ -222,9 +226,9 @@ class MTPMetadata:
 
         All three conditions below hold by construction. The caller derives `req_id` by matching
         `chunk_boundary_req_id` in its own request list, which settles the first two. The third
-        rests on `_compute_prefix_match` giving up a carry-holding continuation chunk's ENTIRE
-        prefix match, so the chunk starts at `finished` and its seam lands exactly where the
-        carry was recorded.
+        rests on `_compute_prefix_match` taking no prefix skip for a carry-holding continuation
+        chunk, so the chunk starts at `finished` and its seam lands exactly where the carry was
+        recorded.
 
         They RAISE rather than declining: skipping the seam would leave a committed position
         unwritten, a silent draft-acceptance regression that masks whichever invariant broke.
@@ -281,17 +285,22 @@ class MTPMetadata:
         self.block_table[:n].copy_(block_table_src[:n], non_blocking=True)
         self._enter_decode(n, padded_count, graphed)
 
-    def begin_decode_for_capture(self, padded_count: int) -> None:
-        """Stage synthetic (scratch-only) draft state for CUDA-graph capture at warmup.
+    def begin_decode_for_capture(self, padded_count: int, graphed: bool = True) -> None:
+        """Stage synthetic (scratch-only) draft state for a forward whose output is discarded.
 
-        Every row is pointed at the dummy block at position 0, so the captured append/attend
-        touch only scratch KV. Replay overwrites all of it, so only the shapes and the fixed
-        launch bounds matter here, and those match the runtime graphed step.
+        Every row is pointed at the dummy block at position 0, so the append/attend touch only
+        scratch KV. Used for CUDA-graph capture at warmup, where replay overwrites all of it so
+        only the shapes and the fixed launch bounds matter, and for the EP dummy MTP forwards,
+        which only need to issue the MoE all-to-alls.
+
+        Args:
+            padded_count (int): Request/token slots the forwards launch over.
+            graphed (bool): Whether the forwards replay captured CUDA graphs.
         """
         assert self.enabled
         self.offsets[:padded_count].zero_()
         self.block_table[:padded_count].fill_(self.dummy_block_idx)
-        self._enter_decode(padded_count, padded_count, graphed=True)
+        self._enter_decode(padded_count, padded_count, graphed=graphed)
 
     def _enter_decode(self, active_request_count: int, padded_count: int, graphed: bool) -> None:
         """Enter MTP-forward mode and refresh the active views."""
@@ -326,6 +335,50 @@ class MTPMetadata:
         kv_lengths = self.kv_lengths[:n]
         torch.add(self.active_offsets, 1, out=kv_lengths)
         return query_lengths, kv_lengths
+
+    def write_draft_step_metadata(self, gpu_view: ContextGPUView) -> Tensor:
+        """Write one draft depth's KV write maps and MHA read metadata.
+
+        Equivalent to `stage_decode_lengths` followed by `write_token_maps` and
+        `write_mha_metadata` over the active requests, but issued as a single Triton launch with
+        no host syncs, so the host can enqueue the next depth while the previous one runs.
+
+        Args:
+            gpu_view (ContextGPUView): Destination bookkeeping views.
+
+        Returns:
+            (Tensor): The staged per-request KV lengths, `active_request_count` long.
+        """
+        n = self.active_request_count
+        if not HAVE_TRITON:
+            query_lengths, kv_lengths = self.stage_decode_lengths()
+            self.write_token_maps(
+                gpu_view=gpu_view,
+                rows=self.row_ids[:n],
+                positions=self.active_offsets,
+                block_table=self.active_block_table,
+                padded_token_count=self.padded_count,
+            )
+            self.write_mha_metadata(
+                gpu_view=gpu_view,
+                query_lengths=query_lengths,
+                kv_lengths=kv_lengths,
+                block_table=self.active_block_table,
+                padded_request_count=self.padded_count,
+            )
+            return kv_lengths
+        mtp_draft_step_metadata(
+            gpu_view=gpu_view,
+            offsets=self.offsets,
+            block_table=self.block_table,
+            staged_query_lengths=self.query_lengths,
+            staged_kv_lengths=self.kv_lengths,
+            active_request_count=n,
+            padded_count=self.padded_count,
+            block_size_tokens=self.block_size_tokens,
+            dummy_block_idx=self.dummy_block_idx,
+        )
+        return self.kv_lengths[:n]
 
     def stage_prefill_lengths(self, append_counts: Tensor, pad_tokens: int) -> Tensor:
         """Stage the MHA lengths for a varlen commit pass, absorbing the padded query rows.

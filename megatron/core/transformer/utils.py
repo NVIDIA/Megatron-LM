@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional, Tuple, Union
 
 import torch
 
-from megatron.core import parallel_state
+from megatron.core import parallel_state, tensor_parallel  # pylint: disable=unused-import
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict, StateDict
 from megatron.core.jit import jit_fuser
 from megatron.core.transformer.enums import AttnBackend
@@ -601,3 +601,9 @@ def is_layer_window_attention(
         f"Invalid `window_attn_skip_freq`: {type(window_attn_skip_freq)}, "
         f"{window_attn_skip_freq}"
     )
+
+
+# Moved to megatron.core.activation_policy.recompute.checkpointing.
+from megatron.core.activation_policy.recompute.checkpointing import (  # pylint: disable=unused-import
+    precision_aware_checkpoint,
+)
