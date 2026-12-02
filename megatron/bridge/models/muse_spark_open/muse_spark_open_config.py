@@ -111,6 +111,11 @@ class MuseSparkModelConfig(BridgeHybridModelConfig):
             raise ValueError(
                 "Muse Spark Open requires dropless routing with probabilities applied after expert normalization."
             )
+        if config.moe_router_topk < 2:
+            raise ValueError(
+                "Muse Spark Open normalizes the selected routing weights, which Megatron Core's "
+                "sigmoid routing does only for moe_router_topk > 1; top-1 routing is not supported."
+            )
         if config.enable_mhc_connections or config.wide_residual is not None:
             raise ValueError("Muse Spark Open uses its own single-stream residual gates.")
         if config.num_layers % 2 or (self.hybrid_layer_pattern or "").replace("|", "") != "*E" * (

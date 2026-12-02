@@ -34,6 +34,7 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import validate_segment
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.transformer.module import convert_module_to_dtype_except_fp32_marked
 from megatron.core.transformer.moe.experts import TEGroupedMLP
+from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.utils import is_layer_window_attention
 
@@ -190,6 +191,48 @@ def test_contiguous_context_parallel_layouts_fail_before_allocation(hf_config, f
         setattr(config.transformer, name, value)
     with pytest.raises(ValueError, match="zigzag"):
         config.finalize()
+
+
+def test_top1_routing_fails_before_allocation(hf_config):
+    """HF normalizes the selected weight even for one expert; MCore's sigmoid top-1 does not."""
+    hf_config.text_config.num_experts_per_tok = 1
+    config = MuseSparkBridge().hf_config_to_model_config(hf_config)
+    assert config.transformer.moe_router_topk == 1
+    with pytest.raises(ValueError, match="top-1 routing"):
+        config.finalize()
+
+
+@pytest.mark.parametrize("topk", [2, 3])
+def test_supported_top_k_routing_weights_match_hf_router(hf_config, topk):
+    """The converted routing settings select, normalize and scale the weights as HF does."""
+    modeling = pytest.importorskip("transformers.models.muse_spark.modeling_muse_spark")
+    text = hf_config.text_config
+    text.num_experts_per_tok = topk
+    text.routed_scaling_factor = 2.5
+    config = MuseSparkBridge().hf_config_to_model_config(hf_config)
+    config.finalize()
+    transformer = config.transformer
+    torch.manual_seed(0)
+    router = modeling.MuseSparkTopkRouter(text)
+    with torch.no_grad():
+        router.weight.normal_()
+        router.e_score_correction_bias.normal_(std=0.1)
+    logits, hf_weights, hf_indices = router(torch.randn(64, text.hidden_size))
+
+    probs, routing_map = topk_routing_with_score_function(
+        logits,
+        transformer.moe_router_topk,
+        use_pre_softmax=transformer.moe_router_pre_softmax,
+        num_groups=transformer.moe_router_num_groups,
+        group_topk=transformer.moe_router_group_topk,
+        scaling_factor=transformer.moe_router_topk_scaling_factor,
+        score_function=transformer.moe_router_score_function,
+        expert_bias=router.e_score_correction_bias,
+    )
+    expected = torch.zeros_like(logits).scatter(1, hf_indices, hf_weights)
+    assert torch.equal(routing_map, expected != 0)
+    # The k selected weights are summed in a different order, so allow an FP32 rounding step.
+    torch.testing.assert_close(probs, expected, rtol=1e-6, atol=0)
 
 
 def test_bad_decoder_schedule_is_rejected(hf_config):
