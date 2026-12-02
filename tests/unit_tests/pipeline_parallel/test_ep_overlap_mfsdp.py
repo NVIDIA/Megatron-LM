@@ -123,6 +123,7 @@ def test_ep_overlap_mtp(distributed_setup, monkeypatch, delay_wgrad, mtp_num_lay
             hidden_dropout=0.0,
             attention_backend=AttnBackend.unfused,
         )
+
         def build_model(model_config):
             torch.manual_seed(123)
             model_parallel_cuda_manual_seed(123, force_reset_rng=True)
