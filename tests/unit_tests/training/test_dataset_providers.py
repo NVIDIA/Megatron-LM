@@ -81,6 +81,14 @@ def test_sft_preserves_pack_level_truncation():
     assert sample["labels"].tolist() == [2, 3, 4, 5, 6, 7, 8, 9, 10, 99, 0, 0]
     assert sample["packed_seqlen_stats"].tolist() == [11, 11**2]
 
+    # Overlong mock samples truncate the body and retain an explicit trailing EOD.
+    mock_dataset.dataset = [torch.arange(1, 21).numpy()]
+    mock_dataset.padding_divisor = 4
+    sample = mock_dataset[0]
+    assert sample["tokens"].tolist() == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99]
+    assert sample["labels"].tolist() == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99, 0]
+    assert sample["packed_seqlen_stats"].tolist() == [12, 12**2]
+
 
 MODEL_ARGV = (
     "--num-layers 2 --hidden-size 128 --num-attention-heads 8 --micro-batch-size 1 "

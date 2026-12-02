@@ -246,7 +246,7 @@ class SFTDataset(MegatronDataset):
             'loss_mask': loss_mask,
             'position_ids': position_ids,
             'cu_seqlens': padded_cu_seqlens,
-            'packed_seqlen_stats': torch.tensor([real_tokens, squared_lengths], dtype=torch.int64),
+            "packed_seqlen_stats": torch.tensor([real_tokens, squared_lengths], dtype=torch.int64),
             'max_seqlen': max_seqlen,
         }
 
@@ -433,6 +433,6 @@ class MockSFTDataset(SFTDataset):
             'loss_mask': loss_mask,
             'position_ids': position_ids,
             'cu_seqlens': cu_seqlens,
-            'packed_seqlen_stats': torch.tensor([real_length, real_length**2], dtype=torch.int64),
+            "packed_seqlen_stats": torch.tensor([real_length, real_length**2], dtype=torch.int64),
             'max_seqlen': max_seqlen,
         }
