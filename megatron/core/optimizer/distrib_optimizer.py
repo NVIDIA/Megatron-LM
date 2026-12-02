@@ -1338,8 +1338,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             step = torch.tensor(steps[0], dtype=torch.float)
 
             for s in state_dict_state.values():
-                # Native PyTorch state dict requires step (i.e., iteration).
-                s["step"] = step
+                # Native PyTorch state dict requires step (i.e., iteration). Each param
+                # needs its own tensor: torch.optim increments 'step' in place, so a
+                # shared tensor would advance once per param on every optimizer step.
+                s["step"] = step.clone()
         elif isinstance(self.optimizer, HybridDeviceOptimizer):
             # Handle Torch AdamW special case, which, unlike FusedAdam, Torch AdamW
             # has an extra optimizer state "step".
