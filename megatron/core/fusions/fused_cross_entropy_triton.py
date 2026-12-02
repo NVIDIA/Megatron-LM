@@ -8,6 +8,8 @@ FP32 and writes gradients directly in the input dtype. Vocabulary tiles keep
 the 262k-vocabulary case within practical register/shared-memory limits.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -162,7 +164,12 @@ class _TiledCrossEntropy(torch.autograd.Function):
             4096,
             num_warps=8,
         )
-        return grad.view(ctx.input_shape), None, None
+        result = grad.view(ctx.input_shape)
+        if ctx.inplace_backward and os.environ.get('MEGATRON_OWNED_LOGIT_GRAD_CAST') == '1':
+            from megatron.core.fusions.owned_gradient_cast import register_private_gradient
+
+            register_private_gradient(result)
+        return result, None, None
 
 
 def triton_cross_entropy(
