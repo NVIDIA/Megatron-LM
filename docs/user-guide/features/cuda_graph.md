@@ -1,18 +1,18 @@
-<!---
+{/*
    Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
    NVIDIA CORPORATION and its licensors retain all intellectual property
    and proprietary rights in and to this software, related documentation
    and any modifications thereto. Any use, reproduction, disclosure or
    distribution of this software or related documentation without an express
    license agreement from NVIDIA CORPORATION is strictly prohibited.
--->
+*/}
 
 # CUDA Graph
 
 CUDA Graphs reduce kernel-launch overhead by recording GPU operations once and replaying the recording on subsequent iterations. Megatron-LM provides three CUDA graph implementations controlled by `--cuda-graph-impl`.
 
 For implementation background and design details, see NVIDIA's
-[Transformer Engine and Megatron-LM CUDA Graph Support](https://docs.nvidia.com/dl-cuda-graph/torch-cuda-graph/te-megatron-cuda-graphs.html).
+[Transformer Engine and Megatron-LM CUDA Graph Support](https://docs.nvidia.com/dl-cuda-graph/latest/torch-cuda-graph/te-megatron-cuda-graphs.html).
 That article is a useful conceptual reference, but some examples there still use older flags such as
 `--enable-cuda-graph` or `--cuda-graph-scope full_iteration`; in this repository, prefer
 `--cuda-graph-impl local|transformer_engine|full_iteration` as documented below.
@@ -106,6 +106,21 @@ wired into custom training loops. The trade-off is that it requires more manual 
 Megatron-LM's stock training loop already wires these calls in `megatron/training/training.py`,
 but custom training scripts must do the same work themselves.
 
+For scheduler-produced THD batches, use `--use-varlen-dataset`,
+`--sequence-packing-scheduler dp_balanced`, `--cuda-graph-modules attn`,
+`--pad-packed-seq-alignment max`, and an explicit `--cuda-graph-thd-max-packed-sequences`. The metadata capacity includes one
+reserved dummy document for token padding. `--max-seqlen-per-dp-cp-rank` sets the
+fixed local token capacity; the source global batch size and micro-batch size 1
+must stay fixed. PP/VPP automatically keeps graph inputs alive until their
+corresponding backward even when packing reduces the number of microbatches.
+Source-batch ramp-up is unsupported: `--step-batch-size-schedule`
+is rejected for this path, and the deprecated `--rampup-batch-size` is ignored by
+the microbatch calculator. Increasing the source batch would require recapturing
+the graphs with a new capacity. Dynamic CP, EP communication overlap, delayed
+wgrad, and paged stash are outside this path. mHC wrappers and attention graph
+splitting require their separate graph integrations; these packing options do
+not enable mHC capture by themselves.
+
 ### Usage
 
 ```bash
@@ -116,6 +131,58 @@ but custom training scripts must do the same work themselves.
 The same training `--cuda-graph-modules` options apply as for `local`, and the default is likewise
 whole-layer training capture when the flag is omitted.
 
+### Hybrid models: one graph per mixer and feed-forward pair
+
+`HybridModel` runs each block as two layers: a mixer (attention, GDN, and similar) without a
+feed-forward branch, followed by an MoE or MLP layer without an attention branch. With per-layer
+graphs, every block therefore launches two forward and two backward graphs.
+`--cuda-graph-pair-hybrid-layers` captures each mixer together with the MoE or MLP layer that
+follows it as one graph, which halves the graph launches per block:
+
+```bash
+--cuda-graph-impl transformer_engine \
+--cuda-graph-modules attn moe_router moe_preprocess \
+--cuda-graph-pair-hybrid-layers
+```
+
+- The pair's graph runs the same operations as the two per-layer graphs. The mixer launches it,
+  and the MoE or MLP layer then runs only its work outside the graph, such as the MoE token
+  dispatch, experts and combine. With `--fp32-residual-connection`, the pair rounds the mixer's
+  FP32 output to the BF16 graph input of the MoE or MLP layer, as the per-layer graphs do.
+- The pair is not part of the model, so parameter names and checkpoints do not change.
+- A layer keeps its own graph when it cannot be paired: Mamba layers, layers whose neighbor is not
+  graphed, pairs split by a pipeline stage boundary, hash-routed MoE layers, and pairs whose two
+  layers differ in their FP8/FP4 first/last-layer BF16 setting.
+- An MoE layer whose graph contains the MoE megakernel (`--moe-megakernel-backend`) keeps its own
+  graph, with a warning: the megakernel's weight views are refreshed eagerly right before that
+  graph replays.
+- A layer whose own config in a `hybrid_layer_config_list` sets a `cuda_graph_impl` other than
+  `transformer_engine` is not paired and runs as it does with per-layer graphs; its neighbor keeps
+  its own graph.
+- The layers of Hybrid MTP blocks, which per-layer graphs leave eager, are graphed too, paired the
+  same way. They stay eager, with a warning:
+  - with `--mtp-use-repeated-layer` and several MTP depths;
+  - with `--keep-mtp-in-bf16` in FP8 or FP4 training;
+  - when the MTP layer configs of a `hybrid_layer_config_list` select another FP8 or FP4 recipe
+    than the model (format, recipe, recipe options or amax reduction group), since one capture
+    uses the model's recipe for all layers;
+  - with `--fp32-residual-connection`, because the BF16 graph inputs would round the FP32
+    residual stream that the eager MTP layers keep.
+- The MoE layers of Hybrid MTP blocks also stay eager, with a warning, and the mixers before them
+  keep their own graphs, when an MoE layer's own config sets up a graph scope that pairing does
+  not capture:
+  - `--mlp-chunks-for-training` greater than 1 with `moe_router`;
+  - `moe` or whole-layer capture with `--moe-token-dispatcher-type allgather`;
+  - `moe` or whole-layer capture with neither drop-and-pad MoE (`--moe-expert-capacity-factor`
+    with `--moe-pad-expert-input-to-capacity`) nor `--moe-virtual-expert-load-balance`, which the
+    `moe` scope requires for decoder layers too.
+- Pairing is skipped, with a warning, with `--overlap-moe-expert-parallel-comm`,
+  `--delay-wgrad-compute`, `--fine-grained-activation-offloading`, `--sequence-packing-scheduler`,
+  `--enable-mhc-connections` or `--context-parallel-size` greater than 1.
+- Wide residual streams (`--wide-residual`) do not support Transformer Engine CUDA graphs:
+  configuration validation rejects that combination, with or without pairing.
+- The flag has no effect with other `--cuda-graph-impl` values.
+
 ---
 
 ## Full-Iteration Training CUDA Graph (`--cuda-graph-impl full_iteration`)
@@ -124,21 +191,32 @@ Captures the entire training iteration (excluding optimizer) as a single CUDA gr
 wrapper is also used for training-loop validation/eval in forward-only mode. This provides the
 largest training/validation latency reduction.
 
+With an eager optimizer, full-iteration training captures model-to-optimizer gradient conversion
+in the forward/backward graph's memory pool. The distributed optimizer and the layer-wise
+mixed-precision optimizer can reuse completed forward/backward scratch for FP32 gradients.
+Replay order must remain forward/backward, gradient conversion, then optimizer update.
+The converted values are valid until the next forward/backward replay; gradient addresses must
+remain stable. Resetting the training graph also invalidates the conversion graph.
+
+This conversion graph is disabled with `--optimizer-cuda-graph`, which captures the optimizer
+step itself. CPU-offloaded and Megatron-FSDP optimizer paths are unchanged, as is the distributed
+precision-aware optimizer path that already aliases model gradients.
+
 This implementation does not create inference CUDA graphs. For inference, use
 `--cuda-graph-impl local --inference-cuda-graph-scope layer|block`.
 
 ### Requirements
 
-- `--no-check-for-nan-in-loss-and-grad` is required: NaN checks involve CPU-GPU synchronization
-  which cannot run inside a CUDA graph.
+- Loss and gradient checks remain enabled. Values passed to the rerun state machine during
+  capture are snapshotted at their validation sites. Host-side checks run after each replay,
+  before the training loop decides whether to rerun or update the optimizer.
 - `--cuda-graph-modules` must be omitted (or left empty): per-module selection has no meaning
   when the entire iteration is captured as a single graph.
 
 ### Example
 
 ```bash
---cuda-graph-impl full_iteration \
---no-check-for-nan-in-loss-and-grad
+--cuda-graph-impl full_iteration
 ```
 
 ---
@@ -159,8 +237,7 @@ All three implementations work for dense models:
 # equivalent: --cuda-graph-impl transformer_engine --cuda-graph-modules attn mlp
 
 # Full-iteration
---cuda-graph-impl full_iteration \
---no-check-for-nan-in-loss-and-grad
+--cuda-graph-impl full_iteration
 ```
 
 ### MoE Model Training
@@ -181,7 +258,6 @@ graphs to be used on MoE models as well:
 
 ```bash
 --cuda-graph-impl full_iteration \
---no-check-for-nan-in-loss-and-grad \
 --moe-flex-dispatcher-backend hybridep \
 --use-transformer-engine-op-fuser \
 --moe-expert-rank-capacity-factor <float> \
@@ -200,7 +276,7 @@ graphs to be used on MoE models as well:
   `--cuda-graph-impl local`. Use `--inference-cuda-graph-scope layer|block` with
   `local`; all other implementations must set `--inference-cuda-graph-scope none`,
   meaning inference runs in eager mode.
-- Background reference: [Transformer Engine and Megatron-LM CUDA Graph Support](https://docs.nvidia.com/dl-cuda-graph/torch-cuda-graph/te-megatron-cuda-graphs.html),
+- Background reference: [Transformer Engine and Megatron-LM CUDA Graph Support](https://docs.nvidia.com/dl-cuda-graph/latest/torch-cuda-graph/te-megatron-cuda-graphs.html),
   which also covers PyTorch CUDA Graph best practices and lessons learned.
 
 ---
