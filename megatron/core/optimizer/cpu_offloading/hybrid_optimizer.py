@@ -494,7 +494,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 if hasattr(param, "decoupled_grad"):
                     if set_to_none:
                         param.decoupled_grad = None
-                    else:
+                    elif param.decoupled_grad is not None:
                         param.decoupled_grad.zero_()
 
     def dummy_step(self):
@@ -516,7 +516,10 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 learning_rates[index] = group["lr"]
                 group["lr"] = 0.0
             for param in group["params"]:
-                param.grad = torch.randn_like(param)
+                dummy_grad = torch.randn_like(param)
+                param.grad = dummy_grad
+                if hasattr(param, "decoupled_grad"):
+                    param.decoupled_grad = dummy_grad
         try:
             self.step()
         finally:

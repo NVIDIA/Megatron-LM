@@ -269,6 +269,56 @@ def test_hybrid_dummy_step_preserves_parameters(dtype: torch.dtype) -> None:
         assert parameter.grad is None
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("param_update_in_fp32", [True, False])
+def test_hybrid_dummy_step_with_decoupled_grad(
+    dtype: torch.dtype, param_update_in_fp32: bool
+) -> None:
+    parameters = [
+        nn.Parameter(torch.full((64,), value, device="cuda", dtype=dtype)) for value in (-0.5, 0.5)
+    ]
+    for parameter in parameters:
+        parameter.decoupled_grad = None
+    optimizer = HybridDeviceOptimizer(
+        parameters,
+        offload_fraction=0.5,
+        cpu_optimizer_cls=AdamW,
+        gpu_optimizer_cls=AdamW,
+        param_update_in_fp32=param_update_in_fp32,
+        lr=0.1,
+    )
+    before = [parameter.detach().clone() for parameter in parameters]
+
+    optimizer.dummy_step()
+
+    assert len(optimizer.state) == len(parameters)
+    for old, parameter in zip(before, parameters):
+        assert bytes_equal(old, parameter)
+        assert parameter.grad is None
+        assert parameter.decoupled_grad is None
+
+
+def test_hybrid_zero_grad_with_decoupled_grad() -> None:
+    parameter = nn.Parameter(torch.ones(64, device="cuda"))
+    parameter.decoupled_grad = None
+    optimizer = HybridDeviceOptimizer(
+        [parameter], offload_fraction=0.0, cpu_optimizer_cls=AdamW, gpu_optimizer_cls=AdamW
+    )
+
+    optimizer.zero_grad(set_to_none=False)
+    assert parameter.decoupled_grad is None
+
+    gradient = torch.ones_like(parameter)
+    parameter.decoupled_grad = gradient
+    optimizer.zero_grad(set_to_none=False)
+    assert parameter.decoupled_grad is gradient
+    assert torch.equal(gradient, torch.zeros_like(gradient))
+
+    optimizer.zero_grad(set_to_none=True)
+    optimizer.zero_grad(set_to_none=False)
+    assert parameter.decoupled_grad is None
+
+
 @pytest.mark.skipif(GPUAdam is Adam, reason='Requires TransformerEngine FusedAdam')
 def test_gpu_only_hybrid_state_dict_saves_step_for_empty_group() -> None:
     """A group that is empty on the saving rank must still carry the current step.
