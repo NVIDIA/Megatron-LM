@@ -1286,8 +1286,12 @@ def apply_router_token_dropping(
             _, capacity_indices = torch.topk(routing_probs, k=expert_capacity, dim=0, sorted=False)
             capacity_mask = torch.zeros_like(routing_probs).scatter(0, capacity_indices, 1).bool()
         elif drop_policy == "position":
+            # Earlier routes must outrank later routes, and all routes must outrank padding.
+            position_scores = torch.arange(
+                num_tokens, 0, -1, dtype=torch.int32, device=routing_map.device
+            )
             _, capacity_indices = torch.topk(
-                routing_map.int(), k=expert_capacity, dim=0, sorted=False
+                routing_map * position_scores.unsqueeze(1), k=expert_capacity, dim=0, sorted=False
             )
             capacity_mask = torch.zeros_like(routing_probs).scatter(0, capacity_indices, 1).bool()
         else:
