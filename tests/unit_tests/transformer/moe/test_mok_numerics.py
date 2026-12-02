@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Real MoK entrypoints with MCore DDP and an independent EP1 PyTorch oracle."""
+"""Real MoK entrypoints with MCore DDP: an independent EP1 PyTorch oracle for BF16, and
+chunk-wise CUDA graph replay against eager for MXFP8."""
 
 from unittest.mock import patch
 

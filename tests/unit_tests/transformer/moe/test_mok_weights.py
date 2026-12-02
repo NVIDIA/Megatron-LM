@@ -87,6 +87,15 @@ def test_mxfp8_shared_expert_config_expresses_bf16_module(monkeypatch, recwarn):
             "cuda_graph_modules": [],
             "moe_layer_recompute": True,
         },
+        # MXFP8 MoK under chunk-wise block capture: the scale re-swizzle is recorded
+        # into the captured block, so no host-side refresh is needed between replays.
+        {
+            "fp8": "e4m3",
+            "fp8_recipe": "mxfp8",
+            "fp8_param": True,
+            "cuda_graph_impl": "chunk_wise",
+            "cuda_graph_modules": [],
+        },
     ],
 )
 @pytest.mark.parametrize("backend", ["mok", "cutemok"])
