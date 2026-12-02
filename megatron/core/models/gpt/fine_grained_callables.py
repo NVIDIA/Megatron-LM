@@ -5,7 +5,6 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from megatron.core.activation_policy.runtime import fire_boundary
 from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.fusions.fused_moe_residual_add import (
@@ -201,9 +200,6 @@ def build_transformer_layer_callables(layer: TransformerLayer):
             tokens_per_expert = token_dispatcher._comm_manager.get_number_of_tokens_per_expert()
             node.layer_state.tokens_per_expert = tokens_per_expert
 
-        # This schedule skips _mlp_bda: release a recomputed pre-MLP norm output here.
-        fire_boundary(layer, layer._mlp_bda, "exit", [expert_output])
-
         return expert_output
 
     def submodule_combine_forward(node: ScheduleNode, output: torch.Tensor):
@@ -287,6 +283,8 @@ def build_transformer_layer_callables(layer: TransformerLayer):
     pre_dispatch_func = submodule_pre_dispatch_forward
     dispatch_func = submodule_dispatch_forward if is_moe else raise_not_implemented
     mlp_func = submodule_moe_forward if is_moe else mlp_wrapper
+    if is_moe and hasattr(layer, "pre_mlp_layernorm_recompute"):
+        mlp_func = layer.pre_mlp_layernorm_recompute.wrap_release(mlp_func)
     combine_func = submodule_combine_forward if is_moe else raise_not_implemented
 
     layer.init_backward_dw_wrapper()

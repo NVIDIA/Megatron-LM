@@ -7,6 +7,7 @@ import warnings
 from abc import ABC
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
+from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Union
 
 if TYPE_CHECKING:
@@ -23,7 +24,6 @@ except ImportError:
 
 from megatron.core import parallel_state, tensor_parallel
 from megatron.core.activation_policy import CheckpointStrategy, CheckpointWithoutOutputStrategy
-from megatron.core.activation_policy.runtime import call_without_activation_strategies
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
@@ -512,18 +512,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         self.mhc_checkpoint_input_layernorm = not is_identity(self.input_layernorm)
         self.mhc_checkpoint_pre_mlp_layernorm = not is_identity(self.pre_mlp_layernorm)
 
-        if (self.config.fp8 or self.config.fp4) and self.config.recompute_selected("layernorm"):
-            # A recomputed norm's consumer saves the original norm output instead of its
-            # quantized copy.
-            if not is_identity(self.input_layernorm):
-                self.self_attention.set_for_recompute_input_layernorm()
-            if self._can_recompute_pre_mlp_layernorm():
-                if self.is_moe_layer:
-                    self.mlp.set_for_recompute_pre_mlp_layernorm()
-                else:
-                    from megatron.core.extensions.transformer_engine import set_save_original_input
-
-                    set_save_original_input(self.mlp.linear_fc1)
         # Transitional: read only by the FSDP unit collector until it reads the installed
         # strategies (the MLP is checkpointed by activation_strategies).
         self.recompute_mlp = self.config.recompute_selected("mlp") and not self.is_moe_layer
@@ -549,14 +537,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 self._legacy_forward_post_mlp = klass._forward_post_mlp
                 break
 
-    def _can_recompute_pre_mlp_layernorm(self):
-        if is_identity(self.pre_mlp_layernorm):
-            return False
-        config = self.config
-        if self.is_moe_layer and config.cuda_graph_impl == "transformer_engine":
-            return self.can_recompute_pre_mlp_layernorm_for_te_cudagraph(config, True)
-        return True
-
     def activation_strategies(self) -> None:
         """Selective recompute of the layer's norms (``"layernorm"``) and MLP (``"mlp"``).
 
@@ -567,15 +547,30 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             if not is_identity(self.input_layernorm):
                 self.input_layernorm_recompute = self.register_activation_strategy(
                     CheckpointWithoutOutputStrategy(
-                        region=self.input_layernorm, release_event=self._self_attn_bda
+                        region=self.input_layernorm, release_event=self._apply_self_attn_bda_step
                     )
                 )
-            if self._can_recompute_pre_mlp_layernorm():
+            if not is_identity(self.pre_mlp_layernorm) and (
+                self.config.cuda_graph_impl != "transformer_engine"
+                or self.can_recompute_pre_mlp_layernorm_for_te_cudagraph(
+                    self.config, self.is_moe_layer
+                )
+            ):
                 self.pre_mlp_layernorm_recompute = self.register_activation_strategy(
                     CheckpointWithoutOutputStrategy(
-                        region=self.pre_mlp_layernorm, release_event=self._mlp_bda
+                        region=self.pre_mlp_layernorm, release_event=self._apply_mlp_bda_step
                     )
                 )
+
+                if self.config.cuda_graph_impl == "transformer_engine":
+                    self._configure_te_router_recompute(self.pre_mlp_layernorm_recompute)
+
+            if self.config.fp8 or self.config.fp4:
+                from megatron.core.extensions.transformer_engine import (
+                    configure_layernorm_recompute_inputs,
+                )
+
+                configure_layernorm_recompute_inputs(self)
 
         if self.config.recompute_selected("mlp") and not self.is_moe_layer:
             self.register_activation_strategy(CheckpointStrategy(self.mlp))
@@ -1014,9 +1009,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
     ):
-        """Run input layernorm with fine-grained activation offloading, and with the replay
-        checkpoint when residual-stream or mHC replay runs it (selective ``"layernorm"``
-        recompute is the norm's activation strategy).
+        """Run input layernorm with optional residual replay and fine-grained activation offload.
 
         Returns:
             Tuple ``(input_layernorm_output, residual, attn_state)`` where
@@ -1057,11 +1050,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 ),
             )
             with self.attn_norm_manager as hidden_states:
-                # Transitional (residual-stream / mHC replay): this path checkpoints the norm
-                # itself, so its layernorm strategy is bypassed.
                 input_layernorm_output = self.input_layernorm_checkpoint.checkpoint(
-                    functools.partial(call_without_activation_strategies, self.input_layernorm),
-                    hidden_states,
+                    apply_module(self.input_layernorm), hidden_states
                 )
         else:
             with self.attn_norm_manager as hidden_states:
@@ -1098,35 +1088,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         attn_state=(),
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
     ):
-        """Bias-dropout-add of the self-attention output (``_self_attn_bda``, which subclasses
-        override) + post-step offload commit."""
-        residual_connection = self._get_residual_connection_for_self_attention(operation="write")
-        nvtx_range_push(suffix="self_attn_bda")
-        hidden_states = self._self_attn_bda(
-            attention_output_with_bias,
-            residual,
-            attn_state,
-            residual_stream_recompute_context=residual_stream_recompute_context,
-        )
-        nvtx_range_pop(suffix="self_attn_bda")
-
-        # Delay the offload of the attention norm until after the self_attn_bda has been computed
-        # because the residual is needed in the self_attn_bda.
-        forced_released_tensors = [residual] if residual_connection is None else []
-        hidden_states = self.attn_norm_manager.group_offload(
-            hidden_states, forced_released_tensors=forced_released_tensors
-        )
-        self.attn_norm_manager = None
-        return hidden_states
-
-    def _self_attn_bda(
-        self,
-        attention_output_with_bias,
-        residual,
-        attn_state=(),
-        residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
-    ):
-        """Add the self-attention branch output to the residual stream.
+        """bias-dropout-add for self-attention output + post-step offload commit.
 
         Subclasses may override this to consume custom intermediates threaded via
         ``attn_state``. Base uses that state for an optional residual connection and
@@ -1141,6 +1103,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         )
         # TODO: could we move `bias_dropout_add_exec_handler` itself
         # inside the module provided in the `bias_dropout_add_spec` module?
+        nvtx_range_push(suffix="self_attn_bda")
         if using_fused_tp_inference_kernel:
             # In inference optimized transformer layer, there is no bias and dropout
             # The remaining residual add is already handled inside the
@@ -1173,6 +1136,15 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 hidden_states = self.self_attn_bda(self.training, self.config.bias_dropout_fusion)(
                     attention_output_with_bias, residual, self.hidden_dropout
                 )
+        nvtx_range_pop(suffix="self_attn_bda")
+
+        # Delay the offload of the attention norm until after the self_attn_bda has been computed
+        # because the residual is needed in the self_attn_bda.
+        forced_released_tensors = [residual] if residual_connection is None else []
+        hidden_states = self.attn_norm_manager.group_offload(
+            hidden_states, forced_released_tensors=forced_released_tensors
+        )
+        self.attn_norm_manager = None
         return hidden_states
 
     def _run_cross_attention(self, hidden_states, context, context_mask, inference_context):
@@ -1266,11 +1238,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 ),
             )
             with self.mlp_norm_manager as hidden_states:
-                # Transitional (residual-stream / mHC replay): this path checkpoints the norm
-                # itself, so its layernorm strategy is bypassed.
                 pre_mlp_layernorm_output = self.pre_mlp_norm_checkpoint.checkpoint(
-                    functools.partial(call_without_activation_strategies, self.pre_mlp_layernorm),
-                    hidden_states,
+                    apply_module(self.pre_mlp_layernorm), hidden_states
                 )
         else:
             with self.mlp_norm_manager as hidden_states:
@@ -1509,8 +1478,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
     ):
         """Execute the MLP submodule with the appropriate variant.
 
-        Picks between the chunked and direct-call paths; each call of ``self.mlp`` is
-        checkpointed when ``"mlp"`` is selected for recompute. Shared by both
+        Picks between the chunked and direct-call paths. Shared by both
         :class:`TransformerLayer` and :class:`HyperConnectionTransformerLayer` so
         the MLP-call branching stays in one place.
 
@@ -1624,12 +1592,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             if self.is_moe_layer and input_ids is not None
             else (None,) * num_chunks
         )
-        replay = ChunkedRouterReplay(
-            getattr(router, "router_replay", None),
-            [chunk.shape[0] * batch_size for chunk in chunks],
-            pad * batch_size,
-            # MoELayer checkpoints each call under selective "moe" recompute.
-            chunks_recompute=getattr(self.mlp, "moe_layer_recompute", False) and self.mlp.training,
+        replay = ChunkedRouterReplay.for_mlp(
+            self.mlp, [chunk.shape[0] * batch_size for chunk in chunks], pad * batch_size
         )
 
         # Compute outputs for each chunk, preserving sequence-aligned MoE metadata.
@@ -1666,8 +1630,12 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
     ) -> Tensor:
         """
-        Bias-dropout-add of the MLP output (``_mlp_bda``, which subclasses override) +
-        post-step offload commit + viewless-tensor wrap.
+        Perform operations after the MLP computation: bias-dropout-add for
+        the MLP output + post-step offload commit + viewless-tensor wrap.
+
+        Subclasses may override this to consume custom intermediates threaded via
+        ``mlp_state``. Base uses that state for an optional residual connection and
+        otherwise performs the ordinary bias-dropout-add.
 
         Args:
             mlp_output_with_bias (Tensor): Output tensor of the MLP layer with bias.
@@ -1694,58 +1662,17 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             )
             return self._legacy_forward_post_mlp(self, mlp_output_with_bias, residual)
 
-        residual_connection = self._get_residual_connection_for_mlp(operation="write")
-        nvtx_range_push(suffix="mlp_bda")
-        hidden_states = self._mlp_bda(
-            mlp_output_with_bias,
-            residual,
-            mlp_state,
-            residual_stream_recompute_context=residual_stream_recompute_context,
-        )
-        nvtx_range_pop(suffix="mlp_bda")
-        # Delay the offload of the mlp norm until after the mlp_bda has been computed
-        # because the residual is needed in the mlp_bda.
-        if self.mlp_norm_manager is not None:
-            forced_released_tensors = [residual] if residual_connection is None else []
-            hidden_states = self.mlp_norm_manager.group_offload(
-                hidden_states, forced_released_tensors=forced_released_tensors
-            )
-            self.mlp_norm_manager = None
-
-        # Jit compiled function creates 'view' tensor. This tensor
-        # potentially gets saved in the MPU checkpoint function context,
-        # which rejects view tensors. While making a viewless tensor here
-        # won't result in memory savings (like the data loader, or
-        # p2p_communication), it serves to document the origin of this
-        # 'view' tensor.
-        output = make_viewless_tensor(
-            inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True
-        )
-
-        return output
-
-    def _mlp_bda(
-        self,
-        mlp_output_with_bias,
-        residual,
-        mlp_state=(),
-        residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
-    ):
-        """Add the MLP branch output to the residual stream.
-
-        Subclasses may override this to consume custom intermediates threaded via
-        ``mlp_state``. Base uses that state for an optional residual connection and
-        otherwise performs the ordinary bias-dropout-add.
-        """
         using_fused_tp_inference_kernel = (
             InferenceMode.is_active() and self.config.inference_fuse_tp_communication
         )
+
         residual_connection = self._get_residual_connection_for_mlp(operation="write")
         recompute_context = (
             residual_stream_recompute_context if residual_connection is not None else None
         )
         # TODO: could we move `bias_dropout_add_exec_handler` itself
         # inside the module provided in the `bias_dropout_add_spec` module?
+        nvtx_range_push(suffix="mlp_bda")
         if using_fused_tp_inference_kernel:
             # In inference optimized transformer layer, there is no bias and dropout
             # The remaining residual add is already handled inside the
@@ -1777,7 +1704,27 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 hidden_states = self.mlp_bda(self.training, self.config.bias_dropout_fusion)(
                     mlp_output_with_bias, residual, self.hidden_dropout
                 )
-        return hidden_states
+        nvtx_range_pop(suffix="mlp_bda")
+        # Delay the offload of the mlp norm until after the mlp_bda has been computed
+        # because the residual is needed in the mlp_bda.
+        if self.mlp_norm_manager is not None:
+            forced_released_tensors = [residual] if residual_connection is None else []
+            hidden_states = self.mlp_norm_manager.group_offload(
+                hidden_states, forced_released_tensors=forced_released_tensors
+            )
+            self.mlp_norm_manager = None
+
+        # Jit compiled function creates 'view' tensor. This tensor
+        # potentially gets saved in the MPU checkpoint function context,
+        # which rejects view tensors. While making a viewless tensor here
+        # won't result in memory savings (like the data loader, or
+        # p2p_communication), it serves to document the origin of this
+        # 'view' tensor.
+        output = make_viewless_tensor(
+            inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True
+        )
+
+        return output
 
     def sharded_state_dict(
         self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
@@ -2131,28 +2078,10 @@ class MoETransformerLayer(TransformerLayer):
         super().activation_strategies()
         if self.config.recompute_selected("moe") and self.config.cuda_graph_impl == "local":
             self.register_activation_strategy(
-                CheckpointStrategy(self._forward_mlp_partial_cudagraphs)
+                CheckpointStrategy(
+                    self._forward_mlp, active_when=attrgetter("use_partial_cudagraphs")
+                )
             )
-
-    def _forward_mlp_partial_cudagraphs(self, hidden_states, padding_mask=None, input_ids=None):
-        """Run the router, experts, and postprocess stages of a partial MoE graph."""
-        router_outputs = self._forward_mlp_router(
-            hidden_states, padding_mask=padding_mask, input_ids=input_ids
-        )
-        residual, hidden_states, probs, shared_expert_output, *token_dispatcher_attr_outputs = (
-            router_outputs
-        )
-
-        # CUDA outputs remain ordered by the graph-completion event. Only host outputs need
-        # a CPU-blocking wait before the eager dispatcher can consume them.
-        self._synchronize_router_host_outputs(token_dispatcher_attr_outputs)
-
-        expert_output, mlp_bias = self._forward_mlp_expert_compute(
-            hidden_states, probs, token_dispatcher_attr_outputs
-        )
-        return self._forward_mlp_postprocess(
-            residual, expert_output, shared_expert_output, mlp_bias
-        )
 
     def _forward_mlp(
         self,
@@ -2176,6 +2105,31 @@ class MoETransformerLayer(TransformerLayer):
                 "alongside inference."
             )
 
+        def _forward_mlp_partial_cudagraphs(
+            hidden_states, inference_context=None, padding_mask=None, input_ids=None
+        ):
+            router_outputs = self._forward_mlp_router(
+                hidden_states, padding_mask=padding_mask, input_ids=input_ids
+            )
+            (
+                residual,
+                hidden_states,
+                probs,
+                shared_expert_output,
+                *token_dispatcher_attr_outputs,
+            ) = router_outputs
+
+            # CUDA outputs remain ordered by the graph-completion event. Only host outputs need
+            # a CPU-blocking wait before the eager dispatcher can consume them.
+            self._synchronize_router_host_outputs(token_dispatcher_attr_outputs)
+
+            expert_output, mlp_bias = self._forward_mlp_expert_compute(
+                hidden_states, probs, token_dispatcher_attr_outputs
+            )
+            return self._forward_mlp_postprocess(
+                residual, expert_output, shared_expert_output, mlp_bias
+            )
+
         if self.use_partial_cudagraphs:
             hidden_states, padding_mask, input_ids, moe_unflatten_mbs = (
                 self._maybe_unflatten_for_moe(
@@ -2183,7 +2137,7 @@ class MoETransformerLayer(TransformerLayer):
                 )
             )
 
-            result = self._forward_mlp_partial_cudagraphs(
+            result = _forward_mlp_partial_cudagraphs(
                 hidden_states, padding_mask=padding_mask, input_ids=input_ids
             )
 

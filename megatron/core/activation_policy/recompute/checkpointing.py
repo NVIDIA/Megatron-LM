@@ -631,6 +631,12 @@ class CheckpointWithoutOutput:
         outputs, so the function runs as a plain call and later discard calls do nothing.
         """
 
+        if self.ckpt_manager is not None:
+            # Managed residual replay owns both passes of the norm.
+            from megatron.core.activation_policy.runtime import original_module
+
+            run_function = original_module(run_function)
+
         # If in cuda graph warmup, disable checkpointing, as 'discard_output_and_register_recompute'
         # may be called in a separate graph warmup.
         from megatron.core.transformer.cuda_graphs import is_graph_warmup

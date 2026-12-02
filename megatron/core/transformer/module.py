@@ -3,7 +3,6 @@
 """Megatron Module."""
 
 import functools
-from abc import ABCMeta
 from typing import Any, Optional, Tuple
 
 import torch
@@ -11,7 +10,7 @@ from torch.autograd import Variable
 from torch.nn.parameter import Parameter
 
 from megatron.core import parallel_state
-from megatron.core.activation_policy.runtime import install_activation_strategies
+from megatron.core.activation_policy.runtime import ActivationStrategies
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
@@ -65,23 +64,7 @@ def is_first_microbatch_tracked(config) -> bool:
     )
 
 
-class _MegatronModuleMeta(ABCMeta):
-    """Install declared strategies after the most-derived constructor has returned."""
-
-    def __call__(cls, *args, **kwargs):
-        module = super().__call__(*args, **kwargs)
-        strategies = vars(module).get("_declared_activation_strategies")
-        if strategies is not None:
-            try:
-                module.activation_strategies()
-            finally:
-                del module._declared_activation_strategies
-            if strategies:
-                install_activation_strategies(module, strategies)
-        return module
-
-
-class MegatronModule(torch.nn.Module, metaclass=_MegatronModuleMeta):
+class MegatronModule(torch.nn.Module):
     """Base Megatron module inhertied by all Models.
 
     Megatron specific extensions of torch Module with support
@@ -97,18 +80,30 @@ class MegatronModule(torch.nn.Module, metaclass=_MegatronModuleMeta):
         self.config = config
 
     def __init_subclass__(cls, **kwargs):
+        """Declare strategies after the concrete layer has finished building its children."""
         super().__init_subclass__(**kwargs)
-        if "activation_strategies" in vars(cls):
-            init = cls.__init__
+        if cls.activation_strategies is MegatronModule.activation_strategies:
+            return
 
-            @functools.wraps(init)
-            def __init__(self, *args, **kwargs):
-                init(self, *args, **kwargs)
-                # Stand-ins that bypass this constructor never declare policies for its children.
-                if type(self).activation_strategies is cls.activation_strategies:
-                    self._declared_activation_strategies = []
+        init = cls.__init__
+        declaration = vars(cls).get("activation_strategies")
 
-            cls.__init__ = __init__
+        @functools.wraps(init)
+        def initialize(self, *args, **kwargs):
+            init(self, *args, **kwargs)
+            # Only a constructor that actually ran can supply a declaration.
+            if declaration is type(self).activation_strategies:
+                self._pending_activation_declaration = declaration
+            if cls is type(self):
+                pending = vars(self).pop("_pending_activation_declaration", None)
+                if pending is not None:
+                    pending(self)
+
+        cls.__init__ = initialize
+
+    @functools.cached_property
+    def _activation_strategies(self):
+        return ActivationStrategies(self)
 
     @classmethod
     def estimate_flops(
@@ -135,13 +130,17 @@ class MegatronModule(torch.nn.Module, metaclass=_MegatronModuleMeta):
         """Declare policies for this module with ``register_activation_strategy``.
 
         Called once after construction. Subclasses can call super().activation_strategies()
-        and amend inherited strategies before the runtime installs them.
+        and amend the inherited strategy handles.
         """
 
     def register_activation_strategy(self, strategy):
-        """Register a policy during activation_strategies() and return it for later amendment."""
-        self._declared_activation_strategies.append(strategy)
+        """Apply a strategy to its region and return the handle used to amend or remove it."""
+        self._activation_strategies.register(strategy)
         return strategy
+
+    def remove_activation_strategy(self, strategy):
+        """Remove a registered strategy and its release boundaries."""
+        self._activation_strategies.remove(strategy)
 
     def refresh_cache(self) -> None:
         """Refresh state derived from parameters after an in-place weight refit.

@@ -6,7 +6,6 @@ import pytest
 import torch
 
 from megatron.core.activation_policy import CheckpointWithoutOutputStrategy, installed_strategies
-from megatron.core.activation_policy.runtime import _installed as installed_runtime
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -500,8 +499,7 @@ class TestHybridStackMHC:
         assert any(param.grad is not None for param in wrapped_layer.inner_layer.mlp.parameters())
 
     def test_layernorm_recompute_on_raw_branch_matches(self):
-        """Selective "layernorm" recompute through the wrapper's raw MLP branch is bit-exact,
-        with the wrapper's strategy (released when the raw branch returns) replacing the layer's."""
+        """The amended norm strategy releases its output at the raw MoE exit and replays it."""
 
         def run(recompute: bool):
             torch.manual_seed(123)
@@ -532,7 +530,14 @@ class TestHybridStackMHC:
             ).cuda()
             torch.manual_seed(0)
             hidden_states = torch.randn(8, 2, config.hidden_size, device="cuda", requires_grad=True)
+            norm_outputs = []
+            if recompute:
+                stack.layers[0].inner_layer.pre_mlp_layernorm.register_forward_hook(
+                    lambda module, args, output: norm_outputs.append(output)
+                )
             output = stack(hidden_states, attention_mask=None)
+            if recompute:
+                assert norm_outputs[0].untyped_storage().nbytes() == 0
             output.float().sum().backward()
             grads = {n: p.grad.clone() for n, p in stack.named_parameters() if p.grad is not None}
             return stack, output.detach(), hidden_states.grad.clone(), grads
@@ -543,8 +548,8 @@ class TestHybridStackMHC:
         layer = stack.layers[0].inner_layer
         (strategy,) = installed_strategies(layer)[layer.pre_mlp_layernorm]
         assert isinstance(strategy, CheckpointWithoutOutputStrategy)
-        assert strategy.release_on.region == layer._forward_mlp_output_with_bias
-        assert not installed_runtime(layer).pending
+        assert strategy is layer.pre_mlp_layernorm_recompute
+        assert strategy._checkpoint is None
         assert torch.equal(out, ref_out)
         assert torch.equal(dx, ref_dx)
         assert grads.keys() == ref_grads.keys()

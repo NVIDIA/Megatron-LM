@@ -350,12 +350,23 @@ class ChunkedRouterReplay:
 
     Usage, around the per-chunk calls::
 
-        replay = ChunkedRouterReplay(router_replay, chunk_tokens, pad_tokens, chunks_recompute)
+        replay = ChunkedRouterReplay.for_mlp(mlp, chunk_tokens, pad_tokens)
         for i, chunk in enumerate(chunks):
             outputs.append(mlp(chunk, replay_topk_idx=replay.chunk_indices(i)))
             replay.after_chunk()
         replay.finish()
     """
+
+    @classmethod
+    def for_mlp(cls, mlp: torch.nn.Module, chunk_tokens: List[int], pad_tokens: int):
+        """Match router replay bookkeeping to the MLP that will execute the chunks."""
+        router = getattr(mlp, "router", None)
+        return cls(
+            getattr(router, "router_replay", None),
+            chunk_tokens,
+            pad_tokens,
+            chunks_recompute=getattr(mlp, "moe_layer_recompute", False) and mlp.training,
+        )
 
     def __init__(
         self,

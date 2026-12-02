@@ -168,6 +168,33 @@ class TestParallelTransformerLayer:
                 layer, layer.pre_mlp_layernorm, CheckpointWithoutOutputStrategy
             ) == (num_experts is None)
 
+    def test_te_router_capture_releases_norm_on_graph_outputs(self):
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=128,
+            num_attention_heads=4,
+            num_moe_experts=2,
+            cuda_graph_impl="transformer_engine",
+            cuda_graph_modules=["moe_router", "moe_preprocess"],
+            moe_token_dispatcher_type="alltoall",
+            recompute_granularity="selective",
+            recompute_modules=["layernorm"],
+        )
+        layer = TransformerLayer(config, get_gpt_layer_local_submodules(num_experts=2)).cuda()
+        residual = torch.randn(8, 2, 128, device="cuda", requires_grad=True)
+        normed = layer.pre_mlp_layernorm(residual)
+        branches = [normed.sin(), normed.square()]
+        capture = layer._te_cuda_graph_mlp_capture_output
+        assert capture(branches, residual) is None
+        assert normed.untyped_storage().nbytes() > 0
+        with patch("megatron.core.transformer.cuda_graphs.is_graph_capturing", return_value=True):
+            outputs = capture(branches, residual)
+        assert outputs[-1] is residual
+        assert normed.untyped_storage().nbytes() == 0
+        outputs[1].sum().backward()
+        assert normed.untyped_storage().nbytes() > 0
+        assert torch.isfinite(residual.grad).all()
+
     def test_layernorm_recompute_is_an_activation_strategy_and_matches(self):
         def build(recompute):
             model_parallel_cuda_manual_seed(123)
@@ -191,12 +218,12 @@ class TestParallelTransformerLayer:
             x.requires_grad_(True)
             mask = torch.ones((1, 1, 32, 32), dtype=bool, device="cuda")
             output, _ = layer(x, attention_mask=mask)
-            installed = activation_runtime._installed(layer)
             if recompute:
                 # Both norm outputs were released at their residual adds: nothing is pending.
-                assert installed is not None and not installed.pending
+                assert layer.input_layernorm_recompute._checkpoint is None
+                assert layer.pre_mlp_layernorm_recompute._checkpoint is None
             else:
-                assert installed is None
+                assert not activation_runtime.installed_strategies(layer)
             output.sum().backward()
             grads = {name: p.grad.clone() for name, p in layer.named_parameters()}
             return output.detach(), x.grad, grads
@@ -593,7 +620,7 @@ def _no_layers_have_manager(block) -> bool:
     return all(not hasattr(layer, 'cudagraph_manager') for layer in block.layers)
 
 
-def _make_moe_transformer_layer(*, partial_cudagraph: bool):
+def _make_moe_transformer_layer(*, partial_cudagraph: bool, recompute_moe: bool = False):
     config = TransformerConfig(
         num_layers=1,
         hidden_size=32,
@@ -609,6 +636,8 @@ def _make_moe_transformer_layer(*, partial_cudagraph: bool):
         bias_dropout_fusion=False,
         add_bias_linear=False,
         use_cpu_initialization=True,
+        recompute_granularity="selective" if recompute_moe else None,
+        recompute_modules=["moe"] if recompute_moe else None,
         cuda_graph_impl="local" if partial_cudagraph else "none",
         cuda_graph_modules=[CudaGraphModule.moe_router] if partial_cudagraph else [],
     )
@@ -654,9 +683,12 @@ class TestTransformerLayerCudaGraphManagers:
         _reset_cudagraph_state()
         gc.collect()
 
-    def test_moe_router_partial_cudagraph_forward_matches_eager(self):
+    @pytest.mark.parametrize("recompute_moe", [False, True])
+    def test_moe_router_partial_cudagraph_forward_matches_eager(self, recompute_moe):
         eager_layer = _make_moe_transformer_layer(partial_cudagraph=False)
-        partial_cg_layer = _make_moe_transformer_layer(partial_cudagraph=True)
+        partial_cg_layer = _make_moe_transformer_layer(
+            partial_cudagraph=True, recompute_moe=recompute_moe
+        )
         partial_cg_layer.load_state_dict(eager_layer.state_dict())
         eager_layer.cuda()
         partial_cg_layer.cuda()
@@ -665,6 +697,8 @@ class TestTransformerLayerCudaGraphManagers:
 
         hidden_states = torch.randn(8, 2, 32, device="cuda", requires_grad=True)
         eager_output, _ = eager_layer(hidden_states.clone(), attention_mask=None)
+        eager_output.sum().backward()
+        expected_grad = hidden_states.grad.detach().clone()
         eager_output = eager_output.detach().clone()
 
         # The first forward/backward records the real router and postprocess graph boundaries.
@@ -678,16 +712,19 @@ class TestTransformerLayerCudaGraphManagers:
             partial_cg_layer.cudagraph_manager_router,
             partial_cg_layer.cudagraph_manager_postprocess,
         ):
-            assert len(manager.cudagraph_runners) == 1
-            assert manager.cudagraph_runners[0].fwd_graph is not None
+            # Checkpointing records a no-grad forward and a grad-enabled recomputation.
+            assert len(manager.cudagraph_runners) == (2 if recompute_moe else 1)
+            assert all(runner.fwd_graph is not None for runner in manager.cudagraph_runners)
 
         partial_cg_layer.zero_grad(set_to_none=True)
+        hidden_states.grad = None
         partial_cg_output, _ = partial_cg_layer(hidden_states.clone(), attention_mask=None)
-        partial_cg_output = partial_cg_output.detach().clone()
+        torch.testing.assert_close(partial_cg_output, eager_output, rtol=0, atol=0)
+        partial_cg_output.sum().backward()
+        torch.testing.assert_close(hidden_states.grad, expected_grad, rtol=0, atol=0)
 
         # All-gather routing metadata stays on CUDA, so replay must not create a host-wait event.
         assert not hasattr(partial_cg_layer, '_router_dtoh_event')
-        torch.testing.assert_close(partial_cg_output, eager_output, rtol=0, atol=0)
 
     def test_empty_scope_transformer_layer_has_per_layer_manager(self):
         block = _make_cuda_graph_gpt_block(

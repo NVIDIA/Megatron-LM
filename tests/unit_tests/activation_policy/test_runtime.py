@@ -2,7 +2,9 @@
 """Unit tests for the activation-strategy runtime on a small owner module."""
 
 import copy
+from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -14,24 +16,22 @@ from megatron.core.activation_policy import (
     Event,
     Strategy,
     has_strategy,
-    install_activation_strategies,
     installed_strategies,
 )
 from megatron.core.activation_policy import runtime as runtime_module
-from megatron.core.activation_policy.runtime import (
-    _ModulePointHook,
-    call_without_activation_strategies,
+from megatron.core.tensor_parallel.random import (
+    CheckpointWithoutOutput,
+    CheckpointWithoutOutputManager,
+    initialize_rng_tracker,
 )
-from megatron.core.tensor_parallel.random import initialize_rng_tracker
 from megatron.core.transformer.module import MegatronModule
 
 
-class _Owner(nn.Module):
+class _Owner(MegatronModule):
     """norm -> linear branch -> residual add, the shape of a transformer sub-block."""
 
     def __init__(self, hidden=16):
-        super().__init__()
-        self.config = _Config()
+        super().__init__(_Config())
         self.pg_collection = SimpleNamespace(tp=None)
         self.norm = nn.LayerNorm(hidden)
         self.linear = nn.Linear(hidden, hidden)
@@ -60,13 +60,12 @@ def rng_tracker():
 
 
 def _install(owner, *strategies):
-    install_activation_strategies(owner, strategies)
+    for strategy in strategies:
+        owner.register_activation_strategy(strategy)
 
 
 def _recompute_norm(owner):
-    return CheckpointWithoutOutputStrategy(
-        region=owner.norm, release_event=owner._bda, release_on_exit=False
-    )
+    return CheckpointWithoutOutputStrategy(region=owner.norm, release_event=owner._bda)
 
 
 class TestInstall:
@@ -77,55 +76,28 @@ class TestInstall:
         assert installed_strategies(owner) == {}
         assert "_bda" not in owner.__dict__ and "_call_impl" not in owner.norm.__dict__
 
-    def test_strategy_observes_raw_arguments_and_return_value(self):
-        seen = []
-
-        class Observer(Strategy):
-            def observes(self):
-                return (owner._bda,)
-
-            def run(self, owner, defer, forward, args, kwargs):
-                defer(Event.enter(owner._bda), self, seen.append)
-                defer(Event.exit(owner._bda), self, seen.append)
-                return forward(*args, **kwargs)
-
+    def test_method_checkpoint_can_be_inspected_and_removed(self):
         owner = _Owner()
-        _install(owner, Observer(owner.norm))
-        owner.norm(torch.zeros(16))
-        assert owner._bda(2, residual=3) == 5
-        assert seen == [((2,), {"residual": 3}), 5]
-
-    def test_failed_replacement_keeps_previous_hooks(self):
-        owner = _Owner()
-        original = _recompute_norm(owner)
-        _install(owner, original)
-        hook = owner.norm._call_impl
-        with pytest.raises(ValueError, match="method of its owner"):
-            _install(owner, CheckpointStrategy(_Owner()._bda), CheckpointStrategy(owner.linear))
-        assert owner.norm._call_impl is hook
-        assert "_call_impl" not in owner.linear.__dict__
-        assert runtime_module.installed_strategy(owner, owner.norm) is original
-
-    def test_method_points_are_hooked_transparently(self):
-        owner = _Owner()
-        bound = owner._bda
-        _install(owner, CheckpointStrategy(owner._bda))
-        hook = owner.__dict__["_bda"]
-        # The hook stands for the bound method: the same point before and after install.
-        assert hook == bound and hash(hook) == hash(bound)
+        original = owner._bda
+        handle = owner.register_activation_strategy(CheckpointStrategy(original))
+        assert has_strategy(owner, original, CheckpointStrategy)
         assert has_strategy(owner, owner._bda, CheckpointStrategy)
-        assert has_strategy(owner, bound, CheckpointStrategy)
-        assert owner._bda(torch.ones(2), torch.ones(2)).tolist() == [2.0, 2.0]
-        runtime_module._uninstall(owner)
-        assert "_bda" not in owner.__dict__
+        owner.remove_activation_strategy(handle)
+        assert not has_strategy(owner, original, CheckpointStrategy)
+        assert owner._bda == original
 
-    def test_install_wraps_named_children_and_uninstall_restores(self):
+    def test_install_selects_a_callable_without_replacing_module_dispatch(self):
         owner = _Owner()
-        _install(owner, _recompute_norm(owner))
-        assert "_call_impl" in owner.norm.__dict__
-        assert "_call_impl" not in owner.linear.__dict__  # not observed
-        runtime_module._uninstall(owner)
-        assert "_call_impl" not in owner.norm.__dict__
+        norm, linear = owner.norm, owner.linear
+        keys = tuple(owner.state_dict())
+        handle = owner.register_activation_strategy(_recompute_norm(owner))
+        assert dict(owner.named_children())["norm"] is norm
+        assert tuple(owner.state_dict()) == keys
+        assert isinstance(owner.norm, nn.LayerNorm)
+        assert "_call_impl" not in vars(owner.norm) and "forward" not in vars(owner.norm)
+        assert owner.linear is linear
+        owner.remove_activation_strategy(handle)
+        assert owner.norm is norm
         assert installed_strategies(owner) == {}
 
     def test_points_given_by_name_are_rejected(self):
@@ -133,27 +105,39 @@ class TestInstall:
         with pytest.raises(TypeError, match="child module or a method"):
             _install(owner, CheckpointStrategy("_bda"))
 
-    def test_deepcopy_remaps_owner(self):
+    def test_deepcopy_remaps_owner_and_standalone_child(self):
+        owners = []
+
+        class RecordOwner(Strategy):
+            def get_forward_func(self, owner, forward):
+                return partial(self.record, owner, forward)
+
+            def record(self, owner, forward, *args, **kwargs):
+                owners.append(owner)
+                return forward(*args, **kwargs)
+
         owner = _Owner()
-        _install(owner, _recompute_norm(owner))
+        _install(owner, RecordOwner(owner.norm))
         clone = copy.deepcopy(owner)
-        wrapper = clone.norm.__dict__["_call_impl"]
-        assert wrapper.owner is clone and wrapper.module is clone.norm
-
-    def test_deepcopy_of_child_alone_gets_plain_forward(self):
-        owner = _Owner()
-        _install(owner, _recompute_norm(owner))
-        norm = copy.deepcopy(owner.norm)
-        assert not isinstance(norm.__dict__["_call_impl"], _ModulePointHook)
+        standalone = copy.deepcopy(owner.norm)
         x = torch.randn(2, 16)
-        assert torch.equal(norm(x), owner.norm(x))
+        forward_func = clone.norm
+        assert owners == []
+        torch.testing.assert_close(forward_func(x), standalone(x))
+        assert owners == [clone]
+        replacement = _Owner()
+        replacement.norm = standalone
+        _install(replacement, RecordOwner(standalone))
+        replacement.norm(x)
+        assert owners == [clone, replacement]
 
-    def test_uninstall_restores_instance_forward(self):
+    def test_install_and_uninstall_preserve_custom_dispatch(self):
         owner = _Owner()
         patched = owner.norm._call_impl
         owner.norm._call_impl = patched
-        _install(owner, _recompute_norm(owner))
-        runtime_module._uninstall(owner)
+        handle = owner.register_activation_strategy(_recompute_norm(owner))
+        assert owner.norm.__dict__["_call_impl"] is patched
+        owner.remove_activation_strategy(handle)
         assert owner.norm.__dict__["_call_impl"] is patched
 
     def test_conflicting_strategies_raise(self):
@@ -161,35 +145,15 @@ class TestInstall:
         with pytest.raises(ValueError):
             _install(owner, _recompute_norm(owner), CheckpointStrategy(owner.norm))
 
-    def test_update_strategy_replaces_fields_and_rehooks(self):
+    def test_removing_a_strategy_preserves_other_regions(self):
         owner = _Owner()
-        _install(owner, _recompute_norm(owner), CheckpointStrategy(owner._bda))
-        original = runtime_module.installed_strategy(owner, owner.norm)
-        updated = runtime_module.update_strategy(
-            owner,
-            owner.norm,
-            CheckpointWithoutOutputStrategy,
-            release_on=Event(owner.linear, "exit"),
-        )
-        assert updated is original
-        assert installed_strategies(owner)[owner.norm] == (updated,)
-        assert updated.release_on.region == owner.linear
-        assert "_call_impl" in owner.linear.__dict__  # the new release point is observed
-        assert has_strategy(owner, owner._bda, CheckpointStrategy)  # other points untouched
-
-    def test_update_strategy_without_a_match(self):
-        owner = _Owner()
-        _install(owner, _recompute_norm(owner))
-        assert runtime_module.update_strategy(owner, owner.linear, release_on=None) is None
-        with pytest.raises(AttributeError, match="no field"):
-            runtime_module.update_strategy(owner, owner.norm, not_a_field=1)
-
-    def test_install_replaces_previous_strategies(self):
-        owner = _Owner()
-        _install(owner, _recompute_norm(owner))
-        install_activation_strategies(owner, [CheckpointStrategy(owner.linear)])
-        assert "_call_impl" not in owner.norm.__dict__
-        assert "_call_impl" in owner.linear.__dict__
+        original_norm, original_linear = owner.norm, owner.linear
+        norm = owner.register_activation_strategy(_recompute_norm(owner))
+        owner.register_activation_strategy(CheckpointStrategy(owner.linear))
+        owner.remove_activation_strategy(norm)
+        assert "_bda" not in vars(owner)
+        assert owner.norm is original_norm
+        assert owner.linear is not original_linear
         assert list(installed_strategies(owner)) == [owner.linear]
 
 
@@ -247,68 +211,66 @@ class TestPolicies:
         assert torch.equal(xi.grad, ref_dx)
         for name, grad in ref_grads.items():
             assert torch.equal(dict(owner.named_parameters())[name].grad, grad), name
-        assert not runtime_module._installed(owner).pending
 
-    def test_updated_release_event_matches(self):
-        x = torch.randn(8, 4, 16, device="cuda")
-        owner, (ref_out, ref_dx, ref_grads) = self._reference(x)
-        strategy = CheckpointWithoutOutputStrategy(region=owner.norm, release_event=owner.linear)
-        strategy.release_on_enter(owner._bda)
-        _install(owner, strategy)
-        strategy.release_on_exit(owner.linear)
-        assert runtime_module.installed_strategy(owner, owner.norm) is strategy
-
-        for p in owner.parameters():
-            p.grad = None
-        xi = x.detach().clone().requires_grad_(True)
-        normed = owner.norm(xi)
-        owner._bda(xi, xi)  # Visiting the old boundary must leave the norm output intact.
-        assert normed.untyped_storage().size() > 0
-        branch = owner.linear(normed)
-        assert normed.untyped_storage().size() == 0
-        out = owner._bda(branch, xi)
-        out.sum().backward()
-        assert torch.equal(out.detach(), ref_out)
-        assert torch.equal(xi.grad, ref_dx)
-        for name, grad in ref_grads.items():
-            assert torch.equal(dict(owner.named_parameters())[name].grad, grad), name
-        assert not runtime_module._installed(owner).pending
-
-    def test_release_on_exit_of_an_enclosing_method(self):
-        class Enclosing(_Owner):
-            def _branch(self, x):
-                return self.linear(self.norm(x))
-
-            def forward(self, x):
-                return self._bda(self._branch(x), x)
-
-        torch.manual_seed(0)
-        owner = Enclosing().cuda()
-        x = torch.randn(8, 4, 16, device="cuda")
-        ref_out, ref_dx, ref_grads = _run(owner, x)
-        # Released when the method that runs the norm returns (nothing is pending when it starts).
-        _install(
-            owner, CheckpointWithoutOutputStrategy(region=owner.norm, release_event=owner._branch)
-        )
-        for p in owner.parameters():
-            p.grad = None
-        out, dx, grads = _run(owner, x)
-        assert not runtime_module._installed(owner).pending
-        assert torch.equal(out, ref_out) and torch.equal(dx, ref_dx)
-        for name, grad in ref_grads.items():
-            assert torch.equal(grads[name], grad), name
-
-    def test_call_without_activation_strategies_bypasses_the_point(self):
+    def test_only_amended_branch_exit_releases_the_output(self):
         owner = _Owner().cuda()
-        _install(owner, _recompute_norm(owner))
+        policy = _recompute_norm(owner)
+        _install(owner, policy)
+        policy.release_on_exit(owner.linear)
+        x = torch.randn(4, 16, device="cuda", requires_grad=True)
+        normed = owner.norm(x)
+        owner._bda(x, x)
+        assert normed.untyped_storage().nbytes() > 0
+        branch = owner.linear(normed)
+        assert normed.untyped_storage().nbytes() == 0
+        branch.sum().backward()
+        assert normed.untyped_storage().nbytes() > 0
+
+    def test_fine_grained_expert_slot_releases_norm_after_compute(self):
+        from megatron.core.models.gpt.fine_grained_callables import (
+            build_transformer_layer_callables,
+        )
+        from megatron.core.transformer.moe.moe_layer import MoELayer
+
+        owner = _Owner().cuda()
+        policy = _recompute_norm(owner)
+        _install(owner, policy)
+        mlp = Mock(spec=MoELayer)
+        mlp.token_dispatcher = Mock()
+        mlp.routed_experts_compute.side_effect = lambda x, probs: (x.square(), None)
+        layer = SimpleNamespace(
+            mlp=mlp,
+            config=SimpleNamespace(moe_token_dispatcher_type="alltoall"),
+            pre_mlp_layernorm_recompute=policy,
+            _forward_mlp=owner.forward,
+            init_backward_dw_wrapper=Mock(),
+            backward_dw_wrapper=Mock(),
+        )
+        funcs, _ = build_transformer_layer_callables(layer)
+        x = torch.randn(4, 16, device="cuda", requires_grad=True)
+        normed = owner.norm(x)
+        expected = normed.detach().square()
+        node = SimpleNamespace(layer_state=SimpleNamespace(dispatched_probs=None))
+        output = funcs[2](node, normed)
+        assert normed.untyped_storage().nbytes() == 0
+        torch.testing.assert_close(output, expected)
+        output.sum().backward()
+        assert normed.untyped_storage().nbytes() > 0
+
+    def test_residual_checkpoint_bypasses_the_registered_norm_strategy(self):
+        owner = _Owner().cuda()
+        policy = _recompute_norm(owner)
+        _install(owner, policy)
         x = torch.randn(8, 4, 16, device="cuda", requires_grad=True)
-        out = call_without_activation_strategies(owner.norm, x)
-        # Not checkpointed: nothing is scheduled and the output keeps its storage.
-        assert not runtime_module._installed(owner).pending
-        owner._bda(out, x).sum().backward()
-        assert out.untyped_storage().size() > 0
+        manager = CheckpointWithoutOutputManager()
+        out = CheckpointWithoutOutput(ckpt_manager=manager).checkpoint(owner.norm, x)
+        assert policy._checkpoint is None
+        result = owner._bda(out, x)
+        manager.discard_all_outputs_and_register_unified_recompute(result)
+        result.sum().backward()
+        assert policy._checkpoint is None
         owner.norm(x)
-        assert runtime_module._installed(owner).pending  # the strategy applies again
+        assert policy._checkpoint is not None  # the strategy applies again
 
     @pytest.mark.parametrize("separate_trigger", [False, True])
     def test_keyword_inputs_and_parallel_gradient_triggers(self, separate_trigger):
@@ -334,56 +296,49 @@ class TestPolicies:
         owner(x).sum().backward()
         expected = x.grad.clone()
         x.grad = None
-        install_activation_strategies(
-            owner,
-            [
-                CheckpointWithoutOutputStrategy(
-                    region=owner.norm,
-                    release_event=owner.combine,
-                    release_on_exit=False,
-                    recompute_on=Event.exit(owner.branches) if separate_trigger else None,
-                )
-            ],
+        owner.register_activation_strategy(
+            CheckpointWithoutOutputStrategy(
+                region=owner.norm,
+                release_event=owner.combine,
+                release_on_exit=False,
+                recompute_on=Event.exit(owner.branches) if separate_trigger else None,
+            )
         )
         output = owner(x)
         assert owner.saved_output.untyped_storage().size() == 0
-        assert not runtime_module._installed(owner).pending
         output.sum().backward()
         torch.testing.assert_close(x.grad, expected, rtol=0, atol=0)
 
     def test_input_alias_keeps_storage_when_output_is_released(self):
-        class AliasOwner(MegatronModule):
-            def project(self, x):
+        class Project(nn.Module):
+            def forward(self, x):
                 return x.square(), x.view_as(x)
 
-            def consume(self, projected):
-                squared, alias = projected
-                return squared * alias
-
-        owner = AliasOwner(None)
-        install_activation_strategies(
-            owner,
-            [CheckpointWithoutOutputStrategy(region=owner.project, release_event=owner.consume)],
-        )
+        owner = _Owner()
+        owner.project = Project()
+        owner.consume = nn.Identity()
+        policy = CheckpointWithoutOutputStrategy(owner.project, release_event=owner.consume)
+        _install(owner, policy)
         x = torch.randn(16, device="cuda", requires_grad=True)
         expected = x.detach().clone()
         squared, alias = owner.project(x)
-        result = owner.consume((squared, alias))
+        result = owner.consume(squared * alias)
         assert squared.untyped_storage().size() == 0
         torch.testing.assert_close(alias, expected)
         result.sum().backward()
         torch.testing.assert_close(x.grad, 3 * expected.square())
 
     def test_checkpoint_with_tensor_kwargs_matches(self):
-        class KwOwner(nn.Module):
+        class KwOwner(MegatronModule):
             def __init__(self):
-                super().__init__()
+                super().__init__(_Config())
                 self.linear = nn.Linear(16, 16)
+                self.calls = 0
 
-            config = _Config()
             pg_collection = SimpleNamespace(tp=None)
 
             def _branch(self, x, *, scale, mode):
+                self.calls += 1
                 assert mode == "mul"
                 return self.linear(x) * scale
 
@@ -398,8 +353,10 @@ class TestPolicies:
         ref = (x.grad.clone(), scale.grad.clone(), owner.linear.weight.grad.clone())
         x.grad = scale.grad = owner.linear.weight.grad = owner.linear.bias.grad = None
 
-        install_activation_strategies(owner, [CheckpointStrategy(owner._branch)])
+        owner.calls = 0
+        _install(owner, CheckpointStrategy(owner._branch))
         owner(x, scale).sum().backward()
+        assert owner.calls == 2
         assert torch.equal(x.grad, ref[0])
         assert torch.equal(scale.grad, ref[1])
         assert torch.equal(owner.linear.weight.grad, ref[2])
@@ -428,13 +385,14 @@ class _Layer(MegatronModule):
 
 
 class _Subclass(_Layer):
+
     def __init__(self, recompute: bool):
         super().__init__(recompute)
         self.extra = nn.Identity()
 
     def activation_strategies(self):
         super().activation_strategies()
-        assert installed_strategies(self) == {}
+        assert self._activation_strategies.by_region[self.linear] is self.linear_recompute
         self.unregistered = CheckpointStrategy(self.extra)
         self.register_activation_strategy(CheckpointStrategy(self.extra))
 

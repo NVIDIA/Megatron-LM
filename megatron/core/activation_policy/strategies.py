@@ -3,135 +3,142 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Optional
+import functools
 
 import torch
 
 from megatron.core.activation_policy.recompute import checkpointing as _checkpointing
 from megatron.core.activation_policy.recompute.checkpointing import precision_aware_checkpoint
-from megatron.core.activation_policy.runtime import (
-    Event,
-    activation_point_owner,
-    installed_strategy,
-    update_strategy,
-)
+from megatron.core.activation_policy.runtime import Event
 
 
 class Strategy:
-    """Base type for strategies declared on a module during construction."""
+    """Execution policy for a registered region."""
 
-    __slots__ = ("region",)
-
-    def __init__(self, region: Any):
+    def __init__(self, region):
         self.region = region
+        self._registry = None
 
-    def observes(self) -> Iterable[Any]:
-        """Additional regions where this strategy schedules boundary callbacks."""
+    def boundaries(self):
+        """Yield (event, callback) pairs bound once during model setup."""
         return ()
 
-    def run(self, owner, defer, forward, args, kwargs):
-        """Run the region. Defer a callback with ``defer(event, self, callback)``.
-
-        For module calls, enter callbacks receive (args, kwargs) and exit callbacks receive
-        the returned value. Executors that fire a boundary directly supply its value.
-        ``forward`` includes the module hooks on both the initial call and replay.
-        """
+    def get_forward_func(self, owner, forward):
+        """Return the callable to execute for this region."""
         raise NotImplementedError
-
-    def _update(self, **changes):
-        """Apply a setup-time edit and refresh observed points if already installed."""
-        owner = activation_point_owner(self.region)
-        if owner is not None and installed_strategy(owner, self.region) is self:
-            update_strategy(owner, self.region, **changes)
-        else:
-            for field, value in changes.items():
-                setattr(self, field, value)
 
 
 class CheckpointWithoutOutputStrategy(Strategy):
-    """Discard the region's output in forward and rebuild it in backward.
-
-    Implemented with ``CheckpointWithoutOutput``.
-
-    Args:
-        region: Child module or bound method whose call is replayed in backward.
-        release_event: Child module or bound method where the region's output storage is
-            released. By default, gradients at this boundary trigger replay.
-        release_on_exit: Release at its output by default, or at its inputs when False.
-        recompute_on: Optional separate boundary whose gradients trigger replay. Both events
-            must occur after the checkpointed call. Every backward path that uses a discarded
-            output must reach a trigger before using it.
-        retain_input_tensors: Keep outputs that share storage with an input when releasing.
-        training_only: Only recompute while the owner is in training mode.
-    """
-
-    __slots__ = ("release_on", "retain_input_tensors", "training_only", "recompute_on")
+    """Discard a checkpoint's output at the boundary declared by its owner."""
 
     def __init__(
         self,
-        region: Any,
+        region,
         *,
-        release_event: Any,
-        release_on_exit: bool = True,
-        recompute_on: Optional[Event] = None,
-        retain_input_tensors: bool = True,
-        training_only: bool = False,
+        release_event,
+        release_on_exit=True,
+        recompute_on=None,
+        retain_input_tensors=True,
+        training_only=False,
     ):
         super().__init__(region)
-        self.release_on = (
-            Event.exit(release_event) if release_on_exit else Event.enter(release_event)
-        )
-        self.recompute_on = recompute_on
-        self.retain_input_tensors = retain_input_tensors
         self.training_only = training_only
+        self.retain_input_tensors = retain_input_tensors
+        self.release_on = Event(release_event, "exit" if release_on_exit else "enter")
+        self.recompute_on = recompute_on
+        self._select_output = None
+        self._alternate_exits = {}
+        self._checkpoint = None
+        self._rebuild_checkpoint = None
 
-    def release_on_enter(self, target) -> None:
-        """Move release to the inputs of target during model setup."""
-        self._set_release(Event.enter(target))
+    def boundaries(self):
+        yield self.release_on, self._release
+        if self.recompute_on is not None and self.recompute_on != self.release_on:
+            yield self.recompute_on, self._register_rebuild
+        for target, select_output in self._alternate_exits.items():
+            yield Event.exit(target), functools.partial(self._release_selected, select_output)
 
-    def release_on_exit(self, target) -> None:
-        """Move release to the outputs of target during model setup."""
-        self._set_release(Event.exit(target))
+    def release_on_exit(self, branch, *, select_output=None):
+        """Retarget release when a wrapper replaces the layer's residual add."""
+        self.release_on = Event.exit(branch)
+        self._select_output = select_output
+        if self._registry is not None:
+            self._registry.refresh_boundaries()
 
-    def _set_release(self, event: Event) -> None:
-        if event == self.release_on:
-            return
-        self._update(release_on=event)
+    def release_on_enter(self, target):
+        self.release_on = Event.enter(target)
+        self._select_output = None
+        if self._registry is not None:
+            self._registry.refresh_boundaries()
 
-    def observes(self) -> Iterable[Any]:
-        if self.recompute_on is None:
-            return (self.release_on.region,)
-        return (self.release_on.region, self.recompute_on.region)
+    def also_release_on_exit(self, target, *, select_output):
+        """Handle an alternate execution path. A selector returning None skips this exit."""
+        self._alternate_exits[target] = select_output
+        if self._registry is not None:
+            self._registry.refresh_boundaries()
 
-    def run(self, owner, defer, forward, args, kwargs):
+    def wrap_release(self, function):
+        """Bind a schedule-local callable as an alternate release point at schedule construction."""
+
+        @functools.wraps(function)
+        def wrapped(*args, **kwargs):
+            output = function(*args, **kwargs)
+            self.clear_output(output)
+            return output
+
+        return wrapped
+
+    def _release_selected(self, select_output, output):
+        triggers = select_output(output)
+        if triggers is not None:
+            self.clear_output(triggers)
+
+    def _release(self, output):
+        if self.recompute_on is not None and self.recompute_on != self.release_on:
+            checkpoint, self._checkpoint = self._checkpoint, None
+            if checkpoint is not None:
+                checkpoint.release_outputs()
+        elif self._select_output is None:
+            self.clear_output(output)
+        else:
+            self._release_selected(self._select_output, output)
+
+    def _register_rebuild(self, value):
+        checkpoint, self._rebuild_checkpoint = self._rebuild_checkpoint, None
+        if checkpoint is not None:
+            tensors = _grad_tensors(value)
+            if not tensors:
+                raise ValueError("recompute_on requires a differentiable boundary tensor")
+            for tensor in tensors:
+                checkpoint.register_recompute_hook(tensor)
+
+    def get_forward_func(self, owner, forward):
+        return functools.partial(self._checkpointed_forward, owner, forward)
+
+    def _checkpointed_forward(self, owner, forward, *args, **kwargs):
         if not torch.is_grad_enabled() or (self.training_only and not owner.training):
             return forward(*args, **kwargs)
-        ckpt = _checkpointing.CheckpointWithoutOutput(
+        checkpoint = _checkpointing.CheckpointWithoutOutput(
             retain_input_tensors=self.retain_input_tensors
         )
         tensors, flat_forward = _checkpoint_call(forward, args, kwargs)
-        out = ckpt.checkpoint(flat_forward, *tensors)
-        if ckpt.outputs is None:
-            return out  # Warmup or a call without differentiable inputs.
-        if self.recompute_on is None or self.recompute_on == self.release_on:
+        output = checkpoint.checkpoint(flat_forward, *tensors)
+        self._checkpoint = checkpoint if checkpoint.outputs is not None else None
+        if self.recompute_on is not None and self.recompute_on != self.release_on:
+            self._rebuild_checkpoint = self._checkpoint
+        return output
 
-            def release_and_hook(value):
-                for tensor in _grad_tensors(value):
-                    ckpt.discard_output_and_register_recompute(tensor)
+    def clear_output(self, backward_triggers):
+        """Release the latest output after its final forward use.
 
-            defer(self.release_on, self, release_and_hook)
-        else:
-
-            def install_hooks(value):
-                tensors = _grad_tensors(value)
-                if not tensors:
-                    raise ValueError("recompute_on requires a differentiable boundary tensor")
-                for tensor in tensors:
-                    ckpt.register_recompute_hook(tensor)
-
-            defer(self.recompute_on, self, install_hooks)
-            defer(self.release_on, self, lambda _: ckpt.release_outputs())
-        return out
+        Supply a downstream tensor on each backward path that can read the output.
+        The first gradient to arrive rebuilds it for all consumers.
+        """
+        checkpoint, self._checkpoint = self._checkpoint, None
+        self._rebuild_checkpoint = None
+        if checkpoint is not None:
+            for tensor in _grad_tensors(backward_triggers):
+                checkpoint.discard_output_and_register_recompute(tensor)
 
 
 def _grad_tensors(value):
@@ -168,7 +175,16 @@ def _checkpoint_call(forward, args, kwargs):
 class CheckpointStrategy(Strategy):
     """Keep the region's output and replay its computation in backward."""
 
-    def run(self, owner, defer, forward, args, kwargs):
+    def __init__(self, region, *, active_when=None):
+        super().__init__(region)
+        self.active_when = active_when
+
+    def get_forward_func(self, owner, forward):
+        return functools.partial(self._checkpointed_forward, owner, forward)
+
+    def _checkpointed_forward(self, owner, forward, *args, **kwargs):
+        if self.active_when is not None and not self.active_when(owner):
+            return forward(*args, **kwargs)
         tensors, flat_forward = _checkpoint_call(forward, args, kwargs)
         return precision_aware_checkpoint(
             flat_forward, owner.config, owner.pg_collection.tp, *tensors

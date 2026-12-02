@@ -12,11 +12,7 @@ import pytest
 import torch
 from torch import nn
 
-from megatron.core.activation_policy import (
-    CheckpointWithoutOutputStrategy,
-    install_activation_strategies,
-)
-from megatron.core.activation_policy.runtime import fire_boundary
+from megatron.core.activation_policy import CheckpointWithoutOutputStrategy
 from megatron.core.tensor_parallel.random import (
     CheckpointWithoutOutputManager,
     model_parallel_cuda_manual_seed,
@@ -117,10 +113,6 @@ def _read(layer, value, is_mlp, context=None):
 def _write(layer, value, residual, state, is_mlp, context=None):
     method = layer._apply_mlp_bda_step if is_mlp else layer._apply_self_attn_bda_step
     return method(value, residual, state, residual_stream_recompute_context=context)
-
-
-def _bda_point(layer, is_mlp):
-    return layer._mlp_bda if is_mlp else layer._self_attn_bda
 
 
 def _checkpoint(layer, is_mlp):
@@ -251,16 +243,11 @@ def test_ordinary_tuple_norm_preserves_selected_residual_and_gradients(
     norm = _TupleNorm().to(next(actual.parameters()).device)
     setattr(actual, name, norm)
     setattr(actual, f"_{name}_returns_residual", True)
+    observe = torch.nn.Identity()
     if recompute:
         # As TransformerLayer installs it for "layernorm" recompute.
-        install_activation_strategies(
-            actual,
-            [
-                CheckpointWithoutOutputStrategy(
-                    region=norm, release_event=_bda_point(actual, is_mlp), retain_input_tensors=True
-                )
-            ],
-        )
+        policy = CheckpointWithoutOutputStrategy(region=norm, release_event=observe)
+        actual.register_activation_strategy(policy)
     value = torch.randn(2, 1, 4, device=norm.weight.device, requires_grad=True)
     saved_value = value.detach().clone()
     expected_branch = saved_value.square()
@@ -274,7 +261,7 @@ def test_ordinary_tuple_norm_preserves_selected_residual_and_gradients(
     if recompute:
         input_bytes = value.untyped_storage().nbytes()
         # Exiting the residual add releases the norm output and hooks its rebuild on boundary.
-        fire_boundary(actual, _bda_point(actual, is_mlp), "exit", boundary)
+        boundary = observe(boundary)
         assert branch.untyped_storage().nbytes() == 0
         assert (
             value.untyped_storage().nbytes() == residual.untyped_storage().nbytes() == input_bytes

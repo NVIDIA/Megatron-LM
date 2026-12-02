@@ -11,7 +11,6 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from megatron.core.activation_policy.runtime import fire_boundary
 from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.enums import CudaGraphModule
@@ -408,6 +407,15 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         if megakernel is not None:
             megakernel.cuda_graphs_deleted()
 
+    def _configure_te_router_recompute(self, strategy):
+        """A partial router capture bypasses the MLP residual add."""
+        if self.is_moe_layer and CudaGraphModule.moe_router in self.config.cuda_graph_modules:
+            # The last output is the residual. Each preceding graph output can trigger replay.
+            strategy.also_release_on_exit(
+                self._te_cuda_graph_mlp_capture_output,
+                select_output=lambda outputs: outputs[:-1] if outputs is not None else None,
+            )
+
     def _te_cuda_graph_mlp_capture_output(self, mlp_output_with_bias, residual):
         """Return partial-capture outputs, or None to continue normal execution."""
         from megatron.core.transformer.cuda_graphs import is_graph_capturing
@@ -418,10 +426,6 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             and is_graph_capturing()
             and CudaGraphModule.moe_router in self.config.cuda_graph_modules
         ):
-            # The graph ends before _mlp_bda. A recomputed pre_mlp_layernorm must be rebuilt
-            # before any of the graph outputs is consumed in backward (the router path and the
-            # shared expert path run in parallel), so release it on every output.
-            fire_boundary(self, self._mlp_bda, "exit", list(mlp_output_with_bias))
             return list(mlp_output_with_bias) + [residual]
 
         return None
@@ -625,7 +629,6 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             if self.config.overlap_moe_expert_parallel_comm:
                 return (residual, *mlp_output_with_bias)
 
-            # Capture already released the norm on the graph outputs; nothing is pending here.
             output = self._apply_mlp_bda_step(mlp_output_with_bias, residual)
         else:
             # If EP overlap is enabled, needs to return same outputs as submodule.attn

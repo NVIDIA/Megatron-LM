@@ -3,8 +3,8 @@
 
 A module declares its :mod:`.strategies` in ``MegatronModule.activation_strategies``, built from
 its config (for example ``TransformerConfig.recompute_selected``); they are installed once the
-module is constructed. A strategy acts on a *point*: a child module or a method of its owner,
-hooked by :mod:`.runtime`, which runs the installed strategies around those calls.
+module is constructed. Registration binds the selected callables on their owner. Checkpointed children
+use the ordinary module call, including their PyTorch hooks.
 
 The mechanisms behind the strategies live in :mod:`.recompute` and :mod:`.offload`.
 
@@ -21,7 +21,6 @@ _EXPORTS = {
     "Event": "runtime",
     "Strategy": "strategies",
     "has_strategy": "runtime",
-    "install_activation_strategies": "runtime",
     "installed_strategies": "runtime",
 }
 
