@@ -273,6 +273,12 @@ def checkpointed_forward(
             input_ids,
         )
         if use_checkpoint:
+            # A custom stack config may wrap one checkpoint closure. The checkpoint engine
+            # invokes that same callable for forward and replay, with independent closures
+            # for other chunks and microbatches.
+            wrap = getattr(self.config, "wrap_full_recompute", None)
+            if wrap is not None:
+                cf = wrap(cf)
             hidden_states, context = precision_aware_checkpoint(
                 cf,
                 self.config,

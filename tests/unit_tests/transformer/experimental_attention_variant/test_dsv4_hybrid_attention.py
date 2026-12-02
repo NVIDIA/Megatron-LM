@@ -736,6 +736,29 @@ def _run_cpu_post_o_group_proj_forward(monkeypatch, attention, qkv_format):
     return output, out_dims, captured
 
 
+@pytest.mark.parametrize("bmm_enabled", [False, True])
+def test_grouped_projection_preserves_configured_module(monkeypatch, bmm_enabled):
+    """The fallback switch preserves an installed projection module and its autograd path."""
+    from megatron.core.transformer.experimental_attention_variant import (
+        deepseek_v4_hybrid_attention as dsv4_attention,
+    )
+
+    monkeypatch.setattr(dsv4_attention, "_GROUP_PROJ_BMM", bmm_enabled)
+    projection = torch.nn.Linear(3, 2, bias=False)
+    with torch.no_grad():
+        projection.weight.copy_(torch.tensor([[0, 2, 0], [-1, 0, 0]]))
+    attention = SimpleNamespace(_uses_te_batched_linear=True, linear_o_group_proj=projection)
+    x = torch.arange(24, dtype=torch.float32).reshape(2, 4, 3).requires_grad_()
+    expected = torch.stack((2 * x[..., 1], -x[..., 0]), dim=-1)
+    upstream_grad = torch.arange(16, dtype=torch.float32).reshape_as(expected)
+    (expected_grad,) = torch.autograd.grad(expected, x, upstream_grad)
+    for _ in range(2):
+        actual = dsv4_attention.DSv4HybridAttention._apply_linear_o_group_proj(attention, x)
+        (actual_grad,) = torch.autograd.grad(actual, x, upstream_grad)
+        assert torch.equal(actual, expected)
+        assert torch.equal(actual_grad, expected_grad)
+
+
 def test_post_o_group_proj_defaults_to_identity(monkeypatch):
     """Without an override, the hook returns the grouped projection result itself."""
     attention = _build_cpu_post_o_group_proj_attention(monkeypatch)

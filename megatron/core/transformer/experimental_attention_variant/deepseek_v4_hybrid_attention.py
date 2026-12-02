@@ -15,6 +15,7 @@ from megatron.core.dist_checkpointing.mapping import (
     ShardedTensor,
     ShardedTensorFactory,
 )
+from megatron.core.env_flags import env_flag
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.models.common.embeddings import (
@@ -58,6 +59,103 @@ def _initialize_grouped_output_projection(
 
 def _skip_initialization(weight: torch.Tensor) -> None:
     """Leave the weight uninitialized when ``perform_initialization`` is disabled."""
+
+
+# MCORE_DSV4_GROUP_PROJ_BMM (read once at import; off by default) runs the grouped output
+# projection (wo_a) as strided-batched GEMMs on the token-major tensors instead of
+# torch.einsum. einsum runs the same per-group BF16 GEMMs over a group-major [g, tokens, *]
+# layout, so its output and, in backward, the [tokens, g, d] input gradient and the weight
+# gradient are copied back to their token-major layouts. Outputs and both gradients matched
+# einsum bit for bit in GB300 testing, but cuBLAS may select another algorithm for the strided
+# operands on other GPUs, shapes or library versions, so the switch is opt-in:
+# MCORE_DSV4_GROUP_PROJ_BMM=1 enables it, and unset or 0 keeps einsum.
+_GROUP_PROJ_BMM = env_flag("MCORE_DSV4_GROUP_PROJ_BMM", False)
+
+
+def _grouped_projection_bmm_eligible(
+    input_: torch.Tensor, weight: torch.Tensor, groups: int
+) -> bool:
+    """Whether ``_GroupedProjectionBMM`` can run the grouped projection of ``input_``.
+
+    It needs a nonempty contiguous CUDA input ``[..., groups, d]`` and a contiguous weight of
+    the input's dtype.
+    """
+    return (
+        input_.is_cuda
+        and input_.numel() > 0
+        and input_.is_contiguous()
+        and weight.is_contiguous()
+        and input_.dtype == weight.dtype
+        and input_.size(-2) == groups
+    )
+
+
+class _GroupedProjectionBMM(torch.autograd.Function):
+    """y[..., j, :] = x[..., j, :] @ w[j].T with w = weight.view(groups, rank, d), copy-free.
+
+    cuBLAS reads and writes the token-major tensors through per-group strided views (leading
+    dimension groups * width, batch stride width), so neither direction materializes a
+    group-major copy of the input, the output, the input gradient or the weight gradient.
+    The output is a new tensor, not a view, so callers may modify it in place, as they may
+    modify the einsum result.
+    """
+
+    @staticmethod
+    def forward(ctx, input_: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """Project each group of the contiguous [..., groups, d] input to [..., groups, rank]."""
+        groups, width = input_.shape[-2:]
+        x = input_.view(-1, groups, width)
+        w = weight.view(groups, -1, width)
+        out = input_.new_empty((*input_.shape[:-1], w.size(1)))
+        torch.bmm(
+            x.transpose(0, 1),
+            w.transpose(1, 2),
+            out=out.view(-1, groups, w.size(1)).transpose(0, 1),
+        )
+        ctx.save_for_backward(input_, weight)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        """Input and weight gradients, again through strided views of the token-major tensors."""
+        input_, weight = ctx.saved_tensors
+        groups, width = input_.shape[-2:]
+        x = input_.view(-1, groups, width)
+        w = weight.view(groups, -1, width)
+        grad = grad_output.contiguous().view(-1, groups, w.size(1)).transpose(0, 1)
+        grad_input = grad_weight = None
+        if ctx.needs_input_grad[0]:
+            grad_input = input_.new_empty(input_.shape)
+            torch.bmm(grad, w, out=grad_input.view(-1, groups, width).transpose(0, 1))
+        if ctx.needs_input_grad[1]:
+            grad_weight = torch.bmm(grad.transpose(1, 2), x.transpose(0, 1)).view(weight.shape)
+        return grad_input, grad_weight
+
+
+def _thd_physical_cu_seqlens(packed_seq_params) -> torch.Tensor:
+    """Padded THD cumulative lengths when present, else the real ones (the CP row domain)."""
+    if packed_seq_params.cu_seqlens_q_padded is not None:
+        return packed_seq_params.cu_seqlens_q_padded
+    return packed_seq_params.cu_seqlens_q
+
+
+def _uses_dsv4_zigzag_cp(config, packed_seq_params) -> bool:
+    """Whether a THD CP microbatch takes the zigzag DSv4 path; reject mismatched metadata.
+
+    The contiguous partition is the default. The zigzag partition needs the
+    ``dsv4_cp_zigzag`` opt-in, and an opted-in config must receive zigzag rows.
+    """
+    mode = packed_seq_params.cp_partition_mode
+    opted_in = bool(getattr(config, "dsv4_cp_zigzag", False))
+    if mode == "contiguous" and not opted_in:
+        return False
+    if mode == "zigzag" and opted_in:
+        return True
+    raise ValueError(
+        "DSv4 THD CP requires a contiguous CP partition, or a zigzag partition with "
+        f"dsv4_cp_zigzag=True; got cp_partition_mode={mode!r} with "
+        f"dsv4_cp_zigzag={opted_in}."
+    )
 
 
 @dataclass
@@ -229,7 +327,7 @@ class DSv4HybridAttention(Attention):
             warnings.warn(
                 "transformer_engine.pytorch.ops.BatchedLinear is unavailable. Please upgrade "
                 "Transformer Engine to avoid a performance regression; "
-                "DSv4HybridAttention.linear_o_group_proj is falling back to torch.einsum.",
+                "DSv4HybridAttention.linear_o_group_proj is using its PyTorch grouped projection.",
                 stacklevel=2,
             )
             group_proj_out_size = self.config.o_groups * self.config.o_lora_rank
@@ -424,6 +522,10 @@ class DSv4HybridAttention(Attention):
         weight = self._linear_o_group_proj_weight.reshape(
             self.o_local_groups, self.config.o_lora_rank, -1
         )
+        if _GROUP_PROJ_BMM and _grouped_projection_bmm_eligible(
+            input_, weight, self.o_local_groups
+        ):
+            return _GroupedProjectionBMM.apply(input_, weight)
         return torch.einsum("...gd,grd->...gr", input_, weight)
 
     def _post_o_group_proj(
@@ -505,12 +607,33 @@ class DSv4HybridAttention(Attention):
         if cp_size > 1 and qkv_format != 'thd':
             raise ValueError("DSv4 Hybrid with CP requires qkv_format='thd'.")
         use_thd_cp = cp_size > 1 and qkv_format == 'thd'
-        if use_thd_cp and packed_seq_params.cp_partition_mode != "contiguous":
-            raise ValueError("DSv4 THD CP requires a contiguous CP partition.")
+        use_zigzag_cp = use_thd_cp and _uses_dsv4_zigzag_cp(self.config, packed_seq_params)
         self.pg_collection.cp = cp_group
 
         boundary_hidden = None
-        if use_thd_cp:
+        zigzag_cp_layout = None
+        if use_zigzag_cp:
+            # Rows are MCore's per-sequence zigzag chunks r and 2*CP-1-r. The layout is
+            # built once per microbatch and shared with CSA and the other layers.
+            zigzag_cp_layout = cp_utils.get_dsv4_zigzag_cp_layout(
+                packed_seq_params,
+                _thd_physical_cu_seqlens(packed_seq_params),
+                cp_group,
+                hidden_states.shape[0],
+                self._dsv4_compress_ratio,
+                self.config.csa_window_size,
+                self.config,
+            )
+            if isinstance(zigzag_cp_layout, cp_utils.PackedZigzagLayout):
+                boundary_hidden = zigzag_cp_layout.exchange(hidden_states, cp_group)
+            else:
+                boundary_hidden = cp_utils.exchange_cp_zigzag_boundary_hidden(
+                    hidden_states,
+                    self._dsv4_compress_ratio,
+                    self.config.csa_window_size,
+                    self.pg_collection.cp,
+                )
+        elif use_thd_cp:
             boundary_hidden = cp_utils.exchange_cp_boundary_hidden(
                 hidden_states,
                 self._dsv4_compress_ratio,
@@ -523,6 +646,9 @@ class DSv4HybridAttention(Attention):
         # =====================
         # Get the query, key and value tensors based on the type of attention -
         # self or cross attn.
+        # Pass the zigzag layout only when it is used, so overrides of
+        # get_query_key_value_tensors keep working on the contiguous path.
+        zigzag_kwargs = {} if zigzag_cp_layout is None else {"zigzag_cp_layout": zigzag_cp_layout}
         qkv = self.get_query_key_value_tensors(
             hidden_states,
             key_value_states,
@@ -530,6 +656,7 @@ class DSv4HybridAttention(Attention):
             packed_seq_params,
             inference_context=inference_context,
             boundary_hidden=boundary_hidden,
+            **zigzag_kwargs,
         )
         if use_thd_cp:
             query, key, value, q_compressed, kv_compressed, boundary_kv = qkv
@@ -783,9 +910,13 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         *,
         inference_params=None,
         boundary_hidden=None,
+        zigzag_cp_layout=None,
     ):
         """
         Derives `query`, `key` and `value` tensors from `hidden_states`.
+
+        ``zigzag_cp_layout`` (a ``cp_utils.DSv4ZigzagCpLayout``) supplies explicit RoPE
+        positions for the zigzag THD CP rows; ``boundary_hidden`` then holds both halos.
 
         Returns:
             Tuple of ``(query, key, value, q_compressed, kv_compressed)``. The THD CP
@@ -920,7 +1051,31 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
 
             cp_size = cp_group.size()
             if self.config.apply_rope_fusion:
-                if cp_size > 1 and packed_seq:
+                if cp_size > 1 and packed_seq and zigzag_cp_layout is not None:
+                    # Zigzag rows are two global segments: pass explicit positions.
+                    query = cp_utils.apply_thd_cp_local_rope_fused(
+                        q,
+                        rotary_pos_cos,
+                        rotary_pos_sin,
+                        self.config.qk_head_dim,
+                        self.config.qk_pos_emb_head_dim,
+                        cu_seqlens_q,
+                        None,
+                        position_ids=zigzag_cp_layout.q_position_ids,
+                    )
+                    kv = cp_utils.apply_thd_cp_local_rope_fused(
+                        kv.unsqueeze(-2),
+                        rotary_pos_cos,
+                        rotary_pos_sin,
+                        self.config.qk_head_dim,
+                        self.config.qk_pos_emb_head_dim,
+                        cu_seqlens_q,
+                        None,
+                        position_ids=zigzag_cp_layout.kv_position_ids,
+                    )
+                    boundary_kv = kv[:boundary_rows]
+                    kv = kv[boundary_rows:]
+                elif cp_size > 1 and packed_seq:
                     cp_rank = cp_group.rank()
                     # Rank r owns global rows [r * local_rows, (r + 1) * local_rows).
                     global_start = cp_rank * q.shape[0]
@@ -974,7 +1129,31 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                 key = kv
                 value = kv
             else:
-                if packed_seq and cp_size > 1:
+                if packed_seq and cp_size > 1 and zigzag_cp_layout is not None:
+                    query = cp_utils.apply_thd_cp_local_rope_unfused(
+                        q,
+                        rotary_pos_emb,
+                        self.config.qk_head_dim,
+                        self.config.qk_pos_emb_head_dim,
+                        cu_seqlens_q,
+                        None,
+                        self.config,
+                        position_ids=zigzag_cp_layout.q_position_ids,
+                    )
+                    kv = cp_utils.apply_thd_cp_local_rope_unfused(
+                        kv.unsqueeze(-2),
+                        rotary_pos_emb,
+                        self.config.qk_head_dim,
+                        self.config.qk_pos_emb_head_dim,
+                        cu_seqlens_kv,
+                        None,
+                        self.config,
+                        position_ids=zigzag_cp_layout.kv_position_ids,
+                    )
+                    boundary_kv = kv[:boundary_rows]
+                    kv = kv[boundary_rows:]
+                    key = value = kv
+                elif packed_seq and cp_size > 1:
                     global_start = cp_group.rank() * q.shape[0]
                     query = cp_utils.apply_thd_cp_local_rope_unfused(
                         q,
