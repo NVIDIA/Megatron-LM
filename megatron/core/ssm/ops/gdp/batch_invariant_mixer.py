@@ -32,8 +32,9 @@ _CONV_MAX_ELEMENTS = 2**32
 def validate_config(mixer) -> None:
     """Reject configurations without a shared, supported forward contract."""
     config = mixer.config
-    if config.gdp_cutedsl_kernel or config.fp8 or config.fp4:
-        raise ValueError('Canonical GDP requires BF16 and gdp_cutedsl_kernel=False in both modes')
+    # gdp_backend does not apply: the canonical path runs its own kernels.
+    if config.fp8 or config.fp4:
+        raise ValueError('Canonical GDP requires BF16 in both modes')
     if mixer.pg_collection.cp.size() != 1:
         raise NotImplementedError('Canonical GDP currently requires CP=1')
     if mixer.d_conv != 4:
@@ -178,7 +179,8 @@ def _prepare(
         q = q.repeat_interleave(h // groups, dim=-2)
         k = k.repeat_interleave(h // groups, dim=-2)
     v = value.reshape(b, t, r, h, w).contiguous()
-    beta, g = mixer._compute_gating(ba, runtime_cp=runtime_cp)
+    # The canonical kernels consume the FLA gating layout, whatever gdp_backend is.
+    beta, g = mixer._compute_gating(ba, backend="fla", runtime_cp=runtime_cp)
     return z, (
         q.contiguous(),
         k.contiguous(),
