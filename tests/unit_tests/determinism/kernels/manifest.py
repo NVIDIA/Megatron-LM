@@ -772,6 +772,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/optimizer/__init__.py",
             "megatron/core/optimizer/optimizer.py",
             "megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py",
+            "megatron/core/optimizer/tensor_grad_clip.py",
             "megatron/training/utils/common_utils.py",
         ),
         tests=(

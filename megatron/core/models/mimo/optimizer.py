@@ -13,7 +13,7 @@ import torch
 from megatron.core.dist_checkpointing.mapping import ShardedObject
 from megatron.core.dist_checkpointing.utils import add_prefix_for_sharding
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32
-from megatron.core.optimizer.optimizer import MegatronOptimizer
+from megatron.core.optimizer.optimizer import GRAD_CLIP_TENSOR_ATTR, MegatronOptimizer
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import unwrap_model
@@ -97,6 +97,9 @@ class MimoOptimizer(MegatronOptimizer):
             if getattr(opt, "is_stub_optimizer", False):
                 continue
             params = opt.get_parameters()
+            clipper = getattr(opt, 'tensor_grad_clipper', None)
+            if clipper is not None and clipper.clip():  # those are clipped per tensor
+                params = [p for p in params if not hasattr(p, GRAD_CLIP_TENSOR_ATTR)]
             if params and opt.config.clip_grad > 0.0:
                 clip_grad_by_total_norm_fp32(
                     params,

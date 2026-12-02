@@ -20,7 +20,9 @@ from megatron.core.optimizer import (
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.tensor_grad_clip import TensorGradClipper, tag_tensors_for_grad_clip
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
 from megatron.training.utils.common_utils import _get_param_data
 from tests.unit_tests.determinism.kernels.harness import (
@@ -102,6 +104,41 @@ class TestGradNormAndClip:
                 continue
             for j, (a, b) in enumerate(zip(ref, got)):
                 assert bytes_equal(a, b), f"clipped grad {j} differs on replay {i}"
+
+    def test_tensor_grad_clip_replays(self):
+        """Per-tensor norms, coefficients and scaling (torch foreach kernels; per row for a fused
+        attention weight) replay bit-exactly."""
+        seeded()
+        grads = _grads(64)
+        # Every third tensor is a fused attention weight: query, key and value rows clip apart.
+        grads[::3] = [g[: g.numel() // 32 * 32].view(-1, 8) for g in grads[::3]]
+        params = [torch.nn.Parameter(torch.zeros_like(g)) for g in grads]
+        for p in params[::3]:
+            p.is_qkv, p.qkv_split_shapes = True, [2, 1, 1]
+        num_tensors = tag_tensors_for_grad_clip([{'params': params}])
+        # One data-parallel rank owns a tensor: this rank replays its own.
+        grads, params = (x[Utils.rank :: Utils.world_size] for x in (grads, params))
+        leaf = SimpleNamespace(get_parameters=lambda: params)
+        config = OptimizerConfig(clip_grad_tensor_warmup_steps=0, clip_grad_tensor_ratio=2.0)
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+
+        ref = None
+        for i in range(4):
+            clipper = TensorGradClipper(leaf, config, pg_collection, num_tensors)
+            for scale in (1.0, 3.0):  # the second step is above `ratio` times the average: clipped
+                for p, g in zip(params, grads):
+                    p.grad = g * scale
+                with RacingStreams():
+                    assert clipper.clip()
+            torch.cuda.synchronize()
+            got = [p.grad.clone() for p in params] + [clipper._ema.clone()]
+            if ref is None:
+                clipped = [not bytes_equal(a, g * 3.0) for a, g in zip(got, grads)]
+                assert all(clipped), "the second step was not clipped"
+                ref = got
+                continue
+            for j, (a, b) in enumerate(zip(ref, got)):
+                assert bytes_equal(a, b), f"tensor {j} differs on replay {i}"
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
