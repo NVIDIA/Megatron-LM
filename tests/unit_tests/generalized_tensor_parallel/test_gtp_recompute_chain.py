@@ -35,6 +35,7 @@ from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _requires_multi_gpu,
     _run_distributed,
     _torchrun_dist_init,
+    cached_group,
     reset_fp8_state,
     reset_gtp_globals,
 )
@@ -74,7 +75,7 @@ def _recompute_buffer_addr(param):
 
 def _build_layers(world_size):
     """Return (recomputed square layers, non-recomputed differently-shaped spacer pairs)."""
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
 
     def linear(in_f, out_f):
         return _make_gtp_linear(in_f, out_f, gtp_remat_group, DTYPE, fuse_wgrad_accumulation=True)
@@ -240,7 +241,7 @@ def _worker_grouped_adjacent_nodes_use_distinct_buffers(rank, world_size, port):
     torch.manual_seed(0)
     gtp_module.reset_gtp_state()
 
-    gtp_remat_group = dist.new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(range(world_size))
     blocks = [
         _make_gtp_remat_grouped_linear(
             NUM_GEMMS, HIDDEN, HIDDEN, gtp_remat_group, DTYPE, fuse_wgrad_accumulation=True

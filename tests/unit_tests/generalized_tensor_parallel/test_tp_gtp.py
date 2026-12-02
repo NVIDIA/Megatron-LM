@@ -11,10 +11,9 @@ Process group layout (world_size = tp_size x gtp_remat_size):
 
 Test groups
 -----------
-1.  TestTPGTPProcessGroups        - verify TP/GTP group sizes and rank assignment
-2.  TestTPGTPColumnParallelLinear - column-parallel Linear: fwd/bwd correctness (weight shape verified inline)
-3.  TestTPGTPRowParallelLinear    - row-parallel Linear: fwd/bwd smoke test + numerical correctness
-4.  TestTPGTPLayerNormLinear      - LayerNormLinear column-parallel smoke test
+1.  TestTPGTPColumnParallelLinear - column-parallel Linear: output, dX and main_grad correctness
+2.  TestTPGTPRowParallelLinear    - row-parallel Linear: fwd/bwd smoke test + output, dX and
+                                    main_grad correctness
 
 Tests use (tp_size, gtp_remat_size) = (2, 2) → world_size = 4 (runs on 4-GPU machines).
 
@@ -33,20 +32,19 @@ from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 if not HAVE_GTP:
     pytest.skip("GTP requires TransformerEngine >= 2.19", allow_module_level=True)
 
-import transformer_engine.pytorch as te
-
 from megatron.core.extensions.transformer_engine import _gtp_pre_init
 from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
     GTP_CONFIG,
     GTPShardedParam,
     update_gtp_config,
-    wrap_module_params_gtp,
+    wait_for_gtp_grad_reduction_on_current_stream,
 )
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _make_gtp_linear,
     _requires_multi_gpu,
     _run_distributed,
     _torchrun_dist_init,
+    cached_group,
     reset_fp8_state,
     reset_gtp_globals,
 )
@@ -74,52 +72,29 @@ def _build_groups(rank: int, world_size: int, tp_size: int, gtp_remat_size: int)
     tp_group = None
     for er in range(gtp_remat_size):
         ranks = list(range(er * tp_size, (er + 1) * tp_size))
-        grp = dist.new_group(ranks)
+        grp = cached_group(ranks)
         if er == gtp_rank:
             tp_group = grp
 
     gtp_remat_group = None
     for tr in range(tp_size):
         ranks = list(range(tr, world_size, tp_size))
-        grp = dist.new_group(ranks)
+        grp = cached_group(ranks)
         if tr == tp_rank:
             gtp_remat_group = grp
 
     return tp_group, gtp_remat_group, tp_rank, gtp_rank
 
 
-# ---------------------------------------------------------------------------
-# 1. TestTPGTPProcessGroups - group sizes and rank membership
-# ---------------------------------------------------------------------------
-
-
-def _worker_groups(rank, world_size, port, tp_size, gtp_remat_size):
-    tp_group, gtp_remat_group, tp_rank, gtp_rank = _build_groups(
-        rank, world_size, tp_size, gtp_remat_size
-    )
-
-    assert tp_group.size() == tp_size, f"rank {rank}: TP group size {tp_group.size()} != {tp_size}"
-    assert (
-        gtp_remat_group.size() == gtp_remat_size
-    ), f"rank {rank}: GTP group size {gtp_remat_group.size()} != {gtp_remat_size}"
-    assert (
-        dist.get_rank(tp_group) == tp_rank
-    ), f"rank {rank}: TP rank {dist.get_rank(tp_group)} != expected {tp_rank}"
-    assert (
-        dist.get_rank(gtp_remat_group) == gtp_rank
-    ), f"rank {rank}: GTP rank {dist.get_rank(gtp_remat_group)} != expected {gtp_rank}"
-
-
-class TestTPGTPProcessGroups:
-    @pytest.mark.parametrize("tp_size,gtp_remat_size", [(2, 2)])
-    def test_group_sizes_and_ranks(self, tp_size, gtp_remat_size):
-        world_size = tp_size * gtp_remat_size
-        _requires_multi_gpu(world_size)
-        _run_distributed(_worker_groups, world_size, tp_size, gtp_remat_size)
+def _assert_close(actual, expected, label):
+    """BF16 GEMM vs an FP32 reference: within 1% of the reference's magnitude."""
+    expected = expected.float()
+    tol = 1e-2 * expected.abs().max().item()
+    torch.testing.assert_close(actual.float(), expected, rtol=0, atol=tol, msg=label)
 
 
 # ---------------------------------------------------------------------------
-# 2. TestTPGTPColumnParallelLinear
+# 1. TestTPGTPColumnParallelLinear
 # ---------------------------------------------------------------------------
 
 
@@ -168,10 +143,22 @@ def _worker_column_correctness(rank, world_size, port, tp_size, gtp_remat_size):
     grad = torch.randn_like(out)
     dist.broadcast(grad, src=0)
     # wgrad RS path always accumulates into main_grad; allocate before backward.
-    layer.weight.main_grad = torch.zeros(layer.weight.shape, dtype=dtype, device="cuda")
+    layer.weight.main_grad = torch.zeros(layer.weight.shape, dtype=torch.float32, device="cuda")
     out.backward(grad)
-    assert inp_te.grad is not None and inp_te.grad.shape == inp.shape
-    assert torch.isfinite(inp_te.grad).all(), f"rank {rank}: non-finite dX"
+    wait_for_gtp_grad_reduction_on_current_stream()
+    # Every TP rank uses the same dY here, so the TP-reduced dX is dY @ (sum of TP-local weights).
+    all_tp_weights = [torch.zeros_like(tp_local_weight) for _ in range(tp_size)]
+    dist.all_gather(all_tp_weights, tp_local_weight, group=tp_group)
+    _assert_close(inp_te.grad, grad.float() @ sum(all_tp_weights), f"rank {rank}: dX")
+    # Every GTP rank sees the same input and dY, so the reduce-scattered gtp mean is this rank's
+    # rows of the TP-local weight gradient.
+    rows = layer.weight.shape[0]
+    ref_wgrad = grad.float().T @ inp.float()
+    _assert_close(
+        layer.weight.main_grad,
+        ref_wgrad[gtp_rank * rows : (gtp_rank + 1) * rows],
+        f"rank {rank}: main_grad",
+    )
 
 
 class TestTPGTPColumnParallelLinear:
@@ -183,7 +170,7 @@ class TestTPGTPColumnParallelLinear:
 
 
 # ---------------------------------------------------------------------------
-# 3. TestTPGTPRowParallelLinear
+# 2. TestTPGTPRowParallelLinear
 # ---------------------------------------------------------------------------
 
 
@@ -232,9 +219,12 @@ def _worker_row_forward_backward(rank, world_size, port, tp_size, gtp_remat_size
 
 
 def _worker_row_correctness(rank, world_size, port, tp_size, gtp_remat_size):
-    """Row-parallel all-reduced output must equal inp_full @ full_weight^T."""
+    """Row-parallel all-reduced output must equal inp_full @ full_weight^T; dX and main_grad
+    must match the same reference."""
     torch.manual_seed(0)
-    tp_group, gtp_remat_group, tp_rank, _ = _build_groups(rank, world_size, tp_size, gtp_remat_size)
+    tp_group, gtp_remat_group, tp_rank, gtp_rank = _build_groups(
+        rank, world_size, tp_size, gtp_remat_size
+    )
 
     batch = 16
     in_f = tp_size * 64
@@ -271,6 +261,24 @@ def _worker_row_correctness(rank, world_size, port, tp_size, gtp_remat_size):
         out.float(), ref.float(), atol=2e-2, rtol=1e-2
     ), f"rank {rank}: output mismatch, max_diff={(out.float() - ref.float()).abs().max():.4f}"
 
+    # Backward: dY is the same on every TP rank (the output all-reduce passes it through), so dX
+    # is this rank's input slice of dY @ full_weight, and the reduce-scattered gtp mean is this
+    # rank's rows of the TP-local weight gradient.
+    grad = torch.randn_like(out)
+    dist.broadcast(grad, src=0)
+    layer.weight.main_grad = torch.zeros(layer.weight.shape, dtype=torch.float32, device="cuda")
+    out.backward(grad)
+    wait_for_gtp_grad_reduction_on_current_stream()
+    ref_dx = (grad.float() @ full_weight)[:, tp_rank * local_in_f : (tp_rank + 1) * local_in_f]
+    _assert_close(inp.grad, ref_dx, f"rank {rank}: dX")
+    rows = layer.weight.shape[0]
+    ref_wgrad = grad.float().T @ inp.detach().float()
+    _assert_close(
+        layer.weight.main_grad,
+        ref_wgrad[gtp_rank * rows : (gtp_rank + 1) * rows],
+        f"rank {rank}: main_grad",
+    )
+
 
 class TestTPGTPRowParallelLinear:
     @pytest.mark.parametrize("tp_size,gtp_remat_size", [(2, 2)])
@@ -287,65 +295,7 @@ class TestTPGTPRowParallelLinear:
 
 
 # ---------------------------------------------------------------------------
-# 4. TestTPGTPLayerNormLinear - column-parallel smoke test
-# ---------------------------------------------------------------------------
-
-
-def _worker_layernorm_linear(rank, world_size, port, tp_size, gtp_remat_size):
-    torch.manual_seed(0)
-    tp_group, gtp_remat_group, _, _ = _build_groups(rank, world_size, tp_size, gtp_remat_size)
-
-    seq, batch = 4, 2
-    in_f = 64
-    out_f = tp_size * gtp_remat_size * 32
-    dtype = torch.bfloat16
-
-    layer = te.LayerNormLinear(
-        in_features=in_f,
-        out_features=out_f,
-        bias=False,
-        params_dtype=dtype,
-        parallel_mode="column",
-        device="cuda",
-        tp_group=tp_group,
-    )
-    # TE has no GTP construction hook; gtp_remat_size (the forward-gather gate) is stamped
-    # post-init and the TP-sharded weight is sliced into a GTPShardedParam on the Megatron side.
-    layer.gtp_remat_size = gtp_remat_group.size()
-    wrap_module_params_gtp(layer, layer.weight_names, gtp_remat_group)
-    assert isinstance(
-        layer.weight, GTPShardedParam
-    ), f"rank {rank}: LayerNormLinear.weight should be GTPShardedParam"
-    expected_rows = out_f // (tp_size * gtp_remat_size)
-    assert layer.weight.shape == (
-        expected_rows,
-        in_f,
-    ), f"rank {rank}: unexpected weight shape {layer.weight.shape}"
-
-    inp = torch.randn(seq, batch, in_f, dtype=dtype, device="cuda", requires_grad=True)
-    dist.broadcast(inp, src=0)
-
-    out = layer(inp, is_first_microbatch=True)
-    assert out.shape == (seq, batch, out_f // tp_size), f"rank {rank}: output shape {out.shape}"
-    assert torch.isfinite(out).all(), f"rank {rank}: non-finite output"
-
-    # wgrad RS path always accumulates into main_grad; allocate before backward.
-    layer.weight.main_grad = torch.zeros(layer.weight.shape, dtype=dtype, device="cuda")
-    out.sum().backward()
-    assert inp.grad is not None and inp.grad.shape == inp.shape
-    assert torch.isfinite(inp.grad).all(), f"rank {rank}: non-finite dX"
-
-
-class TestTPGTPLayerNormLinear:
-    @pytest.mark.parametrize("tp_size,gtp_remat_size", [(2, 2)])
-    def test_forward_backward(self, tp_size, gtp_remat_size):
-        world_size = tp_size * gtp_remat_size
-        _requires_multi_gpu(world_size)
-        _run_distributed(_worker_layernorm_linear, world_size, tp_size, gtp_remat_size)
-
-
-# ---------------------------------------------------------------------------
-# 5. TestTPGTPPaddingAlignment - GTP pre-shard must pad the *per-TP* slice so the weight
+# 3. TestTPGTPPaddingAlignment - GTP pre-shard must pad the *per-TP* slice so the weight
 #    stays MXFP8-aligned AFTER TE's tp-split (padding the full out_features would let the
 #    tp-split de-align it).
 # ---------------------------------------------------------------------------

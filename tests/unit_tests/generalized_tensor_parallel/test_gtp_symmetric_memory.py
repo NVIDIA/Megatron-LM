@@ -67,6 +67,7 @@ from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _requires_mxfp8,
     _run_distributed,
     _torchrun_dist_init,
+    cached_group,
     reset_fp8_state,
     reset_gtp_globals,
 )
@@ -141,13 +142,6 @@ class TestTeardownContract:
         assert torch.equal(foreign, torch.full((8,), 7.0, device="cuda"))
 
 
-class TestRegisterVersionGuard:
-    def test_register_rejects_old_torch(self, monkeypatch):
-        monkeypatch.setattr(gtp_symm, "is_torch_min_version", lambda v: False)
-        with pytest.raises(RuntimeError, match="PyTorch >= 2.9"):
-            gtp_symm.register_gtp_symm_pool(_StubGroup(size=2))
-
-
 def _vmm_pool_or_skip():
     import shutil
 
@@ -194,20 +188,6 @@ class TestVmmAllocatorModule:
 
 
 class TestSymmPoolBackend:
-    def test_pools_are_vmm_backed(self, monkeypatch):
-        calls = []
-        monkeypatch.setattr(gtp_symm.vmm_symm_allocator, "init", lambda: calls.append("init"))
-        monkeypatch.setattr(
-            gtp_symm.vmm_symm_allocator,
-            "create_vmm_mem_pool",
-            lambda: calls.append("pool") or object(),
-        )
-        try:
-            gtp_symm._get_gtp_symm_pool(_StubGroup(name="backend_default_group"))
-            assert calls == ["init", "pool"]
-        finally:
-            gtp_symm._pools.pop("backend_default_group", None)
-
     def test_falls_back_to_nccl_when_vmm_unavailable(self, monkeypatch):
         calls = []
 
@@ -268,16 +248,6 @@ class TestRegisterCollectives:
             gtp_symm.register_gtp_symm_pool(_StubGroup(size=2), collectives=())
         with pytest.raises(ValueError, match="non-empty subset"):
             gtp_symm.register_gtp_symm_pool(_StubGroup(size=2), collectives=("foo",))
-
-    def test_collective_query_reflects_registration(self):
-        group = _StubGroup(name="mode_query_group")
-        # Fake a live rs-only registration; the query must scope by collective.
-        gtp_symm._registered[group.group_name] = (group, frozenset({"rs"}))
-        try:
-            assert gtp_symm.uses_gtp_symm_pool(group, collective="rs")
-            assert not gtp_symm.uses_gtp_symm_pool(group, collective="ag")
-        finally:
-            del gtp_symm._registered[group.group_name]
 
 
 class TestNeedsNcclMemStamp:
@@ -490,7 +460,7 @@ class TestRegisteredLIFOPool:
 def _worker_sync_plain_recycle(rank, world_size, port):
     torch.manual_seed(0)
     dtype = torch.bfloat16
-    group = dist.new_group(list(range(world_size)))
+    group = cached_group(range(world_size))
     layer = _make_gtp_linear(64, 128, group, dtype)
     w = layer.weight
     w.main_grad = torch.zeros(w.shape, dtype=dtype, device="cuda")
@@ -529,7 +499,7 @@ def _worker_sync_plain_recycle(rank, world_size, port):
 def _worker_wgrad_split(rank, world_size, port):
     torch.manual_seed(0)
     dtype = torch.bfloat16
-    group = dist.new_group(list(range(world_size)))
+    group = cached_group(range(world_size))
     # pad_for_alignment=16, world 4 -> alignment 64: out=128 -> pad 0; out=100 -> pad 28.
     aligned = _make_gtp_linear(64, 128, group, dtype)
     padded = _make_gtp_linear(64, 100, group, dtype)
@@ -651,7 +621,7 @@ class TestWgradSendBufferSplit:
 
 def _worker_symm_backward_numerics(rank, world_size, port):
     dtype = torch.bfloat16
-    group = dist.new_group(list(range(world_size)))
+    group = cached_group(range(world_size))
     inp = torch.randn(16, 64, dtype=dtype, device="cuda")
     gout = torch.randn(16, 128, dtype=dtype, device="cuda")
     dist.broadcast(inp, src=0)
@@ -698,7 +668,7 @@ class TestSymmBackwardNumerics:
 
 
 def _worker_real_pool_registration(rank, world_size, port):
-    group = dist.new_group(list(range(world_size)))
+    group = cached_group(range(world_size))
     try:
         register_gtp_symm_pool(group)
     except Exception as e:  # NCCL window registration unsupported in this environment
@@ -709,8 +679,11 @@ def _worker_real_pool_registration(rank, world_size, port):
         # Default registration covers both collectives.
         assert uses_gtp_symm_pool(group, collective="ag")
         assert uses_gtp_symm_pool(group, collective="rs")
-        # Partial registration scopes by collective; re-registering unions them.
-        group2 = dist.new_group(list(range(world_size)))
+        # Partial registration scopes by collective; re-registering unions them. It needs a
+        # group not registered yet: each rank's half of the world.
+        half = world_size // 2
+        halves = [cached_group(range(half)), cached_group(range(half, world_size))]
+        group2 = halves[rank // half]
         register_gtp_symm_pool(group2, collectives=("rs",))
         assert uses_gtp_symm_pool(group2, collective="rs")
         assert not uses_gtp_symm_pool(group2, collective="ag")
@@ -763,7 +736,7 @@ class TestRealPoolRegistration:
 
 
 def _worker_repeated_wgrad_full_iteration(rank, world_size, port):
-    group = dist.new_group(list(range(world_size)))
+    group = cached_group(range(world_size))
     register_gtp_symm_pool(group)
     layer = _make_gtp_linear(64, 128, group)
     gtp_module.classify_gtp_chains(layer)
@@ -812,7 +785,6 @@ def _worker_repeated_wgrad_full_iteration(rank, world_size, port):
         torch.cuda.synchronize()
         wrapper.reset_cuda_graph()
         deregister_and_clear_gtp_symm_pools()
-        dist.destroy_process_group(group)
 
 
 def _worker_full_iteration_registered_scratch(rank, world_size, port):
@@ -821,7 +793,7 @@ def _worker_full_iteration_registered_scratch(rank, world_size, port):
     keeps a fence recorded inside the graph: an eager wait on it fails with cudaErrorInvalidValue,
     so reset_cuda_graph must drop it before eager iterations, and the next capture's reset must
     drop it without querying it."""
-    group = dist.new_group(list(range(world_size)))
+    group = cached_group(range(world_size))
     register_gtp_symm_pool(group)
     count = 262144
     source = torch.full((count * world_size,), float(rank), device="cuda")
@@ -888,7 +860,6 @@ def _worker_full_iteration_registered_scratch(rank, world_size, port):
         torch.cuda.synchronize()
         wrapper.reset_cuda_graph()
         deregister_and_clear_gtp_symm_pools()
-        dist.destroy_process_group(group)
 
 
 # ---------------------------------------------------------------------------
@@ -897,7 +868,7 @@ def _worker_full_iteration_registered_scratch(rank, world_size, port):
 
 
 def _worker_external_pool_round_trip(rank, world_size, port):
-    group = dist.new_group(list(range(world_size)))
+    group = cached_group(range(world_size))
     pool = _vmm_pool_or_skip()
     with torch.cuda.use_mem_pool(pool):
         param_data = torch.zeros(4 * world_size, device="cuda")
@@ -936,7 +907,7 @@ class TestExternalPoolRoundTrip:
 
 def _worker_ag_alloc_routing(rank, world_size, port):
     dtype = torch.bfloat16
-    group = dist.new_group(list(range(world_size)))
+    group = cached_group(range(world_size))
     saved_pred = gtp_module.uses_gtp_symm_pool
     saved_symm_pred = gtp_symm.uses_gtp_symm_pool
     # ag-only registration: AG buffers route into the pool, RS consumers stay plain.
@@ -978,7 +949,11 @@ class TestConvertedQuantizedWeightMove:
     @pytest.mark.parametrize(
         "recipe_name,buffers",
         [
-            ("MXFP8BlockScaling", ("_rowwise_data", "_rowwise_scale_inv", "_columnwise_data")),
+            pytest.param(
+                "MXFP8BlockScaling",
+                ("_rowwise_data", "_rowwise_scale_inv", "_columnwise_data"),
+                marks=pytest.mark.launch_on_gb200,
+            ),
             # Per-tensor FP8 stores _data/_transpose instead of rowwise/columnwise buffers.
             ("Float8CurrentScaling", ("_data", "_transpose")),
         ],

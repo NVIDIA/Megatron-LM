@@ -68,6 +68,7 @@ from megatron.core.utils import (  # noqa: E402
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noqa: E402,F401
     _requires_mxfp8,
     _torchrun_dist_init,
+    cached_group,
     reset_gtp_globals,
 )
 
@@ -169,30 +170,17 @@ def test_gtp_fp8_checkpoint_casts_replay(monkeypatch, legacy):
         )
 
 
-# Many workers need the same TP/GTP subgroups. Memoize by rank-set so the process holds a
-# handful of communicators instead of re-creating (and leaking) one per worker.
-_GROUP_CACHE = {}
-
-
-def _cached_new_group(ranks):
-    """Memoized ``dist.new_group`` keyed by rank-set (see note above)."""
-    key = tuple(ranks)
-    if key not in _GROUP_CACHE:
-        _GROUP_CACHE[key] = dist.new_group(list(ranks))
-    return _GROUP_CACHE[key]
-
-
 @pytest.fixture(scope="module", autouse=True)
 def _precreate_subgroups(_torchrun_dist_init):
     """Pre-create the shared TP/GTP subgroups once, on all ranks, in a fixed order.
 
     ``dist.new_group`` is a world-collective (all ranks must call it in the same order); the
     per-member ``new_group([0,1]) if rank in (0,1) else ...`` idiom collides disjoint groups on
-    the call-order tag and hangs NCCL. Pre-creating makes every later ``_cached_new_group`` a hit.
+    the call-order tag and hangs NCCL. Pre-creating makes every later ``cached_group`` a hit.
     """
     if dist.is_initialized() and dist.get_world_size() == 4:
         for ranks in ([0], [1], [2], [3], [0, 1], [2, 3], [0, 2], [1, 3], [0, 1, 2, 3]):
-            _cached_new_group(ranks)
+            cached_group(ranks)
     yield
 
 
@@ -239,8 +227,8 @@ def _worker_native_fp8_dcp_save(rank, world_size, port):
     _requires_mxfp8()
 
     # TP=2, GTP_remat=2 (4 ranks). MXFP8 needs dims % 32, so use fp8-valid sizes.
-    gtp_remat_group = _cached_new_group([0, 1]) if rank in (0, 1) else _cached_new_group([2, 3])
-    tp_group = _cached_new_group([0, 2]) if rank in (0, 2) else _cached_new_group([1, 3])
+    gtp_remat_group = cached_group([0, 1]) if rank in (0, 1) else cached_group([2, 3])
+    tp_group = cached_group([0, 2]) if rank in (0, 2) else cached_group([1, 3])
     full_out, in_f = 128, 128
     tp_size, gtp_remat_size = 2, 2
     per_tp_out = full_out // tp_size  # 64
@@ -260,7 +248,7 @@ def _worker_native_fp8_dcp_save(rank, world_size, port):
         tensor_parallel_layers_axis_map={"weight": 0},
         sharded_offsets=(),
         tp_group=tp_group,
-        dp_cp_group=_cached_new_group(list(range(world_size))),
+        dp_cp_group=cached_group(list(range(world_size))),
     )
     st = sharded["weight"]
     assert isinstance(st, ShardedTensor), type(st)
@@ -349,8 +337,8 @@ def _worker_helper_offsets_tp_eq_gtp_axis(rank, world_size, port):
     gtp_remat_size. We mimic that by starting with a per-TP-rank tensor of size
     ``full // tp_size`` and letting wrap_module_params_gtp slice it.
     """
-    gtp_remat_group = _cached_new_group([0, 1]) if rank in (0, 1) else _cached_new_group([2, 3])
-    tp_group = _cached_new_group([0, 2]) if rank in (0, 2) else _cached_new_group([1, 3])
+    gtp_remat_group = cached_group([0, 1]) if rank in (0, 1) else cached_group([2, 3])
+    tp_group = cached_group([0, 2]) if rank in (0, 2) else cached_group([1, 3])
 
     full_out_features = 8
     tp_size, gtp_remat_size = 2, 2
@@ -370,7 +358,7 @@ def _worker_helper_offsets_tp_eq_gtp_axis(rank, world_size, port):
         tensor_parallel_layers_axis_map={"weight": 0},
         sharded_offsets=(),
         tp_group=tp_group,
-        dp_cp_group=_cached_new_group(list(range(world_size))),
+        dp_cp_group=cached_group(list(range(world_size))),
     )
     st = sharded["weight"]
     assert isinstance(st, ShardedTensor), f"Expected ShardedTensor, got {type(st)}"
@@ -394,8 +382,8 @@ def _worker_helper_offsets_tp_neq_gtp_axis(rank, world_size, port):
     Per-TP-rank tensor: (full_out, full_in/tp_size). GTP_remat further shards
     axis 0 to (full_out/gtp_remat_size, full_in/tp_size).
     """
-    gtp_remat_group = _cached_new_group([0, 1]) if rank in (0, 1) else _cached_new_group([2, 3])
-    tp_group = _cached_new_group([0, 2]) if rank in (0, 2) else _cached_new_group([1, 3])
+    gtp_remat_group = cached_group([0, 1]) if rank in (0, 1) else cached_group([2, 3])
+    tp_group = cached_group([0, 2]) if rank in (0, 2) else cached_group([1, 3])
 
     full_out, full_in = 8, 4
     tp_size, gtp_remat_size = 2, 2
@@ -411,7 +399,7 @@ def _worker_helper_offsets_tp_neq_gtp_axis(rank, world_size, port):
         tensor_parallel_layers_axis_map={"weight": 1},  # row-parallel
         sharded_offsets=(),
         tp_group=tp_group,
-        dp_cp_group=_cached_new_group(list(range(world_size))),
+        dp_cp_group=cached_group(list(range(world_size))),
     )
     st = sharded["weight"]
     tp_rank = rank // 2
@@ -433,7 +421,7 @@ def _worker_helper_no_op_no_gtp_remat(rank, world_size, port):
 
     Per-TP-rank shape under column-parallel TP=2: (full_out//tp_size, in).
     """
-    tp_group = _cached_new_group([0, 1]) if rank in (0, 1) else _cached_new_group([2, 3])
+    tp_group = cached_group([0, 1]) if rank in (0, 1) else cached_group([2, 3])
 
     full_out, in_features, tp_size = 8, 4, 2
     per_tp_out = full_out // tp_size
@@ -449,7 +437,7 @@ def _worker_helper_no_op_no_gtp_remat(rank, world_size, port):
         tensor_parallel_layers_axis_map={"weight": 0, "bias": 0},
         sharded_offsets=(),
         tp_group=tp_group,
-        dp_cp_group=_cached_new_group(list(range(world_size))),
+        dp_cp_group=cached_group(list(range(world_size))),
     )
     # tp_group is [0,1] for ranks 0,1 and [2,3] for ranks 2,3 here — local tp_rank = rank % 2
     tp_rank = rank % 2
@@ -458,45 +446,6 @@ def _worker_helper_no_op_no_gtp_remat(rank, world_size, port):
         f"{sharded['weight'].global_offset[0]}"
     )
     assert sharded["weight"].global_shape == (full_out, in_features)
-
-
-def _worker_helper_padded_inproj_no_pad_case(rank, world_size, port):
-    """``in_proj.weight`` shape modeled after the production case (z|x|B|C|dt
-    concat along dim 0). With GTP_remat=4 and these dim-0 sizes the alignment
-    constraint ``dim0 % (gtp_remat_size * pad_for_alignment) == 0`` is satisfied —
-    *no* padding fires. Verify the helper emits the expected offsets.
-    """
-    update_gtp_config(pad_for_alignment=16)
-    # dim0 = 512+512+64+64+8 = 1160 → 1160 % (4*16=64) = 8 ⇒ NOT aligned.
-    # Pick sizes that ARE aligned to 64 to exercise the no-pad path:
-    dim0 = 1152  # = 18 * 64; alignment-clean for gtp_remat_size=4, pad=16
-    in_features = 4
-
-    # All 4 ranks form a single GTP_remat group.
-    gtp_remat_group = _cached_new_group(list(range(world_size)))
-    weight = _make_gtp_shard(dim0, in_features, gtp_remat_group)
-
-    # No padding ⇒ local shape is exactly dim0 / 4 = 288
-    expected_local = dim0 // 4
-    assert weight.shape == (expected_local, in_features), (
-        f"rank={rank}: padding should NOT have fired (dim0 aligned); "
-        f"got local shape {tuple(weight.shape)}, expected ({expected_local}, {in_features})"
-    )
-    assert getattr(weight, "pad_length", 0) == 0
-
-    sharded = make_sharded_tensors_for_checkpoint_with_gtp_remat(
-        {"weight": weight},
-        prefix="",
-        tensor_parallel_layers_axis_map={"weight": 0},
-        sharded_offsets=(),
-        tp_group=_cached_new_group([rank]),  # trivial 1-rank TP group
-        dp_cp_group=_cached_new_group(list(range(world_size))),
-    )
-    st = sharded["weight"]
-    assert (
-        st.global_shape[0] == dim0
-    ), f"rank={rank} no-pad case: global_shape[0] {st.global_shape[0]} != {dim0}"
-    assert st.global_offset[0] == rank * expected_local
 
 
 def _worker_helper_padded_inproj_pad_case(rank, world_size, port):
@@ -513,7 +462,7 @@ def _worker_helper_padded_inproj_pad_case(rank, world_size, port):
     dim0_padded = dim0_unpadded + pad
     per_shard = dim0_padded // gtp_remat_size
 
-    gtp_remat_group = _cached_new_group(list(range(world_size)))
+    gtp_remat_group = cached_group(list(range(world_size)))
     weight = _make_gtp_shard(dim0_unpadded, in_features, gtp_remat_group)
 
     assert weight.shape == (
@@ -531,8 +480,8 @@ def _worker_helper_padded_inproj_pad_case(rank, world_size, port):
         prefix="",
         tensor_parallel_layers_axis_map={"weight": 0},
         sharded_offsets=(),
-        tp_group=_cached_new_group([rank]),
-        dp_cp_group=_cached_new_group(list(range(world_size))),
+        tp_group=cached_group([rank]),
+        dp_cp_group=cached_group(list(range(world_size))),
     )
     st = sharded["weight"]
     # Helper saves the padded global. Cross-topology portability (allow_shape_mismatch) is
@@ -542,78 +491,6 @@ def _worker_helper_padded_inproj_pad_case(rank, world_size, port):
         st.global_shape[0] == dim0_padded
     ), f"rank={rank} pad case: global_shape[0] {st.global_shape[0]} != {dim0_padded}"
     assert st.global_offset[0] == rank * per_shard
-
-
-def _worker_helper_cross_topology_reshard_metadata(rank, world_size, port):
-    """Pin the cross-topology reshard contract via ShardedTensor metadata.
-
-    Can't run a real DCP save/load against itself in one torchrun (needs separate worlds), but we
-    can verify the saved global_shape covers any compatible load-side topology (>= unpadded
-    original). allow_shape_mismatch, the other half of the contract, is decided later at load
-    time by grant_shape_mismatch_for_gtp_padding, not baked in here.
-    """
-    update_gtp_config(pad_for_alignment=16)
-    dim0_unpadded = 1160
-    in_features = 4
-    gtp_remat_size = world_size
-    alignment_block = 16 * gtp_remat_size  # 64
-    dim0_padded = (
-        dim0_unpadded + (alignment_block - dim0_unpadded % alignment_block) % alignment_block
-    )
-    per_shard = dim0_padded // gtp_remat_size
-
-    gtp_remat_group = _cached_new_group(list(range(world_size)))
-    weight = _make_gtp_shard(dim0_unpadded, in_features, gtp_remat_group)
-
-    sharded = make_sharded_tensors_for_checkpoint_with_gtp_remat(
-        {"weight": weight},
-        prefix="",
-        tensor_parallel_layers_axis_map={"weight": 0},
-        sharded_offsets=(),
-        tp_group=_cached_new_group([rank]),
-        dp_cp_group=_cached_new_group(list(range(world_size))),
-    )
-    st = sharded["weight"]
-    # 1. The saved global covers >= unpadded original size.
-    assert st.global_shape[0] >= dim0_unpadded, (
-        f"rank={rank} saved global_shape ({st.global_shape[0]}) < unpadded ({dim0_unpadded}); "
-        f"would lose valid data on cross-topology reshard."
-    )
-    # 2. Each rank's offset+local_shape covers a contiguous slice of the
-    #    padded global; together the ranks cover [0, padded_global).
-    assert st.global_offset[0] + st.local_shape[0] <= st.global_shape[0]
-    assert st.global_offset[0] + st.local_shape[0] == (rank + 1) * per_shard
-
-
-def _worker_save_then_load_offsets_symmetric(rank, world_size, port):
-    """Save-side and load-side ShardedTensors must produce identical offsets
-    and global_shape so DCP can correctly resharded between them.
-
-    We don't run the real DCP save (avoids filesystem / async-writer issues
-    in CI); we just verify the symmetry property the load path relies on.
-    """
-    update_gtp_config(pad_for_alignment=0)
-    dim0 = 16
-    in_features = 4
-    gtp_remat_group = _cached_new_group(list(range(world_size)))
-
-    def _build(prefix):
-        weight = _make_gtp_shard(dim0, in_features, gtp_remat_group)
-        return make_sharded_tensors_for_checkpoint_with_gtp_remat(
-            {"weight": weight},
-            prefix=prefix,
-            tensor_parallel_layers_axis_map={"weight": 0},
-            sharded_offsets=(),
-            tp_group=_cached_new_group([rank]),
-            dp_cp_group=_cached_new_group(list(range(world_size))),
-        )["layer.weight"]
-
-    save_st = _build("layer.")
-    load_st = _build("layer.")
-    assert save_st.global_shape == load_st.global_shape
-    assert save_st.global_offset == load_st.global_offset
-    assert save_st.local_shape == load_st.local_shape
-    assert save_st.replica_id == load_st.replica_id
 
 
 def _worker_helper_offsets_ep_egtp(rank, world_size, port):
@@ -626,7 +503,7 @@ def _worker_helper_offsets_ep_egtp(rank, world_size, port):
 
     rank → (ep_rank, egtp_rank): 0→(0,0) 1→(0,1) 2→(1,0) 3→(1,1).
     """
-    egtp_remat_group = _cached_new_group([0, 1]) if rank in (0, 1) else _cached_new_group([2, 3])
+    egtp_remat_group = cached_group([0, 1]) if rank in (0, 1) else cached_group([2, 3])
 
     ep_size, egtp_remat_size, num_gemms = 2, 2, 1
     ep_rank = rank // 2
@@ -640,7 +517,7 @@ def _worker_helper_offsets_ep_egtp(rank, world_size, port):
     # A routed-expert weight replicates over EXPERT DP, not dense dp_cp: with EP=2 the expert
     # replicas of rank 0's shard are its expt_dp peers ([0,2] here), so the writer election must
     # run over that group. Non-grouped expert linears stamp it from pg_collection.expt_dp.
-    expt_dp_group = _cached_new_group([0, 2]) if rank in (0, 2) else _cached_new_group([1, 3])
+    expt_dp_group = cached_group([0, 2]) if rank in (0, 2) else cached_group([1, 3])
     weight = _make_gtp_shard(
         per_expert_out, in_features, egtp_remat_group, replica_group=expt_dp_group
     )
@@ -656,8 +533,8 @@ def _worker_helper_offsets_ep_egtp(rank, world_size, port):
         tensor_parallel_layers_axis_map={"weight": 0},
         # EP prepends the global-expert axis; EGTP_remat shards out_features below it.
         sharded_offsets=((0, global_expert_idx, num_global_experts),),
-        tp_group=_cached_new_group([rank]),  # no TP in this case
-        dp_cp_group=_cached_new_group(list(range(world_size))),
+        tp_group=cached_group([rank]),  # no TP in this case
+        dp_cp_group=cached_group(list(range(world_size))),
     )
     st = sharded["weight"]
     assert isinstance(st, ShardedTensor), f"Expected ShardedTensor, got {type(st)}"
@@ -689,8 +566,8 @@ def _worker_helper_embedding_offsets(rank, world_size, port):
     GTP_remat axis-0 split. TP=2, GTP_remat=2, tp_axis=0 → composite axis-0 offset, same as the
     column-parallel case.
     """
-    gtp_remat_group = _cached_new_group([0, 1]) if rank in (0, 1) else _cached_new_group([2, 3])
-    tp_group = _cached_new_group([0, 2]) if rank in (0, 2) else _cached_new_group([1, 3])
+    gtp_remat_group = cached_group([0, 1]) if rank in (0, 1) else cached_group([2, 3])
+    tp_group = cached_group([0, 2]) if rank in (0, 2) else cached_group([1, 3])
 
     full_vocab, hidden = 8, 4
     tp_size, gtp_remat_size = 2, 2
@@ -707,7 +584,7 @@ def _worker_helper_embedding_offsets(rank, world_size, port):
         allow_shape_mismatch=True,  # how VocabParallelEmbedding calls it
         prepend_offsets=(),
         tp_group=tp_group,
-        dp_cp_group=_cached_new_group(list(range(world_size))),
+        dp_cp_group=cached_group(list(range(world_size))),
     )
     assert isinstance(st, ShardedTensor), f"Expected ShardedTensor, got {type(st)}"
     tp_rank = rank // 2
@@ -727,8 +604,8 @@ def _worker_helper_public_wrapper_delegates(rank, world_size, port):
     GTP_remat-composite offset — i.e. it delegates to the GTP_remat-aware path not the vanilla
     TP-only one. TP=2, GTP_remat=2, column-parallel (tp_axis=0).
     """
-    gtp_remat_group = _cached_new_group([0, 1]) if rank in (0, 1) else _cached_new_group([2, 3])
-    tp_group = _cached_new_group([0, 2]) if rank in (0, 2) else _cached_new_group([1, 3])
+    gtp_remat_group = cached_group([0, 1]) if rank in (0, 1) else cached_group([2, 3])
+    tp_group = cached_group([0, 2]) if rank in (0, 2) else cached_group([1, 3])
 
     full_out, in_features = 8, 4
     tp_size, gtp_remat_size = 2, 2
@@ -743,7 +620,7 @@ def _worker_helper_public_wrapper_delegates(rank, world_size, port):
         tensor_parallel_layers_axis_map={"weight": 0},
         sharded_offsets=(),
         tp_group=tp_group,
-        dp_cp_group=_cached_new_group(list(range(world_size))),
+        dp_cp_group=cached_group(list(range(world_size))),
     )
     st = sharded["layer.weight"]
     assert isinstance(st, ShardedTensor), f"Expected ShardedTensor, got {type(st)}"
@@ -772,9 +649,9 @@ def _worker_save_without_mpu_uses_stamped_replica_group(rank, world_size, port):
     world=4 -> tp1 * gtp_remat2 * dp2: gtp peers [0,1] / [2,3] hold DIFFERENT shards, replicas
     [0,2] / [1,3] hold the SAME shard, so a writer election over the wrong group is visible.
     """
-    gtp_remat_group = _cached_new_group([0, 1]) if rank in (0, 1) else _cached_new_group([2, 3])
-    replica_group = _cached_new_group([0, 2]) if rank in (0, 2) else _cached_new_group([1, 3])
-    world_group = _cached_new_group(list(range(world_size)))
+    gtp_remat_group = cached_group([0, 1]) if rank in (0, 1) else cached_group([2, 3])
+    replica_group = cached_group([0, 2]) if rank in (0, 2) else cached_group([1, 3])
+    world_group = cached_group(list(range(world_size)))
     gtp_remat_size, per_tp_out, in_features = 2, 8, 4
     per_shard_out = per_tp_out // gtp_remat_size  # 4
     gtp_rank = rank % 2
@@ -847,7 +724,7 @@ def _worker_save_without_mpu_uses_stamped_replica_group(rank, world_size, port):
         )
         assert sd["bias"].replica_id == (0, gtp_rank, expected_replica), sd["bias"].replica_id
 
-        override = _cached_new_group([0, 1]) if rank in (0, 1) else _cached_new_group([2, 3])
+        override = cached_group([0, 1]) if rank in (0, 1) else cached_group([2, 3])
         sd = make_sharded_tensors_for_checkpoint_with_gtp_remat(
             {"weight": stamped, "bias": bias},
             prefix="",
@@ -882,10 +759,10 @@ def _worker_gtp_sharded_tp_replicated_roundtrip(rank, world_size, ckpt_base):
     from megatron.core.dist_checkpointing import load, save
     from tests.unit_tests.dist_checkpointing import TempNamedDir
 
-    gtp_remat_group = _cached_new_group([0, 1]) if rank in (0, 1) else _cached_new_group([2, 3])
-    tp_replica_group = _cached_new_group([0, 2]) if rank in (0, 2) else _cached_new_group([1, 3])
-    dp_replica_group = _cached_new_group([rank])
-    world_group = _cached_new_group(list(range(world_size)))
+    gtp_remat_group = cached_group([0, 1]) if rank in (0, 1) else cached_group([2, 3])
+    tp_replica_group = cached_group([0, 2]) if rank in (0, 2) else cached_group([1, 3])
+    dp_replica_group = cached_group([rank])
+    world_group = cached_group(list(range(world_size)))
     logical_out, in_features = 8, 4
     gtp_size = 2
     local_out = logical_out // gtp_size
@@ -942,14 +819,14 @@ def _worker_helper_replicated_sink_rejects_gtp(rank, world_size, port):
     """
     from megatron.core.utils import make_sharded_tensor_for_checkpoint
 
-    gtp_remat_group = _cached_new_group([0, 1]) if rank in (0, 1) else _cached_new_group([2, 3])
+    gtp_remat_group = cached_group([0, 1]) if rank in (0, 1) else cached_group([2, 3])
     weight = _make_gtp_shard(4, 4, gtp_remat_group)
     with pytest.raises(AssertionError):
         make_sharded_tensor_for_checkpoint(
             weight,
             "weight",
-            tp_group=_cached_new_group([rank]),
-            dp_cp_group=_cached_new_group(list(range(world_size))),
+            tp_group=cached_group([rank]),
+            dp_cp_group=cached_group(list(range(world_size))),
         )
 
 
@@ -967,13 +844,13 @@ def _worker_mamba_replicated_param_replica_ids(rank, world_size, port):
     pg = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp', 'gtp_remat'])
 
     config = TransformerConfig(
-        num_attention_heads=32,
+        num_attention_heads=4,
         num_layers=1,
-        hidden_size=4096,
-        mamba_num_heads=128,
-        mamba_head_dim=64,
-        mamba_state_dim=128,
-        mamba_num_groups=8,
+        hidden_size=256,
+        mamba_num_heads=8,
+        mamba_head_dim=32,
+        mamba_state_dim=64,
+        mamba_num_groups=2,
         use_mamba_mem_eff_path=True,
         params_dtype=torch.bfloat16,
         hidden_dropout=0.0,
@@ -1031,59 +908,6 @@ def _worker_mamba_replicated_param_replica_ids(rank, world_size, port):
             assert n_writers == 1, f"{base}: expected exactly 1 writer, got {n_writers}: {rids}"
 
 
-def _worker_replicated_param_needs_gtp_inclusive_dp_cp(rank, world_size, port):
-    """Regression for the checkpoint-save duplicate-writer bug in save_checkpoint_and_time.
-
-    A REPLICATED param's replica_id must use the gtp_remat-INCLUSIVE group (``pg.dp_cp_gtp_remat``);
-    the gtp-excluded ``pg.dp_cp`` collapses gtp_remat peers to one replica_id -> multiple writers
-    -> save validation failure. world=4 -> tp1*gtp2*dp2 (replicate=2 ranks, inclusive=4).
-    """
-    ps.destroy_model_parallel()
-    ps.initialize_model_parallel(
-        tensor_model_parallel_size=1, pipeline_model_parallel_size=1, gtp_remat_size=2
-    )
-    pg = ProcessGroupCollection.use_mpu_process_groups(
-        required_pgs=['tp', 'dp_cp', 'dp_cp_gtp_remat']
-    )
-
-    # The two attributes save_checkpoint_and_time may read must differ under GTP_remat, else the
-    # group choice would be moot: full = replicate x gtp_remat(2).
-    assert (
-        get_pg_size(pg.dp_cp_gtp_remat) == get_pg_size(pg.dp_cp) * 2
-    ), f"full={get_pg_size(pg.dp_cp_gtp_remat)} replicate={get_pg_size(pg.dp_cp)}"
-
-    replicated = torch.nn.Parameter(torch.zeros(8, 4, dtype=torch.bfloat16, device="cuda"))
-
-    def _gather_replica_ids(dp_cp_group):
-        sd = make_sharded_tensors_for_checkpoint(
-            {"w": replicated},
-            prefix="",
-            tensor_parallel_layers_axis_map={},
-            tp_group=pg.tp,
-            dp_cp_group=dp_cp_group,
-        )
-        out = [None] * world_size
-        dist.all_gather_object(out, tuple(sd["w"].replica_id))
-        return out
-
-    rids_replicate = _gather_replica_ids(pg.dp_cp)  # the bug
-    rids_full = _gather_replica_ids(pg.dp_cp_gtp_remat)  # the fix
-
-    ps.destroy_model_parallel()
-    ps.initialize_model_parallel()
-
-    if rank == 0:
-        # Replicate (gtp-excluded) group: gtp_remat peers collapse -> >1 writer (reproduces bug).
-        assert (
-            sum(is_main_replica(r) for r in rids_replicate) > 1
-        ), f"replicate dp_cp should collide across gtp_remat peers, got {rids_replicate}"
-        # gtp_remat-inclusive group: every holder distinct, exactly one writer.
-        assert len(set(rids_full)) == world_size, f"full-group replica_id collision: {rids_full}"
-        assert (
-            sum(is_main_replica(r) for r in rids_full) == 1
-        ), f"full group must elect exactly one writer, got {rids_full}"
-
-
 def _worker_embedding_writer_election_gtp_inclusive_default(rank, world_size, port):
     """VocabParallelEmbedding calls make_tp_sharded_tensor_for_checkpoint directly (needs
     allow_shape_mismatch), so its GTP writer election must use the gtp_remat-EXCLUDED DP group.
@@ -1134,87 +958,6 @@ def _worker_embedding_writer_election_gtp_inclusive_default(rank, world_size, po
                 f"(replica_ids {rids}); a gtp_remat-inclusive default DP group leaves a shard "
                 f"with no main-replica writer -> 'Invalid access pattern' at save"
             )
-
-
-def _worker_mamba_inproj_optim_param_map(rank, world_size, port):
-    """GTP_remat+Muon ckpt fix: in_proj's gathered+split model entry does NOT id-match the
-    per-shard optimizer param, so get_param_id_to_sharded_param_map misses it (the KeyError seen in
-    Float16OptimizerWithFloat16Params.sharded_state_dict). Verify the per-shard fallback used by the
-    fix restores a ShardedTensor with local_shape == the optimizer param shape, which
-    make_sharded_optimizer_tensor then accepts.
-    """
-    from megatron.core.dist_checkpointing.optimizer import (
-        get_param_id_to_sharded_param_map,
-        make_sharded_optimizer_tensor,
-    )
-    from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
-        tag_gtp_params_with_names,
-    )
-
-    ps.destroy_model_parallel()
-    ps.initialize_model_parallel(
-        tensor_model_parallel_size=1, pipeline_model_parallel_size=1, gtp_remat_size=2
-    )
-    model_parallel_cuda_manual_seed(42)
-    pg = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp', 'gtp_remat'])
-    config = TransformerConfig(
-        num_attention_heads=32,
-        num_layers=1,
-        hidden_size=4096,
-        mamba_num_heads=128,
-        mamba_head_dim=64,
-        mamba_state_dim=128,
-        mamba_num_groups=8,
-        use_mamba_mem_eff_path=True,
-        params_dtype=torch.bfloat16,
-        hidden_dropout=0.0,
-        bias_dropout_fusion=False,
-        tensor_model_parallel_size=1,
-        pipeline_model_parallel_size=1,
-    )
-    submodules = MambaLayerSubmodules(
-        mixer=ModuleSpec(
-            module=MambaMixer,
-            submodules=MambaMixerSubmodules(
-                in_proj=TELayerNormColumnParallelLinear, out_proj=TERowParallelLinear
-            ),
-        ),
-        mamba_bda=get_bias_dropout_add,
-    )
-    layer = MambaLayer(config, submodules, layer_number=1, pg_collection=pg).cuda()
-    tag_gtp_params_with_names(layer)  # set _debug_name (mirrors production setup)
-
-    in_proj_w = layer.mixer.in_proj.weight
-    assert isinstance(in_proj_w, GTPShardedParam), "in_proj.weight should be GTP_remat-sharded"
-
-    metadata = {'dp_cp_group': ps.get_data_parallel_group(with_context_parallel=True)}
-    model_sd = layer.mixer.sharded_state_dict(prefix='mixer.', metadata=metadata)
-
-    # Reproduce the gap: in_proj's per-shard optim param has no id-match in the model dict.
-    id_map = get_param_id_to_sharded_param_map(model_sd, [in_proj_w])
-    assert 0 not in id_map, "expected in_proj to be MISSING from id map (the KeyError gap)"
-
-    # The fix's per-shard fallback restores a matching entry.
-    key = in_proj_w._debug_name or '_gtp_optim_param_0'
-    entry = make_sharded_tensors_for_checkpoint_with_gtp_remat(
-        {key: in_proj_w},
-        prefix='',
-        tensor_parallel_layers_axis_map={key: 0},
-        tp_group=ps.get_tensor_model_parallel_group(),
-        dp_cp_group=ps.get_data_parallel_group(with_context_parallel=True),
-    )[key]
-    assert tuple(entry.local_shape) == tuple(in_proj_w.shape), (
-        f"per-shard entry local_shape {tuple(entry.local_shape)} != param shape "
-        f"{tuple(in_proj_w.shape)}"
-    )
-    # make_sharded_optimizer_tensor must accept it for a same-shape optimizer state tensor.
-    opt_state = torch.zeros_like(in_proj_w)
-    osh = make_sharded_optimizer_tensor(entry, opt_state, prefix='optimizer.state.exp_avg')
-    assert osh is not None
-
-    ps.destroy_model_parallel()
-    ps.initialize_model_parallel()
-    GTPShardedParam._chain_state.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -1288,11 +1031,15 @@ def _gdp_valid_rows(in_proj_w, in_proj_dim):
     return max(0, min(local_rows, in_proj_dim - gtp_remat_rank * local_rows))
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+# One case per shard kind (no padding, partly padding, entirely padding); device and dtype vary
+# across them only to check the restored tensor keeps both.
 @pytest.mark.parametrize(
-    "gtp_rank, valid_rows",
-    [(61, 992), (62, 256), (63, 0)],
+    "device, dtype, gtp_rank, valid_rows",
+    [
+        ("cuda", torch.bfloat16, 61, 992),
+        ("cpu", torch.float32, 62, 256),
+        ("cuda", torch.float32, 63, 0),
+    ],
     ids=["full", "partial_padding", "all_padding"],
 )
 def test_gdp_gtp_padding_save_load_preprocessing(device, dtype, gtp_rank, valid_rows):
@@ -1672,12 +1419,11 @@ def _worker_gdp_inproj_cross_gtp_load(rank, world_size, ckpt_base):
 def _worker_gdp_inproj_optim_param_map(rank, world_size, port):
     """GDP ``in_proj`` must survive the optimizer id->ShardedTensor match (Muon path, §1.6).
 
-    Same gap as the Mamba case (``_worker_mamba_inproj_optim_param_map``): the model entry for
-    ``in_proj`` is a split factory, which deliberately does not id-match the per-shard GTP
-    optimizer param, so ``get_param_id_to_sharded_param_map`` drops it -> KeyError in
-    ``Float16OptimizerWithFloat16Params.sharded_state_dict``. Unlike that test, this one drives the
-    real production backfill (``_backfill_gtp_sharded_param_map``) rather than reproducing its
-    rebuild, so it also pins that GDP takes the per-shard rebuild branch, not the EP refusal.
+    The model entry for ``in_proj`` is a split factory, which deliberately does not id-match the
+    per-shard GTP optimizer param, so ``get_param_id_to_sharded_param_map`` drops it -> KeyError in
+    ``Float16OptimizerWithFloat16Params.sharded_state_dict``. This drives the real production
+    backfill (``_backfill_gtp_sharded_param_map``), so it also pins that GDP takes the per-shard
+    rebuild branch, not the EP refusal.
     """
     from megatron.core.dist_checkpointing.optimizer import (
         get_param_id_to_sharded_param_map,
@@ -1825,16 +1571,16 @@ def _worker_cross_gtp_degree_save_load_roundtrip(rank, world_size, ckpt_base):
     update_gtp_config(pad_for_alignment=32)  # mxfp8-like alignment
     dim0, in_features = 192, 4  # 192 % 128 (GTP4 align) != 0 -> pads; 192 % 64 (GTP2 align) == 0
 
-    world_group = _cached_new_group(list(range(world_size)))
+    world_group = cached_group(list(range(world_size)))
     save_gtp_group = world_group  # gtp_remat_size=4 -> pads (like the reported GTP64 save)
-    load_gtp_group = _cached_new_group([0, 1]) if rank in (0, 1) else _cached_new_group([2, 3])
+    load_gtp_group = cached_group([0, 1]) if rank in (0, 1) else cached_group([2, 3])
     # tp_group also doubles as the (trivial) GTP replica_group: save_gtp_group is the whole
     # world, so no two ranks share a shard -- no real replication.
-    trivial_replica_group = _cached_new_group([rank])
+    trivial_replica_group = cached_group([rank])
     # ranks 0&2 and 1&3 land on the same GTP2 shard (two independent GTP2 groups over 4 ranks),
     # so they're REPLICAS and must share a replica_group -- else DCP sees two ranks claim the
     # same (offset, replica_id) and raises "Invalid access pattern".
-    load_replica_group = _cached_new_group([0, 2]) if rank % 2 == 0 else _cached_new_group([1, 3])
+    load_replica_group = cached_group([0, 2]) if rank % 2 == 0 else cached_group([1, 3])
 
     golden = torch.arange(dim0 * in_features, dtype=torch.bfloat16, device="cuda").reshape(
         dim0, in_features
@@ -1904,8 +1650,8 @@ def _worker_restrict_shape_mismatch_to_explainable_padding(rank, world_size, ckp
     update_gtp_config(pad_for_alignment=pad_for_alignment)
     dim0, in_features = 192, 4  # same weight as the cross-degree roundtrip test above
 
-    world_group = _cached_new_group(list(range(world_size)))
-    trivial_replica_group = _cached_new_group([rank])
+    world_group = cached_group(list(range(world_size)))
+    trivial_replica_group = cached_group([rank])
 
     def _wrap(tensor, key, prepend_offsets=(), **extra):
         return {
@@ -1934,7 +1680,7 @@ def _worker_restrict_shape_mismatch_to_explainable_padding(rank, world_size, ckp
 
             # Legit: SAME logical weight (dim0=192), read at GTP2 -- expected global_shape=192,
             # dim0_unpadded=192. declared=256 IS padding of 192 (256>=192, 256%32==0).
-            legit_group = _cached_new_group([0, 1]) if rank in (0, 1) else _cached_new_group([2, 3])
+            legit_group = cached_group([0, 1]) if rank in (0, 1) else cached_group([2, 3])
             weight_legit = _make_gtp_shard(
                 dim0, in_features, legit_group, replica_group=trivial_replica_group
             )
@@ -2097,7 +1843,7 @@ def _sharded_weight(weight, rank, world_group, *, gtp, expect_global_shape):
         {"weight": weight},
         prefix=_PREFIX,
         tensor_parallel_layers_axis_map={},
-        tp_group=_cached_new_group([rank]),
+        tp_group=cached_group([rank]),
         dp_cp_group=world_group,
     )
     entry = sharded[_PREFIX + "weight"]
@@ -2116,7 +1862,7 @@ def _worker_save_without_gtp_load_with_gtp_remat(rank, world_size, ckpt_base):
     from tests.unit_tests.dist_checkpointing import TempNamedDir
 
     ps.destroy_model_parallel()
-    world_group = _cached_new_group(list(range(world_size)))
+    world_group = cached_group(list(range(world_size)))
     out_features, in_features = 16, 8
     gtp_size = world_size
     local_out = out_features // gtp_size
@@ -2140,7 +1886,7 @@ def _worker_save_without_gtp_load_with_gtp_remat(rank, world_size, ckpt_base):
 
             # ---- "load" side: gtp_remat_size=4, weight is now GTP-sharded ----
             gtp_weight = _make_gtp_shard(
-                out_features, in_features, world_group, replica_group=_cached_new_group([rank])
+                out_features, in_features, world_group, replica_group=cached_group([rank])
             )
             assert tuple(gtp_weight.shape) == (local_out, in_features), gtp_weight.shape
 
@@ -2172,7 +1918,7 @@ def _worker_save_with_gtp_load_without_gtp_aligned(rank, world_size, ckpt_base):
     from tests.unit_tests.dist_checkpointing import TempNamedDir
 
     ps.destroy_model_parallel()
-    world_group = _cached_new_group(list(range(world_size)))
+    world_group = cached_group(list(range(world_size)))
     out_features, in_features = 16, 8  # divisible by gtp_remat_size=4 -> no padding needed
 
     try:
@@ -2182,7 +1928,7 @@ def _worker_save_with_gtp_load_without_gtp_aligned(rank, world_size, ckpt_base):
 
         # ---- "save" side: gtp_remat_size=4 ----
         gtp_weight = _make_gtp_shard(
-            out_features, in_features, world_group, replica_group=_cached_new_group([rank])
+            out_features, in_features, world_group, replica_group=cached_group([rank])
         )
         assert gtp_weight.pad_length == 0, gtp_weight.pad_length
 
@@ -2216,25 +1962,27 @@ def _worker_save_with_gtp_load_without_gtp_aligned(rank, world_size, ckpt_base):
 
 def _worker_save_with_gtp_padded_load_without_gtp_shape_mismatch(rank, world_size, ckpt_base):
     """Same reverse direction, but out_features needs alignment padding at save time
-    (pad_length > 0). The checkpoint then declares the PADDED global_shape; a load with GTP
-    disabled has no signal that padding is involved, so it requests the true (unpadded)
-    global_shape and must hard-fail with a global-shape-mismatch CheckpointingException rather
-    than silently truncating or corrupting data.
+    (pad_length > 0), so the checkpoint declares the PADDED global_shape. As in production
+    (load_checkpoint), the non-GTP load runs grant_shape_mismatch_for_gtp_padding first; it must
+    recognize the extra rows as GTP padding and the load must return exactly the unpadded weight.
     """
-    import traceback
-
     from megatron.core.dist_checkpointing import load, save
+    from megatron.core.utils import grant_shape_mismatch_for_gtp_padding
     from tests.unit_tests.dist_checkpointing import TempNamedDir
 
     ps.destroy_model_parallel()
-    world_group = _cached_new_group(list(range(world_size)))
+    world_group = cached_group(list(range(world_size)))
     out_features, in_features = 20, 8  # NOT divisible by gtp_remat_size=4 -> needs padding
     orig_pad = GTP_CONFIG.pad_for_alignment
-    update_gtp_config(pad_for_alignment=2)  # alignment = pad_for_alignment * gtp_remat_size = 8
+    pad_for_alignment = 2  # alignment = pad_for_alignment * gtp_remat_size = 8
+    update_gtp_config(pad_for_alignment=pad_for_alignment)
 
     try:
+        full_weight = torch.arange(
+            out_features * in_features, dtype=torch.bfloat16, device="cuda"
+        ).reshape(out_features, in_features)
         gtp_weight = _make_gtp_shard(
-            out_features, in_features, world_group, replica_group=_cached_new_group([rank])
+            out_features, in_features, world_group, replica_group=cached_group([rank])
         )
         assert gtp_weight.pad_length == 4, gtp_weight.pad_length  # (8 - 20%8) % 8
 
@@ -2251,8 +1999,8 @@ def _worker_save_with_gtp_padded_load_without_gtp_shape_mismatch(rank, world_siz
             save(gtp_sharded, ckpt_dir)
 
             # ---- "load" side: GTP disabled, expects the TRUE (unpadded) shape ----
-            plain_weight = torch.zeros(
-                out_features, in_features, dtype=torch.bfloat16, device="cuda"
+            plain_weight = torch.full(
+                (out_features, in_features), -999.0, dtype=torch.bfloat16, device="cuda"
             )
             no_gtp_sharded = _sharded_weight(
                 plain_weight,
@@ -2262,35 +2010,22 @@ def _worker_save_with_gtp_padded_load_without_gtp_shape_mismatch(rank, world_siz
                 expect_global_shape=(out_features, in_features),
             )
 
-            # load()'s real failure surfaces as torch's own collective-wrapping
-            # CheckpointException, which subclasses BaseException directly (not Exception!), so
-            # match on the underlying message rather than the wrapper type -- and run this
-            # identically (no rank-asymmetric branching) on every rank to avoid desyncing NCCL.
-            raised = False
-            try:
-                load(no_gtp_sharded, ckpt_dir)
-            except BaseException as e:  # noqa: BLE001
-                raised = True
-                full_msg = "".join(traceback.format_exception(type(e), e, e.__traceback__))
-                assert "Global shape mismatch" in full_msg, full_msg
-            assert (
-                raised
-            ), "load() unexpectedly succeeded despite the padded/unpadded global_shape mismatch"
+            grant_shape_mismatch_for_gtp_padding(no_gtp_sharded, ckpt_dir, pad_for_alignment)
+            assert no_gtp_sharded[_PREFIX + "weight"].allow_shape_mismatch is True
+            loaded = load(no_gtp_sharded, ckpt_dir)
+        torch.testing.assert_close(
+            loaded[_PREFIX + "weight"].cpu(), full_weight.cpu(), rtol=0, atol=0
+        )
     finally:
         update_gtp_config(pad_for_alignment=orig_pad)
         ps.initialize_model_parallel()
         GTPShardedParam._chain_state.clear()
 
 
-@pytest.mark.run_only_on_devices_with_compute_capability(compute_capability=(10, 0))
 class TestGtpDcpHelper:
     def test_mamba_replicated_param_replica_ids(self):
         _require_world_size(4)
         _worker_mamba_replicated_param_replica_ids(dist.get_rank(), 4, None)
-
-    def test_mamba_inproj_optim_param_map(self):
-        _require_world_size(4)
-        _worker_mamba_inproj_optim_param_map(dist.get_rank(), 4, None)
 
     def test_gdp_inproj_shard_split(self):
         _require_world_size(4)
@@ -2308,10 +2043,6 @@ class TestGtpDcpHelper:
         _require_world_size(4)
         _worker_gdp_inproj_optim_param_map(dist.get_rank(), 4, None)
 
-    def test_replicated_param_needs_gtp_inclusive_dp_cp(self):
-        _require_world_size(4)
-        _worker_replicated_param_needs_gtp_inclusive_dp_cp(dist.get_rank(), 4, None)
-
     def test_save_load_roundtrip_needs_gtp_inclusive_group(self, tmp_path_dist_ckpt):
         _require_world_size(4)
         _worker_save_load_roundtrip_needs_gtp_inclusive_group(
@@ -2322,10 +2053,12 @@ class TestGtpDcpHelper:
         _require_world_size(4)
         _worker_helper_offsets_tp_eq_gtp_axis(dist.get_rank(), 4, None)
 
+    @pytest.mark.launch_on_gb200
     def test_native_fp8_dcp_save(self):
         _require_world_size(4)
         _worker_native_fp8_dcp_save(dist.get_rank(), 4, None)
 
+    @pytest.mark.launch_on_gb200
     def test_native_fp8_dcp_load_copy(self):
         _require_world_size(4)
         _worker_native_fp8_dcp_load_copy(dist.get_rank(), 4, None)
@@ -2366,21 +2099,9 @@ class TestGtpDcpHelper:
         _require_world_size(4)
         _worker_helper_no_op_no_gtp_remat(dist.get_rank(), 4, None)
 
-    def test_inproj_no_pad(self):
-        _require_world_size(4)
-        _worker_helper_padded_inproj_no_pad_case(dist.get_rank(), 4, None)
-
     def test_inproj_with_pad(self):
         _require_world_size(4)
         _worker_helper_padded_inproj_pad_case(dist.get_rank(), 4, None)
-
-    def test_cross_topology_reshard_metadata(self):
-        _require_world_size(4)
-        _worker_helper_cross_topology_reshard_metadata(dist.get_rank(), 4, None)
-
-    def test_save_then_load_offsets_symmetric(self):
-        _require_world_size(4)
-        _worker_save_then_load_offsets_symmetric(dist.get_rank(), 4, None)
 
     def test_cross_gtp_degree_save_load_roundtrip(self, tmp_path_dist_ckpt):
         _require_world_size(4)

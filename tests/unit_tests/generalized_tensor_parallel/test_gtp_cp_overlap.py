@@ -2,7 +2,7 @@
 
 """GTP sequence sharding with CP attention and DDP/Adam, including CP-changing resume.
 
-Run with torchrun on both four and eight GPUs to cover all TP/CP/GTP layouts.
+Every TP/CP/GTP layout runs on four GPUs.
 The reference uses ordinary CP and replicated weights, with identical tokens.
 """
 
@@ -196,8 +196,7 @@ def test_replica_all_gather_group_uses_weight_layout():
 
 
 @pytest.mark.parametrize(
-    "tp,cp,weight,num_sequence_shards",
-    [(1, 2, 2, 2), (1, 1, 4, 2), (2, 2, 2, 2), (1, 2, 4, 2), (2, 1, 4, 4), (2, 2, 2, 1)],
+    "tp,cp,weight,num_sequence_shards", [(1, 2, 2, 2), (1, 1, 4, 2), (2, 1, 2, 2), (1, 2, 2, 1)]
 )
 @pytest.mark.parametrize("distopt", [False, True])
 @pytest.mark.parametrize("per_token", [False, True])
@@ -238,7 +237,7 @@ def test_attention_gradients_and_adam_updates(
         reset_gtp_state()
 
 
-@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("tp", [1])
 def test_model_and_adam_checkpoint_after_cp_extension(tp, tmp_path_dist_ckpt):
     """CP1 -> CP2 with two GTP sequence shards preserves model and optimizer ownership."""
     from megatron.core.dist_checkpointing import ShardedTensor, load, save

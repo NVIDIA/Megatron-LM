@@ -26,6 +26,7 @@ from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _requires_multi_gpu,
     _run_distributed,
     _torchrun_dist_init,
+    cached_group,
     reset_fp8_state,
     reset_gtp_globals,
 )
@@ -94,7 +95,7 @@ def _pick_permuted_gtp_group(rank, mpu_ranks):
     my_groups = {}  # sorted pair -> this rank's group in that pairing
     for pairs in _PAIRINGS.values():
         for pair in pairs:
-            group = dist.new_group(ranks=pair)
+            group = cached_group(pair)
             if rank in pair:
                 my_groups[tuple(sorted(pair))] = group
 
@@ -390,14 +391,14 @@ def _worker_seed_custom_gtp_groups_without_mpu(rank, world_size, port):
 
     singleton_group = None
     for group_rank in range(world_size):
-        group = dist.new_group([group_rank])
+        group = cached_group([group_rank])
         if rank == group_rank:
             singleton_group = group
 
     pairing_groups = {}
     for name, pairs in _PAIRINGS.items():
         for pair in pairs:
-            group = dist.new_group(pair)
+            group = cached_group(pair)
             if rank in pair:
                 pairing_groups[name] = group
 
