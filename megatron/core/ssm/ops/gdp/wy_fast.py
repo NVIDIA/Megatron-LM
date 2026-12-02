@@ -1,9 +1,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Deprecated import path; use ``megatron.core.ops.ssm.gdp.wy_fast``."""
+"""Deprecated import path; use ``megatron.core.ops.ssm.gdp.kernels.wy_fast``."""
 
 from megatron.core.ops._compat import deprecated_module
 
 __getattr__, __dir__ = deprecated_module(
-    __name__, "megatron.core.ops.ssm.gdp.wy_fast", removal_version="0.24"
+    __name__, "megatron.core.ops.ssm.gdp.kernels.wy_fast", removal_version="0.24"
 )

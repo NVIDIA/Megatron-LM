@@ -16,8 +16,8 @@ Oracle layering (mirrors the ReplaySSM upstream test suite):
 import pytest
 import torch
 
-from megatron.core.ops.ssm.mamba2.mamba_ssm import selective_state_update
-from megatron.core.ops.ssm.mamba2.mamba_ssm_replay import (
+from megatron.core.ops.ssm.mamba2.kernels.mamba_ssm import selective_state_update
+from megatron.core.ops.ssm.mamba2.kernels.mamba_ssm_replay import (
     commit_replayssm_spec,
     selective_state_update_replayssm_spec,
 )

@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
-from megatron.core.ops.ssm.gdp.common import CHUNK_SIZE as GDP_CHUNK_SIZE
+from megatron.core.ops.ssm.gdp.kernels.common import CHUNK_SIZE as GDP_CHUNK_SIZE
 
 from .attention_context.mamba_metadata import PrefixCachedMambaMetadata
 from .prefix_cache_registry import PrefixCacheRegistry

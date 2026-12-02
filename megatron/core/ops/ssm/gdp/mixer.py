@@ -122,19 +122,21 @@ except ImportError:
 # the pip `flash-linear-attention` / `causal_conv1d` ones. The fork is
 # forward-only and CUDA-graph safe, so training (which owns the backward pass)
 # keeps calling upstream.
-from megatron.core.ops.ssm.common.causal_conv1d_triton import causal_conv1d_update
-from megatron.core.ops.ssm.common.causal_conv1d_varlen import (
+from megatron.core.ops.ssm.common.kernels.causal_conv1d_triton import causal_conv1d_update
+from megatron.core.ops.ssm.common.kernels.causal_conv1d_varlen import (
     causal_conv1d_varlen_carry_states,
     causal_conv1d_varlen_fn,
 )
-from megatron.core.ops.ssm.common.intermediate_extraction import (
+from megatron.core.ops.ssm.common.kernels.intermediate_extraction import (
     scatter_intermediate_conv,
     scatter_intermediate_ssm,
 )
-from megatron.core.ops.ssm.gdp.chunk import chunk_gated_delta_product_varlen
-from megatron.core.ops.ssm.gdp.common import CHUNK_SIZE as GDP_INFERENCE_CHUNK_SIZE
-from megatron.core.ops.ssm.gdp.fused_recurrent import fused_recurrent_gated_delta_rule_update
-from megatron.core.ops.ssm.gdp.prepare import gdp_decode_prepare, gdp_prefill_prepare
+from megatron.core.ops.ssm.gdp.kernels.chunk import chunk_gated_delta_product_varlen
+from megatron.core.ops.ssm.gdp.kernels.common import CHUNK_SIZE as GDP_INFERENCE_CHUNK_SIZE
+from megatron.core.ops.ssm.gdp.kernels.fused_recurrent import (
+    fused_recurrent_gated_delta_rule_update,
+)
+from megatron.core.ops.ssm.gdp.kernels.prepare import gdp_decode_prepare, gdp_prefill_prepare
 
 logger = logging.getLogger(__name__)
 
@@ -1244,8 +1246,8 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
     # ``DynamicInferenceContext``.
     #
     # Both hooks are CUDA-graph capturable. They run the forked Triton kernels
-    # under `megatron/core/ops/ssm/gdp` (plus the forked conv kernels in
-    # `ops/ssm/common`), which take precomputed metadata instead of deriving it with
+    # under `megatron/core/ops/ssm/gdp/kernels` (plus the forked conv kernels in
+    # `ops/ssm/common/kernels`), which take precomputed metadata instead of deriving it with
     # a device-to-host sync, and which treat a `-1` entry in `batch_indices` as
     # a padding request: zero output, no state access. A graph captured at a
     # rounded-up batch shape therefore replays correctly for any smaller real

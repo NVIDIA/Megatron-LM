@@ -309,7 +309,8 @@ def test_forwarder_import_is_lazy(old, targets, monkeypatch):
         if not any(old in str(item.message) for item in caught):
             module = importlib.reload(module)
     assert any(old in str(item.message) and targets[0] in str(item.message) for item in caught)
-    if old == 'megatron.core.ssm.ops':
+    if old.startswith('megatron.core.ssm.'):
+        # The SSM move lands in 0.22; its forwarders go two minor releases later.
         assert any('Megatron Core 0.24' in str(item.message) for item in caught)
     assert not hasattr(module, '__wrapped__')
 
@@ -396,44 +397,22 @@ def test_package_child_import_stays_lazy(monkeypatch):
 
 
 def test_old_ssm_entry_points_preserve_missing_dependency_behavior(monkeypatch):
-    """Optional exports bind on first use, keep their patches, and retry on package reload."""
-    old_name = 'megatron.core.ssm.ops'
-    exports = EXPORTS[old_name]
-    # Exercise the real package in isolation, including when other tests already resolved it.
-    spec = importlib.util.find_spec(old_name)
-    old = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, old_name, old)
-    for home in exports.values():
-        monkeypatch.setitem(sys.modules, home, None)
-    with pytest.warns(DeprecationWarning):
-        spec.loader.exec_module(old)
+    """The historical optional entry points still return None when kernels are absent."""
+    kernels = set(EXPORTS['megatron.core.ssm.ops'].values())
+    real_import = _compat.import_module
+
+    def unavailable(name):
+        if name in kernels:
+            raise ImportError('optional kernel unavailable')
+        return real_import(name)
+
+    monkeypatch.setattr(_compat, 'import_module', unavailable)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', DeprecationWarning)
+        old = importlib.import_module('megatron.core.ssm.ops')
     assert old.__all__ == ['mamba_chunk_scan_combined_varlen', 'causal_conv1d_varlen_fn']
-
-    for name, home in exports.items():
-        # The first use may be a direct write to an unavailable export.
-        replacement = object()
-        setattr(old, name, replacement)
-        with mock.patch.object(old, name, object()) as nested:
-            assert getattr(old, name) is nested
-        assert getattr(old, name) is replacement
-        delattr(old, name)
-        assert getattr(old, name) is None
-
-        implementation = ModuleType(home)
-        setattr(implementation, name, object())
-        monkeypatch.setitem(sys.modules, home, implementation)
-        assert getattr(old, name) is None
-
-    with pytest.warns(DeprecationWarning):
-        importlib.reload(old)
-    for name, home in exports.items():
-        implementation = sys.modules[home]
-        kernel = getattr(implementation, name)
-        assert getattr(old, name) is kernel
-        monkeypatch.setitem(sys.modules, home, None)
-        with mock.patch.object(old, name, object()) as replacement:
-            assert getattr(implementation, name) is replacement
-        assert getattr(old, name) is kernel
+    assert old.mamba_chunk_scan_combined_varlen is None
+    assert old.causal_conv1d_varlen_fn is None
     # The fallback belongs to the deprecated path only; the canonical package exports nothing.
     assert not hasattr(importlib.import_module('megatron.core.ops.ssm'), '__all__')
 

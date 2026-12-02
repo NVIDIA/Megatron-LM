@@ -2,7 +2,7 @@
 
 """Deprecated import path; use ``megatron.core.ops.ssm.gated_delta``.
 
-The historical package-level names resolve from the modules that define them.
+The historical names resolve from the modules that define them.
 """
 
 from megatron.core.ops._compat import deprecated_module

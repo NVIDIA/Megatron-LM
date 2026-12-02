@@ -447,7 +447,7 @@ def test_moved_ssm_kernel_keeps_explicit_scope_and_invariant(scope_suffix, expec
     from megatron.core.tuning import interception
 
     legacy_root = "megatron.core.ssm"
-    module = "megatron.core.ops.ssm.gdp.chunk_h"
+    module = "megatron.core.ops.ssm.gdp.kernels.chunk_h"
     tuner = _Autotuner([CHEAP, FAST], module=module)
     policy = AutotunePolicy(
         modules=(legacy_root + scope_suffix,),
@@ -460,7 +460,7 @@ def test_moved_ssm_kernel_keeps_explicit_scope_and_invariant(scope_suffix, expec
 
 
 def test_moved_ssm_kernel_uses_legacy_tuning_table(tmp_path):
-    module = "megatron.core.ops.ssm.mamba2.ssd_bmm"
+    module = "megatron.core.ops.ssm.mamba2.kernels.ssd_bmm"
     tuner = _Autotuner([CHEAP, FAST], module=module)
     legacy = "megatron.core.ssm.ops.mamba2.ssd_bmm._fake_kernel"
     entries = {

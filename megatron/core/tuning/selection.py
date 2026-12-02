@@ -70,10 +70,11 @@ def kernel_module_names(autotuner) -> tuple[str, ...]:
     module = kernel_module(autotuner)
     prefix = "megatron.core.ops.ssm."
     if module.startswith(prefix):
-        suffix = module.removeprefix(prefix)
-        if suffix.startswith(("common.", "gdp.", "mamba2.")):
-            # These kernel families retained their relative module names in the SSM move.
-            return module, f"megatron.core.ssm.ops.{suffix}"
+        family, kernels, name = module.removeprefix(prefix).partition(".kernels.")
+        if kernels and family in ("common", "gdp", "mamba2"):
+            # The SSM move put these families' kernels in a ``kernels`` package; scopes
+            # and tables recorded before it name the old kernel module.
+            return module, f"megatron.core.ssm.ops.{family}.{name}"
     return (module,)
 
 

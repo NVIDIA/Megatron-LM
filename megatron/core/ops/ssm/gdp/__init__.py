@@ -1,16 +1,29 @@
-# Copyright (c) 2023-2026 Songlin Yang, Yu Zhang, Zhiyuan Li
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-#
-# The inference kernels in this package are forked from the Gated Delta Product kernels
-# in flash-linear-attention v0.5.1
-# (https://github.com/fla-org/flash-linear-attention), licensed under the MIT
-# license. See the LICENSE file in the repository root.
 
-"""Gated Delta Product mixer, context parallelism and inference kernels.
+"""Gated Delta Product (GDP): a gated delta rule with several Householder updates per token.
 
-The mixer owns its projection weights and checkpoint mappings. Training uses
-the configured GDP backend. Static-batching prefill uses flash-linear-attention.
-Both static and dynamic decode use the local recurrent update, and dynamic
-prefill uses the local variable-length chunk kernel. The inference kernels
-derive from flash-linear-attention v0.5.1.
+``mixer.GatedDeltaProductMixer`` takes ``hidden_states`` ``[s, b, h]`` and returns
+``(out, out_bias)``. Its fused ``in_proj`` packs ``[z | V x M | K x M | Q | b x M | a]`` for
+``M = gdp_num_householder`` updates per token, and the causal convolution covers the value,
+key and query sections. Packed THD input needs batch 1 and reads ``PackedSeqParams.seq_idx``
+and ``cu_seqlens_q_padded`` (else ``cu_seqlens_q``).
+
+* ``mixer`` -- ``GatedDeltaProductMixer``: parameters, the training and inference paths, and
+  the checkpoint mapping, which saves the fused projection and convolution as per-copy
+  sections.
+* ``context_parallel`` -- ``GDPContextParallel``, head-partitioned context parallelism: an
+  all-to-all over ``pg_collection.cp`` maps sequence shards to head shards. Chunkwise CP
+  (``linear_cp_mode="chunkwise"``), which keeps every head on each rank, is in
+  ``ops.ssm.context_parallel``.
+* ``kernels`` -- the inference-only fork of flash-linear-attention's GDP kernels, and the
+  chunk descriptors the inference context precomputes for them.
+
+``gdp_backend`` chooses the training recurrence: the cuDNN frontend (``cudnn``, the default)
+or flash-linear-attention (``fla``). Static-batching prefill uses flash-linear-attention;
+decode and dynamic-batching prefill use ``kernels``, whatever the training backend. There is
+no Torch reference: ``deterministic_mode`` only requires a deterministic convolution.
+
+Dynamic-batching state is allocated by the inference context from
+``mamba_state_shapes_per_request``, one conv state and one SSM state per request, and the
+``ssm_decode`` and ``ssm_prefill`` hooks update it in place.
 """

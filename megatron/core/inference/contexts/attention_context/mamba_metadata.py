@@ -5,8 +5,11 @@ from typing import Optional, Tuple
 import torch
 
 from megatron.core.inference.batch_dimensions_utils import InferenceBatchDimensions
-from megatron.core.ops.ssm.gdp.common import CHUNK_SIZE as GDP_CHUNK_SIZE
-from megatron.core.ops.ssm.gdp.metadata import build_gdp_chunk_descriptors, max_gdp_chunk_counts
+from megatron.core.ops.ssm.gdp.kernels.common import CHUNK_SIZE as GDP_CHUNK_SIZE
+from megatron.core.ops.ssm.gdp.kernels.metadata import (
+    build_gdp_chunk_descriptors,
+    max_gdp_chunk_counts,
+)
 
 # Maximum intermediate state extraction offsets per request. The 3 candidates
 # are: KV divergence boundary, last block-aligned boundary, and penultimate

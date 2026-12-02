@@ -13,7 +13,7 @@ import torch
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.ops.ssm.common import causal_conv1d_cp as causal_conv1d_module
 from megatron.core.ops.ssm.common.causal_conv1d_cp import assert_causal_conv1d_deterministic
-from megatron.core.ops.ssm.mamba2.cudnn_ssd import cudnn_mamba2_unsupported_reason
+from megatron.core.ops.ssm.mamba2.kernels.cudnn_ssd import cudnn_mamba2_unsupported_reason
 from megatron.core.ops.ssm.mamba2.mixer import CudnnMambaSplitConv1dScan, MambaMixer
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection

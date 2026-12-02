@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
-from megatron.core.ops.ssm.mamba2.cudnn_ssd import (
+from megatron.core.ops.ssm.mamba2.kernels.cudnn_ssd import (
     _cudnn_mamba2_import_error,
     _ensure_stride,
     cudnn_mamba2_unsupported_reason,

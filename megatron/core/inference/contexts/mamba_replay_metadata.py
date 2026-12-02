@@ -22,7 +22,7 @@ from torch import Tensor
 
 from megatron.core.inference.config import MambaInferenceStateConfig
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
-from megatron.core.ops.ssm.mamba2.mamba_ssm_replay import commit_replayssm_spec
+from megatron.core.ops.ssm.mamba2.kernels.mamba_ssm_replay import commit_replayssm_spec
 
 # dt drives the cumulative decay replay, so its cache stays fp32 regardless of state dtype.
 _DT_CACHE_DTYPE = torch.float32

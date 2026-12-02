@@ -29,7 +29,7 @@ def test_causal_conv1d_update_slot_past_2pow31():
         pytest.skip("not enough free GPU memory")
     code = f"""
         import torch
-        from megatron.core.ops.ssm.common.causal_conv1d_triton import causal_conv1d_update
+        from megatron.core.ops.ssm.common.kernels.causal_conv1d_triton import causal_conv1d_update
         # A subprocess starts on GPU 0 unless it explicitly selects its rank's device.
         torch.cuda.set_device({device})
         S, dim, W = {S}, {dim}, {W}

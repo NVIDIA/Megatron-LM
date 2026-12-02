@@ -92,7 +92,7 @@ def test_full_mean_under_batch_invariant_mode():
 
 def test_batch_invariant_mode_pins_mamba_scan_kernels():
     """Rollout must pin the five in-tree forward kernels to the training tile sizes."""
-    from megatron.core.ops.ssm.mamba2 import (
+    from megatron.core.ops.ssm.mamba2.kernels import (
         ssd_bmm,
         ssd_chunk_scan,
         ssd_chunk_state,

@@ -23,10 +23,12 @@ from megatron.core.inference.contexts.attention_context.triton.tensor_ops import
 )
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.ssm.common.causal_conv1d_cp import assert_causal_conv1d_deterministic
-from megatron.core.ops.ssm.common.causal_conv1d_triton import causal_conv1d_update
-from megatron.core.ops.ssm.common.causal_conv1d_varlen import causal_conv1d_varlen_carry_states
 from megatron.core.ops.ssm.common.inference import SSMDynamicInferenceMixin
-from megatron.core.ops.ssm.common.intermediate_extraction import (
+from megatron.core.ops.ssm.common.kernels.causal_conv1d_triton import causal_conv1d_update
+from megatron.core.ops.ssm.common.kernels.causal_conv1d_varlen import (
+    causal_conv1d_varlen_carry_states,
+)
+from megatron.core.ops.ssm.common.kernels.intermediate_extraction import (
     scatter_intermediate_conv,
     scatter_intermediate_ssm,
 )
@@ -35,13 +37,15 @@ from megatron.core.ops.ssm.common.sharding import (
     _split_tensor_factory,
     _validate_dynamic_cp_head_geometry,
 )
-from megatron.core.ops.ssm.mamba2.batch_invariant_decode import MambaBatchInvariantDecode
-from megatron.core.ops.ssm.mamba2.cudnn_ssd import (
+from megatron.core.ops.ssm.mamba2.kernels.batch_invariant_decode import MambaBatchInvariantDecode
+from megatron.core.ops.ssm.mamba2.kernels.cudnn_ssd import (
     cudnn_mamba2_unsupported_reason,
     cudnn_mamba_split_conv1d_scan_combined,
 )
-from megatron.core.ops.ssm.mamba2.mamba_ssm import selective_state_update
-from megatron.core.ops.ssm.mamba2.mamba_ssm_replay import selective_state_update_replayssm_spec
+from megatron.core.ops.ssm.mamba2.kernels.mamba_ssm import selective_state_update
+from megatron.core.ops.ssm.mamba2.kernels.mamba_ssm_replay import (
+    selective_state_update_replayssm_spec,
+)
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
@@ -91,7 +95,7 @@ except ImportError:
     HAVE_MAMBA_SSM = False
 
 try:
-    from megatron.core.ops.ssm.mamba2.ssd_combined import mamba_chunk_scan_combined_varlen
+    from megatron.core.ops.ssm.mamba2.kernels.ssd_combined import mamba_chunk_scan_combined_varlen
 
     HAVE_SSM_OPS_VARLEN = True
 except ImportError:
@@ -1176,7 +1180,9 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         )
 
         xBC_pre_conv = xBC if intermediate_conv_out is not None else None
-        from megatron.core.ops.ssm.common.causal_conv1d_varlen import causal_conv1d_varlen_fn
+        from megatron.core.ops.ssm.common.kernels.causal_conv1d_varlen import (
+            causal_conv1d_varlen_fn,
+        )
 
         xBC_out = causal_conv1d_varlen_fn(
             x=xBC.squeeze(0).contiguous(),

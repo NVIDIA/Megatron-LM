@@ -36,10 +36,18 @@ EXEMPT_LABEL = "determinism-exempt"
 
 # Directories whose every ``.py`` file must be registered, except ``__init__.py`` and a deprecated
 # import path left by a move, which only forwards to the module that now holds the kernel.
-# ``megatron/core/ops`` is not one: its families keep operation modules (such as the norm
-# modules) beside their kernels. Its kernel files are registered below by path, and new ones are
-# found by ``KERNEL_CONTENT_PATTERNS``.
-KERNEL_DIRECTORIES: Tuple[str, ...] = ("megatron/core/fusions", "megatron/core/ssm/ops")
+# ``megatron/core/ops`` as a whole is not one: its families keep operation modules (mixers, norm
+# modules, context-parallel transforms) beside their kernels. A family's ``kernels/`` package
+# holds only kernels, so it is one. Kernel files elsewhere in ``ops`` are registered below by
+# path, and new ones are found by ``KERNEL_CONTENT_PATTERNS``. ``megatron/core/ssm/ops`` holds
+# only deprecated forwarders now; it stays listed so that code added there is registered.
+KERNEL_DIRECTORIES: Tuple[str, ...] = (
+    "megatron/core/fusions",
+    "megatron/core/ssm/ops",
+    "megatron/core/ops/ssm/common/kernels",
+    "megatron/core/ops/ssm/mamba2/kernels",
+    "megatron/core/ops/ssm/gdp/kernels",
+)
 
 # Regular expressions (``re.MULTILINE``) that mark a source file as kernel-bearing wherever
 # it lives. Matched against the file's current contents by both consumers.
@@ -637,12 +645,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="ssm_mamba2_varlen_kernels",
         sources=(
-            "megatron/core/ops/ssm/mamba2/ssd_combined.py",
-            "megatron/core/ops/ssm/mamba2/ssd_bmm.py",
-            "megatron/core/ops/ssm/mamba2/ssd_chunk_scan.py",
-            "megatron/core/ops/ssm/mamba2/ssd_chunk_state.py",
-            "megatron/core/ops/ssm/mamba2/ssd_state_passing.py",
-            "megatron/core/ops/ssm/mamba2/mamba_ssm.py",
+            "megatron/core/ops/ssm/mamba2/kernels/ssd_combined.py",
+            "megatron/core/ops/ssm/mamba2/kernels/ssd_bmm.py",
+            "megatron/core/ops/ssm/mamba2/kernels/ssd_chunk_scan.py",
+            "megatron/core/ops/ssm/mamba2/kernels/ssd_chunk_state.py",
+            "megatron/core/ops/ssm/mamba2/kernels/ssd_state_passing.py",
+            "megatron/core/ops/ssm/mamba2/kernels/mamba_ssm.py",
         ),
         tests=(K + "test_ssm_kernels.py",),
         kind="triton",
@@ -651,8 +659,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="ssm_mamba2_batch_invariant_decode",
         sources=(
-            "megatron/core/ops/ssm/mamba2/batch_invariant_decode.py",
-            "megatron/core/ops/ssm/mamba2/batch_invariant_decode_rows.py",
+            "megatron/core/ops/ssm/mamba2/kernels/batch_invariant_decode.py",
+            "megatron/core/ops/ssm/mamba2/kernels/batch_invariant_decode_rows.py",
         ),
         tests=("tests/unit_tests/ssm/ops/mamba2/test_batch_invariant_decode.py",),
         kind="triton",
@@ -660,7 +668,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="ssm_mamba2_replayssm_spec",
-        sources=("megatron/core/ops/ssm/mamba2/mamba_ssm_replay.py",),
+        sources=("megatron/core/ops/ssm/mamba2/kernels/mamba_ssm_replay.py",),
         tests=(K + "test_ssm_kernels.py",),
         kind="triton",
         training_path=False,
@@ -671,7 +679,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="ssm_mamba2_cudnn",
-        sources=("megatron/core/ops/ssm/mamba2/cudnn_ssd.py",),
+        sources=("megatron/core/ops/ssm/mamba2/kernels/cudnn_ssd.py",),
         tests=(K + "test_ssm_kernels.py", C + "test_ssm_conv1d.py"),
         kind="external-lib",
         notes="mamba_kernel_backend='cudnn': the cuDNN frontend's CuTe DSL Mamba-2 forward "
@@ -684,10 +692,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="ssm_common_kernels",
         sources=(
-            "megatron/core/ops/ssm/common/causal_conv1d_triton.py",
-            "megatron/core/ops/ssm/common/causal_conv1d_varlen.py",
-            "megatron/core/ops/ssm/common/intermediate_extraction.py",
-            "megatron/core/ops/ssm/common/determinism.py",
+            "megatron/core/ops/ssm/common/kernels/causal_conv1d_triton.py",
+            "megatron/core/ops/ssm/common/kernels/causal_conv1d_varlen.py",
+            "megatron/core/ops/ssm/common/kernels/intermediate_extraction.py",
+            "megatron/core/ops/ssm/common/kernels/determinism.py",
         ),
         tests=(K + "test_ssm_kernels.py", K + "test_inference_triton_pdl.py"),
         kind="triton",
@@ -698,17 +706,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="ssm_gdp_kernels",
         sources=(
-            "megatron/core/ops/ssm/gdp/chunk.py",
-            "megatron/core/ops/ssm/gdp/chunk_h.py",
-            "megatron/core/ops/ssm/gdp/chunk_o.py",
-            "megatron/core/ops/ssm/gdp/common.py",
-            "megatron/core/ops/ssm/gdp/cumsum.py",
-            "megatron/core/ops/ssm/gdp/fused_recurrent.py",
-            "megatron/core/ops/ssm/gdp/metadata.py",
-            "megatron/core/ops/ssm/gdp/prepare.py",
-            "megatron/core/ops/ssm/gdp/scaled_dot_kkt.py",
-            "megatron/core/ops/ssm/gdp/solve_tril.py",
-            "megatron/core/ops/ssm/gdp/wy_fast.py",
+            "megatron/core/ops/ssm/gdp/kernels/chunk.py",
+            "megatron/core/ops/ssm/gdp/kernels/chunk_h.py",
+            "megatron/core/ops/ssm/gdp/kernels/chunk_o.py",
+            "megatron/core/ops/ssm/gdp/kernels/common.py",
+            "megatron/core/ops/ssm/gdp/kernels/cumsum.py",
+            "megatron/core/ops/ssm/gdp/kernels/fused_recurrent.py",
+            "megatron/core/ops/ssm/gdp/kernels/metadata.py",
+            "megatron/core/ops/ssm/gdp/kernels/prepare.py",
+            "megatron/core/ops/ssm/gdp/kernels/scaled_dot_kkt.py",
+            "megatron/core/ops/ssm/gdp/kernels/solve_tril.py",
+            "megatron/core/ops/ssm/gdp/kernels/wy_fast.py",
             "megatron/core/ops/ssm/context_parallel/gdp.py",
         ),
         tests=(K + "test_ssm_kernels.py", K + "test_inference_triton_pdl.py"),
@@ -758,7 +766,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="ssm_triton_cache_manager",
-        sources=("megatron/core/ops/ssm/triton_cache_manager.py",),
+        sources=("megatron/core/ssm/triton_cache_manager.py",),
         kind="triton",
         exempt_reason="Triton compile-cache manager; no kernel.",
     ),
@@ -975,9 +983,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="dispatch",
         notes="Selects the pip causal_conv1d / mamba_ssm kernels (causal_conv1d_fn, "
         "mamba_chunk_scan_combined, mamba_split_conv1d_scan_combined, causal_conv1d_update_cuda) or "
-        "the Megatron forks (ops/ssm/common, ops/ssm/mamba2: varlen scan, causal_conv1d_update, "
-        "selective_state_update, ReplaySSM spec decode), or the cuDNN Mamba-2 training op "
-        "(ops/ssm/mamba2/cudnn_ssd.py). Module-level replay, on both training backends: "
+        "the Megatron forks (ops/ssm/common/kernels, ops/ssm/mamba2/kernels: varlen scan, "
+        "causal_conv1d_update, selective_state_update, ReplaySSM spec decode), or the cuDNN "
+        "Mamba-2 training op (ops/ssm/mamba2/kernels/cudnn_ssd.py). Module-level replay, on "
+        "both training backends: "
         "test_ssm_conv1d.py::TestMambaMixerDeterminism; "
         "kernels replayed piecewise in test_ssm_kernels.py. Runtime helper projections, "
         "convolution and CP collectives are replayed in runtime/test_ssm_replay.py.",

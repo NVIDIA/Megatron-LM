@@ -292,7 +292,7 @@ def _append_key_value_cache():
 
 
 def _causal_conv1d_update():
-    from megatron.core.ops.ssm.common.causal_conv1d_triton import causal_conv1d_update
+    from megatron.core.ops.ssm.common.kernels.causal_conv1d_triton import causal_conv1d_update
 
     batch, dim, width = 186, 2048, 4
     x = torch.empty(batch, dim, device="cuda", dtype=torch.bfloat16)
@@ -313,7 +313,9 @@ def _causal_conv1d_update():
 
 
 def _fused_recurrent_update():
-    from megatron.core.ops.ssm.gdp.fused_recurrent import fused_recurrent_gated_delta_rule_update
+    from megatron.core.ops.ssm.gdp.kernels.fused_recurrent import (
+        fused_recurrent_gated_delta_rule_update,
+    )
 
     batch, heads, value_heads, key_dim, value_dim = 64, 4, 8, 128, 128
     generator = torch.Generator(device="cuda").manual_seed(13)
@@ -350,7 +352,7 @@ def _fused_recurrent_update():
 
 
 def _gdp_decode_prepare():
-    from megatron.core.ops.ssm.gdp.prepare import gdp_decode_prepare
+    from megatron.core.ops.ssm.gdp.kernels.prepare import gdp_decode_prepare
 
     householder, heads, groups, head_dim, state_dim, tokens = 2, 8, 2, 64, 64, 186
     conv_dim = heads * head_dim * householder + (householder + 1) * groups * state_dim

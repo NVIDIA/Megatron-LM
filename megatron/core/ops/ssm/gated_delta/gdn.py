@@ -19,12 +19,12 @@ from megatron.core.inference.contexts.attention_context.triton.tensor_ops import
 )
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
-from megatron.core.ops.ssm.common.causal_conv1d_triton import causal_conv1d_update
-from megatron.core.ops.ssm.common.causal_conv1d_varlen import (
+from megatron.core.ops.ssm.common.inference import SSMDynamicInferenceMixin
+from megatron.core.ops.ssm.common.kernels.causal_conv1d_triton import causal_conv1d_update
+from megatron.core.ops.ssm.common.kernels.causal_conv1d_varlen import (
     causal_conv1d_varlen_carry_states,
     causal_conv1d_varlen_fn,
 )
-from megatron.core.ops.ssm.common.inference import SSMDynamicInferenceMixin
 from megatron.core.ops.ssm.gated_delta.common import (
     _GDNBase,
     a2a_cp_to_hp,
@@ -33,8 +33,10 @@ from megatron.core.ops.ssm.gated_delta.common import (
     get_parameter_local_cp,
     l2norm,
 )
-from megatron.core.ops.ssm.gdp.chunk import chunk_gated_delta_product_varlen
-from megatron.core.ops.ssm.gdp.fused_recurrent import fused_recurrent_gated_delta_rule_update
+from megatron.core.ops.ssm.gdp.kernels.chunk import chunk_gated_delta_product_varlen
+from megatron.core.ops.ssm.gdp.kernels.fused_recurrent import (
+    fused_recurrent_gated_delta_rule_update,
+)
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import (

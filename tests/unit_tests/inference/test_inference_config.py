@@ -25,7 +25,7 @@ from megatron.core.inference.config import (
 from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.inference.quantization.utils import resolve_mxfp8_backend
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
-from megatron.core.ops.ssm.gdp.common import CHUNK_SIZE as GDP_CHUNK_SIZE
+from megatron.core.ops.ssm.gdp.kernels.common import CHUNK_SIZE as GDP_CHUNK_SIZE
 from megatron.core.ops.ssm.gdp.mixer import GatedDeltaProductMixer
 from megatron.core.ops.ssm.mamba2.mixer import MambaMixer
 from megatron.core.process_groups_config import ProcessGroupCollection

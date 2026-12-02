@@ -24,10 +24,9 @@ from __future__ import annotations
 
 import sys
 import warnings
-from functools import cache
 from importlib import import_module
 from importlib.util import find_spec
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import Callable, Iterable, Mapping
 
 REMOVAL_VERSION = "0.22"  # two minor releases after the move landed in 0.20
@@ -104,7 +103,6 @@ def deprecated_module(
     old_name: str,
     *targets: str,
     exports: Mapping[str, str] | None = None,
-    optional_exports: Mapping[str, str] | None = None,
     removal_version: str = REMOVAL_VERSION,
 ) -> tuple[Callable[[str], object], Callable[[], list[str]]]:
     """Return ``(__getattr__, __dir__)`` for a forwarder at ``old_name``.
@@ -115,17 +113,10 @@ def deprecated_module(
     ``exports`` maps the names a historical package re-exported to the modules that define
     them. Those names resolve there and form the forwarder's ``__all__``, so the canonical
     package does not have to keep re-exporting them.
-
-    Names in ``optional_exports`` are additional re-exports that historically held ``None``
-    when their defining module could not be imported. The first access binds each name to
-    its owner until the forwarder is reloaded, so writes and their undo use the same owner.
     """
     if not targets:
         raise ValueError(f"{old_name}: a deprecated module needs at least one target.")
     exports = dict(exports or {})
-    optional_exports = dict(optional_exports or {})
-    exports.update(optional_exports)
-    fallback = SimpleNamespace(**dict.fromkeys(optional_exports)) if optional_exports else None
     warnings.warn(
         f"{old_name} is deprecated and will be removed in Megatron Core {removal_version}; "
         f"import from {targets[0]} instead.",
@@ -137,17 +128,8 @@ def deprecated_module(
         for target in targets:
             yield import_module(target)
 
-    @cache
-    def _optional_owner(name: str) -> object:
-        try:
-            return import_module(optional_exports[name])
-        except ImportError:
-            return fallback
-
     def _owner(name: str) -> object:
         """The module that defines ``name`` as this forwarder reads it, for attribute writes."""
-        if name in optional_exports:
-            return _optional_owner(name)
         if name in exports:
             return import_module(exports[name])
         if len(targets) == 1:
@@ -185,7 +167,7 @@ def deprecated_module(
         if name.startswith("__") and name.endswith("__") and name != "__all__":
             raise AttributeError(f"module {old_name!r} has no attribute {name!r}")
         if name in exports:
-            return getattr(_owner(name), name)
+            return getattr(import_module(exports[name]), name)
         submodule = _submodule(name)
         if submodule is not None:
             return submodule

@@ -36,7 +36,7 @@ try:
     import triton
     import triton.language as tl
 
-    from megatron.core.ops.ssm.mamba2.mamba_ssm import softplus
+    from megatron.core.ops.ssm.mamba2.kernels.mamba_ssm import softplus
 
     HAVE_TRITON = True
 except ImportError:

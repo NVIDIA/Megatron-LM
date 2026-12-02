@@ -31,9 +31,9 @@ import torch
 import triton
 import triton.language as tl
 
-from megatron.core.ops.ssm.mamba2.ssd_bmm import _bmm_chunk_fwd_kernel
-from megatron.core.ops.ssm.mamba2.ssd_chunk_scan import _chunk_scan_fwd_kernel
-from megatron.core.ops.ssm.mamba2.ssd_chunk_state import _chunk_state_fwd_kernel
+from megatron.core.ops.ssm.mamba2.kernels.ssd_bmm import _bmm_chunk_fwd_kernel
+from megatron.core.ops.ssm.mamba2.kernels.ssd_chunk_scan import _chunk_scan_fwd_kernel
+from megatron.core.ops.ssm.mamba2.kernels.ssd_chunk_state import _chunk_state_fwd_kernel
 
 # One MMA M tile: the row scan's M extent.
 ROW_BLOCK_SIZE_M = 16

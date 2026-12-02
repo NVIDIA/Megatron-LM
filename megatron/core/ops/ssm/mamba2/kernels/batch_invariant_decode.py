@@ -7,16 +7,16 @@ import torch
 import triton
 import triton.language as tl
 
-from megatron.core.ops.ssm.mamba2.batch_invariant_decode_rows import (
+from megatron.core.ops.ssm.mamba2.kernels.batch_invariant_decode_rows import (
     bmm_rows,
     chunk_scan_rows,
     chunk_state_passing_rows,
     row_kernel_configs,
 )
-from megatron.core.ops.ssm.mamba2.ssd_bmm import _bmm_chunk_fwd
-from megatron.core.ops.ssm.mamba2.ssd_chunk_scan import _chunk_scan_fwd
-from megatron.core.ops.ssm.mamba2.ssd_chunk_state import _chunk_cumsum_fwd, _chunk_state_fwd
-from megatron.core.ops.ssm.mamba2.ssd_state_passing import _state_passing_fwd
+from megatron.core.ops.ssm.mamba2.kernels.ssd_bmm import _bmm_chunk_fwd
+from megatron.core.ops.ssm.mamba2.kernels.ssd_chunk_scan import _chunk_scan_fwd
+from megatron.core.ops.ssm.mamba2.kernels.ssd_chunk_state import _chunk_cumsum_fwd, _chunk_state_fwd
+from megatron.core.ops.ssm.mamba2.kernels.ssd_state_passing import _state_passing_fwd
 
 
 @triton.jit
