@@ -153,8 +153,7 @@ def test_native_disaggregation_rejects_multimodal_without_stopping_coordinator()
     )
     coordinator._handlers = HANDLERS
     # The spawner closes the pipe once both submissions are drained.
-    coordinator.pipe_connection.fileno.return_value = 3
-    coordinator._poller.poll.return_value = [(3, zmq.POLLIN)]
+    coordinator.pipe_connection.poll.side_effect = [False, True]
     submissions = [
         [
             b"client",
