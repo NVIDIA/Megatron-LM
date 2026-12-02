@@ -113,10 +113,7 @@ def test_propagate_expert_allreduce_to_lsq_params():
 
 class TestLSQParamGroups:
     def setup_method(self, method):
-        Utils.initialize_model_parallel(1, 1)
-
-    def teardown_method(self, method):
-        Utils.destroy_model_parallel()
+        Utils.initialize_distributed()
 
     def test_minimum_rate_and_weight_decay_reach_scale_groups(self):
         config = OptimizerConfig(lr=3e-5, min_lr=3e-6, weight_decay=0.1)
