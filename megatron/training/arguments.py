@@ -1605,6 +1605,16 @@ def validate_args(args, defaults={}):
         assert args.fim_spm_rate, "--fim-spm-rate should be specified."
         assert all(token is not None for token in extra_tokens), "FIM extra tokens should be specified."
 
+    if (
+        args.cross_entropy_loss_fusion
+        and args.cross_entropy_fusion_impl == 'cute_dsl'
+        and (args.logit_dtype or args.params_dtype) != torch.float32
+    ):
+        raise ValueError(
+            "--cross-entropy-fusion-impl cute_dsl requires FP32 logits: "
+            "--output-logit-dtype fp32, or FP32 params."
+        )
+
     assert not (
         args.cross_entropy_loss_fusion
         and args.cross_entropy_fusion_impl == 'te'

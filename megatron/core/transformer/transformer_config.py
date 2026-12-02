@@ -2382,6 +2382,17 @@ class TransformerConfig(ModelParallelConfig):
                     f"fp8_output_proj requires fp8_recipe='mxfp8', got " f"'{self.fp8_recipe}'."
                 )
 
+        if self.cross_entropy_fusion_impl == "cute_dsl":
+            if not self.cross_entropy_loss_fusion:
+                raise ValueError(
+                    "cross_entropy_fusion_impl='cute_dsl' requires cross_entropy_loss_fusion=True."
+                )
+            if self.batch_invariant_mode:
+                raise ValueError(
+                    "cross_entropy_fusion_impl='cute_dsl' does not support batch_invariant_mode: "
+                    "its kernels sum each row in their own order, not the fixed vocabulary shards."
+                )
+
         if self.cross_entropy_mxfp8_grad:
             if not self.fp8_output_proj:
                 raise ValueError("cross_entropy_mxfp8_grad requires fp8_output_proj=True.")

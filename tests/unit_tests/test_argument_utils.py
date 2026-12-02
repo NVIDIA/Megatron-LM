@@ -1745,3 +1745,22 @@ class TestTrainingConfigMapping:
         assert result.train.train_iters is None
         assert result.train.micro_batch_size is None
         assert result.train.global_batch_size is None
+
+
+@pytest.mark.parametrize(
+    "bf16, logit_dtype, ok",
+    [(True, None, False), (True, "bf16", False), (True, "fp32", True), (False, None, True)],
+)
+def test_cute_dsl_cross_entropy_requires_fp32_logits(monkeypatch, bf16, logit_dtype, ok):
+    monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "1")
+    args = _minimal_training_args(monkeypatch)
+    args.freeze_base_model_for_mtp = False
+    args.cross_entropy_loss_fusion = True
+    args.cross_entropy_fusion_impl = "cute_dsl"
+    args.bf16 = bf16
+    args.logit_dtype = logit_dtype
+    if ok:
+        validate_args(args)
+    else:
+        with pytest.raises(ValueError, match="cute_dsl requires FP32 logits"):
+            validate_args(args)

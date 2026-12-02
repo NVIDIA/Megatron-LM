@@ -90,8 +90,9 @@ class KernelEntry:
     sources: Tuple[str, ...]
     tests: Tuple[str, ...] = ()
     # Kernel family (``triton``, ``torch.compile``, ``cuda-ext``, ``te-wrapper``, ``torch-op``,
-    # ``external-lib``, ``tilelang``) or ``dispatch``: the sources do not define a kernel but
-    # select among / call external ones (TE, causal_conv1d, mamba_ssm, FLA, FlashInfer, apex).
+    # ``external-lib``, ``tilelang``, ``cute-dsl``) or ``dispatch``: the sources do not define a
+    # kernel but select among / call external ones (TE, causal_conv1d, mamba_ssm, FLA,
+    # FlashInfer, apex).
     # Dispatch entries are covered by the tests of the kernels they call (named in ``notes``),
     # so ``test_manifest`` does not require their tests to import the source module.
     kind: str = ""
@@ -220,6 +221,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="external-lib",
         notes="Replays TE's overwrite_input path when supported, and the MXFP8 gradient "
         "output (cross_entropy_mxfp8_grad) when TE supports grad_quantizer.",
+    ),
+    KernelEntry(
+        name="cute_dsl_cross_entropy",
+        sources=(
+            "megatron/core/ops/loss/cute_dsl_cross_entropy.py",
+            "megatron/core/ops/loss/cute_dsl_cross_entropy_kernels.py",
+        ),
+        tests=(K + "test_cute_dsl_cross_entropy.py",),
+        kind="cute-dsl",
+        notes="One CTA per row; each row's max and sum-exp are reduced in a fixed order "
+        "(warp shuffles, then one thread over the warps); no atomics. TP reductions are the "
+        "native all-reduces.",
     ),
     KernelEntry(
         name="liger_cross_entropy",

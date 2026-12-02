@@ -24,7 +24,9 @@ def _warmup_cross_entropy(
     vocab: int,
     logit_dtype: torch.dtype | None,
 ) -> None:
-    from megatron.core.ops.loss.fused_cross_entropy import fused_vocab_parallel_cross_entropy
+    from megatron.core.ops.loss.backends import select_cross_entropy
+
+    cross_entropy = select_cross_entropy(True, config.cross_entropy_fusion_impl)
 
     if vocab <= 0:
         raise ValueError("CE vocabulary must be positive")
@@ -41,7 +43,7 @@ def _warmup_cross_entropy(
         # strides: contiguous() need not copy a transposed microbatch of one.
         labels = torch.zeros((micro_batch_size, sequence), device="cuda", dtype=torch.long)
         labels = labels.transpose(0, 1).contiguous()
-        loss = fused_vocab_parallel_cross_entropy(logits, labels, tp_group)
+        loss = cross_entropy(logits, labels, tp_group)
         # Match LanguageModule.compute_language_model_loss, including the [b, s]
         # loss layout: its backward transpose gives CE a [1, s] gradient stride.
         loss = loss.transpose(0, 1).contiguous()
@@ -264,7 +266,7 @@ def _warmup_training_kernels(
         seq_length: Actual training sequence length before context parallel partitioning.
         micro_batch_size: Microbatch size used by the training schedule and dataloader.
         padded_vocab_size: Global padded vocabulary size before tensor parallel partitioning.
-            May be None when native fused cross-entropy is disabled.
+            May be None unless native or cute_dsl fused cross-entropy is enabled.
         logit_dtype: Model output-projection dtype; None uses config.params_dtype for warmup.
     """
     sequence = seq_length // config.context_parallel_size
@@ -274,7 +276,10 @@ def _warmup_training_kernels(
     # New warmups (notably dropout) must not advance training RNG state. The
     # existing JIT warmup runs separately and retains its original RNG behavior.
     with torch.random.fork_rng(devices=[torch.cuda.current_device()]), torch.enable_grad():
-        if config.cross_entropy_loss_fusion and config.cross_entropy_fusion_impl == "native":
+        if config.cross_entropy_loss_fusion and config.cross_entropy_fusion_impl in (
+            "native",
+            "cute_dsl",
+        ):
             if padded_vocab_size is None:
                 raise ValueError("Model vocabulary must be resolved before kernel warmup")
             _warmup_cross_entropy(

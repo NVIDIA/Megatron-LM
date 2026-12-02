@@ -856,3 +856,31 @@ def test_dynamic_cp_rejects_unsupported_config(overrides, message):
             sequence_packing_scheduler="default_dynamic_cp",
             **overrides,
         )
+
+
+def _cute_dsl_cross_entropy_config(**overrides):
+    kwargs = dict(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        cross_entropy_loss_fusion=True,
+        cross_entropy_fusion_impl="cute_dsl",
+    )
+    kwargs.update(overrides)
+    return TransformerConfig(**kwargs)
+
+
+def test_cute_dsl_cross_entropy_accepts_fused_loss():
+    assert _cute_dsl_cross_entropy_config().cross_entropy_fusion_impl == "cute_dsl"
+
+
+@pytest.mark.parametrize(
+    "overrides, match",
+    [
+        (dict(cross_entropy_loss_fusion=False), "requires cross_entropy_loss_fusion=True"),
+        (dict(batch_invariant_mode=True), "does not support batch_invariant_mode"),
+    ],
+)
+def test_cute_dsl_cross_entropy_rejects_unmet_requirements(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        _cute_dsl_cross_entropy_config(**overrides)
