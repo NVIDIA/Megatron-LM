@@ -390,16 +390,22 @@ class FsdpModule:
         """Prepare fused reduce-scatter inputs before backward writes into them."""
         inner_reduction_stream = self.context.inner_reduction_stream
         for group in self._parameter_groups:
-            if (
-                not group.requires_grad
-                or not group.fuse_wgrad_accumulation
-                or not group.requires_inner_reduction
-                or group.partial_grad is not None
-            ):
+            if not group.requires_grad:
+                continue
+            if not group.fuse_wgrad_accumulation:
+                continue
+            if not group.requires_inner_reduction:
+                continue
+            if group.partial_grad is not None:
                 continue
             with torch.cuda.stream(inner_reduction_stream):
                 group.allocate_partial_grad_buffer()
                 inner_reduction_stream.record_event(self._partial_grad_preallocated)
+
+    def _bind_fused_wgrads(self) -> None:
+        for group in self._parameter_groups:
+            if group.requires_grad and group.fuse_wgrad_accumulation:
+                group.bind_fused_wgrad()
 
     def post_forward(self) -> None:
         """Return parameters to their sharded resting state after forward compute."""
@@ -478,11 +484,9 @@ class FsdpModule:
         # the first module allocates its own. Wait even when the previous module is this one's
         # parent, whose reductions have not run yet.
         self._preallocate_partial_grads()
+        self._bind_fused_wgrads()
         # With no fused reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
         context.current_stream().wait_event(self._partial_grad_preallocated)
-        for group in self._parameter_groups:
-            if group.requires_grad and group.fuse_wgrad_accumulation:
-                group.bind_fused_wgrad()
         # Allocate the next module's while prefetching, ahead of this module's reduce-scatter, so
         # that they are freed right after their own. unshard() advanced the order to that module.
         if prefetch:
