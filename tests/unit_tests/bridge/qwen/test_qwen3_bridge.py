@@ -31,6 +31,8 @@ from megatron.bridge.models.conversion.transformers_compat import rope_theta_fro
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
 from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.qwen.qwen3_bridge import Qwen3Bridge
+from tests.unit_tests.dist_checkpointing import TempNamedDir
+from tests.unit_tests.test_utilities import Utils
 
 
 class TestMegatronQwen3Bridge:
@@ -577,3 +579,66 @@ class TestQwen3BridgeMTPMapping:
             "These parameters are silently dropped during AutoBridge.export_ckpt() "
             "when mtp_num_layers >= 1 (see issue #3348)."
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
+class TestQwen3WeightRoundTrip:
+    """HF -> Megatron -> HF weight round trip through Megatron-LM's GPT builder."""
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("tie_word_embeddings", [False, True], ids=["untied", "tied"])
+    @pytest.mark.parametrize("tensor_model_parallel_size", [1, 2], ids=["tp1", "tp2"])
+    def test_hf_weights_round_trip_exactly(
+        self, tmp_path_dist_ckpt, tensor_model_parallel_size, tie_word_embeddings
+    ):
+        if Utils.world_size % tensor_model_parallel_size:
+            pytest.skip(f"Needs a multiple of {tensor_model_parallel_size} ranks.")
+        Utils.initialize_model_parallel(tensor_model_parallel_size, 1)
+        config = Qwen3Config(
+            architectures=["Qwen3ForCausalLM"],
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            max_position_embeddings=256,
+            vocab_size=128,
+            tie_word_embeddings=tie_word_embeddings,
+        )
+        torch.manual_seed(1234)
+        hf_model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+        with torch.no_grad():
+            # Norm gains start at one; distinct gains expose a swapped or misplaced norm mapping.
+            for name, parameter in hf_model.named_parameters():
+                if name.endswith("norm.weight"):
+                    parameter.normal_(1.0, 0.1)
+        expected = {name: tensor.detach().cpu() for name, tensor in hf_model.state_dict().items()}
+        if tie_word_embeddings:
+            # The tied head is the embedding; the checkpoint stores it once.
+            expected.pop("lm_head.weight")
+
+        # Transformers saves only on rank 0 once torch.distributed is initialized, so every rank
+        # reads the checkpoint from one shared directory.
+        directory = f"qwen3_round_trip_tp{tensor_model_parallel_size}_{int(tie_word_embeddings)}"
+        with TempNamedDir(tmp_path_dist_ckpt / directory) as hf_path:
+            if torch.distributed.get_rank() == 0:
+                hf_model.save_pretrained(hf_path)
+            torch.distributed.barrier()
+            bridge = AutoBridge.from_hf_pretrained(hf_path)
+            model_config = bridge.get_model_config()
+            model_config.tensor_model_parallel_size = tensor_model_parallel_size
+            models = bridge.get_model(model_config, wrap_with_ddp=False)
+            exported = {
+                name: tensor
+                for name, tensor in bridge.export_hf_weights(models, cpu=True, show_progress=False)
+            }
+
+        assert isinstance(models[0].model_config, BridgeGPTModelConfig)
+        assert models[0].model_config.qk_layernorm is True
+        assert set(exported) == set(expected)
+        for name, tensor in exported.items():
+            assert tensor.dtype == expected[name].dtype, name
+            torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0, msg=name)
