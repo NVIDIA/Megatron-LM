@@ -229,6 +229,11 @@ class DynamicBatchControllerStepResult:
     output: Optional[Dict] = None
     primer_only: bool = False
 
+    @property
+    def no_op(self) -> bool:
+        """Whether the step ran no forward: it produced no output and launched no primer."""
+        return self.output is None and not self.primer_only
+
 
 @dataclass
 class _AsyncScheduleRequestResult:
@@ -3638,7 +3643,7 @@ class TextGenerationController(MTPControllerMixin):
         # either because it has no work or because, e.g., pending KV handoffs hold every
         # recurrent-state slot. The engine steps whenever an EP peer has work, and that
         # peer's forward waits on this rank's MoE collectives: join it.
-        if result.output is None and not result.primer_only and self._moe_dispatch_spans_ranks():
+        if result.no_op and self._moe_dispatch_spans_ranks():
             nvtx_range_push("EP-dummy-forward")
             self.dummy_forward()
             # Wait for the dummy forward, as the engine loop did before stepping idle ranks.
