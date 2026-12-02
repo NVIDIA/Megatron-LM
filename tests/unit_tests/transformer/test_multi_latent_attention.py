@@ -72,6 +72,31 @@ linear_qkv_down_proj_options = [backend.linear(), backend.column_parallel_linear
 
 
 @pytest.mark.parametrize("rope_type", ('yarn', 'rope'))
+@pytest.mark.parametrize(
+    "leading,padded_shape,expected_shape",
+    [
+        # THD, flat heads: [t, h * padded] -> [t, h, orig]
+        ((5,), (5, 4 * 6), (5, 4, 3)),
+        # THD, split heads: [t, h, padded] -> [t, h, orig]
+        ((5,), (5, 4, 6), (5, 4, 3)),
+        # Unpacked: [s, b, h * padded] -> [s, b, h * orig]
+        ((5, 2), (5, 2, 4 * 6), (5, 2, 4 * 3)),
+    ],
+)
+def test_trim_mla_core_attention_output_keeps_each_head(leading, padded_shape, expected_shape):
+    """The trim drops each head's padding, not the tail of the flattened heads."""
+    num_heads, orig_v_dim, padded_v_dim = 4, 3, 6
+    per_head = torch.arange(
+        torch.Size(leading).numel() * num_heads * orig_v_dim, dtype=torch.float32
+    ).reshape(*leading, num_heads, orig_v_dim)
+    padded = torch.nn.functional.pad(per_head, [0, padded_v_dim - orig_v_dim]).reshape(padded_shape)
+
+    trimmed = mla_module._trim_mla_core_attention_output(padded, True, orig_v_dim, padded_v_dim)
+
+    assert trimmed.shape == expected_shape
+    torch.testing.assert_close(trimmed.reshape(*leading, num_heads, orig_v_dim), per_head)
+
+
 class TestParallelMLAAttention:
 
     @pytest.fixture(scope='function', autouse=True)
@@ -433,9 +458,7 @@ class TestParallelMLAAttention:
             assert query.shape[-1] != value.shape[-1]
 
             prepared_value, need_v_pad, orig_v_dim, padded_v_dim = (
-                mla_module._prepare_mla_core_attention_value(
-                    mismatch_attention, query, value, None
-                )
+                mla_module._prepare_mla_core_attention_value(mismatch_attention, query, value, None)
             )
             assert need_v_pad == pad_unpacked
             assert prepared_value.shape[-1] == (
@@ -449,6 +472,72 @@ class TestParallelMLAAttention:
             assert output.shape[1] == micro_batch_size
             assert output.shape[2] == transformer_config.hidden_size
             assert bias.shape[0] == transformer_config.hidden_size
+
+    def test_gpu_unpacked_v_pad_matches_unpadded(self):
+        """Padding V on the unpacked path changes the kernel, not the result."""
+        if is_te_min_version("1.10.0"):
+            transformer_config = MLATransformerConfig(
+                num_layers=2,
+                hidden_size=12,
+                num_attention_heads=4,
+                use_cpu_initialization=True,
+                q_lora_rank=32,
+                kv_lora_rank=32,
+                qk_head_dim=128,
+                v_head_dim=64,
+                qk_pos_emb_head_dim=64,
+                attention_dropout=0.0,
+                hidden_dropout=0.0,
+                rope_type=self.transformer_config.rope_type,
+                rotary_base=self.transformer_config.rotary_base,
+                original_max_position_embeddings=self.transformer_config.original_max_position_embeddings,
+            )
+            attention = MLASelfAttention(
+                transformer_config,
+                get_mla_self_attn_submodules(),
+                layer_number=1,
+                attn_mask_type=AttnMaskType.causal,
+            )
+            attention.cuda().bfloat16()
+
+            generator = torch.Generator(device="cuda").manual_seed(0)
+            hidden_states = torch.randn(
+                (32, 2, transformer_config.hidden_size),
+                generator=generator,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            output_grad = torch.randn(
+                (32, 2, transformer_config.hidden_size),
+                generator=generator,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+
+            def run(pad_unpacked):
+                # The flag is read from the shared config on every forward, so both runs
+                # use the same weights.
+                transformer_config.mla_pad_v_head_dim_unpacked = pad_unpacked
+                attention.zero_grad(set_to_none=True)
+                inputs = hidden_states.clone().requires_grad_()
+                output, _ = attention(inputs, None)
+                output.backward(output_grad)
+                param_grads = {
+                    name: param.grad.clone()
+                    for name, param in attention.named_parameters()
+                    if param.grad is not None
+                }
+                return output.detach(), inputs.grad, param_grads
+
+            output, input_grad, param_grads = run(False)
+            padded_output, padded_input_grad, padded_param_grads = run(True)
+
+            tols = dict(atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(padded_output, output, **tols)
+            torch.testing.assert_close(padded_input_grad, input_grad, **tols)
+            assert padded_param_grads.keys() == param_grads.keys()
+            for name, grad in param_grads.items():
+                torch.testing.assert_close(padded_param_grads[name], grad, **tols, msg=name)
 
     def test_checkpointed_gpu_forward(self):
         if is_te_min_version("1.10.0"):

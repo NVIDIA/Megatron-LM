@@ -399,16 +399,19 @@ def _prepare_mla_core_attention_value(parallel_attention, query, value, packed_s
 
 
 def _trim_mla_core_attention_output(core_attn_out, need_v_pad, orig_v_dim, padded_v_dim):
-    """Trim MLA core attention output back to the original V dimension."""
+    """Trim MLA core attention output back to the original V dimension.
+
+    A 2D THD output [t, h * padded_v_dim] comes back as [t, h, orig_v_dim]; any other output
+    keeps its rank, e.g. [s, b, h * padded_v_dim] comes back as [s, b, h * orig_v_dim].
+    """
     if not need_v_pad:
         return core_attn_out
+    # Split the head dim out first, or the slice cuts across heads.
+    trimmed = core_attn_out.reshape(*core_attn_out.shape[:-1], -1, padded_v_dim)
+    trimmed = trimmed[..., :orig_v_dim]
     if core_attn_out.ndim == 2:
-        core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-1], -1, padded_v_dim)
-        return core_attn_out[..., :orig_v_dim]
-    # [s, b, h * padded_v_dim]: split the head dim out, or the slice cuts across heads.
-    core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-1], -1, padded_v_dim)
-    core_attn_out = core_attn_out[..., :orig_v_dim]
-    return core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
+        return trimmed
+    return trimmed.reshape(*core_attn_out.shape[:-1], -1)
 
 
 def _up_proj_input(projection: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
