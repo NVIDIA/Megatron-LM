@@ -88,6 +88,7 @@ from .optimizer_config import (
     ParamWithNamePredicate,
     SGDOptimizerConfig,
 )
+from .tensor_grad_clip import TensorGradClipper, tag_tensors_for_grad_clip
 
 logger = logging.getLogger(__name__)
 
@@ -954,6 +955,10 @@ def _get_megatron_emerging_optimizer(
         opt_name = group.get('optimizer', eopt_name)
         is_expert = group['is_expert_parallel'] and not use_layer_wise
         grouped_param_groups[(opt_name, is_expert)].append(group)
+    # Per-tensor gradient clipping covers the emerging optimizer's tensors.
+    num_clip_tensors = None
+    if config.clip_grad_granularity == 'tensor':
+        num_clip_tensors = tag_tensors_for_grad_clip(grouped_param_groups[(eopt_name, False)])
 
     # Set up DistOpt process groups + filtered buffers once, only if we'll
     # construct a DistributedOptimizer for non-Muon groups in layer-wise mode.
@@ -1122,9 +1127,14 @@ def _get_megatron_emerging_optimizer(
         )
         # LayerWise owns Muon-managed params; DistOpt instances in ``results``
         # own the rest. Chain them so the training loop sees one optimizer.
+        optimizer = layer_wise_optimizer
         if results:
-            return ChainedOptimizer([layer_wise_optimizer] + results)
-        return layer_wise_optimizer
+            optimizer = ChainedOptimizer([layer_wise_optimizer] + results)
+        if num_clip_tensors is not None:
+            optimizer.tensor_grad_clipper = TensorGradClipper(
+                optimizer, config, pg_collection, num_clip_tensors
+            )
+        return optimizer
 
     return ChainedOptimizer(results)
 
@@ -1152,6 +1162,8 @@ def _get_megatron_fsdp_emerging_optimizer(
         raise NotImplementedError("MFSDP v2 Muon requires muon_split_qkv=False.")
     if config.muon_scalar_optimizer != 'adam':
         raise NotImplementedError("MFSDP v2 Muon supports only Adam for non-matrix parameters.")
+    if config.clip_grad_granularity == 'tensor':
+        raise NotImplementedError("MFSDP v2 Muon does not support clip_grad_granularity='tensor'.")
     if not HAVE_EMERGING_OPTIMIZERS:
         raise ImportError(
             "emerging-optimizers package is required for optimizer='muon'. "

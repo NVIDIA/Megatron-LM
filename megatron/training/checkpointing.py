@@ -732,6 +732,11 @@ def _build_sharded_state_dict_metadata(
 
     metadata['singleton_local_shards'] = False
     metadata['chained_optim_avoid_prefix'] = True
+    # The per-tensor clipper saves its state with torch_dist checkpoints only.
+    if ckpt_format == 'torch_dist' and (
+        getattr(optimizer_cfg, 'clip_grad_granularity', 'global') == 'tensor'
+    ):
+        metadata['tensor_grad_clip_state'] = True
     # Add dp_cp_group to metadata. If not provided, fallback to global parallel state.
     if dp_cp_group is None:
         dp_cp_group = mpu.get_data_parallel_group(with_context_parallel=True)

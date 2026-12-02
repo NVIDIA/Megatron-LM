@@ -1795,6 +1795,16 @@ class TestBuildShardedStateDictMetadata:
         metadata = _build_sharded_state_dict_metadata(dp_cp_group=self.DUMMY_GROUP)
         assert 'distrib_optim_sharding_type' not in metadata
 
+    @pytest.mark.parametrize('ckpt_format', ['torch_dist', 'fsdp_dtensor'])
+    @pytest.mark.parametrize('granularity', ['tensor', 'global'])
+    def test_tensor_grad_clip_state_only_where_saved(self, run_config, ckpt_format, granularity):
+        # The per-tensor clip state is saved, and announced, in torch_dist checkpoints only.
+        _describe_metadata_run(run_config, ckpt_format=ckpt_format)
+        run_config.optimizer.clip_grad_granularity = granularity
+        metadata = _build_sharded_state_dict_metadata(dp_cp_group=self.DUMMY_GROUP)
+        saved = (ckpt_format, granularity) == ('torch_dist', 'tensor')
+        assert metadata.get('tensor_grad_clip_state') is (True if saved else None)
+
 
 def test_save_follows_the_section_not_the_namespace(
     init_model_parallel, create_args, tmp_path_dist_ckpt, run_config

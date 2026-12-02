@@ -431,6 +431,26 @@ class OptimizerConfig:
 
     Disabled by default. Set a finite value to enable skip-on-large-grad behavior.
     """
+    clip_grad_granularity: str = 'global'
+    """'global': one clip coefficient from the global L2 norm. 'tensor': every weight matrix the
+    emerging optimizer updates (the dense and expert Muon matrices; not the parameters of its
+    scalar optimizer, such as embeddings, norms and biases) is clipped by the L2 norm of its
+    own whole tensor, once the first ``clip_grad_tensor_warmup_steps`` optimizer steps have been
+    clipped globally; the other parameters stay under the global clip. A fused attention
+    weight is three such tensors, its query, key and value rows, with or without
+    ``muon_split_qkv``. Needs an emerging optimizer on the layer-wise distributed optimizer
+    path."""
+
+    clip_grad_tensor_ratio: float = 2.0
+    """With clip_grad_granularity='tensor', a tensor is clipped to this multiple of the
+    exponential moving average of its own gradient norm."""
+
+    clip_grad_tensor_ema_beta: float = 0.99
+    """Decay of that moving average."""
+
+    clip_grad_tensor_warmup_steps: int = 100
+    """Optimizer steps that are still clipped globally while the moving averages fill."""
+
     dsa_indexer_clip_grad: Optional[float] = None
     """Threshold for clipping DSA indexer gradients with an L2 norm taken separately from the
     non-indexer gradients, which keep the ``clip_grad`` threshold. ``None`` clips every
@@ -512,6 +532,33 @@ class OptimizerConfig:
             self.optimizer not in ('sgd', 'adam')
             and (self.use_distributed_optimizer or self.optimizer == 'dist_muon')
         )
+
+        if self.clip_grad_granularity not in ('global', 'tensor'):
+            raise ValueError(
+                f"clip_grad_granularity must be 'global' or 'tensor', got "
+                f"{self.clip_grad_granularity!r}"
+            )
+        if self.clip_grad_granularity == 'tensor':
+            if self.optimizer in ('sgd', 'adam') or not will_be_layer_wise:
+                raise ValueError(
+                    "clip_grad_granularity='tensor' requires an emerging optimizer on the "
+                    "layer-wise distributed optimizer path "
+                    "(use_layer_wise_distributed_optimizer=True)."
+                )
+            if self.optimizer_cuda_graph or self.dsa_indexer_clip_grad is not None:
+                raise ValueError(
+                    "clip_grad_granularity='tensor' is not supported with optimizer_cuda_graph "
+                    "or dsa_indexer_clip_grad"
+                )
+            if (
+                self.clip_grad_tensor_ratio <= 0.0
+                or not 0.0 < self.clip_grad_tensor_ema_beta < 1.0
+                or self.clip_grad_tensor_warmup_steps < 0
+            ):
+                raise ValueError(
+                    "clip_grad_granularity='tensor' requires clip_grad_tensor_ratio > 0, "
+                    "0 < clip_grad_tensor_ema_beta < 1 and clip_grad_tensor_warmup_steps >= 0"
+                )
 
         if self.muon_tp_mode == 'layer_sharded':
             # 'dist_muon' is the deprecated alias for muon + the layer-wise path.

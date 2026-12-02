@@ -271,6 +271,10 @@ def find_saved_param_group(identifier: tuple, saved_groups: Dict[tuple, Dict]) -
 
 MTP_GRAD_NORM_GROUP = 'mtp'
 GRAD_NORM_GROUP_ATTR = 'grad_norm_group'
+# A parameter's tag for per-tensor gradient clipping (tensor_grad_clip.py).
+GRAD_CLIP_TENSOR_ATTR = 'grad_clip_tensor'
+# Key of the per-tensor clipper's state inside a chained optimizer's sharded state dict.
+GRAD_CLIP_STATE_KEY = 'tensor_grad_clip'
 SEPARATE_GRAD_NORM_GROUPS = (MTP_GRAD_NORM_GROUP,)
 
 
@@ -304,6 +308,8 @@ def copy_optimizer_param_metadata(destination: torch.Tensor, source: torch.Tenso
         destination.shared = source.shared
     if hasattr(source, GRAD_NORM_GROUP_ATTR):
         setattr(destination, GRAD_NORM_GROUP_ATTR, getattr(source, GRAD_NORM_GROUP_ATTR))
+    if hasattr(source, GRAD_CLIP_TENSOR_ATTR):
+        setattr(destination, GRAD_CLIP_TENSOR_ATTR, getattr(source, GRAD_CLIP_TENSOR_ATTR))
     if hasattr(source, "is_word_embedding_parameter"):
         destination.is_word_embedding_parameter = source.is_word_embedding_parameter
 
@@ -1804,6 +1810,10 @@ class ChainedOptimizer(MegatronOptimizer):
         chained_optimizers: a list of optimizers.
     """
 
+    # A tensor_grad_clip.TensorGradClipper when clip_grad_granularity='tensor' (set by
+    # get_megatron_optimizer on the optimizer it returns), else None.
+    tensor_grad_clipper = None
+
     def __init__(self, chained_optimizers: List[MegatronOptimizer]):
         self.model_chunks = []
         # chained_optimizers would be empty in the case that a rank
@@ -1973,7 +1983,7 @@ class ChainedOptimizer(MegatronOptimizer):
         ) or not metadata.get('chained_optim_avoid_prefix', False)
 
         if len(self.chained_optimizers) == 1:
-            return self.chained_optimizers[0].sharded_state_dict(
+            sharded_state_dict = self.chained_optimizers[0].sharded_state_dict(
                 model_sharded_state_dict, is_loading, **kwargs
             )
         else:
@@ -1986,9 +1996,24 @@ class ChainedOptimizer(MegatronOptimizer):
                 if should_add_prefix:
                     add_prefix_for_sharding(optim_state_dict, f'chained_{optimizer_idx}.')
                 sharded_state_dict[optimizer_idx] = optim_state_dict
-            return sharded_state_dict
+        # The metadata flag is the checkpoint's own on a load: a checkpoint written without the
+        # state is not asked for it.
+        if self.tensor_grad_clipper is not None and metadata.get('tensor_grad_clip_state'):
+            holder = self._grad_clip_state_holder(sharded_state_dict)
+            holder[GRAD_CLIP_STATE_KEY] = self.tensor_grad_clipper.sharded_state_dict(is_loading)
+        return sharded_state_dict
+
+    def _grad_clip_state_holder(self, state_dict: Any) -> Any:
+        """The first child's state dict (a lone child's is the chain's own): it carries the
+        per-tensor clipper's state."""
+        return state_dict if len(self.chained_optimizers) == 1 else state_dict[0]
 
     def load_state_dict(self, state_dict):
+        if self.tensor_grad_clipper is not None:
+            holder = self._grad_clip_state_holder(state_dict)
+            self.tensor_grad_clipper.load_state_dict(
+                holder.pop(GRAD_CLIP_STATE_KEY, None) if isinstance(holder, dict) else None
+            )
         # If there is only one optimizer, we read the state dict as a single optimizer.
         if len(self.chained_optimizers) == 1:
             self.chained_optimizers[0].load_state_dict(state_dict)
@@ -2338,11 +2363,19 @@ class ChainedOptimizer(MegatronOptimizer):
         if should_clip:
             self._compute_grad_norms_by_group()
 
+        # The tensors of a per-tensor clip are clipped by their own norms, after the norms above
+        # are taken, and left out of the clip by those norms below.
+        clipped_per_tensor = (
+            self.tensor_grad_clipper is not None and self.tensor_grad_clipper.clip()
+        )
+
         # Clip gradients.
         for optimizer in self.chained_optimizers:
             if hasattr(optimizer, 'is_stub_optimizer') and optimizer.is_stub_optimizer:
                 continue
             parameters = optimizer.get_parameters()
+            if clipped_per_tensor:
+                parameters = [p for p in parameters if not hasattr(p, GRAD_CLIP_TENSOR_ATTR)]
             if len(parameters) == 0:
                 continue
 

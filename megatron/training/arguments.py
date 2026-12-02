@@ -2615,6 +2615,20 @@ def _add_regularization_args(parser):
                        help='Apply weight decay to qk layernorm as a special case.')
     group.add_argument('--clip-grad', type=float, default=1.0,
                        help='Gradient clipping based on global L2 norm.')
+    group.add_argument('--clip-grad-granularity', type=str, default='global',
+                       choices=['global', 'tensor'],
+                       help='"global" clips by the global L2 norm. "tensor" clips every weight '
+                       'matrix the emerging optimizer updates by the L2 norm of its own tensor, '
+                       'after --clip-grad-tensor-warmup-steps steps of global clipping. See '
+                       'OptimizerConfig.clip_grad_granularity.')
+    group.add_argument('--clip-grad-tensor-ratio', type=float, default=2.0,
+                       help='With --clip-grad-granularity tensor, clip a tensor to this multiple '
+                       'of the moving average of its own gradient norm.')
+    group.add_argument('--clip-grad-tensor-ema-beta', type=float, default=0.99,
+                       help='Decay of that moving average.')
+    group.add_argument('--clip-grad-tensor-warmup-steps', type=int, default=100,
+                       help='Optimizer steps that are still clipped globally while the moving '
+                       'averages fill.')
     group.add_argument('--adam-beta1', type=float, default=0.9,
                        help='First coefficient for computing running averages '
                        'of gradient and its square')

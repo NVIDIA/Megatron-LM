@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from megatron.core.optimizer import get_megatron_optimizer
+from megatron.core.optimizer import _get_megatron_fsdp_emerging_optimizer, get_megatron_optimizer
 from megatron.core.optimizer.optimizer_config import OptimizerConfig, ParamKey, ParamPredicate
 
 
@@ -30,6 +30,29 @@ def test_layer_sharded_muon_tp_mode_requirements():
         ).validate()
     with pytest.raises(ValueError, match="split-QKV"):
         OptimizerConfig(muon_tp_mode='layer_sharded', **{**ok, 'muon_split_qkv': True}).validate()
+
+
+def test_tensor_clip_granularity_requirements():
+    """clip_grad_granularity='tensor' needs an emerging optimizer on the layer-wise path."""
+    ok = dict(
+        clip_grad_granularity='tensor', optimizer='muon', use_layer_wise_distributed_optimizer=True
+    )
+    OptimizerConfig(**ok).validate()
+    for override, match in (
+        ({'use_layer_wise_distributed_optimizer': False}, "layer-wise"),
+        ({'optimizer': 'adam'}, "layer-wise"),
+        ({'optimizer_cuda_graph': True}, "optimizer_cuda_graph"),
+        ({'dsa_indexer_clip_grad': 1.0}, "dsa_indexer_clip_grad"),
+        ({'clip_grad_tensor_ema_beta': 1.0}, "clip_grad_tensor_ema_beta"),
+        ({'clip_grad_granularity': 'layer'}, "must be 'global' or 'tensor'"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            OptimizerConfig(**{**ok, **override}).validate()
+    # MFSDP v2 builds Muon without the layer-wise optimizer, so without the clipper.
+    with pytest.raises(NotImplementedError, match="clip_grad_granularity"):
+        _get_megatron_fsdp_emerging_optimizer(
+            OptimizerConfig(**ok, muon_split_qkv=False), [], {}, None, None
+        )
 
 
 @pytest.mark.parametrize("optimizer", ["adam", "adaptive_muon"])
