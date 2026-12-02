@@ -20,6 +20,7 @@ from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.moe import latent_proj_add_epilogue
 from megatron.core.transformer.moe.megakernel import (
     build_megakernel_backend,
     megakernel_shared_expert_init_context,
@@ -751,6 +752,14 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         if self.config.moe_latent_size:
             if self.config.moe_use_norm_before_up_proj:
                 output = apply_module(self.fc2_norm)(output)
+            if (
+                self.config.moe_fuse_shared_expert_add_into_latent_proj
+                and shared_expert_output is not None
+            ):
+                output = latent_proj_add_epilogue.linear_add(
+                    self.fc2_latent_proj, output, shared_expert_output
+                )
+                return self.token_dispatcher.finalize_layer_output(output)
             output, _ = self.fc2_latent_proj(output)
 
         if shared_expert_output is not None:

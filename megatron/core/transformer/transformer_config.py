@@ -1252,6 +1252,13 @@ class TransformerConfig(ModelParallelConfig):
     """Apply normalization before the latent-to-hidden MoE projection. Requires
     ``moe_latent_size`` to be set."""
 
+    moe_fuse_shared_expert_add_into_latent_proj: bool = False
+    """If True, the latent-to-hidden MoE projection (``fc2_latent_proj``) adds the shared
+    expert's output in its GEMM epilogue (beta=1, written over the shared expert's output) instead
+    of a separate add. Drops one bf16 rounding of the projection output; gradients are unchanged.
+    Requires ``moe_latent_size``, shared experts (``moe_shared_expert_intermediate_size``)
+    without ``moe_shared_expert_overlap``, ``add_bias_linear=False`` and no CUDA graphs."""
+
     gtp_remat_opt_in_modules: list[str] = field(default_factory=list)
     """Extra modules to apply GTP_remat weight sharding to, beyond the default set (attention,
     Mamba, MLP, expert linears, embeddings). Allowed values:
@@ -4371,6 +4378,22 @@ class TransformerConfig(ModelParallelConfig):
             "local",
             "full_iteration",
         ], f"Invalid cuda graph implementation: {self.cuda_graph_impl}"
+
+        if self.moe_fuse_shared_expert_add_into_latent_proj:
+            for unmet, condition in (
+                (self.moe_latent_size is None, "moe_latent_size"),
+                (
+                    self.moe_shared_expert_intermediate_size is None,
+                    "shared experts (moe_shared_expert_intermediate_size)",
+                ),
+                (self.moe_shared_expert_overlap, "moe_shared_expert_overlap=False"),
+                (self.add_bias_linear, "add_bias_linear=False"),
+                (self.cuda_graph_impl != "none", "cuda_graph_impl='none'"),
+            ):
+                if unmet:
+                    raise ValueError(
+                        f"moe_fuse_shared_expert_add_into_latent_proj requires {condition}"
+                    )
 
         if self.mxfp8_squared_relu_gemm_epilogue:
             clamp = self.activation_func_tanh_clamp_scale

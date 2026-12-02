@@ -900,3 +900,41 @@ def test_mxfp8_squared_relu_gemm_epilogue_rejects_unmet_condition(overrides, con
         _make_squared_relu_epilogue_config(**overrides)
     assert str(error.value).startswith("mxfp8_squared_relu_gemm_epilogue requires ")
     assert condition in str(error.value)
+
+
+def _make_latent_add_config(**overrides) -> TransformerConfig:
+    kwargs = dict(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        num_moe_experts=2,
+        moe_router_topk=1,
+        moe_router_pre_softmax=True,
+        moe_latent_size=64,
+        moe_shared_expert_intermediate_size=128,
+        add_bias_linear=False,
+        moe_fuse_shared_expert_add_into_latent_proj=True,
+    )
+    kwargs.update(overrides)
+    return TransformerConfig(**kwargs)
+
+
+def test_moe_fuse_shared_expert_add_into_latent_proj_accepts_supported_config():
+    assert _make_latent_add_config().moe_fuse_shared_expert_add_into_latent_proj
+
+
+@pytest.mark.parametrize(
+    "overrides, condition",
+    [
+        ({"moe_latent_size": None}, "moe_latent_size"),
+        ({"moe_shared_expert_intermediate_size": None}, "shared experts"),
+        ({"moe_shared_expert_overlap": True}, "moe_shared_expert_overlap=False"),
+        ({"add_bias_linear": True}, "add_bias_linear=False"),
+        ({"cuda_graph_impl": "local"}, "cuda_graph_impl='none'"),
+    ],
+)
+def test_moe_fuse_shared_expert_add_into_latent_proj_rejects_unmet_condition(overrides, condition):
+    with pytest.raises(ValueError) as error:
+        _make_latent_add_config(**overrides)
+    assert str(error.value).startswith("moe_fuse_shared_expert_add_into_latent_proj requires ")
+    assert condition in str(error.value)
