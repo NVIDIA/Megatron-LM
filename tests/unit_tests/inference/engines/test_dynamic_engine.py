@@ -2602,55 +2602,6 @@ def test_add_request_rejects_duplicate_id_before_mutation():
     assert duplicate.status is None
 
 
-def test_run_engine_steps_a_request_added_while_it_waits():
-    """Without a coordinator the loop waits on the engine's condition after an iteration that
-    found nothing to do; a request added meanwhile notifies the condition and is stepped."""
-    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
-    engine.rank = 0
-    engine.state = EngineState.RUNNING
-    engine.requests = {}
-    engine.waiting_request_ids = deque()
-    engine.materialize_only_last_token_logits = False
-    engine.enable_chunked_prefill = False
-    engine._generation_epoch = None
-    engine._cond = asyncio.Condition()
-    engine.context = types.SimpleNamespace(
-        get_active_request_count=lambda: 0,
-        max_tokens=16,
-        num_speculative_tokens=0,
-        block_size_tokens=4,
-        kv_block_allocator=types.SimpleNamespace(pool_size=8),
-    )
-    engine._resolve_generation_budget = mock.Mock(return_value=True)
-    engine._poll_pending_kv_imports = mock.Mock(return_value=0)
-    engine._poll_pending_kv_pushes = mock.Mock(return_value=0)
-
-    async def run():
-        stepped = asyncio.Event()
-
-        async def async_step():
-            engine.waiting_request_ids.clear()
-            stepped.set()
-
-        engine.async_step = async_step
-        loop = asyncio.get_running_loop()
-        task = loop.create_task(DynamicInferenceEngine.run_engine.__wrapped__(engine, loop=loop))
-        # The engine has nothing to run: it waits.
-        for _ in range(5):
-            await asyncio.sleep(0)
-        assert not stepped.is_set() and not task.done()
-        request = DynamicInferenceRequest(
-            request_id=7,
-            prompt_tokens=torch.tensor([1, 2]),
-            sampling_params=SamplingParams(num_tokens_to_generate=1, termination_id=0),
-        )
-        DynamicInferenceEngine._add_request(engine, request)
-        await asyncio.wait_for(stepped.wait(), 30)
-        task.cancel()
-
-    asyncio.run(run())
-
-
 def test_drained_reset_preserves_coordinator_runtime_state():
     """A drained reset clears batch data without rebinding coordinator-loop state."""
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
@@ -5224,7 +5175,7 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
     async def test_run_engine(self):
         """
         Test asynchronously adding and waiting for requests while the engine is
-        running continuously.
+        running continuously. The requests arrive while the engine waits with nothing to run.
         """
         # Have to wrap inference mode in-line because async functions are not supported
         with torch.inference_mode():
@@ -5233,6 +5184,8 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
             env = self._build_test_env(test_config)
 
             engine_task = asyncio.create_task(env.engine.run_engine())
+            # One turn of the event loop takes the engine to its wait.
+            await asyncio.sleep(0)
 
             request_completion_futures: Dict[int, asyncio.Future[DynamicInferenceRequest]] = {}
 

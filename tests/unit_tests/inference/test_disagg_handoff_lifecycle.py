@@ -2191,21 +2191,20 @@ def test_idle_expert_parallel_rank_keeps_amortized_consensus_dummy_forward(hando
     assert engine.context.step_count == 3
 
 
-@pytest.mark.parametrize(
-    "signals",
-    [
-        (Headers.PAUSE, Headers.STOP),
-        (Headers.PAUSE, Headers.SUSPEND, Headers.RESUME, Headers.STOP),
-        (Headers.PAUSE, Headers.UNPAUSE, Headers.PAUSE, Headers.STOP),
-        # A PAUSE that changes nothing does not hold up the signal behind it.
-        (Headers.PAUSE, Headers.PAUSE, Headers.STOP),
-    ],
-    ids=lambda signals: "-".join(signal.name.lower() for signal in signals),
-)
-def test_control_signals_of_one_batch_are_taken_without_another_message(signals):
+def test_control_signals_of_one_batch_are_taken_without_another_message():
     """An idle engine waits on its condition until a message arrives. Control signals that
     arrive together are then taken one per iteration with nothing else arriving: the loop
-    waits only after an iteration that found nothing to do."""
+    waits only after an iteration that found nothing to do, and a PAUSE that changes nothing
+    does not hold up the signal behind it."""
+    signals = (
+        Headers.PAUSE,
+        Headers.PAUSE,
+        Headers.SUSPEND,
+        Headers.RESUME,
+        Headers.UNPAUSE,
+        Headers.PAUSE,
+        Headers.STOP,
+    )
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine.is_mp_coordinator = True
     engine.rank = 0
@@ -2248,5 +2247,6 @@ def test_control_signals_of_one_batch_are_taken_without_another_message(signals)
 
     asyncio.run(run())
     assert engine.state == EngineState.STOPPING and not engine._pending_signals
+    assert (engine.suspend.call_count, engine.resume.call_count) == (1, 1)
     # The engine waited once, before the signals, and not again between them.
     assert not arrivals and not batches
