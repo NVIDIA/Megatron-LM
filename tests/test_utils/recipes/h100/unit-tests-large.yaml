@@ -40,15 +40,15 @@ spec:
     UNIT_TEST_REPEAT={n_repeat}
     export NVTE_FLASH_ATTN_V4=0
 
-    # Each case marked large in the bucket runs in its own torchrun on one rank,
-    # or two for the files that run_ci_test.sh's large_test_ranks names.
+    # The unit-tests-large scope runs each case marked large in the bucket in its own
+    # torchrun, on the ranks its marker asks for, several cases at once across the GPUs.
     bash /opt/megatron-lm/tests/unit_tests/run_ci_test.sh \
       --tag $TAG \
       --environment $ENVIRONMENT \
       --bucket "$BUCKET" \
+      --scope {scope} \
       --unit-test-repeat $UNIT_TEST_REPEAT \
-      --log-dir {assets_dir}/logs/1/ \
-      --large
+      --log-dir {assets_dir}/logs/1/
 
 products:
   # Unit tests marked large, which need several GiB of device memory each. Every other

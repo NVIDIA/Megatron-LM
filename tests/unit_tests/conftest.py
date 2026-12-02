@@ -81,6 +81,22 @@ def pytest_runtest_logreport(report):
         )
 
 
+def pytest_collection_finish(session):
+    """Write each collected case's ranks for run_ci_test.sh's unit-tests-large scope.
+
+    UNIT_TEST_LARGE_PLAN names the file: one ``<ranks> <node id>`` line per case, with ranks from
+    the large marker (``@pytest.mark.large(ranks=2)``), one by default.
+    """
+    plan = os.environ.get("UNIT_TEST_LARGE_PLAN")
+    if not plan:
+        return
+    lines = []
+    for item in session.items:
+        marker = item.get_closest_marker("large")
+        lines.append(f"{marker.kwargs.get('ranks', 1) if marker else 1} {item.nodeid}\n")
+    Path(plan).write_text("".join(lines))
+
+
 def pytest_runtest_setup(item):
     """Run ``large`` tests only when the -m expression names the marker."""
     if item.get_closest_marker("large") and not re.search(

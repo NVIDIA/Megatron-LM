@@ -2,8 +2,9 @@
 
 """How ``tests/unit_tests/run_ci_test.sh`` selects the unit tests marked ``large``.
 
-Every default launch deselects them. ``--large`` runs only them, each case in its own
-process, from the buckets of ``tests/test_utils/recipes/h100/unit-tests-large.yaml``.
+Every launch in the default ``unit-tests`` scope deselects them. The ``unit-tests-large`` scope
+(``--scope``, from the recipe) runs only them, each case in its own process on the ranks its
+marker asks for, from the buckets of ``tests/test_utils/recipes/h100/unit-tests-large.yaml``.
 These checks run on the CPU.
 """
 
@@ -12,32 +13,49 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
 from _pytest.mark.expression import Expression
 
+from tests.unit_tests import conftest
+
 ROOT = Path(__file__).resolve().parents[2]
+RUNNER = (ROOT / "tests/unit_tests/run_ci_test.sh").read_text()
 
 
-def _marker_terms(tag, environment, platform, large):
-    """The marker terms (``MARKER_ARG``) that the runner builds for one launch."""
-    runner = (ROOT / "tests/unit_tests/run_ci_test.sh").read_text()
-    block = runner[runner.index("\nMARKER=()\n") : runner.index("\nexport BUCKET\n")]
-    result = subprocess.run(
+def _runner_functions(*names):
+    """The runner's definitions of these shell functions."""
+    found = []
+    for name in names:
+        start = RUNNER.index(f"\n{name}() {{\n")
+        found.append(RUNNER[start : RUNNER.index("\n}\n", start) + 3])
+    return "".join(found)
+
+
+def _run_bash(script, **env):
+    return subprocess.run(
         ["bash", "-e", "-u", "-o", "pipefail"],
-        input=block + '\nprintf "%s\\n" "$MARKER_ARG"\n',
-        env={
-            "PATH": os.environ["PATH"],
-            "TAG": tag,
-            "ENVIRONMENT": environment,
-            "PLATFORM": platform,
-            "LARGE": large,
-        },
+        input=script,
+        env={"PATH": os.environ["PATH"], **env},
         text=True,
         capture_output=True,
-        check=True,
+        timeout=60,
     )
+
+
+def _marker_terms(tag, environment, platform, scope):
+    """The marker terms (``MARKER_ARG``) that the runner builds for one launch."""
+    block = RUNNER[RUNNER.index("\nMARKER=()\n") : RUNNER.index("\nexport BUCKET\n")]
+    result = _run_bash(
+        'usage() { echo usage; exit 1; }\n' + block + '\nprintf "%s\\n" "$MARKER_ARG"\n',
+        TAG=tag,
+        ENVIRONMENT=environment,
+        PLATFORM=platform,
+        SCOPE=scope,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout.strip()
 
 
@@ -52,7 +70,7 @@ def _selects(expression, *marks):
 def test_default_launches_deselect_large_tests(tag, environment, platform):
     """Both phases of every default launch (full, baseline, select and selected) put
     ``not experimental`` or ``experimental`` before the runner's terms."""
-    terms = _marker_terms(tag, environment, platform, "false")
+    terms = _marker_terms(tag, environment, platform, "unit-tests")
     gb200 = ("launch_on_gb200",) if platform == "gb200" else ()
     for phase, marks in (("not experimental", gb200), ("experimental", ("experimental", *gb200))):
         expression = f"{phase} and {terms}"
@@ -62,9 +80,9 @@ def test_default_launches_deselect_large_tests(tag, environment, platform):
 
 @pytest.mark.parametrize("platform", ["h100", "gb200"])
 def test_large_launches_select_only_large_tests(platform):
-    """``--large`` uses the terms alone, and a large test that needs GB200 memory
-    (``launch_on_gb200``) runs only on GB200."""
-    expression = _marker_terms("latest", "dev", platform, "true")
+    """The unit-tests-large scope uses the terms alone, and a large test that needs GB200
+    memory (``launch_on_gb200``) runs only on GB200."""
+    expression = _marker_terms("latest", "dev", platform, "unit-tests-large")
     gb200 = ("launch_on_gb200",) if platform == "gb200" else ()
     assert _selects(expression, "large", *gb200)
     assert not _selects(expression, *gb200)
@@ -73,8 +91,21 @@ def test_large_launches_select_only_large_tests(platform):
     assert _selects(expression, "large", "launch_on_gb200") == (platform == "gb200")
 
 
+def test_unknown_scope_prints_usage():
+    block = RUNNER[RUNNER.index("\nMARKER=()\n") : RUNNER.index("\nexport BUCKET\n")]
+    result = _run_bash(
+        'usage() { echo usage; exit 1; }\n' + block,
+        TAG="latest",
+        ENVIRONMENT="dev",
+        PLATFORM="h100",
+        SCOPE="unit-test-large",
+    )
+    assert result.returncode == 1
+    assert result.stdout.splitlines() == ["Unknown scope: unit-test-large", "usage"]
+
+
 def test_every_large_test_file_is_in_a_large_bucket():
-    """``--large`` searches only the recipe's buckets: a file outside them would never run."""
+    """The large scope searches only the recipe's buckets: a file outside them would never run."""
     recipe = yaml.safe_load(
         (ROOT / "tests/test_utils/recipes/h100/unit-tests-large.yaml").read_text()
     )
@@ -95,26 +126,79 @@ def test_every_large_test_file_is_in_a_large_bucket():
 
 def test_large_launch_passes_a_bucket_without_large_tests(tmp_path):
     """A bucket with no file marked large has nothing to run, which is not a failure."""
-    runner = (ROOT / "tests/unit_tests/run_ci_test.sh").read_text()
-    start = runner.index("\nrun_large_tests() {\n")
-    function = runner[start : runner.index("\n}\n", start) + 3]
     bucket = tmp_path / "bucket"
     bucket.mkdir()
     (bucket / "test_small.py").write_text("def test_small():\n    pass\n")
-    result = subprocess.run(
-        ["bash", "-e", "-u", "-o", "pipefail"],
-        input=function + "\nrun_large_tests\n",
-        env={
-            "PATH": os.environ["PATH"],
-            "BUCKET": f"{bucket}/**/*.py",
-            "LOG_DIR": str(tmp_path / "logs"),
-            "MARKER_ARG": "large",
-        },
-        text=True,
-        capture_output=True,
+    result = _run_bash(
+        _runner_functions("uses_mark", "run_large_tests") + "\nrun_large_tests\n",
+        BUCKET=f"{bucket}/**/*.py",
+        LOG_DIR=str(tmp_path / "logs"),
+        MARKER_ARG="large",
     )
     assert result.returncode == 0, result.stderr
     assert "nothing to run" in result.stdout
+
+
+# A stand-in for "uv run --no-sync python ...": pytest's collection writes the plan, as the
+# conftest does; a case's torchrun records its GPUs and writes one report per rank; and the
+# result check runs in this interpreter.
+FAKE_UV = r'''
+uv() {
+    shift 3
+    if [[ "$1 $2" == "-m pytest" ]]; then
+        printf '%s\n' "${CASES[@]}" > "$UNIT_TEST_LARGE_PLAN"
+    elif [[ "$1 $2" == "-m torch.distributed.run" ]]; then
+        local ranks case_id="${!#}" rank
+        ranks=$(printf '%s\n' "$@" | sed -n 's/^--nproc-per-node=//p')
+        sleep 0.3
+        echo "$case_id devices=$CUDA_VISIBLE_DEVICES" >> "$LOG_DIR/launches.txt"
+        for ((rank = 0; rank < ranks; rank++)); do
+            echo "<testsuite><testcase name='$case_id'/></testsuite>" \
+                > "$UNIT_TEST_JUNIT_DIR/rank-$rank.xml"
+        done
+        [[ "$case_id" != *fails* ]]
+    else
+        "$PYTHON" "$@"
+    fi
+}
+timeout() { shift 2; "$@"; }
+'''
+
+
+@pytest.mark.parametrize("failing", [False, True], ids=["pass", "fail"])
+def test_large_cases_share_the_gpus_one_process_each(tmp_path, failing):
+    """Each case runs in its own launch on as many GPUs as its marker's ranks, concurrently
+    with the others, and the job fails if a case does."""
+    bucket = tmp_path / "bucket"
+    bucket.mkdir()
+    (bucket / "test_big.py").write_text("import pytest\n\npytestmark = pytest.mark.large\n")
+    (tmp_path / "logs").mkdir()
+    cases = ["1 t.py::a", "1 t.py::b", "2 t.py::pair", "1 t.py::c" + ("fails" if failing else "")]
+    result = _run_bash(
+        FAKE_UV
+        + "CASES=("
+        + " ".join(f"'{case}'" for case in cases)
+        + ")\nNODE_DEVICES=(0 1 2) NODE_GPUS=3 UNIT_TEST_REPEAT=1\n"
+        + _runner_functions("uses_mark", "validate_profile_results", "run_large_tests")
+        + "\nrun_large_tests\n",
+        BUCKET=f"{bucket}/**/*.py",
+        LOG_DIR=str(tmp_path / "logs"),
+        MARKER_ARG="large",
+        PYTHON=sys.executable,
+    )
+    assert (result.returncode == 0) == (not failing), result.stdout + result.stderr
+    launches = dict(
+        line.split(" devices=")
+        for line in (tmp_path / "logs/launches.txt").read_text().splitlines()
+    )
+    assert sorted(launches) == sorted(case.split(" ", 1)[1] for case in cases)
+    # a and b start at once on GPUs of their own. The pair, next in order, waits for one of
+    # them to free a second GPU, and the last case for the other.
+    assert (launches["t.py::a"], launches["t.py::b"]) == ("0", "1")
+    pair = launches.pop("t.py::pair").split(",")
+    assert sorted(pair) in (["0", "2"], ["1", "2"])
+    last = launches[cases[-1].split(" ", 1)[1]]
+    assert last in ("0", "1") and last not in pair
 
 
 @pytest.mark.parametrize(
@@ -130,22 +214,38 @@ def test_large_launch_passes_a_bucket_without_large_tests(tmp_path):
     ids=["ran", "two-ranks", "skipped", "failed", "no-test", "missing-rank"],
 )
 def test_large_case_must_run_on_every_rank_without_a_skip(tmp_path, ranks, reports, passes):
-    """A large case passes only if each of its ranks reports a test and none was skipped."""
-    runner = (ROOT / "tests/unit_tests/run_ci_test.sh").read_text()
-    start = runner.index("\nlarge_case_ran() {\n")
-    function = runner[start : runner.index("\nPY\n}\n", start) + len("\nPY\n}\n")]
+    """A large case passes only if each of its ranks reports a test and none was skipped, as
+    validate_profile_results checks every launch of a group."""
+    launch = tmp_path / f"large-{ranks}" / "prod-0-1"
+    launch.mkdir(parents=True)
     for rank, cases in enumerate(reports):
-        (tmp_path / f"rank-{rank}.xml").write_text(
+        (launch / f"rank-{rank}.xml").write_text(
             f"<testsuites><testsuite>{cases}</testsuite></testsuites>"
         )
-    result = subprocess.run(
-        ["bash", "-e", "-u", "-o", "pipefail"],
+    result = _run_bash(
         # The runner calls "uv run --no-sync python"; call this interpreter instead.
-        input='uv() { shift 3; "$PYTHON" "$@"; }\n'
-        + function
-        + f'\nlarge_case_ran "{tmp_path}" {ranks}\n',
-        env={"PATH": os.environ["PATH"], "PYTHON": sys.executable},
-        text=True,
-        capture_output=True,
+        'uv() { shift 3; "$PYTHON" "$@"; }\n'
+        + _runner_functions("validate_profile_results")
+        + f'\nvalidate_profile_results "large-{ranks}:{ranks}:false"\n',
+        PYTHON=sys.executable,
+        UNIT_RESULTS_DIR=str(tmp_path),
+        UNIT_RESULTS_MODE="full",
     )
     assert (result.returncode == 0) == passes, result.stderr
+
+
+def test_conftest_writes_each_case_ranks_from_its_marker(tmp_path, monkeypatch):
+    """The large marker's ranks argument reaches run_ci_test.sh's plan; one by default."""
+
+    def item(nodeid, **kwargs):
+        marker = SimpleNamespace(kwargs=kwargs)
+        return SimpleNamespace(
+            nodeid=nodeid, get_closest_marker=lambda name: marker if name == "large" else None
+        )
+
+    plan = tmp_path / "plan.txt"
+    monkeypatch.setenv("UNIT_TEST_LARGE_PLAN", str(plan))
+    conftest.pytest_collection_finish(
+        SimpleNamespace(items=[item("t.py::one"), item("t.py::pair", ranks=2)])
+    )
+    assert plan.read_text().splitlines() == ["1 t.py::one", "2 t.py::pair"]
