@@ -3595,7 +3595,6 @@ class TECudaGraphHelper:
             or self.config.fp4
             or not requested_modules
             or not requested_modules <= partial_modules
-            or self.config.pipeline_model_parallel_size != 1
             or self.config.tensor_model_parallel_size != 1
             or self.config.overlap_moe_expert_parallel_comm
             or self.config.delay_wgrad_compute
@@ -3604,7 +3603,7 @@ class TECudaGraphHelper:
         ):
             raise ValueError(
                 "MFSDP v2 partial CUDA graphs currently support fixed-shape BF16 or MXFP8 "
-                "attention, dense MLP, and MoE router/preprocess capture with TP=PP=1, "
+                "attention, dense MLP, and MoE router/preprocess capture with TP=1, "
                 "without FP4, full recompute, offload, or delayed/overlapped expert backward."
             )
 

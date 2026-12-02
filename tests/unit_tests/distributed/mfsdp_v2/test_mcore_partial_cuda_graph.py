@@ -312,8 +312,8 @@ def test_partial_cuda_graph_moe_matches_eager(
                     )
                     if recapture and step == 3:
                         with monkeypatch.context() as patch:
-                            patch.setattr(model.config, "pipeline_model_parallel_size", 2)
-                            with pytest.raises(ValueError, match="TP=PP=1"):
+                            patch.setattr(model.config, "tensor_model_parallel_size", 2)
+                            with pytest.raises(ValueError, match="TP=1"):
                                 helper.create_cudagraphs()
                         assert not cuda_graphs.is_graph_capturing()
                     rng = _rng_contents()
