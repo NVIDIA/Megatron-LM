@@ -147,6 +147,14 @@ def parse_args(extra_args_provider=None, ignore_unknown_args=False):
 
     # Experimental yaml
     if args.yaml_cfg is not None:
+        if (
+            args.optimizer_config_overrides is not None
+            or args.optimizer_config_overrides_mode is not None
+        ):
+            raise ValueError(
+                '--yaml-cfg replaces the CLI configuration, including optimizer group overrides. '
+                'Set optimizer_config_overrides (a JSON string) and its mode in the YAML instead.'
+            )
         cli_policy = _default_config_from_args(AutotunePolicy, args, prefix='triton_autotune')
         if cli_policy != AutotunePolicy():
             raise ValueError(
@@ -2852,6 +2860,15 @@ def _add_learning_rate_args(parser):
     group.add_argument('--decoupled-min-lr', type=float, default=None,
                        help='Minimum value for learning rate for the input and output layer. The scheduler'
                        'clip values below this threshold')
+    group.add_argument(
+        '--optimizer-config-overrides', metavar='JSON',
+        help='Map parameter-name globs to optimizer group settings, for example '
+             '\'{"*.linear_qkv.weight":{"max_lr":0.001,"min_lr":0.0001}}\'.',
+    )
+    group.add_argument(
+        '--optimizer-config-overrides-mode', choices=('extend', 'replace'),
+        help='Extend the standard weight-decay and decoupled-LR rules (default), or replace them.',
+    )
 
     return parser
 

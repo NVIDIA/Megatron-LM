@@ -2,9 +2,11 @@
 
 """Recipe integration for Core's existing optimizer override mappings."""
 
+import json
+import math
 from collections.abc import Callable
 from dataclasses import fields, replace
-from typing import Literal
+from typing import Any, Literal, cast
 
 from megatron.core.optimizer import (
     OptimizerConfig,
@@ -22,6 +24,49 @@ from megatron.core.utils import unwrap_model
 
 OptimizerConfigOverrides = dict[ParamKey, ParamGroupOverride]
 OptimizerConfigOverrideHook = Callable[..., OptimizerConfigOverrides]
+
+
+def parse_optimizer_config_overrides(spec: str) -> OptimizerConfigOverrides:
+    """Convert CLI JSON keyed by parameter-name globs to Core's recipe mapping."""
+
+    def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate key {key!r}")
+            result[key] = value
+        return result
+
+    try:
+        # All numeric fields in ParamGroupOverride are floats.
+        rules = json.loads(spec, object_pairs_hook=unique_keys, parse_int=float)
+    except ValueError as error:
+        raise ValueError(f"Invalid --optimizer-config-overrides JSON: {error}") from error
+    if not isinstance(rules, dict):
+        raise ValueError("--optimizer-config-overrides expects a JSON object keyed by name pattern")
+
+    overrides: OptimizerConfigOverrides = {}
+    for pattern, settings in rules.items():
+        if not pattern.strip() or not isinstance(settings, dict):
+            raise ValueError(
+                f"Expected a parameter name pattern and an object of overrides: {pattern!r}"
+            )
+        for field, value in settings.items():
+            if field not in ParamGroupOverride.__annotations__:
+                raise ValueError(f"Unknown optimizer group field {field!r} for {pattern!r}")
+            if field == "optimizer":
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"{pattern!r}: optimizer must be a nonempty string")
+            elif not isinstance(value, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{pattern!r}: {field} must be a finite nonnegative number")
+        if (
+            "min_lr" in settings
+            and "max_lr" in settings
+            and settings["min_lr"] > settings["max_lr"]
+        ):
+            raise ValueError(f"{pattern!r}: min_lr cannot exceed max_lr")
+        overrides[ParamKey(name=pattern)] = cast(ParamGroupOverride, settings)
+    return overrides
 
 
 def build_optimizer_config_overrides(

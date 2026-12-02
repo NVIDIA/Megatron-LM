@@ -556,14 +556,17 @@ if __name__ == "__main__":
     # Use the per-run recipe hook instead of patching the training module's factory.
     router_lr_mult = getattr(args, "lr_mult_router", 1.0)
     if router_lr_mult != 1.0:
-        from megatron.core.optimizer.optimizer_config import ParamKey
+        from megatron.core.optimizer import ParamKey, merge_config_overrides
 
-        full_config.optimizer_config_overrides = {
+        router_overrides = {
             ParamKey(name="*router_pp*"): {
                 "max_lr": full_config.optimizer.lr * router_lr_mult,
                 "min_lr": full_config.optimizer.min_lr * router_lr_mult,
             }
         }
+        full_config.optimizer_config_overrides = merge_config_overrides(
+            full_config.optimizer_config_overrides, router_overrides
+        )
 
     if has_nvidia_modelopt and getattr(args, "export_kd_teacher_load", None):
         full_config.distillation = distillation_config_from_args(

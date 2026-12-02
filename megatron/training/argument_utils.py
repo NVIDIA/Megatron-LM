@@ -56,6 +56,7 @@ from megatron.training.config import (
     ValidationConfig,
 )
 from megatron.training.config.dataset_config import dataset_type_from_family
+from megatron.training.config.optimizer_config import parse_optimizer_config_overrides
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 from megatron.training.models import (
     BertModelConfig,
@@ -1260,6 +1261,7 @@ def pretrain_cfg_container_from_args(
         rerunsm_kwargs["rerun_mode"] = "report_determinism_stats"
 
     optim_cfg = _default_config_from_args(OptimizerConfig, args)
+    override_spec = getattr(args, "optimizer_config_overrides", None)
     ddp_config = get_megatron_ddp_config(args, use_torch_fsdp2=getattr(args, "use_torch_fsdp2", False))
 
     training = _default_config_from_args(TrainingConfig, args)
@@ -1271,6 +1273,12 @@ def pretrain_cfg_container_from_args(
         validation=_default_config_from_args(ValidationConfig, args),
         model=model_cfg,
         optimizer=optim_cfg,
+        optimizer_config_overrides=(
+            parse_optimizer_config_overrides(override_spec) if override_spec is not None else None
+        ),
+        optimizer_config_overrides_mode=(
+            getattr(args, "optimizer_config_overrides_mode", None) or "extend"
+        ),
         scheduler=_default_config_from_args(SchedulerConfig, args),
         data=data_cfg,
         ddp=ddp_config,
