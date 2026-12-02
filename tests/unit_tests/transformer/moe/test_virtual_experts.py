@@ -85,22 +85,22 @@ def test_gtp_push_at_last_dependency(direction, plan_first):
     fwd = direction == WeightDirection.FORWARD
     events = [{}, {}]
     bridge.config = SimpleNamespace(gtp=(True, True))
-    bridge.gtp_leaders = [SimpleNamespace(prefetched_group_event=e.get) for e in events]
+    bridge.gtp_leaders = [SimpleNamespace(_prefetch_available=e.get) for e in events]
     pushes = []
     bridge.owner = SimpleNamespace(_start_weight_push=lambda *args: pushes.append(args))
     bridge.pending_push = None
     plan = object()
     if plan_first:
         bridge.request_weight_push(direction, plan)
-    for event in events:
-        event[fwd] = object()
-        bridge.on_weight_prefetch(not fwd)
+    for leader, event in zip(bridge.gtp_leaders, events):
+        event[fwd] = True
+        bridge.on_weight_prefetch(leader, not fwd)
         assert not pushes
-        bridge.on_weight_prefetch(fwd)
+        bridge.on_weight_prefetch(leader, fwd)
     if not plan_first:
         assert not pushes
         bridge.request_weight_push(direction, plan)
-    bridge.on_weight_prefetch(fwd)
+    bridge.on_weight_prefetch(leader, fwd)
     assert pushes == [(direction, plan)]
 
 

@@ -1563,6 +1563,19 @@ class TestGTPBufferReuse:
         monkeypatch.setattr(p, "_all_gather_weight", counted_gather)
         peek = p.peek_group_for_forward if fwd else p.peek_group_for_backward
         consume = p.materialize_group_for_forward if fwd else p.materialize_group_for_backward
+        notified = []
+        consumer = torch.cuda.Stream()
+
+        def on_gather(param, direction):
+            assert param is p and direction == fwd
+            assert param._prefetch_available() and param._prefetch_available(direction)
+            assert not param._prefetch_available(not direction)
+            with torch.cuda.stream(consumer):
+                param.ag_event.wait()
+                ticket = param._ag_ticket_fwd if direction else param._ag_ticket_bwd
+                notified.append(param._strip_padding(cache.get(ticket)).clone())
+
+        p.set_weight_prefetch_callback(on_gather)
         pointers = []
         for step in range(3):
             p.data.fill_(16 * step + dist.get_rank())
@@ -1570,11 +1583,9 @@ class TestGTPBufferReuse:
             dist.all_gather(shards, p.data, group=p.group)
             full = torch.cat(shards, dim=0)
             expected = full[: full.shape[0] - p.pad_length] if p.pad_length else full
-            assert p.prefetched_group_event(fwd) is None
+            assert not p._prefetch_available()
             if readiness in ("in_flight", "ready"):
                 p._issue_weight_prefetch(fwd)
-                assert p.prefetched_group_event(fwd) is p.ag_event
-                assert p.prefetched_group_event(not fwd) is None
                 assert p._prefetch_handle is not None
                 if check_states:
                     assert p.state == gtp_module.GTPWeightState.ASYNC_WAIT
@@ -1607,6 +1618,10 @@ class TestGTPBufferReuse:
             assert gathered.data_ptr() == peeked.data_ptr()
             torch.testing.assert_close(gathered, expected, rtol=0, atol=0)
             assert len(calls) == step + 1
+            assert len(notified) == (0 if readiness == "disabled" else step + 1)
+            if notified:
+                with torch.cuda.stream(consumer):
+                    torch.testing.assert_close(notified[-1], expected, rtol=0, atol=0)
             assert p._prefetch_handle is None
             assert not getattr(p, "_already_ag_drained", False)
             pointers.append(peeked.data_ptr())

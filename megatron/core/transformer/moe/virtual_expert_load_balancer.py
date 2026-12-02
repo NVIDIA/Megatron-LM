@@ -316,15 +316,15 @@ class _GTPTEWeightBridge:
             self.owner._start_weight_push(direction, plan)
             return
         self.pending_push = direction, plan
-        self.on_weight_prefetch(direction == WeightDirection.FORWARD)
+        self.on_weight_prefetch(None, direction == WeightDirection.FORWARD)
 
-    def on_weight_prefetch(self, fwd):
+    def on_weight_prefetch(self, issuer, fwd):
         """The last issued gather or the router can enqueue the single layer push."""
         if self.pending_push is None:
             return
         direction, _ = self.pending_push
         if fwd == (direction == WeightDirection.FORWARD) and all(
-            w is None or w.prefetched_group_event(fwd) is not None for w in self.gtp_leaders
+            w is None or w is issuer or w._prefetch_available(fwd) for w in self.gtp_leaders
         ):
             self.launch_pending_push()
 
@@ -361,9 +361,14 @@ class _GTPTEWeightBridge:
         num_native = len(self.parameters[fc_layer])
         # Bind unbound methods to a weak proxy: TE-held weights must not retain this layer.
         owner = weakref.proxy(self)
-        self.gtp_leaders[fc_layer]._weight_prefetch_listener = weakref.WeakMethod(
-            self.on_weight_prefetch
-        )
+        notify = weakref.WeakMethod(self.on_weight_prefetch)
+
+        def on_gather(param, fwd):
+            callback = notify()
+            if callback is not None:
+                callback(param, fwd)
+
+        self.gtp_leaders[fc_layer].set_weight_prefetch_callback(on_gather)
         leader = weights[0]
         leader.is_distributed_weight = True
         # Older TE fused GroupedMLP also checks these grouped-weight attributes.

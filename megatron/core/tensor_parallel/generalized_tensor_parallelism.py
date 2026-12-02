@@ -1273,6 +1273,7 @@ def _init_gtp_runtime_attrs(obj):
     obj._ag_ticket_bwd = None
     obj._prefetch_handle = None
     obj._prefetch_fwd = None
+    obj._weight_prefetch_callback = None
     obj._need_weight_prefetch = True
     # Per-direction prefetch opt-outs (default True). The embedding weight needs no bwd AG
     # (wgrad is a token-indexed scatter-add, input non-differentiable). classify_gtp_chains()
@@ -1894,18 +1895,16 @@ class GTPShardedParam(torch.nn.Parameter):
         result = [r.detach().requires_grad_(w.requires_grad) for r, w in zip(result, self._weights)]
         return result if self.is_routed_expert else result[0]
 
-    def prefetched_group_event(self, fwd):
-        """Completion event for this direction's issued, still-unconsumed gather.
+    def _prefetch_available(self, fwd=None) -> bool:
+        """Whether an unconsumed gather exists, optionally for a specific direction.
 
         A repeated MTP invocation can lack a predecessor-issued gather even though its
         weight still has a cache ticket. A peek or graph drain retires the work handle
         but preserves the event handoff until the GEMM consumes it.
         """
-        if self._prefetch_fwd == fwd and (
+        return (fwd is None or self._prefetch_fwd == fwd) and (
             self._prefetch_handle is not None or getattr(self, "_already_ag_drained", False)
-        ):
-            return self.ag_event
-        return None
+        )
 
     def _get_prefetched_weight(self, fwd):
         # Stale-read guard: state must reflect an AG issued for this cycle;
@@ -1944,16 +1943,19 @@ class GTPShardedParam(torch.nn.Parameter):
         result = [r.detach().requires_grad_(w.requires_grad) for r, w in zip(result, self._weights)]
         return result if self.is_routed_expert else result[0]
 
+    def set_weight_prefetch_callback(
+        self, callback: Optional[Callable[[GTPShardedParam, bool], None]]
+    ) -> None:
+        """Call callback(param, fwd) at prefetch issue. Its stream can wait on param.ag_event."""
+        self._weight_prefetch_callback = callback
+
     def _issue_weight_prefetch(self, fwd, nvtx_label=None):
         """Publish the handle and completion event before notifying a replica consumer."""
         _, self._prefetch_handle = self._all_gather_weight(
             async_op=True, fwd=fwd, nvtx_label=nvtx_label
         )
-        listener = getattr(self, "_weight_prefetch_listener", None)
-        if listener is not None:
-            callback = listener()
-            if callback is not None:
-                callback(fwd)
+        if self._weight_prefetch_callback is not None:
+            self._weight_prefetch_callback(self, fwd)
 
     def _peek_gathered_weight(self, fwd: bool):
         """Return this weight's gathered tensor(s) WITHOUT consuming it in the prefetch chain.
@@ -1983,7 +1985,7 @@ class GTPShardedParam(torch.nn.Parameter):
                 f"[GTP] {self._debug_name}: peeking a gathered weight inside an activation-"
                 "recompute phase is not supported (the recompute chain owns other buffers)."
             )
-        if self.prefetched_group_event(fwd) is None:
+        if not self._prefetch_available(fwd):
             if not GTP_CONFIG.weight_prefetch:
                 result = self._all_gather_weight_on_demand(fwd)
                 self.ag_event.record()
@@ -2056,7 +2058,7 @@ class GTPShardedParam(torch.nn.Parameter):
 
         # A successor's prefetch or a peek's own AG: either way an AG was issued for this
         # consume (the chain tail only ever has the latter).
-        if self.prefetched_group_event(False) is not None:
+        if self._prefetch_available(False):
             result = self._get_prefetched_weight(False)
         else:
             result = self._all_gather_weight_on_demand(False)
@@ -2108,7 +2110,7 @@ class GTPShardedParam(torch.nn.Parameter):
         # Consume current weight.
         if use_recompute_chain and self._recompute_prev is not None:
             result = self._get_recompute_prefetched_weight()
-        elif not in_recompute and self.prefetched_group_event(True) is not None:
+        elif not in_recompute and self._prefetch_available(True):
             # A predecessor's prefetch or a peek's own AG (chain head, first iteration, MTP
             # second consume): an AG was issued for this consume either way.
             result = self._get_prefetched_weight(True)
