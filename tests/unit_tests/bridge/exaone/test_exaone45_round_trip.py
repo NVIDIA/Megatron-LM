@@ -9,6 +9,7 @@ from transformers import Exaone4_5_ForConditionalGeneration
 from transformers.models.exaone4_5.configuration_exaone4_5 import Exaone4_5_Config
 
 from megatron.bridge.models import AutoBridge
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
@@ -209,6 +210,8 @@ class TestExaone45ForwardMatchesTransformers:
 
     def test_image_and_text_logits_match(self, tmp_path_dist_ckpt):
         Utils.initialize_model_parallel(1, 1)
+        # Attention enters the model-parallel RNG tracker's fork even without dropout.
+        model_parallel_cuda_manual_seed(123)
         config = _toy_config("float32")
         merge = config.vision_config.spatial_merge_size
         grid = torch.tensor([[1, 8, 8]])

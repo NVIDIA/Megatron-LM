@@ -37,6 +37,7 @@ from megatron.bridge.models.exaone.exaone45.modelling_exaone45.vision_model impo
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler, process_mtp_loss
+from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
@@ -432,6 +433,47 @@ _TOY_CONFIG = {
 }
 
 
+def _build_toy_model() -> Exaone45Model:
+    model_config = Exaone45Bridge().hf_config_to_model_config(Exaone4_5_Config(**_TOY_CONFIG))
+    model_config.finalize()
+    return (
+        Exaone45ModelBuilder(model_config)
+        .build_model(
+            ProcessGroupCollection.use_mpu_process_groups(), pre_process=True, post_process=True
+        )
+        .cuda()
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="EXAONE 4.5 layers use Transformer Engine"
+)
+class TestExaone45ModelBuild:
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    def test_builds_the_language_decoder_once(self, monkeypatch):
+        built = []
+        transformer_block_init = TransformerBlock.__init__
+
+        def recording_init(block, *args, **kwargs):
+            built.append(type(block).__name__)
+            transformer_block_init(block, *args, **kwargs)
+
+        monkeypatch.setattr(TransformerBlock, "__init__", recording_init)
+
+        model = _build_toy_model()
+
+        # GPTModel builds the decoder; a second build would hold two decoders at peak memory.
+        assert built.count("TransformerBlock") == 1
+        assert built.count("Exaone45VisionTransformerBlock") == 1
+        assert type(model.language_model.decoder) is TransformerBlock
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="EXAONE 4.5 layers use Transformer Engine"
 )
@@ -446,15 +488,7 @@ class TestExaone45MTPTraining:
         Utils.destroy_model_parallel()
 
     def test_training_step_trains_the_mtp_layer(self):
-        model_config = Exaone45Bridge().hf_config_to_model_config(Exaone4_5_Config(**_TOY_CONFIG))
-        model_config.finalize()
-        model = (
-            Exaone45ModelBuilder(model_config)
-            .build_model(
-                ProcessGroupCollection.use_mpu_process_groups(), pre_process=True, post_process=True
-            )
-            .cuda()
-        )
+        model = _build_toy_model()
         assert model.language_model.mtp_process
 
         # Vision placeholders without pixel values keep their token embeddings in the decoder input.

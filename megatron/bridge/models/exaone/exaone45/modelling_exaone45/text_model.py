@@ -34,7 +34,6 @@ from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.spec_utils import ModuleSpec
-from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.utils import deprecate_inference_params
 
 
@@ -115,16 +114,7 @@ class Exaone45GPTModel(GPTModel):
                 use_cpu_initialization=self.config.use_cpu_initialization,
                 cp_group=self.pg_collection.cp,
             )
-
-        # rebuild the transformer block
-        self.decoder = TransformerBlock(
-            config=self.config,
-            spec=transformer_layer_spec,
-            pre_process=self.pre_process,
-            post_process=self.post_process,
-            vp_stage=vp_stage,
-            pg_collection=pg_collection,
-        )
+        # GPTModel.__init__ has built the decoder from transformer_layer_spec.
 
     def forward(
         self,
