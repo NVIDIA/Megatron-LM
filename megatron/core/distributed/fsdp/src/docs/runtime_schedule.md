@@ -64,9 +64,9 @@ with a record-and-replay mechanism.
 
 ![MFSDP backward runtime schedule with fused weight gradients][mfsdp-fused-wgrad-backward-schedule]
 
-Reduce-scatter inputs are pre-allocated one module ahead for both fused and unfused
-groups. Fused groups also zero the buffer before backward writes into it; unfused
-groups fill it by copying gradients after backward.
+Fused groups pre-allocate and zero reduce-scatter inputs one module ahead, before
+backward writes into them. Unfused groups allocate just before copying gradients
+after backward, keeping their buffer lifetime and memory peak unchanged.
 
 Transformer Engine modules built with `fuse_wgrad_accumulation=True` accumulate weight
 gradients into `weight.main_grad` during Bwd\_i instead of returning them to autograd, so the
@@ -85,7 +85,9 @@ reduce-scatter input must exist before Bwd\_i starts. Compared with the backward
   reduced.
 - A group that needs no DP-inner reduction, such as experts with DP-inner size 1, gets no
   buffer. TE accumulates into `main_grad` itself, which is zeroed before the step's first
-  backward, and `grad_scale` is applied when gradients are finalized.
+  backward. Each backward temporarily undoes `grad_scale` before TE writes, then restores
+  scaling after all of the group's gradients are ready, including delayed wgrads.
+  Completed backwards leave `main_grad` scaled, even when outer reduction is skipped.
 
 The wait at the start of Bwd\_i is needed even when the order is right. Backward order lists a
 parent before its children, so a parent issues its last child's AI with no CI in between. With

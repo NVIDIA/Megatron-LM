@@ -285,10 +285,14 @@ def test_fused_wgrad_recompute_sets_main_grad_at_each_backward(distributed_setup
     assert first_has_main_grad == [False]
 
 
-def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup):
+@pytest.mark.parametrize("placement", [Shard(0), Replicate()], ids=["sharded", "replicated"])
+def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placement):
     """TE writes a delayed fused wgrad in backward_dw() into the buffer prepared before backward."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    placements = Placements(
+        dp_axes=[0], parameter=[placement], gradient=[placement], optimizer=[placement]
+    )
     x = torch.randn(4, 16, device=device, dtype=torch.bfloat16, requires_grad=True)
     grads = []
 
@@ -306,13 +310,11 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup):
             delay_wgrad_compute=True,
             fuse_wgrad_accumulation=fuse,
         )
-        with fully_shard_context(
-            FsdpContext(device=device, runtime_policy=RuntimePolicy(caller_managed_grad_sync=True))
-        ):
-            fully_shard(layer, mesh=mesh, placements=_default_placements(), grad_scale=0.5)
-        layer(x).float().square().mean().backward()
-        layer.backward_dw()
-        assert layer.phase is FsdpModule.Phase.RESTING
+        with fully_shard_context(FsdpContext(device=device)):
+            fully_shard(layer, mesh=mesh, placements=placements, grad_scale=0.5)
+        with layer.context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
+            layer(x).float().square().mean().backward()
+            layer.backward_dw()
         layer.context.finish_grad_sync()
         grads.append(layer.weight.grad.full_tensor())
     torch.testing.assert_close(grads[1], grads[0])
@@ -345,13 +347,13 @@ def test_fused_wgrad_without_inner_reduction_writes_into_main_grad(distributed_s
 
 
 def test_fused_wgrad_accumulates_across_uses_and_backward_calls(distributed_setup):
-    """A layer used twice, and backward calls without zero_grad() in between, add up.
-
-    On one rank TE accumulates into main_grad itself. The second use's backward must not zero it
-    again, and the second call must add to the first call's gradient, which grad_scale has scaled.
-    """
+    """Repeated uses and backward calls accumulate correctly into a scaled main_grad."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    # Keep gradients local so TE writes into main_grad even with multiple ranks.
+    placements = Placements(
+        dp_axes=[0], parameter=[Replicate()], gradient=[Replicate()], optimizer=[Replicate()]
+    )
     x = torch.randn(4, 16, device=device)
     grads = []
     for fuse in (False, True):
@@ -361,11 +363,18 @@ def test_fused_wgrad_accumulates_across_uses_and_backward_calls(distributed_setu
         with torch.no_grad():
             nn.init.normal_(layer.weight, std=16**-0.5)
         # Registration order has the layer once; execution calls it twice.
-        with fully_shard_context(FsdpContext(device=device, prefetch_order=PrefetchOrder.RECORDED)):
-            fully_shard(layer, mesh=mesh, placements=_default_placements(), grad_scale=0.5)
-        for _ in range(2):
-            layer(layer(x)).square().sum().backward()
-        grads.append(layer.weight.grad.to_local())
+        with fully_shard_context(
+            FsdpContext(
+                device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
+            )
+        ):
+            fully_shard(layer, mesh=mesh, placements=placements, grad_scale=1 / 3)
+        layer(layer(x)).square().sum().backward()
+        first_grad = layer.weight.grad.to_local().clone()
+        layer(layer(x)).square().sum().backward()
+        actual = layer.weight.grad.to_local()
+        torch.testing.assert_close(actual, 2 * first_grad)
+        grads.append((first_grad, actual))
     torch.testing.assert_close(grads[1], grads[0])
 
 
@@ -450,9 +459,8 @@ def _fused_linear_stack(
 @pytest.mark.parametrize(
     "backward_prefetch_size", [None, 0, 1 << 30], ids=["default", "disabled", "unbounded"]
 )
-@pytest.mark.parametrize("fuse", [False, True], ids=["unfused", "fused"])
-def test_partial_grad_buffer_is_allocated_by_the_previous_module(
-    distributed_setup, backward_prefetch_size, fuse
+def test_fused_wgrad_buffer_is_allocated_by_the_previous_module(
+    distributed_setup, backward_prefetch_size
 ):
     """Each backward allocates the next module's reduce-scatter input and no further one.
 
@@ -461,7 +469,6 @@ def test_partial_grad_buffer_is_allocated_by_the_previous_module(
     """
     model, _context = _fused_linear_stack(
         distributed_setup,
-        fuse=fuse,
         schedule_policy=SchedulePolicy(backward_prefetch_size=backward_prefetch_size),
     )
 
@@ -485,12 +492,9 @@ def test_partial_grad_buffer_is_allocated_by_the_previous_module(
     assert allocated() == []
 
 
-@pytest.mark.parametrize("fuse", [False, True], ids=["unfused", "fused"])
-def test_partial_grad_buffer_is_freed_after_its_reduce_scatter(
-    distributed_setup, monkeypatch, fuse
-):
+def test_fused_wgrad_buffer_is_freed_after_its_reduce_scatter(distributed_setup, monkeypatch):
     """A prepared buffer is dropped once its reduce-scatter is launched."""
-    model, _context = _fused_linear_stack(distributed_setup, fuse=fuse)
+    model, _context = _fused_linear_stack(distributed_setup)
     allocated = []
     original = FsdpParameterGroup.allocate_partial_grad_buffer
 

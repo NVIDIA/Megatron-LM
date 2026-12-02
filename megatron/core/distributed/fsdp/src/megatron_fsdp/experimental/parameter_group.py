@@ -132,8 +132,6 @@ class FsdpParameterGroup:
     # fuse_wgrad_accumulation=True, which writes its weight gradients into ``main_grad`` (see
     # bind_main_grad()).
     fuse_wgrad_accumulation: bool
-    # Whether main_grad holds a total that TE accumulated unscaled and finalization then scaled.
-    _main_grad_is_scaled: bool
 
     def __init__(
         self,
@@ -186,8 +184,7 @@ class FsdpParameterGroup:
             )
         self.fuse_wgrad_accumulation = self.requires_grad and any(
             getattr(get_parameter_owner(owning_module, fqn)[0], "fuse_wgrad_accumulation", False)
-            for fqns in parameter_to_fqns.values()
-            for fqn in fqns
+            for fqn in fqn_to_parameter
         )
         parameters = tuple(parameter_to_fqns)
 
@@ -207,11 +204,6 @@ class FsdpParameterGroup:
             mixed_precision_policy,
             use_symmetric_memory,
         )
-        if self.fuse_wgrad_accumulation and not isinstance(self.model_weight, DBuffer):
-            raise ValueError(
-                "Transformer Engine wgrad fusion with MXFP8 parameters is not supported by "
-                "MFSDP v2 yet."
-            )
         self.fsdp_parameters = self._build_fsdp_parameters(parameter_to_fqns)
 
         # Building Parameter views requires live storage. Release temporary gather
@@ -387,7 +379,6 @@ class FsdpParameterGroup:
         self.partial_grad = None
         self.pre_optimizer_main_grad = None
         self._main_grad_is_stale = False
-        self._main_grad_is_scaled = False
         grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
         self.grad_comm_dtype = mixed_precision_policy.grad_comm_dtype or grad_dtype
         if not self.requires_grad:
@@ -660,22 +651,25 @@ class FsdpParameterGroup:
         """Expose the views TE accumulates fused wgrads into as each parameter's ``main_grad``.
 
         Like Megatron's DDP, every parameter gets one; TE uses it only for fused weights. They are
-        partial_grad's views when the group needs a DP-inner reduction. Otherwise main_grad holds
-        full tensors, so TE accumulates into it directly, unscaled, and reduce_outer_gradients()
-        scales the total.
+        partial_grad's views when the group needs a DP-inner reduction. Otherwise temporarily
+        undo main_grad's scaling so TE can accumulate raw gradients directly into it.
+        accumulate_local_gradients() restores scaling after this backward's contributions.
         """
         buffer = self.partial_grad if self.requires_inner_reduction else self.main_grad
         assert buffer is not None
         if buffer is self.main_grad:
+            # Shared invocations can enter backward before the group's gradients are complete.
+            # Bindings are installed and removed together; an active binding is already prepared.
+            if hasattr(self.fsdp_parameters[0].unsharded, "main_grad"):
+                return
             if self._main_grad_is_stale or not self._has_sharded_grads():
                 # The step's first backward. Once .grad is installed, later ones accumulate.
                 buffer.local_buffer.zero_()
                 self._main_grad_is_stale = False
                 self._install_sharded_grads(buffer)
-            elif self._main_grad_is_scaled:
-                # Accumulating on top of a finalized total: undo its scaling.
+            elif self.grad_scale != 1:
+                # Completed backwards leave main_grad scaled; TE adds raw gradients.
                 buffer.local_buffer.div_(self.grad_scale)
-            self._main_grad_is_scaled = False
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.unsharded.main_grad = buffer.get_tensor_view(index)
 
@@ -707,8 +701,10 @@ class FsdpParameterGroup:
         """
         assert self.main_grad is not None
         if self.fuse_wgrad_accumulation:
-            # TE already accumulated the fused wgrads into main_grad, unscaled (bind_main_grad()).
+            # Include ordinary gradients before restoring the scaled accumulator.
             self.copy_gradients_to_partial_buffer()
+            if self.grad_scale != 1:
+                self.main_grad.local_buffer.mul_(self.grad_scale)
             return
         for fsdp_parameter in self.fsdp_parameters:
             if fsdp_parameter.unsharded.grad is None:
@@ -790,14 +786,6 @@ class FsdpParameterGroup:
         """
         assert self.main_grad is not None
         assert self.pre_optimizer_main_grad is not None
-        if (
-            self.fuse_wgrad_accumulation
-            and not self.requires_inner_reduction
-            and self.grad_scale != 1
-        ):
-            # TE can't scale what it accumulates into main_grad, so scale the total once here.
-            self.main_grad.local_buffer.mul_(self.grad_scale)
-            self._main_grad_is_scaled = True
         if self.pre_optimizer_main_grad is self.main_grad:
             # Optimizer layout equals the accumulation layout (e.g. plain DP): no
             # DP-outer axis to reduce, so grads already rest finalized.

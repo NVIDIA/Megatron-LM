@@ -302,15 +302,279 @@ def test_mxfp8_mlp_training_matches_reference(
     torch.cuda.get_device_capability()[0] < 10,
     reason="MXFP8 requires Blackwell-or-newer CUDA hardware.",
 )
-def test_fused_wgrad_rejects_mxfp8_parameters(distributed_setup):
-    """MFSDP v2 does not yet support TE wgrad fusion for MXFP8 parameters."""
+def test_mxfp8_mlp_training_matches_reference(distributed_setup, placements, shard_layout):
+    """MXFP8 MLP losses track an independently trained unsharded model.
+
+    With ``ShardLayout.UNPADDED`` the two weights (128x64 and 32x128) pack into 12288 elements
+    split at 32-row block boundaries, so on 8 ranks some ranks own no weight rows at all.
+    """
+    if distributed_setup.world_size < 2:
+        pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
+    mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
+    _check_mxfp8_mlp_matches_reference(
+        distributed_setup, mesh, placements, num_microbatches=1, shard_layout=shard_layout
+    )
+
+
+@pytest.mark.launch_on_gb200
+@requires_mxfp8
+@pytest.mark.parametrize("placements", _MXFP8_2D_PLACEMENTS)
+@pytest.mark.parametrize("num_microbatches", [1, 3])
+@pytest.mark.parametrize("inner_dp_size", [1, 4])
+def test_mxfp8_mlp_training_on_2d_mesh_matches_reference(
+    distributed_setup, placements, num_microbatches, inner_dp_size
+):
+    """MXFP8 MLP losses on a 2-D DP mesh track an independently trained unsharded model."""
+    world_size = distributed_setup.world_size
+    if world_size < 2 * inner_dp_size or world_size % inner_dp_size != 0:
+        pytest.skip("Requires at least two outer ranks and world size divisible by inner DP size.")
+    mesh = init_device_mesh(
+        distributed_setup.device.type,
+        (world_size // inner_dp_size, inner_dp_size),
+        mesh_dim_names=("dp_outer", "dp_inner"),
+    )
+    _check_mxfp8_mlp_matches_reference(distributed_setup, mesh, placements, num_microbatches)
+
+
+@pytest.mark.launch_on_gb200
+@requires_mxfp8
+def test_mxfp8_unshard_gathers_rowwise_for_forward_and_columnwise_for_backward(distributed_setup):
+    """Forward unshards and prefetches only rowwise planes; backward only columnwise ones.
+
+    fc1 and fc2 are separate FsdpModules, so each phase checks both a module unsharded
+    for its own compute and the successor it prefetched.
+    """
+    device = distributed_setup.device
+    if distributed_setup.world_size < 2:
+        pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
+
+    recipe = MXFP8BlockScaling()
+    with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
+        model = _RecomputedMLP(device, use_reentrant=None)
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model.fc1, mesh=mesh, placements=_ZERO3_PLACEMENTS)
+        fully_shard(model.fc2, mesh=mesh, placements=_ZERO3_PLACEMENTS)
+        fully_shard(model, mesh=mesh, placements=_ZERO3_PLACEMENTS)
+
+    def installed_planes(module):
+        """Return whether the module's weight carries (rowwise, columnwise) data."""
+        weight = module.weight
+        return weight._rowwise_data is not None, weight._columnwise_data is not None
+
+    checked_phases = []
+
+    # Registered after fully_shard(), so these run after the FSDP pre-hooks have
+    # unsharded the module and prefetched its successor.
+    def check_forward(_module, _args):
+        # fc1 runs forward GEMMs and prefetches fc2 for its forward GEMMs.
+        for module in (model.fc1, model.fc2):
+            assert _is_rowwise_allocated(module)
+            assert not _is_columnwise_allocated(module)
+            assert installed_planes(module) == (True, False)
+        checked_phases.append("forward")
+
+    def check_backward(_module, _grad_output):
+        # fc2 runs data-gradient GEMMs and prefetches fc1 for its data-gradient GEMMs.
+        for module in (model.fc2, model.fc1):
+            assert not _is_rowwise_allocated(module)
+            assert _is_columnwise_allocated(module)
+            assert installed_planes(module) == (False, True)
+        checked_phases.append("backward")
+
+    model.fc1.register_forward_pre_hook(check_forward)
+    model.fc2.register_full_backward_pre_hook(check_backward)
+
+    x = torch.randn(32, 64, dtype=torch.bfloat16, device=device)
+    with te.autocast(recipe=recipe):
+        output = model(x)
+    output.float().square().mean().backward()
+
+    assert checked_phases == ["forward", "backward"]
+    for module in (model.fc1, model.fc2):
+        assert not _is_rowwise_allocated(module)
+        assert not _is_columnwise_allocated(module)
+
+
+@pytest.mark.launch_on_gb200
+@requires_mxfp8
+@pytest.mark.parametrize("placements", _MXFP8_PLACEMENTS)
+@pytest.mark.parametrize("use_reentrant", [False, True], ids=["non_reentrant", "reentrant"])
+def test_mxfp8_activation_recompute_matches_no_recompute(
+    distributed_setup, use_reentrant, placements
+):
+    """Recomputation regathers rowwise planes in backward without changing numerics."""
+    device = distributed_setup.device
+    if distributed_setup.world_size < 2:
+        pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
+
+    recipe = MXFP8BlockScaling()
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+
+    def build(use_reentrant):
+        with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
+            torch.manual_seed(2026)
+            model = _RecomputedMLP(device, use_reentrant)
+        runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
+        with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
+            fully_shard(model.fc1, mesh=mesh, placements=placements)
+            fully_shard(model.fc2, mesh=mesh, placements=placements)
+            fully_shard(model, mesh=mesh, placements=placements)
+        optimizer = FusedAdam(model.parameters(), lr=0.01)
+        fully_shard_optimizer(optimizer)
+        return model, optimizer
+
+    _check_recompute_matches_no_recompute(distributed_setup, recipe, build, use_reentrant)
+
+
+@pytest.mark.launch_on_gb200
+@requires_mxfp8
+@pytest.mark.parametrize("use_reentrant", [False, True], ids=["non_reentrant", "reentrant"])
+def test_mxfp8_recorded_order_prefetches_rowwise_for_recompute(distributed_setup, use_reentrant):
+    """Checks a recorded order prefetches rowwise planes before each recomputation.
+
+    Backward prefetch gathers only columnwise planes, so without recorded recomputation
+    events the rowwise planes would be gathered on demand.
+    """
+    device = distributed_setup.device
+    if distributed_setup.world_size < 2:
+        pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
+
+    recipe = MXFP8BlockScaling()
+    with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
+        model = _RecomputedMLP(device, use_reentrant)
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    runtime_policy = RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
+    with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)):
+        fully_shard(model.fc1, mesh=mesh, placements=_ZERO3_PLACEMENTS)
+        fully_shard(model.fc2, mesh=mesh, placements=_ZERO3_PLACEMENTS)
+        fully_shard(model, mesh=mesh, placements=_ZERO3_PLACEMENTS)
+
+    # Reentrant checkpointing produces gradients only for inputs requiring grad.
+    x = torch.randn(32, 64, dtype=torch.bfloat16, device=device, requires_grad=True)
+
+    def train_step():
+        with te.autocast(recipe=recipe):
+            output = model(x)
+        output.float().square().mean().backward()
+
+    # The first step records the execution order.
+    train_step()
+
+    def check_rowwise_prefetched(module, _args):
+        if is_in_backward():
+            assert _is_rowwise_allocated(module)
+
+    for module in (model.fc1, model.fc2):
+        # Check before FSDP's own hook, so on-demand unsharding cannot satisfy the assertion.
+        module.register_forward_pre_hook(check_rowwise_prefetched, prepend=True)
+    train_step()
+
+
+@pytest.mark.launch_on_gb200
+@requires_mxfp8
+@pytest.mark.parametrize("use_reentrant", [False, True], ids=["non_reentrant", "reentrant"])
+def test_mxfp8_recompute_inside_fsdp_module_matches_no_recompute(distributed_setup, use_reentrant):
+    """Checks recomputing ``proj`` inside the opted-in root matches no recompute bit-exactly."""
+    device = distributed_setup.device
+    if distributed_setup.world_size < 2:
+        pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
+
+    recipe = MXFP8BlockScaling()
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    policy = SchedulePolicy(unshard_all_planes_in_backward=True)
+
+    def build(use_reentrant):
+        with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
+            torch.manual_seed(2026)
+            model = _RecomputedBlockWithOwnedProj(device, use_reentrant)
+        with fully_shard_context(FsdpContext(device=device)):
+            fully_shard(model, mesh=mesh, placements=_ZERO3_PLACEMENTS, schedule_policy=policy)
+        optimizer = FusedAdam(model.parameters(), lr=0.01)
+        fully_shard_optimizer(optimizer)
+        return model, optimizer
+
+    _check_recompute_matches_no_recompute(distributed_setup, recipe, build, use_reentrant)
+
+
+@pytest.mark.launch_on_gb200
+@requires_mxfp8
+@pytest.mark.parametrize("use_reentrant", [False, True], ids=["non_reentrant", "reentrant"])
+@pytest.mark.parametrize(
+    "unshard_all_planes_in_backward", [False, True], ids=["on_demand", "all_planes_in_backward"]
+)
+def test_mxfp8_backward_unshard_gathers_rowwise_for_recompute_inside_fsdp_module(
+    distributed_setup, use_reentrant, unshard_all_planes_in_backward
+):
+    """Checks recomputing ``proj`` inside the root fails without the opt-in.
+
+    With the opt-in, checks both planes are ready during recomputation and released after
+    backward.
+    """
+    device = distributed_setup.device
+    if distributed_setup.world_size < 2:
+        pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
+
+    recipe = MXFP8BlockScaling()
+    with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
+        model = _RecomputedBlockWithOwnedProj(device, use_reentrant)
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    policy = SchedulePolicy(unshard_all_planes_in_backward=unshard_all_planes_in_backward)
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model, mesh=mesh, placements=_ZERO3_PLACEMENTS, schedule_policy=policy)
+
+    # Reentrant checkpointing produces gradients only for inputs requiring grad.
+    x = torch.randn(32, 64, dtype=torch.bfloat16, device=device, requires_grad=True)
+    with te.autocast(recipe=recipe):
+        output = model(x)
+    loss = output.float().square().mean()
+    if not unshard_all_planes_in_backward:
+        with pytest.raises(Exception, match="row-scaled"):
+            loss.backward()
+        return
+
+    recomputed = []
+
+    def check_recompute(_module, _args):
+        if is_in_backward():
+            assert _is_rowwise_allocated(model)
+            assert _is_columnwise_allocated(model)
+            recomputed.append(True)
+
+    model.proj.register_forward_pre_hook(check_recompute)
+    loss.backward()
+    assert recomputed == [True]
+    assert not _is_rowwise_allocated(model)
+    assert not _is_columnwise_allocated(model)
+
+
+@pytest.mark.launch_on_gb200
+@requires_mxfp8
+@pytest.mark.parametrize("placements", _MXFP8_PLACEMENTS)
+@pytest.mark.parametrize("fuse", [False, True], ids=["unfused", "fused"])
+def test_mxfp8_wgrad_matches_reference(distributed_setup, placements, fuse):
+    """MXFP8 wgrads match an unsharded reference with fusion enabled or disabled."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    with te.quantized_model_init(recipe=MXFP8BlockScaling(), preserve_high_precision_init_val=True):
-        model = te.Linear(128, 128, bias=False, device=device, fuse_wgrad_accumulation=True)
-    placements = Placements(
-        dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)]
+    recipe = MXFP8BlockScaling()
+    x = torch.randn(32, 128, device=device, dtype=torch.bfloat16)
+    # One MXFP8 block per rank keeps gradient shards even for full_tensor().
+    out_features = 32 * distributed_setup.world_size
+    kwargs = {"bias": False, "params_dtype": torch.bfloat16, "device": device}
+    with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
+        torch.manual_seed(1234)
+        model = te.Linear(128, out_features, fuse_wgrad_accumulation=fuse, **kwargs)
+        torch.manual_seed(1234)
+        reference = te.Linear(128, out_features, **kwargs)
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model, mesh=mesh, placements=placements, grad_scale=0.5)
+    for _ in range(2):
+        with te.autocast(recipe=recipe):
+            output = model(x)
+            expected = reference(x)
+        output.float().square().mean().backward()
+        (0.5 * expected.float().square().mean()).backward()
+    dist.all_reduce(reference.weight.grad, op=dist.ReduceOp.AVG)
+    torch.testing.assert_close(
+        model.weight.grad.full_tensor(), reference.weight.grad, rtol=1.6e-2, atol=1e-5
     )
-    with fully_shard_context(device=device):
-        with pytest.raises(ValueError, match="MXFP8"):
-            fully_shard(model, mesh=mesh, placements=placements)
