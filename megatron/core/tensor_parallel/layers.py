@@ -117,7 +117,17 @@ def copy_gtp_attributes(destination, source):
     dedup tags for ``param_is_not_gtp_duplicate``, the checkpoint replica group, and
     ``pad_length``/``group`` for ``gtp_local_pad_zero_count``. The latter two must both be
     present or padding exclusion silently returns 0."""
-    for attr in ("is_gtp_weight_remat", "allreduce", "gtp_replica_group", "pad_length", "group"):
+    for attr in (
+        "is_gtp_weight_remat",
+        "allreduce",
+        "gtp_replica_group",
+        "pad_length",
+        "group",
+        "gtp_storage_placement",
+        "gtp_is_owner",
+        "gtp_owner_rank",
+        "gtp_matrix_shape",
+    ):
         if hasattr(source, attr):
             setattr(destination, attr, getattr(source, attr))
 

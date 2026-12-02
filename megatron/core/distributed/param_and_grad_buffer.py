@@ -58,6 +58,30 @@ except:
     dist_reduce_scatter_func = torch.distributed._reduce_scatter_base
 
 
+def _validate_grad_norm(grad_norm, *, check_for_nan_or_inf, check_for_large, context):
+    """Share DDP's validation policy between flat buffers and placement-owned gradients."""
+    rerun_state_machine = get_rerun_state_machine()
+    if check_for_nan_or_inf:
+        for label, rejection in (("NaN", torch.isnan), ("Inf", torch.isinf)):
+            rerun_state_machine.validate_result(
+                result=grad_norm,
+                rejection_func=rejection,
+                message=f"found {label} in local grad norm for {context}",
+                tolerance=0.001,  # Same tolerance for nondeterministic backward on reruns.
+                fatal=True,
+            )
+    if check_for_large:
+        rerun_state_machine.validate_result(
+            result=grad_norm,
+            rejection_func=partial(
+                rerun_state_machine.is_unexpectedly_large, threshold=10, context="grads"
+            ),
+            message=f"found unexpected large grads in {context}",
+            tolerance=0.001,
+            fatal=False,
+        )
+
+
 class BufferType(Enum):
     """
     Enumeration for buffer type.
@@ -405,38 +429,15 @@ class _ParamAndGradBucketGroup:
         Make sure norm of grads in bucket are not NaN prior to data-parallel
         all-reduce / reduce-scatter.
         """
-        rerun_state_machine = get_rerun_state_machine()
-        for i in range(len(self.buckets)):
-            grad_norm = self.buckets[i].grad_data.norm(p=2)
-            # check for NaN, Inf and unexpectedly large grads
-            if check_for_nan_or_inf:
-                rerun_state_machine.validate_result(
-                    result=grad_norm,
-                    rejection_func=torch.isnan,
-                    message=f"found NaN in local grad norm for bucket #{i} "
-                    f"in backward pass before data-parallel communication collective",
-                    tolerance=0.001,  # 0.1% tolerance to account for non-deterministic FA backward
-                    fatal=True,
-                )
-                rerun_state_machine.validate_result(
-                    result=grad_norm,
-                    rejection_func=torch.isinf,
-                    message=f"found Inf in local grad norm for bucket #{i} "
-                    f"in backward pass before data-parallel communication collective",
-                    tolerance=0.001,  # 0.1% tolerance to account for non-deterministic FA backward
-                    fatal=True,
-                )
-            if check_for_large:
-                rerun_state_machine.validate_result(
-                    result=grad_norm,
-                    rejection_func=partial(
-                        rerun_state_machine.is_unexpectedly_large, threshold=10, context="grads"
-                    ),
-                    message=f"found unexpected large grads in bucket #{i} "
-                    f"in backward pass before data-parallel communication collective",
-                    tolerance=0.001,  # 0.1% tolerance to account for non-deterministic FA backward
-                    fatal=False,
-                )
+        for i, bucket in enumerate(self.buckets):
+            _validate_grad_norm(
+                bucket.grad_data.norm(p=2),
+                check_for_nan_or_inf=check_for_nan_or_inf,
+                check_for_large=check_for_large,
+                context=(
+                    f"bucket #{i} in backward pass before " "data-parallel communication collective"
+                ),
+            )
 
     def start_param_sync(self, force_sync: bool = False):
         """

@@ -1509,6 +1509,13 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         if optimizer_key not in state_dict:
             optimizer_key = 'optimizer_state_dict'
             logger.info('***WARNING*** loading optimizer from an old checkpoint ...')
+        if not any(group['params'] for group in self.optimizer.param_groups):
+            # Distributed checkpoint traversal can omit empty containers. A changed
+            # placement may leave this rank with no local parameters in this optimizer.
+            state_dict[optimizer_key].setdefault('state', {})
+            state_dict.setdefault(
+                'fp32_from_fp16_params', [[] for _ in self.fp32_from_float16_groups]
+            )
         if 'common_step' in state_dict[optimizer_key]['state']:
             common_step = state_dict[optimizer_key]['state'].pop('common_step')
             self._restore_common_per_param_step(state_dict[optimizer_key], common_step)

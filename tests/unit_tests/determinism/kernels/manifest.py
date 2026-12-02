@@ -466,6 +466,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/transformer/moe/moe_utils.py",),
         tests=(
             "tests/unit_tests/transformer/moe/test_moe_ep_invariant_combine.py",
+            "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
             K + "test_moe_kernels.py",
             "tests/unit_tests/inference/test_batch_invariant_nvls.py",
         ),
@@ -523,10 +524,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             "tests/unit_tests/transformer/moe/test_moe_ep_invariant_combine.py",
+            "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
             K + "test_moe_kernels.py",
         ),
         kind="torch-op",
-        notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP when available; "
+        notes="Persistent-owner MoE accumulation with idle experts is compared to row-sharded gradients, "
+        "norms, master weights and momentum. MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP when available; "
         "virtual-expert routing metadata and probability gradients replay under stream contention; "
         "the FlashInfer per-token NVFP4 value pass (moe_training_matches_inference) with recompute "
         "backward, and its MXFP8 training-stack quantization. The megakernel branch passes the "
@@ -572,6 +575,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/transformer/moe/ep_invariant_combine.py",),
         tests=(
             "tests/unit_tests/transformer/moe/test_moe_ep_invariant_combine.py",
+            "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
             "tests/unit_tests/inference/test_ep_invariant_ordered_rsv.py",
             K + "test_moe_kernels.py",
             K + "test_inference_kernels.py",
@@ -587,6 +591,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/transformer/moe/batch_invariant.py",),
         tests=(
             "tests/unit_tests/transformer/moe/test_moe_ep_invariant_combine.py",
+            "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
             "tests/unit_tests/transformer/moe/test_moe_batch_invariant.py",
             "tests/unit_tests/transformer/moe/test_moe_batch_invariant_unpermute.py",
             K + "test_moe_kernels.py",
@@ -876,6 +881,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             "tests/unit_tests/transformer/moe/test_moe_ep_invariant_combine.py",
+            "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
             "tests/unit_tests/inference/test_ep_invariant_ordered_rsv.py",
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
             K + "test_inference_kernels.py",
@@ -1136,6 +1142,19 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="Inference-only TP layers composing tex.rmsnorm_fwd (the TE norm kernel is "
         "replayed in test_te_wrappers.py), FlashInfer MXFP8 GEMM (Blackwell only) and TE "
         "gather / reduce-scatter collectives.",
+    ),
+    KernelEntry(
+        name="gtp_whole_matrix_transport",
+        sources=(
+            "megatron/core/tensor_parallel/gtp_whole_matrix.py",
+            "megatron/core/tensor_parallel/generalized_tensor_parallelism.py",
+            "megatron/core/extensions/transformer_engine.py",
+        ),
+        tests=(K + "test_gtp_capture_collectives.py",),
+        kind="dispatch",
+        notes="Bit-exact native MXFP8 row/column data and scale broadcasts and FP32 owner "
+        "reductions, including nonowners and asynchronous completion under stream contention. "
+        "Connected TE initialization and training are covered by test_te_wrappers.py.",
     ),
     KernelEntry(
         name="te_tp_collectives",

@@ -1963,6 +1963,11 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
+        if self.expert_gtp_storage_placement == "whole_matrix":
+            if not self.moe_grouped_gemm or self.transformer_impl != "transformer_engine":
+                raise ValueError("whole_matrix requires Transformer Engine grouped experts")
+            if self.use_transformer_engine_op_fuser or self.moe_virtual_expert_load_balance:
+                raise ValueError("whole_matrix does not yet support op fuser or virtual experts")
         if self.rmsnorm_impl not in ("te", "liger"):
             raise ValueError(f"rmsnorm_impl must be 'te' or 'liger', not {self.rmsnorm_impl!r}.")
         for unsupported, requirement in (

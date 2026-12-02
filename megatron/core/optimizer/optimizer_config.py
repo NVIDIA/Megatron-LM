@@ -311,9 +311,8 @@ class OptimizerConfig:
     (P, Q) momentum on the home, the exact same full-matrix Newton-Schulz as duplicated
     mode runs there with zero communication and zero redundancy, and reverse all_to_all
     stages scatter the result back to the original shards. layer_sharded requires
-    optimizer='muon', the layer-wise distributed optimizer path and muon_split_qkv=False
-    (split-QKV Newton-Schulz is not implemented on the layer-sharded path); validate_run
-    checks all three. Defaults to "duplicated"."""
+    optimizer='muon' and muon_split_qkv=False. Complete GTP owner matrices run NS locally;
+    row-sharded matrices retain redistribution. Defaults to "duplicated"."""
 
     muon_use_syrk: bool = False
     """Use the Triton SYRK kernel for the Gram matrix in Newton-Schulz iteration."""
@@ -505,14 +504,6 @@ class OptimizerConfig:
                 self.grad_norm_skip_threshold
             ), 'Setting grad_norm_skip_threshold not supported with optimizer CUDA graph'
 
-        # finalize_optimizer_config() enables the layer-wise path for non-sgd/adam optimizers
-        # that use the distributed optimizer (or the deprecated dist_muon alias), so check the
-        # value it will produce, not only the pre-finalize flag.
-        will_be_layer_wise = self.use_layer_wise_distributed_optimizer or (
-            self.optimizer not in ('sgd', 'adam')
-            and (self.use_distributed_optimizer or self.optimizer == 'dist_muon')
-        )
-
         if self.muon_tp_mode == 'layer_sharded':
             # 'dist_muon' is the deprecated alias for muon + the layer-wise path.
             if self.optimizer not in ('muon', 'dist_muon'):
@@ -521,11 +512,9 @@ class OptimizerConfig:
                     f"{self.optimizer!r}); other optimizers, including adaptive_muon, do not "
                     "implement layer sharding."
                 )
-            if not will_be_layer_wise:
-                raise ValueError(
-                    "muon_tp_mode='layer_sharded' requires the layer-wise distributed "
-                    "optimizer path (use_layer_wise_distributed_optimizer=True)."
-                )
+            # GTP can own the complete expert matrices itself. The ordinary mixed-
+            # precision wrapper also supports LayerShardedMuon: its factory supplies
+            # explicit dense/expert process groups, while complete matrices stay local.
             if self.muon_split_qkv:
                 raise ValueError(
                     "muon_tp_mode='layer_sharded' does not implement split-QKV Newton-Schulz; "

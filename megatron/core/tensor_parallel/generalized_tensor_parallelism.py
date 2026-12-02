@@ -57,6 +57,11 @@ from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     uses_gtp_symm_pool,
 )
 from megatron.core.tensor_parallel.gtp_wgrad_accumulation import WgradAccumulationWindow
+from megatron.core.tensor_parallel.gtp_whole_matrix import (
+    broadcast_weights,
+    is_whole_matrix,
+    reduce_gradients,
+)
 from megatron.core.utils import (
     ensure_params_ready,
     is_te_min_version,
@@ -1649,6 +1654,8 @@ class GTPShardedParam(torch.nn.Parameter):
     @property
     def _unsharded_shape_padded(self):
         """Full unsharded shape *including* the pad rows on the last rank."""
+        if is_whole_matrix(self):
+            return self.gtp_matrix_shape
         out_shape = list(self.size())
         out_shape[0] = out_shape[0] * self.group.size()
         return tuple(out_shape)
@@ -1974,7 +1981,11 @@ class GTPShardedParam(torch.nn.Parameter):
         with ag_ctx:
             # Keep prefetch scheduling, buffer ownership and stream placement asynchronous.
             # On qualified backends, the sync collective API enqueues on this GTP stream.
-            if len(gather_weights) > 1:
+            if is_whole_matrix(self):
+                results, handle = broadcast_weights(
+                    weights, out_buffers, fwd=fwd, async_op=async_op
+                )
+            elif len(gather_weights) > 1:
                 nvtx_range_push(f"{nvtx_label}.batched_gtp_ag")
                 results, handle = grouped_gather_along_first_dim(
                     gather_weights,
@@ -2680,6 +2691,12 @@ class GTPShardedParam(torch.nn.Parameter):
         """Reduce-scatter one or more wgrads → (outputs, handle, release_bufs). Single
         tensor: plain RS; multiple: coalesced RS. ``release_bufs`` are the send buffers
         to free once the collective has been waited on."""
+        if is_whole_matrix(self):
+            if GTP_CONFIG.check_param_states:
+                state = GTPWeightState.ASYNC_WAIT if async_op else GTPWeightState.DATA_READY_SYNC
+                for weight in self._weights:
+                    weight._set_rs_state(state)
+            return reduce_gradients(self, wgrads, async_op)
         if nvtx_label is None:
             nvtx_label = self._debug_name + ".bwd" + (".async" if async_op else ".sync")
 

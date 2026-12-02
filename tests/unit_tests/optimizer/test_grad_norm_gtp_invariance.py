@@ -294,3 +294,118 @@ class TestGradNormWithModuleLocalGTP:
         )
 
         assert len(optimizer.get_grads_for_grad_norm()) == 1
+
+
+@pytest.mark.usefixtures('run_config')
+def test_owner_accumulation_with_zero_token_experts():
+    """Two microbatches accumulate identical logical gradients even on idle EP experts."""
+    from contextlib import nullcontext
+
+    from megatron.core.tensor_parallel.gtp_api import wait_for_gtp_grad_reduction_on_current_stream
+    from tests.unit_tests.generalized_tensor_parallel.gtp_owner_test_utils import (
+        _case_kwargs,
+        _cleanup,
+        _expert_state,
+        _OwnerHarness,
+    )
+    from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import _requires_mxfp8
+
+    if Utils.world_size != 4:
+        pytest.skip('requires four ranks')
+    _requires_mxfp8()
+    snapshots = []
+    for placement in ('row_shard', 'whole_matrix'):
+        harness = _OwnerHarness()
+        harness.setup_method(None)
+        harness.seq_length, harness.micro_batch_size = 128, 1
+        try:
+            harness._run_test_helper(1, 'mxfp8', num_steps=0, **_case_kwargs(placement))
+            # Keep the router in autograd while sending all tokens to the first EP domain.
+            for name, module in harness.model.named_modules():
+                if name.endswith('.router'):
+                    original = module.gating
+
+                    def route_to_first_domain(*args, _original=original, **kwargs):
+                        logits = _original(*args, **kwargs)
+                        bias = torch.full_like(logits, -20)
+                        bias[..., :2] = 20
+                        return logits * 0 + bias
+
+                    module.gating = route_to_first_domain
+            harness.model.zero_grad_buffer()
+            harness.optimizer.zero_grad()
+            batch = harness.get_batch(128, 1)
+            for microbatch in range(2):
+                context = harness.model.no_sync() if microbatch == 0 else nullcontext()
+                with context:
+                    harness.model.set_is_first_microbatch()
+                    output = harness.model(
+                        input_ids=(batch[0] + microbatch + Utils.rank) % 512,
+                        labels=batch[1],
+                        position_ids=batch[2],
+                        attention_mask=batch[3],
+                        loss_mask=batch[4],
+                    )
+                    (output.mean() / 2).backward()
+            wait_for_gtp_grad_reduction_on_current_stream()
+            harness.model.finish_grad_sync()
+            snapshot = _expert_state(harness, fields=('gradient',))
+            zeros = torch.tensor(sum(not value.any() for value in snapshot.values()), device='cuda')
+            torch.distributed.all_reduce(zeros)
+            assert zeros.item() > 0, 'routing did not exercise zero-token experts'
+            step_result = harness.optimizer.step()
+            print(f'{placement} rank={Utils.rank} accumulation step: {step_result}', flush=True)
+            assert step_result[0]
+            snapshot.update(_expert_state(harness))
+            snapshots.append(snapshot)
+            if placement == 'whole_matrix':
+                # A global gradient-norm skip must leave owner state and both native
+                # quantized orientations unchanged, including on zero-token experts.
+                payloads = {
+                    (name, key): value.clone()
+                    for name, param in harness.model.named_parameters()
+                    if getattr(param, 'gtp_is_owner', False)
+                    for key, value in param.get_metadata().items()
+                    if torch.is_tensor(value)
+                }
+                for wrapper in harness.optimizer.chained_optimizers:
+                    wrapper.config.grad_norm_skip_threshold = 0
+                success, norm, _ = harness.optimizer.step()
+                assert not success and norm > 0
+                after_skip = _expert_state(harness)
+                for name, value in after_skip.items():
+                    torch.testing.assert_close(value, snapshot[name], rtol=0, atol=0, msg=name)
+                params = dict(harness.model.named_parameters())
+                for (name, key), value in payloads.items():
+                    torch.testing.assert_close(
+                        params[name].get_metadata()[key], value, rtol=0, atol=0
+                    )
+                # Owner gradients bypass flat buffers but must retain DDP's nonfinite
+                # validation. Inject on one rank after all communication has finished.
+                harness.model.ddp_config.check_for_nan_in_grad = True
+                owner_param = next(p for p in harness.model.gtp_owner_params if p.gtp_is_owner)
+                for invalid, label in ((float('nan'), 'NaN'), (float('inf'), 'Inf')):
+                    if Utils.rank == 0:
+                        owner_param.main_grad.fill_(invalid)
+                    context = (
+                        pytest.raises(RuntimeError, match=f'{label}.*GTP owner gradients')
+                        if Utils.rank == 0
+                        else nullcontext()
+                    )
+                    with context:
+                        harness.model.finish_grad_sync()
+                    owner_param.main_grad.zero_()
+                    after_rejection = _expert_state(harness)
+                    for name, value in after_rejection.items():
+                        torch.testing.assert_close(value, snapshot[name], rtol=0, atol=0)
+        finally:
+            _cleanup(harness)
+    assert snapshots[0].keys() == snapshots[1].keys()
+    for name in snapshots[0]:
+        torch.testing.assert_close(
+            snapshots[0][name],
+            snapshots[1][name],
+            rtol=2e-3,
+            atol=2e-5,
+            msg=lambda message: f'{name}: {message}',
+        )

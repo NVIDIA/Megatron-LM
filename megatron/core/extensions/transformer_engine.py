@@ -643,6 +643,10 @@ def _init_gtp_remat_context(
     rng_via_kwarg=True,
     out_split_size=1,
     replica_group=None,
+    matrix_input_size=None,
+    matrix_count=None,
+    matrix_name=None,
+    matrix_expert_offset=0,
 ):
     """Wrap a plain TE constructor: yield out_features for ``super().__init__`` (pre-sharded under
     GTP), then attach GTP wiring on exit (skipped if construction raises, so it can't half-init).
@@ -650,6 +654,19 @@ def _init_gtp_remat_context(
     ``out_split_size`` = tp_size TE splits ``out_features`` by after GTP (column-parallel), else 1.
     ``replica_group`` = the caller's gtp_remat-excluded DP x CP group (checkpoint writer election).
     """
+    owner_plan = None
+    if is_grouped and module.config.expert_gtp_storage_placement == "whole_matrix":
+        from megatron.core.tensor_parallel.gtp_whole_matrix import plan_module_owners
+
+        owner_plan = plan_module_owners(
+            module.config,
+            gtp_remat_group,
+            replica_group,
+            (output_size, matrix_input_size),
+            matrix_count,
+            matrix_name,
+            matrix_expert_offset,
+        )
     if gtp_remat_group is None or gtp_remat_group.size() <= 1:
         yield output_size
         return
@@ -664,6 +681,10 @@ def _init_gtp_remat_context(
     )
     yield out_features
     _gtp_attach_post_init(module, gtp_ctx, is_grouped=is_grouped, replica_group=replica_group)
+    if owner_plan is not None:
+        from megatron.core.tensor_parallel.gtp_whole_matrix import attach_module_owners
+
+        attach_module_owners(module, owner_plan)
 
 
 def split_te_layernorm_column_parallel_linear(
@@ -3196,6 +3217,10 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 is_grouped=True,
                 out_split_size=tp_size if parallel_mode == "column" else 1,
                 replica_group=getattr(pg_collection, "expt_dp", None),
+                matrix_input_size=input_size,
+                matrix_count=num_gemms,
+                matrix_name=name,
+                matrix_expert_offset=get_pg_rank(pg_collection.ep) * num_gemms,
             )
 
             with init_quant_context, init_gtp_remat_context as output_size:
@@ -3499,6 +3524,36 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 extra_states.append(self._encode_extra_state(tmp_state))
             return extra_states
 
+        def _load_from_state_dict(
+            self,
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        ):
+            super()._load_from_state_dict(
+                state_dict,
+                prefix,
+                local_metadata,
+                strict,
+                missing_keys,
+                unexpected_keys,
+                error_msgs,
+            )
+            # Nonowners have no model payload in a distributed checkpoint. Owners still
+            # undergo normal strict validation; changed owners request the same global key.
+            for name, param in self.named_parameters(recurse=False):
+                if (
+                    getattr(param, "gtp_storage_placement", None) == "whole_matrix"
+                    and not param.gtp_is_owner
+                ):
+                    key = prefix + name
+                    if key in missing_keys:
+                        missing_keys.remove(key)
+
         def _sharded_state_dict_grouped(
             self, tp_axis_map, prefix="", sharded_offsets=(), metadata=None
         ):
@@ -3530,10 +3585,11 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
             extra_states = self._split_extra_state(full_state_dict["_extra_state"])
             for gemm_idx in range(checkpoint_gemms):
                 global_expert_idx = local_expert_indices_offset + gemm_idx
-                state_dict = {
-                    f"{gemm_idx}.weight": get_gemm_tensor("weight", gemm_idx),
-                    f"{gemm_idx}._extra_state": extra_states[gemm_idx],
-                }
+                weight = get_gemm_tensor("weight", gemm_idx)
+                store_weight = getattr(weight, "gtp_is_owner", True)
+                state_dict = {f"{gemm_idx}._extra_state": extra_states[gemm_idx]}
+                if store_weight:
+                    state_dict[f"{gemm_idx}.weight"] = weight
                 if self.use_bias:
                     state_dict[f"{gemm_idx}.bias"] = get_gemm_tensor("bias", gemm_idx)
                 if singleton_local_shards:
@@ -3557,12 +3613,13 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 replace_prefix_for_sharding(sub_sd, f"{gemm_idx}.", expert_prefix)
                 sharded_state_dict.update(
                     {
-                        f"{prefix}weight{gemm_idx}": sub_sd[f"{gemm_idx}.weight"],
                         f"{prefix}_extra_state{'' if gemm_idx == 0 else gemm_idx}": sub_sd[
                             f"{gemm_idx}._extra_state"
-                        ],
+                        ]
                     }
                 )
+                if store_weight:
+                    sharded_state_dict[f"{prefix}weight{gemm_idx}"] = sub_sd[f"{gemm_idx}.weight"]
                 if self.use_bias:
                     sharded_state_dict[f"{prefix}bias{gemm_idx}"] = sub_sd[f"{gemm_idx}.bias"]
             # Set the expert-DP replica_id, picking the group by what EGTP_remat does to each entry:

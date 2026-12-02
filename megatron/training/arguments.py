@@ -956,7 +956,8 @@ def validate_args(args, defaults={}):
     args.megatron_fsdp_grad_comm_dtype = map_dtype(args.megatron_fsdp_grad_comm_dtype)
 
     if args.fp8_param_gather:
-        assert args.use_distributed_optimizer or args.use_torch_fsdp2 or args.use_megatron_fsdp or not torch.is_grad_enabled(), \
+        local_gtp_muon = args.optimizer == 'muon' and args.fp8_recipe == 'mxfp8' and args.bf16
+        assert local_gtp_muon or args.use_distributed_optimizer or args.use_torch_fsdp2 or args.use_megatron_fsdp or not torch.is_grad_enabled(), \
             '--fp8-param-gather only supported with distributed optimizer, torch fsdp2, megatron fsdp, or inference mode'
 
     if args.fp4_param_gather:
@@ -1411,7 +1412,7 @@ def validate_args(args, defaults={}):
             # MXFP8 params cannot be mapped into the contiguous param buffer (TE's
             # replace_raw_data does not support the MXFP8 tile-scaling layout), so the param
             # all-gather must reuse the grad buffer instead.
-            assert getattr(args, 'reuse_grad_buf_for_mxfp8_param_ag', False), (
+            assert not args.use_distributed_optimizer or getattr(args, 'reuse_grad_buf_for_mxfp8_param_ag', False), (
                 "GTP + mxfp8 + --fp8-param-gather requires --reuse-grad-buf-for-mxfp8-param-ag "
                 "(MXFP8 params keep their own quantized storage; mapping them into the param "
                 "buffer via replace_raw_data is unsupported)."
@@ -2334,6 +2335,8 @@ def _add_network_size_args(parser):
         "gtp_weight_remat_size",
         # internal/derived: controlled only via --expert-tensor-parallel-num-weight-shards
         "expert_gtp_weight_remat_size",
+        "expert_gtp_storage_placement",
+        "gtp_whole_matrix_owners",
         # Constructed from the dedicated flat CLI arguments below.
         "wide_residual",
         # Parsed manually as a JSON object below.
@@ -2974,6 +2977,11 @@ def _add_distributed_args(parser):
                        default=False, help='If set, use a reduce-scatter implementation which sends lower-precision '
                        'values over the wire (using an all-to-all to keep total communication overhead in line '
                        'with the standard ring implementation) but performs accumulation locally in FP32.')
+    group.add_argument('--expert-gtp-storage-placement', choices=['row_shard', 'whole_matrix'],
+                       default='row_shard', help='Persistent routed-expert weight placement. '
+                       'whole_matrix requires native MXFP8, TP=ETP=PP=CP=1 and eager execution.')
+    group.add_argument('--gtp-whole-matrix-owners', type=json.loads, default=None,
+                       help='Optional JSON mapping from logical module.weightN to global owner rank.')
     group.add_argument('--gtp-remat-reduce-scatter-with-fp32-accumulation', action='store_true',
                        default=False, help='Same trade as --ddp-reduce-scatter-with-fp32-accumulation, but for '
                        'the wgrad reduce-scatter GTP weight-remat performs over the gtp_remat axis: send '

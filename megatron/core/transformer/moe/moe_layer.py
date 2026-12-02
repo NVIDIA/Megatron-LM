@@ -415,11 +415,13 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
 
         # Initialize experts
+        expert_name = (name + ".experts") if name is not None else None
+        if expert_name is None and config.expert_gtp_storage_placement == "whole_matrix":
+            if layer_number is None:
+                raise ValueError("whole_matrix requires a logical MoE layer number or name")
+            expert_name = f"{'mtp' if is_mtp_layer else 'decoder'}.layers.{layer_number}.experts"
         self.experts = self.submodules.experts(
-            self.num_local_experts,
-            self.config,
-            pg_collection=pg_collection,
-            name=(name + ".experts") if name is not None else None,
+            self.num_local_experts, self.config, pg_collection=pg_collection, name=expert_name
         )
 
         comm_manager = getattr(self.token_dispatcher, "_comm_manager", None)
