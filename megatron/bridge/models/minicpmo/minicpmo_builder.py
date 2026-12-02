@@ -6,7 +6,10 @@
 """Construct MiniCPM-o through Megatron-LM's GPT builder."""
 
 from megatron.bridge.models.minicpmo.minicpmo_config import MiniCPMOModelConfig
-from megatron.bridge.models.minicpmo.modeling_minicpmo import MiniCPMOModel, MiniCPMOPerception
+from megatron.bridge.models.minicpmo.modeling_minicpmo.model import (
+    MiniCPMOModel,
+    MiniCPMOPerception,
+)
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.training.models.gpt import GPTModelBuilder
 

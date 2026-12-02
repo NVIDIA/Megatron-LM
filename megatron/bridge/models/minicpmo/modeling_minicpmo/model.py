@@ -13,8 +13,8 @@ import torch
 from transformers import AutoConfig
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
-from megatron.bridge.models.minicpmo.audio import MiniCPMOAudioAttention
-from megatron.bridge.models.minicpmo.media import insert_media_embeddings
+from megatron.bridge.models.minicpmo.modeling_minicpmo.audio import MiniCPMOAudioAttention
+from megatron.bridge.models.minicpmo.modeling_minicpmo.media import insert_media_embeddings
 from megatron.bridge.utils.common import hook_hf_module_setattr_for_tp_grad_sync
 from megatron.core.transformer.module import MegatronModule
 

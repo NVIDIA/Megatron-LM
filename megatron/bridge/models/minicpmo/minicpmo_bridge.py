@@ -21,7 +21,7 @@ from megatron.bridge.models.conversion.param_mapping import (
 )
 from megatron.bridge.models.minicpmo.config_validation import validate_minicpmo_config
 from megatron.bridge.models.minicpmo.minicpmo_config import MiniCPMOModelConfig
-from megatron.bridge.models.minicpmo.modeling_minicpmo import MiniCPMOModel
+from megatron.bridge.models.minicpmo.modeling_minicpmo.model import MiniCPMOModel
 from megatron.bridge.models.qwen.qwen3_bridge import Qwen3Bridge
 
 
