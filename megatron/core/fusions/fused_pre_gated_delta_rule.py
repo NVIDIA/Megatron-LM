@@ -1411,12 +1411,16 @@ def _triton_pre_gated_delta_rule_backward(
     k_w = conv1d_weight.shape[-1]
     device = qkvzba.device
 
-    # Rebuild the conv input as a NON-contiguous (b, c, s) view of qkvzba.
-    # ``causal_conv1d_fn`` / ``_bwd_function`` accept inputs where either
-    # ``stride(1) == 1`` or ``stride(2) == 1``; the permuted view of qkvzba
-    # satisfies the former (channel stride is 1 in the original (s, b, c)
-    # layout), so we can skip a 256 MB ``.contiguous()`` copy.
+    # The channel-last convolution requires batch/token strides aligned to eight
+    # elements. The full projection width includes z/beta/alpha, so it need not
+    # be aligned even when conv_dim is. Keep the view for aligned projections;
+    # otherwise copy only the convolution channels into aligned storage.
     qkvzba_conv = qkvzba[:, :, :conv_dim].permute(1, 2, 0)
+    if qkvzba_conv.stride(0) % 8 or qkvzba_conv.stride(2) % 8 or qkvzba_conv.storage_offset() % 8:
+        # Clone explicitly: singleton dimensions can make contiguous() a no-op.
+        qkvzba_conv = (
+            qkvzba_conv.transpose(1, 2).clone(memory_format=torch.contiguous_format).transpose(1, 2)
+        )
     weight_2d = conv1d_weight.view(conv1d_weight.shape[0], k_w)
 
     # ``silu_qk_save`` is the (b, 2*qk_channels, s) bf16 buffer the
@@ -1493,18 +1497,23 @@ def _triton_pre_gated_delta_rule_backward(
     default_stream = torch.cuda.current_stream(device)
     _wait_for_streams(default_stream, qk_stream, v_stream)
 
-    # Pre-allocate d_x_conv as a strided view INTO d_qkvzba's conv slice.
-    # d_qkvzba memory layout is (s, b, total_channels) contiguous, so
-    # element [s, b, c] sits at offset s*b_stride + b*c_stride + c.
-    # Re-interpreting that storage as (b, conv_dim, s) lets
-    # causal_conv1d_bwd_function write d_x directly into the right cells.
-    seq_stride = qkvzba.stride(0)
-    batch_stride = qkvzba.stride(1)
-    d_x_conv_view = d_qkvzba.as_strided((batch, conv_dim, seq_len), (batch_stride, 1, seq_stride))
+    # Check the destination independently: aligning the input does not align
+    # this slice of the fused gradient. Use its own strides and copy back only
+    # convolution channels when an aligned temporary is required.
+    d_x_conv_view = d_qkvzba[:, :, :conv_dim].permute(1, 2, 0)
+    copy_conv_grad = (
+        d_x_conv_view.stride(0) % 8
+        or d_x_conv_view.stride(2) % 8
+        or d_x_conv_view.storage_offset() % 8
+    )
+    d_x_conv = (
+        torch.empty((batch, seq_len, conv_dim), dtype=qkvzba.dtype, device=device).transpose(1, 2)
+        if copy_conv_grad
+        else d_x_conv_view
+    )
 
     # Hand-tuned C++ conv backward. Internally folds the silu' factor and
-    # computes both d_x and d_w in fp32; writes d_x directly into the
-    # view above.
+    # computes both d_x and d_w in fp32, writing d_x into the aligned destination.
     assert causal_conv1d_bwd_function is not None
     _, d_weight_fp32, _, _ = causal_conv1d_bwd_function(
         qkvzba_conv,
@@ -1514,10 +1523,13 @@ def _triton_pre_gated_delta_rule_backward(
         seq_idx,
         None,  # initial_states
         None,  # dfinal_states
-        d_x_conv_view,  # dx pre-allocated into d_qkvzba's conv slice
+        d_x_conv,  # aligned destination; copied back below when needed
         False,  # return_dinitial_states
         True,  # activation (silu)
     )
+
+    if copy_conv_grad:
+        d_x_conv_view.copy_(d_x_conv)
 
     d_weight = d_weight_fp32.view(*conv1d_weight.shape).to(conv1d_weight.dtype)
     default_stream.wait_stream(g_beta_stream)

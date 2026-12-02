@@ -262,14 +262,17 @@ class TestFusedPreGatedDeltaRule:
         *,
         deterministic_mode: bool = True,
         conv_kernel_dim: int = 2,
+        num_key_heads: int = 4,
+        num_value_heads: int = 8,
+        head_dim: int = 64,
     ):
         transformer_config = TransformerConfig(
             hidden_size=256,
             linear_conv_kernel_dim=conv_kernel_dim,
-            linear_key_head_dim=64,
-            linear_value_head_dim=64,
-            linear_num_key_heads=4,
-            linear_num_value_heads=8,
+            linear_key_head_dim=head_dim,
+            linear_value_head_dim=head_dim,
+            linear_num_key_heads=num_key_heads,
+            linear_num_value_heads=num_value_heads,
             num_layers=1,
             normalization="RMSNorm",
             use_cpu_initialization=True,
@@ -525,17 +528,34 @@ class TestFusedPreGatedDeltaRule:
             rtol=2e-3,
         )
 
-    def test_fused_and_unfused_pre_gated_delta_rule_backward_match(self):
+    @pytest.mark.parametrize(
+        "num_key_heads,num_value_heads,head_dim,batch,seq_len",
+        [(4, 8, 64, 2, 32), (2, 6, 128, 1, 32), (2, 6, 128, 2, 32), (2, 6, 128, 1, 1)],
+        ids=["aligned", "unaligned", "unaligned-batch2", "unaligned-single-token"],
+    )
+    def test_fused_and_unfused_pre_gated_delta_rule_backward_match(
+        self, num_key_heads, num_value_heads, head_dim, batch, seq_len
+    ):
+        # Two key heads and six value heads give projection width 2060: its
+        # convolution slice is aligned in size, but its batch/token strides are not.
         reference_gdn = self._build_gdn(
-            gdn_pre_gated_delta_rule_fusion=False, deterministic_mode=True, conv_kernel_dim=4
+            gdn_pre_gated_delta_rule_fusion=False,
+            deterministic_mode=True,
+            conv_kernel_dim=4,
+            num_key_heads=num_key_heads,
+            num_value_heads=num_value_heads,
+            head_dim=head_dim,
         )
         fused_gdn = self._build_gdn(
-            gdn_pre_gated_delta_rule_fusion=True, deterministic_mode=False, conv_kernel_dim=4
+            gdn_pre_gated_delta_rule_fusion=True,
+            deterministic_mode=False,
+            conv_kernel_dim=4,
+            num_key_heads=num_key_heads,
+            num_value_heads=num_value_heads,
+            head_dim=head_dim,
         )
         fused_gdn.load_state_dict(reference_gdn.state_dict())
 
-        batch = 2
-        seq_len = 32
         qkvzba = torch.randn(
             (seq_len, batch, reference_gdn.in_proj_dim),
             device=torch.cuda.current_device(),
@@ -551,6 +571,13 @@ class TestFusedPreGatedDeltaRule:
             qkvzba_unfused, batch, seq_len, reference_gdn.cp_size, reference_gdn.pg_collection.cp
         )
         fused_outputs = fused_gdn._fused_streamed_pre_gated_delta_rule(qkvzba_fused)
+        self._assert_pre_gated_delta_rule_outputs_close(
+            fused_outputs,
+            unfused_outputs,
+            atol=1e-3,
+            rtol=1e-3,
+            output_tolerances={"query": (1e-3, 8e-3), "key": (1e-3, 8e-3), "g": (1e-3, 3e-3)},
+        )
         grad_outputs = [torch.randn_like(output.float()) for output in unfused_outputs]
 
         unfused_loss = sum(
@@ -659,12 +686,29 @@ class TestFusedPreGatedDeltaRule:
             fused_gdn.dt_bias.grad.float(), expected_dt_bias_grad, atol=0.0, rtol=0.0
         )
 
-    def test_fused_and_unfused_packed_pre_gated_delta_rule_backward_match(self):
+    @pytest.mark.parametrize(
+        "num_key_heads,num_value_heads,head_dim",
+        [(4, 8, 64), (2, 6, 128)],
+        ids=["aligned", "unaligned"],
+    )
+    def test_fused_and_unfused_packed_pre_gated_delta_rule_backward_match(
+        self, num_key_heads, num_value_heads, head_dim
+    ):
         reference_gdn = self._build_gdn(
-            gdn_pre_gated_delta_rule_fusion=False, deterministic_mode=True, conv_kernel_dim=4
+            gdn_pre_gated_delta_rule_fusion=False,
+            deterministic_mode=True,
+            conv_kernel_dim=4,
+            num_key_heads=num_key_heads,
+            num_value_heads=num_value_heads,
+            head_dim=head_dim,
         )
         fused_gdn = self._build_gdn(
-            gdn_pre_gated_delta_rule_fusion=True, deterministic_mode=False, conv_kernel_dim=4
+            gdn_pre_gated_delta_rule_fusion=True,
+            deterministic_mode=False,
+            conv_kernel_dim=4,
+            num_key_heads=num_key_heads,
+            num_value_heads=num_value_heads,
+            head_dim=head_dim,
         )
         fused_gdn.load_state_dict(reference_gdn.state_dict())
 
@@ -689,6 +733,13 @@ class TestFusedPreGatedDeltaRule:
         )
         fused_outputs = fused_gdn._fused_streamed_pre_gated_delta_rule(
             qkvzba_fused, cu_seqlens_q=cu_seqlens
+        )
+        self._assert_pre_gated_delta_rule_outputs_close(
+            fused_outputs,
+            unfused_outputs,
+            atol=1e-3,
+            rtol=1e-3,
+            output_tolerances={"query": (1e-3, 8e-3), "key": (1e-3, 8e-3), "g": (1e-3, 3e-3)},
         )
         grad_outputs = [torch.randn_like(output.float()) for output in unfused_outputs]
 
