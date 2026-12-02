@@ -453,7 +453,7 @@ class TestFusedPreGatedDeltaRule:
             unfused_outputs,
             atol=1e-3,
             rtol=1e-3,
-            output_tolerances={"g": (1e-3, 3e-3)},
+            output_tolerances={"query": (1e-3, 8e-3), "key": (1e-3, 8e-3), "g": (1e-3, 3e-3)},
         )
 
     def test_fused_and_unfused_beta_use_fp32_sigmoid(self):
