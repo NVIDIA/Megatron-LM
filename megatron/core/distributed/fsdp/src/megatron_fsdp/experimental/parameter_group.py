@@ -111,10 +111,8 @@ class FsdpParameterGroup:
     # Optimizer-layout view into main_grad storage, avoiding a second allocation.
     # This is None exactly when main_grad is None.
     pre_optimizer_main_grad: DBuffer | None
-    # Final reduction ends accumulation and exposes the optimizer's gradient view.
-    # Before accumulating the next step, main_grad must be zeroed or overwritten:
-    # zero_grad(False) may zero only the optimizer's smaller view of this buffer.
-    _main_grad_is_stale: bool
+    # Whether the last installed .grad views use a distinct optimizer layout.
+    _optimizer_grad_view_installed: bool
     # dtype of the reduce-scatter input (partial_grad): MixedPrecisionPolicy.grad_comm_dtype,
     # or main_grad's dtype when unset.
     grad_comm_dtype: torch.dtype
@@ -369,7 +367,7 @@ class FsdpParameterGroup:
 
         self.main_grad = None
         self.pre_optimizer_main_grad = None
-        self._main_grad_is_stale = False
+        self._optimizer_grad_view_installed = False
         grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
         self.grad_comm_dtype = mixed_precision_policy.grad_comm_dtype or grad_dtype
         if not self.requires_grad:
@@ -657,13 +655,11 @@ class FsdpParameterGroup:
             if fsdp_parameter.unsharded.grad is None:
                 raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
 
-        has_sharded_grads = self._has_sharded_grads()
-        needs_install = not has_sharded_grads or self._main_grad_is_stale
-        self._clear_stale_main_grad()
+        stale = self._main_grad_is_stale()
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             grad = fsdp_parameter.unsharded.grad
             destination = self.main_grad.get_tensor_view(index)
-            if has_sharded_grads:
+            if not stale:
                 # Scale and accumulate in one pass, rounding once in the accumulation dtype,
                 # independently of grad_comm_dtype.
                 destination.add_(grad, alpha=self.grad_scale)
@@ -671,15 +667,11 @@ class FsdpParameterGroup:
                 destination.copy_(grad)
                 if self.grad_scale != 1:
                     destination.mul_(self.grad_scale)
-        if needs_install:
+        if stale:
             self._install_sharded_grads(self.main_grad)
 
-    def _has_sharded_grads(self) -> bool:
-        """Whether installed .grad views select accumulation instead of overwrite.
-
-        zero_grad(True) removes those views; zero_grad(False) keeps them. After
-        the first contribution, both paths install views for later accumulation.
-        """
+    def _main_grad_is_stale(self) -> bool:
+        """Whether the next contribution must overwrite main_grad before accumulation."""
         has_any_grad = False
         has_any_missing_grad = False
         for fsdp_parameter in self.fsdp_parameters:
@@ -689,24 +681,9 @@ class FsdpParameterGroup:
                 has_any_grad = True
         if has_any_grad and has_any_missing_grad:
             raise RuntimeError("FSDP sharded gradients must be either all set or all None.")
-        return has_any_grad
-
-    def _clear_stale_main_grad(self) -> None:
-        """Clear stale values before adding a new step's first contribution."""
-        assert self.main_grad is not None
-        if not self._main_grad_is_stale:
-            return
-
-        # Final reduction left .grad pointing at the optimizer's view of main_grad.
-        # In ZeRO-1/HFSDP that view can cover only part of the buffer. For example,
-        # zero_grad(False) might leave main_grad as [0, 0, old, old]. Adding the
-        # next step's first contribution would include those old values, so clear
-        # the whole buffer first. If .grad is None, the caller instead overwrites
-        # every parameter's gradient and no clearing is needed.
-        if self._has_sharded_grads():
-            self.main_grad.local_buffer.zero_()
-        # Later microbatches must preserve the contributions already accumulated.
-        self._main_grad_is_stale = False
+        # zero_grad(True) drops the views. zero_grad(False) keeps them, but a
+        # distinct optimizer view may cover only part of main_grad.
+        return not has_any_grad or self._optimizer_grad_view_installed
 
     def reduce_inner_gradients(self, partial_grad: DBuffer) -> None:
         """Reduce a packed partial gradient across DP-inner and accumulate into main_grad.
@@ -720,12 +697,8 @@ class FsdpParameterGroup:
         """
         assert self.main_grad is not None
 
-        has_sharded_grads = self._has_sharded_grads()
-        needs_install = not has_sharded_grads or self._main_grad_is_stale
-        self._clear_stale_main_grad()
-        if can_reduce_into_main_grad := (
-            not has_sharded_grads and partial_grad.dtype == self.main_grad.dtype
-        ):
+        stale = self._main_grad_is_stale()
+        if stale and partial_grad.dtype == self.main_grad.dtype:
             partial_grad.redistribute(self.main_grad.placements, out=self.main_grad)
             reduced_grad = self.main_grad
         else:
@@ -737,12 +710,12 @@ class FsdpParameterGroup:
             reduced_grad.local_buffer.mul_(self.grad_scale)
 
         if reduced_grad is not self.main_grad:
-            if has_sharded_grads:
+            if not stale:
                 self.main_grad.local_buffer.add_(reduced_grad.local_buffer)
             else:
                 self.main_grad.local_buffer.copy_(reduced_grad.local_buffer)
 
-        if needs_install:
+        if stale:
             self._install_sharded_grads(self.main_grad)
 
     def reduce_outer_gradients(self) -> None:
@@ -764,13 +737,13 @@ class FsdpParameterGroup:
             self._install_sharded_grads(self.main_grad)
             return
         self.main_grad.redistribute(self.main_weight.placements, out=self.pre_optimizer_main_grad)
-        self._main_grad_is_stale = True
         self._install_sharded_grads(self.pre_optimizer_main_grad)
 
     def _install_sharded_grads(self, grad_buffer: DBuffer) -> None:
         """Bind each sharded parameter's ``.grad`` to the given reduced gradient buffer."""
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.sharded.grad = grad_buffer.get_dtensor(index)
+        self._optimizer_grad_view_installed = grad_buffer is not self.main_grad
 
 
 def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGroup | None:
