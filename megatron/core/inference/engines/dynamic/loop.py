@@ -656,7 +656,7 @@ class EngineLoopMixin:
 
         # ZMQ cleanup; designed to be idempotent.
         # The client sends DISCONNECT, closes its sockets and terminates its private context.
-        coordinator_client = getattr(self, 'coordinator_client', None)
+        coordinator_client = getattr(self, "coordinator_client", None)
         if coordinator_client is not None:
             coordinator_client.shutdown()
         for socket in getattr(self, 'zmq_sockets', []):

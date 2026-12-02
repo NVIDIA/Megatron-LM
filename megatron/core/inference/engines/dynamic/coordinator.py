@@ -40,6 +40,7 @@ from megatron.core.utils import (
 )
 
 from ..async_zmq_communicator import AsyncZMQCommunicator
+from ..engine_coordinator_client import EngineCoordinatorClient
 from .loop import EngineState
 from .requests import _PROMPT_PREPARATION_ERROR_FIELD
 
@@ -195,12 +196,6 @@ class CoordinatorMixin:
         disagg_config = self._get_disaggregation_config()
         if disagg_config is not None and not launch_inference_coordinator:
             raise ValueError("native disaggregation requires launch_inference_coordinator=True")
-
-        # Imported here so `import dynamic_engine` works without pyzmq/msgpack for
-        # standalone engines; the client module imports both unguarded.
-        from megatron.core.inference.engines.engine_coordinator_client import (
-            EngineCoordinatorClient,
-        )
 
         # Shared singleton context for the EP/world AsyncZMQCommunicator and the
         # handoff tracker; the coordinator-facing sockets live on the client's own.

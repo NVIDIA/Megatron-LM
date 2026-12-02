@@ -3,13 +3,24 @@
 import asyncio
 from typing import Callable, Iterable, List, Optional
 
-import msgpack
-import zmq
-
 from megatron.core.inference.async_zmq_endpoint import AsyncZmqEndpoint
 from megatron.core.inference.engines.async_zmq_communicator import RankedPubSub
 from megatron.core.inference.headers import Headers
 from megatron.core.utils import get_pg_rank, get_pg_size
+
+try:
+    import zmq
+
+    HAVE_ZMQ = True
+except ImportError:
+    HAVE_ZMQ = False
+
+try:
+    import msgpack
+
+    HAVE_MSGPACK = True
+except ImportError:
+    HAVE_MSGPACK = False
 
 # One coordinator message: the metadata frame first, then any opaque body frames.
 Message = List[bytes]
@@ -66,7 +77,7 @@ class EngineCoordinatorClient:
         mp_group,
         bind_host: "str | None" = None,
         registration: bytes = b"",
-    ):
+    ) -> None:
         """Create this rank's channels.
 
         The addresses are shared by blocking broadcasts, so every rank of the engine must
@@ -85,6 +96,13 @@ class EngineCoordinatorClient:
             registration (bytes): First message sent to the DP coordinator: empty in the
                 aggregated protocol, a packed REGISTER_ROLE for a disaggregated role.
         """
+        assert HAVE_ZMQ, (
+            "please install the pyzmq library to use EngineCoordinatorClient\npip install pyzmq"
+        )
+        assert HAVE_MSGPACK, (
+            "please install the messagepack library to use EngineCoordinatorClient\n"
+            "pip install msgpack"
+        )
         self.is_mp_coordinator = is_mp_coordinator
         mp_rank = get_pg_rank(mp_group)
         assert is_mp_coordinator == (mp_rank == 0), "the MP coordinator is rank 0 of the MP group"

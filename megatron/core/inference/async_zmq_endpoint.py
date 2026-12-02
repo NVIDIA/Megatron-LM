@@ -50,7 +50,7 @@ class AsyncZmqEndpoint:
         process_group=_NO_PROCESS_GROUP,
         is_leader: bool = True,
         on_message: Optional[Callable[[List[bytes]], Optional[bool]]] = None,
-    ):
+    ) -> None:
         """Create the socket, bind and connect it.
 
         Args:
@@ -86,14 +86,14 @@ class AsyncZmqEndpoint:
         self._ctx = zmq.Context() if context is None else context
         self.socket = self._ctx.socket(getattr(zmq, socket_type))
         if identity is not None:
-            self.socket.setsockopt(zmq.IDENTITY, identity.encode('utf-8'))
+            self.socket.setsockopt(zmq.IDENTITY, identity.encode("utf-8"))
         # No high-water mark: a send never waits and nothing is dropped under load.
         self.socket.setsockopt(zmq.SNDHWM, 0)
         self.socket.setsockopt(zmq.RCVHWM, 0)
-        if socket_type == 'SUB':
+        if socket_type == "SUB":
             for topic in [b""] if subscribe is None else subscribe:
                 self.socket.setsockopt(zmq.SUBSCRIBE, topic)
-        if socket_type == 'XPUB':
+        if socket_type == "XPUB":
             # Report every subscription, so that `wait_for_subscribers` sees each topic.
             self.socket.setsockopt(zmq.XPUB_VERBOSE, 1)
 
