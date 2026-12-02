@@ -6,8 +6,7 @@ This directory provides Hugging Face import/export examples backed by
 ## Supported models and scope
 
 The registered families are DeepSeek-V3 (including checkpoints that declare its architecture,
-such as Kimi-K2 and Moonlight), GPT-OSS, Inkling 2 (`thinkingmachines/Inkling-2-Small`, with
-Transformers 5.23 or newer), Llama (including Llama 3.1 RoPE scaling), Nemotron-H
+such as Kimi-K2 and Moonlight), GPT-OSS, Llama (including Llama 3.1 RoPE scaling), Nemotron-H
 (including Nemotron 3.5 Lightning), Nemotron 3.5 Super VL, and the Qwen 3.5 family's dense/MoE
 text and vision-language models, including Qwen 3.8 checkpoints such as the dense
 `Qwen/Qwen3.8-27B`. Other Bridge model families are not registered by this package.
@@ -16,9 +15,6 @@ experts. Export GPT-OSS with a BF16 checkpoint such as `unsloth/gpt-oss-20b-BF16
 `--hf-model`, since the MXFP4 checkpoint's tensor names do not match the exported ones.
 DeepSeek-V3 imports dequantize its FP8 block-scaled weights to BF16, and exports write BF16
 weights without the `*_scale_inv` tensors, so the FP8 checkpoint itself can be `--hf-model`.
-Inkling 2 imports its NVFP4 or MXFP8 routed experts in BF16 and quantizes them back onto the
-source scales on export, so an unchanged model exports the source bytes; with
-`--export-weight-dtype bfloat16` the experts export in BF16 without their scale tensors.
 When comparing Nemotron 3.5 Lightning outputs with Transformers 5.23, note that Transformers
 floors the Mamba `dt` at `time_step_min`, which NVIDIA's remote code and Megatron Core do not.
 Transformers' logits therefore differ from Megatron's even though the weights convert exactly;
