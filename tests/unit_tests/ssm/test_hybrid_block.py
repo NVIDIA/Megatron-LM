@@ -547,7 +547,7 @@ def test_dsv4_layers_forward_build_context_and_wrap_once(monkeypatch, qk_layerno
     assert [layer for _, layer in wrapped_layers] == built_layers
     assert list(block.layers) == built_layers
 
-    with pytest.raises(ValueError, match="C/H/W layers require.*csa_layer"):
+    with pytest.raises(ValueError, match="Tried to build a `csa"):
         HybridStack(
             transformer_config,
             HybridStackSubmodules(),
@@ -723,6 +723,7 @@ TWO_STAGE_ATTENTION_CASES = [
             "mamba_head_dim": 64,
             "mamba_num_groups": 4,
             "mamba_state_dim": 16,
+            "gdp_backend": "fla",
         },
         marks=pytest.mark.skipif(
             not (HAVE_GDP and HAVE_GDP_MAMBA), reason="GDP dependencies are not installed"
@@ -1437,7 +1438,7 @@ class TestHybridBlock:
             module=HybridStack,
             submodules=HybridStackSubmodules(gdn_layer=hybrid_stack_spec.submodules.gdn_layer),
         )
-        with pytest.raises(ValueError, match="gdn2_layer"):
+        with pytest.raises(ValueError, match="Tried to build a `gdn2_layer`"):
             self.get_gdn2_hybrid_block(Symbols.GDN, stack_spec=stack_spec)
 
     def test_dsa_layer_types(self):
