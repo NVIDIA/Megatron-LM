@@ -12,7 +12,10 @@ from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
 from megatron.core.pipeline_parallel.schedules import custom_backward, deallocate_output_tensor
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.tensor_parallel.random import (
+    CheckpointWithoutOutputManager,
+    model_parallel_cuda_manual_seed,
+)
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.module import (
     MegatronModule,
@@ -169,6 +172,20 @@ class TestHybridStackMHC:
                 config.hidden_size * config.mhc_num_residual_streams,
             )
         state = stack.sharded_state_dict(prefix="decoder.", metadata={})
+        for index, layer in enumerate(stack.layers):
+            prefix = f"decoder.layers.{index}."
+            expected_keys = set(layer.inner_layer.state_dict(prefix=prefix + "inner_layer."))
+            expected_keys.update(
+                layer.hyper_connection.state_dict(prefix=prefix + "hyper_connection.")
+            )
+            saved_keys = {
+                name: shard.key for name, shard in state.items() if name.startswith(prefix)
+            }
+            expected = {name: name for name in expected_keys}
+            assert saved_keys == expected, f"Unexpected checkpoint keys under {prefix}"
+            assert (
+                set(layer.state_dict(prefix=prefix)) == expected_keys
+            ), f"Unexpected state_dict keys under {prefix}"
         for name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
             assert hasattr(stack, name) is learned_output_contract
             assert (f"decoder.{name}" in state) is learned_output_contract
@@ -663,44 +680,27 @@ class TestHybridStackMHC:
         assert managers[0] is managers[1]
         assert managers[1] is not managers[2]
 
-    def test_boundary_bda_skips_recompute_manager(self, monkeypatch):
+    def test_block_end_write_stays_live(self):
         config = _get_config(num_layers=1)
         layer = HyperConnectionHybridLayer(
             config=config, layer=_DummyHybridLayer(config, layer_number=1)
-        )
+        ).cuda()
         hidden_states = torch.randn(
-            4, 2, config.hidden_size * config.mhc_num_residual_streams, requires_grad=True
+            4,
+            2,
+            config.hidden_size * config.mhc_num_residual_streams,
+            device="cuda",
+            requires_grad=True,
         )
-        manager = type("_FakeManager", (), {})()
+        manager = CheckpointWithoutOutputManager()
+
+        intermediate, _ = layer(hidden_states, attention_mask=None, mhc_recompute_manager=manager)
+        assert len(manager.checkpoints) == 2, "The intermediate read and write must both register"
         manager.is_last_layer_in_recompute_block = True
-        seen_managers = []
+        output, _ = layer(intermediate, attention_mask=None, mhc_recompute_manager=manager)
 
-        def fake_hyper_connection_forward(
-            hidden_states, mhc_recompute_manager=None, return_residual=False
-        ):
-            assert mhc_recompute_manager is manager
-            assert return_residual
-            sequence_length, batch_size, _ = hidden_states.shape
-            n = config.mhc_num_residual_streams
-            hidden_size = config.hidden_size
-            aggregated = hidden_states.view(sequence_length, batch_size, n, hidden_size).mean(dim=2)
-            h_res = torch.empty(sequence_length, batch_size, n, n)
-            h_post = torch.empty(sequence_length, batch_size, n)
-            return aggregated, h_res, h_post, hidden_states
-
-        def fake_bda(
-            h_res, residual, h_post, output_with_bias, dropout_prob, training, fused, manager=None
-        ):
-            seen_managers.append(manager)
-            return residual
-
-        monkeypatch.setattr(layer.hyper_connection, "forward", fake_hyper_connection_forward)
-        monkeypatch.setattr(layer.hyper_connection, "fused_h_res_h_post_bda", fake_bda)
-
-        output, _ = layer(hidden_states, attention_mask=None, mhc_recompute_manager=manager)
-        assert output is hidden_states
-        assert seen_managers == [None]
-
-        manager.is_last_layer_in_recompute_block = False
-        layer(hidden_states, attention_mask=None, mhc_recompute_manager=manager)
-        assert seen_managers[-1] is manager
+        # Only the read is registered for replay on the last layer of the block.
+        assert len(manager.checkpoints) == 3, "The final write must stay out of the replay schedule"
+        manager.discard_all_outputs_and_register_unified_recompute(output)
+        assert intermediate.untyped_storage().nbytes() == 0, "The intermediate output must be freed"
+        assert output.untyped_storage().nbytes() > 0, "The final output must remain live"

@@ -13,7 +13,11 @@ from megatron.core.models.hybrid.layers.hybrid_hyper_connection_cuda_graphs impo
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.transformer import TransformerConfig
-from megatron.core.transformer.hyper_connection import HyperConnectionModule
+from megatron.core.transformer.hyper_connection import (
+    HyperConnectionExecutionContext,
+    HyperConnectionModule,
+    HyperConnectionResidualConnection,
+)
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import (
     GraphableMegatronModule,
@@ -21,7 +25,9 @@ from megatron.core.transformer.module import (
     convert_module_to_dtype_except_fp32_marked,
     estimate_layer_flops,
 )
+from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
 from megatron.core.transformer.transformer_layer import TransformerLayer
+from megatron.core.typed_torch import apply_module
 
 
 class HyperConnectionHybridLayer(
@@ -48,6 +54,8 @@ class HyperConnectionHybridLayer(
         self.hyper_connection = HyperConnectionModule(config=config, layer_number=self.layer_number)
         if config.params_dtype is not None:
             convert_module_to_dtype_except_fp32_marked(self.hyper_connection, config.params_dtype)
+        self.residual_read = HyperConnectionResidualConnection(config, operation="read")
+        self.residual_write = HyperConnectionResidualConnection(config, operation="write")
         if hasattr(layer, 'tp_group'):
             self.tp_group = layer.tp_group
 
@@ -213,8 +221,19 @@ class HyperConnectionHybridLayer(
         input_ids: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """Run the wrapped hybrid layer through one layer-boundary mHC update."""
-        aggregated, h_res, h_post, residual = self.hyper_connection(
-            hidden_states, mhc_recompute_manager=mhc_recompute_manager, return_residual=True
+        # HybridStack shares a manager across layers and updates its block-end flag per call.
+        recompute_context = None
+        if mhc_recompute_manager is not None:
+            recompute_context = ResidualStreamRecomputeContext(
+                mhc_recompute_manager,
+                is_block_end=bool(
+                    getattr(mhc_recompute_manager, "is_last_layer_in_recompute_block", False)
+                ),
+            )
+        aggregated, connection_state = apply_module(self.residual_read)(
+            hidden_states,
+            execution_context=HyperConnectionExecutionContext(self.hyper_connection),
+            recompute_context=recompute_context,
         )
         fast_path_result = self._call_inner_transformer_layer_without_local_bda(
             aggregated,
@@ -256,16 +275,17 @@ class HyperConnectionHybridLayer(
                 f"vs {tuple(aggregated.shape)} input."
             )
 
-        hidden_states = self._apply_mhc_post(
-            h_res,
-            residual,
-            h_post,
+        hidden_states = apply_module(self.residual_write)(
             layer_output_with_bias,
-            dropout_prob=dropout_prob,
-            bias_dropout_fusion=bias_dropout_fusion,
-            mhc_recompute_manager=mhc_recompute_manager,
+            state=connection_state,
+            dropout_probability=dropout_prob,
+            training=self.training,
+            execution_context=HyperConnectionExecutionContext(
+                self.hyper_connection, bias_dropout_fusion
+            ),
+            recompute_context=recompute_context,
         )
-        return hidden_states, context
+        return self._cast_mhc_output(hidden_states), context
 
     def _apply_mhc_post(
         self,
@@ -293,6 +313,10 @@ class HyperConnectionHybridLayer(
             fused=bias_dropout_fusion,
             manager=mhc_bda_manager,
         )
+        return self._cast_mhc_output(hidden_states)
+
+    def _cast_mhc_output(self, hidden_states: Tensor) -> Tensor:
+        """Apply the configured output dtype after an mHC write."""
         if (
             self.config.fp32_residual_connection
             and self.config.params_dtype is not None
