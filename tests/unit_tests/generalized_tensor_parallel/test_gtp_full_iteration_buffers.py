@@ -223,8 +223,9 @@ def test_grad_reduction_fence_runs_accumulation_in_full_iteration_capture(
 
     gtp.wait_for_gtp_grad_reduction_on_current_stream()
 
-    # In-flight reduce-scatters are collected before the drain and the windows closed after it.
-    assert calls == (["collect", "wait", "close"] if fence_runs else ["wait"])
+    # In-flight reduce-scatters are always collected before the drain; only closing the
+    # accumulation windows after it is left to the eager fence by a per-layer capture.
+    assert calls == (["collect", "wait", "close"] if fence_runs else ["collect", "wait"])
 
 
 @pytest.mark.skipif(not HAVE_GTP, reason="GTP requires TransformerEngine >= 2.19")
