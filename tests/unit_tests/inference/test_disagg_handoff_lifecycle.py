@@ -2099,17 +2099,14 @@ def test_hybrid_handoff_uses_mirrored_slots_without_request_collectives():
 class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
     """Prefill engine shell that drives the real coordinator loop on scripted work."""
 
-    def __init__(self, *, ep_world_size, peer_work, iterations, dummy_forward) -> None:
+    def __init__(self, *, iterations, dummy_forward) -> None:
         self._initialize_disaggregation_state()
         self._kv_transfer_role = "prefill"
         self.state = EngineState.RUNNING
         self.rank = 0
-        self.tp_ep_world_size = ep_world_size
-        self.ep_consensus_interval = 20
-        self._ep_consensus_loop_counter = 0
-        self._last_ep_consensus = (0, False)
+        self.tp_ep_world_size = 1
         # No message ever arrives: an idle iteration waits out the handoff poll period.
-        self.coordinator_client = SimpleNamespace(readable=asyncio.Event().wait)
+        self.coordinator_client = SimpleNamespace(readable=asyncio.Event().wait, ep_channel=None)
         self._cond = asyncio.Condition()
         self.waiting_request_ids = deque([7])
         self.context = SimpleNamespace(
@@ -2119,17 +2116,7 @@ class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
         self.step_start_event = mock.Mock()
         self.step_end_event = mock.Mock()
         self.step_calls = 0
-        self.all_reduce_inputs = []
-        self._peer_work = peer_work
         self._iterations_left = iterations
-        if ep_world_size > 1:
-            self.expert_parallel_zmq_communicator = SimpleNamespace(
-                all_reduce_max=self._all_reduce_max
-            )
-
-    async def _all_reduce_max(self, local_work, consensus):
-        self.all_reduce_inputs.append(local_work)
-        return max(local_work, self._peer_work), consensus
 
     async def schedule_requests(self):
         self._iterations_left -= 1
@@ -2154,7 +2141,7 @@ def _run_coordinator_loop(engine, loop):
 
 
 def test_idle_prefill_without_expert_parallelism_skips_dummy_forward(handoff_loop):
-    """A drained EP=1 engine must not act on a cached EP consensus.
+    """A drained EP=1 engine never dummy-forwards: it has no EP peer to join.
 
     Pending handoffs may hold every request-owned recurrent-state slot, and EP=1 reserves no
     dummy slot, so a dummy forward here fails to allocate a slot and kills the engine.
@@ -2164,31 +2151,13 @@ def test_idle_prefill_without_expert_parallelism_skips_dummy_forward(handoff_loo
             "No free recurrent-state slots for 1 expert-parallel dummy request(s)"
         )
     )
-    engine = _CoordinatorLoopPrefillEngine(
-        ep_world_size=1, peer_work=0, iterations=4, dummy_forward=dummy_forward
-    )
+    engine = _CoordinatorLoopPrefillEngine(iterations=4, dummy_forward=dummy_forward)
 
     _run_coordinator_loop(engine, handoff_loop)
 
     assert engine.step_calls == 1
     dummy_forward.assert_not_called()
     assert engine.context.step_count == 0
-    assert engine._last_ep_consensus == (0, False)
-
-
-def test_idle_expert_parallel_rank_keeps_amortized_consensus_dummy_forward(handoff_loop):
-    """EP>1 ranks still reuse consensus within the interval and join busy peers."""
-    dummy_forward = mock.Mock()
-    engine = _CoordinatorLoopPrefillEngine(
-        ep_world_size=2, peer_work=1, iterations=4, dummy_forward=dummy_forward
-    )
-
-    _run_coordinator_loop(engine, handoff_loop)
-
-    assert engine.all_reduce_inputs == [1]
-    assert engine.step_calls == 1
-    assert dummy_forward.call_count == 3
-    assert engine.context.step_count == 3
 
 
 def test_control_signals_of_one_batch_are_taken_without_another_message():
@@ -2209,9 +2178,6 @@ def test_control_signals_of_one_batch_are_taken_without_another_message():
     engine.is_mp_coordinator = True
     engine.rank = 0
     engine.tp_ep_world_size = 1
-    engine.ep_consensus_interval = 20
-    engine._ep_consensus_loop_counter = 0
-    engine._last_ep_consensus = (0, False)
     engine.context = SimpleNamespace(
         step_count=0, prefix_cache_lru_clock=0, get_active_request_count=lambda: 0
     )
@@ -2239,7 +2205,9 @@ def test_control_signals_of_one_batch_are_taken_without_another_message():
     async def exchange_batch(local_messages=(), *, prepare=None):
         return list(local_messages) + (batches.pop() if batches else [])
 
-    engine.coordinator_client = SimpleNamespace(readable=readable, exchange_batch=exchange_batch)
+    engine.coordinator_client = SimpleNamespace(
+        readable=readable, exchange_batch=exchange_batch, ep_channel=None
+    )
 
     async def run():
         coordinator_loop = DynamicInferenceEngine.run_engine_with_coordinator.__wrapped__

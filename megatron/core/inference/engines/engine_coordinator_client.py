@@ -141,6 +141,10 @@ class EPChannel:
         self._receiver.shutdown()
         self._sender.shutdown()
 
+    def reset(self):
+        """Forget the signaled step: it is keyed by the step count, which restarted."""
+        self.peer_step = -1
+
     def signal(self, step: int):
         """Tell the peers that this rank launches `step`."""
         self._sender.send([self._HEADER.pack(self.SIGNAL, self.rank, step)])

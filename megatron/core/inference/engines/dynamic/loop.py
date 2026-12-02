@@ -230,7 +230,8 @@ class EngineLoopMixin:
             dynamo_helper.publish_pending_kv_stored_events()
         if will_log_this_step:
             self.step_end_event.record()
-            self.step_end_event.synchronize()
+            while not self.step_end_event.query():
+                await asyncio.sleep(0)
             step_time = self.step_start_event.elapsed_time(self.step_end_event) / 1e3
         else:
             step_time = 0.0
@@ -673,7 +674,6 @@ class EngineLoopMixin:
         # Set the stopped state at the very end.
         self._state_events[EngineState.STOPPED].set()
 
-    # NOTE: This will be eliminated by the intersection of #4341 and #2276.
     @trace_async_exceptions
     async def run_engine(self, *, loop: Optional[asyncio.AbstractEventLoop] = None):
         """Continually steps the engine asynchronously."""
@@ -707,9 +707,7 @@ class EngineLoopMixin:
 
     async def _wait_for_arrival(self) -> None:
         """Wait on the engine's condition, whether we poll or not."""
-        # NOTE: This will be eliminated by the intersection of #4341 and #2276.
-        polls_ep_consensus = self.use_coordinator and self.tp_ep_world_size > 1
-        polls = polls_ep_consensus or self._polls_handoff_state
+        polls = self._polls_handoff_state
         # With a coordinator, a message that arrives for this rank notifies the condition.
         arrival = None
         if self.use_coordinator:
@@ -745,6 +743,11 @@ class EngineLoopMixin:
         self._loop = get_asyncio_loop(loop)
         self.use_coordinator = True
 
+        # None without EP peers.
+        ep = self.coordinator_client.ep_channel
+        if ep is not None:
+            ep.start(self._loop)
+
         # Whether the last iteration found nothing to do.
         idle = False
         try:
@@ -757,52 +760,43 @@ class EngineLoopMixin:
 
                 if self.state in (EngineState.RUNNING, EngineState.PAUSING):
                     local_schedulable = self._local_schedulable_count()
-                    # NOTE: This will be simplified by the intersection of #4341 and #2276.
-                    global_work_from_last_consensus, _ = self._last_ep_consensus
-                    if (
-                        self.tp_ep_world_size == 1
-                        or global_work_from_last_consensus == 0
-                        or self._ep_consensus_loop_counter % self.ep_consensus_interval == 0
-                    ):
-                        # selectively enter ep_establish_consensus if
-                        # 0. there are no EP peers -> consensus is local and free. A cached value
-                        #    goes stale once local work drains and would trigger a dummy forward
-                        #    with no collective to join. Such a dummy forward would also need a
-                        #    request-owned recurrent-state slot (the dedicated dummy slot is only
-                        #    reserved when tp_ep > 1), which pending handoffs may all be holding.
-                        # 1. there is no global work -> engine is idle. At any step in the future
-                        #    one of the ranks can receive work. So we should be eagerly checking for that
-                        # 2. it has been 20 steps since we last established consensus, and that consensus
-                        #    had some work.
-                        # In the worst case, this delays pausing by 20 steps which is around
-                        # 200-400 milliseconds.
-                        self._last_ep_consensus = await self._ep_establish_consensus(
-                            local_schedulable, signal_consensus=(self.state == EngineState.PAUSING)
-                        )
-                    global_work, all_pausing = self._last_ep_consensus
-                    self._ep_consensus_loop_counter += 1
+                    step = self.context.step_count
+                    pausing = self.state == EngineState.PAUSING
+                    should_pause = False
+                    if ep is None:
+                        # No EP peer to align with, and no dummy slot to forward on.
+                        launch, should_pause = local_schedulable > 0 and not pausing, pausing
+                    elif not pausing:
+                        # A rank with work starts the step and says so; a rank without joins
+                        # the step a peer started.
+                        launch = local_schedulable > 0 or self._ep_peer_signaled_current_step()
+                        if local_schedulable > 0 and self.is_mp_coordinator:
+                            ep.signal(step)
+                    else:
+                        if not self._ep_pause_row_posted:
+                            # This rank starts no step of its own.
+                            ep.post(ep.PAUSE, self._ep_pause_ordinal, step)
+                            self._ep_pause_row_posted = True
+                        if self._ep_pause_step is None:
+                            launch = self._ep_peer_signaled_current_step()
+                        else:
+                            # Every peer is PAUSING, so no step is started any more.
+                            launch = step < self._ep_pause_step
+                            should_pause = not launch
 
-                    if all_pausing:
-                        # All EP peers are PAUSING: pause immediately.
+                    if should_pause:
+                        if ep is not None:
+                            await self._ep_finish_pause()
                         await self._world_barrier()
                         self.state = EngineState.PAUSED
                         self._state_events[EngineState.PAUSED].set()
-                    elif global_work > 0:
-                        # At least one EP peer has work: all must participate.
+                    elif launch:
                         if local_schedulable > 0:
                             await self.async_step()
                         else:
                             # Dummy forward to participate in the EP collective.
-                            self.step_start_event.record()
-                            nvtx_range_push("EP-dummy-forward")
-                            self.controller.dummy_forward()
-                            self.step_end_event.record()
-                            self.step_end_event.synchronize()
-                            nvtx_range_pop("EP-dummy-forward")
-                            self.context.step_count += 1
-                            self.context.prefix_cache_lru_clock += 1
+                            await self._launch_ep_dummy_forward()
                     else:
-                        # No work, but not all pausing means the engine has drained.
                         self._collect_gc_while_idle()
                         idle = True
 
@@ -815,10 +809,6 @@ class EngineLoopMixin:
                     self.state = EngineState.RUNNING
                     self._state_events[EngineState.PAUSED].clear()
                     self._state_events[EngineState.RUNNING].set()
-                    # The cache from the PAUSING phase still has all_pausing=True;
-                    # without this reset the next RUNNING iteration would skip
-                    # consensus, read the stale flag, and immediately re-pause.
-                    self._last_ep_consensus = (0, False)
 
                 elif self.state == EngineState.SUSPENDING:
                     await self._world_barrier()

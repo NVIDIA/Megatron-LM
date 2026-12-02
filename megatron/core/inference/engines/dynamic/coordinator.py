@@ -131,6 +131,13 @@ def _slice_merged_segments(segments, attr: str, start: int, end: int) -> list:
 class CoordinatorMixin:
     """ZMQ coordinator transport and EP/world consensus for `DynamicInferenceEngine`."""
 
+    coordinator_client = None
+    tp_ep_world_size: int = 1
+    _ep_batch_peer_step: int = -1
+    _ep_pause_step: Optional[int] = None
+    _ep_pause_ordinal: int = 0
+    _ep_pause_row_posted: bool = False
+
     @internal_api
     async def start_listening_to_data_parallel_coordinator(
         self,
@@ -307,10 +314,8 @@ class CoordinatorMixin:
             # Empty registration is the aggregated coordinator protocol.
             registration = b""
 
-        # MoE dispatch collectives span the expert tensor-and-model-parallel (tp_ep)
-        # group, so every rank in it must step in lockstep. With ETP == 1 this is
-        # the EP group; with ETP > 1 it also includes the expert-TP peers.
-        # Falls back to the EP group for pg_collections built without tp_ep.
+        # MoE dispatch collectives span the expert tensor-and-model-parallel (tp_ep) group.
+        # With ETP == 1 this is the EP group; with ETP > 1 it also includes the expert-TP peers.
         tp_ep_group = getattr(self.pg_collection, "tp_ep", self.pg_collection.ep)
 
         # The DEALER to the DP coordinator, the MP request broadcast and the EP channel
@@ -338,10 +343,7 @@ class CoordinatorMixin:
         # initialize zmq-based EP communicator.
         self.tp_ep_rank = get_pg_rank(tp_ep_group)
         self.tp_ep_world_size = get_pg_size(tp_ep_group)
-        self._ep_consensus_loop_counter = 0
-        self._last_ep_consensus: tuple[int, bool] = (0, False)
         if self.tp_ep_world_size > 1:
-            # NOTE: This will be significantly simplified by the intersection of #4341 and #2276.
             self.expert_parallel_zmq_communicator = AsyncZMQCommunicator(
                 self.zmq_context, process_group=tp_ep_group, hostname=hostname
             )
@@ -648,6 +650,7 @@ class CoordinatorMixin:
                 ]
                 for request_id, failed, source_safe in self._drain_handoff_completion_notifications()
             ]
+            local_messages += self._ep_mp_messages()
         all_messages = await self.coordinator_client.exchange_batch(
             local_messages, prepare=self._prepare_submit_request_message
         )
@@ -815,6 +818,10 @@ class CoordinatorMixin:
                 self._record_handoff_completion_notification(
                     int(data[1]), bool(data[2]), source_safe
                 )
+            elif header == Headers.EP_PEER_STEP:
+                self._ep_batch_peer_step = int(data[1])
+            elif header == Headers.EP_PAUSE_STEP:
+                self._ep_pause_step = int(data[1])
             elif header == Headers.ABORT_REQUEST:
                 request_id = int(data[1])
                 if self.abort_kv_handoff(request_id):
@@ -913,9 +920,12 @@ class CoordinatorMixin:
                     EngineState.PAUSED,
                     EngineState.SUSPENDED,
                 ), f"Received STOP in state {self.state}"
-                if self.state == EngineState.SUSPENDED:
-                    self._state_events[EngineState.SUSPENDED].clear()
-                self.state = EngineState.STOPPING
+                if self.state == EngineState.PAUSING:
+                    self._pending_signals.appendleft(message)
+                else:
+                    if self.state == EngineState.SUSPENDED:
+                        self._state_events[EngineState.SUSPENDED].clear()
+                    self.state = EngineState.STOPPING
 
             else:
                 raise UnknownHeaderError(header)
@@ -982,55 +992,20 @@ class CoordinatorMixin:
             + int(self.has_admittable_kv_import)
         )
 
-    async def _ep_establish_consensus(
-        self, local_work: int, signal_consensus: bool
-    ) -> tuple[int, bool]:
-        """EP all-reduce to share work counts and pause consensus.
-
-        All-reduces two integers at once:
-        - local_work: actual pending request count (always >= 0).
-        - consensus flag: -1 if this rank wants to pause, 0 otherwise.
-
-        Using max for both:
-        - max(work) > 0 means at least one EP peer has real work.
-        - max(consensus) == -1 means ALL peers signaled -1 (all PAUSING).
-          Any RUNNING peer contributes 0, pulling the max to 0.
-
-        Args:
-            local_work: Pending request count for this rank.
-            signal_consensus: True if this rank is ready to pause.
-        Returns:
-            (global_work, all_pausing): max work across EP, and whether
-            all peers signaled consensus.
-        """
-        nvtx_range_push("_ep_establish_consensus")
-
-        consensus_val = -1 if signal_consensus else 0
-
-        # Signals can be received asynchronously on EP ranks.
-        # We do not want a rank to pause prematurely if its peers have yet to receive the signal.
-        # So this is an *attempt* to process the signal. This rank has received the signal
-        # and passes -1 to the all-reduce. If any other rank in the EP group has not received
-        # the signal yet, it will pass a zero value to the all-reduce, hence the global consensus
-        # will be zero and we will defer processing the signal.
-        # When all ranks receive the signal, global consensus will be -1 and we can process.
-
-        if self.tp_ep_world_size > 1:
-            # NOTE: This will be significantly simplified by the intersection of #4341 and #2276.
-            # Note that it is important to use a non-blocking asyncio-friendly all-reduce here.
-            # The user may have other tasks running in the event loop that need to be serviced.
-            # Do not using a torch.distributed blocking all-reduce here using nccl/gloo.
-            # We have tried that and it blocks the event loop in megatron-rl.
-            global_work, global_consensus = (
-                await self.expert_parallel_zmq_communicator.all_reduce_max(
-                    local_work, consensus_val
-                )
-            )
-        else:
-            global_work, global_consensus = local_work, consensus_val
-
-        nvtx_range_pop("_ep_establish_consensus")
-        return global_work, global_consensus == -1
+    async def _launch_ep_dummy_forward(self) -> None:
+        """Run the dummy forward of a rank with nothing to step."""
+        self.step_start_event.record()
+        nvtx_range_push("EP-dummy-forward")
+        self.controller.dummy_forward()
+        self.step_end_event.record()
+        # Always yield at least once so the EP channel's arrivals are taken.
+        while True:
+            await asyncio.sleep(0)
+            if self.step_end_event.query():
+                break
+        nvtx_range_pop("EP-dummy-forward")
+        self.context.step_count += 1
+        self.context.prefix_cache_lru_clock += 1
 
     async def _world_barrier(self):
         """World-wide ZMQ all-reduce barrier for global rank consensus.
@@ -1045,3 +1020,41 @@ class CoordinatorMixin:
         if hasattr(self, 'world_zmq_communicator'):
             await self.world_zmq_communicator.all_reduce_max(1)
         nvtx_range_pop("world_barrier")
+
+    def _ep_mp_messages(self) -> List[List[bytes]]:
+        """MP coordinator: the MP batch's messages carrying its reads of the EP channel."""
+        if self.tp_ep_world_size == 1:
+            return []
+        ep = self.coordinator_client.ep_channel
+        ep.drain()
+        # Whatever arrives from here on is news the next batch carries.
+        ep.news.clear()
+        reads = [[Headers.EP_PEER_STEP.value, ep.peer_step]]
+        pause = ep.reduced(ep.PAUSE, self._ep_pause_ordinal)
+        if pause is not None:
+            reads.append([Headers.EP_PAUSE_STEP.value, pause[0]])
+        return [[msgpack.packb(read, use_bin_type=True)] for read in reads]
+
+    def _ep_peer_signaled_current_step(self) -> bool:
+        """Whether an EP peer launched this rank's current step, by the latest MP batch."""
+        return self._ep_batch_peer_step >= self.context.step_count
+
+    async def _ep_finish_pause(self) -> None:
+        """Take the pause's reduction, which this rank's step count now equals."""
+        ep = self.coordinator_client.ep_channel
+        [pause_step] = await ep.reduce(ep.PAUSE, self._ep_pause_ordinal)
+        if pause_step != self._ep_pause_step or pause_step != self.context.step_count:
+            raise RuntimeError(
+                f"EP pause: this rank's group pauses at step {pause_step}, its MP batch "
+                f"carried {self._ep_pause_step} and it stands at {self.context.step_count}"
+            )
+        self._ep_pause_ordinal += 1
+        self._ep_pause_row_posted = False
+        self._ep_pause_step = None
+
+    def _ep_reset_step_state(self) -> None:
+        """Drop the EP state keyed by the context's step count, which restarted."""
+        self._ep_batch_peer_step = -1
+        client = self.coordinator_client
+        if client is not None and client.ep_channel is not None:
+            client.ep_channel.reset()

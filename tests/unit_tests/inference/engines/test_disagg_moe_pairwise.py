@@ -171,17 +171,16 @@ def test_real_moe_ep2_handoff(tmp_path):
                                 wraps=target.controller.dummy_forward,
                             )
                         )
-                        original_consensus = target._ep_establish_consensus
+                        channel = target.coordinator_client.ep_channel
+                        original_post = channel.post
 
-                        async def observe_consensus(local_work, signal_consensus):
-                            result = await original_consensus(local_work, signal_consensus)
-                            consensus.append((local_work, *result))
-                            return result
+                        def observe_post(kind, key, *values):
+                            if kind == channel.PAUSE:
+                                consensus.append((target._local_schedulable_count(), *values))
+                            return original_post(kind, key, *values)
 
                         stack.enter_context(
-                            mock.patch.object(
-                                target, "_ep_establish_consensus", side_effect=observe_consensus
-                            )
+                            mock.patch.object(channel, "post", side_effect=observe_post)
                         )
                         actual = target._loop.run_until_complete(
                             finish_live_request(target, future, control)
@@ -191,10 +190,10 @@ def test_real_moe_ep2_handoff(tmp_path):
                         assert all(not step[2] for step in decode_witness.steps)
                         assert decode_witness.steps[0][0] == len(tokens)
                     else:
-                        assert any(
-                            local == 0 and global_work > 0 for local, global_work, _ in consensus
-                        )
-                        assert dummy.call_count
+                        # The idle peer learns of the consumer's work from the EP channel and
+                        # dummy-forwards; it posts to the pause's reduction once it is pausing.
+                        assert channel.peer_step >= 0 and dummy.call_count
+                        assert consensus and all(local == 0 for local, _ in consensus)
                     assert all(probe.call_count for probe in probes)
                     local_calls = sum(probe.call_count for probe in probes)
                     local_tokens = sum(call.args[0].shape[0] for call in probes[2].call_args_list)

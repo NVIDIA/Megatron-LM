@@ -1,11 +1,14 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Unit tests for EngineCoordinatorClient: TP-broadcast framing, the MP coordinator's and a
-follower's channels against a stand-in DP coordinator, and the EP channel of three EP peers,
-all over real sockets. torch.distributed is replaced by stand-in process groups."""
+follower's channels against a stand-in DP coordinator, the EP channel of three EP peers, and
+the engine's coordinator loop on three ranks, all over real sockets. torch.distributed is
+replaced by stand-in process groups."""
 
 import asyncio
+from collections import deque
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -24,6 +27,7 @@ pytestmark = [
 
 from megatron.core.inference import async_zmq_endpoint
 from megatron.core.inference.engines import engine_coordinator_client
+from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngine, EngineState
 from megatron.core.inference.engines.engine_coordinator_client import (
     EngineCoordinatorClient,
     EPChannel,
@@ -226,6 +230,132 @@ async def test_ep_channel_carries_signals_and_reductions(coordinator, process_gr
     channels[0].post(EPChannel.PAUSE, 8, 1, 1, 0)
     with pytest.raises(RuntimeError, match="posted twice"):
         channels[0].post(EPChannel.PAUSE, 8, 1, 1, 0)
+
+
+def _loop_rank(client, tp_ep_world_size, progress):
+    """A bare engine whose real coordinator loop and intake run over `client`. Its steps and
+    dummy forwards are recorded in `launches` instead of run; `progress` is set after every
+    intake and every launch."""
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.coordinator_client, engine.is_mp_coordinator = client, client.is_mp_coordinator
+    engine.rank, engine.tp_ep_world_size = 0, tp_ep_world_size
+    engine.context = SimpleNamespace(
+        step_count=0, prefix_cache_lru_clock=0, get_active_request_count=lambda: 0
+    )
+    engine.waiting_request_ids, engine._pending_signals = deque(), deque()
+    engine.state = EngineState.RUNNING
+    engine._state_events = {state: asyncio.Event() for state in EngineState}
+    engine._cond = asyncio.Condition()
+    engine.launches = []
+
+    def launched(kind):
+        engine.launches.append(kind)
+        progress.set()
+
+    async def async_step():
+        engine.waiting_request_ids.popleft()
+        engine.context.step_count += 1
+        launched("step")
+
+    engine.async_step = async_step
+    engine.controller = SimpleNamespace(dummy_forward=lambda: launched("dummy"))
+    engine.step_start_event = engine.step_end_event = mock.Mock()
+    engine._drain_handoff_completion_notifications = mock.Mock(return_value=[])
+    engine._poll_pending_kv_imports = mock.Mock(return_value=0)
+    engine._poll_pending_kv_pushes = mock.Mock(return_value=0)
+    # The intake's last call.
+    engine._collect_failed_requests = mock.Mock(side_effect=lambda: progress.set())
+    engine._collect_gc_while_idle = mock.Mock()
+    engine.shutdown = mock.AsyncMock()
+    return engine
+
+
+async def test_expert_parallel_ranks_launch_every_step_together(
+    coordinator, process_group, make_client
+):
+    """Three ranks of one tp_ep group run the real coordinator loop: an idle engine of two MP
+    ranks and a busy engine of one. The idle ranks dummy-forward exactly the steps the busy
+    rank signals, the MP follower from its coordinator's batch. A PAUSING rank starts no step
+    and still joins its peers'; the ranks pause at one step count, forget the signaled step
+    when the step count restarts, and a STOP that arrives while PAUSING waits for the pause."""
+    router, address = coordinator
+    progress = asyncio.Event()
+
+    def rank(engine, mp_rank, mp_size, ep_rank):
+        client = make_client(
+            is_mp_coordinator=mp_rank == 0,
+            dp_addr=address if mp_rank == 0 else None,
+            identity=f"mp-coord-{engine}",
+            dp_group=process_group("dp", 0, 1),
+            mp_group=process_group(f"mp-{engine}", mp_rank, mp_size),
+            tp_ep_group=process_group("ep", ep_rank, 3),
+            bind_host="127.0.0.1",
+        )
+        return _loop_rank(client, 3, progress)
+
+    idle, follower, busy = ranks = [
+        rank("idle", 0, 2, 0),
+        rank("idle", 1, 2, 1),
+        rank("busy", 0, 1, 2),
+    ]
+    for engine in ranks:
+        await engine.coordinator_client.wait_for_followers(timeout=10.0)
+    assert {router.recv_multipart()[0] for _ in range(2)} == {b"mp-coord-idle", b"mp-coord-busy"}
+    run = DynamicInferenceEngine.run_engine_with_coordinator.__wrapped__
+    loops = [
+        asyncio.ensure_future(run(engine, loop=asyncio.get_running_loop())) for engine in ranks
+    ]
+
+    def send(engine, *headers):
+        for header in headers:
+            router.send_multipart([f"mp-coord-{engine}".encode(), *_message([header.value])])
+
+    async def until(done):
+        while not done():
+            progress.clear()
+            await asyncio.wait_for(progress.wait(), timeout=30.0)
+
+    async def busy_steps(count, launched):
+        """Queue `count` steps of work on the busy rank; every rank ends at `launched`."""
+        busy.waiting_request_ids.extend(range(count))
+        async with busy._cond:
+            busy._cond.notify_all()
+        await until(lambda: all(len(engine.launches) == launched for engine in ranks))
+
+    async def reach(state):
+        await asyncio.wait_for(asyncio.gather(*(engine.wait_until(state) for engine in ranks)), 30)
+
+    await busy_steps(3, launched=3)
+
+    # The idle engine pauses first: its ranks start nothing and still join the busy rank.
+    send("idle", Headers.PAUSE)
+    await until(lambda: idle.state == follower.state == EngineState.PAUSING)
+    await busy_steps(2, launched=5)
+    send("busy", Headers.PAUSE)
+    await reach(EngineState.PAUSED)
+    assert [engine.context.step_count for engine in ranks] == [5, 5, 5]
+
+    # The step count restarts, as a CUDA-graph capture at resume makes it.
+    for engine in ranks:
+        engine.context.step_count = 0
+        engine._ep_reset_step_state()
+    send("idle", Headers.UNPAUSE)
+    send("busy", Headers.UNPAUSE)
+    await reach(EngineState.RUNNING)
+    await busy_steps(2, launched=7)
+
+    # The busy rank cannot pause before the idle ranks post: its STOP waits.
+    send("busy", Headers.PAUSE, Headers.STOP)
+    await until(lambda: busy.state == EngineState.PAUSING and len(busy._pending_signals) == 1)
+    send("idle", Headers.PAUSE, Headers.STOP)
+    await asyncio.wait_for(asyncio.gather(*loops), timeout=30.0)
+
+    assert idle.launches == follower.launches == ["dummy"] * 7 and busy.launches == ["step"] * 7
+    assert [engine.context.step_count for engine in ranks] == [2, 2, 2]
+    assert [engine.state for engine in ranks] == [EngineState.STOPPING] * 3
+    assert [engine._ep_pause_ordinal for engine in ranks] == [2, 2, 2]
+    # Only the rank with work signaled its steps.
+    assert [engine.coordinator_client.ep_channel.peer_step for engine in ranks] == [1, 1, -1]
 
 
 @pytest.mark.parametrize(

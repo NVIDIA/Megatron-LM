@@ -226,7 +226,6 @@ class DynamicInferenceEngine(
         self.logging_step_interval = inference_config.logging_step_interval
         self.unified_memory_level = inference_config.unified_memory_level
         start_suspended = inference_config.start_suspended
-        self.ep_consensus_interval = inference_config.ep_consensus_interval
         self.gc_mode = inference_config.gc_mode
         self.vision_embedding_cache_max_bytes = int(
             getattr(inference_config, "vision_embedding_cache_max_bytes", 0)
@@ -466,6 +465,7 @@ class DynamicInferenceEngine(
         self._reset_pending_kv_imports()
         self.clear_vision_embedding_cache()
         self.context.reset()
+        self._ep_reset_step_state()
         self.controller._async_sched_forward.clear()
 
         # Request state.
@@ -721,6 +721,9 @@ class DynamicInferenceEngine(
 
         if mtp_warmup_enabled and mtp_seen_batch_sizes:
             logger.info("> MTP CUDA graph warmup: %d batch size(s)", len(mtp_seen_batch_sizes))
+
+        # Each capture reset the context, and with it the step count the EP signal is keyed by.
+        self._ep_reset_step_state()
 
         # Memory usage.
         time_end = time.time()

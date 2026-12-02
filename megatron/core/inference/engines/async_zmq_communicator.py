@@ -153,7 +153,6 @@ class AsyncZMQCommunicator:
             result = struct.unpack(fmt, reply)
             return result[0] if n == 1 else result
 
-    # NOTE: This will be significantly simplified by the intersection of #4341 and #2276.
     def sync_all_reduce_max(self, *local_vals: int) -> int | tuple[int, ...]:
         """Synchronous (non-asyncio) variant of all_reduce_max.
 
