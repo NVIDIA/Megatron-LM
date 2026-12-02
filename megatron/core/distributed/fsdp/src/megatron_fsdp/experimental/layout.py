@@ -171,7 +171,10 @@ class GlobalLayout:
         """Whether every rank's segment has the same numel."""
         return len({self.rank_size(rank) for rank in range(self.dp_size)}) == 1
 
-    def get_rank_range(self, mesh: DeviceMesh, placements: Iterable[Placement], rank: int) -> Range:
+    @functools.cache
+    def get_rank_range(
+        self, mesh: DeviceMesh, placements: tuple[Placement, ...], rank: int
+    ) -> Range:
         """Return the global buffer element range for a global process rank.
 
         Args:
@@ -179,12 +182,6 @@ class GlobalLayout:
             placements: Per-mesh-axis placements.
             rank: Global process rank belonging to ``mesh``.
         """
-        return self._get_rank_range(mesh, tuple(placements), rank)
-
-    @functools.cache
-    def _get_rank_range(
-        self, mesh: DeviceMesh, placements: tuple[Placement, ...], rank: int
-    ) -> Range:
         coordinates = (mesh.mesh == rank).nonzero(as_tuple=False)
         if coordinates.size(0) == 0:
             raise ValueError(f"Global rank {rank} is not in the device mesh.")
@@ -210,7 +207,7 @@ class GlobalLayout:
         start = self.rank_to_offset[first]
         return Range(start, self.rank_to_offset[last] + self.rank_size(last) - start)
 
-    def get_local_range(self, mesh: DeviceMesh, placements: Iterable[Placement]) -> Range:
+    def get_local_range(self, mesh: DeviceMesh, placements: tuple[Placement, ...]) -> Range:
         """Return this rank's element range in the global buffer for ``placements``."""
         return self.get_rank_range(mesh, placements, mesh.get_rank())
 
