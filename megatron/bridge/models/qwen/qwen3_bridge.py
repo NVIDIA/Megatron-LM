@@ -15,6 +15,7 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c67c6336235e790d7cd3c5b48b58f8b57baf32/src/megatron/bridge/models/qwen/qwen3_bridge.py
 # Source license: Apache-2.0.
 
+import math
 from typing import Any
 
 import torch
@@ -24,7 +25,22 @@ from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRe
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping, QKVMapping
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
+    _yarn_get_concentration_factor,
+    _yarn_get_mscale,
+)
 from megatron.core.models.gpt.gpt_model import GPTModel
+
+
+def _hf_yarn_attention_factor(rope_scaling: dict[str, Any]) -> float:
+    """Return the YaRN attention factor Transformers applies, as in its ``_compute_yarn_parameters``."""
+    factor = rope_scaling["factor"]
+    if rope_scaling.get("attention_factor") is not None:
+        return float(rope_scaling["attention_factor"])
+    mscale, mscale_all_dim = rope_scaling.get("mscale"), rope_scaling.get("mscale_all_dim")
+    if mscale and mscale_all_dim:
+        return _yarn_get_mscale(factor, mscale) / _yarn_get_mscale(factor, mscale_all_dim)
+    return _yarn_get_mscale(factor)
 
 
 @MegatronModelBridge.register_bridge(source=Qwen3ForCausalLM, target=GPTModel, model_type="qwen3")
@@ -44,8 +60,39 @@ class Qwen3Bridge(MegatronModelBridge):
 
     MODEL_CONFIG_CLASS = BridgeGPTModelConfig
 
+    # RoPE types this bridge converts. Megatron Core implements no others for Qwen3, such as
+    # dynamic NTK scaling.
+    _SUPPORTED_ROPE_TYPES = (None, "default", "linear", "yarn")
+
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
-        """Convert a Hugging Face Qwen3 config to builder config kwargs."""
+        """Convert a Hugging Face Qwen3 config to builder config kwargs.
+
+        Raises:
+            ValueError: If the checkpoint uses a RoPE type, or a YaRN attention factor, that
+                Megatron Core cannot apply.
+        """
+        rope_scaling = getattr(hf_config, "rope_scaling", None) or {}
+        rope_type = rope_scaling.get("type") or rope_scaling.get("rope_type")
+        if rope_type not in self._SUPPORTED_ROPE_TYPES:
+            raise ValueError(
+                f"Unsupported RoPE type {rope_type!r}. Megatron Core applies default, linear and yarn "
+                "RoPE to Qwen3 models, so converting this checkpoint would change its rotary frequencies."
+            )
+        if rope_type == "yarn":
+            # Megatron Core computes YaRN's attention factor from mscale and mscale_all_dim only.
+            expected = _hf_yarn_attention_factor(rope_scaling)
+            applied = _yarn_get_concentration_factor(
+                rope_scaling["factor"],
+                rope_scaling.get("mscale"),
+                rope_scaling.get("mscale_all_dim"),
+            )
+            if not math.isclose(expected, applied, rel_tol=1e-9, abs_tol=0.0):
+                raise ValueError(
+                    f"Unsupported YaRN attention factor {expected!r}. Megatron Core would apply {applied!r}, "
+                    "computed from the factor, mscale and mscale_all_dim, so converting this checkpoint "
+                    "would change its attention scaling."
+                )
+
         config_kwargs = super().hf_config_to_model_config_kwargs(hf_config)
         config_kwargs.update(
             normalization="RMSNorm",
@@ -61,14 +108,31 @@ class Qwen3Bridge(MegatronModelBridge):
         )
         # The shared mapping already selects "yarn" and its Hugging Face defaults for YaRN-scaled checkpoints.
         config_kwargs.setdefault("position_embedding_type", "rope")
+        if rope_type == "linear":
+            # Linear RoPE divides the positions by the factor, which Megatron Core applies as
+            # sequence-length interpolation.
+            config_kwargs["seq_len_interpolation_factor"] = rope_scaling["factor"]
         return config_kwargs
+
+    @classmethod
+    def megatron_to_hf_config(cls, model_config: BridgeGPTModelConfig) -> dict[str, Any]:
+        """Convert a Megatron Qwen3 config to a Hugging Face config dict, including linear RoPE scaling."""
+        hf_config = super().megatron_to_hf_config(model_config)
+        if model_config.seq_len_interpolation_factor is not None:
+            hf_config["rope_scaling"] = {
+                "rope_type": "linear",
+                "factor": model_config.seq_len_interpolation_factor,
+            }
+        return hf_config
 
     def mapping_registry(self) -> MegatronMappingRegistry:
         """Return the MegatronMappingRegistry for Qwen3 parameter conversion.
 
         Covers all Megatron-Core parameter names for both the standard decoder
-        layers and the MTP (Multi-Token Prediction) transformer layers that are
-        present when ``mtp_num_layers >= 1``.
+        layers and the MTP (Multi-Token Prediction) layer, with TE or local layer
+        specs. Qwen3's Hugging Face MTP names hold one layer, so conversion accepts
+        one MTP layer, or several that share its weights; the parameters of a
+        second independent MTP layer have no mapping, and conversion rejects them.
 
         Simple 1:1 renames are expressed as :class:`AutoMapping` entries.
         The fused QKV matrix is handled by :class:`QKVMapping` and the gated
@@ -101,6 +165,10 @@ class Qwen3Bridge(MegatronModelBridge):
             # MTP transformer layer MLP
             "mtp.layers.0.mtp_model_layer.mlp.linear_fc1.layer_norm_weight": "mtp.layers.0.post_attention_layernorm.weight",
             "mtp.layers.0.mtp_model_layer.mlp.linear_fc2.weight": "mtp.layers.0.mlp.down_proj.weight",
+            # MTP layer norms of a local (non-TE) layer spec. The registry derives these aliases
+            # only for wildcard layer names, so the concrete MTP names list them here.
+            "mtp.layers.0.mtp_model_layer.input_layernorm.weight": "mtp.layers.0.input_layernorm.weight",
+            "mtp.layers.0.mtp_model_layer.pre_mlp_layernorm.weight": "mtp.layers.0.post_attention_layernorm.weight",
         }
 
         mapping_list = []

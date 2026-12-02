@@ -15,6 +15,7 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c67c6336235e790d7cd3c5b48b58f8b57baf32/tests/unit_tests/models/qwen/test_qwen3_bridge.py
 # Source license: Apache-2.0.
 
+import math
 import tempfile
 from dataclasses import fields
 from pathlib import Path
@@ -579,6 +580,170 @@ class TestQwen3BridgeMTPMapping:
             "These parameters are silently dropped during AutoBridge.export_ckpt() "
             "when mtp_num_layers >= 1 (see issue #3348)."
         )
+
+
+def _small_qwen3_config(**kwargs) -> Qwen3Config:
+    values = dict(
+        architectures=["Qwen3ForCausalLM"],
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        max_position_embeddings=4096,
+        vocab_size=128,
+    )
+    values.update(kwargs)
+    return Qwen3Config(**values)
+
+
+class TestQwen3RopeScaling:
+    """RoPE settings either convert to the same rotary embedding as Transformers or raise."""
+
+    def test_linear_scaling_matches_hf_rotary_angles(self):
+        from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
+
+        from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+
+        config = _small_qwen3_config(rope_scaling={"rope_type": "linear", "factor": 4.0})
+        model_config = Qwen3Bridge().hf_config_to_model_config(config)
+        assert model_config.position_embedding_type == "rope"
+        assert model_config.seq_len_interpolation_factor == 4.0
+
+        positions = 64
+        hf_cos, hf_sin = Qwen3RotaryEmbedding(config)(
+            torch.zeros(1, positions, config.head_dim), torch.arange(positions).unsqueeze(0)
+        )
+        # The rotary embedding Megatron Core's GPT model builds from this config.
+        rotary = RotaryEmbedding(
+            kv_channels=model_config.kv_channels,
+            rotary_percent=model_config.rotary_percent,
+            seq_len_interpolation_factor=model_config.seq_len_interpolation_factor,
+            rotary_base=model_config.rotary_base,
+            use_cpu_initialization=True,
+        )
+        # get_emb repeats these frequencies over both halves of the head (non-interleaved RoPE).
+        freqs = rotary.get_freqs_non_repeated(positions)
+        angles = torch.cat((freqs, freqs), dim=-1)
+        torch.testing.assert_close(angles.cos(), hf_cos[0], rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(angles.sin(), hf_sin[0], rtol=1e-6, atol=1e-6)
+
+    def test_linear_scaling_exports_as_linear(self):
+        config = _small_qwen3_config(rope_scaling={"rope_type": "linear", "factor": 4.0})
+        model_config = Qwen3Bridge().hf_config_to_model_config(config)
+
+        exported = Qwen3Bridge.megatron_to_hf_config(model_config)
+
+        assert exported["rope_scaling"] == {"rope_type": "linear", "factor": 4.0}
+
+    @pytest.mark.parametrize(
+        "rope_scaling",
+        [
+            {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 1024},
+            {
+                "rope_type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": 1024,
+                "attention_factor": 0.1 * math.log(4.0) + 1.0,
+            },
+            {
+                "rope_type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": 1024,
+                "mscale": 0.707,
+                "mscale_all_dim": 0.707,
+            },
+        ],
+        ids=["default_attention_factor", "explicit_default_attention_factor", "mscale_pair"],
+    )
+    def test_yarn_attention_factors_megatron_core_applies_convert(self, rope_scaling):
+        model_config = Qwen3Bridge().hf_config_to_model_config(
+            _small_qwen3_config(rope_scaling=rope_scaling)
+        )
+
+        assert model_config.position_embedding_type == "yarn"
+
+    @pytest.mark.parametrize(
+        "rope_scaling",
+        [
+            {
+                "rope_type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": 1024,
+                "attention_factor": 1.5,
+            },
+            {
+                "rope_type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": 1024,
+                "mscale": 2.0,
+                "mscale_all_dim": 0.0,
+            },
+        ],
+        ids=["explicit_attention_factor", "mscale_without_mscale_all_dim"],
+    )
+    def test_yarn_attention_factors_megatron_core_cannot_apply_raise(self, rope_scaling):
+        with pytest.raises(ValueError, match="YaRN attention factor"):
+            Qwen3Bridge().hf_config_to_model_config(_small_qwen3_config(rope_scaling=rope_scaling))
+
+    def test_rope_types_megatron_core_cannot_apply_raise(self):
+        config = _small_qwen3_config(rope_scaling={"rope_type": "dynamic", "factor": 2.0})
+
+        with pytest.raises(ValueError, match="Unsupported RoPE type 'dynamic'"):
+            Qwen3Bridge().hf_config_to_model_config(config)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
+class TestQwen3MTPParameterNames:
+    """The parameter names of a built model's MTP layer resolve to mappings, or conversion rejects them."""
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    def _mtp_parameter_names(self, *, transformer_impl, mtp_num_layers, mtp_use_repeated_layer):
+        bridge = AutoBridge.from_hf_config(_small_qwen3_config(dtype="bfloat16"))
+        model_config = bridge.get_model_config()
+        model_config.transformer_impl = transformer_impl
+        model_config.mtp_num_layers = mtp_num_layers
+        model_config.mtp_use_repeated_layer = mtp_use_repeated_layer
+        (model,) = bridge.get_model(model_config, load_weights=False, wrap_with_ddp=False)
+        names = [name.removeprefix("module.") for name, _ in model.named_parameters()]
+        return [name for name in names if name.startswith("mtp.")]
+
+    @pytest.mark.parametrize("transformer_impl", ["transformer_engine", "local"])
+    @pytest.mark.parametrize(
+        "mtp_num_layers,mtp_use_repeated_layer", [(1, False), (2, True)], ids=["one", "shared"]
+    )
+    def test_one_mtp_layer_or_a_shared_one_converts(
+        self, transformer_impl, mtp_num_layers, mtp_use_repeated_layer
+    ):
+        names = self._mtp_parameter_names(
+            transformer_impl=transformer_impl,
+            mtp_num_layers=mtp_num_layers,
+            mtp_use_repeated_layer=mtp_use_repeated_layer,
+        )
+        registry = Qwen3Bridge().mapping_registry()
+
+        assert names
+        assert {name: registry.megatron_to_hf_lookup(name) is not None for name in names} == {
+            name: True for name in names
+        }
+
+    def test_a_second_independent_mtp_layer_is_rejected(self):
+        names = self._mtp_parameter_names(
+            transformer_impl="transformer_engine", mtp_num_layers=2, mtp_use_repeated_layer=False
+        )
+        bridge = Qwen3Bridge()
+
+        assert any(name.startswith("mtp.layers.1.") for name in names)
+        with pytest.raises(ValueError, match="No mapping found") as error:
+            bridge._validate_conversion_mappings(bridge.mapping_registry(), names)
+        assert "mtp.layers.1." in str(error.value)
+        assert "mtp.layers.0." not in str(error.value)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
