@@ -24,14 +24,14 @@ from typing import Any
 import torch
 from torch import nn
 
-from megatron.bridge.models.kimi.kimi_k3_layers import KimiK3Attention, _mark_tp_replicated
-from megatron.bridge.models.kimi.kimi_k3_ops import KimiRMSNorm, attn_res_aggregate
-from megatron.bridge.models.kimi.kimi_k3_pipeline import (
+from megatron.bridge.models.kimi.modeling_kimi_k3.layers import KimiK3Attention, _mark_tp_replicated
+from megatron.bridge.models.kimi.modeling_kimi_k3.ops import KimiRMSNorm, attn_res_aggregate
+from megatron.bridge.models.kimi.modeling_kimi_k3.pipeline import (
     bank_num_rows,
     pack_stage_boundary,
     unpack_stage_boundary,
 )
-from megatron.bridge.models.kimi.kimi_k3_spec import _with_situ_activation
+from megatron.bridge.models.kimi.modeling_kimi_k3.spec import _with_situ_activation
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_layer_specs
 from megatron.core.models.hybrid.hybrid_block import HybridStack

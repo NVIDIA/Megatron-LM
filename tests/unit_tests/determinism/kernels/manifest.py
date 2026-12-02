@@ -740,7 +740,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="kimi_k3_kda",
-        sources=("megatron/bridge/models/kimi/kimi_k3_ops.py",),
+        sources=("megatron/bridge/models/kimi/modeling_kimi_k3/ops.py",),
         tests=(K + "test_kimi_k3_kda.py",),
         kind="dispatch",
         notes="Dispatches FLA chunk_kda with in-kernel q/k L2 normalization and gate, the safe gate "

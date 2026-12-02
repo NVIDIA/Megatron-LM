@@ -1,8 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Bit-exact replay of the Kimi K3 bridge's KDA dispatch (``megatron/bridge/models/kimi/kimi_k3_ops.py``).
+"""Bit-exact replay of the Kimi K3 bridge's KDA dispatch (``kimi/modeling_kimi_k3/ops.py``).
 
-``kimi_k3_ops.kda`` runs FLA's ``chunk_kda`` with q/k L2 normalization and the gate computed
+``ops.kda`` runs FLA's ``chunk_kda`` with q/k L2 normalization and the gate computed
 in the kernel, the safe gate with K3's lower bound and the transposed state layout. Packed
 sequences pass ``cu_seqlens``. On Hopper it first drops one config from the autotuner of
 ``chunk_kda_bwd_kernel_wy_dqkg_fused``. The forward output and the gradients of every input
@@ -17,7 +17,7 @@ from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exac
 
 pytest.importorskip("fla", reason="Kimi K3 KDA needs flash-linear-attention")
 
-from megatron.bridge.models.kimi.kimi_k3_ops import kda  # noqa: E402
+from megatron.bridge.models.kimi.modeling_kimi_k3.ops import kda  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 

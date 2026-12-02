@@ -20,8 +20,8 @@
 import copy
 from functools import partial
 
-from megatron.bridge.models.kimi.kimi_k3_layers import KimiK3MoELayer
-from megatron.bridge.models.kimi.kimi_k3_ops import SiTUAndMul
+from megatron.bridge.models.kimi.modeling_kimi_k3.layers import KimiK3MoELayer
+from megatron.bridge.models.kimi.modeling_kimi_k3.ops import SiTUAndMul
 from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.moe.experts import GroupedMLPSubmodules
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules

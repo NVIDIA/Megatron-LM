@@ -28,7 +28,7 @@ from einops import rearrange
 from fla.modules import FusedRMSNormGated, ShortConvolution
 from torch import nn
 
-from megatron.bridge.models.kimi.kimi_k3_ops import KimiRMSNorm, kda
+from megatron.bridge.models.kimi.modeling_kimi_k3.ops import KimiRMSNorm, kda
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelLinear,

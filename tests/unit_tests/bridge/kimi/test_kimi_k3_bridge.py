@@ -39,7 +39,7 @@ from megatron.bridge.models.kimi.kimi_k3_config import (
     KimiK3TransformerConfig,
     kimi_k3_stack_spec,
 )
-from megatron.bridge.models.kimi.kimi_k3_pipeline import (
+from megatron.bridge.models.kimi.modeling_kimi_k3.pipeline import (
     bank_num_rows,
     pack_stage_boundary,
     unpack_stage_boundary,
@@ -51,7 +51,10 @@ from megatron.core.transformer.transformer_layer import TransformerLayer, Transf
 
 pytest.importorskip("fla", reason="Kimi K3 KDA layers require flash-linear-attention.")
 
-from megatron.bridge.models.kimi.kimi_k3_layers import KimiK3Attention, KimiK3MoELayer  # noqa: E402
+from megatron.bridge.models.kimi.modeling_kimi_k3.layers import (  # noqa: E402
+    KimiK3Attention,
+    KimiK3MoELayer,
+)
 
 
 @pytest.fixture
