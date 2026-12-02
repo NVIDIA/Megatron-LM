@@ -111,6 +111,67 @@ def test_output_rope_shared_expanded_gradient():
     assert grad.is_contiguous()
 
 
+@_requires_cuda
+@pytest.mark.parametrize("layout", ["sbhd", "thd", "thd_cp"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("use_rope", [False, True])
+def test_output_rope_zero_rows_match_masked_gradient(layout, dtype, use_rope):
+    """Zeroing rows during the gradient rebuild equals masking the gradient first."""
+    seeded()
+    cu = None if layout == "sbhd" else torch.tensor([0, 6, 6, 16], device="cuda", dtype=torch.int32)
+    positions = (
+        torch.tensor([2, 3, 4, 5, 0, 1, 2, 3], device="cuda") if layout == "thd_cp" else None
+    )
+    rows = 8 if layout == "thd_cp" else 16
+    angles = torch.randn(16, 32, device="cuda").repeat(1, 2)
+    params = (
+        OutputRopeParams(
+            angles.cos(),
+            angles.sin(),
+            448,
+            64,
+            cu,
+            position_ids=positions,
+            sbhd_batch_size=2 if cu is None else None,
+        )
+        if use_rope
+        else None
+    )
+    out = torch.randn(rows, 3, 512, device="cuda", dtype=dtype)
+    if use_rope:
+        params.apply_(out)
+    grad = torch.randn_like(out)
+    zero_rows = torch.zeros(rows, dtype=torch.bool, device="cuda")
+    zero_rows[[1, rows - 3, rows - 1]] = True
+    # Masked rows may hold non-finite values; they must still come back as zeros.
+    grad[1, 0, 0] = float("nan")
+    grad[rows - 1, 2, 500] = float("inf")
+    saved_out, saved_grad = out.clone(), grad.clone()
+
+    restored, restored_grad = undo_output_rope_for_backward(params, out, grad, zero_rows)
+    expected, expected_grad = undo_output_rope_for_backward(
+        params, out, grad.masked_fill(zero_rows[:, None, None], 0)
+    )
+    torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+    torch.testing.assert_close(restored_grad, expected_grad, rtol=0, atol=0)
+    assert torch.count_nonzero(restored_grad[zero_rows]) == 0
+    torch.testing.assert_close(out, saved_out, rtol=0, atol=0)
+    torch.testing.assert_close(grad, saved_grad, rtol=0, atol=0, equal_nan=True)
+
+
+@_requires_cuda
+def test_output_rope_zero_rows_validation():
+    """Row zeroing needs a separate destination and one boolean entry per flat row."""
+    angles = torch.randn(8, 32, device="cuda").repeat(1, 2)
+    params = OutputRopeParams(angles.cos(), angles.sin(), 448, 64, sbhd_batch_size=1)
+    x = torch.randn(8, 3, 512, device="cuda")
+    with pytest.raises(ValueError, match="separate output buffer"):
+        params.undo(x, zero_rows=torch.zeros(8, dtype=torch.bool, device="cuda"))
+    for bad in (torch.zeros(8, device="cuda"), torch.zeros(7, dtype=torch.bool, device="cuda")):
+        with pytest.raises(ValueError, match="zero_rows must be"):
+            params.undo(x, out=torch.empty_like(x), zero_rows=bad)
+
+
 @pytest.mark.parametrize("missing_triton", [False, True])
 def test_csa_output_rope_optional_import(missing_triton):
     # Other existing package imports (e.g. paged-stash) require Triton. Initialize

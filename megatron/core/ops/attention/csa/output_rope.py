@@ -30,6 +30,7 @@ def _mla_rope_reconstruct_output_kernel(
     OUT,
     COS,
     SIN,
+    ZERO_ROWS,
     nope_dim,
     emb_dim: tl.constexpr,
     head_num: tl.constexpr,
@@ -48,7 +49,10 @@ def _mla_rope_reconstruct_output_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_NOPE: tl.constexpr,
 ):
-    """Undo the output rotation and copy its non-rotary prefix into OUT."""
+    """Undo the output rotation and copy its non-rotary prefix into OUT.
+
+    Rows flagged in the optional uint8 ZERO_ROWS are written as zeros instead.
+    """
     pid_m = tl.program_id(axis=0)
     pid_head = tl.program_id(axis=1)
 
@@ -96,6 +100,10 @@ def _mla_rope_reconstruct_output_kernel(
 
     x_1 = x_left * cos_left + x_right * sin_right
     x_2 = -x_left * sin_left + x_right * cos_right
+    if ZERO_ROWS is not None:
+        keep_row = tl.load(ZERO_ROWS + pid_m) == 0
+        x_1 = tl.where(keep_row, x_1, 0.0)
+        x_2 = tl.where(keep_row, x_2, 0.0)
 
     if not REMOVE_INTERLEAVING:
         # The split input and interleaved output layouts alias. Finish all loads
@@ -108,7 +116,10 @@ def _mla_rope_reconstruct_output_kernel(
     nope_idx = tl.arange(0, BLOCK_NOPE)[None, :]
     nope_off = tl.arange(0, BLOCK_H)[:, None] * stride_x_nheads + nope_idx
     nope_mask = mask & (nope_idx < nope_dim)
-    tl.store(OUT + nope_off, tl.load(DO + nope_off, mask=nope_mask), mask=nope_mask)
+    nope = tl.load(DO + nope_off, mask=nope_mask)
+    if ZERO_ROWS is not None:
+        nope = tl.where(keep_row, nope, 0.0)
+    tl.store(OUT + nope_off, nope, mask=nope_mask)
 
 
 _autotuned_mla_rope_reconstruct_output_kernel = triton.autotune(
@@ -188,11 +199,18 @@ def mla_rope_unapply_raw(
     inverse=False,
     remove_interleaving=False,
     position_ids=None,
+    zero_rows=None,
 ):
-    """Undo output RoPE, fusing non-rotary copy when rebuilding saved output."""
+    """Undo output RoPE, fusing non-rotary copy when rebuilding saved output.
+
+    With ``out``, rows flagged in the boolean ``zero_rows`` (one entry per flattened
+    ``(rows, heads, head_dim)`` row) are written as zeros.
+    """
     if not HAVE_TRITON:
         raise RuntimeError("CSA output RoPE fusion requires Triton.")
     if out is None:
+        if zero_rows is not None:
+            raise ValueError("Zeroing rows requires a separate output buffer.")
         return _raw_output_rope(
             t,
             cos,
@@ -216,12 +234,20 @@ def mla_rope_unapply_raw(
     else:
         x, y = t, out
         batch_size, seq_num = None, cu_seqlens_q.numel() - 1
+    if zero_rows is not None:
+        if zero_rows.dtype != torch.bool or zero_rows.shape != (x.shape[0],):
+            raise ValueError(
+                f"zero_rows must be a boolean tensor of shape ({x.shape[0]},), "
+                f"got {zero_rows.dtype} {tuple(zero_rows.shape)}."
+            )
+        zero_rows = zero_rows.contiguous().view(torch.uint8)
     grid = lambda meta: (x.shape[0], triton.cdiv(x.shape[1], meta["BLOCK_H"]))
     _autotuned_mla_rope_reconstruct_output_kernel[grid](
         x,
         y,
         cos,
         sin,
+        zero_rows,
         nope_dim,
         emb_dim,
         x.shape[1],
@@ -309,12 +335,15 @@ class OutputRopeParams:
         )
         return out_flat
 
-    def undo(self, t: Tensor, out: Optional[Tensor] = None) -> Tensor:
+    def undo(
+        self, t: Tensor, out: Optional[Tensor] = None, zero_rows: Optional[Tensor] = None
+    ) -> Tensor:
         """Recover the pre-RoPE values of ``t``, in place or into ``out``.
 
         Pass ``out`` whenever ``t`` is aliased by a tensor that another autograd
         node still expects to hold the rotated values, which is the case for the
-        saved attention output.
+        saved attention output. With ``out``, rows of the flat ``(rows, heads,
+        head_dim)`` layout flagged in the boolean ``zero_rows`` are written as zeros.
         """
         mla_rope_unapply_raw(
             self._kernel_view(t),
@@ -323,24 +352,34 @@ class OutputRopeParams:
             self.nope_dim,
             self.pos_dim,
             out=None if out is None else self._kernel_view(out),
+            zero_rows=zero_rows,
             **self._kernel_kwargs(),
         )
         return t if out is None else out
 
 
 def undo_output_rope_for_backward(
-    out_rope: Optional[OutputRopeParams], out_flat: Tensor, dO_flat: Tensor
+    out_rope: Optional[OutputRopeParams],
+    out_flat: Tensor,
+    dO_flat: Tensor,
+    grad_zero_rows: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor]:
     """Reconstruct cuDNN inputs without mutating saved output or upstream gradient.
 
     Either input may be shared with another autograd consumer. ``contiguous()``
     alone does not establish exclusive ownership, so use separate destinations.
+
+    Rows of ``dO_flat`` flagged in the boolean ``grad_zero_rows`` get a zero
+    gradient. With output RoPE, the gradient rebuild writes those zeros itself,
+    so the full gradient is neither copied nor rewritten for the mask.
     """
     if out_rope is None:
+        if grad_zero_rows is not None:
+            dO_flat = dO_flat.masked_fill(grad_zero_rows[:, None, None], 0)
         return out_flat, dO_flat
     o_unrot = torch.empty_like(out_flat)
     out_rope.undo(out_flat, out=o_unrot)
     dO_flat = dO_flat.contiguous()
     do_unrot = torch.empty_like(dO_flat)
-    out_rope.undo(dO_flat, out=do_unrot)
+    out_rope.undo(dO_flat, out=do_unrot, zero_rows=grad_zero_rows)
     return o_unrot, do_unrot
