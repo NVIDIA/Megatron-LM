@@ -300,6 +300,13 @@ class DistributedDataParallelConfig:
     nccl_ub (symmetric memory).
     """
 
+    megatron_fsdp_offload_optimizer_state: bool = False
+    """Megatron-FSDP v2 only. Keep the main weights and the optimizer state in pinned host
+    memory between optimizer steps. They are copied to the GPU before each step and back to the
+    host after it, once the compute weights have been refreshed from the main weights, so forward
+    and backward run without them. Costs one host round trip of that state per step.
+    """
+
     megatron_fsdp_max_pool_double_buffer: bool = False
     """
     Builds a double buffer maxpool that can be recycled across asymmetric / hybrid
@@ -425,6 +432,10 @@ class DistributedDataParallelConfig:
                 )
         if self.megatron_fsdp_version not in (1, 2):
             raise ValueError("megatron_fsdp_version must be either 1 or 2")
+        if self.megatron_fsdp_offload_optimizer_state and (
+            not self.use_megatron_fsdp or self.megatron_fsdp_version != 2
+        ):
+            raise ValueError("megatron_fsdp_offload_optimizer_state requires Megatron-FSDP v2.")
         if self.overlap_outer_communication:
             if not self.use_megatron_fsdp:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP.")
