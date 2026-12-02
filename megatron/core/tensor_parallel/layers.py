@@ -1,4 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Private-gradient cast integration adapted from megatron/core/tensor_parallel/layers.py:
+# https://github.com/NVIDIA-NeMo/nv-mistralai-megatron/commit/e32d639c20
+# License for the adapted integration: BSD-3-Clause.
 
 # Parts of the code here are adapted from PyTorch
 # repo: https://github.com/pytorch/pytorch
@@ -579,7 +582,12 @@ class LinearWithFrozenWeight(torch.autograd.Function):
     def backward(ctx, grad_output):
         """Backward with frozen weight."""
         (weight,) = ctx.saved_tensors
-        grad_output = grad_output.to(ctx.input_dtype)
+        if os.environ.get("MEGATRON_OWNED_LOGIT_GRAD_CAST") == "1":
+            from megatron.core.ops.loss.owned_gradient_cast import cast_private_gradient
+
+            grad_output = cast_private_gradient(grad_output, ctx.input_dtype)
+        else:
+            grad_output = grad_output.to(ctx.input_dtype)
         if grad_output.dim() > 2:
             # Work around PyTorch matmul not folding some size-1 leading dims to mm.
             # Remove this once https://github.com/pytorch/pytorch/issues/186148 is fixed.
@@ -815,7 +823,12 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         use_bias = ctx.use_bias
         # TE owns only the forward GEMM here; Megatron retains the backward contract.
         # Cast dY to the input dtype to match the legacy FP32-logit-cast backward path.
-        grad_output = grad_output.to(ctx.input_dtype)
+        if os.environ.get("MEGATRON_OWNED_LOGIT_GRAD_CAST") == "1":
+            from megatron.core.ops.loss.owned_gradient_cast import cast_private_gradient
+
+            grad_output = cast_private_gradient(grad_output, ctx.input_dtype)
+        else:
+            grad_output = grad_output.to(ctx.input_dtype)
 
         # GTP: re-gather weight for dgrad
         if ctx.gtp_remat_size > 1:

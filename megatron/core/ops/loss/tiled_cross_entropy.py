@@ -1,4 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Private-gradient cast integration adapted from megatron/core/fusions/fused_cross_entropy_triton.py:
+# https://github.com/NVIDIA-NeMo/nv-mistralai-megatron/commit/e32d639c20
+# License for the adapted integration: BSD-3-Clause.
 # License for these changes: BSD-3-Clause.
 
 """Memory-efficient TP1 cross entropy with FP32 normalization and BF16/FP32 logits.
@@ -8,6 +11,8 @@ than a vocabulary-sized FP32 softmax. Backward reconstructs probabilities in
 FP32 and writes gradients directly in the input dtype. Vocabulary tiles keep
 the 262k-vocabulary case within practical register/shared-memory limits.
 """
+
+import os
 
 import torch
 import triton
@@ -165,7 +170,12 @@ class _TiledCrossEntropy(torch.autograd.Function):
         )
         if ctx.inplace_backward:
             torch.autograd.graph.increment_version(logits)
-        return grad.view(ctx.input_shape), None, None
+        result = grad.view(ctx.input_shape)
+        if ctx.inplace_backward and os.environ.get("MEGATRON_OWNED_LOGIT_GRAD_CAST") == "1":
+            from megatron.core.ops.loss.owned_gradient_cast import register_private_gradient
+
+            register_private_gradient(result)
+        return result, None, None
 
 
 def triton_cross_entropy(

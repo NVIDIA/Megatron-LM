@@ -109,6 +109,13 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="owned_gradient_cast",
+        sources=("megatron/core/ops/loss/owned_gradient_cast.py",),
+        tests=(K + "test_owned_gradient_cast.py",),
+        kind="torch-op",
+        notes="One-stream FP32-to-BF16 packing into disjoint regions of private storage.",
+    ),
+    KernelEntry(
         name="mtp_kl_loss",
         sources=("megatron/core/ops/mtp_kl_loss.py",),
         tests=(K + "test_mtp_kl_loss.py",),
@@ -118,7 +125,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="tiled_cross_entropy",
         sources=("megatron/core/ops/loss/tiled_cross_entropy.py",),
-        tests=(K + "test_tiled_cross_entropy.py",),
+        tests=(K + "test_tiled_cross_entropy.py", K + "test_owned_gradient_cast.py"),
         kind="triton",
         notes="Fixed-order vocabulary tile reductions; replay loss and input gradients.",
     ),
@@ -371,6 +378,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="tensor_parallel_layers",
         sources=("megatron/core/tensor_parallel/layers.py",),
         tests=(
+            K + "test_owned_gradient_cast.py",
             K + "test_tensor_parallel_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
         ),
