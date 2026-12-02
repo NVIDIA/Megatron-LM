@@ -478,7 +478,7 @@ def test_non_fused_forward_wraps_compute_in_paged_stash_scope(monkeypatch):
         fp4=False,
         moe_paged_stash=True,
         moe_expert_rank_capacity_factor=1.5,
-        paged_stash_offload_factor=0.5,
+        moe_paged_stash_offload_factor=0.5,
     )
     module._with_fused_impl = False
     module._use_grouped_tensor = True

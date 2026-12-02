@@ -1868,19 +1868,22 @@ class TransformerConfig(ModelParallelConfig):
     Same sign convention as moe_paged_stash_buffer_size_factor_cuda: positive = avg-based,
     negative = actual-max; scale = abs(factor)."""
 
-    paged_stash_offload_factor: float = 0.0
-    """When moe_paged_stash is True and > 0: offload this fraction of avg_num_tokens to pinned
-    memory; rest goes to GPU stash. 0.0 = all to stash.
-    Must be <= moe_expert_rank_capacity_factor."""
+    moe_paged_stash_offload_factor: float = 0.0
+    """Fraction of estimated tokens to offload to pinned memory when paged stash is enabled.
 
-    paged_stash_stash_first: bool = True
+    The remaining rows use the regular stash page pools. Zero disables prefix offload.
+    This factor must be <= moe_expert_rank_capacity_factor. The CUDA page-pool reservation
+    is sized independently by moe_paged_stash_buffer_size_factor_cuda.
+    """
+
+    moe_paged_stash_stash_first: bool = True
     """Submit the current stash before prefetching the next restore when both are ready."""
 
-    paged_stash_max_inflight_stashes: int = 0
+    moe_paged_stash_max_inflight_stashes: int = 0
     """Maximum number of stash batches left unjoined at a forward or backward group entry.
     Zero joins every outstanding stash at the next group boundary."""
 
-    paged_stash_restore_lookahead: int = 1
+    moe_paged_stash_restore_lookahead: int = 1
     """Number of upcoming scheduled pipeline groups to scan for eligible backward restores.
     Both forward and backward groups count. Zero restores at the matching backward entry."""
 
@@ -3672,16 +3675,21 @@ class TransformerConfig(ModelParallelConfig):
             )
 
         if (
-            type(self.paged_stash_max_inflight_stashes) is not int
-            or self.paged_stash_max_inflight_stashes < 0
+            type(self.moe_paged_stash_max_inflight_stashes) is not int
+            or self.moe_paged_stash_max_inflight_stashes < 0
         ):
-            raise ValueError("paged_stash_max_inflight_stashes must be a non-negative integer.")
+            raise ValueError("moe_paged_stash_max_inflight_stashes must be a non-negative integer.")
 
         if (
-            type(self.paged_stash_restore_lookahead) is not int
-            or self.paged_stash_restore_lookahead < 0
+            type(self.moe_paged_stash_restore_lookahead) is not int
+            or self.moe_paged_stash_restore_lookahead < 0
         ):
-            raise ValueError("paged_stash_restore_lookahead must be a non-negative integer.")
+            raise ValueError("moe_paged_stash_restore_lookahead must be a non-negative integer.")
+
+        if not math.isfinite(self.moe_paged_stash_offload_factor) or (
+            self.moe_paged_stash_offload_factor < 0
+        ):
+            raise ValueError("moe_paged_stash_offload_factor must be finite and non-negative.")
 
         if self.moe_paged_stash:
             if self.cpu_offloading:
@@ -3691,14 +3699,12 @@ class TransformerConfig(ModelParallelConfig):
                     "moe_paged_stash requires moe_expert_rank_capacity_factor to be set; "
                     "there is no need to use paged stashing without it."
                 )
-            if self.paged_stash_offload_factor < 0:
-                raise ValueError("paged_stash_offload_factor must be >= 0.")
-            if self.paged_stash_offload_factor > 0 and (
-                self.paged_stash_offload_factor > self.moe_expert_rank_capacity_factor
+            if self.moe_paged_stash_offload_factor > 0 and (
+                self.moe_paged_stash_offload_factor > self.moe_expert_rank_capacity_factor
             ):
                 raise ValueError(
-                    "When moe_paged_stash and paged_stash_offload_factor > 0, "
-                    "paged_stash_offload_factor must be <= moe_expert_rank_capacity_factor."
+                    "When moe_paged_stash and moe_paged_stash_offload_factor > 0, "
+                    "moe_paged_stash_offload_factor must be <= moe_expert_rank_capacity_factor."
                 )
             moe_offload_conflict = {"expert_fc1", "moe_act", "fused_group_mlp"} & set(
                 self.offload_modules

@@ -16,24 +16,30 @@ def _config(**kwargs):
 
 def test_paged_stash_scheduling_defaults():
     cfg = _config()
-    assert cfg.paged_stash_offload_factor == 0
-    assert cfg.paged_stash_stash_first is True
-    assert cfg.paged_stash_max_inflight_stashes == 0
-    assert cfg.paged_stash_restore_lookahead == 1
+    assert cfg.moe_paged_stash_offload_factor == 0
+    assert cfg.moe_paged_stash_stash_first is True
+    assert cfg.moe_paged_stash_max_inflight_stashes == 0
+    assert cfg.moe_paged_stash_restore_lookahead == 1
 
 
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("paged_stash_restore_lookahead", -1),
-        ("paged_stash_restore_lookahead", False),
-        ("paged_stash_max_inflight_stashes", -1),
-        ("paged_stash_max_inflight_stashes", 1.5),
+        ("moe_paged_stash_restore_lookahead", -1),
+        ("moe_paged_stash_restore_lookahead", False),
+        ("moe_paged_stash_max_inflight_stashes", -1),
+        ("moe_paged_stash_max_inflight_stashes", 1.5),
     ],
 )
 def test_paged_stash_schedule_requires_nonnegative_integer(field, value):
     with pytest.raises(ValueError, match=field):
         _config(**{field: value})
+
+
+@pytest.mark.parametrize("value", [-0.5, float("nan"), float("inf"), float("-inf")])
+def test_paged_stash_offload_factor_requires_finite_nonnegative_value(value):
+    with pytest.raises(ValueError, match="moe_paged_stash_offload_factor"):
+        _config(moe_paged_stash_offload_factor=value)
 
 
 @pytest.mark.launch_on_gb200
@@ -53,7 +59,7 @@ def test_recording_retains_only_gpu_suffix(monkeypatch, offload_factor, columnwi
     prefix = int(offload_factor * (avg_tokens // divisor))
     manager = paged_stash.PagedStashManager()
     monkeypatch.setattr(paged_stash.PagedStashManager, "STASH_MGR", manager)
-    paged_stash.paged_stash_reset(config=_config(paged_stash_offload_factor=offload_factor))
+    paged_stash.paged_stash_reset(config=_config(moe_paged_stash_offload_factor=offload_factor))
     assert manager.status == "capture"
     generator = torch.Generator(device="cuda").manual_seed(1979)
     compute_stream = torch.cuda.Stream()
@@ -201,10 +207,10 @@ def test_paged_stash_round_trip_across_graph_replays(
         moe_paged_stash_page_size=page_size,
         moe_paged_stash_buffer_size_factor_cuda=64.0,
         moe_paged_stash_buffer_size_factor_cpu=0.0,
-        paged_stash_offload_factor=offload_factor,
-        paged_stash_stash_first=stash_first,
-        paged_stash_max_inflight_stashes=limit,
-        paged_stash_restore_lookahead=lookahead,
+        moe_paged_stash_offload_factor=offload_factor,
+        moe_paged_stash_stash_first=stash_first,
+        moe_paged_stash_max_inflight_stashes=limit,
+        moe_paged_stash_restore_lookahead=lookahead,
     )
     manager = paged_stash.PagedStashManager()
     monkeypatch.setattr(paged_stash.PagedStashManager, "STASH_MGR", manager)
@@ -248,7 +254,7 @@ def test_paged_stash_round_trip_across_graph_replays(
                     avg_num_tokens=(
                         average_tokens if manager.status == "capture" else 2 * average_tokens
                     ),
-                    paged_stash_offload_factor=cfg.paged_stash_offload_factor,
+                    paged_stash_offload_factor=cfg.moe_paged_stash_offload_factor,
                 )
                 states = []
                 for data, (dtype, divisor, _) in zip(inputs[group], geometry):

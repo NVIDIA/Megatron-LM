@@ -311,7 +311,7 @@ class MoEModelTestContainer:
             moe_paged_stash_buffer_size_factor_cpu=kwargs.get(
                 "moe_paged_stash_buffer_size_factor_cpu", 1.5
             ),
-            paged_stash_offload_factor=kwargs.get("paged_stash_offload_factor", 0.0),
+            moe_paged_stash_offload_factor=kwargs.get("moe_paged_stash_offload_factor", 0.0),
         )
         self.moe_layers = [self._create_moe_layer(layer_number=i) for i in range(num_layers)]
         self.moe_layer = self.moe_layers[0]
@@ -762,10 +762,10 @@ class TestNcclEpPagedStashing:
             enabled=self.container.config.moe_paged_stash, config=self.container.config
         )
         paged_stash_init_chunk_handler(1, 0)
-        out, _, _, _ = _forward_backward_all_layers(self.container, hidden_states)
+        out, input_grad, _, _ = _forward_backward_all_layers(self.container, hidden_states)
         self.container.zero_grad()
         torch.cuda.synchronize()
-        return out
+        return out, input_grad
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.internal
@@ -894,7 +894,7 @@ class TestNcclEpPagedStashing:
             moe_paged_stash=True,
             moe_expert_rank_capacity_factor=0.6,
             moe_ncclep_zero_copy=zero_copy,
-            paged_stash_offload_factor=0.25,
+            moe_paged_stash_offload_factor=0.25,
             moe_paged_stash_buffer_size_factor_cuda=4.0,
             use_transformer_engine_op_fuser=True,
             moe_mlp_glu_interleave_size=32,
@@ -917,7 +917,7 @@ class TestNcclEpPagedStashing:
                 return self._run_step(hidden_states)
 
         # 1. Undersized budget: the step drops tokens and reports it.
-        out_dropped = run_step()
+        out_dropped, _ = run_step()
         stash_manager = PagedStashManager.get_instance()
         pinned_keys = set(stash_manager._pinned_offload_buffer_pool)
         assert pinned_keys, "the initial recording did not reserve any pinned prefixes"
@@ -944,7 +944,7 @@ class TestNcclEpPagedStashing:
         stash_manager.release_stash_buffers()
 
         self.container.config.moe_paged_stash = False
-        out_replay = run_step()
+        out_replay, grad_replay = run_step()
         eager_2 = [l.token_dispatcher._comm_manager.eager for l in self.container.moe_layers]
         zc_2 = [l.token_dispatcher._comm_manager.zero_copy for l in self.container.moe_layers]
 
@@ -965,7 +965,7 @@ class TestNcclEpPagedStashing:
         nccl_ep_release_context()
 
         self.container.config.moe_paged_stash = True
-        out_restored = run_step()
+        out_restored, grad_restored = run_step()
         assert set(stash_manager._pinned_offload_buffer_pool) == pinned_keys
         assert not check_paged_stash_overflow().item()
         eager_3 = [l.token_dispatcher._comm_manager.eager for l in self.container.moe_layers]
@@ -1002,6 +1002,8 @@ class TestNcclEpPagedStashing:
             )
         # The correctness check: two different execution modes must agree
         torch.testing.assert_close(out_restored, out_replay, rtol=1e-2, atol=0)
+        assert torch.count_nonzero(grad_replay).item() > 0
+        torch.testing.assert_close(grad_restored, grad_replay, rtol=1e-2, atol=0)
 
         assert stash_manager._recorded_offload_avg_tokens == recorded_estimates
         # NCCL EP CUDA graph replay requires its persistent zero-copy buffers.
@@ -1016,11 +1018,15 @@ class TestNcclEpPagedStashing:
         with torch.cuda.graph(graph, stream=capture_stream):
             paged_stash_reset(config=self.container.config)
             paged_stash_init_chunk_handler(1, 0)
-            graph_output, _, _, _ = _forward_backward_all_layers(self.container, static_input)
+            graph_output, graph_grad, _, _ = _forward_backward_all_layers(
+                self.container, static_input
+            )
         for _ in range(2):
             graph_output.fill_(float("nan"))
+            graph_grad.zero_()
             graph.replay()
             torch.testing.assert_close(graph_output, out_restored, rtol=1e-2, atol=0)
+            torch.testing.assert_close(graph_grad, grad_replay, rtol=1e-2, atol=0)
             assert not check_paged_stash_overflow().item()
             assert not any(
                 layer.token_dispatcher.check_over_budget().item()

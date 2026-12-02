@@ -285,6 +285,7 @@ class PagedTensor:
                     restored[:prefix_elements].view(self.dtype).view(prefix_rows, self.hidden_size)
                 )
                 prefix.copy_(self._pinned_offload_buffer[:prefix_rows], non_blocking=True)
+                # stash_for_recording registered suffix storage on this stream.
                 restored[prefix_elements:valid_elements].copy_(suffix)
                 restored[valid_elements:].zero_()
             self._recording_restore_event = offload_stream.record_event()
@@ -1156,9 +1157,9 @@ def paged_stash_reset(enabled=True, config=None):
     stash_manager.iteration += 1
     if config is not None:
         stash_manager.page_size = config.moe_paged_stash_page_size
-    stash_manager.stash_first = getattr(config, 'paged_stash_stash_first', True)
-    stash_manager.max_inflight_stashes = getattr(config, 'paged_stash_max_inflight_stashes', 0)
-    stash_manager.restore_lookahead = getattr(config, 'paged_stash_restore_lookahead', 1)
+    stash_manager.stash_first = getattr(config, 'moe_paged_stash_stash_first', True)
+    stash_manager.max_inflight_stashes = getattr(config, 'moe_paged_stash_max_inflight_stashes', 0)
+    stash_manager.restore_lookahead = getattr(config, 'moe_paged_stash_restore_lookahead', 1)
     # current layer and microbatch for each vp stage for forward pass
     stash_manager.current_schedule_index = 0
 
