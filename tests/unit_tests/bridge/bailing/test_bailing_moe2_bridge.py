@@ -17,12 +17,16 @@
 
 """Unit tests for the Ling 2.0 (Bailing MoE V2) bridge and its local Hugging Face classes."""
 
+import json
+from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM
 
+from megatron.bridge.models import AutoBridge
 from megatron.bridge.models.bailing.bailing_moe2_bridge import BailingMoeV2Bridge
 from megatron.bridge.models.bailing.modeling_bailing_moe_v2.configuration_bailing_moe_v2 import (
     BailingMoeV2Config,
@@ -34,6 +38,7 @@ from megatron.bridge.models.bailing.modeling_bailing_moe_v2.modeling_bailing_moe
     BailingMoeV2RotaryEmbedding,
     apply_rotary_pos_emb,
 )
+from megatron.bridge.models.conversion.model_bridge import get_model_bridge
 from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
 from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
@@ -173,6 +178,102 @@ def _toy_config(**overrides) -> BailingMoeV2Config:
     config = BailingMoeV2Config(**values)
     config.architectures = ["BailingMoeV2ForCausalLM"]
     return config
+
+
+def _write_run_config(model_config: BridgeGPTModelConfig, path) -> None:
+    """Write ``model_config`` to run_config.yaml as MLM's checkpoint saver does."""
+    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+    from megatron.training.config import (
+        CheckpointConfig,
+        InferenceConfigContainer,
+        InferenceSetupConfig,
+    )
+
+    run_config = InferenceConfigContainer(
+        model=model_config,
+        inference=InferenceSetupConfig(),
+        checkpoint=CheckpointConfig(save=str(path), save_optim=False, save_rng=False),
+    )
+    run_config.to_yaml(checkpoint_module.get_checkpoint_run_config_filename(str(path)))
+
+
+@contextmanager
+def _as_distributed_checkpoint():
+    """The loaders expect a torch_dist checkpoint; these tests only exercise its config path."""
+    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+
+    with patch.object(
+        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
+    ):
+        yield
+
+
+def _exported_config(model_config: BridgeGPTModelConfig, reference: dict, path) -> dict:
+    """The config that the conversion CLI exports for ``model_config`` against ``reference``."""
+    hf_dir, checkpoint_dir = path / "hf", path / "checkpoint"
+    hf_dir.mkdir()
+    checkpoint_dir.mkdir()
+    (hf_dir / "config.json").write_text(json.dumps(reference))
+    _write_run_config(model_config, checkpoint_dir)
+    with _as_distributed_checkpoint():
+        bridge = AutoBridge.from_auto_config(checkpoint_dir, hf_dir)
+    exported = bridge.hf_pretrained.to_dict()
+    exported.pop("_name_or_path")
+    return exported
+
+
+class TestBailingMoeV2Registration:
+    def test_autobridge_registration(self):
+        config = _release_config("Ling-mini-2.0")
+
+        assert AutoBridge.supports(config)
+        bridge = get_model_bridge("BailingMoeV2ForCausalLM", hf_config=config)
+        assert isinstance(bridge, BailingMoeV2Bridge)
+
+    def test_top_level_model_registration(self):
+        from megatron.bridge.models import BailingMoeV2Bridge as RegisteredBailingMoeV2Bridge
+
+        assert RegisteredBailingMoeV2Bridge is BailingMoeV2Bridge
+
+
+class TestBailingMoeV2ExportedConfig:
+    """The config the conversion CLI exports through AutoBridge.from_auto_config."""
+
+    @pytest.mark.parametrize("name", ["Ling-mini-base-2.0", "Ling-mini-2.0", "Ling-flash-2.0"])
+    def test_release_config_exports_unchanged(self, tmp_path, name):
+        model_config = BailingMoeV2Bridge().hf_config_to_model_config(_release_config(name))
+
+        exported = _exported_config(model_config, _release_config_dict(name), tmp_path)
+
+        expected = BailingMoeV2Config.from_pretrained(tmp_path / "hf").to_dict()
+        expected.pop("_name_or_path")
+        assert exported == expected
+
+    def test_model_without_mtp_exports_no_mtp_layers(self, tmp_path):
+        model_config = BailingMoeV2Bridge().hf_config_to_model_config(
+            _release_config("Ling-mini-base-2.0")
+        )
+        model_config.mtp_num_layers = None
+
+        exported = _exported_config(
+            model_config, _release_config_dict("Ling-mini-base-2.0"), tmp_path
+        )
+
+        assert exported["num_nextn_predict_layers"] == 0
+        reimported = BailingMoeV2Bridge().hf_config_to_model_config(
+            BailingMoeV2Config.from_dict(exported)
+        )
+        assert reimported.mtp_num_layers == 0
+
+    def test_dense_layer_count_follows_model(self, tmp_path):
+        model_config = BailingMoeV2Bridge().hf_config_to_model_config(
+            _release_config("Ling-mini-2.0")
+        )
+        model_config.moe_layer_freq = [0, 0] + [1] * 18
+
+        exported = _exported_config(model_config, _release_config_dict("Ling-mini-2.0"), tmp_path)
+
+        assert exported["first_k_dense_replace"] == 2
 
 
 class TestBailingMoeV2LocalClasses:
