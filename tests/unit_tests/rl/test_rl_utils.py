@@ -107,12 +107,15 @@ def test_disagg_refit_reads_migrated_rl_config(monkeypatch):
 
 def test_refit_finishes_overlapped_param_gather(monkeypatch):
     """An overlapped chunk holds the previous step in other ranks' shards until its gather."""
+    staged = [2]  # the optimizer stages the new value; a gather publishes it only when forced
 
     def training_chunk(overlap):
         chunk = MagicMock(spec=DistributedDataParallel)
         chunk.ddp_config = SimpleNamespace(overlap_param_gather=overlap)
         chunk.weight = [10, 2 if overlap else 20]
-        chunk.start_param_sync.side_effect = lambda force_sync: chunk.weight.__setitem__(1, 20)
+        chunk.start_param_sync.side_effect = lambda force_sync: chunk.weight.__setitem__(
+            1, staged[-1] if force_sync else 2
+        )
         return chunk
 
     model, inference_model = [training_chunk(True), training_chunk(False)], []
@@ -125,7 +128,9 @@ def test_refit_finishes_overlapped_param_gather(monkeypatch):
         lambda src, dst, *args, **kwargs: dst.extend(list(chunk.weight) for chunk in src),
     )
     args = SimpleNamespace(inference_shards=None, world_size=1)
-    rl_utils.refit_inference_model(model, inference_model, args, MagicMock())
+    optimizer = MagicMock()
+    optimizer.prepare_model_params_for_param_sync.side_effect = lambda: staged.append(20)
+    rl_utils.refit_inference_model(model, inference_model, args, optimizer)
     assert inference_model == [[10, 20], [10, 20]]
     model[1].start_param_sync.assert_not_called()
 
