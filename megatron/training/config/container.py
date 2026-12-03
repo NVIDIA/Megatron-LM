@@ -372,11 +372,25 @@ class PretrainConfigContainer(ConfigContainerBase):
 
     def _optimizer_with_model_precision(self) -> OptimizerConfig:
         """Return an optimizer copy with authoritative model precision, without mutation."""
-        precision = {
-            name: getattr(self.model.transformer, name)
-            for name in ("fp16", "bf16", "params_dtype", "fp8_recipe")
-        }
-        return replace(self.optimizer, **precision)
+        transformer = self.model.transformer
+        # TransformerConfig.fp8_recipe defaults to a non-None value even when neither
+        # FP8 nor FP4 is enabled. OptimizerConfig has no fp8/fp4 field and relies on
+        # fp8_recipe=None for non-FP8 runs (e.g. use_precision_aware_optimizer_no_fp8_or_ds_fp8
+        # and BF16 int16 store_param_remainders). Keep transformer.fp8_recipe when fp4 is
+        # active so NVFP4 recipes that set a non-delayed fp8_recipe stay on MCore's FP32
+        # main-param path in DistributedOptimizer.
+        fp8_recipe = (
+            transformer.fp8_recipe
+            if (transformer.fp8 or transformer.fp4)
+            else None
+        )
+        return replace(
+            self.optimizer,
+            fp16=transformer.fp16,
+            bf16=transformer.bf16,
+            params_dtype=transformer.params_dtype,
+            fp8_recipe=fp8_recipe,
+        )
 
     def _resolve_batch_sizes(
         self, batch_parallel_size: int | None = None

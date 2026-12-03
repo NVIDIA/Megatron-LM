@@ -1311,8 +1311,9 @@ def test_callbacks_construct_from_registered_model_config(
         assert build.call_args.kwargs["pg_collection"] is global_groups
 
 
+@pytest.mark.parametrize("fp8", [None, "hybrid"])
 @pytest.mark.parametrize("fp8_recipe", ["delayed", "tensorwise"])
-def test_model_precision_is_derived_centrally(monkeypatch, run_config, fp8_recipe):
+def test_model_precision_is_derived_centrally(monkeypatch, run_config, fp8, fp8_recipe):
     from megatron.core.optimizer import OptimizerConfig
 
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
@@ -1326,6 +1327,7 @@ def test_model_precision_is_derived_centrally(monkeypatch, run_config, fp8_recip
             num_attention_heads=4,
             bf16=True,
             params_dtype=torch.bfloat16,
+            fp8=fp8,
             fp8_recipe=fp8_recipe,
         ),
         seq_length=64,
@@ -1335,10 +1337,11 @@ def test_model_precision_is_derived_centrally(monkeypatch, run_config, fp8_recip
     run_config.finalize()
     assert run_config.optimizer.bf16 and not run_config.optimizer.fp16
     assert run_config.optimizer.params_dtype is torch.bfloat16
-    assert run_config.optimizer.fp8_recipe == fp8_recipe
+    expected_recipe = fp8_recipe if fp8 is not None else None
+    assert run_config.optimizer.fp8_recipe == expected_recipe
     # The recipe also changes an optimizer-derived precision flag, not just metadata.
     assert run_config.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8 is (
-        fp8_recipe == "delayed"
+        expected_recipe in (None, "delayed")
     )
 
 

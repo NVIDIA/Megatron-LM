@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
 from megatron.core.rerun_state_machine import RerunStateMachine
@@ -288,11 +289,99 @@ def test_optimizer_precision_override_is_reported(run_config, caplog):
 @pytest.mark.parametrize("old_recipe", [None, "tensorwise"])
 def test_optimizer_recipe_warning_only_for_conflicts(run_config, caplog, old_recipe):
     run_config.train.micro_batch_size = 1
+    run_config.model.transformer.fp8 = "hybrid"
     run_config.optimizer.fp8_recipe = old_recipe
     with caplog.at_level("WARNING", logger="megatron.training.config.container"):
         run_config.finalize()
     assert run_config.optimizer.fp8_recipe == run_config.model.transformer.fp8_recipe == "delayed"
     assert ("fp8_recipe" in caplog.text) == (old_recipe is not None)
+
+
+@pytest.mark.parametrize(
+    ("precision_field", "params_dtype"), [("bf16", torch.bfloat16), ("fp16", torch.float16)]
+)
+@pytest.mark.parametrize("model_recipe", ["delayed", "tensorwise", "mxfp8", "blockwise"])
+def test_non_fp8_clears_optimizer_fp8_recipe_and_enables_precision_aware_path(
+    run_config, caplog, recwarn, precision_field, params_dtype, model_recipe
+):
+    run_config.train.micro_batch_size = 1
+    setattr(run_config.model.transformer, precision_field, True)
+    run_config.model.transformer.params_dtype = params_dtype
+    run_config.model.transformer.fp8 = None
+    run_config.model.transformer.fp4 = None
+    run_config.model.transformer.fp8_recipe = model_recipe
+    run_config.optimizer.use_precision_aware_optimizer = True
+    run_config.optimizer.main_params_dtype = torch.float32
+    run_config.optimizer.store_param_remainders = True
+    run_config.optimizer.fp8_recipe = None
+
+    before = copy.deepcopy(run_config.to_dict())
+    run_config.validate()
+    assert run_config.to_dict() == before
+
+    with caplog.at_level("WARNING", logger="megatron.training.config.container"):
+        run_config.finalize()
+
+    assert run_config.optimizer.fp8_recipe is None
+    assert run_config.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8 is True
+    assert "fp8_recipe" not in caplog.text
+    assert not any("mxfp8" in str(w.message) for w in recwarn)
+
+
+def test_non_fp8_clears_stale_optimizer_fp8_recipe_with_warning(run_config, caplog):
+    run_config.train.micro_batch_size = 1
+    run_config.model.transformer.bf16 = True
+    run_config.model.transformer.params_dtype = torch.bfloat16
+    run_config.model.transformer.fp8 = None
+    run_config.model.transformer.fp4 = None
+    run_config.model.transformer.fp8_recipe = "tensorwise"
+    run_config.optimizer.bf16 = True
+    run_config.optimizer.params_dtype = torch.bfloat16
+    run_config.optimizer.fp8_recipe = "tensorwise"
+    run_config.optimizer.use_precision_aware_optimizer = True
+    run_config.optimizer.main_params_dtype = torch.float32
+
+    with caplog.at_level("WARNING", logger="megatron.training.config.container"):
+        run_config.finalize()
+
+    assert run_config.optimizer.fp8_recipe is None
+    assert run_config.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8 is True
+    assert "fp8_recipe" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="megatron.training.config.container"):
+        run_config.finalize()
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    ("fp8", "fp4", "model_recipe", "expected_no_fp8_or_ds"),
+    [
+        ("hybrid", None, "delayed", True),
+        ("e4m3", None, "tensorwise", False),
+        ("e4m3", None, "mxfp8", False),
+        ("e4m3", None, "blockwise", False),
+        (None, "e2m1", "tensorwise", False),
+    ],
+)
+def test_fp8_and_fp4_preserve_optimizer_fp8_recipe(
+    run_config, fp8, fp4, model_recipe, expected_no_fp8_or_ds
+):
+    run_config.train.micro_batch_size = 1
+    run_config.model.transformer.bf16 = True
+    run_config.model.transformer.params_dtype = torch.bfloat16
+    run_config.model.transformer.fp8 = fp8
+    run_config.model.transformer.fp4 = fp4
+    run_config.model.transformer.fp8_recipe = model_recipe
+    run_config.optimizer.use_precision_aware_optimizer = True
+    run_config.optimizer.main_params_dtype = torch.float32
+
+    run_config.finalize()
+
+    assert run_config.optimizer.fp8_recipe == model_recipe
+    assert (
+        run_config.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8 is expected_no_fp8_or_ds
+    )
 
 
 @pytest.mark.parametrize(

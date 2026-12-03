@@ -1745,3 +1745,48 @@ class TestTrainingConfigMapping:
         assert result.train.train_iters is None
         assert result.train.micro_batch_size is None
         assert result.train.global_batch_size is None
+
+
+class TestOptimizerFp8RecipeMapping:
+    """Test that CLI fp8_recipe does not leak into OptimizerConfig when FP8/FP4 is off."""
+
+    @pytest.mark.parametrize("fp8_recipe", ["delayed", "tensorwise", "mxfp8", "blockwise"])
+    def test_non_fp8_cli_args_clear_optimizer_fp8_recipe(
+        self, monkeypatch, caplog, recwarn, fp8_recipe
+    ):
+        monkeypatch.setattr("megatron.training.config.container.safe_get_world_size", lambda: 1)
+        args = _make_args(
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            micro_batch_size=1,
+            global_batch_size=1,
+            fp8=None,
+            fp4=None,
+            fp8_recipe=fp8_recipe,
+            use_precision_aware_optimizer=True,
+        )
+        cfg = pretrain_cfg_container_from_args(args)
+        assert cfg.optimizer.fp8_recipe is None
+        assert not any("mxfp8" in str(w.message) for w in recwarn)
+
+        with caplog.at_level("WARNING", logger="megatron.training.config.container"):
+            cfg.finalize()
+        assert cfg.optimizer.fp8_recipe is None
+        assert cfg.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8 is True
+        assert "fp8_recipe" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("fp8", "fp4", "fp8_recipe"),
+        [
+            ("hybrid", None, "delayed"),
+            ("e4m3", None, "tensorwise"),
+            ("e4m3", None, "mxfp8"),
+            (None, "e2m1", "tensorwise"),
+        ],
+    )
+    def test_fp8_and_fp4_cli_args_preserve_optimizer_fp8_recipe(self, fp8, fp4, fp8_recipe):
+        args = _make_args(
+            bf16=True, params_dtype=torch.bfloat16, fp8=fp8, fp4=fp4, fp8_recipe=fp8_recipe
+        )
+        cfg = pretrain_cfg_container_from_args(args)
+        assert cfg.optimizer.fp8_recipe == fp8_recipe
