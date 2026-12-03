@@ -739,9 +739,9 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             runtime_cp = self._resolve_runtime_cp(packed_seq_params)
         forks = ()
         if packed_seq_params is not None and packed_seq_params.seq_prefix is not None:
-            if runtime_cp.chunkwise or self.config.gdp_cutedsl_kernel or conv_state is not None:
+            if runtime_cp.chunkwise or backend != "fla" or conv_state is not None:
                 raise NotImplementedError(
-                    "shared-prefix GDP needs the FLA kernel in training, without chunkwise "
+                    "shared-prefix GDP needs the FLA backend in training, without chunkwise "
                     "context parallelism"
                 )
             if capturing_cuda_graph():
@@ -933,7 +933,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 num_householder=self.num_householder,
                 initial_state=(
                     _shared_prefix_states(
-                        self.gdp_kernel, query, key, value, g, beta, cu_seqlens, forks
+                        chunk_gated_delta_product, query, key, value, g, beta, cu_seqlens, forks
                     )
                     if forks
                     else None
