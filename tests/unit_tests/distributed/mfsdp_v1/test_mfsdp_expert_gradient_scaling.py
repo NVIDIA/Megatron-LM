@@ -13,12 +13,12 @@ import pytest
 import torch
 from torch.nn.functional import mse_loss
 
-from megatron.core.distributed.fsdp.src.megatron_fsdp.distributed_data_parallel_config import (
-    DistributedDataParallelConfig,
-)
 from megatron.core.distributed.fsdp.src.megatron_fsdp.fully_shard import (
     fully_shard_model,
     fully_shard_optimizer,
+)
+from megatron.core.distributed.fsdp.src.megatron_fsdp.fully_sharded_data_parallel_config import (
+    FullyShardedDataParallelConfig,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.param_and_grad_buffer import (
     gradient_reduce_preprocessing,
@@ -50,13 +50,13 @@ class TestGradientReducePreprocessing:
     def preprocess(scaling_factor, average_in_collective, group_size):
         """Preprocess a fixed gradient and return it with the chosen reduce operation."""
         grad = torch.tensor(GRAD)
-        ddp_config = DistributedDataParallelConfig(
+        fsdp_config = FullyShardedDataParallelConfig(
             average_in_collective=average_in_collective,
             # Keep the scale out of a premul-sum reduce operation, which hides it from view.
             gradient_reduce_div_fusion=False,
         )
         reduce_op = gradient_reduce_preprocessing(
-            grad, scaling_factor, ddp_config, group_size=group_size
+            grad, scaling_factor, fsdp_config, group_size=group_size
         )
         return grad, reduce_op
 

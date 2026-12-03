@@ -89,6 +89,9 @@ from megatron.bridge.models.transformer_config import TransformerConfig as Bridg
 from megatron.bridge.utils import fusions
 from megatron.bridge.utils.activation_map import ACTIVATION_FUNC_MAP
 from megatron.core import parallel_state
+from megatron.core.distributed.fully_sharded_data_parallel_config import (
+    FullyShardedDataParallelConfig,
+)
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
@@ -1629,8 +1632,8 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         if not isinstance(megatron_model, list):
             megatron_model = [megatron_model]
 
-        ddp_config = getattr(megatron_model[0], "ddp_config", None)
-        use_megatron_fsdp = ddp_config is not None and ddp_config.use_megatron_fsdp
+        fsdp_config = getattr(megatron_model[0], "fsdp_config", None)
+        use_megatron_fsdp = isinstance(fsdp_config, FullyShardedDataParallelConfig)
         if use_megatron_fsdp:
             original_megatron_model = megatron_model
         unwrapped_model_list = unwrap_model(megatron_model)

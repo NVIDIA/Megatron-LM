@@ -7,6 +7,9 @@ from typing import Any, Callable, ClassVar, Literal, override
 import torch
 
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
+from megatron.core.distributed.fully_sharded_data_parallel_config import (
+    FullyShardedDataParallelConfig,
+)
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
     get_transformer_block_with_experimental_attention_variant_spec,
@@ -153,7 +156,6 @@ def _te_or_local_layer_spec(config: "GPTModelConfig", vp_stage: int) -> ModuleSp
             use_kitchen_attention=transformer_cfg.use_kitchen_attention,
             kitchen_attention_backend=transformer_cfg.kitchen_attention_backend,
         )
-
 
 
 @dataclass(kw_only=True)
@@ -384,7 +386,7 @@ class GPTModelBuilder(ModelBuilder[GPTModel, GPTModelConfig]):
     def build_distributed_models(
         self,
         pg_collection: ProcessGroupCollection,
-        ddp_config: DistributedDataParallelConfig | None = None,
+        data_parallel_config: DistributedDataParallelConfig | FullyShardedDataParallelConfig | None = None,
         overlap_param_gather_with_optimizer_step: bool = False,
         use_megatron_fsdp: bool = False,
         use_torch_fsdp2: bool = False,
@@ -402,7 +404,8 @@ class GPTModelBuilder(ModelBuilder[GPTModel, GPTModelConfig]):
 
         Args:
             pg_collection: Model communication process groups.
-            ddp_config: DistributedDataParallel configuration
+            data_parallel_config: DDP or FSDP configuration; its type selects the backend.
+
             overlap_param_gather_with_optimizer_step: Whether to overlap parameter
                 gather with optimizer step.
             use_megatron_fsdp: Whether to use Megatron FSDP
@@ -425,7 +428,7 @@ class GPTModelBuilder(ModelBuilder[GPTModel, GPTModelConfig]):
             self.build_model,
             transformer_config,
             pg_collection,
-            ddp_config,
+            data_parallel_config,
             overlap_param_gather_with_optimizer_step,
             use_megatron_fsdp,
             use_torch_fsdp2,

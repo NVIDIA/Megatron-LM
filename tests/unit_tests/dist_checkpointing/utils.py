@@ -16,7 +16,7 @@ from megatron.core.optimizer.optimizer import ChainedOptimizer
 from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.utils import unwrap_model
-from megatron.training.argument_utils import get_megatron_ddp_config
+from megatron.training.argument_utils import get_megatron_data_parallel_config
 from megatron.training.arguments import parse_args
 from megatron.training.global_vars import get_run_config, is_run_config_initialized
 from megatron.training.training import get_model
@@ -337,9 +337,11 @@ def setup_model_and_optimizer(
         # get_model reads the layer-wise flag from the run config to tag params for DDP
         # buffer routing, so the run config must be in sync before the model is built.
         _sync_run_config_optimizer_flags(ddp_use_dist_opt, ddp_use_layer_wise)
-        ddp_config = get_megatron_ddp_config(mock_args, use_torch_fsdp2=mock_args.use_torch_fsdp2)
+        ddp_config = get_megatron_data_parallel_config(
+            mock_args, use_torch_fsdp2=mock_args.use_torch_fsdp2
+        )
         # Checkpoint loading must use the same DDP settings as the model wrapper.
-        get_run_config().ddp = ddp_config
+        get_run_config().data_parallel = ddp_config
         model = get_model(
             partial(
                 initialize_fn,
@@ -367,7 +369,7 @@ def setup_model_and_optimizer(
                 sequence_parallel=tp > 1 and ep > 1,
                 bf16=bf16,
             ),
-            ddp_config=ddp_config,
+            data_parallel_config=ddp_config,
         )
 
     get_run_config().model.transformer = unwrap_model(model)[0].config
@@ -523,7 +525,7 @@ def setup_moe_model_and_optimizer(
                 sequence_parallel=tp > 1 and ep > 1,
                 bf16=bf16,
             ),
-            ddp_config=get_megatron_ddp_config(
+            data_parallel_config=get_megatron_data_parallel_config(
                 mock_args, use_torch_fsdp2=mock_args.use_torch_fsdp2
             ),
         )

@@ -16,6 +16,9 @@ except ImportError:
 
 from megatron.core._rank_utils import safe_get_world_size
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
+from megatron.core.distributed.fully_sharded_data_parallel_config import (
+    FullyShardedDataParallelConfig,
+)
 from megatron.core.distributed.torch_fully_sharded_data_parallel_config import (
     TorchFullyShardedDataParallelConfig,
 )
@@ -30,6 +33,7 @@ from megatron.core.rerun_state_machine import RerunStateMachine
 from megatron.core.tensor_parallel.gtp_parallel_layout import GTPParallelLayout
 from megatron.core.utils import is_te_min_version, is_torch_min_version
 from megatron.training.config.common_config import DistributedInitConfig, ProfilingConfig, RNGConfig
+from megatron.training.config.data_parallel_config import migrate_data_parallel_config
 from megatron.training.config.dataset_config import (
     DataConfig,
     dataset_family_from_type,
@@ -141,6 +145,9 @@ class ConfigContainerBase:
         config_dict = copy.deepcopy(config_dict)
 
         assert "_target_" in config_dict
+
+        if issubclass(cls, PretrainConfigContainer):
+            config_dict = migrate_data_parallel_config(config_dict)
 
         # Apply backward compatibility: remove init=False fields that may have been
         # serialized by older versions (these are computed in __post_init__)
@@ -304,7 +311,11 @@ class PretrainConfigContainer(ConfigContainerBase):
     """The dataset config, the loader settings and the dataset class. The GPT entry points build
     their datasets from it (``gpt_data_config_from_args``); every other entry point carries the
     loader settings only (``data.dataset is None``). See ``megatron.training.config.dataset_config``."""
-    ddp: DistributedDataParallelConfig = field(default_factory=DistributedDataParallelConfig)
+    data_parallel: DistributedDataParallelConfig | FullyShardedDataParallelConfig = field(
+        default_factory=DistributedDataParallelConfig
+    )
+    """Configuration whose type selects the data-parallel implementation."""
+
     dist: DistributedInitConfig = field(default_factory=DistributedInitConfig)
     rng: RNGConfig = field(default_factory=RNGConfig)
     logger: LoggerConfig
@@ -377,6 +388,13 @@ class PretrainConfigContainer(ConfigContainerBase):
             for name in ("fp16", "bf16", "params_dtype", "fp8_recipe")
         }
         return replace(self.optimizer, **precision)
+
+    @property
+    def data_parallel_config(self) -> DistributedDataParallelConfig | FullyShardedDataParallelConfig:
+        """Return the native data-parallel configuration."""
+        if not isinstance(self.data_parallel, (DistributedDataParallelConfig, FullyShardedDataParallelConfig)):
+            raise TypeError("data_parallel must be a DDP or FSDP configuration")
+        return self.data_parallel
 
     def _resolve_batch_sizes(
         self, batch_parallel_size: int | None = None
@@ -545,7 +563,9 @@ class PretrainConfigContainer(ConfigContainerBase):
         if sequence_shards > 1:
             if self.checkpoint.ckpt_format != "torch_dist":
                 raise ValueError("GTP sequence sharding requires torch_dist checkpoints")
-            if isinstance(self.ddp, TorchFullyShardedDataParallelConfig) or self.ddp.use_megatron_fsdp:
+            if isinstance(
+                self.data_parallel, (TorchFullyShardedDataParallelConfig, FullyShardedDataParallelConfig)
+            ):
                 raise ValueError("GTP sequence sharding uses Megatron DDP, not FSDP")
             if self.dist.use_tp_pp_dp_mapping:
                 raise ValueError("GTP sequence sharding does not support TP-PP-DP mapping")
@@ -557,11 +577,11 @@ class PretrainConfigContainer(ConfigContainerBase):
         if self.train.freeze_all_layers and transformer.freeze_base_model_for_mtp:
             raise ValueError("freeze_all_layers cannot be combined with freeze_base_model_for_mtp.")
         global_batch_size, _, _ = self._resolve_batch_sizes()
-        effective._validate_ddp_config()
+        effective._validate_data_parallel_config()
         self._validate_rl_config(global_batch_size)
         optimizer.validate_run(
-            ddp_config=self.ddp,
-            use_torch_fsdp2=isinstance(self.ddp, TorchFullyShardedDataParallelConfig),
+            data_parallel_config=self.data_parallel,
+            use_torch_fsdp2=isinstance(self.data_parallel, TorchFullyShardedDataParallelConfig),
             ckpt_format=self.checkpoint.ckpt_format,
         )
         optimizer.validate_model(
@@ -619,17 +639,17 @@ class PretrainConfigContainer(ConfigContainerBase):
         """Check the checkpoint format and optimizer policy against the sections that own the
         other side (ddp, dist, optimizer). Read-only; the CLI runs the same checks from the
         arguments in ``validate_args``."""
-        checkpoint, ddp, dist = self.checkpoint, self.ddp, self.dist
+        checkpoint, ddp, dist = self.checkpoint, self.data_parallel, self.dist
         if isinstance(ddp, TorchFullyShardedDataParallelConfig):
             assert checkpoint.ckpt_format in ('torch_dist', 'torch_dcp'), \
                 '--use-torch-fsdp2 requires --ckpt-format torch_dist or torch_dcp'
         if checkpoint.ckpt_format == "torch_dcp":
             assert isinstance(ddp, TorchFullyShardedDataParallelConfig), "--ckpt-format torch_dcp is only tested with FSDP."
-        if ddp.use_megatron_fsdp:
+        if isinstance(ddp, FullyShardedDataParallelConfig):
             assert checkpoint.ckpt_format == "fsdp_dtensor", \
                 "Megatron-FSDP requires the `fsdp_dtensor` checkpointing format."
         if checkpoint.ckpt_format == "fsdp_dtensor":
-            assert ddp.use_megatron_fsdp, \
+            assert isinstance(ddp, FullyShardedDataParallelConfig), \
                 "--ckpt-format fsdp_dtensor is only tested with Megatron FSDP."
         if (
             not dist.use_gloo_process_groups
@@ -651,35 +671,40 @@ class PretrainConfigContainer(ConfigContainerBase):
             assert checkpoint.save_params_interval is None, \
                 '--save-params-interval is not supported with --overlap-param-gather'
 
-    def _validate_ddp_config(self) -> None:
+    def _validate_data_parallel_config(self) -> None:
         """Check wrapper requirements without deriving or mutating other configs."""
+        if (
+            isinstance(self.data_parallel_config, FullyShardedDataParallelConfig)
+            and self.rl.requires_grad_buffer_offload
+        ):
+            raise ValueError("RL gradient-buffer offload requires DistributedDataParallelConfig")
         # DDP's copy is derived during finalization; recipes only set optimizer policy.
-        if self.optimizer.reuse_grad_buf_for_mxfp8_param_ag and not self.ddp.use_megatron_fsdp:
-            if self.ddp.grad_buffer_offload or self.rl.requires_grad_buffer_offload:
+        if self.optimizer.reuse_grad_buf_for_mxfp8_param_ag and not isinstance(self.data_parallel, FullyShardedDataParallelConfig):
+            if self.data_parallel.grad_buffer_offload or self.rl.requires_grad_buffer_offload:
                 raise ValueError(
                     "Gradient-buffer offload is incompatible with "
                     "--reuse-grad-buf-for-mxfp8-param-ag: "
                     "parameters share the gradient-buffer storage that offload releases."
                 )
-            assert self.ddp.fp8_param_gather, "Reuse grad buffer only when keeping params in MXFP8."
+            assert self.data_parallel.fp8_param_gather, "Reuse grad buffer only when keeping params in MXFP8."
         transformer = getattr(self.model, "transformer", None)
-        if isinstance(self.ddp, TorchFullyShardedDataParallelConfig):
-            if self.ddp.use_megatron_fsdp:
-                raise ValueError("Torch FSDP2 and Megatron FSDP cannot be used together.")
+        if isinstance(self.data_parallel, TorchFullyShardedDataParallelConfig):
             if not is_torch_min_version("2.4.0"):
                 raise ValueError("Torch FSDP2 requires PyTorch >= 2.4.0.")
             if self.optimizer.use_distributed_optimizer:
                 raise ValueError("Torch FSDP2 cannot use the distributed optimizer.")
             if self.optimizer.optimizer not in ("sgd", "adam"):
                 raise ValueError("Torch FSDP2 requires the SGD or Adam optimizer.")
-        if self.ddp.use_megatron_fsdp:
+        if isinstance(self.data_parallel, FullyShardedDataParallelConfig):
             if self.optimizer.optimizer not in ("sgd", "adam") and not (
-                self.ddp.megatron_fsdp_version == 2 and self.optimizer.optimizer == "muon"
+                self.data_parallel.version == 2 and self.optimizer.optimizer == "muon"
             ):
                 raise ValueError(
                     "Megatron FSDP requires the SGD or Adam optimizer, or Muon with MFSDP v2."
                 )
-        if isinstance(self.ddp, TorchFullyShardedDataParallelConfig) or self.ddp.use_megatron_fsdp:
+        if isinstance(
+            self.data_parallel, (TorchFullyShardedDataParallelConfig, FullyShardedDataParallelConfig)
+        ):
             if os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") == "1":
                 raise ValueError("FSDP requires CUDA_DEVICE_MAX_CONNECTIONS > 1 or unset.")
             if transformer is not None and transformer.moe_shortcut_connection:
@@ -687,11 +712,11 @@ class PretrainConfigContainer(ConfigContainerBase):
             if transformer is not None and transformer.moe_megakernel_backend == "mok":
                 raise ValueError("MOK has not been validated with FSDP.")
         if transformer is not None:
-            if self.ddp.fp8_param_gather and not transformer.fp8:
+            if self.data_parallel.fp8_param_gather and not transformer.fp8:
                 raise ValueError("FP8 parameter gathering requires FP8 compute.")
-            if self.ddp.fp4_param_gather and not transformer.fp4:
+            if self.data_parallel.fp4_param_gather and not transformer.fp4:
                 raise ValueError("FP4 parameter gathering requires FP4 compute.")
-            if isinstance(self.ddp, TorchFullyShardedDataParallelConfig):
+            if isinstance(self.data_parallel, TorchFullyShardedDataParallelConfig):
                 if transformer.pipeline_model_parallel_size != 1:
                     raise ValueError("Torch FSDP2 does not support pipeline parallelism.")
                 if transformer.expert_model_parallel_size != 1:
@@ -700,7 +725,7 @@ class PretrainConfigContainer(ConfigContainerBase):
                     raise ValueError("Torch FSDP2 does not support fused accumulation or FP16.")
                 if self.model.share_embeddings_and_output_weights:
                     raise ValueError("Torch FSDP2 requires untied embeddings and output weights.")
-            if self.ddp.use_megatron_fsdp:
+            if isinstance(self.data_parallel, FullyShardedDataParallelConfig):
                 if transformer.moe_single_grouped_weight or transformer.moe_single_grouped_bias:
                     raise ValueError(
                         "Megatron FSDP does not support single grouped MoE parameters."
@@ -708,9 +733,9 @@ class PretrainConfigContainer(ConfigContainerBase):
                 if transformer.dynamic_context_parallel:
                     raise ValueError("Megatron FSDP does not support dynamic context parallelism.")
                 sharding = {
-                    self.ddp.data_parallel_sharding_strategy,
-                    self.ddp.expert_data_parallel_sharding_strategy
-                    or self.ddp.data_parallel_sharding_strategy,
+                    self.data_parallel.data_parallel_sharding_strategy,
+                    self.data_parallel.expert_data_parallel_sharding_strategy
+                    or self.data_parallel.data_parallel_sharding_strategy,
                 }
                 if transformer.init_model_with_meta_device and sharding == {"no_shard"}:
                     raise ValueError("Meta-device initialization requires a sharded FSDP strategy.")
@@ -720,10 +745,10 @@ class PretrainConfigContainer(ConfigContainerBase):
                     raise ValueError(
                         "Fully sharded parameters do not support DP weight-hash checks."
                     )
-        if self.ddp.fsdp_manual_registration and not (
-            self.ddp.use_megatron_fsdp
-            and self.ddp.megatron_fsdp_version == 1
-            and self.ddp.nccl_ub
+        if (
+            isinstance(self.data_parallel, FullyShardedDataParallelConfig)
+            and self.data_parallel.manual_registration
+            and not (self.data_parallel.version == 1 and self.data_parallel.nccl_ub)
         ):
             raise ValueError(
                 "Manual FSDP registration requires Megatron FSDP v1 with NCCL user buffers."
@@ -1035,21 +1060,21 @@ class PretrainConfigContainer(ConfigContainerBase):
         ) = batch_sizes
         self.optimizer = optimizer
         self.optimizer.finalize_optimizer_config()
-        if isinstance(self.ddp, TorchFullyShardedDataParallelConfig):
-            if self.ddp.fp8_param_gather and is_te_min_version("2.0.0"):
+        if isinstance(self.data_parallel, TorchFullyShardedDataParallelConfig):
+            if self.data_parallel.fp8_param_gather and is_te_min_version("2.0.0"):
                 logger.warning(
-                    "Disabling ddp.fp8_param_gather: Torch FSDP2 does not support FP8 "
+                    "Disabling data_parallel.fp8_param_gather: Torch FSDP2 does not support FP8 "
                     "parameter gathering with Transformer Engine >= 2.0.0; "
                     "falling back to unquantized parameter gathering."
                 )
-                self.ddp.fp8_param_gather = False
-            if self.ddp.fp4_param_gather and not is_te_min_version("2.7.0.dev0"):
+                self.data_parallel.fp8_param_gather = False
+            if self.data_parallel.fp4_param_gather and not is_te_min_version("2.7.0.dev0"):
                 logger.warning(
-                    "Disabling ddp.fp4_param_gather: Torch FSDP2 requires Transformer Engine "
+                    "Disabling data_parallel.fp4_param_gather: Torch FSDP2 requires Transformer Engine "
                     ">= 2.7.0.dev0 for FP4 parameter gathering; "
                     "falling back to unquantized parameter gathering."
                 )
-                self.ddp.fp4_param_gather = False
+                self.data_parallel.fp4_param_gather = False
         if self.train.freeze_all_layers:
             enabled = [name for name in _FROZEN_OPTIMIZER_FLAGS if getattr(self.optimizer, name)]
             if enabled:
@@ -1071,47 +1096,50 @@ class PretrainConfigContainer(ConfigContainerBase):
                 "is intended only when saving logits during active training; for a frozen "
                 "teacher, set train.freeze_all_layers (--freeze-all-layers)."
             )
-        self.ddp.overlap_param_gather = self.optimizer.overlap_param_gather
-        self.ddp.reuse_grad_buf_for_mxfp8_param_ag = (
-            self.optimizer.reuse_grad_buf_for_mxfp8_param_ag
-        )
-        if self.ddp.grad_reduce_in_fp32:
-            self.ddp.reduce_scatter_with_fp32_accumulation = False
-            self.ddp.gtp_remat_reduce_scatter_with_fp32_accumulation = False
-        if self.ddp.use_megatron_fsdp:
-            self.ddp.reuse_grad_buf_for_mxfp8_param_ag = False
+        self.data_parallel.overlap_param_gather = self.optimizer.overlap_param_gather
+        if isinstance(self.data_parallel, DistributedDataParallelConfig):
+            self.data_parallel.reuse_grad_buf_for_mxfp8_param_ag = (
+                self.optimizer.reuse_grad_buf_for_mxfp8_param_ag
+            )
+            if self.data_parallel.grad_reduce_in_fp32:
+                self.data_parallel.reduce_scatter_with_fp32_accumulation = False
+                self.data_parallel.gtp_remat_reduce_scatter_with_fp32_accumulation = False
+        if isinstance(self.data_parallel, FullyShardedDataParallelConfig):
             self.optimizer.reuse_grad_buf_for_mxfp8_param_ag = False
-            if self.ddp.megatron_fsdp_version == 1:
+            if self.data_parallel.version == 1:
                 self.optimizer.use_distributed_optimizer = True
-                self.ddp.megatron_fsdp_use_decoupled_grad = (
+                self.data_parallel.use_decoupled_grad = (
                     self.optimizer.use_precision_aware_optimizer
                 )
-                if not self.ddp.disable_symmetric_registration:
-                    self.ddp.average_in_collective = False
-                if self.ddp.nccl_ub:
-                    self.ddp.fsdp_manual_registration = True
+                if not self.data_parallel.disable_symmetric_registration:
+                    self.data_parallel.average_in_collective = False
+                if self.data_parallel.nccl_ub:
+                    self.data_parallel.manual_registration = True
             else:
                 # V2 owns sharded storage and communication, not DDP's optimizer/overlap path.
                 self.optimizer.use_distributed_optimizer = False
                 self.optimizer.overlap_param_gather = False
                 self.optimizer.overlap_param_gather_with_optimizer_step = False
-                self.ddp.overlap_param_gather = False
-                self.ddp.overlap_grad_reduce = False
-                self.ddp.fsdp_all_gather_in_start_param_sync = False
+                self.data_parallel.overlap_param_gather = False
+                self.data_parallel.overlap_grad_reduce = False
+                self.data_parallel.all_gather_in_start_param_sync = False
         # Optimizer selection is owned by OptimizerConfig; DDP needs its resolved layout.
-        self.ddp.use_distributed_optimizer = self.optimizer.use_distributed_optimizer or (
-            not isinstance(self.ddp, TorchFullyShardedDataParallelConfig)
-            and not self.ddp.use_megatron_fsdp
-            and self.optimizer.use_layer_wise_distributed_optimizer
-            and self.optimizer.use_layer_wise_param_layout
-        )
+        if isinstance(self.data_parallel, DistributedDataParallelConfig):
+            self.data_parallel.use_distributed_optimizer = self.optimizer.use_distributed_optimizer or (
+                not isinstance(self.data_parallel, TorchFullyShardedDataParallelConfig)
+                and self.optimizer.use_layer_wise_distributed_optimizer
+                and self.optimizer.use_layer_wise_param_layout
+            )
         if transformer is not None:
-            transformer.fp8_param = self.ddp.fp8_param_gather
-            transformer.fp4_param = self.ddp.fp4_param_gather
-            if transformer.virtual_pipeline_model_parallel_size is None:
-                self.ddp.align_param_gather = False
-            if self.ddp.use_megatron_fsdp:
-                if self.ddp.megatron_fsdp_version == 2:
+            transformer.fp8_param = self.data_parallel.fp8_param_gather
+            transformer.fp4_param = self.data_parallel.fp4_param_gather
+            if (
+                isinstance(self.data_parallel, DistributedDataParallelConfig)
+                and transformer.virtual_pipeline_model_parallel_size is None
+            ):
+                self.data_parallel.align_param_gather = False
+            if isinstance(self.data_parallel, FullyShardedDataParallelConfig):
+                if self.data_parallel.version == 2:
                     if transformer.gradient_accumulation_fusion:
                         logger.warning(
                             "Disabling model.transformer.gradient_accumulation_fusion: "
@@ -1125,15 +1153,15 @@ class PretrainConfigContainer(ConfigContainerBase):
                         )
                     transformer.deallocate_pipeline_outputs = False
                 if transformer.cuda_graph_impl != "none":
-                    self.ddp.megatron_fsdp_cuda_graph_mode = True
+                    self.data_parallel.cuda_graph_mode = True
                     if transformer.cuda_graph_impl == "full_iteration":
-                        self.ddp.fsdp_all_gather_in_start_param_sync = False
+                        self.data_parallel.all_gather_in_start_param_sync = False
         # NaNs signal overflow to FP16 dynamic loss scaling; fake groups cannot
         # perform numerical validation. Loss and gradient checks otherwise remain independent.
         fp16 = transformer.fp16 if transformer is not None else self.optimizer.fp16
         if self.dist.fake_process_group or (fp16 and not self.optimizer.loss_scale):
             self.rerun_state_machine.check_for_nan_in_loss = False
-            self.ddp.check_for_nan_in_grad = False
+            self.data_parallel_config.check_for_nan_in_grad = False
         if self.rerun_state_machine.result_rejected_tracker_filename is not None:
             skipped = RerunStateMachine.get_skipped_iterations_from_tracker_file(
                 self.rerun_state_machine.result_rejected_tracker_filename
@@ -1164,8 +1192,8 @@ class PretrainConfigContainer(ConfigContainerBase):
         self._resolve_scheduler_step_fields()
         self.data.finalize()
         if self.rl.requires_grad_buffer_offload:
-            self.ddp.grad_buffer_offload = True
-        self.ddp.finalize()
+            self.data_parallel.grad_buffer_offload = True
+        self.data_parallel.finalize()
 
 
 def _build_step_batch_size_calculator(

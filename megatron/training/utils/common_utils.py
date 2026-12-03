@@ -15,6 +15,9 @@ import torch
 from megatron.core._rank_utils import safe_get_rank as _safe_get_rank
 from megatron.core._slurm_utils import resolve_slurm_local_rank
 from megatron.core.dist_checkpointing.strategies.nvrx import has_nvrx_async_support
+from megatron.core.distributed.fully_sharded_data_parallel_config import (
+    FullyShardedDataParallelConfig,
+)
 from megatron.core.msc_utils import MultiStorageClientFeature, maybe_msc
 
 try:
@@ -104,7 +107,7 @@ def calc_params_l2_norm(
     args = get_args()
     cfg = get_run_config()
 
-    if cfg.ddp.use_megatron_fsdp:
+    if isinstance(cfg.data_parallel, FullyShardedDataParallelConfig):
         # All Megatron FSDP parameters are expected to be PyTorch DTensor.
         # params_data is a dict of device_mesh -> list of local tensors.
         params = []

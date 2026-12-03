@@ -17,6 +17,9 @@ import pytest
 import torch
 
 from megatron.core.distributed import TorchFullyShardedDataParallelConfig
+from megatron.core.distributed.fully_sharded_data_parallel_config import (
+    FullyShardedDataParallelConfig,
+)
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
 from megatron.core.transformer import TransformerConfig
@@ -1098,8 +1101,8 @@ def test_callback_model_config_owns_shared_inputs(
     "section, name, value, error",
     [
         ("checkpoint", "ckpt_format", "torch", "requires torch_dist"),
-        ("ddp", None, TorchFullyShardedDataParallelConfig(), "not FSDP"),
-        ("ddp", "use_megatron_fsdp", True, "not FSDP"),
+        ("data_parallel", None, TorchFullyShardedDataParallelConfig(), "not FSDP"),
+        ("data_parallel", None, FullyShardedDataParallelConfig(), "not FSDP"),
         ("dist", "use_tp_pp_dp_mapping", True, "TP-PP-DP mapping"),
     ],
 )

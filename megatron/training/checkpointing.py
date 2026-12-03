@@ -24,6 +24,10 @@ import numpy as np
 import torch
 from torch.distributed.checkpoint import FileSystemReader, default_planner
 
+from megatron.core.distributed.fully_sharded_data_parallel_config import (
+    FullyShardedDataParallelConfig,
+)
+
 try:
     from nemo.lens.helpers import managed_span as _otel_managed_span
 except ImportError:
@@ -3002,13 +3006,13 @@ def load_checkpoint(
     model = unwrap_model(ddp_model)
     # Inference has no training wrapper, but can still load an MFSDP checkpoint.
     use_megatron_fsdp = (
-        cfg.ddp.use_megatron_fsdp
-        if hasattr(cfg, "ddp")
+        isinstance(cfg.data_parallel, FullyShardedDataParallelConfig)
+        if hasattr(cfg, "data_parallel")
         else load_format == "fsdp_dtensor"
     )
     quantized_params = (
-        cfg.ddp.fp8_param_gather or cfg.ddp.fp4_param_gather
-        if hasattr(cfg, "ddp")
+        cfg.data_parallel.fp8_param_gather or cfg.data_parallel.fp4_param_gather
+        if hasattr(cfg, "data_parallel")
         else any(
             get_model_config(chunk).fp8_param or get_model_config(chunk).fp4_param
             for chunk in model

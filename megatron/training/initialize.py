@@ -170,12 +170,12 @@ def initialize_megatron(
             skip_model_parallel_init=skip_model_parallel_init,
             model_config=model_config,
             num_distributed_optimizer_instances=(
-                cfg.ddp.num_distributed_optimizer_instances
+                cfg.data_parallel.num_distributed_optimizer_instances
                 if isinstance(cfg, PretrainConfigContainer)
                 else 1
             ),
             expert_num_distributed_optimizer_instances=(
-                cfg.ddp.expert_num_distributed_optimizer_instances
+                cfg.data_parallel.expert_num_distributed_optimizer_instances
                 if isinstance(cfg, PretrainConfigContainer)
                 else None
             ),

@@ -24,6 +24,7 @@ from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
 from megatron.core.datasets.gpt_fim_dataset import GPTFIMDatasetConfig
 from megatron.core.distributed import (
     DistributedDataParallelConfig,
+    FullyShardedDataParallelConfig,
     TorchFullyShardedDataParallelConfig,
 )
 from megatron.core.optimizer import OptimizerConfig
@@ -1158,55 +1159,51 @@ def dataloader_config_from_args(args: Namespace) -> DataloaderConfig:
     return deepcopy(_default_config_from_args(DataloaderConfig, args))
 
 
-def get_megatron_ddp_config(
+def get_megatron_data_parallel_config(
     args: Namespace, *, use_torch_fsdp2: bool
-) -> DistributedDataParallelConfig:
-    """Return an MCore DDPConfig from the argparse arguments."""
+) -> DistributedDataParallelConfig | FullyShardedDataParallelConfig:
+    """Construct the selected backend's config directly from CLI/YAML arguments."""
+    from megatron.training.config.data_parallel_config import FSDP_ARGUMENT_NAMES
 
+    use_megatron_fsdp = getattr(args, "use_megatron_fsdp", False)
+    if use_torch_fsdp2 and use_megatron_fsdp:
+        raise ValueError("Cannot select both Megatron-FSDP and Torch FSDP")
     if use_torch_fsdp2:
-        reshard_after_forward = getattr(args, "torch_fsdp2_reshard_after_forward", True)
         return TorchFullyShardedDataParallelConfig(
-            reshard_after_forward=reshard_after_forward,
+            reshard_after_forward=getattr(args, "torch_fsdp2_reshard_after_forward", True),
             fp8_param_gather=getattr(args, "fp8_param_gather", False),
-            fp4_param_gather=getattr(args, "fp4_param_gather", False),
+            fp4_param_gather=getattr(args, "fp4_param_gather", False)
         )
+    config_class = FullyShardedDataParallelConfig if use_megatron_fsdp else DistributedDataParallelConfig
+    argument_names = FSDP_ARGUMENT_NAMES if use_megatron_fsdp else {}
+    kwargs = {}
+    for config_field in dataclasses.fields(config_class):
+        name = argument_names.get(config_field.name, config_field.name)
+        if hasattr(args, name):
+            kwargs[config_field.name] = getattr(args, name)
+    kwargs["grad_reduce_in_fp32"] = args.accumulate_allreduce_grads_in_fp32
+    kwargs["check_for_nan_in_grad"] = args.check_for_nan_in_loss_and_grad
+    kwargs["num_buckets"] = args.ddp_num_buckets
+    kwargs["bucket_size"] = args.ddp_bucket_size
+    kwargs["average_in_collective"] = args.ddp_average_in_collective
+    if use_megatron_fsdp:
+        if kwargs.get("version", 1) == 1:
+            kwargs["use_decoupled_grad"] = args.use_precision_aware_optimizer
+        if args.cuda_graph_impl != "none":
+            kwargs["cuda_graph_mode"] = True
+            if args.cuda_graph_impl == "full_iteration":
+                kwargs["all_gather_in_start_param_sync"] = False
     else:
-        kwargs = {}
-        for f in dataclasses.fields(DistributedDataParallelConfig):
-            if hasattr(args, f.name):
-                kwargs[f.name] = getattr(args, f.name)
-        # Expert wgrad overlap delays TE's expert weight gradients to backward_dw().
-        # Enable DDP's module hooks so they clear param.grad before the next iteration.
         if getattr(args, "overlap_dispatch_backward_with_experts_wgrad", False):
             kwargs["delay_wgrad_compute"] = True
         kwargs["grad_reduce_in_fp32"] = args.accumulate_allreduce_grads_in_fp32
-        kwargs["check_for_nan_in_grad"] = args.check_for_nan_in_loss_and_grad
         kwargs["check_for_large_grads"] = args.check_for_large_grads
-        kwargs["num_buckets"] = args.ddp_num_buckets
-        kwargs["bucket_size"] = args.ddp_bucket_size
         kwargs["pad_buckets_for_high_nccl_busbw"] = args.ddp_pad_buckets_for_high_nccl_busbw
         kwargs["reduce_scatter_with_fp32_accumulation"] = args.ddp_reduce_scatter_with_fp32_accumulation
-        kwargs["param_name_patterns_for_fp32_local_accumulation"] = \
-            tuple(args.ddp_param_name_patterns_for_fp32_local_accumulation)
-        kwargs["average_in_collective"] = args.ddp_average_in_collective
-        # Megatron-FSDP arguments.
-        kwargs["megatron_fsdp_main_params_dtype"] = args.megatron_fsdp_main_params_dtype
-        kwargs["megatron_fsdp_main_grads_dtype"] = args.megatron_fsdp_main_grads_dtype
-        kwargs["megatron_fsdp_grad_comm_dtype"] = args.megatron_fsdp_grad_comm_dtype
-        if args.use_megatron_fsdp and args.megatron_fsdp_version == 1:
-            kwargs["megatron_fsdp_use_decoupled_grad"] = args.use_precision_aware_optimizer
-        if args.use_megatron_fsdp and args.cuda_graph_impl != "none":
-            # Run Megatron-FSDP in CUDA graph-safe mode. Avoids some graph-unsafe host-side
-            # operations (such as pointer dereferencing) that can break CUDA graph replay.
-            kwargs["megatron_fsdp_cuda_graph_mode"] = True
-            if args.cuda_graph_impl == "full_iteration":
-                # When using full-iteration CUDA graphs, Megatron-FSDP should not AG parameters
-                # during start_param_sync(), which is called during the DistOpt.step(). This
-                # causes an error when we wait() on a CUDA kernel launched in a stream beyond
-                # the scope of the full-iter / FWD-BWD CUDA graph capture.
-                kwargs["fsdp_all_gather_in_start_param_sync"] = False
-
-        return DistributedDataParallelConfig(**kwargs)
+        kwargs["param_name_patterns_for_fp32_local_accumulation"] = tuple(
+            args.ddp_param_name_patterns_for_fp32_local_accumulation
+        )
+    return config_class(**kwargs)
 
 
 def fault_tolerance_config_from_args(args: Namespace) -> FaultToleranceConfig:
@@ -1260,7 +1257,7 @@ def pretrain_cfg_container_from_args(
         rerunsm_kwargs["rerun_mode"] = "report_determinism_stats"
 
     optim_cfg = _default_config_from_args(OptimizerConfig, args)
-    ddp_config = get_megatron_ddp_config(args, use_torch_fsdp2=getattr(args, "use_torch_fsdp2", False))
+    data_parallel_config = get_megatron_data_parallel_config(args, use_torch_fsdp2=getattr(args, "use_torch_fsdp2", False))
 
     training = _default_config_from_args(TrainingConfig, args)
     if not getattr(args, "vision_pretraining", False):
@@ -1273,7 +1270,7 @@ def pretrain_cfg_container_from_args(
         optimizer=optim_cfg,
         scheduler=_default_config_from_args(SchedulerConfig, args),
         data=data_cfg,
-        ddp=ddp_config,
+        data_parallel=data_parallel_config,
         dist=deepcopy(_default_config_from_args(DistributedInitConfig, args)),
         rng=_default_config_from_args(RNGConfig, args),
         logger=deepcopy(_default_config_from_args(LoggerConfig, args)),
