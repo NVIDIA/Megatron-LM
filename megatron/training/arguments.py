@@ -1756,6 +1756,7 @@ def validate_args(args, defaults={}):
         warn_rank_0('enabling --no-load-optim when skipping training.')
     rl_cfg.validate_run(
         cuda_graph_impl=args.cuda_graph_impl,
+        recompute_granularity=args.recompute_granularity,
         micro_batch_size=args.micro_batch_size,
         global_batch_size=args.global_batch_size,
         train_iters=args.train_iters,

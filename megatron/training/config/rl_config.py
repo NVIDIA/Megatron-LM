@@ -280,6 +280,7 @@ class RLConfig:
         self,
         *,
         cuda_graph_impl: str | None,
+        recompute_granularity: str | None,
         micro_batch_size: int | None,
         global_batch_size: int | None,
         train_iters: int | None,
@@ -297,6 +298,20 @@ class RLConfig:
         # Training CGs only make sense if we build any CGs.
         if cuda_graph_impl == "none" and self.rl_training_cuda_graphs:
             raise ValueError("--rl-training-cuda-graphs is set but no CUDA graphs are being built.")
+
+        # A full activation recomputation recomputes whole layers, and a recomputed module may
+        # not cover a captured graph. RL admits it beside per-layer graphs only because it
+        # switches them off around the trainer's passes.
+        if (
+            self.rl_training_cuda_graphs
+            and recompute_granularity == "full"
+            and cuda_graph_impl in ("local", "transformer_engine")
+        ):
+            raise ValueError(
+                "--rl-training-cuda-graphs keeps the per-layer CUDA graphs on in the trainer's "
+                "passes, and --recompute-granularity full recomputes whole layers around them. "
+                "Drop --rl-training-cuda-graphs, or use --recompute-granularity selective."
+            )
 
         if self.rl_use_sequence_packing and micro_batch_size != 1:
             raise ValueError(
