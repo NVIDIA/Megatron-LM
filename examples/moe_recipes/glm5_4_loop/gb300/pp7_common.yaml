@@ -1,0 +1,33 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+# Each PP7/VPP4 stage owns a contiguous 32-GPU EP group.
+BASE: common.yaml
+DEPENDENCIES:
+  hardware:
+    gpu: GB300
+    num_gpus: 224
+    gpus_per_node: 4
+    num_nodes: 56
+ARGS:
+  pipeline_model_parallel_size: 7
+  cuda_graph_impl: full_iteration
+  loop_schedule: ring
+  loop_recompute_edges: true
+  optimizer: muon
+  expert_model_parallel_size: 32
+  loop_ring_separate_edges: true
+  microbatch_group_size_per_virtual_pipeline_stage: 8
+  pipeline_model_parallel_prewarm: true
+  dynamic_context_parallel: true
+  sequence_packing_scheduler: default_dynamic_cp
+  min_dynamic_context_parallel_size: 1
+  cuda_graph_static_dynamic_cp: true
+  cuda_graph_warmup_steps: 3
+  muon_momentum: '0.95'
+  muon_num_ns_steps: 5
+  muon_scale_mode: unit_rms_norm
+  muon_extra_scale_factor: '0.2'
+  muon_split_qkv_per_head: true
+  muon_split_mla_qkv: true
+  reuse_grad_buf_for_mxfp8_param_ag: true
+  no_overlap_p2p_communication: true

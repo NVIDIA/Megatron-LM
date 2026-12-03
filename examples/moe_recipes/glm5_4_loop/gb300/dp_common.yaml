@@ -1,0 +1,24 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+# Single-stage, 256-GB300 topology. Each DP recipe supplies its activation policy.
+BASE: common.yaml
+DEPENDENCIES:
+  hardware:
+    gpu: GB300
+    num_nodes: 64
+    gpus_per_node: 4
+    num_gpus: 256
+ARGS:
+  hybrid_layer_pattern: D-D-D-DEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDEDE/DE/DE/DE/DE/DE/DE/DE
+  pipeline_model_parallel_size: '1'
+  cuda_graph_impl: none
+  loop_schedule: standard
+  expert_model_parallel_size: '64'
+  cross_entropy_fusion_impl: linear
+  dsa_cudnn_topk_scratch_gib: '2'
+  dsa_indexer_reuse_checkpoint_topk: true
+  loop_compact_packed_window: true
+  loop_shard_packed_sparse_kv: true
+  moe_mok_checkpoint_forward_context: true
+  mtp_tv_head_chunk_size: '2048'
+  loop_ring_trim_cache_before_first_grad_sync: true

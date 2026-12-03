@@ -1,0 +1,32 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+# 128K AdamW with ZeRO-3. Only the prelude and coda replay, retaining the two core visits and all draft heads.
+BASE: dp_common.yaml
+ARGS:
+  seq_length: '131072'
+  global_batch_size: '64'
+  train_iters: '16'
+  context_parallel_size: '16'
+  optimizer: adam
+  varlen_mock_dataset_config_json: '{"mode":"distribution","type":"lognormal","min_seq_len":126977,"max_seq_len":126977,"mean_seq_len":126977,"lognormal_sigma":0.15}'
+  max_seqlen_per_dp_cp_rank: '8192'
+  sequence_packing_scheduler: dp_balanced
+  main_grads_dtype: fp32
+  adam_eps: 1e-08
+  num_workers: '0'
+  packed_document_padding_multiple: '512'
+  accumulate_allreduce_grads_in_fp32: true
+  use_megatron_fsdp: true
+  megatron_fsdp_version: '1'
+  data_parallel_sharding_strategy: optim_grads_params
+  expert_data_parallel_sharding_strategy: optim_grads_params
+  megatron_fsdp_accumulate_main_grad: true
+  megatron_fsdp_main_params_dtype: fp32
+  megatron_fsdp_main_grads_dtype: fp32
+  megatron_fsdp_grad_comm_dtype: fp32
+  ckpt_format: fsdp_dtensor
+  overlap_grad_reduce: true
+  overlap_param_gather: true
+  loop_standard_recompute_blocks: '*/-/-/*'
+  mtp_recompute_block_depths: '-'
+  mtp_recompute_tv_depths: '-'

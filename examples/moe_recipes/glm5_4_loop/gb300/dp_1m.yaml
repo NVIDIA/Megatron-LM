@@ -1,0 +1,41 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+# 1M Muon, 16 updates. Replay 26/28/28/24 trunk blocks, MTP bodies 1–4 and all seven draft heads.
+# Measured with CUDA 13.2, PyTorch 2.12.0a0+0291f960b6.nv26.04.48445190 and Transformer Engine 2.20.2+44f31bbe.
+BASE: dp_common.yaml
+ARGS:
+  seq_length: '1048576'
+  global_batch_size: '8'
+  train_iters: '16'
+  context_parallel_size: '64'
+  loop_recompute_edges: true
+  optimizer: muon
+  varlen_mock_dataset_config_json: '{"mode":"distribution","type":"lognormal","min_seq_len":1015809,"max_seq_len":1015809,"mean_seq_len":1015809,"lognormal_sigma":0.15}'
+  recompute_granularity: full
+  max_seqlen_per_dp_cp_rank: '16384'
+  dynamic_context_parallel: true
+  sequence_packing_scheduler: default_dynamic_cp
+  min_dynamic_context_parallel_size: '1'
+  cuda_graph_warmup_steps: '3'
+  muon_momentum: '0.95'
+  muon_num_ns_steps: '5'
+  muon_scale_mode: unit_rms_norm
+  muon_extra_scale_factor: '0.2'
+  muon_split_qkv_per_head: true
+  muon_split_mla_qkv: true
+  reuse_grad_buf_for_mxfp8_param_ag: true
+  recompute_method: uniform
+  recompute_num_layers: '8'
+  loop_ring_recompute_group_sizes:
+  - '8'
+  - '4'
+  - '4'
+  - '4'
+  chunked_optimizer_state_offload: true
+  optimizer_state_offload_fraction: '0.75'
+  optimizer_state_offload_chunk_size_mb: '256'
+  tensor_parallel_num_weight_shards: '1'
+  expert_tensor_parallel_num_weight_shards: '1'
+  loop_standard_recompute_blocks: '*/*/*/*'
+  mtp_recompute_block_depths: 1-4
+  mtp_recompute_tv_depths: '*'

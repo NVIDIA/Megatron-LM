@@ -1,0 +1,20 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+# Checkpoint prelude, first core visit and coda. Retain the second core visit and TV heads.
+BASE: pp7_common.yaml
+ARGS:
+  hybrid_layer_pattern: D-D-|D-DEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|/DE/DE/DE/DE/DE/DE/DE
+  seq_length: 4096
+  global_batch_size: 2048
+  train_iters: 32
+  context_parallel_size: 16
+  cross_entropy_fusion_impl: native
+  loop_ring_recompute_plan: CCnC/CCnC/CCnC/CCnC/CCnC/CCnC/CCnC
+  varlen_mock_dataset_config_json: '{"mode":"distribution","type":"lognormal","min_seq_len":3969,"max_seq_len":3969,"mean_seq_len":3969,"lognormal_sigma":0.15}'
+  recompute_granularity: selective
+  recompute_modules: layernorm
+  dsa_cudnn_topk_scratch_gib: 8
+  max_seqlen_per_dp_cp_rank: 4096
+  num_workers: 0
+  grad_reduce_in_bf16: true
+  main_grads_dtype: fp32

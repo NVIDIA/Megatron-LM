@@ -1,0 +1,21 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+# Measured runtime environment. Artifact versions and installation paths follow GLM-5.2.
+ENV_VARS:
+  CUDA_DEVICE_MAX_CONNECTIONS: '8'
+  CUDNN_PATH: /usr/lib/aarch64-linux-gnu
+  DG_JIT_CACHE_DIR: ${DG_JIT_CACHE_DIR}
+  MEGATRON_USE_UV: '0'
+  NCCL_BUFFSIZE: '1048576'
+  NCCL_GRAPH_REGISTER: '0'
+  NCCL_NVLS_ENABLE: '0'
+  NVTE_ALLOW_NONDETERMINISTIC_ALGO: '1'
+  NVTE_CPU_OFFLOAD_V1: '0'
+  NVTE_CUTEDSL_FUSED_GROUPED_MLP: '1'
+  NVTE_FUSED_ATTN: '1'
+  NVTE_NORM_BWD_USE_CUDNN: '1'
+  NVTE_NORM_FWD_USE_CUDNN: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  PYTHONPATH: ${GLM52_DEPENDENCIES}/env:${GLM52_DEPENDENCIES}/mixture-of-kittens:${GLM52_DEPENDENCIES}/emerging_optimizers-0.5.0a0-py3-none-any.whl:${GLM52_DEEPSELECT}/site:${GLM52_DEEPGEMM}/site:${MEGATRON_ROOT}
+  PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True,graph_capture_record_stream_reuse:True
+  TORCH_NCCL_AVOID_RECORD_STREAMS: '0'

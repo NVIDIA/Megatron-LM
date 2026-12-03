@@ -1,0 +1,30 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+# Checkpoint all four visits and seven MTP bodies. Retain the seven chunked TV head projections.
+BASE: pp7_common.yaml
+ARGS:
+  hybrid_layer_pattern: D-D-|D-DEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|DEDEDEDE|/DE/DE/DE/DE/DE/DE/DE
+  seq_length: 1048576
+  global_batch_size: 8
+  train_iters: 32
+  context_parallel_size: 32
+  cross_entropy_fusion_impl: linear
+  loop_ring_recompute_plan: CCCC/CCCC/CCCC/CCCC/CCCC/CCCC/CCCC
+  varlen_mock_dataset_config_json: '{"mode":"distribution","type":"lognormal","min_seq_len":1015809,"max_seq_len":1015809,"mean_seq_len":1015809,"lognormal_sigma":0.15}'
+  recompute_granularity: full
+  dsa_cudnn_topk_scratch_gib: 2
+  max_seqlen_per_dp_cp_rank: 32768
+  recompute_method: uniform
+  recompute_num_layers: 8
+  dsa_indexer_reuse_checkpoint_topk: true
+  loop_compact_packed_window: true
+  loop_shard_packed_sparse_kv: true
+  loop_recompute_ring_gates: true
+  moe_mok_checkpoint_forward_context: true
+  mtp_tv_head_chunk_size: 2048
+  loop_ring_recompute_group_sizes:
+  - 8
+  - 4
+  - 4
+  - 4
+  loop_ring_trim_cache_before_first_grad_sync: true
