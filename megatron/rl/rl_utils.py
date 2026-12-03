@@ -843,6 +843,20 @@ def colocated_inference(
     train_state = get_train_state()
     nvtx_range = get_nvtx_range()
 
+    if optimizer is not None:
+        # An optimizer step leaves the overlapped parameter all-gathers to the next training
+        # forward. Finish them before the offload below, which takes away what some of them
+        # need. Once: neither the refit nor the inference mode repeats it.
+        with torch.no_grad(), nvtx_range("rl/synchronize-inference-parameters", time=True):
+            optimizer.prepare_model_params_for_param_sync()
+            for model_chunk in model:
+                # Non-overlapped gathers already completed in optimizer.step().
+                if (
+                    isinstance(model_chunk, DistributedDataParallel)
+                    and model_chunk.ddp_config.overlap_param_gather
+                ):
+                    model_chunk.start_param_sync(force_sync=True)
+
     if cfg.rl.rl_offload_optimizer_during_inference:
         with nvtx_range("rl/offload-optimizer-before-inference", time=True):
             if not cfg.rl.rl_training_cuda_graphs:
@@ -874,15 +888,11 @@ def colocated_inference(
     else:
         inference_model = model
 
-    inference_pg_collection = get_attr_wrapped_model(inference_model[0], "pg_collection")
-    pg_size = get_pg_size(inference_pg_collection.ep)
-    assert (n_prompts % pg_size == 0), f"{n_prompts=} must be divisible by {pg_size=}"
-
     with nvtx_range("rl/rollout-collection", time=True):
         loop = get_asyncio_loop()
         with megatron_rl_inference_mode(
             inference_model,
-            optimizer,
+            None,  # synchronized and offloaded above
             args.cuda_graph_impl,
             False, # offload optimizer during rollout collection is handled above
             training_model=model if has_separate_inference_model else None,
@@ -2774,6 +2784,8 @@ def prepare_data_for_update(
 
             if is_batch_invariant_mode_enabled():
                 dtype = torch.float32
+            elif getattr(args, "logit_dtype", None) is not None:
+                dtype = args.logit_dtype
             else:
                 dtype = (
                     torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else torch.float32)
@@ -3147,6 +3159,16 @@ def evaluate_rollouts(
         # Swap the training weights onto the inference model first.
         inf_core = unwrap_model(inference_model[0])
         _maybe_prefetch_separate_inference_model_weights(inf_core, to_cpu=False)
+        if optimizer is not None:
+            # The refit reads the training weights: finish their overlapped gathers first.
+            with torch.no_grad():
+                optimizer.prepare_model_params_for_param_sync()
+                for model_chunk in model:
+                    if (
+                        isinstance(model_chunk, DistributedDataParallel)
+                        and model_chunk.ddp_config.overlap_param_gather
+                    ):
+                        model_chunk.start_param_sync(force_sync=True)
         refit_inference_model(model, inference_model, get_args())
         eval_model, training_model = inference_model, model
     evaluate_and_print_results_rl(
@@ -3255,7 +3277,7 @@ def calculate_grpo_loss(
 @contextmanager
 def megatron_rl_inference_mode(
     model: list[LanguageModule],
-    optimizer: MegatronOptimizer,
+    optimizer: Optional[MegatronOptimizer],
     cuda_graph_impl: str,
     offload_optimizer_during_inference: bool,
     training_model: Optional[list[LanguageModule]] = None,
@@ -3264,7 +3286,8 @@ def megatron_rl_inference_mode(
 
     Args:
         model: model to prepare for inference (may be separate inference model).
-        optimizer: optimizer used to train the model.
+        optimizer: optimizer used to train the model; None when the caller has synchronized
+            its parameters and offloaded it.
         cuda_graph_impl: which cuda graph implementation to use.
         offload_optimizer_during_inference: move optimizer to cpu during inference or not.
         training_model: training model (if separate from inference model). Used to offload
@@ -3356,7 +3379,7 @@ def megatron_rl_inference_mode(
         logger.debug(f"[{dist.get_rank()}] Entered inference mode")
         yield inference_interface
 
-        with nvtx_range("rl/suspend-engine", time=True):
+        with nvtx_range("rl/suspend-engine", time=dist.get_rank() == 0):
             loop.run_until_complete(inference_interface.suspend())
 
         if cuda_graph_impl != "none" and not cfg.rl.rl_training_cuda_graphs:
