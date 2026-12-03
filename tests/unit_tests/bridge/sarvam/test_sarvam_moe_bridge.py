@@ -491,6 +491,21 @@ class TestSarvamMoEBuilderConfig:
         assert exported["n_group"] == 1
         assert exported["topk_group"] == 1
 
+    def test_export_of_an_unchanged_model_reproduces_the_release_config(self):
+        reference = dict(_SARVAM_30B_CONFIG)
+        model_config = SarvamMoEBridge().hf_config_to_model_config(SimpleNamespace(**reference))
+
+        exported = conform_config_to_reference(
+            SarvamMoEBridge.megatron_to_hf_config(model_config), reference
+        )
+
+        changed = {
+            key: (value, exported[key])
+            for key, value in reference.items()
+            if exported[key] != value
+        }
+        assert changed == {}
+
     def test_default_layer_spec_is_the_dense_first_decoder_block_spec(self):
         hf_config = _sarvam_30b_config(num_hidden_layers=4, num_experts=8, num_experts_per_tok=2)
         model_config = SarvamMoEBridge().hf_config_to_model_config(hf_config)

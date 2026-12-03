@@ -113,6 +113,21 @@ class SarvamMLABridge(MegatronModelBridge):
         )
         return config_kwargs
 
+    @classmethod
+    def megatron_to_hf_config(cls, model_config: BridgeGPTMLAModelConfig) -> dict[str, Any]:
+        """Convert the Megatron config to a Hugging Face Sarvam MLA config dict.
+
+        The release's config derives its head sizes from the MLA dimensions: ``head_dim`` is
+        the latent attention head size ``kv_lora_rank + qk_rope_head_dim`` that vLLM's MLA
+        reads, and ``q_head_dim`` is ``qk_nope_head_dim + qk_rope_head_dim``. The shared
+        mapping would write ``kv_channels`` (``hidden_size // num_attention_heads``) as
+        ``head_dim``.
+        """
+        hf_cfg = super(SarvamMLABridge, cls).megatron_to_hf_config(model_config)
+        hf_cfg["head_dim"] = model_config.kv_lora_rank + model_config.qk_pos_emb_head_dim
+        hf_cfg["q_head_dim"] = model_config.qk_head_dim + model_config.qk_pos_emb_head_dim
+        return hf_cfg
+
     def mapping_registry(self) -> MegatronMappingRegistry:
         """Map Sarvam MLA's Hugging Face parameters to Megatron's GPT model."""
         param_mappings = {

@@ -26,6 +26,7 @@ import torch.nn.functional as F
 
 from megatron.bridge.models.common.base import ModelConfig
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.models.conversion.utils import conform_config_to_reference
 from megatron.bridge.models.deepseek.attention import get_deepseek_decoder_block_spec
 from megatron.bridge.models.gpt.model_config import BridgeGPTMLAModelConfig
 from megatron.bridge.models.sarvam.sarvam_mla_bridge import SarvamMLABridge
@@ -226,6 +227,33 @@ class TestSarvamMLABridge:
         assert restored.transformer.rotary_base == 10000.0
         assert restored.rotary_scaling_factor == 40
         assert restored.q_lora_rank is None
+
+    def test_export_writes_the_release_head_sizes(self):
+        """head_dim is the latent attention head size vLLM's MLA reads, not kv_channels."""
+        model_config = SarvamMLABridge().hf_config_to_model_config(_sarvam_mla_config())
+        assert model_config.kv_channels == 64
+
+        hf_cfg = SarvamMLABridge.megatron_to_hf_config(model_config)
+
+        # kv_lora_rank + qk_rope_head_dim and qk_nope_head_dim + qk_rope_head_dim.
+        assert hf_cfg["head_dim"] == 512 + 64
+        assert hf_cfg["q_head_dim"] == 128 + 64
+
+    def test_export_of_an_unchanged_model_reproduces_the_release_config(self):
+        hf_config = _sarvam_mla_config()
+        reference = vars(hf_config)
+        model_config = SarvamMLABridge().hf_config_to_model_config(hf_config)
+
+        exported = conform_config_to_reference(
+            SarvamMLABridge.megatron_to_hf_config(model_config), reference
+        )
+
+        changed = {
+            key: (value, exported[key])
+            for key, value in reference.items()
+            if exported[key] != value
+        }
+        assert changed == {}
 
     def test_model_config_requires_torch_dtype_attribute(self):
         """torch_dtype is required for dtype mapping."""
