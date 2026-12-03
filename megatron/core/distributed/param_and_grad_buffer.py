@@ -18,7 +18,7 @@ import megatron.core.nccl_allocator as nccl_allocator
 from megatron.core import parallel_state
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.rerun_state_machine import get_rerun_state_machine
-from megatron.core.utils import log_single_rank
+from megatron.core.utils import latest_routed_forward_gather, log_single_rank
 
 from .._rank_utils import warn_single_rank
 from ..fp4_utils import (
@@ -57,6 +57,31 @@ def _grad_sync_stream() -> torch.cuda.Stream:
     if _GRAD_SYNC_STREAM is None:
         _GRAD_SYNC_STREAM = torch.cuda.Stream()
     return _GRAD_SYNC_STREAM
+
+
+# Issues the param all-gathers that wait on an event (start_param_sync).
+_PARAM_GATHER_STREAM = None
+# Whether the dense param all-gather gate engaged / found no routed gather to wait on (logged
+# once each).
+_DENSE_GATHER_GATE_LOGGED = {"engaged": False, "idle": False}
+
+
+def _param_gather_stream() -> torch.cuda.Stream:
+    """The stream that issues param all-gathers waiting on an event (start_param_sync)."""
+    global _PARAM_GATHER_STREAM
+    if _PARAM_GATHER_STREAM is None:
+        _PARAM_GATHER_STREAM = torch.cuda.Stream()
+    return _PARAM_GATHER_STREAM
+
+
+def _log_dense_gather_gate_once(kind: str, message: str) -> None:
+    """Log one rank-0 warning per kind for gtp_remat_dense_param_gather_after_expert_gather."""
+    if _DENSE_GATHER_GATE_LOGGED[kind]:
+        return
+    _DENSE_GATHER_GATE_LOGGED[kind] = True
+    log_single_rank(
+        logger, logging.WARNING, f"gtp_remat_dense_param_gather_after_expert_gather: {message}"
+    )
 
 
 try:
@@ -286,6 +311,12 @@ class _ParamAndGradBucketGroup:
         self.nonfinite_grad_slots = ()
 
         self.next_param_gather_bucket_group = None
+        # Set by DDP for a dense (non-expert) group under
+        # gtp_remat_dense_param_gather_after_expert_gather: its overlapped param all-gather waits
+        # on the latest routed-expert forward GTP weight gather (start_param_sync). Never on an
+        # expert group: that gather waits on the expert group's own param all-gather.
+        self.gather_after_routed_forward_gather = False
+        self._param_syncs_started = 0
         # Set in DistributedDataParallel.__init__ when reduce_scatter_with_fp32_accumulation is on:
         # points to the bucket group whose grad-reduce was dispatched immediately before mine in
         # the backward pass. start_grad_sync drains this predecessor before dispatching its own
@@ -530,6 +561,30 @@ class _ParamAndGradBucketGroup:
 
         async_op = self.ddp_config.overlap_param_gather and not force_sync
 
+        # Both gathers share each GPU's network rail, and the routed-expert one is the one the
+        # compute stream needs first: this group's params are read later, at its pre-hook.
+        gather_stream = None
+        if async_op and self.gather_after_routed_forward_gather:
+            self._param_syncs_started += 1
+            routed_gather = latest_routed_forward_gather()
+            if routed_gather is not None:
+                gather_stream = _param_gather_stream()
+                gather_stream.wait_stream(torch.cuda.current_stream())
+                gather_stream.wait_event(routed_gather)
+                _log_dense_gather_gate_once(
+                    "engaged",
+                    "dense DP param all-gathers wait on the latest routed-expert forward "
+                    "GTP weight gather.",
+                )
+            elif self._param_syncs_started > 1:
+                # The first step's first gathers precede every expert gather; later ones find
+                # none only when no routed-expert forward gather is asynchronous.
+                _log_dense_gather_gate_once(
+                    "idle",
+                    "no asynchronous routed-expert forward GTP weight gather to wait on, so "
+                    "dense DP param all-gathers are issued ungated.",
+                )
+
         if not self.ddp_config.use_distributed_optimizer:
             # Legacy layer-wise optimizer path: use all_gather for variable-size
             # param gather.  Once all layerwise call sites set
@@ -630,9 +685,15 @@ class _ParamAndGradBucketGroup:
             # Standard distributed optimizer path: use _coalescing_manager.
             # all_gather_into_tensor writes directly into a contiguous output buffer and
             # does not need a copy-back step, so coalescing works correctly.
-            with _coalescing_manager(
-                self.intra_distributed_optimizer_instance_group, async_ops=async_op
-            ) as cm:
+            stream_context = (
+                torch.cuda.stream(gather_stream) if gather_stream is not None else nullcontext()
+            )
+            with (
+                stream_context,
+                _coalescing_manager(
+                    self.intra_distributed_optimizer_instance_group, async_ops=async_op
+                ) as cm,
+            ):
                 for idx, bucket in enumerate(self.buckets):
                     if self.cached_param_buffer_shard_list[idx] is None:
                         self.cached_param_buffer_shard_list[idx] = shard_buffer(

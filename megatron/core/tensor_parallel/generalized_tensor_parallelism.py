@@ -62,6 +62,8 @@ from megatron.core.utils import (
     ensure_params_ready,
     log_on_each_pipeline_stage,
     log_single_rank,
+    note_routed_forward_gather,
+    reset_routed_forward_gather,
     resolve_gtp_pad_for_alignment,
 )
 
@@ -2593,6 +2595,8 @@ class GTPShardedParam(torch.nn.Parameter):
                 event = self._recompute_ag_event if recompute else self.ag_event
                 event.record()
                 handle = None
+                if self.is_routed_expert and fwd and not recompute:
+                    self._note_routed_forward_gather(event)
 
         result = results if self.is_routed_expert else results[0]
 
@@ -2604,6 +2608,15 @@ class GTPShardedParam(torch.nn.Parameter):
 
         nvtx_range_pop(f"{nvtx_label}.all_gather_weight")
         return result, handle
+
+    @staticmethod
+    def _note_routed_forward_gather(event) -> None:
+        """Let the dense DDP param all-gathers issued next wait on this routed forward gather.
+
+        Never in a recompute forward: it runs in backward, where no param all-gather runs.
+        """
+        if not in_activation_recompute_phase():
+            note_routed_forward_gather(event)
 
     def _gtp_remat_group(self):
         """Return the gather process group, cached on the anchor."""
@@ -2807,6 +2820,8 @@ class GTPShardedParam(torch.nn.Parameter):
             if handle is not None:
                 handle.wait()
             self._lookahead_event.record()
+        if self.is_routed_expert:
+            self._note_routed_forward_gather(self._lookahead_event)
         self._lookahead = (results, seq)
         _GTP_LOOKAHEADS.add(self)
 
@@ -3185,6 +3200,8 @@ class GTPShardedParam(torch.nn.Parameter):
             if handle is not None:
                 handle.wait()
             self.ag_event.record()
+        if fwd and any(member.is_routed_expert for member in members):
+            self._note_routed_forward_gather(self.ag_event)
         self._prefetch_handle = GTPShardHandle(None, shards)
         for member in members[1:]:
             member._gather_batch_leader = self
@@ -4682,6 +4699,7 @@ def reset_gtp_state():
     _release_held_gathers()
     _drop_lookaheads()
     _LOOKAHEAD_AT.clear()
+    reset_routed_forward_gather()
     _FWD_CONSUMES.update(seq=0, phase=False, last=None, idle_fences=0)
     clear_graph_wgrad_rings()
     clear_eager_wgrad_rings()

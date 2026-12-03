@@ -91,6 +91,13 @@ class DistributedDataParallelConfig:
        over the wire (using an all-to-all to keep total communication overhead in line
        with the standard ring implementation) but performs accumulation locally in FP32."""
 
+    gtp_remat_dense_param_gather_after_expert_gather: bool = False
+    """Make each dense (non-expert) bucket group's overlapped param all-gather wait on the
+       latest routed-expert forward GTP weight gather, so that the gather the compute stream
+       needs next is not slowed by a param all-gather sharing the network rail. Requires
+       overlap_param_gather, use_distributed_optimizer and expert GTP_remat
+       (expert_tensor_parallel_num_weight_shards above expert_tensor_parallel_size)."""
+
     reduce_scatter_with_fp32_accumulation_on_comm_stream: bool = False
     """With reduce_scatter_with_fp32_accumulation and overlap_grad_reduce, run each bucket's
        fp32 sum and copy on a per-group reduction stream right after its all-to-all, so that

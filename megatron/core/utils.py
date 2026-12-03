@@ -3361,3 +3361,29 @@ def ensure_params_ready(params: Iterable[Any]) -> None:
             continue
         fired.add(id(callback))
         callback()
+
+
+# Completion event of the latest routed-expert forward GTP weight gather.
+_ROUTED_FWD_GATHER_EVENT: Optional[torch.cuda.Event] = None
+
+
+def note_routed_forward_gather(event: torch.cuda.Event) -> None:
+    """Note ``event``, recorded when a routed-expert forward GTP weight gather completes.
+
+    Dense DP param all-gathers issued after this wait on it (``latest_routed_forward_gather``)
+    under ``gtp_remat_dense_param_gather_after_expert_gather``. Kept here so that DDP does not
+    import GTP.
+    """
+    global _ROUTED_FWD_GATHER_EVENT
+    _ROUTED_FWD_GATHER_EVENT = event
+
+
+def latest_routed_forward_gather() -> Optional[torch.cuda.Event]:
+    """The event of the latest noted routed-expert forward gather, or None before the first."""
+    return _ROUTED_FWD_GATHER_EVENT
+
+
+def reset_routed_forward_gather() -> None:
+    """Forget the noted routed-expert forward gather (a rebuilt model starts with none)."""
+    global _ROUTED_FWD_GATHER_EVENT
+    _ROUTED_FWD_GATHER_EVENT = None

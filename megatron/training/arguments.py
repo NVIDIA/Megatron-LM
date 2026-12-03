@@ -2999,6 +2999,12 @@ def _add_distributed_args(parser):
                        help='With --ddp-reduce-scatter-with-fp32-accumulation and --overlap-grad-reduce, '
                        'run each bucket\'s FP32 sum on a reduction stream right after its all-to-all, '
                        'so waiting on the reduce-scatter is an event wait on the caller\'s stream.')
+    group.add_argument('--gtp-remat-dense-param-gather-after-expert-gather', action='store_true',
+                       default=False,
+                       help='Make each dense DP bucket group\'s overlapped param all-gather wait on '
+                       'the latest routed-expert forward GTP weight gather, so the two do not share '
+                       'the network rail. Requires --overlap-param-gather, '
+                       '--use-distributed-optimizer and expert GTP_remat.')
     group.add_argument('--gtp-remat-reduce-scatter-with-fp32-accumulation', action='store_true',
                        default=False, help='Same trade as --ddp-reduce-scatter-with-fp32-accumulation, but for '
                        'the wgrad reduce-scatter GTP weight-remat performs over the gtp_remat axis: send '

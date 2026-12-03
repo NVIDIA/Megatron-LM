@@ -68,6 +68,35 @@ def test_fp32_accumulation_reduction_on_comm_stream_needs_its_reduce_scatter(mis
         DistributedDataParallel(model_config, ddp_config, TestModel(8, 8))
 
 
+@pytest.mark.parametrize("missing", ["overlap_param_gather", "use_distributed_optimizer"])
+def test_dense_param_gather_after_expert_gather_needs_overlapped_distributed_gather(missing):
+    kwargs = dict(
+        overlap_param_gather=True,
+        overlap_grad_reduce=True,
+        use_distributed_optimizer=True,
+        gtp_remat_dense_param_gather_after_expert_gather=True,
+    )
+    kwargs[missing] = False
+    ddp_config = DistributedDataParallelConfig(**kwargs)
+    model_config = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=1)
+    with pytest.raises(
+        ValueError, match=f"gtp_remat_dense_param_gather_after_expert_gather requires {missing}"
+    ):
+        DistributedDataParallel(model_config, ddp_config, TestModel(8, 8))
+
+
+def test_dense_param_gather_after_expert_gather_needs_expert_gtp():
+    ddp_config = DistributedDataParallelConfig(
+        overlap_param_gather=True,
+        overlap_grad_reduce=True,
+        use_distributed_optimizer=True,
+        gtp_remat_dense_param_gather_after_expert_gather=True,
+    )
+    model_config = TransformerConfig(num_layers=1, hidden_size=8, num_attention_heads=1)
+    with pytest.raises(ValueError, match="requires expert GTP_remat"):
+        DistributedDataParallel(model_config, ddp_config, TestModel(8, 8))
+
+
 class TestDistributedDataParallel:
     @classmethod
     def setup_class(cls):

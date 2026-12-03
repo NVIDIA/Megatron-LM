@@ -133,6 +133,19 @@ class DistributedDataParallel(_BaseDataParallel):
                         f"reduce_scatter_with_fp32_accumulation_on_comm_stream requires {name}"
                     )
 
+        if ddp_config.gtp_remat_dense_param_gather_after_expert_gather:
+            for name in ("overlap_param_gather", "use_distributed_optimizer"):
+                if not getattr(ddp_config, name):
+                    raise ValueError(
+                        f"gtp_remat_dense_param_gather_after_expert_gather requires {name}"
+                    )
+            if getattr(config, "expert_gtp_weight_remat_size", 1) <= 1:
+                raise ValueError(
+                    "gtp_remat_dense_param_gather_after_expert_gather requires expert "
+                    "GTP_remat: expert_tensor_parallel_num_weight_shards above "
+                    "expert_tensor_parallel_size"
+                )
+
         if config.moe_virtual_expert_load_balance and config.fp8:
             if not ddp_config.fp8_param_gather:
                 raise ValueError(
@@ -427,6 +440,9 @@ class DistributedDataParallel(_BaseDataParallel):
                 self.ddp_config.reduce_scatter_with_fp32_accumulation
             ),
         )
+        if self.ddp_config.gtp_remat_dense_param_gather_after_expert_gather:
+            for bucket_group in self.bucket_groups:
+                bucket_group.gather_after_routed_forward_gather = True
 
         if self.ddp_config.num_distributed_optimizer_instances > 1:
             assert (
