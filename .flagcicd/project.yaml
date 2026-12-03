@@ -160,8 +160,11 @@ test_groups:
 - name: transformer
   description: Transformer blocks, attention, and layer specifications.
   paths:
+  - megatron/core/context_parallel/
   - megatron/core/transformer/
   test_targets:
+  - tests/unit_tests/context_parallel/
+  - tests/unit_tests/determinism/
   - tests/unit_tests/transformer/
   depends_on:
   - models

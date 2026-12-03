@@ -310,7 +310,9 @@ test_matrix:
       # Category: group-level opt-out (directory-level ignore), measured.
       # Owner: to be registered during per-platform baseline calibration.
       # Re-enable: ignore the two failing files above, locate the SIGABRT
-      #   trigger, then delete the entry below to run this group.
+      #   trigger, then delete the entries below to run this group.
+      - tests/unit_tests/context_parallel/
+      - tests/unit_tests/determinism/
       - tests/unit_tests/transformer/
 
       # [onboarded 2026-12-02, worker33020 S5000, image dev-musa-py3.10-20260917,

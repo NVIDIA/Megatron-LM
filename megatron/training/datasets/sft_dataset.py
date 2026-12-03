@@ -1,6 +1,7 @@
 # Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
 
-import atexit, json
+import atexit
+import json
 from collections import Counter
 from typing import Any, Dict, Optional
 
@@ -117,7 +118,6 @@ class SFTDataset(MegatronDataset):
             tokens_list = tokens.tolist()
             targets_list = targets.tolist()
 
-
             pack_tokens.extend(tokens_list)
             pack_targets.extend(targets_list)
 
@@ -181,12 +181,17 @@ class SFTDataset(MegatronDataset):
         adjacent_diffs = cu_seqlens[1:] - cu_seqlens[:-1]
         max_seqlen = adjacent_diffs.max()  # max_seqlen is a 0-D tensor
 
+        # Repeat the final offset so default_collate can stack samples with different
+        # document counts. The packed batch merge removes the repeated offsets.
+        padded_cu_seqlens = torch.full((pack_length + 1,), pack_length, dtype=torch.int32)
+        padded_cu_seqlens[: cu_seqlens.numel()] = cu_seqlens
+
         return {
             'tokens': input_ids,
             'labels': labels,
             # 'attention_mask': attention_mask,  # PyTorch collate cannot handle NoneType
             'loss_mask': loss_mask,
             'position_ids': position_ids,
-            'cu_seqlens': cu_seqlens,
+            'cu_seqlens': padded_cu_seqlens,
             'max_seqlen': max_seqlen,
         }

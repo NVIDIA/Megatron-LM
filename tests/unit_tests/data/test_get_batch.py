@@ -2,18 +2,29 @@
 
 import os
 import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
-from megatron.core import mpu
+from megatron.core import mpu, parallel_state
+from megatron.core.context_parallel import get_batches_on_this_cp_rank
+from megatron.core.context_parallel.utils import (
+    _build_packed_seq_params,
+    _get_batch_on_this_cp_rank_contiguous,
+)
 from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+from megatron.core.utils import (
+    _get_batch_on_this_cp_rank_per_sequence_balancing,
+    flatten_batch_for_packed_sequences,
+)
 from megatron.plugin.platform import get_platform
 from megatron.training.arguments import parse_args, validate_args
 from megatron.training.global_vars import destroy_global_vars, set_global_variables
+from pretrain_gpt import BATCH_KEYS
 from pretrain_hybrid import get_batch
-from tests.unit_tests.test_utilities import Utils
-
+from tests.unit_tests.test_utilities import Utils, get_current_device
 
 cur_platform = get_platform()
 
@@ -143,8 +154,7 @@ def create_sft_data_iterator(max_seq_length: int = 1024, cp_size: int = 1):
 
     # Add batch dimension to all per-sample tensors to mimic DataLoader default_collate.
     # The dataset emits cu_seqlens as 1-D (S+1,) and max_seqlen as 0-D; default_collate
-    # stacks them with a leading batch dim of 1. get_batch_on_this_tp_rank's sender is
-    # responsible for squeezing the batch dim of cu_seqlens before broadcast.
+    # stacks them with a leading batch dim of 1, preserved during TP broadcast.
     batch = {
         "tokens": tokens.unsqueeze(0),
         "labels": labels.unsqueeze(0),
@@ -737,3 +747,476 @@ def test_hybrid_cp_batch(tp_size, cp_size, seq_length, create_attention_mask):
         assert hybrid_cp_group is None
 
     Utils.destroy_model_parallel()
+
+
+######## FlagScale Begin ########
+@pytest.mark.parametrize('tp,pp', [(1, 1), (2, 1), (1, 2)])
+def test_inter_document_gpt_uses_per_sequence_balancing(tp, pp, monkeypatch):
+    model_parallel_size = tp * pp * 2
+    if Utils.world_size % model_parallel_size:
+        pytest.skip('requires the requested TP/PP/CP topology')
+    from pretrain_gpt import get_batch as get_gpt_batch
+
+    args = initialize_test_environment(
+        tp, pp, 2, 8, 1, global_batch_size=Utils.world_size // model_parallel_size
+    )
+    try:
+        args.dataloader_inter_document_masking = True
+        device = get_current_device()
+
+        def unexpected_per_document_split(*args, **kwargs):
+            pytest.fail('unaligned metadata reached the per-document sharder')
+
+        monkeypatch.setattr(
+            'megatron.core.utils._get_batch_on_this_cp_rank_per_document_balancing',
+            unexpected_per_document_split,
+        )
+        tokens = torch.arange(8, device=device).view(1, 8)
+        sample = dict(
+            tokens=tokens,
+            labels=tokens.clone(),
+            loss_mask=torch.ones_like(tokens, dtype=torch.float32),
+            position_ids=tokens.clone(),
+            cu_seqlens=torch.tensor([[0, 3, 8]], device=device, dtype=torch.int32),
+            max_seqlen=torch.tensor([5], device=device, dtype=torch.int32),
+        )
+        batch = dict(zip(BATCH_KEYS, get_gpt_batch(iter([sample]))))
+        expected = [0, 1, 6, 7] if parallel_state.get_context_parallel_rank() == 0 else [2, 3, 4, 5]
+        assert batch['cu_seqlens'].tolist() == [[0, 3, 8]]
+        if parallel_state.is_pipeline_first_stage():
+            assert batch['tokens'].tolist() == [expected]
+        if parallel_state.is_pipeline_last_stage():
+            assert batch['labels'].tolist() == [expected]
+    finally:
+        Utils.destroy_model_parallel()
+
+
+######## FlagScale End ########
+
+
+@pytest.mark.parametrize("micro_batch_size", [1, 2, 4])
+@pytest.mark.parametrize("seq_length", [16, 1024])
+def test_flatten_batch_for_packed_sequences(micro_batch_size, seq_length):
+    """Verify that flatten_batch_for_packed_sequences correctly merges
+    cu_seqlens across samples and flattens sequence-dimension tensors.
+    """
+    # Each sample: tokens = range(seq_length), two documents per sample.
+    tokens = (
+        torch.arange(seq_length, dtype=torch.int64)
+        .unsqueeze(0)
+        .expand(micro_batch_size, -1)
+        .clone()
+    )
+    labels = tokens.clone()
+    loss_mask = torch.ones(micro_batch_size, seq_length, dtype=torch.float32)
+    position_ids = (
+        torch.arange(seq_length, dtype=torch.int64)
+        .unsqueeze(0)
+        .expand(micro_batch_size, -1)
+        .clone()
+    )
+    half = seq_length // 2
+    cu_seqlens = torch.tensor([[0, half, seq_length]] * micro_batch_size, dtype=torch.int32)
+    max_seqlen = torch.tensor([half] * micro_batch_size, dtype=torch.int32)
+
+    batch = {
+        'tokens': tokens,
+        'labels': labels,
+        'loss_mask': loss_mask,
+        'position_ids': position_ids,
+        'cu_seqlens': cu_seqlens,
+        'max_seqlen': max_seqlen,
+    }
+    result = flatten_batch_for_packed_sequences(batch)
+
+    total_tokens = micro_batch_size * seq_length
+
+    # Sequence-dimension tensors are flattened to (1, mbs * seq_length).
+    assert result['tokens'].shape == (1, total_tokens)
+    assert result['labels'].shape == (1, total_tokens)
+    assert result['loss_mask'].shape == (1, total_tokens)
+    assert result['position_ids'].shape == (1, total_tokens)
+
+    # cu_seqlens is 2-D (1, N), starts at 0, ends at total_tokens.
+    assert result['cu_seqlens'].dim() == 2
+    assert result['cu_seqlens'].shape[0] == 1
+    assert result['cu_seqlens'][0, 0].item() == 0
+    assert result['cu_seqlens'][0, -1].item() == total_tokens
+
+    # Each sample contributes 3 cu_seqlens entries; the first sample's
+    # leading zero is kept while subsequent samples' leading zeros are
+    # dropped, so total entries = 3 + (mbs - 1) * 2.
+    expected_entries = 3 + (micro_batch_size - 1) * 2
+    assert result['cu_seqlens'].shape[1] == expected_entries
+
+    # Verify offsets: sample i's boundaries are offset by i * seq_length.
+    for i in range(micro_batch_size):
+        offset = i * seq_length
+        if i == 0:
+            assert result['cu_seqlens'][0, 0].item() == 0
+            assert result['cu_seqlens'][0, 1].item() == half
+            assert result['cu_seqlens'][0, 2].item() == seq_length
+        else:
+            base = 3 + (i - 1) * 2
+            assert result['cu_seqlens'][0, base].item() == offset + half
+            assert result['cu_seqlens'][0, base + 1].item() == offset + seq_length
+
+    # max_seqlen is reduced to a single value.
+    assert result['max_seqlen'].numel() == 1
+    assert result['max_seqlen'].item() == half
+
+
+@pytest.mark.parametrize("micro_batch_size", [1, 2, 4])
+@pytest.mark.parametrize("seq_length", [16, 1024])
+def test_flatten_batch_for_packed_sequences_intermediate_pp_stage(micro_batch_size, seq_length):
+    """On intermediate PP stages, tokens/labels/loss_mask/position_ids are None.
+    seq_length should be inferred from cu_seqlens[0, -1].
+    """
+    half = seq_length // 2
+    cu_seqlens = torch.tensor([[0, half, seq_length]] * micro_batch_size, dtype=torch.int32)
+    max_seqlen = torch.tensor([half] * micro_batch_size, dtype=torch.int32)
+
+    batch = {
+        'tokens': None,
+        'labels': None,
+        'loss_mask': None,
+        'position_ids': None,
+        'cu_seqlens': cu_seqlens,
+        'max_seqlen': max_seqlen,
+    }
+    result = flatten_batch_for_packed_sequences(batch)
+
+    total_tokens = micro_batch_size * seq_length
+
+    # cu_seqlens is 2-D (1, N), starts at 0, ends at total_tokens.
+    assert result['cu_seqlens'].dim() == 2
+    assert result['cu_seqlens'].shape[0] == 1
+    assert result['cu_seqlens'][0, 0].item() == 0
+    assert result['cu_seqlens'][0, -1].item() == total_tokens
+
+    expected_entries = 3 + (micro_batch_size - 1) * 2
+    assert result['cu_seqlens'].shape[1] == expected_entries
+
+    # max_seqlen is reduced to a single value.
+    assert result['max_seqlen'].numel() == 1
+    assert result['max_seqlen'].item() == half
+
+    # Sequence-dimension tensors remain None.
+    assert result['tokens'] is None
+    assert result['labels'] is None
+    assert result['loss_mask'] is None
+    assert result['position_ids'] is None
+
+
+@pytest.mark.parametrize("micro_batch_size", [1, 2, 4])
+@pytest.mark.parametrize("seq_length", [16, 1024])
+def test_flatten_batch_for_packed_sequences_padded_cu_seqlens(micro_batch_size, seq_length):
+    """Verify that _strip_padding correctly removes trailing padding from
+    cu_seqlens before merging. This matches the collation padding added by
+    GPTDataset and SFTDataset.
+    """
+    half = seq_length // 2
+    # Padded cu_seqlens: valid entries [0, half, seq_length] followed by
+    # trailing copies of seq_length (matching dataset collation).
+    padded_len = seq_length + 1
+    cu_seqlens = torch.full((micro_batch_size, padded_len), seq_length, dtype=torch.int32)
+    for i in range(micro_batch_size):
+        cu_seqlens[i, 0] = 0
+        cu_seqlens[i, 1] = half
+        cu_seqlens[i, 2] = seq_length
+
+    tokens = (
+        torch.arange(seq_length, dtype=torch.int64)
+        .unsqueeze(0)
+        .expand(micro_batch_size, -1)
+        .clone()
+    )
+    labels = tokens.clone()
+    loss_mask = torch.ones(micro_batch_size, seq_length, dtype=torch.float32)
+    position_ids = (
+        torch.arange(seq_length, dtype=torch.int64)
+        .unsqueeze(0)
+        .expand(micro_batch_size, -1)
+        .clone()
+    )
+    max_seqlen = torch.tensor([half] * micro_batch_size, dtype=torch.int32)
+
+    batch = {
+        'tokens': tokens,
+        'labels': labels,
+        'loss_mask': loss_mask,
+        'position_ids': position_ids,
+        'cu_seqlens': cu_seqlens,
+        'max_seqlen': max_seqlen,
+    }
+    result = flatten_batch_for_packed_sequences(batch)
+
+    total_tokens = micro_batch_size * seq_length
+
+    # After stripping padding and merging, result should be identical to the
+    # unpadded case: 2-D (1, N) with correct offsets.
+    assert result['cu_seqlens'].dim() == 2
+    assert result['cu_seqlens'].shape[0] == 1
+    assert result['cu_seqlens'][0, 0].item() == 0
+    assert result['cu_seqlens'][0, -1].item() == total_tokens
+
+    expected_entries = 3 + (micro_batch_size - 1) * 2
+    assert result['cu_seqlens'].shape[1] == expected_entries
+
+
+@pytest.mark.parametrize("cp_size", [1, 2, 4])
+@pytest.mark.parametrize("seq_length", [16, 1024])
+def test_get_batch_on_this_cp_rank_per_sequence_balancing(cp_size, seq_length):
+    """Verify that per-sequence zigzag balancing selects the correct chunks.
+
+    Constructs a batch with tokens = range(seq_length) and checks that each
+    simulated CP rank receives the expected zigzag-interleaved chunks. The
+    batch also carries the per-sample dataset_id that BlendedDataset adds,
+    which has no sequence dimension and must survive untouched.
+    """
+    tokens = torch.arange(seq_length, dtype=torch.int64).unsqueeze(0)
+    cu_seqlens = torch.tensor([[0, seq_length // 2, seq_length]], dtype=torch.int32)
+    max_seqlen = torch.tensor([seq_length // 2], dtype=torch.int32)
+    dataset_id = torch.tensor([7], dtype=torch.int64)
+
+    for cp_rank in range(cp_size):
+        batch = {
+            'tokens': tokens.clone(),
+            'cu_seqlens': cu_seqlens.clone(),
+            'max_seqlen': max_seqlen.clone(),
+            'dataset_id': dataset_id.clone(),
+        }
+
+        mock_group = MagicMock()
+        with (
+            patch('torch.distributed.get_world_size', return_value=cp_size),
+            patch('torch.distributed.get_rank', return_value=cp_rank),
+        ):
+            result = _get_batch_on_this_cp_rank_per_sequence_balancing(batch, cp_group=mock_group)
+
+        if cp_size == 1:
+            assert torch.equal(result['tokens'], tokens)
+        else:
+            # The sequence is split into 2*cp_size equal chunks. This rank
+            # gets chunk cp_rank and chunk 2*cp_size - cp_rank - 1.
+            chunk_size = seq_length // (2 * cp_size)
+            chunk_0_start = cp_rank * chunk_size
+            chunk_1_start = (2 * cp_size - cp_rank - 1) * chunk_size
+            expected = torch.cat(
+                [
+                    tokens[0, chunk_0_start : chunk_0_start + chunk_size],
+                    tokens[0, chunk_1_start : chunk_1_start + chunk_size],
+                ]
+            ).unsqueeze(0)
+            assert torch.equal(
+                result['tokens'], expected
+            ), f"cp_rank={cp_rank}: expected {expected}, got {result['tokens']}"
+
+        # cu_seqlens, max_seqlen and dataset_id must be unchanged.
+        assert torch.equal(result['cu_seqlens'], cu_seqlens)
+        assert torch.equal(result['max_seqlen'], max_seqlen)
+        assert torch.equal(result['dataset_id'], dataset_id)
+
+
+@pytest.mark.parametrize("cp_size", [1, 2, 4])
+@pytest.mark.parametrize("seq_length", [16, 1024])
+def test_get_batch_on_this_cp_rank_contiguous_keeps_attention_mask_zigzag(cp_size, seq_length):
+    micro_batch_size = 2
+    tokens = torch.arange(micro_batch_size * seq_length, dtype=torch.int64).view(
+        micro_batch_size, seq_length
+    )
+    sequence_tensors = {
+        'tokens': tokens,
+        'labels': tokens + 1,
+        'loss_mask': torch.ones(micro_batch_size, seq_length),
+        'position_ids': torch.arange(seq_length, dtype=torch.int64).repeat(micro_batch_size, 1),
+    }
+    attention_mask = torch.arange(micro_batch_size * seq_length, dtype=torch.int64).view(
+        micro_batch_size, 1, seq_length, 1
+    )
+    cu_seqlens = torch.tensor([[0, seq_length // 2, seq_length]], dtype=torch.int32)
+    dataset_id = torch.tensor(7, dtype=torch.int64)
+
+    for cp_rank in range(cp_size):
+        batch = {
+            **{key: value.clone() for key, value in sequence_tensors.items()},
+            'attention_mask': attention_mask.clone(),
+            'cu_seqlens': cu_seqlens,
+            'dataset_id': dataset_id,
+        }
+        mock_group = MagicMock()
+        with (
+            patch('torch.distributed.get_world_size', return_value=cp_size),
+            patch('torch.distributed.get_rank', return_value=cp_rank),
+        ):
+            result = _get_batch_on_this_cp_rank_contiguous(batch, cp_group=mock_group)
+
+        local_sequence_length = seq_length // cp_size
+        local_slice = slice(cp_rank * local_sequence_length, (cp_rank + 1) * local_sequence_length)
+        for key, value in sequence_tensors.items():
+            assert torch.equal(result[key], value[:, local_slice])
+            assert result[key].is_contiguous()
+
+        if cp_size == 1:
+            expected_mask = attention_mask
+        else:
+            segment_length = seq_length // (2 * cp_size)
+            expected_mask = torch.cat(
+                [
+                    attention_mask[:, :, cp_rank * segment_length : (cp_rank + 1) * segment_length],
+                    attention_mask[
+                        :,
+                        :,
+                        (2 * cp_size - cp_rank - 1)
+                        * segment_length : (2 * cp_size - cp_rank)
+                        * segment_length,
+                    ],
+                ],
+                dim=2,
+            )
+        assert torch.equal(result['attention_mask'], expected_mask)
+        assert result['cu_seqlens'] is cu_seqlens
+        assert result['dataset_id'] is dataset_id
+
+
+@pytest.mark.parametrize(
+    ("cp_rank", "expected_indices"),
+    [
+        (0, [0, -1, 4, 5, 6, -1, -1, -1]),
+        (1, [1, -1, 7, 8, 9, -1, -1, -1]),
+        (2, [2, -1, 10, 11, 12, -1, -1, -1]),
+        (3, [3, -1, 13, 14, 15, -1, -1, -1]),
+    ],
+)
+@pytest.mark.parametrize("with_contiguous_layout", [False, True])
+def test_get_batch_on_this_cp_rank_zigzag_packed(cp_rank, expected_indices, with_contiguous_layout):
+    tokens = torch.arange(1, 17).view(1, 16)
+    loss_mask = torch.tensor([[1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]])
+    batch = {
+        "tokens": tokens,
+        "labels": tokens + 100,
+        "loss_mask": loss_mask,
+        "position_ids": tokens - 1,
+        "cu_seqlens": torch.tensor([[0, 3, 13]], dtype=torch.int32),
+        "cu_seqlens_padded": torch.tensor([[0, 4, 16]], dtype=torch.int32),
+        "max_seqlen": torch.tensor([12], dtype=torch.int32),
+    }
+    parallel_context = SimpleNamespace(
+        cp_size=4,
+        cp_rank=cp_rank,
+        tp_size=4,
+        tp_rank=0,
+        group_size=16,
+        communication_group=MagicMock(),
+        group_rank_by_logical_rank=tuple(range(16)),
+    )
+    cp_group = MagicMock()
+    cp_group.size.return_value = 4
+    cp_group.rank.return_value = cp_rank
+    tp_group = MagicMock()
+    tp_group.size.return_value = 4
+    with (
+        patch("torch.distributed.get_world_size", return_value=4),
+        patch("torch.distributed.get_rank", return_value=cp_rank),
+        patch(
+            "megatron.core.context_parallel.layout._get_layout_parallel_context",
+            return_value=parallel_context,
+        ),
+    ):
+        cp_batch = get_batches_on_this_cp_rank(
+            batch,
+            boundary_layout="contiguous" if with_contiguous_layout else "zigzag",
+            is_hybrid_cp=False,
+            cp_group=cp_group,
+            additional_layouts=("zigzag",) if with_contiguous_layout else (),
+            use_per_sequence_balancing=True,
+            sequence_parallel=True,
+            tp_group=tp_group,
+            tp_cp_group=MagicMock(),
+            tokens_per_sample=16,
+        )
+        result = cp_batch.get_batch("zigzag")
+
+    indices = torch.tensor(expected_indices)
+    padding = indices < 0
+    gathered_indices = indices.clamp_min(0)
+    padding = padding | (gathered_indices == 3) | (gathered_indices >= 14)
+    expected_tokens = tokens.index_select(1, gathered_indices).masked_fill(padding.view(1, -1), 0)
+    expected_loss_mask = loss_mask.index_select(1, gathered_indices).masked_fill(
+        padding.view(1, -1), 0
+    )
+    torch.testing.assert_close(result["tokens"], expected_tokens)
+    torch.testing.assert_close(result["loss_mask"], expected_loss_mask)
+    torch.testing.assert_close(
+        result["cu_seqlens_padded"], torch.tensor([[0, 8, 32]], dtype=torch.int32)
+    )
+    assert result["max_seqlen"].item() == 24
+    assert (cp_batch.thd_plan is not None) == with_contiguous_layout
+    assert set(cp_batch.batches_by_layout) == (
+        {"contiguous", "zigzag"} if with_contiguous_layout else {"zigzag"}
+    )
+    zigzag_packed_seq_params = cp_batch.get_packed_seq_params("zigzag")
+    assert zigzag_packed_seq_params is not None
+    torch.testing.assert_close(
+        zigzag_packed_seq_params.cu_seqlens_q_padded, result["cu_seqlens_padded"].squeeze(0)
+    )
+    torch.testing.assert_close(
+        zigzag_packed_seq_params.cu_seqlens_q, batch["cu_seqlens"].squeeze(0)
+    )
+    assert zigzag_packed_seq_params.max_seqlen_q == 24
+    assert zigzag_packed_seq_params.pad_between_seqs
+    assert zigzag_packed_seq_params.total_tokens == 32
+    torch.testing.assert_close(
+        zigzag_packed_seq_params.seq_idx, torch.tensor([[0] * 8 + [1] * 24], dtype=torch.int32)
+    )
+
+
+def test_metadata_only_cp_batch_skips_sharding():
+    batch = dict.fromkeys(BATCH_KEYS)
+    batch["cu_seqlens"] = torch.tensor([[0, 3, 13]], dtype=torch.int32)
+    batch["cu_seqlens_padded"] = torch.tensor([[0, 4, 16]], dtype=torch.int32)
+    batch["max_seqlen"] = torch.tensor([12], dtype=torch.int32)
+
+    with (
+        patch("torch.distributed.get_world_size", return_value=4),
+        patch("megatron.core.utils.get_batch_on_this_cp_rank") as shard_batch,
+    ):
+        cp_batch = get_batches_on_this_cp_rank(
+            batch,
+            boundary_layout="zigzag",
+            is_hybrid_cp=False,
+            cp_group=MagicMock(),
+            tokens_per_sample=16,
+        )
+
+    shard_batch.assert_not_called()
+    assert cp_batch.get_batch()["tokens"] is None
+    assert cp_batch.get_packed_seq_params("zigzag") is not None
+
+
+@pytest.mark.parametrize(
+    ("linear_cp_layout", "cp_size", "use_actual_lengths"),
+    [("zigzag", 2, False), ("contiguous", 1, False), ("contiguous", 2, True)],
+)
+def test_packed_seq_params_expose_actual_thd_lengths_for_contiguous_cp(
+    linear_cp_layout, cp_size, use_actual_lengths
+):
+    actual_cu_seqlens = torch.tensor([[0, 3, 5]], dtype=torch.int32)
+    padded_cu_seqlens = torch.tensor([[0, 4, 8]], dtype=torch.int32)
+    max_seqlen = torch.tensor([4], dtype=torch.int32)
+    batch = {
+        "cu_seqlens": actual_cu_seqlens,
+        "cu_seqlens_padded": padded_cu_seqlens,
+        "hybrid_cp_group": None,
+        "local_cp_size": None,
+        "max_seqlen": max_seqlen,
+    }
+    packed_seq_params = _build_packed_seq_params(
+        batch, linear_cp_layout, cp_size, tokens_per_sample=8
+    )
+    assert packed_seq_params is not None
+    expected_cu_seqlens = actual_cu_seqlens[0] if use_actual_lengths else padded_cu_seqlens[0]
+    assert torch.equal(packed_seq_params.cu_seqlens_q, expected_cu_seqlens)
+    assert torch.equal(packed_seq_params.cu_seqlens_kv, expected_cu_seqlens)
+    assert torch.equal(packed_seq_params.cu_seqlens_q_padded, padded_cu_seqlens[0])
+    assert packed_seq_params.total_tokens == 8

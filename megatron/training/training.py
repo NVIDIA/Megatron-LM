@@ -225,7 +225,12 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
 from megatron.core.transformer.moe import upcycling_utils
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
-from megatron.core.utils import get_batch_on_this_cp_rank, get_batch_on_this_tp_rank, unwrap_model
+from megatron.core.utils import (
+    flatten_batch_for_packed_sequences,
+    get_batch_on_this_cp_rank,
+    get_batch_on_this_tp_rank,
+    unwrap_model,
+)
 from megatron.training.config import FaultInjectorConfig
 from megatron.training.datasets.data_samplers import build_pretraining_data_loader
 from megatron.training.initialize import (
@@ -2251,6 +2256,7 @@ def dummy_train_step(data_iterator):
     args = get_args()
     tp_rank = mpu.get_tensor_model_parallel_rank()
     is_sft = getattr(args, 'sft', False)
+    inter_document_masking = getattr(args, 'dataloader_inter_document_masking', False)
     is_hybrid_cp = args.hybrid_context_parallel
 
     BATCH_KEYS = [
@@ -2284,7 +2290,7 @@ def dummy_train_step(data_iterator):
                 batch,
                 broadcast_src_rank=mpu.get_tensor_model_parallel_src_rank(),
                 broadcast_group=mpu.get_tensor_model_parallel_group(),
-                is_sft=is_sft,
+                is_sft=is_sft or inter_document_masking,
                 is_hybrid_cp=is_hybrid_cp,
                 create_attention_mask_in_dataloader=args.create_attention_mask_in_dataloader,
                 cp_size=args.context_parallel_size,
@@ -2296,11 +2302,13 @@ def dummy_train_step(data_iterator):
                 is_pipeline_first_stage=mpu.is_pipeline_first_stage(),
                 is_pipeline_last_stage=mpu.is_pipeline_last_stage(),
             )
+            batch = flatten_batch_for_packed_sequences(batch)
             batch = get_batch_on_this_cp_rank(
                 batch,
                 is_hybrid_cp=is_hybrid_cp,
                 cp_group=get_context_parallel_group(),
                 hybrid_cp_group_func=get_hybrid_data_context_parallel_groups,
+                use_per_sequence_balancing=inter_document_masking and not is_sft,
             )
 
 
@@ -2850,7 +2858,7 @@ def training_log(
             num_layers=indexer_tracker_layers,
             num_indexer_layers=indexer_layer_count,
             preserve_groups=args.cuda_graph_impl != "none",
-            calculate_per_token_loss=args.calculate_per_token_loss,
+            calculate_per_token_loss=args.calculate_per_token_loss,  # FlagScale Modify
         )
 
     # Dump memory snapshot and print metrics to stdout.

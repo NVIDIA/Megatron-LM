@@ -298,6 +298,8 @@ test_matrix:
       # Category: group-level opt-out (directory-level ignore).
       # Owner: to be registered during per-platform baseline calibration.
       # Re-enable: delete the entries below to run this group on this platform.
+      - tests/unit_tests/context_parallel/
+      - tests/unit_tests/determinism/
       - tests/unit_tests/transformer/
 
       # [group opt-out: optimizer] Optimizer tests are not onboarded or validated in the kunlunxin CI runtime; CUDA provides execution coverage.
