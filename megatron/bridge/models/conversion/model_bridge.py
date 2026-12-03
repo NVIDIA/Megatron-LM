@@ -1632,10 +1632,16 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         if not isinstance(megatron_model, list):
             megatron_model = [megatron_model]
 
-        fsdp_config = getattr(megatron_model[0], "fsdp_config", None)
-        use_megatron_fsdp = isinstance(fsdp_config, FullyShardedDataParallelConfig)
-        if use_megatron_fsdp:
-            original_megatron_model = megatron_model
+        fsdp_chunks = [
+            chunk for chunk in megatron_model
+            if isinstance(getattr(chunk, "fsdp_config", None), FullyShardedDataParallelConfig)
+        ]
+        for chunk in fsdp_chunks:
+            if chunk.fsdp_config.version != 1:
+                raise NotImplementedError(
+                    "Bridge Hugging Face weight import into a wrapped Megatron-FSDP model "
+                    "requires FSDP v1. For v2, import the weights before wrapping the model."
+                )
         unwrapped_model_list = unwrap_model(megatron_model)
         # [ModelOpt]: Hide extra parameters registered in Distillation mode
         with contextlib.ExitStack() as stack:
@@ -1734,10 +1740,10 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 ):
                     task.param_weight.copy_(converted_weights)
         self.finalize_hf_import(megatron_model)
-        if use_megatron_fsdp:
-            for m in original_megatron_model:
-                m.module.install_optimized_model_weights()
-            return original_megatron_model
+        if fsdp_chunks:
+            for chunk in fsdp_chunks:
+                chunk.module.install_optimized_model_weights()
+            return megatron_model
         if capture_unquantized_state_dict:
             # Keep Megatron's single-chunk convention: "model" instead of "model0".
             if len(megatron_model) == 1:
