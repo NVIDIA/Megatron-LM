@@ -672,7 +672,10 @@ class FsdpParameterGroup:
 
     def _main_grad_is_stale(self) -> bool:
         """Whether the next contribution must overwrite main_grad before accumulation."""
-        # zero_grad(False) may clear only the optimizer-owned slice of main_grad.
+        # Final reduction left .grad pointing at the optimizer's view of main_grad.
+        # In ZeRO-1/HFSDP that view can cover only part of the buffer. For example,
+        # zero_grad(False) might leave main_grad as [0, 0, old, old]. Overwrite it
+        # with the first contribution so the old values do not enter the new sum.
         if self._optimizer_grad_view_installed:
             return True
 
@@ -685,6 +688,7 @@ class FsdpParameterGroup:
                 has_any_grad = True
             if has_any_grad and has_any_missing_grad:
                 raise RuntimeError("FSDP sharded gradients must be either all set or all None.")
+        # zero_grad(True) drops the views but leaves the old values in main_grad.
         return not has_any_grad
 
     def reduce_inner_gradients(self, partial_grad: DBuffer) -> None:
