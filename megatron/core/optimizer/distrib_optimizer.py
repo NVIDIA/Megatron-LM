@@ -60,6 +60,7 @@ from ..fp8_utils import (
     get_grouped_quantized_members,
     is_float8tensor,
     is_grouped_tensor_with_quantized_storage,
+    is_mxfp8tensor,
     quantize_param_shard,
 )
 from ..full_cuda_graph import FullIterationGradCopy
@@ -116,6 +117,25 @@ def get_legacy_grad_dtypes(sharded_keys) -> Dict[str, str]:
         for param_dtype, found in grad_dtypes.items()
         if len(found) == 1
     }
+
+
+def _check_reuse_grad_buf_config(ddp_config, config) -> None:
+    """Reject a DDP config that reuses the grad buffer for the MXFP8 param all-gather while the
+    optimizer config does not.
+
+    With that mismatch the optimizer never stages its main params into the grad buffer, and the
+    param all-gather quantizes whatever the grad buffer holds.
+    """
+    if ddp_config.use_megatron_fsdp:
+        return
+    if (
+        ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+        and not config.reuse_grad_buf_for_mxfp8_param_ag
+    ):
+        raise ValueError(
+            "DistributedDataParallelConfig.reuse_grad_buf_for_mxfp8_param_ag is set but "
+            "OptimizerConfig.reuse_grad_buf_for_mxfp8_param_ag is not; set both."
+        )
 
 
 def _is_trailing_padding_only_shard(
@@ -557,12 +577,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 if model_param.type() in ['torch.cuda.HalfTensor', 'torch.cuda.BFloat16Tensor']:
 
                     # Generate sharded model param.
-                    if (
-                        cls._is_distopt_quantized_param(model_param)
-                        and config.fp8_recipe != "delayed"
-                    ) or is_nvfp4tensor(model_param):
+                    if cls._quantized_param_lacks_flat_view(model_param, config.fp8_recipe):
                         # MXFP8Tensor, BlockwiseQTensor, grouped quantized tensors, and NVFP4Tensor
-                        # don't support view(-1).
+                        # don't support view(-1): it would dequantize the whole tensor.
                         shard_model_param = None
                     else:
                         shard_model_param = model_param.detach().view(-1)[
@@ -851,6 +868,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         self.ddp_config = self.model_chunks[0].ddp_config
         for model_chunk in self.model_chunks:
             assert self.ddp_config == model_chunk.ddp_config
+        _check_reuse_grad_buf_config(self.ddp_config, config)
         self.distributed_optimizer_instance_id = distributed_optimizer_instance_id
         # Retained only between loading-template creation and load_state_dict().
         self._checkpoint_version_for_load = None
@@ -1339,7 +1357,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
             for s in state_dict_state.values():
                 # Native PyTorch state dict requires step (i.e., iteration).
-                s["step"] = step
+                s["step"] = step.detach().clone()
         elif isinstance(self.optimizer, HybridDeviceOptimizer):
             # Handle Torch AdamW special case, which, unlike FusedAdam, Torch AdamW
             # has an extra optimizer state "step".
@@ -1349,7 +1367,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             if len(steps) != 0:
                 assert len(steps) == 1, f"steps: {steps}"
                 step = torch.tensor(steps[0], dtype=torch.float32, device="cpu")
-                for v in self.optimizer.state.values():
+                for v in state_dict_state.values():
                     if "step" in v:
                         v["step"] = step.detach().clone()
 
@@ -1435,6 +1453,23 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
     def _is_grouped_quantized_tensor(tensor: torch.Tensor) -> bool:
         """Check if tensor is a TE GroupedTensor using quantized storage."""
         return is_grouped_tensor_with_quantized_storage(tensor)
+
+    @classmethod
+    def _quantized_param_lacks_flat_view(cls, model_param: torch.Tensor, fp8_recipe) -> bool:
+        """Whether a quantized model param has no cheap flat view for its shard.
+
+        Decided by the param's own type, not only by the global fp8_recipe: an FP4 model whose
+        quant_recipe gives some linears MXFP8 params has the default "delayed" fp8_recipe.
+        """
+        if is_nvfp4tensor(model_param):
+            return True
+        if not cls._is_distopt_quantized_param(model_param):
+            return False
+        return (
+            fp8_recipe != "delayed"
+            or is_mxfp8tensor(model_param)
+            or cls._is_grouped_quantized_tensor(model_param)
+        )
 
     @classmethod
     def _is_distopt_quantized_param(cls, tensor: torch.Tensor) -> bool:
@@ -2813,36 +2848,68 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.optimizer._sync_hdo_state_to_sub_optimizers()
 
     def split_state_dict_if_needed(self, state_dict):
-        """
-        When "--fp8-param-gather" is disabled, weights and biases are stored in the same
-        `_ParamAndGradBuffer`. So, when saving a checkpoint, the optimizer's main parameters are
-        saved in a single continuous tensor (this also applies to "exp_avg" and "exp_avg_sq").
+        """Check that a dp_zero parameter state matches this run's parameter-buffer layout.
 
-        However, when "--fp8-param-gather" is enabled, weights(in fp8 dtype) and biases(in bf16/fp16
-        dtype) are stored in separate `_ParamAndGradBuffer`. Therefore, when we enabled
-        "--fp8-param-gather", and want to load a checkpoint saved without "--fp8-param-gather", we
-        need to split the weights(fp8) and biases(bf16/fp16) in the static_dict into two separate
-        tensors.
+        A dp_zero checkpoint stores one flat tensor per parameter buffer, laid out with the
+        bucketing and padding of the run that saved it. Quantized parameters (fp8 / fp4 param
+        gather) live in their own torch.uint8 buffers, and an FP4 model whose quant_recipe gives
+        some linears MXFP8 parameters has two of them (NVFP4 and MXFP8).
+
+        A checkpoint saved without quantized param storage keeps the quantized params and the
+        high-precision params in one buffer, and is split into this run's buffers when the run has
+        a single quantized buffer. With several quantized buffers, or when the checkpoint's buffers
+        differ in another way (for example NVFP4 experts but BF16 non-expert linears), the flat
+        tensors cannot be split: the per-parameter padding of the saving run is not recorded.
+        Such checkpoints must be loaded with a resharding format (dp_reshardable or
+        fully_reshardable), which store the state per parameter.
         """
-        # Skip if there is no fp8 buffers.
-        fp8_gbuf_indices = []
-        for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges):
-            for dtype, _ in gbuf_range_maps.items():
-                if self._is_distopt_quantized_param(self.buffers[gbuf_idx].params[0]):
-                    fp8_gbuf_indices.append(gbuf_idx)
-        if len(fp8_gbuf_indices) == 0:
+        if not any(buffer.param_dtype == torch.uint8 for buffer in self.buffers):
             return
 
+        checkpoint_layout = sorted(
+            (key, tuple(sorted(state_dict[key].keys())))
+            for key in state_dict.keys()
+            if key != 'buckets_coalesced'
+        )
+        run_layout = sorted(
+            (gbuf_idx, tuple(sorted(gbuf_range_maps.keys())))
+            for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges)
+        )
+        if checkpoint_layout == run_layout:
+            return
+
+        # A checkpoint saved without quantized param storage keeps the quantized params and the
+        # high-precision params in one buffer; it can be split into a run with a single quantized
+        # buffer, whose params the checkpoint's buffer layout identifies. With several quantized
+        # buffers (e.g. NVFP4 and MXFP8) the split is ambiguous, and a checkpoint that already
+        # holds quantized buffers differs in some other way.
+        saved_has_quantized_buffer = any(
+            isinstance(dtype, str) and dtype.startswith('param_torch:uint8')
+            for _, dtypes in checkpoint_layout
+            for dtype in dtypes
+        )
+        if (
+            sum(buffer.param_dtype == torch.uint8 for buffer in self.buffers) != 1
+            or saved_has_quantized_buffer
+        ):
+            raise ValueError(
+                "The dp_zero optimizer checkpoint was saved with a different parameter-buffer "
+                f"layout ({checkpoint_layout}) than this run ({run_layout}), e.g. with a different "
+                "fp8/fp4 param gather setting or different quantized parameter formats. Load it "
+                "with a resharding distributed-optimizer checkpoint format (dp_reshardable or "
+                "fully_reshardable) instead."
+            )
+
+        fp8_gbuf_indices = [
+            gbuf_idx
+            for gbuf_idx in range(len(self.gbuf_ranges))
+            if self._is_distopt_quantized_param(self.buffers[gbuf_idx].params[0])
+        ]
         dtype_to_gbuf_idx = {}
         for key in state_dict.keys():
             if key != 'buckets_coalesced':
                 for dtype in state_dict[key].keys():
                     assert dtype not in dtype_to_gbuf_idx
-                    if isinstance(dtype, str) and dtype.startswith('param_torch:uint8'):
-                        # If the `state_dict`` already contains a torch.uint8 buffer, we assumed
-                        # that the fp8 weights and fp16/bf16 biases in the checkpoint are already
-                        # separated. In this case, no action is required, so we can return directly.
-                        return
                     dtype_to_gbuf_idx[dtype] = key
 
         # 1. Replace the gbuf_idx in the checkpoint with the new gbuf_idx.
@@ -2909,7 +2976,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             # Split the target buffer into two separate buffers.
             fp8_state_dict, non_fp8_state_dict = {}, {}
             for key in ('param',) + self.optimizer_state_keys:
-                tensor = state_dict[non_fp8_gbuf_idx][non_fp8_param_and_grad_dtype][key]
+                # Read the source at its checkpoint index; the outputs keep the current one.
+                tensor = state_dict[dtype_to_gbuf_idx[non_fp8_dtype_key]][non_fp8_dtype_key][key]
                 fp8_tensor = torch.empty([fp8_offsets[-1]], dtype=tensor.dtype)
                 non_fp8_tensor = torch.empty([non_fp8_offsets[-1]], dtype=tensor.dtype)
 
@@ -3343,15 +3411,27 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Copy FP32 main params directly to param buffer for param all-gather since
         param buffer is not mapped to model params for MXFP8 case.
 
+        In an FP4 model with MXFP8 non-expert params (fp4_param_gather), the NVFP4 params keep
+        their packed param buffer and are quantized from their main params instead.
         """
         if self.ddp_config.use_megatron_fsdp:
             raise NotImplementedError(
                 "_copy_main_params_to_param_buffer not supported for Megatron-FSDP."
             )
+        if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+            # FusedAdam holds the master weights, so shard_fp32_from_float16_groups is all None.
+            raise NotImplementedError(
+                "reuse_grad_buf_for_mxfp8_param_ag is not supported with the precision-aware "
+                "optimizer in this precision mode (use_precision_aware_optimizer without an "
+                "FP8 recipe other than delayed, non-FP32 main params, or optimizer CPU offload)."
+            )
         for shard_main_group, model_group in zip(
             self.shard_fp32_from_float16_groups, self.model_float16_groups
         ):
             for shard_main_param, model_param in zip(shard_main_group, model_group):
+                if is_nvfp4tensor(model_param) or self._is_grouped_nvfp4_param(model_param):
+                    # Quantized below.
+                    continue
                 # Get position in param buffer
                 param_range_map = self._get_model_param_range_map(model_param)
                 world_range = param_range_map["gbuf_world_in_bucket"]
@@ -3364,6 +3444,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 shard_param_buffer = param_buffer.view(-1)[world_range.start : world_range.end]
 
                 shard_param_buffer.copy_(shard_main_param)
+
+        if self.ddp_config.fp4_param_gather:
+            # Quantize FP32 master shards back to the NVFP4 model params (rowwise only), whose
+            # packed storage is the param buffer, as _copy_main_params_to_model_params does.
+            quantize_nvfp4_param_shard(
+                *self._get_nvfp4_params_and_shard_fp32_from_nvfp4(), self.data_parallel_group
+            )
 
         # Staging params into the DDP param buffer invalidates any prior "already
         # dispatched" state. The next forward pre-hook must run post-sync cleanup,
@@ -3632,9 +3719,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             ):
                 if not bucket_group.buckets:
                     continue
-                if _bucket_is_managed_by_layer_wise_optimizer(
-                    bucket_group.buckets[0], default_for_untagged=False
-                ):
+                if _bucket_is_managed_by_layer_wise_optimizer(bucket_group.buckets[0]):
                     continue
                 model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=False)
 
