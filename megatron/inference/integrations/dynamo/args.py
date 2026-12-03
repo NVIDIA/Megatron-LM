@@ -46,11 +46,18 @@ def _split_argv(argv: list[str]) -> tuple[list[str], list[str]]:
     return argv[:separator], argv[separator + 1 :]
 
 
-def add_engine_service_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    """Add arguments shared by the Dynamo parent and Megatron child service."""
+def add_engine_service_args(
+    parser: argparse.ArgumentParser, include_coordinator_host: bool = True
+) -> argparse.ArgumentParser:
+    """Add arguments shared by the Dynamo parent and Megatron child service.
+
+    The Megatron child parser already defines ``--coordinator-host`` with the rest of the
+    inference arguments, so it passes ``include_coordinator_host=False``.
+    """
 
     parser.add_argument("--role", choices=["aggregated", "prefill", "decode"], default="aggregated")
-    parser.add_argument("--coordinator-host", default=None)
+    if include_coordinator_host:
+        parser.add_argument("--coordinator-host", default=None)
     parser.add_argument("--coordinator-port", type=int, default=None)
     return parser
 

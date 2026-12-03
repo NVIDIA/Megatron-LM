@@ -248,8 +248,10 @@ async def test_legacy_runner_forwards_sampling_config_and_stops_frontend(monkeyp
         eval_mode=True,
     )
 
+    # The HTTP address is not passed to the coordinator: the engine has its own address for the
+    # coordinator and engine sockets (`coordinator_host`).
     engine.start_listening_to_data_parallel_coordinator.assert_awaited_once_with(
-        inference_coordinator_port=5555, launch_inference_coordinator=True, hostname="127.0.0.1"
+        inference_coordinator_port=5555, launch_inference_coordinator=True
     )
     assert captured == {
         "coordinator_addr": "tcp://coord:5555",

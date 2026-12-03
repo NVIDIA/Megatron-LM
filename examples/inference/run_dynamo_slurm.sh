@@ -99,6 +99,13 @@ parent_event_host=$PARENT_EVENT_HOST
 readarray -t allocated_hosts < <(scontrol show hostnames "$SLURM_JOB_NODELIST")
 master_addr=${MASTER_ADDR:-${allocated_hosts[0]}}
 
+if [[ "$SLURM_NNODES" -gt 1 && -z "$coordinator_host" ]]; then
+    # The engine sockets bind to loopback by default, which other nodes cannot reach.
+    # 0.0.0.0 has no authentication or encryption: only use it on an isolated or secure network.
+    echo "Multi-node run: binding coordinator and engine sockets to 0.0.0.0 (set --coordinator-host to override)" >&2
+    coordinator_host=0.0.0.0
+fi
+
 parent_event_address="tcp://${parent_event_host}:${parent_event_port}"
 engine_args=(
     --dynamo-parent-event-address "$parent_event_address"
