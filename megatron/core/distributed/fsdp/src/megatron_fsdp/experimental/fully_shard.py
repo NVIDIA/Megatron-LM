@@ -20,6 +20,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+import torch
 from torch import nn
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor.placement_types import Placement
@@ -96,6 +97,8 @@ def fully_shard(
     grad_scale: float = 1.0,
     schedule_policy: SchedulePolicy = SchedulePolicy(),
     shard_layout: ShardLayout = ShardLayout.PADDED,
+    *,
+    pad_group_dtypes: tuple[torch.dtype, ...] = (),
 ) -> None:
     """Apply FSDP to a module in place.
 
@@ -130,6 +133,9 @@ def fully_shard(
             ``ShardLayout.PADDED`` (default) pads every group to equal shards;
             ``ShardLayout.UNPADDED`` packs each group without padding and splits it at row
             boundaries (32-row block boundaries for MXFP8) into generally unequal shards.
+        pad_group_dtypes: Effective parameter dtypes whose groups use the padded layout
+            even when ``shard_layout`` is unpadded. Apply this only to modules where
+            the additional padding fits the memory budget.
     """
     if isinstance(module, FsdpModule):
         raise ValueError("This module is already managed by FSDP.")
@@ -161,6 +167,7 @@ def fully_shard(
             schedule_policy=schedule_policy,
             use_symmetric_memory=context.use_symmetric_memory,
             shard_layout=shard_layout,
+            pad_group_dtypes=pad_group_dtypes,
         )
     except Exception:
         module.__class__ = original_cls
