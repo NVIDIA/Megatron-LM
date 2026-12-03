@@ -24,7 +24,7 @@ from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.optimizer import OptimizerConfig
 from megatron.core.utils import get_te_version, is_te_min_version, is_torch_min_version
 
-from megatron.bridge.utils.cuda_graph import has_cuda_graph_module
+from megatron.training.utils.cuda_graph import has_cuda_graph_module
 
 if TYPE_CHECKING:
     from megatron.training.models import GPTModelConfig, HybridModelConfig
