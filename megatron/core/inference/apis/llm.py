@@ -222,9 +222,7 @@ class MegatronLLM(_MegatronLLMBase):
                 hostname=serve_config.host,
                 sock=serve_config.sock,
                 multimodal_prompt_config=getattr(
-                    self._controller.inference_wrapped_model,
-                    "multimodal_prompt_config",
-                    None,
+                    self._controller.inference_wrapped_model, "multimodal_prompt_config", None
                 ),
                 default_temperature=serve_config.default_temperature,
                 default_top_p=serve_config.default_top_p,

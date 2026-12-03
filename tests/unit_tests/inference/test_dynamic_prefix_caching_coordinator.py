@@ -219,6 +219,7 @@ def make_coordinator_direct(
     media_policy=MediaCacheCoordinatorPolicy.AFFINITY,
     vision_embedding_cache_enabled=True,
     max_requests=10,
+    expandable_token_ids=None,
 ):
     """Create a coordinator with mock ZMQ, for unit testing routing logic.
 
@@ -240,6 +241,7 @@ def make_coordinator_direct(
         vision_embedding_cache_enabled=vision_embedding_cache_enabled,
         max_requests=max_requests,
         tokenizer=DummyTokenizer(),
+        expandable_token_ids=expandable_token_ids,
     )
 
 
@@ -296,6 +298,93 @@ class TestCoordinatorHashComputation:
         assert h1[0] != h2[0]
         # Block 2 hashes also differ due to parent chaining.
         assert h1[1] != h2[1]
+
+
+class TestMultimodalPrefixBlockHashing:
+    """Hashing collapses runs of engine-expandable media placeholders.
+
+    A compact prompt carries one placeholder per media item, but a later turn that stitches the
+    previous turn's tokens carries the engine-expanded run. Both must hash alike, or the
+    follow-up turn would not be routed to the rank that cached the first turn.
+    """
+
+    IMAGE = 9
+    VIDEO = 8
+
+    def _hashes(self, tokens, expandable=(IMAGE, VIDEO)):
+        return make_coordinator_direct(expandable_token_ids=expandable).compute_request_hashes(
+            tokens
+        )
+
+    def test_text_only_model_hashes_every_token(self):
+        """Without expandable tokens, repeated tokens are real tokens and stay in the hash."""
+        coordinator = make_coordinator_direct()
+        assert coordinator.expandable_token_ids == set()
+        repeated = [7, 7, 7, 7, 1, 2, 3, 4]
+        assert coordinator.compute_request_hashes(repeated) == compute_block_hashes_batched(
+            torch.tensor(repeated, dtype=torch.int64), BLOCK_SIZE
+        )
+
+    def test_expanded_run_hashes_like_compact_placeholder(self):
+        compact = [1, self.IMAGE, 2, 3, 4, 5, 6, 7]
+        expanded = [1, self.IMAGE, self.IMAGE, self.IMAGE, self.IMAGE, 2, 3, 4, 5, 6, 7]
+        assert self._hashes(expanded) == self._hashes(compact)
+        # The collapsed prompt is what is hashed, and it does fill blocks.
+        assert self._hashes(compact) == compute_block_hashes_batched(
+            torch.tensor(compact, dtype=torch.int64), BLOCK_SIZE
+        )
+        assert len(self._hashes(compact)) == 2
+
+    def test_collapse_uses_the_reduced_length_for_block_boundaries(self):
+        """Only the reduced tokens count toward a full block."""
+        # Reduced: [1, IMAGE, 2], which is below one block even though 6 tokens were sent.
+        assert self._hashes([1, self.IMAGE, self.IMAGE, self.IMAGE, self.IMAGE, 2]) == []
+
+    def test_leading_placeholder_run_is_kept_once(self):
+        assert self._hashes([self.IMAGE, self.IMAGE, self.IMAGE, 1, 2, 3]) == self._hashes(
+            [self.IMAGE, 1, 2, 3]
+        )
+
+    def test_adjacent_different_modalities_are_not_merged(self):
+        """An image run next to a video run keeps one token of each."""
+        expanded = [self.IMAGE, self.IMAGE, self.VIDEO, self.VIDEO, 1, 2]
+        assert self._hashes(expanded) == self._hashes([self.IMAGE, self.VIDEO, 1, 2])
+        assert self._hashes([self.IMAGE, self.VIDEO, 1, 2]) != self._hashes(
+            [self.IMAGE, 1, 2, self.VIDEO]
+        )
+
+    def test_separate_placeholder_runs_stay_separate(self):
+        """Two media items split by text keep one placeholder each."""
+        expanded = [self.IMAGE, self.IMAGE, 1, self.IMAGE, self.IMAGE, 2]
+        assert self._hashes(expanded) == self._hashes([self.IMAGE, 1, self.IMAGE, 2])
+        assert self._hashes(expanded) != self._hashes([self.IMAGE, 1, 2, 3])
+
+    def test_only_expandable_tokens_are_collapsed(self):
+        """A repeated ordinary token is not a media placeholder and is hashed as is."""
+        repeated = [5, 5, 5, 5, 1, 2, 3, 4]
+        assert self._hashes(repeated) == compute_block_hashes_batched(
+            torch.tensor(repeated, dtype=torch.int64), BLOCK_SIZE
+        )
+
+    def test_expanded_later_turn_routes_to_rank_with_compact_first_turn(self):
+        """The turn-lag the collapse prevents: turn two finds the rank that cached turn one."""
+        coordinator = make_coordinator_direct(expandable_token_ids={self.IMAGE})
+        turn_one = [1, self.IMAGE, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1]
+        turn_two = [1, self.IMAGE, self.IMAGE, self.IMAGE, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3]
+        first_hashes = coordinator.compute_request_hashes(turn_one)
+        assert len(first_hashes) >= 2
+
+        rank_0 = coordinator.identities_of_data_parallel_ranks[0]
+        rank_1 = coordinator.identities_of_data_parallel_ranks[1]
+        # Keep both ranks busy so affinity, not idleness, decides.
+        coordinator._pending_counts[coordinator.identity_to_rank_index[rank_0]] = 1
+        coordinator._pending_counts[coordinator.identity_to_rank_index[rank_1]] = 1
+        for block_hash in first_hashes:
+            _set_hash_rank(coordinator, block_hash, rank_1, 1)
+
+        second_hashes = coordinator.compute_request_hashes(turn_two)
+        assert second_hashes[: len(first_hashes)] == first_hashes
+        assert coordinator.get_best_data_parallel_rank(second_hashes) == rank_1
 
 
 class TestSubmitDoesNotDecodePrompt:
