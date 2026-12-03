@@ -7,6 +7,7 @@ from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass, replace
 from typing import Any, Mapping, Type, TypeVar
 
+from megatron.training.config.comm_overlap import CommOverlapConfig
 from megatron.training.config.mixed_precision import MixedPrecisionConfig, get_mixed_precision_config
 
 try:
@@ -328,6 +329,9 @@ class PretrainConfigContainer(ConfigContainerBase):
     mixed_precision: MixedPrecisionConfig | str | None = None
     """Convenience config coordinating model, optimizer, and DDP precision, or a registered recipe name."""
 
+    comm_overlap: CommOverlapConfig | None = None
+    """Convenience config coordinating communication overlap across model, optimizer, and DDP configs."""
+
     def get_model_world_size(self) -> int:
         """Return ranks in the model grid, which may be a subset of the launch."""
         launch_world_size = safe_get_world_size()
@@ -522,18 +526,24 @@ class PretrainConfigContainer(ConfigContainerBase):
 
         # If in use, apply convenience configs to copies of model, ddp, and optimizer.
         # Similar to finalization, this should be done as early as possible.
+        if self.mixed_precision is not None or self.comm_overlap is not None:
+            effective_ddp = copy.deepcopy(self.ddp)
+            effective_model = copy.deepcopy(self.model)
+        else:
+            effective_ddp = self.ddp
+            effective_model = self.model
         if self.mixed_precision is not None:
-            effective_mp = replace(get_mixed_precision_config(self.mixed_precision))
+            effective_mp = copy.copy(get_mixed_precision_config(self.mixed_precision))
             effective_mp.validate()
-
-            effective_optim = replace(self.optimizer)
-            effective_ddp = replace(self.ddp)
-            effective_model = replace(self.model)
+            effective_optim = copy.deepcopy(self.optimizer)
             effective_mp.setup(effective_model, effective_optim, effective_ddp)
         else:
             effective_optim = self._optimizer_with_model_precision()
-            effective_ddp = self.ddp
-            effective_model = self.model
+        if self.comm_overlap is not None:
+            effective_comm = copy.deepcopy(self.comm_overlap)
+            effective_comm.data_parallel_size = self.get_data_parallel_size()
+            effective_comm.finalize()
+            effective_comm.setup(effective_model, effective_optim, effective_ddp)
 
         if self.train.freeze_all_layers:
             # Resolve aliases on the private copy first: Muon derives its layer-wise path
@@ -588,7 +598,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         effective._validate_ddp_config()
         self._validate_rl_config(global_batch_size)
         effective_optim.validate_run(
-            ddp_config=self.ddp,
+            ddp_config=effective_ddp,
             use_torch_fsdp2=isinstance(self.ddp, TorchFullyShardedDataParallelConfig),
             ckpt_format=self.checkpoint.ckpt_format,
         )
@@ -1009,6 +1019,10 @@ class PretrainConfigContainer(ConfigContainerBase):
             self.mixed_precision = get_mixed_precision_config(self.mixed_precision)
             self.mixed_precision.validate()
             self.mixed_precision.setup(self.model, self.optimizer, self.ddp)
+        if self.comm_overlap is not None:
+            self.comm_overlap.data_parallel_size = self.get_data_parallel_size()
+            self.comm_overlap.finalize()
+            self.comm_overlap.setup(self.model, self.optimizer, self.ddp)
 
         # Checkpoint derivations. The conditions are validate_args', and the warning fires only
         # when a value changes, so a CLI run, whose arguments validate_args already normalized,
