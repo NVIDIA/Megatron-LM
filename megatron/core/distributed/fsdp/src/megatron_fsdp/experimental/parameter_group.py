@@ -647,6 +647,7 @@ class FsdpParameterGroup:
                 device=self.main_weight.device,
             )
         if self.fuse_wgrad_accumulation:
+            # TE adds fused weight gradients into this buffer, so it must start at zero.
             self.partial_grad.local_buffer.zero_()
 
     def bind_partial_gradients(self) -> None:
@@ -660,8 +661,9 @@ class FsdpParameterGroup:
         buffer = self.partial_grad
         assert buffer is not None
         if buffer is self.main_grad:
-            # Shared invocations can enter backward before the group's gradients are complete.
-            # Bindings are installed and removed together; an active binding is already prepared.
+            # post_backward releases weights. The main_grad bindings live until the group
+            # finishes accumulating gradients. If another pre_backward finds them here,
+            # keep the buffer so TE can add the next contribution.
             if hasattr(self.fsdp_parameters[0].unsharded, "main_grad"):
                 return
             if self._main_grad_is_stale():
