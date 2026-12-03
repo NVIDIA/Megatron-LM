@@ -192,9 +192,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="attention_kernels_and_dispatch",
         sources=("megatron/core/transformer/attention.py",),
-        tests=(K + "test_fused_activations.py", K + "test_runtime_cp_attention.py"),
+        tests=(
+            K + "test_fused_activations.py",
+            K + "test_runtime_cp_attention.py",
+            K + "test_fused_triton_kernels.py",
+        ),
         kind="dispatch",
         notes="Attention._apply_output_gate is replayed in test_fused_activations.py. "
+        "fused_single_qkv_rope with qk_layernorm dispatches to fused_qkv_qknorm_rope, replayed "
+        "in test_fused_triton_kernels.py. "
         "Packed SelfAttention dispatch through RoPE and TE attention is replayed with runtime "
         "CP1/CP2/CP4, including input/parameter gradients and CP-state restoration, in "
         "test_runtime_cp_attention.py. The dynamic-inference flash_decode_and_prefill "
@@ -214,6 +220,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="external-lib",
         notes="Replays TE's overwrite_input path when supported, and the MXFP8 gradient "
         "output (cross_entropy_mxfp8_grad) when TE supports grad_quantizer.",
+    ),
+    KernelEntry(
+        name="liger_cross_entropy",
+        sources=("megatron/core/ops/loss/liger_cross_entropy.py",),
+        tests=(K + "test_liger_loss.py",),
+        kind="external-lib",
+        notes="Vocab-parallel loss and logits gradients replayed "
+        "under contention with explicit TP groups.",
     ),
     KernelEntry(
         name="te_batched_linear_matrix_parameter",
@@ -282,11 +296,22 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Elementwise with unique stores; bit-identical to the two unfused adds it replaces.",
     ),
     KernelEntry(
+        name="fused_qkv_qknorm_rope",
+        sources=("megatron/core/fusions/fused_qkv_qknorm_rope.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Per-head tl.sum reductions; Q/K norm-weight grads summed from per-program "
+        "partials in a fixed order. Fwd+bwd replay at both backward warp settings.",
+    ),
+    KernelEntry(
         name="fused_mla_yarn_rope",
         sources=("megatron/core/fusions/fused_mla_yarn_rope_apply.py",),
         tests=(K + "test_fused_triton_kernels.py",),
         kind="triton",
-        notes="Elementwise rotations under timing-based triton.autotune; fwd+bwd replay in sbhd and thd.",
+        notes="Elementwise rotations under timing-based triton.autotune; fwd+bwd replay in sbhd and thd. "
+        "The k_pos_emb-gradient-only launch of the key/value split backward "
+        "(fused_mla_rope_kv_split_emb_grad) is replayed too, and matches the full backward bit for "
+        "bit at each BLOCK_H (it shares the autotuning key).",
     ),
     KernelEntry(
         name="fused_mhc_kernels",
@@ -310,6 +335,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "replay covers identity carry and learned retention.",
     ),
     # ---------------------------------------------------------------- apex CUDA extensions and local TP layers
+    KernelEntry(
+        name="liger_rmsnorm",
+        sources=("megatron/core/ops/norm/liger_norm.py",),
+        tests=(K + "test_liger_norm.py",),
+        kind="external-lib",
+        notes="RMSNorm outputs, input and weight gradients replayed under contention, "
+        "with and without zero-centered gamma and deterministic algorithms.",
+    ),
     KernelEntry(
         name="fused_layer_norm",
         sources=("megatron/core/ops/norm/fused_layer_norm.py",),
@@ -352,9 +385,34 @@ KERNELS: Tuple[KernelEntry, ...] = (
             C + "test_transformer_layer.py",
             C + "test_gpt_model.py",
             K + "test_csa_packed_kernels.py",
+            K + "test_ordered_reduce_kernels.py",
         ),
         kind="external-lib",
-        notes="NCCL floating-point reductions pinned by NCCL_ALGO=Ring; covered by the TP/EP/FSDP cells of the model-level suite.",
+        notes="NCCL floating-point reductions pinned by NCCL_ALGO=Ring; covered by the TP/EP/FSDP cells of the model-level suite. "
+        "Under batch-invariant mode at TP >= 3 explicitly opted-in TP forward reductions use ordered_reduce (replayed in test_ordered_reduce_kernels.py).",
+    ),
+    KernelEntry(
+        name="tensor_parallel_ordered_reduce",
+        sources=("megatron/core/ops/collectives/ordered_reduce.py",),
+        tests=(K + "test_ordered_reduce_kernels.py",),
+        kind="triton",
+        notes="Fixed-order rank/shard folds, direct-buffer symmetric-memory pulls, and NCCL "
+        "all-to-all fallbacks. Replay coverage includes one and several partials per rank.",
+    ),
+    KernelEntry(
+        name="ordered_row_linear",
+        sources=("megatron/core/ops/linear/ordered.py",),
+        tests=(K + "test_ordered_reduce_kernels.py",),
+        kind="external-lib",
+        notes="Torch and TE row-parallel GEMMs with operation-owned symmetric scratch and "
+        "ordinary TP backward; replayed through shard and TE module paths.",
+    ),
+    KernelEntry(
+        name="batch_invariant_vocab_sum",
+        sources=("megatron/core/ops/loss/vocab_sum.py",),
+        tests=(K + "test_ordered_reduce_kernels.py",),
+        kind="triton",
+        notes="Fixed-order vocabulary-shard row sums followed by ordered collective folding.",
     ),
     KernelEntry(
         name="tensor_parallel_random_share_storage",
@@ -375,8 +433,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         kind="te-wrapper",
         notes="TE Linear / LayerNormLinear / Norm / GroupedLinear / DotProductAttention / fused RoPE replayed standalone; "
-        "FP8/FP4 recipes in the model-level suite. Runtime CP binding and restoration are "
+        "MXFP8 ordered row reductions with BF16 master weights replay through TE autograd; "
+        "other FP8/FP4 recipes are in the model-level suite. Runtime CP binding and restoration are "
         "replayed through packed SelfAttention in test_runtime_cp_attention.py. "
+        "Batch-invariant all-gather CP attention on FA4 (sbhd and thd) is replayed at CP2/CP4 "
+        "in test_te_wrappers.py. "
         "QB-capable TE routing replays probabilities, gradients, and atomic histograms.",
     ),
     KernelEntry(
@@ -444,12 +505,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_moe_kernels.py",
             "tests/unit_tests/transformer/moe/test_virtual_experts.py",
             "tests/unit_tests/transformer/moe/test_aux_loss.py",
+            "tests/unit_tests/transformer/moe/test_routers.py",
         ),
         kind="torch.compile",
         notes="MoonEP compact IDs, scores and gradients replay for fused, unfused, hash and QB routing. "
         "Global-batch QB also compares histograms and the compact-output compatibility fallback. "
+        "Micro/global-batch QB diagnostic bias and load observations replay byte-exactly. "
         "Fused aux_loss, seq_aux_loss and global_aux_loss replay their logged scalar, "
-        "input and router-weight gradients with fused TopK routing, and compare to the unfused reference.",
+        "input and router-weight gradients with fused TopK routing, and compare to the unfused reference. "
+        "Flex deepep/ncclep dense routing replays dense indices with compact probs gathered at them. "
+        "moe_router_fused_aux_scores (TE fused_topk_with_aux_loss_scores: per-token warp math, "
+        "integer-atomic token counts) replays compact probs, indices, expert-bias counts and gradients.",
     ),
     KernelEntry(
         name="moe_token_dispatchers",
@@ -609,6 +675,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "caches and cursors compared.",
     ),
     KernelEntry(
+        name="ssm_mamba2_cudnn",
+        sources=("megatron/core/ssm/ops/mamba2/cudnn_ssd.py",),
+        tests=(K + "test_ssm_kernels.py", C + "test_ssm_conv1d.py"),
+        kind="external-lib",
+        notes="mamba_kernel_backend='cudnn': the cuDNN frontend's CuTe DSL Mamba-2 forward "
+        "(torch.ops.cudnn.mamba2_fwd) and backward (cudnn.pygraph mamba2_bwd) around the "
+        "causal_conv1d channel-last conv, replayed forward and backward, batched and packed, "
+        "with and without batch_invariant. Needs SM100-SM103/SM107 and "
+        "nvidia-cudnn-frontend[cutedsl]: the cuDNN cases are marked launch_on_gb200 and skip "
+        "on H100.",
+    ),
+    KernelEntry(
         name="ssm_common_kernels",
         sources=(
             "megatron/core/ssm/ops/common/causal_conv1d_triton.py",
@@ -707,7 +785,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="external-lib",
         notes="multi_tensor l2norm / scale (TE, apex or local fallback) and fused Adam; "
         "optimizer.py (gradient unscaling) and training/utils/common_utils.py (param / grad norm "
-        "logging) launch the same multi_tensor kernels through multi_tensor_applier. "
+        "logging) launch the same multi_tensor kernels through multi_tensor_applier. The opt-in "
+        "per-head split-QKV Muon update (batched Newton-Schulz per head width) is replayed in "
+        "test_optimizer_kernels.py. "
         "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies.",
     ),
     KernelEntry(
@@ -721,19 +801,26 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="ddp_grad_buffer_reductions",
-        sources=("megatron/core/distributed/param_and_grad_buffer.py",),
+        sources=(
+            "megatron/core/distributed/param_and_grad_buffer.py",
+            "megatron/core/distributed/param_gather.py",
+        ),
         tests=(
             C + "test_gpt_model.py",
             "tests/unit_tests/distributed/test_param_storage_copyback.py",
             "tests/unit_tests/distributed/test_gradient_scaling.py",
             "tests/unit_tests/rl/test_rl_utils.py",
+            "tests/unit_tests/test_layer_wise_optimizer.py",
         ),
         kind="external-lib",
         notes="NCCL reduce-scatter / all-gather; covered by the FSDP/DP cells of the model-level suite. "
         "Relocated parameter storage is checked exactly after all-gather and CUDA graph replay; "
         "the RL test checks exact classic-DDP reduce-scatter after gradient-buffer restoration. "
         "Token scaling is compared exactly with FP32 multiplication in eager and CUDA graph "
-        "replay, including changing factors and low-precision gradient buffers.",
+        "replay, including changing factors and low-precision gradient buffers. The LayerWise "
+        "all-reduce grad collective (all-reduced LayerWise buckets next to reduce-scattered "
+        "DistOpt buckets, uneven whole-param gathers with overlap) is replayed bit-exactly over "
+        "three training steps.",
     ),
     KernelEntry(
         name="nccl_allocator",
@@ -903,7 +990,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Selects the pip causal_conv1d / mamba_ssm kernels (causal_conv1d_fn, "
         "mamba_chunk_scan_combined, mamba_split_conv1d_scan_combined, causal_conv1d_update_cuda) or "
         "the Megatron forks (ops/common, ops/mamba2: varlen scan, causal_conv1d_update, "
-        "selective_state_update, ReplaySSM spec decode). Module-level replay: "
+        "selective_state_update, ReplaySSM spec decode), or the cuDNN Mamba-2 training op "
+        "(ops/mamba2/cudnn_ssd.py). Module-level replay, on both training backends: "
         "test_ssm_conv1d.py::TestMambaMixerDeterminism; "
         "kernels replayed piecewise in test_ssm_kernels.py. Runtime helper projections, "
         "convolution and CP collectives are replayed in runtime/test_ssm_replay.py.",
@@ -921,16 +1009,20 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="ssm_gated_delta_product",
-        sources=("megatron/core/ssm/gated_delta_product.py",),
+        sources=(
+            "megatron/core/ssm/gated_delta_product.py",
+            "megatron/core/ssm/context_parallel/gdp_cudnn.py",
+        ),
         tests=(K + "test_ssm_kernels.py", R + 'test_ssm_replay.py'),
         kind="dispatch",
-        notes="Dispatches FLA chunk_gated_delta_product / l2_norm, the CuTeDSL gdp_attn kernel "
-        "(gdp_cutedsl_kernel; not in the CI container, uncovered), causal_conv1d and the Megatron "
+        notes="Dispatches FLA chunk_gated_delta_product / l2_norm, causal_conv1d and the Megatron "
         "GDP forks (chunk_gated_delta_product_varlen, fused_recurrent_gated_delta_rule_update), all "
         "replayed in test_ssm_kernels.py. ssm_decode also drives the speculative-decoding path, "
         "where causal_conv1d_update and the fused recurrence take several draft tokens per step and "
         "fill the conv / SSM rollback snapshot buffers; both are replayed there with the snapshots "
-        "as outputs. Runtime chunkwise full-head gating and headwise helper convolution/collectives "
+        "as outputs. cuDNN GDP CP=1 and packed CP=4 replay the training output and all five input "
+        "gradients through the real dispatch, including CP summaries and saved-context reuse. "
+        "Runtime chunkwise full-head gating and headwise helper convolution/collectives "
         "are replayed in runtime/test_ssm_replay.py.",
     ),
     KernelEntry(
@@ -956,7 +1048,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Calls the Triton MLA YaRN RoPE kernels (fused_apply_mla_rope_for_q / _kv, replayed in "
         "test_fused_triton_kernels.py), TE fused RoPE and TE's fused MLA key/value RoPE + MXFP8 "
         "quantization (fused_mla_kv_rope_mxfp8, use_fused_mla_kv_rope_quant), both replayed in "
-        "test_te_wrappers.py. The TE attention replay there also covers the config-derived "
+        "test_te_wrappers.py, as are TE's query RoPE + MXFP8 kernel, the key/value kernel writing "
+        "attention's scale layout and the in-place query RoPE backward "
+        "(the use_fused_mla_kv_rope_quant path when TE has them), and the RoPE backward kernels "
+        "writing the up-projection gradients in MXFP8 (its up-projection gradient path). "
+        "The TE attention replay there also covers the config-derived "
         "softmax_scale MultiLatentAttention hands to its core attention. The TE FusedMLAQUpProj "
         "GEMM path and mxfp8_quantize_only are not replayed.",
     ),
@@ -976,12 +1072,20 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/fp4_utils.py",
             "megatron/core/distributed/fsdp/src/megatron_fsdp/mixed_precision.py",
         ),
-        tests=(C + "test_fp8_determinism.py", K + "test_optimizer_kernels.py"),
+        tests=(
+            C + "test_fp8_determinism.py",
+            K + "test_optimizer_kernels.py",
+            K + "test_ordered_reduce_kernels.py",
+            K + "test_te_wrappers.py",
+        ),
         kind="dispatch",
         notes="TE cast_master_weights_to_fp8 / cast_to_fp8 (covered at model level by "
         "test_fp8_determinism.py), NVFP4 quantize_master_weights (needs TE>=2.7 + Blackwell, "
         "uncovered) and the apex multi_tensor_scale used by Megatron-FSDP mixed precision "
-        "(kernel replayed in test_optimizer_kernels.py).",
+        "(kernel replayed in test_optimizer_kernels.py). TP forward ordered-reduction dispatch "
+        "is replayed by test_ordered_reduce_kernels.py and the quantized TE row-linear tests. "
+        "The whole-param BF16 -> MXFP8 / blockwise requantization of LayerWise gathers is "
+        "replayed in test_optimizer_kernels.py (blockwise on Hopper, MXFP8 on Blackwell).",
     ),
     KernelEntry(
         name="inference_mxfp8_quantization",
@@ -1051,9 +1155,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="te_tp_collectives",
         sources=("megatron/core/tensor_parallel/generalized_tensor_parallelism.py",),
         kind="dispatch",
-        exempt_reason="TE gather_along_first_dim / reduce_scatter_along_first_dim of weights and "
-        "wgrads in generalized tensor parallelism; multi-rank NCCL collectives pinned by "
-        "NCCL_ALGO=Ring under --deterministic-mode, not exercised by the determinism model tests.",
+        tests=("tests/unit_tests/determinism/kernels/test_gtp_capture_collectives.py",),
+        notes="Multi-rank bit-exact CUDA graph replay of repeated single/grouped TE weight "
+        "gathers and gradient reduce-scatters, including automatic full-iteration GTP-stream dispatch.",
     ),
     KernelEntry(
         name="gtp_fp8_checkpoint_casts",
@@ -1180,6 +1284,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "training/decode numerical parity coverage in "
         "tests/unit_tests/transformer/experimental_attention_variant/test_dsa_gqa_inference.py, "
         "including empty/ragged requests, causal masks, and graph page-table refresh.",
+    ),
+    KernelEntry(
+        name="dsa_flashinfer_plan",
+        sources=("megatron/core/inference/contexts/attention_context/dsa_flashinfer_plan.py",),
+        tests=(K + "test_dsa_flashinfer_plan.py",),
+        kind="torch-op",
+        training_path=False,
+        notes="Per-step FlashInfer DSA page-table fill (one torch.add over the block table); the "
+        "rest of the step plan is built on the host.",
     ),
     # ---------------------------------------------------------------- DeepSeek sparse attention (TileLang)
     KernelEntry(
