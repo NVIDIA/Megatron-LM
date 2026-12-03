@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import hashlib
 import warnings
 from unittest import mock
 
@@ -335,6 +336,68 @@ def test_compute_block_hashes_batched():
     assert compute_block_hashes_batched(
         tokens, block_size=4, cache_salt={0: "a", 1: "b"}
     ) != compute_block_hashes_batched(tokens, block_size=4, cache_salt={0: combined_salt})
+
+
+def _salted_hashes(salt, num_tokens=16, block_size=4):
+    tokens = torch.arange(num_tokens, dtype=torch.int64)
+    return compute_block_hashes_batched(tokens, block_size=block_size, cache_salt=salt)
+
+
+@pytest.mark.parametrize("salt", [None, {}])
+def test_block_hash_without_salt_is_the_plain_token_chain(salt):
+    """Text-only prompts (no media salt) hash exactly as before positional salting."""
+    tokens = torch.arange(16, dtype=torch.int64)
+    parent, expected = b"", []
+    for i in range(4):
+        parent = hashlib.sha256(parent + tokens[i * 4 : (i + 1) * 4].numpy().tobytes()).digest()
+        expected.append((int.from_bytes(parent[:8], "little") % (2**63 - 1)) + 1)
+
+    assert _salted_hashes(salt) == expected
+
+
+@pytest.mark.parametrize("salt_position", [0, 3, 4, 7, 8, 12])
+def test_block_hash_salt_changes_only_its_block_and_later_blocks(salt_position):
+    """A salt at token position p leaves every block before p // block_size untouched."""
+    plain = _salted_hashes(None)
+    salted = _salted_hashes({salt_position: "media"})
+    salt_block = salt_position // 4
+
+    assert salted[:salt_block] == plain[:salt_block]
+    assert all(a != b for a, b in zip(salted[salt_block:], plain[salt_block:]))
+
+
+def test_block_hash_salt_changes_with_the_media_and_its_position():
+    base = _salted_hashes({4: "media-a"})
+
+    assert _salted_hashes({4: "media-b"}) != base
+    # The same media starting in another block is a different prefix.
+    assert _salted_hashes({8: "media-a"}) != base
+    # The offset inside the block matters: the media starts at a different token.
+    assert _salted_hashes({5: "media-a"}) != base
+
+
+def test_block_hash_salt_changes_after_the_media_block_do_not_touch_earlier_media():
+    """Two media items: changing the later one keeps the earlier media's blocks."""
+    base = _salted_hashes({4: "media-a", 12: "media-b"})
+    changed_second = _salted_hashes({4: "media-a", 12: "media-c"})
+    changed_first = _salted_hashes({4: "media-x", 12: "media-b"})
+
+    assert changed_second[:3] == base[:3]
+    assert changed_second[3] != base[3]
+    assert changed_first[:1] == base[:1]
+    assert all(a != b for a, b in zip(changed_first[1:], base[1:]))
+
+
+def test_block_hash_salt_is_independent_of_dict_insertion_order():
+    assert _salted_hashes({4: "a", 12: "b"}) == _salted_hashes({12: "b", 4: "a"})
+    # Two media in one block are merged in position order.
+    assert _salted_hashes({5: "a", 6: "b"}) == _salted_hashes({6: "b", 5: "a"})
+    assert _salted_hashes({5: "a", 6: "b"}) != _salted_hashes({5: "b", 6: "a"})
+
+
+def test_block_hash_salt_in_the_incomplete_trailing_block_is_ignored():
+    """Position 16 is outside the four complete blocks of a 17-token prompt."""
+    assert _salted_hashes({16: "media"}, num_tokens=17) == _salted_hashes(None, num_tokens=17)
 
 
 def test_inference_parameters_alias_warns_and_copies():

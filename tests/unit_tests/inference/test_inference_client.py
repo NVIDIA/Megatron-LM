@@ -396,6 +396,7 @@ async def test_media_frames_round_trip_back_to_serialized_form():
     """What the engine reassembles from the two frames is what was serialized."""
     from megatron.core.inference.inference_request import (
         merge_multimodal_data,
+        normalize_media_cache_keychain,
         serialize_multimodal_data,
     )
 
@@ -409,6 +410,12 @@ async def test_media_frames_round_trip_back_to_serialized_form():
 
     reassembled = merge_multimodal_data(
         msgpack.unpackb(meta_frame, raw=False)[3], msgpack.unpackb(media_frame, raw=False)
+    )
+    # msgpack has no tuples, so the keychain arrives as a list; the coordinator and engine
+    # normalize it back to a tuple on receipt.
+    assert isinstance(reassembled["media_cache_keychain"], list)
+    reassembled["media_cache_keychain"] = normalize_media_cache_keychain(
+        reassembled["media_cache_keychain"]
     )
     assert reassembled == serialize_multimodal_data(multi_modal_data)
 

@@ -17,7 +17,7 @@ from megatron.core.inference.media_preprocessing import (
 from megatron.core.inference.model_inference_wrappers.gpt.gpt_inference_wrapper import (
     GPTInferenceWrapper,
 )
-from megatron.core.inference.model_inference_wrappers.multimodal.multimodal_inference_wrapper import (
+from megatron.core.inference.model_inference_wrappers.multimodal.multimodal_inference_wrapper import (  # pylint: disable=line-too-long
     MultimodalInferenceWrapperMixin,
 )
 from megatron.core.utils import get_attr_wrapped_model

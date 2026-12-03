@@ -221,6 +221,7 @@ def _call_build_vlm_request(
     offload_params=None,
     imgs_sizes=None,
     sampling_params=None,
+    precomputed_block_hashes=None,
 ):
     if imgs_sizes is None:
         imgs_sizes = torch.tensor([[2, 2]])
@@ -239,6 +240,7 @@ def _call_build_vlm_request(
             media_tokens_preexpanded=media_tokens_preexpanded,
             media_cache_keychain=media_cache_keychain,
             offload_params=offload_params,
+            precomputed_block_hashes=precomputed_block_hashes,
         )
 
 
@@ -675,6 +677,238 @@ def test_build_vlm_request_reuses_client_media_cache_key():
     assert request.precomputed_block_hashes == compute_block_hashes_batched(
         request.prompt_tokens, block_size=2, cache_salt={1: "client-media-key"}
     )
+
+
+_POSITIONAL_SALT_BLOCK_SIZE = 4
+
+
+def _build_positional_salt_request(
+    layout,
+    media_keys,
+    *,
+    reported_counts=None,
+    weight_epoch=0,
+    enable_prefix_caching=True,
+    precomputed_block_hashes=None,
+):
+    """Build a VLM request from a layout of ("text", n) / ("media", n) segments.
+
+    Text tokens count up from 1 (so a shared leading layout yields shared tokens)
+    and each media item expands to ``n`` embedding positions. ``reported_counts``
+    overrides the per-item embedding counts the wrapper reports.
+    """
+    counts = [n for kind, n in layout if kind == "media"]
+    engine, wrapper = _build_mock_vlm_engine(torch.ones(sum(counts), 4))
+    engine.context.enable_prefix_caching = enable_prefix_caching
+    engine.context.block_size_tokens = _POSITIONAL_SALT_BLOCK_SIZE
+    engine._weight_epoch = weight_epoch
+    wrapper.get_embedding_tokens_per_media_item.return_value = reported_counts or [
+        [n] for n in counts
+    ]
+    compact, expanded, mask = [], [], []
+    next_text_id, next_embedding = 1, 0
+    for kind, n in layout:
+        if kind == "text":
+            for _ in range(n):
+                compact.append(next_text_id)
+                expanded.append(next_text_id)
+                mask.append(None)
+                next_text_id += 1
+        else:
+            compact.append(99)
+            expanded.extend([-1] * n)
+            mask.extend(range(next_embedding, next_embedding + n))
+            next_embedding += n
+    wrapper.expand_image_tokens.return_value = ([expanded], [mask])
+    return _call_build_vlm_request(
+        engine,
+        torch.tensor(compact, dtype=torch.int64),
+        media_tokens_preexpanded=False,
+        media_cache_keychain=tuple(media_keys),
+        imgs_sizes=torch.tensor([[2, 2]] * len(counts)),
+        precomputed_block_hashes=precomputed_block_hashes,
+    )
+
+
+def test_changing_media_keeps_leading_text_blocks_and_changes_later_blocks():
+    # 12 text tokens fill blocks 0-2; the 6 media tokens start block 3.
+    layout = [("text", 12), ("media", 6), ("text", 6)]
+    image_a = _build_positional_salt_request(layout, ("img-a",))
+    image_b = _build_positional_salt_request(layout, ("img-b",))
+    image_a_again = _build_positional_salt_request(layout, ("img-a",))
+
+    hashes_a, hashes_b = image_a.precomputed_block_hashes, image_b.precomputed_block_hashes
+    assert image_a.block_hash_salt == {12: "img-a"}
+    assert len(hashes_a) == len(hashes_b) == 6
+    # The text-only blocks still hit, and match a text-only request's blocks.
+    text_only = compute_block_hashes_batched(image_a.prompt_tokens, _POSITIONAL_SALT_BLOCK_SIZE)
+    assert hashes_a[:3] == hashes_b[:3] == text_only[:3]
+    # The media block and every block after it (the chain) miss.
+    assert all(a != b for a, b in zip(hashes_a[3:], hashes_b[3:]))
+    # Sanity: an identical request reproduces every hash.
+    assert image_a_again.precomputed_block_hashes == hashes_a
+
+
+def test_changing_second_media_item_keeps_blocks_through_the_first_media():
+    # Image A starts block 1, image B starts block 4.
+    layout = [("text", 4), ("media", 4), ("text", 8), ("media", 4), ("text", 4)]
+    base = _build_positional_salt_request(layout, ("img-a", "img-b")).precomputed_block_hashes
+    request = _build_positional_salt_request(layout, ("img-a", "img-b2"))
+    new_second = request.precomputed_block_hashes
+    new_first = _build_positional_salt_request(layout, ("img-a2", "img-b")).precomputed_block_hashes
+
+    assert request.block_hash_salt == {4: "img-a", 16: "img-b2"}
+    assert len(base) == len(new_second) == len(new_first) == 6
+    # Changing B leaves blocks 0-3 (text, A, text) alone and changes blocks 4-5.
+    assert new_second[:4] == base[:4]
+    assert all(a != b for a, b in zip(new_second[4:], base[4:]))
+    # Changing A leaves only the leading text block alone, even though B is unchanged.
+    assert new_first[:1] == base[:1]
+    assert all(a != b for a, b in zip(new_first[1:], base[1:]))
+
+
+def test_media_items_sharing_a_block_all_contribute_to_that_block():
+    # Blocks: [t t t t] [A t B t]. Both items start in block 1.
+    layout = [("text", 4), ("media", 1), ("text", 1), ("media", 1), ("text", 1)]
+    base = _build_positional_salt_request(layout, ("img-a", "img-b"))
+    changed_a = _build_positional_salt_request(layout, ("img-a2", "img-b"))
+    changed_b = _build_positional_salt_request(layout, ("img-a", "img-b2"))
+    swapped = _build_positional_salt_request(layout, ("img-b", "img-a"))
+
+    assert base.block_hash_salt == {4: "img-a", 6: "img-b"}
+    for other in (changed_a, changed_b, swapped):
+        assert other.precomputed_block_hashes[0] == base.precomputed_block_hashes[0]
+        assert other.precomputed_block_hashes[1] != base.precomputed_block_hashes[1]
+
+
+@pytest.mark.parametrize(
+    ("layout", "media_keys", "expected_salt"),
+    [
+        ([("media", 4), ("text", 4)], ("a",), {0: "a"}),
+        ([("text", 6), ("media", 3), ("text", 3)], ("a",), {6: "a"}),
+        (
+            [("text", 2), ("media", 3), ("text", 1), ("media", 2), ("text", 2)],
+            ("a", "b"),
+            {2: "a", 6: "b"},
+        ),
+        ([("media", 2), ("media", 3), ("text", 3)], ("a", "b"), {0: "a", 2: "b"}),
+    ],
+    ids=["leading-media", "mid-block-start", "two-items-after-text", "adjacent-items"],
+)
+def test_salt_position_is_each_items_first_embedding_position(layout, media_keys, expected_salt):
+    request = _build_positional_salt_request(layout, media_keys)
+
+    assert request.block_hash_salt == expected_salt
+    assert request.precomputed_block_hashes == compute_block_hashes_batched(
+        request.prompt_tokens, _POSITIONAL_SALT_BLOCK_SIZE, cache_salt=expected_salt
+    )
+
+
+def test_single_packed_media_key_salts_the_first_media_position_only():
+    # One key covers both items (pre-packed tensors), so it salts where the first item starts.
+    layout = [("text", 4), ("media", 2), ("text", 2), ("media", 2), ("text", 4)]
+    request = _build_positional_salt_request(layout, ("packed",))
+    other = _build_positional_salt_request(layout, ("packed-2",))
+
+    assert request.block_hash_salt == {4: "packed"}
+    assert request.precomputed_block_hashes[0] == other.precomputed_block_hashes[0]
+    assert all(
+        a != b
+        for a, b in zip(request.precomputed_block_hashes[1:], other.precomputed_block_hashes[1:])
+    )
+
+
+def test_zero_embedding_media_item_does_not_shift_later_salt_positions():
+    layout = [("text", 4), ("media", 4), ("text", 4)]
+    request = _build_positional_salt_request(layout, ("empty", "img"), reported_counts=[[0], [4]])
+
+    assert request.block_hash_salt == {4: "img"}
+
+
+@pytest.mark.parametrize(
+    ("media_keys", "reported_counts", "message"),
+    [
+        (("a", "b", "c"), None, "Cannot align 3 media hashes with 2 media items"),
+        (("a", "b"), [[3], [2]], "do not match the expanded media positions"),
+    ],
+    ids=["key-count-mismatch", "embedding-count-mismatch"],
+)
+def test_misaligned_media_keys_are_rejected(media_keys, reported_counts, message):
+    layout = [("text", 4), ("media", 2), ("text", 2), ("media", 2), ("text", 2)]
+
+    with pytest.raises(ValueError, match=message):
+        _build_positional_salt_request(layout, media_keys, reported_counts=reported_counts)
+
+
+def test_weight_epoch_invalidates_all_blocks_but_keeps_media_positions():
+    layout = [("text", 12), ("media", 6), ("text", 6)]
+    epoch0 = _build_positional_salt_request(layout, ("img-a",))
+    epoch1 = _build_positional_salt_request(layout, ("img-a",), weight_epoch=1)
+
+    assert epoch1.block_hash_salt == {0: "weight_epoch_1", 12: "img-a"}
+    assert all(
+        a != b for a, b in zip(epoch0.precomputed_block_hashes, epoch1.precomputed_block_hashes)
+    )
+
+
+def test_image_request_discards_externally_supplied_block_hashes():
+    # Text-token hashes computed before media expansion would be wrong for the expanded prompt.
+    layout = [("text", 4), ("media", 4), ("text", 4)]
+    request = _build_positional_salt_request(
+        layout, ("img-a",), precomputed_block_hashes=[111, 222, 333]
+    )
+
+    assert request.precomputed_block_hashes == compute_block_hashes_batched(
+        request.prompt_tokens, _POSITIONAL_SALT_BLOCK_SIZE, cache_salt={4: "img-a"}
+    )
+
+
+def test_prefix_caching_disabled_computes_no_block_hashes():
+    layout = [("text", 4), ("media", 4), ("text", 4)]
+    request = _build_positional_salt_request(layout, ("img-a",), enable_prefix_caching=False)
+
+    assert not request.enable_prefix_caching
+    assert request.precomputed_block_hashes == []
+
+
+def test_stitched_second_turn_reuses_first_turn_blocks_up_to_its_new_media():
+    # Turn 1: [t1-4] [A A t5-8..] -> blocks 0-1, image A in block 1.
+    turn_one = _build_positional_salt_request([("text", 4), ("media", 2), ("text", 4)], ("img-a",))
+
+    def build_turn_two(second_key):
+        engine, wrapper = _build_mock_vlm_engine(torch.ones(4, 4))
+        engine.context.enable_prefix_caching = True
+        engine.context.block_size_tokens = _POSITIONAL_SALT_BLOCK_SIZE
+        wrapper.get_embedding_tokens_per_media_item.return_value = [[2], [2]]
+        # Exact expanded turn-1 prompt, then a compact suffix with a new image B.
+        wrapper.build_preexpanded_media_token_mask.return_value = torch.tensor(
+            [-1, -1, -1, -1, 0, 1, -1, -1, -1, -1], dtype=torch.int64
+        )
+        wrapper.expand_image_tokens.return_value = (
+            [[9, 10, -1, -1, 11, 12, 13, 14]],
+            [[None, None, 0, 1, None, None, None, None]],
+        )
+        compact = [1, 2, 3, 4, 99, 99, 5, 6, 7, 8, 9, 10, 99, 11, 12, 13, 14]
+        return _call_build_vlm_request(
+            engine,
+            torch.tensor(compact, dtype=torch.int64),
+            media_tokens_preexpanded=False,
+            media_cache_keychain=("img-a", second_key),
+            offload_params={PREFIX_MEDIA_COUNT_FIELD: 1, PREFIX_EXPANDED_TOKEN_COUNT_FIELD: 10},
+            imgs_sizes=torch.tensor([[2, 2], [2, 2]]),
+        )
+
+    turn_two = build_turn_two("img-b")
+    other_second_image = build_turn_two("img-c")
+
+    # Image A sits at 4 and image B at 12 in the stitched sequence.
+    assert turn_two.block_hash_salt == {4: "img-a", 12: "img-b"}
+    assert len(turn_two.precomputed_block_hashes) == 4
+    # Every complete turn-1 block is reused, including the one holding image A.
+    assert turn_two.precomputed_block_hashes[:2] == turn_one.precomputed_block_hashes
+    # Changing only the new image leaves everything before its block untouched.
+    assert other_second_image.precomputed_block_hashes[:3] == turn_two.precomputed_block_hashes[:3]
+    assert other_second_image.precomputed_block_hashes[3] != turn_two.precomputed_block_hashes[3]
 
 
 def test_build_vlm_request_reuses_cached_preprocessed_media_without_raw_input():
