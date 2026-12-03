@@ -57,6 +57,8 @@ from megatron.core.transformer.experimental_attention_variant.dsa_min_memory imp
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils, make_flops_test_layer
 
+pytestmark = pytest.mark.single_rank
+
 
 @pytest.mark.parametrize(
     "backend, width, topk, warmup, mode, sparse_loss, include_backward, expected",
@@ -128,8 +130,6 @@ def test_self_attention_estimates_each_layers_window(layer_number, expected):
         attention.estimate_flops(total_real_tokens_in_batch=8, seqlen_squared_sum_in_batch=64)
         == expected
     )
-
-pytestmark = pytest.mark.single_rank
 
 
 class _DummyTPGroup:

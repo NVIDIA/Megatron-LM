@@ -341,10 +341,10 @@ def test_batch_invariant_decode_step_replays():
     )
 
 
-@pytest.mark.single_rank
 @pytest.mark.parametrize(
     "seq_len,state_dtype", [(1, torch.float32), (4, torch.bfloat16)], ids=["fp32-step", "bf16-spec"]
 )
+@pytest.mark.single_rank
 def test_selective_state_update_replays(seq_len, state_dtype):
     from megatron.core.ssm.ops.mamba2.mamba_ssm import selective_state_update
 
