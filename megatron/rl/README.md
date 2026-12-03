@@ -37,6 +37,26 @@ Below we describe the different conceptual components and how they divide respon
 - Provides the endpoint the `AgenticEnvironment` uses to run `.generate(prompt, **generation_args)`.
 - Can take many forms (e.g. Megatron, OpenAI, HF) and supports many configuration options.
 
+## Run modes
+
+`train_rl.py` runs in one of the modes below. Rank 0 prints the mode at start-up (`RL run mode: ...; optimizer: ...; trainer log-prob passes: ...`).
+
+| Mode | Flags | Optimizer and DDP wrapper | Reference weights | Rollouts | Trainer log-prob passes | Updates |
+|---|---|---|---|---|---|---|
+| Train | none | built | CPU copy of the pretrained checkpoint | collected | old policy, then reference policy | yes |
+| Rollout-only | `--rl-rollout-only` | built | CPU copy of the current weights | collected | old policy, then reference policy | no |
+| Rollout-only without optimizer | `--rl-rollout-only --rl-skip-optimizer` | not built | CPU copy of the current weights | collected | old policy, then reference policy | no |
+| Rollout-only without trainer log-probs | `--rl-rollout-only --rl-skip-trainer-logprobs` | built | none | collected | none | no |
+| Rollout-only without either | `--rl-rollout-only --rl-skip-optimizer --rl-skip-trainer-logprobs` | not built | none | collected | none | no |
+| Eval-only | `--skip-train` | not built | none | none (evaluation episodes only) | none | no |
+
+- Collection is the same in every mode that runs the loop: one batch per `--grpo-iterations` × (`--grpo-prompts-per-step` × `--grpo-group-size` / `--global-batch-size`) loop iterations, with its rewards, group statistics, rollout dump and rollout bank.
+- `--rl-skip-optimizer` and `--rl-skip-trainer-logprobs` require `--rl-rollout-only`: a GRPO update needs the optimizer and both passes.
+- `--no-load-optim` is not a mode. It only skips loading optimizer state from the checkpoint. `--rl-rollout-only --no-load-optim`, which used to leave the optimizer out, is rejected unless `--rl-skip-optimizer` is given. A run that builds no optimizer (`--skip-train`, `--rl-skip-optimizer`) enables it on its own.
+- `--rl-offload-optimizer-during-inference` needs an optimizer: it is rejected under `--skip-train` and `--rl-skip-optimizer`.
+- Without the trainer's passes nothing stands in for their log-probs. The nine statistics filled in when the inference log-probs are aligned with the old-policy pass (`min/max/mean` of `piold_to_inf_prob`, `inf_train_prob_abs_diff` and `inf_prob`) stay unset, and the timers of the passes do not appear: `rl/compute-logprobs` with `rl/compute-old-logprobs` and `rl/compute-ref-logprobs`, `rl/align-inference-logprobs`, `rl/pack-logprobs`, and `forward-backward`, which in a rollout-only run is the two passes.
+- The modes that run the loop evaluate where a training run would (`--eval-interval`, and once more when the training horizon is reached); `--skip-train` never enters the loop and only evaluates the loaded weights.
+
 ## Off-Policy Generation
 
 Pure on-policy RL runs rollout generation and training sequentially: each training step has to wait for fresh rollouts from the current policy. This significantly underutilizes hardware.
