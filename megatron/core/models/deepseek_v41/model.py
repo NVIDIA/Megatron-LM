@@ -246,7 +246,13 @@ class DeepSeekV41Model(HybridModel):
     def pipeline_payload_spec(self, shape: BatchShape):
         """Return matching host descriptors for this physical/virtual stage."""
         adapter = self.decoder.forward_adapter
-        codec = V41StateCodec(self.config, shape, self.pg_collection.cp)
+        codec = V41StateCodec(
+            self.config,
+            shape,
+            self.pg_collection.cp,
+            stage_start=adapter.start,
+            stage_end=adapter.end,
+        )
         return (
             None if self.pre_process else codec.descriptor(adapter.start),
             None if self.post_process else codec.descriptor(adapter.end),
@@ -283,7 +289,13 @@ class DeepSeekV41Model(HybridModel):
                 input_ids, packed_seq_params, get_pg_size(self.pg_collection.cp)
             )
             values = {}
-            codec = V41StateCodec(self.config, shape, self.pg_collection.cp)
+            codec = V41StateCodec(
+                self.config,
+                shape,
+                self.pg_collection.cp,
+                stage_start=adapter.start,
+                stage_end=adapter.end,
+            )
             if codec.last_token_layer >= 0:
                 # Loader buffers may be reused while a pipeline backward is outstanding.
                 values['tokens'] = input_ids.clone()
@@ -298,7 +310,11 @@ class DeepSeekV41Model(HybridModel):
                 raise ValueError('Received V4.1 payload belongs to another pipeline boundary')
             _, values = incoming.restore()
             codec = V41StateCodec(
-                self.config, BatchShape(*incoming.metadata), self.pg_collection.cp
+                self.config,
+                BatchShape(*incoming.metadata),
+                self.pg_collection.cp,
+                stage_start=adapter.start,
+                stage_end=adapter.end,
             )
             packed_seq_params = codec.packed(values)
         # CSA2 derives padding and causal visibility from packed prefixes. An SBHD

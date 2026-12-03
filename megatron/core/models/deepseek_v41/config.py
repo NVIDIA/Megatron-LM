@@ -104,6 +104,13 @@ class DeepSeekV41Config(MLATransformerConfig):
     engram_config: EngramConfig | None = None
     """Conditional-memory modules; None constructs a backbone without Engram."""
 
+    dsv41_pipeline_cp_sharding: bool = False
+    """Keep shared CSA KV/K partitioned outside their local consumer interval.
+
+    CSA2 restores keys at its first consumer and partitions after its last local
+    use, inside attention CUDA graphs. Pipeline payloads carry these tensors as-is.
+    """
+
     def __post_init__(self):
         if self.num_layers % 2 or self.num_layers <= 0:
             raise ValueError("V4.1 uses an attention/MoE pair for each logical block")

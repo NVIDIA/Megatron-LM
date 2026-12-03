@@ -76,6 +76,11 @@ from .csa_utils.csa2_indexer import (
     fused_csa2_indexer_sparse_attn,
     prepare_csa2_indexer_inputs,
 )
+from .csa_utils.csa2_shared_state import (
+    CSA2SharedStatePlan,
+    gather_shared_state,
+    scatter_shared_state,
+)
 from .csa_utils.fused_sparse_attention import (
     _compact_flat_topk_idxs,
     build_flat_topk_idxs,
@@ -126,7 +131,8 @@ class CSA2State:
     so every consumer contributes to its Full owner's gradient. Create a fresh state for each
     forward, including when another microbatch's backward is still outstanding.
     Under CP, queries and selections stay local while canonical shared K spans
-    all ranks; its gather edge receives every local consumer's gradient.
+    all ranks. An optional local-consumer plan keeps K partitioned outside its
+    use interval; the consumer's gather edge receives every local gradient.
 
     The fused path packs global/indexer K once per Full owner. ``fused_indices``
     contains compact physical addresses for batch-major local+global KV, with
@@ -164,6 +170,10 @@ class CSA2State:
     # capture. A zero gradient on an unused hidden output must not inject aux loss.
     defer_indexer_loss: bool = False
     indexer_loss: torch.Tensor | None = None
+    # Static local-consumer layout; tensor boundaries can carry CP shards. These
+    # host flags describe representation, never data-dependent routing or grads.
+    shared_state_plan: CSA2SharedStatePlan | None = None
+    shared_state_sharded_fields: frozenset[str] = frozenset()
 
     def attention_kwargs(self, layer_number: int | None = None) -> dict[str, Any]:
         """Supply state only to this component's declared attention consumers."""
@@ -177,15 +187,59 @@ class CSA2State:
         return tuple(tensor for tensor in (self.global_kv, self.indexer_k) if tensor is not None)
 
     def prepare_fused_kv(self) -> None:
-        """Pack canonical shared K once per owner or pipeline receiver, retaining its graph."""
-        if self.global_kv is not None and self.global_kv_flat is None:
+        """Pack materialized shared K for attention, retaining its autograd graph."""
+        if (
+            self.global_kv is not None
+            and self.global_kv_flat is None
+            and 'global_kv' not in self.shared_state_sharded_fields
+        ):
             self.global_kv_flat = (
                 self.global_kv.transpose(0, 1).reshape(-1, self.global_kv.shape[-1]).contiguous()
             )
-        if self.indexer_k is not None and self.indexer_k_flat is None:
+        if (
+            self.indexer_k is not None
+            and self.indexer_k_flat is None
+            and 'indexer_k' not in self.shared_state_sharded_fields
+        ):
             self.indexer_k_flat = (
                 self.indexer_k.transpose(0, 1).reshape(-1, self.indexer_k.shape[-1]).contiguous()
             )
+
+    def prepare_shared_tensors(self, layer_idx, cp_group) -> None:
+        """Restore only this layer's first local KV/K uses, inside attention capture.
+
+        The full tensor remains a graph-connected boundary value until its last
+        local consumer. Reuse layers never materialize a forwarded indexer K.
+        """
+        plan = self.shared_state_plan
+        if plan is None or not plan.enabled:
+            return
+        for key in ('global_kv', 'indexer_k'):
+            if not plan.needs_gather(key, layer_idx):
+                continue
+            tensor = getattr(self, key)
+            if tensor is None:
+                continue  # The attention ownership check reports missing fields.
+            if key not in self.shared_state_sharded_fields:
+                raise ValueError(f'CSA2 first consumer expected a CP shard for {key}')
+            if self.compressed_layout is None:
+                raise ValueError('CSA2 CP shared state requires a packed compressed layout')
+            full_shape = (self.compressed_layout.capacity, *tensor.shape[1:])
+            setattr(self, key, gather_shared_state(tensor, full_shape, cp_group))
+            setattr(self, f'{key}_flat', None)
+            self.shared_state_sharded_fields = self.shared_state_sharded_fields - {key}
+
+    def finish_shared_tensors(self, layer_idx, cp_group) -> None:
+        """Export shards after attention and indexer loss finish reading full keys."""
+        plan = self.shared_state_plan
+        if plan is None or not plan.enabled:
+            return
+        for key in ('global_kv', 'indexer_k'):
+            if not plan.needs_scatter(key, layer_idx):
+                continue
+            setattr(self, key, scatter_shared_state(getattr(self, key), cp_group))
+            setattr(self, f'{key}_flat', None)
+            self.shared_state_sharded_fields = self.shared_state_sharded_fields | {key}
 
     def validate_forward(
         self, layer_idx: int, query: torch.Tensor, *, thd_layout: CSA2THDLayout | None = None
@@ -1200,6 +1254,8 @@ class CompressedSparseAttention2(MegatronModule):
         """Publish or consume graph tensors and indices in compressed KV coordinates."""
         thd_layout = state.thd_layout
         cp_group = self.pg_collection.cp if cp_group is None else cp_group
+        if not self.is_kv_source:
+            state.prepare_shared_tensors(self.layer_idx, cp_group)
         if self.is_kv_source:
             cp_layout = None
             if thd_layout is None:
@@ -1259,11 +1315,11 @@ class CompressedSparseAttention2(MegatronModule):
                 state.indexer_k = cp_layout.to_sequence_major(indexer_gather.wait())
                 state.global_kv = cp_layout.to_sequence_major(kv_gather.wait())
             state.kv_source_layer = self.layer_idx
+            # A new Full owner replaces any incoming shards with canonical keys.
+            state.shared_state_sharded_fields = frozenset()
             # Pack shared K once per owner, with graph-connected views/copies.
             # All supervised consumers use the same storage and autograd edge.
             state.global_kv_flat = state.indexer_k_flat = None
-            if self.use_fused_kernels:
-                state.prepare_fused_kv()
             state.global_indices = state.candidates = None
             state.index_source_layer = state.candidate_source_layer = None
         elif (
@@ -1276,6 +1332,9 @@ class CompressedSparseAttention2(MegatronModule):
                 f"{'and indexer K ' if self.is_index_source else ''}from Full layer "
                 f"{self.kv_source_layer} in the same forward's CSA2State."
             )
+
+        if self.use_fused_kernels:
+            state.prepare_fused_kv()
 
         scores = None
         if thd_layout is not None and (
@@ -1865,6 +1924,9 @@ class CompressedSparseAttention2(MegatronModule):
                 csa2_state.indexer_loss = indexer_loss
             else:
                 output = DSAIndexerLossAutoScaler.apply(output, indexer_loss)
+        # Keep this after attention and auxiliary-loss construction: both need
+        # canonical keys. The slice and its backward are captured with attention.
+        csa2_state.finish_shared_tensors(self.layer_idx, cp_group)
         csa2_state.last_layer = self.layer_idx
         return output
 

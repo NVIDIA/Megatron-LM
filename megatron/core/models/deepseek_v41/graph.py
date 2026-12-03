@@ -40,7 +40,7 @@ class AttentionRegion(nn.Module):
 
 
 def attention_region(layer, codec, kwargs, loss):
-    """Declare shared CSA2 fields without capturing eager mHC or Engram owners."""
+    """Capture this CSA2 consumer's fields; leave pure relays with the caller."""
     boundary = layer.layer_number - 1
     kwargs = {
         k: v
@@ -48,8 +48,12 @@ def attention_region(layer, codec, kwargs, loss):
         if k not in ('padding_mask', 'input_ids', 'packed_sequence_cp_metadata')
     }
 
+    attention_fields = codec.shared_state_plan.attention_fields(boundary)
+
     def fields(schema):
-        return tuple(f for f in schema.fields if f.key not in ('mhc', 'tokens'))
+        return tuple(
+            f for f in schema.fields if f.key in ('cu', 'cu_padded') or f.key in attention_fields
+        )
 
     outputs = fields(codec.schema(boundary + 1, loss=loss))
     return StatefulModule(

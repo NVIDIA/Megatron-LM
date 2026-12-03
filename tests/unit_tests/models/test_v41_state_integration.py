@@ -3,17 +3,23 @@
 """Run main's HybridStack with real CSA2/mHC and CPU projection substitutes."""
 
 import copy
+import os
 import sys
 from dataclasses import fields, replace
+from datetime import timedelta
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
 from torch import nn
 
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
+from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.models.deepseek_v41 import hybrid_adapter as v41_adapter
 from megatron.core.models.deepseek_v41.config import DeepSeekV41Config
+from megatron.core.models.deepseek_v41.graph import AttentionRegion, attention_region
 from megatron.core.models.deepseek_v41.hybrid_adapter import (
     V41ForwardContext,
     deepseek_v41_stack_spec,
@@ -22,10 +28,13 @@ from megatron.core.models.deepseek_v41.state import BatchShape, V41StateCodec
 from megatron.core.models.hybrid import hybrid_block
 from megatron.core.models.hybrid.layers.utils import create_layer_config
 from megatron.core.pipeline_parallel.pipeline_payload import (
+    PipelinePayloadPlan,
     TensorStatePayload,
     backward_pipeline_payload,
 )
+from megatron.core.pipeline_parallel.typed_p2p_communication import TypedP2PCommunicator
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.mappings import async_gather_from_sequence_parallel_region
 from megatron.core.transformer.cuda_graphs import (
     _set_capture_end,
     _set_capture_start,
@@ -34,15 +43,24 @@ from megatron.core.transformer.cuda_graphs import (
 from megatron.core.transformer.experimental_attention_variant import (
     deepseek_v4_hybrid_attention as attention,
 )
+from megatron.core.transformer.experimental_attention_variant.csa2 import CSA2State
 from megatron.core.transformer.experimental_attention_variant.csa2_module_spec import (
     get_csa2_module_spec_for_backend,
+)
+from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_candidates import (
+    CSA2CandidateBlocks,
+)
+from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_shared_state import (
+    CSA2SharedStatePlan,
+    gather_shared_state,
+    scatter_shared_state,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
     DSAIndexerLossLoggingHelper,
 )
 from megatron.core.transformer.spec_utils import ModuleSpec
-from megatron.core.transformer.state_boundary import TensorField
+from megatron.core.transformer.state_boundary import TensorField, TensorSchema
 from megatron.core.transformer.stateful_module import StatefulGraphs, StatefulModule
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
 from tests.unit_tests.transformer.experimental_attention_variant.test_csa2 import (
@@ -1187,3 +1205,853 @@ def test_engram_lookup_is_not_repeated_by_full_recompute(
     assert calls == [1]
     for ref, param in zip(full.parameters(), checkpointed.parameters()):
         torch.testing.assert_close(param.grad, ref.grad, rtol=2e-5, atol=2e-6)
+
+
+def _graph_state_codec(
+    *, cp_size=1, sharded=True, auxiliary=True, window_only=False, dtype=torch.float64
+):
+    config = SimpleNamespace(
+        num_layers=8,
+        hidden_size=2,
+        mhc_single_pass=True,
+        mhc_num_residual_streams=2,
+        csa_compress_ratios=[1, 0, 0 if window_only else 1, 0, 1, 0, 1, 0],
+        csa2_kv_source_layers=[0],
+        csa2_index_source_layers=[0, 4, 6],
+        csa2_candidate_source_layer=0,
+        csa2_candidate_block_size=2,
+        csa2_candidate_topk_blocks=2,
+        dsa_indexer_topk=2,
+        dsa_indexer_head_dim=2,
+        dsa_indexer_loss_coeff=0.1 if auxiliary else 0,
+        v_head_dim=2,
+        params_dtype=dtype,
+        dsv41_pipeline_cp_sharding=sharded,
+        fp8=None,
+    )
+    return V41StateCodec(config, BatchShape(4, 1, 4 * cp_size, 1, cp_size))
+
+
+def _graph_state_region(codec, layer, *, loss=False):
+    module = torch.nn.Module()
+    module.layer_number = layer + 1
+    return attention_region(module, codec, {}, loss)
+
+
+@pytest.mark.parametrize('cp_size,sharded', [(1, True), (4, True), (4, False)])
+def test_reuse_graph_excludes_relays_without_changing_pipeline_schema(cp_size, sharded):
+    codec = _graph_state_codec(cp_size=cp_size, sharded=sharded)
+    before = codec.descriptor(2)
+    region = _graph_state_region(codec, 2)
+    expected = {'cu', 'cu_padded', 'global_kv', 'global_indices'}
+    assert {field.key for field in region.inputs.fields} == expected
+    assert {field.key for field in region.outputs.fields} == expected - {'global_indices'}
+    assert codec.descriptor(2) == before
+    assert {'indexer_k', 'candidate_ids', 'candidate_counts'} <= {
+        field.key for field in before.tensor_specs
+    }
+
+
+@pytest.mark.parametrize('auxiliary', [False, True])
+def test_index_source_graph_consumes_keys_and_candidates_even_without_auxiliary_loss(auxiliary):
+    codec = _graph_state_codec(auxiliary=auxiliary)
+    region = _graph_state_region(codec, 4, loss=auxiliary)
+    assert {field.key for field in region.inputs.fields} == {
+        'cu',
+        'cu_padded',
+        'global_kv',
+        'indexer_k',
+        'candidate_ids',
+        'candidate_counts',
+    }
+    assert ('indexer_loss' in {field.key for field in region.outputs.fields}) == auxiliary
+
+
+def test_candidate_source_publishes_new_fields_and_final_consumer_retires_them():
+    codec = _graph_state_codec()
+    source = _graph_state_region(codec, 0, loss=True)
+    assert {field.key for field in source.inputs.fields} == {'cu', 'cu_padded'}
+    assert {field.key for field in source.outputs.fields} == {
+        'cu',
+        'cu_padded',
+        'global_kv',
+        'indexer_k',
+        'global_indices',
+        'candidate_ids',
+        'candidate_counts',
+        'indexer_loss',
+    }
+    final = _graph_state_region(codec, 6, loss=True)
+    assert {field.key for field in final.outputs.fields} == {'cu', 'cu_padded', 'indexer_loss'}
+
+
+class _GraphStateArithmeticAttention(torch.nn.Module):
+    """Small differentiable consumers behind the real model boundary and codec.
+
+    This substitutes only attention math; it exercises actual region serialization,
+    caller-state preservation, checkpointing and (when available) CUDA graph slots.
+    """
+
+    def __init__(self, codec, layer, device):
+        super().__init__()
+        self.config, self.layer_number = codec.config, layer + 1
+        self.gain = torch.nn.Parameter(
+            torch.tensor(0.5, dtype=self.config.params_dtype, device=device)
+        )
+        if layer == 0:
+            self.key_gain = torch.nn.Parameter(
+                torch.tensor(0.25, dtype=self.config.params_dtype, device=device)
+            )
+
+    def _forward_self_attention_output_with_bias(
+        self, hidden_states, packed_seq_params, cross_layer_state
+    ):
+        state, layer = cross_layer_state, self.layer_number - 1
+        output = hidden_states * self.gain
+        if self.config.csa_compress_ratios[layer]:
+            if layer == 0:
+                state.global_kv = hidden_states * self.gain
+                key_input = (
+                    hidden_states.detach() if self.config.dsa_indexer_loss_coeff else hidden_states
+                )
+                state.indexer_k = key_input * self.key_gain
+                ids = hidden_states[:, 0, :].detach().round().to(torch.int32)
+                state.candidates = CSA2CandidateBlocks(
+                    ids, torch.full_like(ids[:, 0], 2), self.config.csa2_candidate_block_size
+                )
+            if layer in self.config.csa2_index_source_layers:
+                state.global_indices = state.candidates.indices.remainder(4)
+                if self.config.dsa_indexer_loss_coeff:
+                    state.indexer_loss = (state.indexer_k.square().sum() * 0.1).float()
+            output = output + state.global_kv.square() * self.gain
+            output = output + state.global_indices.to(output.dtype).sum() * 0.01
+        return (output, None), None, hidden_states
+
+    def _group_offload_output_with_bias(self, output, manager, *, forced_released_tensors):
+        return output
+
+
+def _graph_state_flow(
+    *, filtered, mode, auxiliary, window_only=False, dtype=torch.float64, device=None
+):
+    assert mode in ('eager', 'checkpoint', 'te_graph')
+    use_graphs = mode == 'te_graph'
+    device = device or ('cuda' if use_graphs else 'cpu')
+    codec = _graph_state_codec(auxiliary=auxiliary, window_only=window_only, dtype=dtype)
+    regions = []
+    for layer in (0, 2, 4, 6):
+        module = _GraphStateArithmeticAttention(codec, layer, device)
+        loss = auxiliary and layer in (0, 4, 6)
+        if filtered:
+            region = attention_region(module, codec, {}, loss)
+        else:
+            # Previous boundary contract is the independent full-state reference.
+            inputs = tuple(f for f in codec.schema(layer).fields if f.key != 'mhc')
+            outputs = tuple(f for f in codec.schema(layer + 1, loss=loss).fields if f.key != 'mhc')
+            region = StatefulModule(
+                AttentionRegion(module, codec, {}, loss, outputs), inputs, outputs
+            )
+        regions.append(region)
+
+    def batch(microbatch):
+        hidden = (
+            torch.arange(8, dtype=codec.config.params_dtype, device=device).reshape(4, 1, 2) / 8
+            + microbatch
+        ).requires_grad_()
+        prefixes = torch.tensor([0, 4], dtype=torch.int32, device=device)
+        return hidden, {'cu': prefixes, 'cu_padded': prefixes}
+
+    graphs = []
+    try:
+        if use_graphs:
+            hidden, values = batch(1)
+            profiles = []
+            for region in regions:
+                sample = {
+                    key: value.detach().requires_grad_(value.requires_grad)
+                    for key, value in values.items()
+                }
+                profiles.append((region, hidden.detach().requires_grad_(), sample, None))
+                hidden, values = region.run(hidden, values)
+                values.pop('indexer_loss', None)
+            # Capture the same two-live-forward schedule used below, including
+            # TE's shared input buffers and backward output-slot normalization.
+            graphs = StatefulGraphs.capture_many(
+                profiles,
+                order=[1, 1, -1, -1],
+                num_layers_per_chunk=[4],
+                capture_kwargs=dict(num_warmup_iters=2),
+            )
+
+        results = []
+        # Each step accumulates two microbatches, then clears gradients before slot reuse.
+        for iteration in range(2):
+            pending, observed, inputs = [], [], []
+            for slot in range(2):
+                hidden, values = batch(1 + iteration * 2 + slot)
+                inputs.append(hidden)
+                objectives = []
+                for index, region in enumerate(regions):
+                    bypassed = {
+                        key: values[key]
+                        for key in ('indexer_k', 'candidate_ids', 'candidate_counts')
+                        if key in values
+                    }
+                    if use_graphs:
+                        hidden, values = graphs[index].run(hidden, values, slot=slot)
+                    else:
+                        hidden, values = region.run(hidden, values, recompute=mode == 'checkpoint')
+                    if filtered and index == 1:
+                        assert all(values[key] is tensor for key, tensor in bypassed.items())
+                    objective = values.pop('indexer_loss', None)
+                    if objective is not None:
+                        objectives.append(objective)
+                    if index == 1:
+                        observed.append(
+                            tuple(values[key] for key in ('indexer_k', 'candidate_ids'))
+                        )
+                assert set(values) == {'cu', 'cu_padded'}
+                pending.append(hidden.square().sum() + sum(objectives))
+                results.append(hidden.detach().clone())
+            assert observed[0][0].data_ptr() != observed[1][0].data_ptr()
+            assert observed[0][1].data_ptr() != observed[1][1].data_ptr()
+            for loss, tensor in zip(pending, inputs):
+                loss.backward()
+                # TE may reuse non-parameter input-gradient buffers for the next backward.
+                results.append(tensor.grad.detach().clone())
+            results.extend(
+                None if parameter.grad is None else parameter.grad.detach().clone()
+                for region in regions
+                for parameter in region.parameters()
+            )
+            if auxiliary:
+                assert regions[0].module.layer.key_gain.grad.abs() > 0
+            else:
+                assert regions[0].module.layer.key_gain.grad is None
+            for region in regions:
+                region.zero_grad(set_to_none=True)
+        return results
+    finally:
+        for graph in graphs:
+            graph.abort()
+            graph.close()
+
+
+@pytest.mark.parametrize('auxiliary', [False, True])
+@pytest.mark.parametrize('window_only', [False, True])
+@pytest.mark.parametrize('mode', ['eager', 'checkpoint'])
+def test_bypassed_state_preserves_two_microbatch_outputs_and_owner_gradients(
+    mode, auxiliary, window_only
+):
+    reference = _graph_state_flow(
+        filtered=False, mode='eager', auxiliary=auxiliary, window_only=window_only
+    )
+    actual = _graph_state_flow(
+        filtered=True, mode=mode, auxiliary=auxiliary, window_only=window_only
+    )
+    for expected, result in zip(reference, actual):
+        if expected is None:
+            assert result is None
+        else:
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='TE scheduled capture requires a GPU')
+@pytest.mark.parametrize('auxiliary', [False, True])
+def test_full_state_survives_scheduled_te_graph_slot_reuse(graph_state_te_rng_tracker, auxiliary):
+    """The previous full-state schema is a control under production TE capture."""
+    options = dict(auxiliary=auxiliary, dtype=torch.float32, device='cuda')
+    reference = _graph_state_flow(filtered=False, mode='eager', **options)
+    actual = _graph_state_flow(filtered=False, mode='te_graph', **options)
+    for expected, result in zip(reference, actual):
+        if expected is None:
+            assert result is None
+        else:
+            torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.fixture
+def graph_state_te_rng_tracker(monkeypatch):
+    """Keep graph-safe TE RNG setup local to the scheduled capture regression."""
+    import os
+
+    te_distributed = pytest.importorskip('transformer_engine.pytorch.distributed')
+    from megatron.core.extensions.transformer_engine import TECudaRNGStatesTracker
+    from megatron.core.tensor_parallel import random as rng
+
+    torch.cuda.set_device(int(os.environ.get('LOCAL_RANK', '0')))
+    previous = te_distributed.get_all_rng_states()
+    tracker = TECudaRNGStatesTracker()
+    monkeypatch.setattr(rng, '_CUDA_RNG_STATE_TRACKER', tracker)
+    monkeypatch.setattr(rng, '_CUDA_RNG_STATE_TRACKER_INITIALIZED', True)
+    try:
+        tracker.add(rng._MODEL_PARALLEL_RNG_TRACKER_NAME, 123)
+        yield
+    finally:
+        te_distributed.set_all_rng_states(previous)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='TE scheduled capture requires a GPU')
+@pytest.mark.parametrize('auxiliary', [False, True])
+def test_bypassed_state_survives_scheduled_te_graph_slot_reuse(
+    graph_state_te_rng_tracker, auxiliary
+):
+    """Full-owned K/candidates survive Reuse until later Reindex consumers run."""
+    options = dict(auxiliary=auxiliary, dtype=torch.float32, device='cuda')
+    reference = _graph_state_flow(filtered=False, mode='eager', **options)
+    actual = _graph_state_flow(filtered=True, mode='te_graph', **options)
+    for expected, result in zip(reference, actual):
+        if expected is None:
+            assert result is None
+        else:
+            torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-6)
+
+
+class _PipelineCPDescriptorGroup:
+    """Host group geometry only; codec execution must not invoke collectives."""
+
+    def __init__(self, size=4):
+        self._size = size
+
+    def size(self):
+        return self._size
+
+    def rank(self):
+        return 0
+
+
+def _pipeline_cp_sharding_codec(
+    *,
+    enabled=True,
+    cp_size=4,
+    max_seqlen=16,
+    auxiliary_loss=0.1,
+    stage_start=2,
+    stage_end=8,
+    index_sources=(0, 4, 8),
+    group=True,
+):
+    config = SimpleNamespace(
+        num_layers=10,
+        hidden_size=16,
+        mhc_single_pass=True,
+        mhc_num_residual_streams=2,
+        csa_compress_ratios=[2, 0, 2, 0, 2, 0, 2, 0, 2, 0],
+        csa2_kv_source_layers=[0],
+        csa2_index_source_layers=list(index_sources),
+        csa2_candidate_source_layer=0,
+        csa2_candidate_block_size=2,
+        csa2_candidate_topk_blocks=3,
+        dsa_indexer_topk=4,
+        dsa_indexer_head_dim=3,
+        dsa_indexer_loss_coeff=auxiliary_loss,
+        dsa_kernel_backend='cudnn',
+        v_head_dim=5,
+        params_dtype=torch.float32,
+        dsv41_pipeline_cp_sharding=enabled,
+    )
+    return V41StateCodec(
+        config,
+        BatchShape(8, 1, max_seqlen, 1, cp_size),
+        _PipelineCPDescriptorGroup(cp_size) if group else None,
+        stage_start=stage_start,
+        stage_end=stage_end,
+    )
+
+
+def _pipeline_cp_sharding_values(codec, boundary):
+    values = {
+        field.key: torch.ones(field.shape, dtype=field.dtype, requires_grad=field.differentiable)
+        for field in codec.schema(boundary).fields
+    }
+    for key in ('cu', 'cu_padded'):
+        values[key] = torch.tensor([0, codec.shape.max_seqlen], dtype=torch.int32)
+    return values
+
+
+@pytest.mark.parametrize('max_seqlen,full_rows', [(16, 8), (14, 7)])
+def test_stage_boundary_schema_matches_sharded_payload_and_graph_input(max_seqlen, full_rows):
+    codec = _pipeline_cp_sharding_codec(max_seqlen=max_seqlen)
+    for boundary in (2, 8):
+        fields = {field.key: field for field in codec.schema(boundary).fields}
+        assert fields['global_kv'].shape == (2, 1, 5)
+        assert fields['indexer_k'].shape == (2, 1, 3)
+        assert fields['candidate_ids'].shape == (8, 3)
+        assert fields['candidate_counts'].shape == (8,)
+        descriptor = codec.descriptor(boundary)
+        assert descriptor.metadata == (8, 1, max_seqlen, 1, 4)
+        descriptor_fields = {field.key: field for field in descriptor.tensor_specs[1:]}
+        assert descriptor_fields['global_kv'].shape == (2, 1, 5)
+        assert descriptor_fields['indexer_k'].shape == (2, 1, 3)
+    intermediate = {field.key: field for field in codec.schema(3).fields}
+    assert intermediate['global_kv'].shape == (full_rows, 1, 5)
+    assert intermediate['indexer_k'].shape == (2, 1, 3)
+    incoming = {field.key: field for field in codec.schema(2).fields}
+    assert incoming['global_indices'].shape == (8, 4)
+
+
+def test_indexer_k_stays_sharded_through_pure_forward_chunk():
+    codec = _pipeline_cp_sharding_codec(stage_start=2, stage_end=4)
+    for boundary in (2, 3, 4):
+        fields = {field.key: field for field in codec.schema(boundary).fields}
+        assert fields['indexer_k'].shape == (2, 1, 3)
+        csa, _, _ = codec.restore(_pipeline_cp_sharding_values(codec, boundary), boundary)
+        assert csa.indexer_k.shape == (2, 1, 3)
+        assert csa.indexer_k_flat is None
+
+
+def test_graph_boundaries_keep_full_k_only_between_actual_indexer_consumers():
+    codec = _pipeline_cp_sharding_codec(index_sources=(0, 4, 6, 8))
+    for boundary, rows in ((2, 2), (4, 2), (5, 8), (6, 8), (7, 2), (8, 2)):
+        fields = {field.key: field for field in codec.schema(boundary).fields}
+        assert fields['indexer_k'].shape == (rows, 1, 3)
+
+
+@pytest.mark.parametrize('enabled,cp_size', [(True, 4), (False, 4), (True, 1)])
+def test_codec_forwards_existing_tensors_without_communication_or_copy(enabled, cp_size):
+    codec = _pipeline_cp_sharding_codec(enabled=enabled, cp_size=cp_size, max_seqlen=8 * cp_size)
+    values = _pipeline_cp_sharding_values(codec, 2)
+    hidden = torch.ones(8, 1, 32, requires_grad=True)
+    payload = codec.payload(hidden, values, 2)
+    _, received = payload.restore()
+    csa, _, _ = codec.restore(received, 2)
+    assert csa.global_kv is values['global_kv']
+    assert csa.indexer_k is values['indexer_k']
+    assert csa.global_kv_flat is None
+    assert csa.indexer_k_flat is None
+    if not enabled or cp_size == 1:
+        assert csa.global_kv.shape == (4 * cp_size, 1, 5)
+    (csa.global_kv.sum() + csa.indexer_k.sum()).backward()
+    assert torch.equal(values['global_kv'].grad, torch.ones_like(values['global_kv']))
+    assert torch.equal(values['indexer_k'].grad, torch.ones_like(values['indexer_k']))
+
+
+@pytest.mark.parametrize('group_size', [None, 2])
+def test_sharded_runtime_requires_explicit_matching_cp_group(group_size):
+    codec = _pipeline_cp_sharding_codec(group=False)
+    if group_size is not None:
+        codec.cp_group = _PipelineCPDescriptorGroup(group_size)
+    # Host-only descriptors do not require live process groups.
+    codec.descriptor(2)
+    values = _pipeline_cp_sharding_values(codec, 2)
+    with pytest.raises(ValueError, match='CP group'):
+        codec.payload(torch.ones(8, 1, 32), values, 2)
+    with pytest.raises(ValueError, match='CP group'):
+        codec.restore(values, 2)
+
+
+def test_indexer_gradient_eligibility_is_preserved_without_auxiliary_loss():
+    codec = _pipeline_cp_sharding_codec(auxiliary_loss=0)
+    fields = {field.key: field for field in codec.schema(2).fields}
+    assert fields['global_kv'].differentiable
+    assert not fields['indexer_k'].differentiable
+    assert not fields['global_indices'].differentiable
+
+
+def _csa_state_config():
+    return SimpleNamespace(
+        num_layers=80,
+        csa_compress_ratios=[1 if i % 2 == 0 else 0 for i in range(80)],
+        csa2_kv_source_layers=[0, 16, 28, 40],
+        csa2_index_source_layers=[0, 16, 28, 40, 48, 56, 64, 72],
+        dsv41_pipeline_cp_sharding=True,
+    )
+
+
+@pytest.fixture(scope='module')
+def csa_state_cp_group():
+    owns = not dist.is_initialized()
+    size = int(os.environ.get('WORLD_SIZE', '1')) if owns else dist.get_world_size()
+    if size != 4:
+        pytest.skip('Consumer transition tests require four ranks')
+    if owns:
+        dist.init_process_group('gloo', timeout=timedelta(seconds=60))
+    group = dist.new_group(list(range(4)), backend='gloo')
+    yield group
+    dist.destroy_process_group(group)
+    if owns:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize('auxiliary', [False, True])
+def test_first_consumer_restores_once_last_consumer_partitions_after_use(
+    csa_state_cp_group, auxiliary
+):
+    full = torch.arange(6, dtype=torch.float64).reshape(3, 1, 2)
+    kv = scatter_shared_state(full, csa_state_cp_group).clone().requires_grad_()
+    ik = scatter_shared_state(full + 10, csa_state_cp_group).clone().requires_grad_(auxiliary)
+    state = CSA2State(
+        global_kv=kv,
+        indexer_k=ik,
+        compressed_layout=SimpleNamespace(capacity=3),
+        shared_state_plan=CSA2SharedStatePlan(_csa_state_config(), 4, stage_start=44, stage_end=50),
+        shared_state_sharded_fields=frozenset(('global_kv', 'indexer_k')),
+    )
+    with patch.object(dist, 'all_gather_into_tensor', wraps=dist.all_gather_into_tensor) as ag:
+        state.prepare_fused_kv()
+        assert state.global_kv_flat is state.indexer_k_flat is None
+        losses = []
+        for layer in (44, 46, 48):
+            state.prepare_shared_tensors(layer, csa_state_cp_group)
+            torch.testing.assert_close(state.global_kv, full)
+            if layer == 44:
+                restored_kv = state.global_kv
+            assert state.global_kv is restored_kv
+            state.prepare_fused_kv()
+            losses.append(state.global_kv.square().sum())
+            if layer == 48:
+                torch.testing.assert_close(state.indexer_k, full + 10)
+                if auxiliary:
+                    losses.append(state.indexer_k.square().sum())
+            else:
+                assert state.indexer_k is ik
+                assert state.indexer_k_flat is None
+            state.finish_shared_tensors(layer, csa_state_cp_group)
+            assert ag.call_count == (2 if layer == 48 else 1)
+    assert state.global_kv.shape == state.indexer_k.shape == (1, 1, 2)
+    assert state.global_kv_flat is state.indexer_k_flat is None
+    assert state.shared_state_sharded_fields == frozenset(('global_kv', 'indexer_k'))
+    # The next PP consumer contributes through the outgoing slice as well.
+    loss = (csa_state_cp_group.rank() + 1) * sum(losses) + state.global_kv.sum()
+    if auxiliary:
+        loss = loss + state.indexer_k.sum()
+    with patch.object(dist, 'reduce_scatter_tensor', wraps=dist.reduce_scatter_tensor) as rs:
+        loss.backward()
+        assert rs.call_count == (2 if auxiliary else 1)
+    expected_kv = 60 * full + 1
+    expected_k = 20 * (full + 10) + 1
+    torch.testing.assert_close(kv.grad, scatter_shared_state(expected_kv, csa_state_cp_group))
+    if auxiliary:
+        torch.testing.assert_close(ik.grad, scatter_shared_state(expected_k, csa_state_cp_group))
+    else:
+        assert ik.grad is None
+
+
+@pytest.mark.parametrize('start,end', [(50, 56), (66, 70)])
+def test_indexer_key_passes_relay_chunk_without_restoration(csa_state_cp_group, start, end):
+    kv = torch.full((1, 1, 2), float(csa_state_cp_group.rank()), requires_grad=True)
+    ik = torch.full((1, 1, 2), float(csa_state_cp_group.rank() + 10), requires_grad=True)
+    state = CSA2State(
+        global_kv=kv,
+        indexer_k=ik,
+        compressed_layout=SimpleNamespace(capacity=4),
+        shared_state_plan=CSA2SharedStatePlan(
+            _csa_state_config(), 4, stage_start=start, stage_end=end
+        ),
+        shared_state_sharded_fields=frozenset(('global_kv', 'indexer_k')),
+    )
+    with patch.object(dist, 'all_gather_into_tensor', wraps=dist.all_gather_into_tensor) as ag:
+        for layer in range(start, end, 2):
+            state.prepare_shared_tensors(layer, csa_state_cp_group)
+            state.prepare_fused_kv()
+            assert state.indexer_k is ik
+            assert state.indexer_k_flat is None
+            state.finish_shared_tensors(layer, csa_state_cp_group)
+        assert ag.call_count == 1  # KV has local attention consumers; K has none.
+    state.indexer_k.sum().backward()
+    torch.testing.assert_close(ik.grad, torch.ones_like(ik))
+
+
+class _CSAStateSharedKeyConsumer(torch.nn.Module):
+    """Exercise production state serialization around simple differentiable consumers."""
+
+    def __init__(self, codec, layer, outputs, csa_state_cp_group, auxiliary):
+        super().__init__()
+        self.codec, self.layer, self.outputs = codec, layer, TensorSchema(outputs)
+        self.cp_group, self.auxiliary = csa_state_cp_group, auxiliary
+
+    def forward(self, hidden, values):
+        prefixes = torch.tensor([0, 3], dtype=torch.int32)
+        state, mhc, _ = self.codec.restore(
+            dict(values, cu=prefixes, cu_padded=prefixes), self.layer
+        )
+        state.prepare_shared_tensors(self.layer, self.cp_group)
+        state.prepare_fused_kv()
+        output = hidden + state.global_kv_flat.square().sum()
+        if self.layer == 48 and self.auxiliary:
+            output = output + state.indexer_k_flat.square().sum()
+        state.finish_shared_tensors(self.layer, self.cp_group)
+        values = self.codec.snapshot(state, mhc, values, self.layer + 1, schema=self.outputs)
+        return output, values
+
+
+@pytest.mark.parametrize('auxiliary', [False, True])
+def test_mixed_shared_state_schemas_preserve_checkpoint_outputs_and_gradients(
+    csa_state_cp_group, auxiliary
+):
+    cfg = _csa_state_config()
+    cfg.hidden_size = cfg.v_head_dim = cfg.dsa_indexer_head_dim = 2
+    cfg.mhc_single_pass = False
+    cfg.mhc_num_residual_streams = 1
+    cfg.params_dtype = torch.float64
+    cfg.dsa_indexer_loss_coeff = 0.1 if auxiliary else 0
+    cfg.dsa_indexer_topk = 2
+    cfg.csa2_candidate_source_layer = None
+    codec = V41StateCodec(
+        cfg, BatchShape(1, 1, 3, 1, 4), csa_state_cp_group, stage_start=44, stage_end=50
+    )
+
+    def shared_fields(schema):
+        return tuple(field for field in schema.fields if field.key in ('global_kv', 'indexer_k'))
+
+    regions = []
+    for layer in (44, 46, 48):
+        module = torch.nn.Module()
+        module.layer_number = layer + 1
+        declared = attention_region(module, codec, {}, loss=False)
+        inputs, outputs = shared_fields(declared.inputs), shared_fields(declared.outputs)
+        regions.append(
+            StatefulModule(
+                _CSAStateSharedKeyConsumer(codec, layer, outputs, csa_state_cp_group, auxiliary),
+                inputs,
+                outputs,
+            )
+        )
+    # The same tensor contract used by attention CUDA graphs carries full KV only
+    # between actual local consumers; K bypasses Reuse regions until Reindex needs it.
+    assert [region.inputs.fields[0].shape for region in regions] == [
+        (1, 1, 2),
+        (3, 1, 2),
+        (3, 1, 2),
+    ]
+    assert [region.outputs.fields[0].shape for region in regions] == [
+        (3, 1, 2),
+        (3, 1, 2),
+        (1, 1, 2),
+    ]
+    for region in regions[:2]:
+        assert tuple(field.key for field in region.inputs.fields) == ('global_kv',)
+        assert tuple(field.key for field in region.outputs.fields) == ('global_kv',)
+    assert tuple(field.key for field in regions[2].inputs.fields) == ('global_kv', 'indexer_k')
+    assert tuple(field.key for field in regions[2].outputs.fields) == ('global_kv', 'indexer_k')
+    assert regions[2].inputs.fields[1].shape == (1, 1, 2)
+    full = torch.arange(6, dtype=torch.float64).reshape(3, 1, 2)
+    results = []
+    for recompute in (False, True):
+        kv = scatter_shared_state(full, csa_state_cp_group).clone().requires_grad_()
+        ik = scatter_shared_state(full + 10, csa_state_cp_group).clone().requires_grad_(auxiliary)
+        hidden = torch.tensor([2.0], dtype=torch.float64, requires_grad=True)
+        output, values = hidden, dict(global_kv=kv, indexer_k=ik)
+        for index, region in enumerate(regions):
+            output, values = region.run(output, values, recompute=recompute)
+            if index < 2:
+                assert values['indexer_k'] is ik
+        loss = (csa_state_cp_group.rank() + 1) * output.sum() + values['global_kv'].sum()
+        if auxiliary:
+            loss = loss + values['indexer_k'].sum()
+        loss.backward()
+        results.append(
+            (
+                output.detach(),
+                values['global_kv'].detach(),
+                values['indexer_k'].detach(),
+                hidden.grad,
+                kv.grad,
+                ik.grad,
+            )
+        )
+        torch.testing.assert_close(kv.grad, scatter_shared_state(60 * full + 1, csa_state_cp_group))
+        if auxiliary:
+            torch.testing.assert_close(
+                ik.grad, scatter_shared_state(20 * (full + 10) + 1, csa_state_cp_group)
+            )
+        else:
+            assert ik.grad is None
+    for eager, recomputed in zip(*results):
+        if eager is None:
+            assert recomputed is None
+        else:
+            torch.testing.assert_close(recomputed, eager, rtol=0, atol=0)
+
+
+@pytest.fixture(scope='module')
+def pipeline_cp_transport_groups():
+    """Own only this gate's Gloo groups; preserve a caller's initialized world."""
+    owns_world = not dist.is_initialized()
+    world_size = int(os.environ.get('WORLD_SIZE', '1')) if owns_world else dist.get_world_size()
+    if world_size != 4:
+        pytest.skip('Unit protocol gate requires exactly four ranks')
+    if owns_world:
+        dist.init_process_group('gloo', timeout=timedelta(seconds=60))
+    pp = cp = None
+    owned_groups = []
+    try:
+        for members in ([0, 2], [1, 3], [0, 1], [2, 3]):
+            group = dist.new_group(members, backend='gloo')
+            if dist.get_rank() in members:
+                owned_groups.append(group)
+                if members[1] - members[0] == 2:
+                    pp = group
+                else:
+                    cp = group
+        yield pp, cp
+    finally:
+        for group in reversed(owned_groups):
+            dist.destroy_process_group(group)
+        if owns_world:
+            dist.destroy_process_group()
+
+
+def _pipeline_cp_transport_codec(cp, full_rows, auxiliary, pp_rank):
+    config = SimpleNamespace(
+        num_layers=6,
+        hidden_size=16,
+        mhc_single_pass=True,
+        mhc_num_residual_streams=2,
+        csa_compress_ratios=[4, 0, 4, 0, 4, 0],
+        csa2_kv_source_layers=[0],
+        csa2_index_source_layers=[0, 4],
+        csa2_candidate_source_layer=0,
+        csa2_candidate_block_size=2,
+        csa2_candidate_topk_blocks=3,
+        dsa_indexer_topk=4,
+        dsa_indexer_head_dim=3,
+        dsa_indexer_loss_coeff=0.1 if auxiliary else 0,
+        v_head_dim=5,
+        params_dtype=torch.float32,
+        dsv41_pipeline_cp_sharding=True,
+    )
+    return V41StateCodec(
+        config,
+        BatchShape(8, 1, full_rows * 4, 1, 2),
+        cp,
+        stage_start=0 if pp_rank == 0 else 2,
+        stage_end=2 if pp_rank == 0 else 6,
+    )
+
+
+def _pipeline_cp_transport_local_values(cp_rank, width, microbatch):
+    return (
+        torch.arange(2 * width, dtype=torch.float32).reshape(2, 1, width)
+        + 100 * cp_rank
+        + 10 * microbatch
+    )
+
+
+@pytest.mark.parametrize('prepared', [False, True])
+@pytest.mark.parametrize('auxiliary', [False, True])
+def test_real_typed_pp2_cp2_sharded_relay_matches_source_gradient(
+    pipeline_cp_transport_groups, monkeypatch, prepared, auxiliary
+):
+    pp, cp = pipeline_cp_transport_groups
+    # The existing source gather's backward chooses its allocation device through
+    # this accessor. Only device selection is adapted; real AG/RS and autograd run.
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: torch.device('cpu'))
+    codecs = [_pipeline_cp_transport_codec(cp, rows, auxiliary, pp.rank()) for rows in (4, 3)]
+    descriptors = tuple(c.descriptor(2) for c in codecs)
+    plans = (
+        [
+            PipelinePayloadPlan(
+                tuple(None if pp.rank() == 0 else d for d in descriptors),
+                tuple(d if pp.rank() == 0 else None for d in descriptors),
+            )
+        ]
+        if prepared
+        else None
+    )
+    config = ModelParallelConfig(
+        pipeline_model_parallel_size=2,
+        context_parallel_size=2,
+        pipeline_dtype=torch.float32,
+        batch_p2p_comm=False,
+        deallocate_pipeline_outputs=True,
+    )
+    transport = TypedP2PCommunicator(
+        pp,
+        config,
+        TensorStatePayload,
+        device=torch.device('cpu'),
+        payload_plans=plans,
+        control_group=pp,
+    )
+    for microbatch, (rows, c) in enumerate(zip((4, 3), codecs)):
+        if pp.rank() == 0:
+            kv_leaf = _pipeline_cp_transport_local_values(cp.rank(), 5, microbatch).requires_grad_()
+            ik_leaf = _pipeline_cp_transport_local_values(cp.rank(), 3, microbatch).requires_grad_(
+                auxiliary
+            )
+            kv = async_gather_from_sequence_parallel_region(kv_leaf, group=cp).wait()[:rows]
+            ik = async_gather_from_sequence_parallel_region(ik_leaf, group=cp).wait()[:rows]
+            schema = c.schema(2)
+            values = {
+                f.key: torch.full(
+                    f.shape, cp.rank() + 1, dtype=f.dtype, requires_grad=f.differentiable
+                )
+                for f in schema.fields
+            }
+            # CSA2 leaves each stage's final consumer with shards. The common
+            # payload only transports these already prepared execution tensors.
+            values.update(
+                global_kv=scatter_shared_state(kv, cp), indexer_k=scatter_shared_state(ik, cp)
+            )
+            hidden_leaf = torch.ones(8, 1, 32, requires_grad=True)
+            local_consumer = (cp.rank() + 1) * kv.sum()
+            if auxiliary:
+                local_consumer = local_consumer + 2 * (cp.rank() + 1) * ik.sum()
+            hidden = hidden_leaf + local_consumer / hidden_leaf.numel()
+            outgoing = c.payload(hidden, values, 2)
+            assert outgoing.spec == descriptors[microbatch]
+            _, wire = outgoing.restore()
+            assert wire['global_kv'] is values['global_kv']
+            assert wire['indexer_k'] is values['indexer_k']
+            assert wire['global_kv'].shape == (2, 1, 5)
+            assert wire['indexer_k'].shape == (2, 1, 3)
+            if rows == 3 and cp.rank() == 1:
+                assert torch.count_nonzero(wire['global_kv'][1]) == 0
+                assert torch.count_nonzero(wire['indexer_k'][1]) == 0
+            gradients = transport.send_forward_recv_backward(outgoing, None, False)
+            outgoing.release_output()
+            backward_pipeline_payload(None, outgoing, gradients)
+            # Independent all-reduce + slice reference: sum both local and remote
+            # CP consumers once, then select this original producer's owned rows.
+            reference = torch.full((4, 1, 5), float(4 * (cp.rank() + 1)))
+            reference[rows:] = 0
+            dist.all_reduce(reference, group=cp)
+            torch.testing.assert_close(kv_leaf.grad, reference[cp.rank() * 2 : (cp.rank() + 1) * 2])
+            if auxiliary:
+                torch.testing.assert_close(
+                    ik_leaf.grad, 2 * reference[cp.rank() * 2 : (cp.rank() + 1) * 2, :, :3]
+                )
+            else:
+                assert ik_leaf.grad is None
+            torch.testing.assert_close(hidden_leaf.grad, torch.ones_like(hidden_leaf))
+            torch.testing.assert_close(values['mhc'].grad, torch.full_like(values['mhc'], 2.0))
+        else:
+            incoming = transport.recv_forward(None, False)
+            hidden, wire = incoming.restore()
+            assert incoming.spec == descriptors[microbatch]
+            assert wire['global_kv'].shape == (2, 1, 5)
+            # The first actual CSA2 consumer restores its operands. Neither the
+            # generic transport nor the model entrance performs a collective.
+            restored = dict(wire)
+            restored['global_kv'] = gather_shared_state(wire['global_kv'], (rows, 1, 5), cp)
+            restored['indexer_k'] = gather_shared_state(wire['indexer_k'], (rows, 1, 3), cp)
+            for key, width in (('global_kv', 5), ('indexer_k', 3)):
+                expected = torch.cat(
+                    [_pipeline_cp_transport_local_values(i, width, microbatch) for i in range(2)]
+                )[:rows]
+                torch.testing.assert_close(restored[key], expected)
+            for key in (
+                'global_indices',
+                'candidate_ids',
+                'candidate_counts',
+                'cu',
+                'cu_padded',
+                'mhc',
+            ):
+                assert restored[key] is wire[key]
+                assert torch.all(restored[key] == cp.rank() + 1)
+            loss = (
+                hidden.sum()
+                + 3 * (cp.rank() + 1) * restored['global_kv'].sum()
+                + 2 * restored['mhc'].sum()
+            )
+            if auxiliary:
+                loss = loss + 6 * (cp.rank() + 1) * restored['indexer_k'].sum()
+            else:
+                assert not restored['indexer_k'].requires_grad
+            gradients = backward_pipeline_payload(incoming, loss, None)
+            transport.send_backward(gradients, False)
+    transport.finish()
+    dist.barrier(group=pp)
+    dist.barrier(group=cp)

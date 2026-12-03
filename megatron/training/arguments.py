@@ -3591,6 +3591,8 @@ def _add_mla_args(parser):
 
 def _add_experimental_attention_variant_args(parser):
     group = parser.add_argument_group(title="experimental_attention_variant")
+    group.add_argument('--dsv41-pipeline-cp-sharding', action='store_true', default=False,
+                       help='Keep V4.1 shared KV/K CP-sharded outside local CSA2 consumers.')
     group.add_argument('--engram-config', type=str, default=None,
                        help='V4.1 EngramConfig JSON (logical block IDs and table layout).')
     group.add_argument('--engram-token-map', type=str, default=None,

@@ -3,10 +3,15 @@
 """CSA2 ownership, loss-gradient and packed-layout contracts on small reference inputs."""
 
 import copy
+import os
+import unittest
+from datetime import timedelta
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 from torch import nn
 
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -21,6 +26,9 @@ from megatron.core.transformer.experimental_attention_variant.csa2 import (
     CSA2Indexer,
     CSA2IndexerSubmodules,
     CSA2State,
+)
+from megatron.core.transformer.experimental_attention_variant.csa_utils import (
+    csa2_shared_state as shared_state,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
@@ -1586,3 +1594,500 @@ def test_mxfp8_selection_heads(monkeypatch, native):
     monkeypatch.setattr(csa2_candidates, "_MXFP8_NATIVE_H32", native)
     assert csa2_candidates.mxfp8_selection_heads(32) == (32 if native else 64)
     assert csa2_candidates.mxfp8_selection_heads(64) == 64
+
+
+# Shared-state ownership and delayed restoration.
+
+
+def _proxy_config(*, enabled=True):
+    return SimpleNamespace(
+        num_layers=80,
+        csa_compress_ratios=[0 if layer < 4 or layer % 2 else 2 for layer in range(80)],
+        csa2_kv_source_layers=[4, 16, 28, 40],
+        csa2_index_source_layers=[4, 16, 28, 40, 48, 56, 64, 72],
+        csa2_candidate_source_layer=40,
+        dsv41_pipeline_cp_sharding=enabled,
+    )
+
+
+class TestCSA2SharedStatePlan(unittest.TestCase):
+    def setUp(self):
+        self.assertIsNotNone(shared_state, "CSA2-owned shared-state planning is not implemented")
+
+    def plan(self, start, end, *, cp_size=4, enabled=True):
+        return shared_state.CSA2SharedStatePlan(
+            _proxy_config(enabled=enabled), cp_size, stage_start=start, stage_end=end
+        )
+
+    def test_pure_forward_indexer_k_never_restores(self):
+        for start, end in ((50, 56), (66, 70)):
+            plan = self.plan(start, end)
+            for boundary in range(start, end + 1):
+                with self.subTest(stage=(start, end), boundary=boundary):
+                    self.assertTrue(plan.is_sharded("indexer_k", boundary))
+                    self.assertEqual(plan.tensor_shape("indexer_k", boundary, (9, 1, 3)), (3, 1, 3))
+            self.assertFalse(any(plan.needs_gather("indexer_k", i) for i in range(start, end)))
+            self.assertFalse(any(plan.needs_scatter("indexer_k", i) for i in range(start, end)))
+
+    def test_kv_stays_full_only_between_first_and_last_local_consumers(self):
+        plan = self.plan(50, 56)
+        actual = [plan.is_sharded("global_kv", boundary) for boundary in range(50, 57)]
+        self.assertEqual(actual, [True, False, False, False, False, True, True])
+        self.assertEqual([i for i in range(50, 56) if plan.needs_gather("global_kv", i)], [50])
+        self.assertEqual([i for i in range(50, 56) if plan.needs_scatter("global_kv", i)], [54])
+
+    def test_delayed_indexer_restoration_occurs_at_reindex_not_earlier_reuse(self):
+        plan = self.plan(44, 50)
+        self.assertEqual([i for i in range(44, 50) if plan.needs_gather("indexer_k", i)], [48])
+        self.assertEqual([i for i in range(44, 50) if plan.needs_scatter("indexer_k", i)], [48])
+        self.assertTrue(all(plan.is_sharded("indexer_k", i) for i in range(44, 51)))
+        self.assertEqual([i for i in range(44, 50) if plan.needs_gather("global_kv", i)], [44])
+        self.assertEqual([i for i in range(44, 50) if plan.needs_scatter("global_kv", i)], [48])
+
+    def test_source_replacement_does_not_restore_retired_owner_or_new_local_owner(self):
+        plan = self.plan(26, 34)
+        self.assertTrue(plan.needs_gather("global_kv", 26))
+        self.assertFalse(plan.needs_scatter("global_kv", 26))
+        self.assertFalse(plan.needs_gather("global_kv", 28))
+        self.assertFalse(plan.needs_gather("indexer_k", 28))
+        self.assertFalse(plan.is_sharded("global_kv", 29))
+        self.assertTrue(plan.needs_scatter("global_kv", 32))
+        self.assertTrue(plan.is_sharded("global_kv", 33))
+
+    def test_full_source_exports_a_shard_after_its_last_local_use(self):
+        plan = self.plan(40, 44)
+        self.assertFalse(plan.needs_gather("global_kv", 40))
+        self.assertFalse(plan.needs_gather("indexer_k", 40))
+        self.assertTrue(plan.needs_scatter("indexer_k", 40))
+        self.assertFalse(plan.is_sharded("global_kv", 41))
+        self.assertTrue(plan.is_sharded("indexer_k", 41))
+        self.assertTrue(plan.needs_scatter("global_kv", 42))
+
+    def test_dead_shared_fields_are_not_scattered(self):
+        plan = self.plan(70, 80)
+        self.assertFalse(plan.needs_scatter("indexer_k", 72))
+        self.assertFalse(plan.needs_scatter("global_kv", 78))
+
+    def test_cp1_disabled_and_nonshared_fields_preserve_full_shape(self):
+        for cp, enabled in ((1, True), (4, False)):
+            plan = self.plan(50, 56, cp_size=cp, enabled=enabled)
+            for key in ("global_kv", "indexer_k", "global_indices"):
+                self.assertFalse(plan.is_sharded(key, 50))
+                self.assertEqual(plan.tensor_shape(key, 50, (9, 1, 3)), (9, 1, 3))
+                self.assertFalse(plan.needs_gather(key, 50))
+                self.assertFalse(plan.needs_scatter(key, 54))
+        plan = self.plan(50, 56)
+        self.assertFalse(plan.is_sharded("global_indices", 50))
+        self.assertEqual(plan.tensor_shape("global_indices", 50, (9, 3)), (9, 3))
+
+    def test_small_capacity_layout_does_not_depend_on_shape_inequality(self):
+        plan = self.plan(50, 56)
+        self.assertTrue(plan.is_sharded("global_kv", 50))
+        self.assertFalse(plan.is_sharded("global_kv", 51))
+        self.assertEqual(plan.tensor_shape("global_kv", 50, (1, 1, 3)), (1, 1, 3))
+        self.assertEqual(plan.tensor_shape("global_kv", 51, (1, 1, 3)), (1, 1, 3))
+
+    def test_window_only_attention_does_not_capture_relayed_csa_fields(self):
+        plan = self.plan(0, 80)
+        self.assertTrue(callable(getattr(plan, "attention_fields", None)))
+        for layer in (0, 2, 5, 41):
+            with self.subTest(layer=layer):
+                self.assertEqual(plan.attention_fields(layer), frozenset())
+
+    def test_compressed_attention_captures_only_its_actual_shared_fields(self):
+        plan = self.plan(0, 80)
+        self.assertTrue(callable(getattr(plan, "attention_fields", None)))
+        for layer, expected in (
+            (4, {"global_kv", "global_indices", "indexer_k", "indexer_loss"}),
+            (16, {"global_kv", "global_indices", "indexer_k", "indexer_loss"}),
+            (28, {"global_kv", "global_indices", "indexer_k", "indexer_loss"}),
+            (6, {"global_kv", "global_indices"}),
+            (38, {"global_kv", "global_indices"}),
+        ):
+            with self.subTest(layer=layer):
+                actual = plan.attention_fields(layer)
+                self.assertIsInstance(actual, frozenset)
+                self.assertEqual(actual, expected)
+
+    def test_candidate_fields_are_captured_by_the_source_and_reindex_only(self):
+        plan = self.plan(0, 80)
+        self.assertTrue(callable(getattr(plan, "attention_fields", None)))
+        indexer_fields = frozenset(
+            (
+                "global_kv",
+                "global_indices",
+                "indexer_k",
+                "indexer_loss",
+                "candidate_ids",
+                "candidate_counts",
+            )
+        )
+        for layer, expected in (
+            (40, indexer_fields),
+            (42, frozenset(("global_kv", "global_indices"))),
+            (48, indexer_fields),
+            (56, indexer_fields),
+            (64, indexer_fields),
+            (72, indexer_fields),
+            (74, frozenset(("global_kv", "global_indices"))),
+        ):
+            with self.subTest(layer=layer):
+                self.assertEqual(plan.attention_fields(layer), expected)
+
+    def test_attention_consumption_is_independent_of_cp_representation(self):
+        for cp, enabled in ((1, True), (4, False), (4, True)):
+            plan = self.plan(44, 50, cp_size=cp, enabled=enabled)
+            self.assertTrue(callable(getattr(plan, "attention_fields", None)))
+            with self.subTest(cp=cp, enabled=enabled):
+                self.assertEqual(
+                    plan.attention_fields(44), frozenset(("global_kv", "global_indices"))
+                )
+                self.assertEqual(
+                    plan.attention_fields(48),
+                    frozenset(
+                        (
+                            "global_kv",
+                            "global_indices",
+                            "indexer_k",
+                            "indexer_loss",
+                            "candidate_ids",
+                            "candidate_counts",
+                        )
+                    ),
+                )
+
+    def test_disabled_candidates_are_not_captured_by_later_reindex_layers(self):
+        config = _proxy_config()
+        config.csa2_candidate_source_layer = None
+        plan = shared_state.CSA2SharedStatePlan(config, 4)
+        self.assertTrue(callable(getattr(plan, "attention_fields", None)))
+        self.assertEqual(
+            plan.attention_fields(48),
+            frozenset(("global_kv", "global_indices", "indexer_k", "indexer_loss")),
+        )
+
+
+class TestCSA2DelayedRestoration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.owns_group = False
+        if not dist.is_initialized():
+            if int(os.environ.get("WORLD_SIZE", "1")) != 4:
+                raise unittest.SkipTest("Run distributed cases under four-rank torchrun")
+            dist.init_process_group("gloo", timeout=timedelta(seconds=45))
+            cls.owns_group = True
+        if dist.get_world_size() != 4:
+            raise unittest.SkipTest("These fixtures require four ranks")
+        cls.group = (
+            dist.group.WORLD
+            if dist.get_backend() == "gloo"
+            else dist.new_group(ranks=list(range(4)), backend="gloo")
+        )
+        cls.rank = cls.group.rank()
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.group is not dist.group.WORLD:
+            dist.destroy_process_group(cls.group)
+        if cls.owns_group:
+            dist.destroy_process_group()
+
+    def setUp(self):
+        self.assertIsNotNone(shared_state, "CSA2-owned shared-state helpers are not implemented")
+
+    def test_two_pure_relay_chunks_preserve_shard_until_actual_consumer(self):
+        shard = torch.tensor([[self.rank + 1.0]], requires_grad=True)
+        for start, end in ((50, 56), (66, 70)):
+            plan = shared_state.CSA2SharedStatePlan(_proxy_config(), 4, start, end)
+            for layer in range(start, end):
+                # A nonconsumer has no reason to create a new tensor or an autograd edge.
+                self.assertFalse(plan.needs_gather("indexer_k", layer))
+                self.assertFalse(plan.needs_scatter("indexer_k", layer))
+        consumer = shared_state.CSA2SharedStatePlan(_proxy_config(), 4, 70, 74)
+        self.assertTrue(consumer.needs_gather("indexer_k", 72))
+        full = shared_state.gather_shared_state(shard, (4, 1), self.group)
+        torch.testing.assert_close(full, torch.tensor([[1.0], [2.0], [3.0], [4.0]]))
+        ((self.rank + 1) * full.square().sum()).backward()
+        torch.testing.assert_close(shard.grad, 20 * shard.detach())
+
+    def test_one_restore_sums_multiple_local_consumers_and_downstream_once(self):
+        shard = torch.tensor([[self.rank + 1.0]], dtype=torch.float64, requires_grad=True)
+        first_chunk = shared_state.gather_shared_state(shard, (4, 1), self.group)
+        first_loss = (self.rank + 1) * first_chunk.sum()
+        second_loss = 2 * (self.rank + 1) * first_chunk.sum()
+        forwarded = shared_state.scatter_shared_state(first_chunk, self.group)
+        next_chunk = shared_state.gather_shared_state(forwarded, (4, 1), self.group)
+        third_loss = 3 * (self.rank + 1) * next_chunk.sum()
+        (first_loss + second_loss + third_loss).backward()
+        torch.testing.assert_close(shard.grad, torch.tensor([[60.0]], dtype=torch.float64))
+
+    def test_padded_restore_and_export_do_not_give_padding_rows_a_gradient(self):
+        shard = torch.tensor([[self.rank + 1.0]], dtype=torch.float64, requires_grad=True)
+        full = shared_state.gather_shared_state(shard, (3, 1), self.group)
+        exported = shared_state.scatter_shared_state(full, self.group)
+        (full.square().sum() + exported.sum()).backward()
+        expected = 8 * (self.rank + 1.0) + 1 if self.rank < 3 else 0
+        torch.testing.assert_close(shard.grad, torch.tensor([[expected]], dtype=torch.float64))
+
+
+@unittest.skipUnless(
+    os.environ.get("V41_TEST_CUDA_GRAPH") == "1" and torch.cuda.is_available(),
+    "Set V41_TEST_CUDA_GRAPH=1 under four-GPU torchrun for NCCL capture/replay",
+)
+class TestCSA2ConsumerGraph(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if int(os.environ.get("WORLD_SIZE", "1")) != 4:
+            raise unittest.SkipTest("Capture fixtures require four GPU ranks")
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+        cls.owns_group = not dist.is_initialized()
+        if cls.owns_group:
+            dist.init_process_group("nccl", timeout=timedelta(seconds=90))
+        cls.group = (
+            dist.group.WORLD
+            if dist.get_backend() == "nccl"
+            else dist.new_group(ranks=list(range(4)), backend="nccl")
+        )
+        cls.rank = cls.group.rank()
+
+    @classmethod
+    def tearDownClass(cls):
+        torch.cuda.synchronize()
+        if cls.group is not dist.group.WORLD:
+            dist.destroy_process_group(cls.group)
+        if cls.owns_group:
+            dist.destroy_process_group()
+
+    def test_gather_consume_export_and_reduce_scatter_replay_with_fresh_inputs(self):
+        group, rank = self.group, self.rank
+
+        class Consumer(torch.nn.Module):
+            def forward(self, hidden, shard):
+                full = shared_state.gather_shared_state(shard, (4, 1), group)
+                output = hidden + (rank + 1) * full.square().sum()
+                return output, shared_state.scatter_shared_state(full, group)
+
+        sample_hidden = torch.ones(1, device="cuda", requires_grad=True)
+        sample_shard = torch.ones((1, 1), device="cuda", requires_grad=True)
+        captured = torch.cuda.make_graphed_callables(
+            Consumer(), (sample_hidden, sample_shard), num_warmup_iters=3
+        )
+        for multiplier in (1.0, 2.0):
+            hidden = torch.tensor([2.0], device="cuda", requires_grad=True)
+            shard = torch.tensor([[multiplier * (rank + 1)]], device="cuda", requires_grad=True)
+            output, exported = captured(hidden, shard)
+            (output.sum() + 0.5 * exported.sum()).backward()
+            torch.testing.assert_close(
+                output, output.new_tensor([2 + (rank + 1) * 30 * multiplier**2])
+            )
+            torch.testing.assert_close(exported, shard)
+            torch.testing.assert_close(hidden.grad, torch.ones_like(hidden))
+            torch.testing.assert_close(shard.grad, 20 * shard.detach() + 0.5)
+        del captured
+        torch.cuda.synchronize()
+
+
+# Shared-state wire shapes and distributed gradient propagation.
+
+
+class TestPipelineStateShape(unittest.TestCase):
+    def setUp(self):
+        self.assertIsNotNone(shared_state, "The CP wire-state helper is not implemented")
+
+    def test_shard_capacity_uses_ceiling_without_changing_other_dimensions(self):
+        for shape, cp, expected in [
+            ((3, 2), 4, (1, 2)),
+            ((9, 1, 3), 4, (3, 1, 3)),
+            ((8, 2), 4, (2, 2)),
+            ((0, 2), 4, (0, 2)),
+            ((3, 0), 4, (1, 0)),
+            ((3, 2), 1, (3, 2)),
+        ]:
+            with self.subTest(shape=shape, cp=cp):
+                self.assertEqual(shared_state.shared_state_shard_shape(shape, cp), expected)
+
+    def test_rejects_geometry_without_a_valid_canonical_row_axis(self):
+        for shape, cp in [((), 4), ((-1, 2), 4), ((3, -1), 4), ((3, 2), 0)]:
+            with self.subTest(shape=shape, cp=cp):
+                with self.assertRaises(ValueError):
+                    shared_state.shared_state_shard_shape(shape, cp)
+
+    def test_cp1_preserves_tensor_identity_and_autograd(self):
+        x = torch.tensor([[1.0, 2.0], [3.0, 4.0]], requires_grad=True)
+        self.assertIs(shared_state.scatter_shared_state(x, None), x)
+        self.assertIs(shared_state.gather_shared_state(x, x.shape, None), x)
+        shared_state.gather_shared_state(x, x.shape, None).sum().backward()
+        torch.testing.assert_close(x.grad, torch.ones_like(x))
+
+    def test_gather_rejects_a_shard_inconsistent_with_the_full_shape(self):
+        with self.assertRaises(ValueError):
+            shared_state.gather_shared_state(torch.zeros(3, 2), (2, 2), None)
+
+
+class _ReferenceSourceGather(torch.autograd.Function):
+    """Original owner CP gather, independently differentiated by all-reduce + slice."""
+
+    @staticmethod
+    def forward(ctx, tensor, group):
+        ctx.group = group
+        ctx.rows = tensor.shape[0]
+        parts = [torch.empty_like(tensor) for _ in range(group.size())]
+        dist.all_gather(parts, tensor.contiguous(), group=group)
+        return torch.cat(parts, dim=0)
+
+    @staticmethod
+    def backward(ctx, gradient):
+        summed = gradient.contiguous().clone()
+        dist.all_reduce(summed, op=dist.ReduceOp.SUM, group=ctx.group)
+        return summed.narrow(0, ctx.group.rank() * ctx.rows, ctx.rows).contiguous(), None
+
+
+class TestPipelineStateDistributed(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.owns_group = False
+        if not dist.is_initialized():
+            if int(os.environ.get("WORLD_SIZE", "1")) != 4:
+                raise unittest.SkipTest("Run distributed cases under four-rank torchrun")
+            dist.init_process_group("gloo", timeout=timedelta(seconds=45))
+            cls.owns_group = True
+        if dist.get_world_size() != 4:
+            raise unittest.SkipTest("These hand-checked fixtures require four ranks")
+        cls.group = (
+            dist.group.WORLD
+            if dist.get_backend() == "gloo"
+            else dist.new_group(ranks=list(range(4)), backend="gloo")
+        )
+        cls.rank = cls.group.rank()
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.group is not dist.group.WORLD:
+            dist.destroy_process_group(cls.group)
+        if cls.owns_group:
+            dist.destroy_process_group()
+
+    def setUp(self):
+        self.assertIsNotNone(shared_state, "The CP wire-state helper is not implemented")
+
+    def test_scatter_backward_zero_fills_other_rows_without_cp_gather(self):
+        full = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], requires_grad=True)
+        shard = shared_state.scatter_shared_state(full, self.group)
+        expected = [[[1.0, 2.0]], [[3.0, 4.0]], [[5.0, 6.0]], [[0.0, 0.0]]]
+        torch.testing.assert_close(shard, torch.tensor(expected[self.rank]))
+        ((self.rank + 1) * shard.sum()).backward()
+        expected_grad = torch.zeros(3, 2)
+        if self.rank < 3:
+            expected_grad[self.rank] = self.rank + 1
+        torch.testing.assert_close(full.grad, expected_grad)
+
+    def test_gather_trims_padding_and_sums_rank_specific_consumer_gradients(self):
+        for dtype in (torch.float64, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                local = torch.tensor(
+                    [[[1, 2]], [[3, 4]], [[5, 6]], [[99, 99]]][self.rank],
+                    dtype=dtype,
+                    requires_grad=True,
+                )
+                full = shared_state.gather_shared_state(local, (3, 2), self.group)
+                torch.testing.assert_close(
+                    full, torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=dtype), rtol=0, atol=0
+                )
+                ((self.rank + 1) * full.sum()).backward()
+                expected = [[10, 10]] if self.rank < 3 else [[0, 0]]
+                torch.testing.assert_close(local.grad, torch.tensor(expected, dtype=dtype))
+
+    def test_original_cp_owner_receives_local_and_two_downstream_contributions_once(self):
+        source_values = torch.arange(1, 17, dtype=torch.float64).reshape(8, 2)
+        source = source_values[self.rank * 2 : self.rank * 2 + 2].clone().requires_grad_()
+        full = _ReferenceSourceGather.apply(source, self.group)[:7]
+        downstream_a = shared_state.gather_shared_state(
+            shared_state.scatter_shared_state(full, self.group), (7, 2), self.group
+        )
+        downstream_b = shared_state.gather_shared_state(
+            shared_state.scatter_shared_state(full, self.group), (7, 2), self.group
+        )
+        local_loss = (self.rank + 1) * full.sum()
+        loss = local_loss + 2 * (self.rank + 1) * downstream_a.sum()
+        loss = loss + 3 * (self.rank + 1) * downstream_b.sum()
+        self.assertEqual(loss.item(), 630 * (self.rank + 1))
+        loss.backward()
+        expected = torch.full((2, 2), 60.0, dtype=torch.float64)
+        if self.rank == 3:
+            expected[1] = 0
+        torch.testing.assert_close(source.grad, expected, rtol=0, atol=0)
+
+        baseline = source.detach().clone().requires_grad_()
+        original_full = _ReferenceSourceGather.apply(baseline, self.group)[:7]
+        (6 * (self.rank + 1) * original_full.sum()).backward()
+        torch.testing.assert_close(source.grad, baseline.grad, rtol=0, atol=0)
+
+    def test_multihop_relay_preserves_each_contribution_without_cp_multiplier(self):
+        full = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], requires_grad=True)
+        first = shared_state.gather_shared_state(
+            shared_state.scatter_shared_state(full, self.group), (3, 2), self.group
+        )
+        second = shared_state.gather_shared_state(
+            shared_state.scatter_shared_state(first, self.group), (3, 2), self.group
+        )
+        ((self.rank + 1) * first.sum() + 2 * (self.rank + 1) * second.sum()).backward()
+        expected = torch.zeros(3, 2)
+        if self.rank < 3:
+            expected[self.rank] = 30
+        torch.testing.assert_close(full.grad, expected, rtol=0, atol=0)
+
+    def test_noncontiguous_input_preserves_canonical_row_order(self):
+        full = torch.arange(18, dtype=torch.float64).reshape(3, 6)[:, ::2].requires_grad_()
+        received = shared_state.gather_shared_state(
+            shared_state.scatter_shared_state(full, self.group), (3, 3), self.group
+        )
+        torch.testing.assert_close(
+            received, torch.tensor([[0, 2, 4], [6, 8, 10], [12, 14, 16]], dtype=torch.float64)
+        )
+        received.sum().backward()
+        expected = torch.zeros_like(full)
+        if self.rank < 3:
+            expected[self.rank] = 4
+        torch.testing.assert_close(full.grad, expected, rtol=0, atol=0)
+
+    def test_zero_local_contribution_still_participates_in_consumer_gradient_sum(self):
+        shard = torch.tensor([[float(self.rank)]], requires_grad=True)
+        full = shared_state.gather_shared_state(shard, (4, 1), self.group)
+        # Rank zero participates in backward while contributing an explicit zero.
+        (self.rank * full.sum()).backward()
+        torch.testing.assert_close(shard.grad, torch.tensor([[6.0]]), rtol=0, atol=0)
+
+    def test_integer_state_round_trips_without_creating_an_autograd_edge(self):
+        full = torch.tensor([[7, 8], [9, 10], [11, 12]], dtype=torch.int64)
+        restored = shared_state.gather_shared_state(
+            shared_state.scatter_shared_state(full, self.group), full.shape, self.group
+        )
+        torch.testing.assert_close(restored, full, rtol=0, atol=0)
+        self.assertFalse(restored.requires_grad)
+
+    def test_empty_rows_and_zero_width_keep_a_valid_zero_gradient(self):
+        for shape in ((0, 2), (3, 0)):
+            with self.subTest(shape=shape):
+                full = torch.empty(shape, requires_grad=True)
+                received = shared_state.gather_shared_state(
+                    shared_state.scatter_shared_state(full, self.group), shape, self.group
+                )
+                self.assertEqual(tuple(received.shape), shape)
+                received.sum().backward()
+                self.assertIsNotNone(full.grad)
+                self.assertEqual(tuple(full.grad.shape), shape)
+                self.assertEqual(full.grad.numel(), 0)
+
+    def test_none_group_is_cp1_even_with_a_four_rank_default_group(self):
+        full = torch.tensor([[float(self.rank)]], requires_grad=True)
+        self.assertIs(shared_state.scatter_shared_state(full, None), full)
+        self.assertIs(shared_state.gather_shared_state(full, full.shape, None), full)
+
+    def test_consistently_unused_gather_keeps_none_instead_of_a_synthetic_gradient(self):
+        shard = torch.tensor([[float(self.rank)]], requires_grad=True)
+        unused = shared_state.gather_shared_state(shard, (4, 1), self.group)
+        self.assertTrue(unused.requires_grad)
+        independent = torch.tensor(2.0, requires_grad=True)
+        (gradient,) = torch.autograd.grad(independent.square(), (shard,), allow_unused=True)
+        self.assertIsNone(gradient)
+        dist.barrier(group=self.group)
