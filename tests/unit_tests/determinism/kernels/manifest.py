@@ -807,6 +807,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             C + "test_gpt_model.py",
+            "tests/unit_tests/distributed/test_param_and_grad_buffer.py",
             "tests/unit_tests/distributed/test_param_storage_copyback.py",
             "tests/unit_tests/distributed/test_gradient_scaling.py",
             "tests/unit_tests/rl/test_rl_utils.py",
@@ -820,7 +821,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "replay, including changing factors and low-precision gradient buffers. The LayerWise "
         "all-reduce grad collective (all-reduced LayerWise buckets next to reduce-scattered "
         "DistOpt buckets, uneven whole-param gathers with overlap) is replayed bit-exactly over "
-        "three training steps.",
+        "three training steps. Explicit pipeline gradient synchronization with one or two "
+        "optimizer instances is also compared exactly across three training steps.",
     ),
     KernelEntry(
         name="nccl_allocator",

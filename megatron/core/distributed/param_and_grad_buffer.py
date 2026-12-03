@@ -329,6 +329,8 @@ class _ParamAndGradBucketGroup:
         self.param_gather_handle = None
         self.param_gather_dispatched = False
         self.grad_reduce_handle = None
+        # Stream-based reductions across optimizer instances do not return a work handle.
+        self.grad_reduce_started = False
         # Per-iteration flag: True once finish_grad_sync has run this step. Lets a successor
         # bucket group early-drain its predecessor without the end-of-step finalize loop
         # double-waiting. Reset by `reset()`.
@@ -366,6 +368,7 @@ class _ParamAndGradBucketGroup:
             self.is_first_batch = False
         self.per_param_grad_ready_counts = {}
         self.is_last_microbatch = True
+        self.grad_reduce_started = False
         self.grad_reduce_finished = False
 
     def _post_param_sync(self):
@@ -619,7 +622,7 @@ class _ParamAndGradBucketGroup:
         communication call. When ddp_config.overlap_grad_reduce is set to False, makes
         synchronous call.
         """
-        if self.is_first_batch and self.grad_reduce_handle is not None:
+        if self.is_first_batch and self.ddp_config.overlap_grad_reduce and self.grad_reduce_started:
             # Make this start_grad_sync call a no-op if in first batch and collective has
             # already been dispatched.
             return
@@ -796,6 +799,8 @@ class _ParamAndGradBucketGroup:
             # maintain consistency with prior code, we need to manually set communication handle to
             # None.
             self.grad_reduce_handle = None
+
+        self.grad_reduce_started = True
 
     def finish_grad_sync(self, force_all_reduce: Optional[bool] = False):
         """

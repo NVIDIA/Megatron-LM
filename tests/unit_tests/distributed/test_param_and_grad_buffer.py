@@ -375,6 +375,69 @@ def test_grad_sync(
     Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("num_distributed_optimizer_instances", [1, 2])
+@pytest.mark.parametrize("average_in_collective", [False, True])
+@pytest.mark.parametrize("explicit_grad_sync", [False, True])
+def test_first_batch_grad_sync(
+    num_distributed_optimizer_instances: int, average_in_collective: bool, explicit_grad_sync: bool
+):
+    """An explicit pipeline grad sync must not reduce the same gradients again at finish."""
+    Utils.initialize_model_parallel(
+        num_distributed_optimizer_instances=num_distributed_optimizer_instances
+    )
+    try:
+        model, buffer, bucket_groups = get_model_and_buffers(
+            input_dim=32,
+            output_dim=32,
+            num_layers=2,
+            bias=False,
+            shared_embedding=False,
+            bucket_size=None,
+            use_distributed_optimizer=True,
+            overlap_grad_reduce=True,
+            average_in_collective=average_in_collective,
+            num_distributed_optimizer_instances=num_distributed_optimizer_instances,
+        )
+        dp_size = model.dp_cp_group.size()
+        dp_rank = model.dp_cp_group.rank()
+        previous_shards = None
+        for _ in range(3):
+            model.zero_grad_buffer()
+            for microbatch in range(2):
+                # With aligned pipeline grad sync, every backward runs under no_sync.
+                context = (
+                    model.no_sync()
+                    if explicit_grad_sync or microbatch == 0
+                    else contextlib.nullcontext()
+                )
+                with context:
+                    sum(param.sum() * (dp_rank + 1) for param in model.parameters()).backward()
+            if explicit_grad_sync:
+                model.start_grad_sync()
+            model.finish_grad_sync()
+
+            # Two microbatches of rank + 1 average to dp_size + 1. Padding stays zero.
+            expected = torch.zeros_like(buffer.grad_data)
+            for param, (start, end, _) in buffer.param_index_map.items():
+                expected[start:end] = dp_size + 1
+            shards = []
+            for bucket_group in bucket_groups:
+                for bucket in bucket_group.buckets:
+                    shard_size = bucket.grad_data.numel() // model.intra_dp_cp_group.size()
+                    start = bucket.offset + shard_size * model.intra_dp_cp_group.rank()
+                    actual = buffer.grad_data[start : start + shard_size]
+                    torch.testing.assert_close(
+                        actual, expected[start : start + shard_size], rtol=0, atol=0
+                    )
+                    shards.append(actual.clone())
+            if previous_shards is not None:
+                for actual, previous in zip(shards, previous_shards):
+                    torch.testing.assert_close(actual, previous, rtol=0, atol=0)
+            previous_shards = shards
+    finally:
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize("force_all_reduce", [False, True])
 def test_force_all_reduce_uses_correct_collective(force_all_reduce: bool):
     """Test that force_all_reduce=True causes all-reduce to be used instead of reduce-scatter."""
