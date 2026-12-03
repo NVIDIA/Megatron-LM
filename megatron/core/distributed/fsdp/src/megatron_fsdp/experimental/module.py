@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from typing import cast
 from weakref import ref
 
@@ -108,10 +109,11 @@ class FsdpModule:
                 )
             )
         self._parameter_groups = tuple(parameter_groups)
+        self._num_trainable_parameters = sum(1 for _ in self._trainable_fsdp_parameters())
         self._trainable_parameter_countdown = Countdown(
             schedule_policy.grad_accumulation_count
             if schedule_policy.grad_accumulation_count is not None
-            else sum(1 for _ in self._trainable_fsdp_parameters())
+            else self._num_trainable_parameters
         )
         # The state-dict safety hook is registered unconditionally. It is still
         # required to keep loading a state dict safe when ``schedule_policy.register_hooks`` is
@@ -194,24 +196,28 @@ class FsdpModule:
         module = cast(nn.Module, self)
         module_ref = ref(self)
 
-        def post_accumulate_grad_hook_per_parameter(_: nn.Parameter) -> None:
+        def post_accumulate_grad_hook_per_parameter(parameter: nn.Parameter, index: int) -> None:
             module = module_ref()
             if module is None:
                 return
+            group = get_containing_parameter_group(parameter)
+            assert group is not None
+            if group.partial_grad is not None:
+                group.copy_gradient_to_partial_buffer(index, group.partial_grad)
+                module.context.inner_reduction_stream.wait_stream(module.context.current_stream())
             if module._trainable_parameter_countdown.decrement():
                 post_accumulate_grad_hook(module)
 
         for group in self._parameter_groups:
             if not group.requires_grad:
                 continue
-            for fsdp_parameter in group.fsdp_parameters:
+            for index, fsdp_parameter in enumerate(group.fsdp_parameters):
                 parameter = fsdp_parameter.unsharded
+                parameter_hook = partial(post_accumulate_grad_hook_per_parameter, index=index)
                 # ``skip_backward_post_hook`` is TE's delayed-wgrad contract: these
                 # gradients are materialized by ``backward_dw()``, not autograd.
                 if not getattr(parameter, "skip_backward_post_hook", False):
-                    parameter.register_post_accumulate_grad_hook(
-                        post_accumulate_grad_hook_per_parameter
-                    )
+                    parameter.register_post_accumulate_grad_hook(parameter_hook)
                     continue
                 if len(fsdp_parameter.fqns) > 1:
                     raise ValueError(
@@ -221,7 +227,7 @@ class FsdpModule:
                     )
                 parameter_module, _ = get_parameter_owner(module, fsdp_parameter.fqns[0])
                 parameter_module.register_wgrad_accumulation_and_reduce_hooks(
-                    lambda parameter=parameter: post_accumulate_grad_hook_per_parameter(parameter)
+                    partial(parameter_hook, parameter)
                 )
 
     def _trainable_fsdp_parameters(self) -> Iterator[FsdpParameter]:
@@ -447,6 +453,22 @@ class FsdpModule:
 
         self.unshard(Phase.BACKWARD, prefetch=not context.is_recording_execution_order)
 
+        # Autograd carries this allocation wait to the unit's gradient producers.
+        # Repeated-contribution windows and delayed wgrads retain module-end packing.
+        if (
+            self._trainable_parameter_countdown.initial_value == self._num_trainable_parameters
+            and all(
+                not getattr(parameter.unsharded, "skip_backward_post_hook", False)
+                for parameter in self._trainable_fsdp_parameters()
+            )
+        ):
+            for group in self._parameter_groups:
+                if group.requires_grad and group.requires_inner_reduction:
+                    with torch.cuda.stream(context.inner_reduction_stream):
+                        if group.partial_grad is None:
+                            group.partial_grad = group.allocate_partial_grad_buffer()
+                    current_stream.wait_stream(context.inner_reduction_stream)
+
     def post_backward(self) -> None:
         """Finish this module's backward and release weights when safe."""
         if self.phase is not Phase.BACKWARD:
@@ -511,11 +533,15 @@ class FsdpModule:
         """
         current_stream = self.context.current_stream()
         inner_reduction_stream = self.context.inner_reduction_stream
-        with torch.cuda.stream(inner_reduction_stream):
-            partial_grad = group.allocate_partial_grad_buffer()
-        current_stream.wait_stream(inner_reduction_stream)
-        group.copy_gradients_to_partial_buffer(partial_grad)
-        inner_reduction_stream.wait_stream(current_stream)
+        partial_grad = group.partial_grad
+        if partial_grad is None:
+            with torch.cuda.stream(inner_reduction_stream):
+                partial_grad = group.allocate_partial_grad_buffer()
+            current_stream.wait_stream(inner_reduction_stream)
+            group.copy_gradients_to_partial_buffer(partial_grad)
+            inner_reduction_stream.wait_stream(current_stream)
+        else:
+            group.partial_grad = None
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients(partial_grad)
 
