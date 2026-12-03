@@ -60,15 +60,24 @@ def shell_environment(tmp_path: Path) -> dict[str, str]:
         f"#!{sys.executable}\n"
         "import json, sys, yaml\n"
         "assert sys.argv[1:3] == ['-o', 'json']\n"
-        "if len(sys.argv) == 5:\n"
-        "    assert sys.argv[3] == '[.products[].test_case[]]'\n"
-        "else:\n"
-        "    assert sys.argv[3] == "
-        "'[.products[].test_case[] | { \"bucket\": .}] | sort_by(.model, .test_case)'\n"
         "with open(sys.argv[4]) if len(sys.argv) == 5 else sys.stdin as stream:\n"
         "    recipe = yaml.safe_load(stream)\n"
-        "cases = [case for product in recipe['products'] for case in product['test_case']]\n"
-        "print(json.dumps(cases if len(sys.argv) == 5 else [{'bucket': case} for case in cases]))\n"
+        "query = sys.argv[3]\n"
+        "if len(sys.argv) == 5:\n"
+        "    assert query in ('[.products[].test_case[]]', '[.products[] | select(.testmon != false) | .test_case[]]')\n"
+        "    cases = [\n"
+        "        case\n"
+        "        for product in recipe['products']\n"
+        "        if not query.startswith('[.products[] | select')\n"
+        "        or product.get('testmon') is not False\n"
+        "        for case in product['test_case']\n"
+        "    ]\n"
+        "    print(json.dumps(cases))\n"
+        "else:\n"
+        "    assert query == "
+        "'[.products[].test_case[] | { \"bucket\": .}] | sort_by(.model, .test_case)'\n"
+        "    cases = [case for product in recipe['products'] for case in product['test_case']]\n"
+        "    print(json.dumps([{'bucket': case} for case in cases]))\n"
     )
     yq.chmod(0o755)
     for platform in ("h100", "gb200"):
@@ -138,12 +147,45 @@ def test_producer_consumes_the_actual_build_matrix(
                 / "unit-tests.yaml"
             ).read_text()
         )
-        buckets = [case for product in recipe["products"] for case in product["test_case"]]
+        buckets = [
+            case
+            for product in recipe["products"]
+            if product.get("testmon") is not False
+            for case in product["test_case"]
+        ]
         assert [entry["bucket"] for entry in entries] == buckets
         assert all(
             entry["runner"] == runner and entry["image"] == f"{registry}/megatron-lm:{sha}-{cloud}"
             for entry in entries
         )
+
+
+def test_producer_filters_recipe_opt_out(tmp_path, shell_environment):
+    recipe = tmp_path / "tests/test_utils/recipes/h100/unit-tests.yaml"
+    # The fixture symlinks the recipes; substitute a real file before writing so
+    # the opt-out loop below never mutates the tracked recipe.
+    recipe.unlink()
+    recipe.write_text('{"products": []}')
+    producer = _step("populate-build-cache.yml", "parse-unit-tests", "matrix")
+    environment = {
+        **shell_environment,
+        "BUILDS": json.dumps(
+            {"include": [{"cloud": "aws-h100", "registry": "test", "runner": "h100"}]}
+        ),
+        "SOURCE_SHA": "a" * 40,
+    }
+    products = [
+        {"test_case": ["default.py"]},
+        {"test_case": ["enabled.py"], "testmon": True},
+        {"test_case": ["disabled.py"], "testmon": False},
+    ]
+    for expected_buckets in (["default.py", "enabled.py"], []):
+        recipe.write_text(json.dumps({"products": products}))
+        result, outputs = _run(producer["run"], tmp_path, environment)
+        assert result.returncode == 0, result.stderr
+        assert [entry["bucket"] for entry in json.loads(outputs["matrix"])] == expected_buckets
+        for product in products:
+            product["testmon"] = False
 
 
 def test_producer_rejects_an_unsupported_built_platform(
@@ -205,7 +247,12 @@ def test_producer_publishes_one_h100_testmon_baseline_for_aws_and_gcp_builds(
         recipe = yaml.safe_load(
             (ROOT / "tests/test_utils/recipes" / bucket_file / "unit-tests.yaml").read_text()
         )
-        expected_buckets = [case for product in recipe["products"] for case in product["test_case"]]
+        expected_buckets = [
+            case
+            for product in recipe["products"]
+            if product.get("testmon") is not False
+            for case in product["test_case"]
+        ]
         entries = [entry for entry in matrix if entry["platform"] == platform]
         assert [entry["bucket"] for entry in entries] == expected_buckets
         assert all(
@@ -1150,7 +1197,9 @@ def test_cpu_selection_controls_gpu_execution_and_coverage(tmp_path, shell_envir
     )
     run_inputs = workflow["jobs"]["run"]["steps"][-1]["with"]
     assert run_inputs["unit_testmon_mode"] == (
-        "${{ inputs.unit_testmon_mode == 'enforce' && " + supported + " && 'enforce' || 'full' }}"
+        "${{ matrix.mode != 'testmon-disabled' && inputs.unit_testmon_mode == 'enforce' && "
+        + supported
+        + " && 'enforce' || 'full' }}"
     )
     assert "unit_testmon_plan_artifact" not in run_inputs
     for name in ("run_id", "artifact_id", "key", "source_sha"):
@@ -1234,6 +1283,8 @@ def test_cpu_selection_controls_gpu_execution_and_coverage(tmp_path, shell_envir
         pytest.param("full", "dev", "", "full", id="dev-explicit-full"),
         pytest.param("full", "", "", "full", id="merge-group-full"),
         pytest.param("enforce", "core_r0.16.0", "", "full", id="unsupported-target"),
+        pytest.param("enforce", "main", "testmon-disabled", "full", id="main-testmon-disabled"),
+        pytest.param("enforce", "dev", "testmon-disabled", "full", id="dev-testmon-disabled"),
     ],
 )
 def test_gpu_reselection_respects_full_run_guards(
@@ -1262,6 +1313,7 @@ def test_gpu_reselection_respects_full_run_guards(
         "pinned-miss",
         "pinned-other-generation",
         "pinned-source-mismatch",
+        "recipe-opt-out",
     ],
 )
 def test_grouped_cpu_selection(
@@ -1286,11 +1338,26 @@ def test_grouped_cpu_selection(
     dataset = tmp_path / "tests/test_utils/python_scripts/download_unit_tests_dataset.py"
     dataset.parent.mkdir(parents=True)
     dataset.write_text("")
+    disabled = (
+        [{"bucket": "tests/unit_tests/disabled/**/*.py", "timeout": 40}]
+        if scenario == "recipe-opt-out"
+        else []
+    )
+    buckets = buckets + disabled
     recipe = tmp_path / "tests/test_utils/recipes/h100/unit-tests.yaml"
     recipe.parent.mkdir(parents=True)
     recipe.write_text(
-        json.dumps({"products": [{"test_case": [entry["bucket"] for entry in buckets]}]})
+        json.dumps(
+            {
+                "products": [
+                    {"test_case": [entry["bucket"] for entry in buckets if entry not in disabled]},
+                    {"test_case": [entry["bucket"] for entry in disabled], "testmon": False},
+                ]
+            }
+        )
     )
+    # The saved PR recipe snapshot the CPU planner reads for the opt-out flags.
+    (tmp_path / "unit-tests.yaml").write_text(recipe.read_text())
     selected = unit_tests / "selected/test_case.py"
     selected.parent.mkdir()
     selected.write_text("def test_case(): pass\n")
@@ -1422,12 +1489,20 @@ for index, entry in enumerate(json.loads(os.environ['BUCKETS'])):
         assert len(uploads) == (1 if scenario == "selector-error" else 0)
         return
     selector.main()
-    assert restores == len(buckets)
+    assert restores == len(buckets) - len(disabled)
     outputs = dict(line.split("=", 1) for line in (tmp_path / "outputs").read_text().splitlines())
     matrix = json.loads(outputs["matrix"])
     assert outputs["has_tests"] == str(scenario != "empty").lower()
+    # A recipe-disabled bucket bypasses selection and runs in full.
+    for entry in disabled:
+        row = next(row for row in matrix if row["bucket"] == entry["bucket"])
+        assert row == {**entry, "mode": "testmon-disabled"}
+        assert all(upload["plan"]["bucket"] != entry["bucket"] for upload in uploads)
+        matrix.remove(row)
     assert [entry["bucket"] for entry in matrix] == [
-        entry["bucket"] for entry in buckets if entry["bucket"] != "tests/unit_tests/empty/**/*.py"
+        entry["bucket"]
+        for entry in buckets
+        if entry["bucket"] != "tests/unit_tests/empty/**/*.py" and entry not in disabled
     ]
     fallback = scenario in {
         "cache-error",
