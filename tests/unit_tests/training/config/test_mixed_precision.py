@@ -29,7 +29,7 @@ from megatron.training.config.mixed_precision import (
     nemotron_h_bf16_with_fp8_current_scaling_mixed,
     update_config_with_precision_overrides,
 )
-from megatron.training.models import GPTModelConfig
+from megatron.training.models import GPTModelConfig, HybridModelConfig
 
 
 class TestMegatronMixedPrecisionConfig:
@@ -323,11 +323,17 @@ class TestIntegration:
         assert ddp_config.fp8_param_gather is True
 
     @pytest.mark.parametrize("precision", ["fp8", "fp4"])
-    def test_param_alias_propagates_when_enabled_and_disabled(self, precision):
+    @pytest.mark.parametrize(
+        "model_type", [GPTModelConfig, HybridModelConfig], ids=["gpt", "hybrid"]
+    )
+    def test_param_alias_propagates_when_enabled_and_disabled(self, precision, model_type):
         param_name = f"{precision}_param"
         gather_name = f"{precision}_param_gather"
         config = MixedPrecisionConfig(**{gather_name: True})
-        model_config = _make_gpt_model_config_for_mp()
+        model_config = model_type(
+            transformer=TransformerConfig(num_layers=2, hidden_size=128, num_attention_heads=1),
+            vocab_size=32000,
+        )
         ddp_config = DistributedDataParallelConfig()
 
         config.setup(model_config, ddp_config=ddp_config)

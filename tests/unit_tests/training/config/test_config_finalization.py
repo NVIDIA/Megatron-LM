@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
 from megatron.core.rerun_state_machine import RerunStateMachine
@@ -18,6 +19,7 @@ from megatron.training.config import (
     RLConfig,
 )
 from megatron.training.config.dataset_config import DataConfig
+from megatron.training.config.mixed_precision import MixedPrecisionConfig, bf16_mixed
 from megatron.training.datasets.sft_dataset import MockSFTDataset, SFTDatasetConfig
 from megatron.training.models import (
     BertModelConfig,
@@ -28,6 +30,79 @@ from megatron.training.models import (
     T5ModelConfig,
 )
 from megatron.training.models.base import ModelConfig
+
+
+@pytest.mark.parametrize("as_string", [False, True], ids=["object", "recipe"])
+@pytest.mark.parametrize("invalid_optimizer", [False, True], ids=["valid", "invalid"])
+def test_mixed_precision_validation_preserves_live_configs(
+    run_config, as_string, invalid_optimizer
+):
+    cfg = run_config
+    cfg.mixed_precision = "bf16_mixed" if as_string else bf16_mixed()
+    if invalid_optimizer:
+        cfg.optimizer.optimizer = "sgd"
+        cfg.optimizer.use_precision_aware_optimizer = True
+        cfg.optimizer.optimizer_cpu_offload = True
+    before = copy.deepcopy(cfg.to_dict())
+
+    for _ in range(2):
+        if invalid_optimizer:
+            with pytest.raises(AssertionError, match="only supported with adam"):
+                cfg.validate()
+        else:
+            cfg.validate()
+        assert cfg.to_dict() == before
+        assert not cfg._finalized
+
+
+@pytest.mark.parametrize("effective_gather", [False, True], ids=["disable", "enable"])
+def test_mixed_precision_validation_uses_effective_ddp_for_cpu_offload(
+    run_config, effective_gather
+):
+    cfg = run_config
+    cfg.optimizer.optimizer_cpu_offload = True
+    cfg.optimizer.use_precision_aware_optimizer = True
+    cfg.ddp.fp8_param_gather = not effective_gather
+    cfg.mixed_precision = bf16_mixed()
+    cfg.mixed_precision.fp8 = "e4m3"
+    cfg.mixed_precision.fp8_recipe = "tensorwise"
+    cfg.mixed_precision.fp8_param_gather = effective_gather
+
+    if effective_gather:
+        with pytest.raises(AssertionError, match="fp8-recipe delayed"):
+            cfg.validate()
+    else:
+        cfg.validate()
+
+
+@pytest.mark.parametrize("as_string", [False, True], ids=["object", "recipe"])
+def test_mixed_precision_finalization_applies_overrides_before_derivation(run_config, as_string):
+    cfg = run_config
+    cfg.mixed_precision = "bf16_mixed" if as_string else bf16_mixed()
+    cfg.model.transformer.fp16 = True
+    cfg.model.transformer.params_dtype = torch.float16
+    cfg.optimizer.fp16 = True
+    cfg.optimizer.params_dtype = torch.float16
+    cfg.ddp.grad_reduce_in_fp32 = False
+    cfg.ddp.reduce_scatter_with_fp32_accumulation = True
+
+    cfg.finalize()
+
+    assert isinstance(cfg.mixed_precision, MixedPrecisionConfig)
+    assert cfg.model.transformer.bf16 is True
+    assert cfg.model.transformer.fp16 is False
+    assert cfg.model.transformer.params_dtype == torch.bfloat16
+    assert cfg.model.transformer.pipeline_dtype == torch.bfloat16
+    assert cfg.optimizer.bf16 is True
+    assert cfg.optimizer.fp16 is False
+    assert cfg.optimizer.params_dtype == torch.bfloat16
+    assert cfg.ddp.grad_reduce_in_fp32 is True
+    assert cfg.ddp.reduce_scatter_with_fp32_accumulation is False
+    assert cfg._finalized
+
+    resolved = copy.deepcopy(cfg.to_dict())
+    cfg.finalize()
+    assert cfg.to_dict() == resolved
 
 
 @pytest.mark.parametrize("packed", [False, True])
