@@ -1,22 +1,26 @@
-# DeepSeek-V3 MXFP8 on 256 GB300: Megatron-FSDP v2 Matches v1
+# DeepSeek-V3 MXFP8 on 256 GB300 GPUs: Megatron-FSDP v2 and v1 Show Similar Training Convergence and Throughput
 
 This document compares Megatron-FSDP v2 (`ddp.megatron_fsdp_version=2`) with v1 on a
-DeepSeek-V3 MXFP8 pretraining recipe on 256 GB300 GPUs. It describes the setup, the code
-changes needed, and how to reproduce the comparison.
+DeepSeek-V3 MXFP8 pretraining recipe running on 256 NVIDIA GB300 GPUs. It covers the
+setup, the code changes required for v2, and the steps to reproduce the comparison.
 
-With the code changes listed in [Code changes](#code-changes), v2 matches v1:
+## Highlights
 
-- **Loss:** Starting from identical weights with identical random routing, v1 and v2 print
-  identical losses and gradient norms for the first two updates. Over 292 updates, their LM
-  losses stay within 0.025 of each other (50-update averages).
-- **Performance:** On the same 64 nodes, v2 takes 41.97 s per update and v1 takes 42.70 s.
-  v2 is 1.7% faster.
-- **Memory:** On rank 0, v2's peak reserved memory is 247.8 GiB and v1's is 253.6 GiB. Their
-  steady-state allocated memory is the same (135 GiB).
+With the changes described in [Code changes](#code-changes), v2 matches v1 in
+convergence and delivers slightly higher throughput:
+
+- **Convergence:** Starting from identical weights and identical expert routing, v1 and v2
+  produce identical loss and gradient norm values for the first two iterations. Over 292
+  iterations, the 50-iteration average LM losses of the two versions stay within 0.025.
+- **Throughput:** On the same 64 nodes, v2 takes 41.97 s per iteration versus 42.70 s for
+  v1 (1.7% faster), reaching 1522.5 TFLOP/s per GPU versus 1496.7.
+- **Memory:** Peak reserved memory on rank 0 is 247.8 GiB for v2 versus 253.6 GiB for v1.
+  Peak allocated memory is slightly higher for v2 (177.1 vs. 172.2 GiB), and steady-state
+  allocated memory is essentially the same (about 135 GiB).
 
 ## Results
 
-### Loss
+### Convergence
 
 ![LM loss of Megatron-FSDP v1 and v2](images/deepseek_v3_mxfp8_v1_v2_loss.png)
 
@@ -33,11 +37,10 @@ The table shows the LM loss averaged over 50-update windows:
 | 201–250 | 5.961 | 5.944 | −0.018 |
 | 251–292 | 5.615 | 5.591 | −0.023 |
 
-- **Updates 1 and 2:** The LM loss, MTP loss and gradient norm are equal in every printed
-  digit. The LM losses are 11.92420 and 11.92438, and the gradient norms are 55.890 and
-  55.990.
-- **From update 3:** The versions differ only by floating-point rounding. At update 3 the LM
-  loss is 10.93701 (v1) and 10.93851 (v2).
+- **Iterations 1–2:** The LM loss, MTP loss, and gradient norm are identical to all
+  printed digits (LM loss: 11.92420 and 11.92438; gradient norm: 55.890 and 55.990).
+- **From iteration 3:** The two versions differ only by floating-point rounding. For
+  example, the LM loss at iteration 3 is 10.93701 (v1) and 10.93851 (v2).
 
 ### Performance
 
@@ -61,6 +64,10 @@ Rank 0, peaks over the whole run and allocated memory at the end (GiB):
 | Max allocated | 172.21 | 177.08 |
 | Max reserved | 253.59 | **247.84** |
 | Allocated at the end | 135.44 | 134.95 |
+
+> Note: With MXFP8 parameters, v2's padded shard layout currently runs out of memory at
+> initialization, so these runs use the unpadded layout
+> (`ddp.megatron_fsdp_padded_shards=false`).
 
 ## Setup
 
@@ -213,12 +220,12 @@ have been updated since, so they may differ from the commits here.
      unit's gradients were complete, and under this schedule it could not tell.
    - *Fix:* v2 now submits a unit's gradient reductions after the schedule's last backward use
      of that unit.
-   - Related: [#7582](https://github.com/NVIDIA/Megatron-LM/pull/7582).
+   - Reference: [#7582](https://github.com/NVIDIA/Megatron-LM/pull/7582).
 2. **Unshard EP-overlap experts at module boundaries.**
    - *Problem:* Under the same schedule, the fused `TEGroupedMLP` path read expert weights
      that were still sharded.
    - *Fix:* v2 now unshards experts at module boundaries, so that path sees gathered weights.
-   - Related: [#9533](https://github.com/NVIDIA/Megatron-LM/pull/9533).
+   - Reference: [#9533](https://github.com/NVIDIA/Megatron-LM/pull/9533).
 3. **Round MXFP8 main weights to the model dtype before quantizing.**
    - *Problem:* v2 quantized its FP32 main weights directly to MXFP8 after each update. The
      distributed optimizer, Megatron-FSDP v1 and Transformer Engine's
@@ -227,14 +234,14 @@ have been updated since, so they may differ from the commits here.
      lets updates far below a BF16 ULP move those weights a full E4M3 step.
    - *Fix:* v2 now casts the main weights to the parameters' dtype before quantizing, as the
      other paths do.
-   - Upstream: [#9929](https://github.com/NVIDIA/Megatron-LM/pull/9929).
+   - Reference: [#9929](https://github.com/NVIDIA/Megatron-LM/pull/9929).
 4. **Open the Megatron-Bridge FSDP context with `REDUCE_OUTER`.**
    - *Problem:* `megatron/training/models/dist_utils.py`, which Megatron-Bridge uses to wrap
      the model, left the default `REDUCE_OUTER_AND_WAIT`. With commit 1's schedule-driven
      reductions, v2 failed at the first update with "Gradient reduction has no pending
      autograd completion callback".
    - *Fix:* use `REDUCE_OUTER`, as `megatron/training/training.py` does.
-   - Upstream: [#9990](https://github.com/NVIDIA/Megatron-LM/pull/9990).
+   - Reference: [#9990](https://github.com/NVIDIA/Megatron-LM/pull/9990).
 5. **Stage packed gradients on the compute stream**
    (`ddp.fsdp_grad_staging_on_compute=true`).
    - *Problem:* v2 packed each gradient group for reduction after making the compute stream
@@ -243,7 +250,7 @@ have been updated since, so they may differ from the commits here.
      made v2 about 5% slower than v1.
    - *Fix:* v2 now packs on the compute stream, including under the combined 1F1B schedule,
      so compute no longer waits for earlier reductions.
-   - Related: [#9706](https://github.com/NVIDIA/Megatron-LM/pull/9706), which contains
+   - Reference: [#9706](https://github.com/NVIDIA/Megatron-LM/pull/9706), which contains
      [#8856](https://github.com/NVIDIA/Megatron-LM/pull/8856).
 
 ### Debug-only changes for the loss comparison
