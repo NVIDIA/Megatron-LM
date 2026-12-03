@@ -79,9 +79,13 @@ def test_cutemok_plan_cache_group_identity_and_scoped_cleanup(monkeypatch):
 
 
 @pytest.mark.launch_on_gb200
-def test_cutemok_plans_released_before_model_parallel_reinitialization():
+def test_cutemok_plans_released_before_model_parallel_reinitialization(monkeypatch):
     if not package.cutemok_available():
         pytest.skip("CuTe MoK requires Blackwell SM100/SM103 and its CuTe DSL")
+    from megatron.core import full_cuda_graph
+    from megatron.core.transformer import cuda_graphs
+
+    monkeypatch.setattr(full_cuda_graph, "get_rerun_state_machine", lambda: Mock())
     api = package.cutemok_api()
     config = api.CuteMoKConfig(
         fwd_num_comm_sms=2,
@@ -92,7 +96,7 @@ def test_cutemok_plans_released_before_model_parallel_reinitialization():
     )
     x = torch.empty(512, 256, device="cuda", dtype=torch.bfloat16)
     # Real EP-wide symmetric allocations, teardown, then another grid in the same process.
-    for _ in range(2):
+    for capture in (False, True):
         Utils.initialize_model_parallel(expert_model_parallel_size=Utils.world_size)
         group = parallel_state.get_expert_model_parallel_group()
         module = _module(group, config)
@@ -101,11 +105,21 @@ def test_cutemok_plans_released_before_model_parallel_reinitialization():
             assert runtime._cutemok_plan(module, api, x) is plan
             # CuteMoKPlan uses slots without weakref support; observe its owned buffer instead.
             buffer_ref, group_ref = weakref.ref(plan.plan.workspace.x_buffer), weakref.ref(group)
+            if capture:
+                plan.plan.workspace.x_buffer.zero_()
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with cuda_graphs.capture_constants(graph), torch.cuda.graph(graph):
+                    runtime._retain_cutemok_capture(plan)
+                    output = plan.plan.workspace.x_buffer[:1].clone()
+                full_cuda_graph.FullCudaGraphWrapper.cuda_graph["training"] = graph
+                graph.replay()
+                torch.testing.assert_close(output, torch.zeros_like(output), rtol=0, atol=0)
             del plan, module
             # Exercise the production teardown hook, without manually clearing the cache first.
             parallel_state.destroy_model_parallel()
             assert buffer_ref() is None
-            torch.distributed.destroy_process_group(group)
+            assert group not in torch.distributed.distributed_c10d._world.pg_map
             del group
             gc.collect()
             assert group_ref() is None

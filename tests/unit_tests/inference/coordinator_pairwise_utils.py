@@ -6,7 +6,7 @@ import asyncio
 import copy
 import queue
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
 
 import msgpack
@@ -21,6 +21,7 @@ from megatron.core.inference.engines.dynamic_engine import EngineState
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_client import InferenceClient
 from megatron.core.inference.sampling_params import SamplingParams
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.attention import HAVE_FA4
 from megatron.core.transformer.cuda_graphs import delete_cuda_graphs
 from megatron.core.transformer.enums import AttnBackend
@@ -43,6 +44,18 @@ async def until(predicate, timeout=30):
             await asyncio.sleep(0.001)
 
     await asyncio.wait_for(poll(), timeout)
+
+
+@contextmanager
+def scenario(label):
+    """Name the scenario in any failure when one test item runs several scenarios."""
+    try:
+        yield
+    except AssertionError as error:
+        raise AssertionError(f"[{label}] {error}") from error
+    except Exception as error:
+        error.add_note(f"[{label}]")
+        raise
 
 
 class CoordinatorThread:
@@ -360,6 +373,7 @@ def batch_invariant_engine(config):
             vocab_size=config.vocab_size,
             max_sequence_length=config.max_sequence_length,
             position_embedding_type="rope",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
         .cuda()
         .eval()

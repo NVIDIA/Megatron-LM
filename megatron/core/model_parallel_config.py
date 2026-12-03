@@ -403,9 +403,14 @@ class ModelParallelConfig:
        Defaults to False.
     """
 
-    cross_entropy_fusion_impl: Literal['native', 'te'] = 'native'
-    """If 'native', MCore based CE loss fusion is used, if 'te', Parallel CE loss
-       from Transformer Engine library is used. Defaults to 'native'.
+    cross_entropy_fusion_impl: Literal['native', 'te', 'liger'] = 'native'
+    """If 'native', MCore based CE loss fusion is used; if 'te', parallel CE from
+       Transformer Engine is used; if 'liger', Liger's vocab-parallel CE is used.
+       Liger requires the optional ``liger_kernel.megatron.LigerMegatronCrossEntropy``
+       export and always allocates an FP32 logits-sized buffer, so with FP32 logits it
+       needs one more such buffer than 'native'. It gives tokens labelled -100 zero loss
+       instead of their log-sum-exp (the loss mask removes them either way). Ignored when
+       cross entropy loss fusion is disabled. Defaults to 'native'.
     """
 
     tp_comm_overlap_disable_qkv: bool = False
@@ -449,6 +454,22 @@ class ModelParallelConfig:
     The earlier execution releases attention activations sooner, reducing peak memory.
     Note: This may impact performance as moe_combine_fwd and moe_dispatch_bwd become 
     exposed (not overlapped with other computation).
+    """
+
+    ep_overlap_unpaired_layer_post_process: bool = False
+    """With EP overlap, hide the EP communication of an unpaired layer behind the post-process
+    (output layer + loss) of the other microbatch.
+    When the forward and backward model chunks of a 1F1B step have different layer counts, the
+    extra layers run without a partner and their dispatch/combine is exposed. With this flag:
+    - if the backward chunk has the post-process and fewer layers, its output-layer backward
+      runs in the dispatch window of the first unpaired forward layer with EP communication
+      (a MoE layer), and the unpaired forward layers run before the paired ones;
+    - if the forward chunk has the post-process and fewer layers, its output-layer forward runs
+      in the combine-backward window of the first unpaired backward layer with EP communication.
+    If no unpaired layer has EP communication (all are dense), the usual order is kept.
+    Only the execution order changes; the computed values are the same.
+    Not supported with cuda_graph_impl="transformer_engine" (TE partial CUDA graphs), whose
+    capture order follows the usual layer order.
     """
 
     ###################

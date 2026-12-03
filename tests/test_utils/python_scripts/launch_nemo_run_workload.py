@@ -6,15 +6,20 @@ import os
 import pathlib
 import sys
 import threading
+import time
 from typing import Optional
 
 import click
 import nemo_run as run
+from torchx.specs import AppState, is_terminal
 
 from tests.test_utils.python_scripts import recipe_parser
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+_STATUS_REQUERY_TIMEOUT_SECONDS = 60.0
+_STATUS_REQUERY_INTERVAL_SECONDS = 5.0
 
 
 def is_flaky_failure(concat_allranks_logs: str) -> bool:
@@ -49,9 +54,6 @@ def is_flaky_failure(concat_allranks_logs: str) -> bool:
         or "free(): corrupted unsorted chunks" in concat_allranks_logs
         or "Segfault encountered" in concat_allranks_logs
         or "The following metrics failed" in concat_allranks_logs
-        or "removal of container" in concat_allranks_logs
-        or "is already in progress" in concat_allranks_logs
-        or "Error deleting container" in concat_allranks_logs
     )
 
 
@@ -130,6 +132,92 @@ def _collect_failure_logs(workdir: pathlib.Path) -> list[str]:
             except OSError as error:
                 logger.warning("Could not read log file %s: %s", log_file_path, error)
     return collected_lines
+
+
+def _recorded_attempt_state(experiment: run.Experiment, job_id: str) -> AppState:
+    """Returns the state nemo-run recorded for a job when it finished waiting on it.
+
+    Leaving the experiment context waits on every job and stores the state it logs
+    as ``Job <app_id> finished: <state>`` on the job. ``Experiment.status`` cannot
+    judge the attempt: it re-queries Docker, which reports a container that is still
+    being auto-removed as ``PENDING``, and it overwrites the recorded state with
+    that answer. Read this before anything calls ``Experiment.status``.
+
+    Args:
+        experiment: Experiment whose context has exited after running the attempt.
+        job_id: Identifier ``Experiment.add`` returned for the attempt's job.
+
+    Returns:
+        The terminal state once the wait completed. If the wait raised, nemo-run
+        keeps the snapshot its exit path took before waiting, typically ``RUNNING``.
+    """
+    return next(job.state for job in experiment.jobs if job.id == job_id)
+
+
+def _requeried_attempt_state(experiment: run.Experiment, job_id: str) -> AppState:
+    """Polls ``Experiment.status`` until it reports a terminal state for the job.
+
+    Docker reports a container that is still being auto-removed as ``PENDING``;
+    once it is gone, nemo-run reads the exit code the job wrote instead. Polls
+    every ``_STATUS_REQUERY_INTERVAL_SECONDS`` for at most
+    ``_STATUS_REQUERY_TIMEOUT_SECONDS``, using this module's ``time`` so tests can
+    replace the clock.
+
+    Args:
+        experiment: Experiment whose context has exited after running the attempt.
+        job_id: Identifier ``Experiment.add`` returned for the attempt's job.
+
+    Returns:
+        The first terminal state reported, or the last state seen once the timeout
+        has passed.
+    """
+    deadline = time.monotonic() + _STATUS_REQUERY_TIMEOUT_SECONDS
+    while True:
+        state = experiment.status(return_dict=True)[job_id]["status"]
+        if is_terminal(state) or time.monotonic() >= deadline:
+            return state
+        time.sleep(_STATUS_REQUERY_INTERVAL_SECONDS)
+
+
+def _attempt_state(experiment: run.Experiment, job_id: str) -> AppState:
+    """Returns the attempt's final state, re-querying if the wait did not record one.
+
+    Args:
+        experiment: Experiment whose context has exited after running the attempt.
+        job_id: Identifier ``Experiment.add`` returned for the attempt's job.
+
+    Returns:
+        The terminal state the wait recorded, otherwise the re-queried state,
+        which is non-terminal only if the re-query timed out.
+    """
+    recorded_state = _recorded_attempt_state(experiment, job_id)
+    if is_terminal(recorded_state):
+        return recorded_state
+
+    logger.warning(
+        f"Job wait recorded no terminal status ({recorded_state}); re-querying for up to "
+        f"{_STATUS_REQUERY_TIMEOUT_SECONDS:.0f}s."
+    )
+    return _requeried_attempt_state(experiment, job_id)
+
+
+def _is_retryable_failure(
+    attempt_state: AppState, cancelled_as_flaky: bool, concat_allranks_logs: str
+) -> bool:
+    """Returns whether an unsuccessful attempt should restart the whole bucket.
+
+    Args:
+        attempt_state: State nemo-run recorded for the attempt.
+        cancelled_as_flaky: Whether the flaky-failure monitor cancelled the attempt.
+        concat_allranks_logs: Streamed output and log files of the attempt.
+
+    Returns:
+        True for an attempt the monitor cancelled, or for one that reached
+        ``FAILED`` with a flaky-failure signature in its logs.
+    """
+    return cancelled_as_flaky or (
+        attempt_state == AppState.FAILED and is_flaky_failure(concat_allranks_logs)
+    )
 
 
 @click.command()
@@ -247,17 +335,23 @@ def main(
         volumes=artifacts,
     )
 
+    transformer_bucket = "tests/unit_tests/transformer/**/*.py"
+    nonblocking_nccl_bucket = "tests/unit_tests/transformer/test_thd_correctness.py"
     if (
         scope == "unit-tests"
-        and test_case == "tests/unit_tests/transformer/**/*.py"
+        and test_case in (transformer_bucket, nonblocking_nccl_bucket)
         and environment == "dev"
         and tag == "latest"
         and platform == "dgx_h100"
     ):
-        # NCCL 2.31 finalization waits for peers. Nonblocking communicators let
-        # PyTorch start every communicator's finalization before waiting, avoiding
-        # cyclic waits between the CP group's P2P and collective communicators (#7744).
-        executor.env_vars["TORCH_NCCL_USE_COMM_NONBLOCKING"] = "1"
+        if test_case == nonblocking_nccl_bucket:
+            # NCCL 2.31 finalization waits for peers. Nonblocking communicators let
+            # PyTorch start every communicator's finalization before waiting, avoiding
+            # cyclic waits between the CP group's P2P and collective communicators (#7744).
+            # Only this bucket needs it; elsewhere it races PyTorch's watchdog against
+            # coalesced collectives, which hangs or segfaults a rank.
+            executor.env_vars["TORCH_NCCL_USE_COMM_NONBLOCKING"] = "1"
+        # Both buckets keep the NCCL finalization diagnostics.
         executor.env_vars["PYTEST_ADDOPTS"] = "-o faulthandler_timeout=600"
         executor.env_vars["TORCH_CPP_LOG_LEVEL"] = "INFO"
         executor.env_vars["NCCL_DEBUG_SUBSYS"] = "INIT,BOOTSTRAP,ENV,DESTROY"
@@ -317,19 +411,25 @@ def main(
             sys.stdout = original_stdout
             sys.stderr = original_stderr
 
-        result_dict = exp.status(return_dict=True)
-        _, job_dict = list(result_dict.items())[0]
-        succeeded = str(job_dict["status"]) == "SUCCEEDED"
-
-        if succeeded:
-            logger.info(f"Job succeeded with status: {job_dict['status']}")
+        attempt_state = _attempt_state(exp, job_id)
+        if attempt_state == AppState.SUCCEEDED:
+            logger.info(f"Job succeeded with status: {attempt_state}")
             sys.exit(0)
 
-        logger.error(f"Job failed with status: {job_dict['status']}")
+        if not is_terminal(attempt_state) and not flaky_failure_detected_event.is_set():
+            logger.error(
+                f"Job never reported a terminal status (last: {attempt_state}); "
+                "cannot tell whether it passed, failing without restart."
+            )
+            sys.exit(1)
+
+        logger.error(f"Job failed with status: {attempt_state}")
         all_ranks_all_logs = [tee_buffer.getvalue()]
         all_ranks_all_logs.extend(_collect_failure_logs(pathlib.Path(os.getcwd())))
         all_ranks_all_logs_string = "\n".join(all_ranks_all_logs)
-        if flaky_failure_detected_event.is_set() or is_flaky_failure(all_ranks_all_logs_string):
+        if _is_retryable_failure(
+            attempt_state, flaky_failure_detected_event.is_set(), all_ranks_all_logs_string
+        ):
             logger.warning("Detected flaky failure, attempt restart.")
             n_attempts += 1
             continue
