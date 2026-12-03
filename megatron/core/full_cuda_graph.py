@@ -45,17 +45,25 @@ def allocator_reuses_marked_blocks_during_capture() -> bool:
     holds every one of them until the capture ends. With this setting it works that out from
     the captured graph and reuses them during the capture.
 
-    Read from the allocator's settings string, which reflects ``PYTORCH_CUDA_ALLOC_CONF`` (or
-    ``PYTORCH_ALLOC_CONF``) and a later ``torch.cuda.memory._set_allocator_settings``. The last
-    occurrence wins, as in the allocator's own parser.
+    Read from the allocator's parsed configuration, which a memory snapshot reports. It reflects
+    ``PYTORCH_CUDA_ALLOC_CONF`` and every later ``torch.cuda.memory._set_allocator_settings``,
+    including ones that leave this key out. Builds that do not report it fall back to the last
+    settings string, then to the environment; in both the last occurrence wins, as in the
+    allocator's own parser.
     """
+    if torch.cuda.is_available():
+        allocator_settings = torch.cuda.memory._snapshot().get("allocator_settings", {})
+        effective = allocator_settings.get("graph_capture_record_stream_reuse")
+        if effective is not None:
+            return bool(effective)
     get_settings = getattr(torch._C, "_accelerator_getAllocatorSettings", None)
     if get_settings is not None:
         settings = get_settings()
     else:
-        settings = os.environ.get(
-            "PYTORCH_ALLOC_CONF", os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
-        )
+        # The CUDA allocator reads PYTORCH_ALLOC_CONF only when PYTORCH_CUDA_ALLOC_CONF is unset.
+        settings = os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
+        if settings is None:
+            settings = os.environ.get("PYTORCH_ALLOC_CONF", "")
     values = _ALLOCATOR_REUSE_SETTING.findall(settings or "")
     return bool(values) and values[-1].lower() == "true"
 
@@ -67,13 +75,13 @@ def _warn_once_if_allocator_holds_marked_blocks() -> None:
         return
     _warned_allocator_holds_marked_blocks = True
     logger.warning(
-        'Capturing a full-iteration CUDA graph without graph_capture_record_stream_reuse:True '
-        'in PYTORCH_CUDA_ALLOC_CONF. Every block marked with record_stream during the capture '
-        'stays reserved until the capture ends, and the graph keeps that memory for good. '
-        'Autograd marks gradients that cross streams, and overlapped MoE dispatch marks its '
-        'outputs, so this can add many GiB to the graph memory pool. If this PyTorch build '
-        'supports the setting, add it, for example '
-        'PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,graph_capture_record_stream_reuse:True.'
+        "Capturing a full-iteration CUDA graph without graph_capture_record_stream_reuse:True "
+        "in PYTORCH_CUDA_ALLOC_CONF. Every block marked with record_stream during the capture "
+        "stays reserved until the capture ends, and the graph keeps that memory for good. "
+        "Autograd marks gradients that cross streams, and overlapped MoE dispatch marks its "
+        "outputs, so this can add many GiB to the graph memory pool. If this PyTorch build "
+        "supports the setting, add it, for example "
+        "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,graph_capture_record_stream_reuse:True."
     )
 
 

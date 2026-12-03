@@ -1,5 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import gc
+import weakref
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -811,11 +813,23 @@ def test_overlap_stream_use_marks(monkeypatch, capturing):
     expert_output = torch.ones(8, device="cuda")
     combined = ShortcutMoEBlock._launch_combine(block, expert_output, async_op=True)
     assert not recorded
-    assert block._combine_input_keepalive is expert_output
+    # Only the block keeps the combine input alive once the caller lets go of it.
+    expert_output_ref = weakref.ref(expert_output)
+    del expert_output
 
+    alive_at_join = []
+    wait_stream = torch.cuda.Stream.wait_stream
+
+    def checking_wait_stream(stream, other):
+        alive_at_join.append(expert_output_ref() is not None)
+        wait_stream(stream, other)
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_stream", checking_wait_stream)
     recorded.clear()
     assert ShortcutMoEBlock._wait_combine(block, combined) is combined
+    assert alive_at_join == [True]
     # Joining the side stream ends the need for the reference.
-    assert block._combine_input_keepalive is None
+    gc.collect()
+    assert expert_output_ref() is None
     assert len(recorded) == 1 and recorded[0][0] is combined
-    torch.testing.assert_close(combined, torch.full_like(expert_output, 2))
+    torch.testing.assert_close(combined, torch.full_like(combined, 2))
