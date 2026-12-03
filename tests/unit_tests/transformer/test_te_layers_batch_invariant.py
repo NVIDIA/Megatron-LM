@@ -43,6 +43,8 @@ try:
 except ImportError:
     HAVE_FA4 = False
 
+pytestmark = pytest.mark.single_rank
+
 # Batch-invariant mode requires an explicit FlashAttention version.
 _BIK_FA_VERSION = 4 if HAVE_FA4 else 3
 requires_te_batch_invariant_attention = pytest.mark.skipif(

@@ -25,6 +25,7 @@ from tests.unit_tests.determinism.kernels.harness import (
 
 
 @pytest.mark.parametrize("cp_size", [1, 2, 4])
+@pytest.mark.single_rank
 def test_zigzag_shard_preserves_each_packed_sequence(cp_size):
     """CPU check of the test input layout, including unequal sequence lengths."""
     lengths = (16, 24)
@@ -72,6 +73,7 @@ def _assert_same_replay(reference, actual):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Transformer Engine")
 @pytest.mark.parametrize("fraction", [0.5, 1.0])
 @pytest.mark.parametrize("input_layout", ["qk_norm", "rope"])
+@pytest.mark.single_rank
 def test_core_attention_offload_replays_bit_exact(input_layout, fraction, monkeypatch):
     """Unpacked attention inputs must replay across warmup and steady-state offload."""
     from megatron.core.extensions.transformer_engine import HAVE_TE
@@ -329,6 +331,7 @@ def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypa
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and flash-attn")
 @pytest.mark.parametrize("path", ["prefill", "decode"])
+@pytest.mark.single_rank
 def test_flash_decode_dispatch_config_softmax_scale_replays(path):
     """The dynamic-inference attention dispatch honors config.softmax_scale deterministically."""
     from megatron.core.transformer import attention as attention_module

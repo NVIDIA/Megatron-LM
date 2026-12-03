@@ -31,16 +31,19 @@ try:
 except ImportError:
     HAVE_PDL_PRODUCER = False
 
-pytestmark = pytest.mark.skipif(
-    not (
-        HAVE_PDL_PRODUCER
-        and triton_pdl.HAVE_PDL
-        and torch.cuda.is_available()
-        and torch.version.hip is None
-        and torch.cuda.get_device_capability()[0] >= 9
+pytestmark = [
+    pytest.mark.skipif(
+        not (
+            HAVE_PDL_PRODUCER
+            and triton_pdl.HAVE_PDL
+            and torch.cuda.is_available()
+            and torch.version.hip is None
+            and torch.cuda.get_device_capability()[0] >= 9
+        ),
+        reason="needs an NVIDIA GPU with programmatic dependent launch and Triton's gdc intrinsics",
     ),
-    reason="needs an NVIDIA GPU with programmatic dependent launch and Triton's gdc intrinsics",
-)
+    pytest.mark.single_rank,
+]
 
 # Spin iterations of the producer before it stores (about 0.2 ms per MB on current GPUs).
 PRODUCER_SPIN = 4000

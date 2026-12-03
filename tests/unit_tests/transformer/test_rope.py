@@ -23,6 +23,8 @@ except ImportError:
 
 from tests.unit_tests.test_utilities import Utils
 
+pytestmark = pytest.mark.single_rank
+
 
 class TestMultimodalRotaryEmbedding:
     def setup_method(self):

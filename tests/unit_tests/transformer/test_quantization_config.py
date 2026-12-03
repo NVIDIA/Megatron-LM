@@ -36,6 +36,8 @@ try:
 except ImportError:
     HAVE_KITCHEN = False
 
+pytestmark = pytest.mark.single_rank
+
 
 def test_recipe_config_matching() -> None:
 

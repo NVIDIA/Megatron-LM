@@ -16,6 +16,8 @@ from megatron.core.extensions.te_cuda_graphs import (
 )
 from megatron.core.transformer.module import MegatronModule
 
+pytestmark = pytest.mark.single_rank
+
 
 def _config(backend="transformer_engine"):
     return SimpleNamespace(

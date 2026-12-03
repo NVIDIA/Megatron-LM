@@ -13,6 +13,8 @@ from megatron.core.inference.sampling.request_seed_noise import (
 from megatron.core.inference.sampling.torch_sampling import TorchSampling
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact
 
+pytestmark = pytest.mark.single_rank
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_request_noise_replays_and_preserves_logical_coordinates():

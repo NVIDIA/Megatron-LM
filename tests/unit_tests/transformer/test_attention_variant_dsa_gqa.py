@@ -129,6 +129,8 @@ def test_self_attention_estimates_each_layers_window(layer_number, expected):
         == expected
     )
 
+pytestmark = pytest.mark.single_rank
+
 
 class _DummyTPGroup:
     def size(self):

@@ -10,6 +10,8 @@ from megatron.core.activations import squared_relu
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
 
+pytestmark = pytest.mark.single_rank
+
 
 def _make_glu_interleave_config(**overrides):
     kwargs = dict(
