@@ -30,6 +30,7 @@ from megatron.core.ops.ssm.gated_delta.common import (
     a2a_cp_to_hp,
     causal_conv1d,
     chunk_gated_delta_rule,
+    gdn_flops,
     get_parameter_local_cp,
     l2norm,
 )
@@ -38,7 +39,6 @@ from megatron.core.ops.ssm.gdp.kernels.fused_recurrent import (
     fused_recurrent_gated_delta_rule_update,
 )
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
-from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import (
     deprecate_inference_params,
     get_pg_size,
@@ -78,16 +78,16 @@ def get_parameter_local_cp_headwise(
 
 class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
     # pylint: disable=missing-class-docstring
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate forward projection, convolution, and gated-delta-rule FLOPs."""
-        return cls._estimate_flops(config, total_real_tokens_in_batch, use_gdn2=False)
+        """Estimate projection, convolution, and gated-delta-rule FLOPs."""
+        forward = gdn_flops(self.config, total_real_tokens_in_batch, use_gdn2=False)
+        return (3 if include_backward else 1) * forward
 
     def _setup_variant_attrs(self):
         """Set the GDN in_proj sizing, split tables, gate parameter dims, and kernel."""
