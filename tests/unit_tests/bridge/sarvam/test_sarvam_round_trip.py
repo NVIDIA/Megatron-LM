@@ -281,7 +281,7 @@ class TestSarvamWeightRoundTrip:
             f"sarvam_{family}_round_trip_tp{tensor_parallel_size}"
             f"_pp{pipeline_parallel_size}_ep{expert_parallel_size}"
         )
-        _, expected, exported = self._round_trip(
+        models, expected, exported = self._round_trip(
             tmp_path_dist_ckpt,
             name,
             _toy_config(family),
@@ -291,6 +291,13 @@ class TestSarvamWeightRoundTrip:
         )
 
         self._assert_exact(expected, exported)
+        if family == "mla":
+            # Sarvam MLA has no query LoRA and its checkpoints no query norm, so the model builds
+            # none, while the KV norm stays fused into the KV up-projection.
+            names = [name for model in models for name, _ in model.named_parameters()]
+            query_norms = ("linear_q_proj.layer_norm_weight", "q_layernorm.weight")
+            assert not [name for name in names if name.endswith(query_norms)]
+            assert any(name.endswith("linear_kv_up_proj.layer_norm_weight") for name in names)
 
     def test_uneven_pipeline_layout_round_trips_exactly(
         self, tmp_path_dist_ckpt, sarvam_config_classes
