@@ -109,6 +109,23 @@ class TransformerConfig(ModelParallelConfig):
     ``calculate_per_token_loss=True``.
     """
 
+    soft_mtp_weight: float = 0.0
+    """Teacher share α for MTP representation gradients, in [0, 1].
+
+    α = 0 disables routing and preserves the configured MTP loss (hard-label CE by default).
+    With routing enabled, α mixes the hard-label gradient with the gradient toward the main
+    model's fixed NTP prediction for the same target. At α = 1 only the latter is used.
+
+    α = 1 corresponds to Soft-MTP from "Multi-Token Prediction Done Right",
+    Sec. 5.1 (https://arxiv.org/abs/2610.38331).
+
+    During routing, forward values and reported losses are unchanged, and the output projection
+    keeps hard-label supervision. ``mtp_loss_scaling_factor`` remains the overall MTP loss weight.
+    Takes effect during training in models that opt in (none yet). Without MTP layers it has
+    no effect. Active routing requires the default MTP loss weights, ``mtp_ce_loss_weight=1``
+    and ``mtp_kl_loss_weight=0``.
+    """
+
     mtp_use_repeated_layer: bool = False
     """Use a single MTP layer repeatedly instead of multiple separate layers."""
 
@@ -2123,6 +2140,9 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(
                 "mtp_normalize_loss_by_main_tokens=True requires calculate_per_token_loss=True."
             )
+
+        if not 0.0 <= self.soft_mtp_weight <= 1.0:
+            raise ValueError(f"soft_mtp_weight must be in [0, 1], got {self.soft_mtp_weight}.")
 
         # When fp32 residual connections are enabled, pipeline parallel communication must
         # use fp32 to match the dtype of the residual stream between pipeline stages.
