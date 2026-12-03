@@ -151,7 +151,6 @@ from megatron.training.checkpoint_manager import (
     CheckpointLoadContext,
     CheckpointSaveContext,
     get_checkpoint_manager,
-    manager_reports_checkpointing,
     set_checkpoint_manager,
 )
 from megatron.training.checkpointing import (
@@ -4210,14 +4209,10 @@ def save_checkpoint_and_time(
 
         # Save checkpoint.
         with _otel_managed_span('checkpoint', 'megatron.checkpoint.save', is_goodput_span=True, **{'megatron.iteration': iteration}):
-            # The native save reports itself to the fault-tolerance monitor; for any other manager
-            # the trainer starts/ends the checkpointing section and counts the save once.
-            checkpoint_manager = get_checkpoint_manager()
-            report_to_ft = not manager_reports_checkpointing(checkpoint_manager)
-            if report_to_ft:
-                ft_integration.on_checkpointing_start()
-            try:
-                checkpoint_manager.save(
+            # One reentrant FT section covers the manager and the native save_checkpoint, so each
+            # successful save is counted once and a failed save is not counted.
+            with ft_integration.checkpoint_save_section():
+                get_checkpoint_manager().save(
                     CheckpointSaveContext(
                         iteration=iteration,
                         model=model,
@@ -4241,9 +4236,6 @@ def save_checkpoint_and_time(
                         config=get_run_config(),
                     )
                 )
-            finally:
-                if report_to_ft:
-                    ft_integration.on_checkpointing_end(is_async_finalization=False)
 
             # Stop timer and compute time elapsed to save checkpoint. Stop timer before timers.log() call as it resets the timer.
             # Since timer.log() reports the min & max time, we do not need a barrier here.
