@@ -527,12 +527,15 @@ class MTPLossLoggingHelper:
     """Helper class for logging MTP losses and acceptance rates."""
 
     tracker = {}
+    # Acceptance rates are only written to TensorBoard and W&B. The training loop clears this
+    # when neither is configured, which skips their per-head argmax and counts.
+    compute_acceptance = True
 
     @staticmethod
     def save_metrics_to_tracker(
         loss: torch.Tensor,
-        correct: torch.Tensor,
-        total: torch.Tensor,
+        correct: Optional[torch.Tensor],
+        total: Optional[torch.Tensor],
         layer_number: int,
         num_layers: int,
         reduce_group: torch.distributed.ProcessGroup = None,
@@ -544,8 +547,9 @@ class MTPLossLoggingHelper:
 
         Args:
             loss (torch.Tensor): Weighted CE + KL mean, or sum when num_tokens is supplied.
-            correct (torch.Tensor): Number of correct predictions.
-            total (torch.Tensor): Total number of predictions.
+            correct (torch.Tensor, optional): Number of correct predictions; None when the
+                acceptance counts were not computed (``compute_acceptance``).
+            total (torch.Tensor, optional): Total number of predictions; None with ``correct``.
             layer_number (int): Layer index of the loss.
             num_layers (int): The number of total layers.
             reduce_group (torch.distributed.ProcessGroup): The group for reducing the loss.
@@ -606,8 +610,9 @@ class MTPLossLoggingHelper:
             if "ce_loss_values" not in tracker:
                 tracker["ce_loss_values"] = ce_loss.new_zeros(num_layers, dtype=torch.float32)
             tracker["ce_loss_values"][layer_number] += ce_loss.detach()
-        tracker["correct_values"][layer_number] += correct.detach()
-        tracker["total_values"][layer_number] += total.detach()
+        if correct is not None:
+            tracker["correct_values"][layer_number] += correct.detach()
+            tracker["total_values"][layer_number] += total.detach()
         tracker["reduce_group"] = reduce_group
         tracker["avg_group"] = avg_group
 
@@ -1279,7 +1284,8 @@ def process_mtp_loss(
     rolled_num_tokens = original_num_tokens
     # LanguageModule's loss can return the argmax of the logits from its cross entropy, which
     # spares the acceptance metric a pass over them.
-    loss_returns_argmax = is_training and _accepts_return_argmax(compute_language_model_loss)
+    compute_acceptance = is_training and MTPLossLoggingHelper.compute_acceptance
+    loss_returns_argmax = compute_acceptance and _accepts_return_argmax(compute_language_model_loss)
     if mtp_input_mask is not None:
         assert mtp_input_mask.shape == loss_mask.shape, (
             f"mtp_input_mask shape {mtp_input_mask.shape} must match "
@@ -1339,7 +1345,7 @@ def process_mtp_loss(
         if kd_loss is not None:
             head_loss = head_loss + config.mtp_kl_loss_weight * kd_loss
         correct = total = None
-        if is_training:
+        if compute_acceptance:
             correct, total = _compute_mtp_acceptance_counts(
                 mtp_logits, head_labels, layer_loss_mask, tp_group=tp_group, preds=mtp_preds
             )

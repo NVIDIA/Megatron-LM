@@ -535,6 +535,22 @@ class PretrainConfigContainer(ConfigContainerBase):
                 "(--gtp-remat-reduce-scatter-with-fp32-accumulation), which grad_reduce_in_fp32 "
                 "turns off"
             )
+        if getattr(self.ddp, "gtp_remat_overwrite_fp32_main_grads", False):
+            if transformer.gtp_weight_remat_size == 1:
+                raise ValueError(
+                    "gtp_remat_overwrite_fp32_main_grads requires dense GTP_remat: "
+                    "tensor_parallel_num_weight_shards above tensor_model_parallel_size"
+                )
+            if not self.ddp.param_name_patterns_for_fp32_local_accumulation:
+                raise ValueError(
+                    "gtp_remat_overwrite_fp32_main_grads requires FP32 local accumulation "
+                    "(--ddp-param-name-patterns-for-fp32-local-accumulation)"
+                )
+            # A captured fold replays its copy or add whatever the step's mark says.
+            if transformer.cuda_graph_impl != "none":
+                raise ValueError(
+                    "gtp_remat_overwrite_fp32_main_grads requires cuda_graph_impl 'none'"
+                )
         self._validate_checkpoint()
         if self.fault_tolerance.enable_ft_package and not self.checkpoint.save:
             raise ValueError("checkpointing save dir must be set to enable fault tolerance")

@@ -715,3 +715,18 @@ def test_late_chain_head_fold_requires_the_gtp_fp32_accumulation_reduce_scatter(
     run_config.ddp.gtp_remat_reduce_scatter_with_fp32_accumulation = False
     with pytest.raises(ValueError, match="gtp_remat_late_chain_head_fold requires"):
         run_config.validate()
+
+
+def test_overwrite_fp32_main_grads_requires_its_inputs(run_config):
+    transformer = run_config.model.transformer
+    run_config.ddp.gtp_remat_overwrite_fp32_main_grads = True
+    with pytest.raises(ValueError, match="gtp_remat_overwrite_fp32_main_grads requires dense"):
+        run_config.validate()
+    transformer.gtp_weight_remat_size = 2
+    with pytest.raises(ValueError, match="gtp_remat_overwrite_fp32_main_grads requires FP32"):
+        run_config.validate()
+    run_config.ddp.param_name_patterns_for_fp32_local_accumulation = ("*output_layer*",)
+    run_config.validate()
+    transformer.cuda_graph_impl = "local"
+    with pytest.raises(ValueError, match="gtp_remat_overwrite_fp32_main_grads requires cuda_graph"):
+        run_config.validate()

@@ -289,3 +289,39 @@ def test_mtp_cp_logged_loss_uses_global_count(cp_group, device, monkeypatch, per
             atol=1e-6,
             rtol=1e-6,
         )
+
+
+def test_mtp_acceptance_is_skipped_without_a_consumer(cp_group, device, monkeypatch):
+    """Without a TensorBoard or W&B writer the acceptance counts (and their argmax) are not
+    computed; the logged losses are unchanged."""
+    from megatron.core.transformer import multi_token_prediction as mtp
+
+    hidden, weight, labels, config, params, indices = _case(1, False, device, cp_group)
+    mask = next(_masks(device))
+    logged = {}
+    for compute in (True, False):
+        monkeypatch.setattr(MTPLossLoggingHelper, "tracker", {})
+        monkeypatch.setattr(MTPLossLoggingHelper, "compute_acceptance", compute)
+        calls = []
+        original = mtp._compute_mtp_acceptance_counts
+        monkeypatch.setattr(
+            mtp,
+            "_compute_mtp_acceptance_counts",
+            lambda *a, **k: calls.append(True) or original(*a, **k),
+        )
+        _run_loss(
+            hidden[:, indices],
+            weight,
+            labels[:, indices],
+            mask[:, indices],
+            config,
+            params,
+            cp_group,
+            training=True,
+        )
+        assert bool(calls) == compute
+        MTPLossLoggingHelper.reduce_metrics_in_tracker()
+        logged[compute] = MTPLossLoggingHelper.tracker["loss_values"].clone()
+        if not compute:
+            assert not MTPLossLoggingHelper.tracker["correct_values"].any()
+    assert torch.equal(logged[True], logged[False])

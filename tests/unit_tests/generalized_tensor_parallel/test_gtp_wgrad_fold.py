@@ -71,6 +71,26 @@ def test_first_fold_copies_and_later_folds_add(monkeypatch):
     assert torch.equal(marked.main_grad, torch.full((4,), 5.0, device="cuda")), "second fold adds"
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_first_fold_overwrites_an_unzeroed_fp32_main_grad(monkeypatch):
+    """A separate FP32 main_grad DDP did not zero holds the previous step's values: its first
+    fold of the step copies, later folds add."""
+    monkeypatch.setattr(gtp, "_ENGAGED", set())
+    monkeypatch.setattr(gtp, "_WARNED", set())
+    stale = _Weight(7.0, False)
+    stale.main_grad_first_write_pending = True
+    gtp._fold_wgrad_rs_into_main_grad(
+        SimpleNamespace(_weights=[stale]), [torch.full((4,), 2.0, device="cuda")]
+    )
+    assert torch.equal(stale.main_grad, torch.full((4,), 2.0, device="cuda"))
+    assert not stale.main_grad_first_write_pending
+    assert gtp._ENGAGED == {"overwrite_fp32_main_grads"}
+    gtp._fold_wgrad_rs_into_main_grad(
+        SimpleNamespace(_weights=[stale]), [torch.full((4,), 3.0, device="cuda")]
+    )
+    assert torch.equal(stale.main_grad, torch.full((4,), 5.0, device="cuda")), "second fold adds"
+
+
 def _flag_warnings(caplog, name):
     return [
         r
@@ -133,6 +153,7 @@ def test_fold_kernel_folds_what_it_takes_and_warns_once_for_the_rest(monkeypatch
         "separate_rs_communicator",
         "wgrad_side_stream",
         "hold_gdp_in_proj_wgrad",
+        "overwrite_fp32_main_grads",
     ],
 )
 def test_an_option_a_step_did_not_use_warns_once(monkeypatch, caplog, name):
@@ -159,6 +180,7 @@ _FOLD_KEYS = (
     "late_chain_head_fold",
     "wgrad_side_stream",
     "reduce_scatter_with_fp32_accumulation",
+    "overwrite_fp32_main_grads",
 )
 
 # Routed experts sharded four ways, with the fp32-accumulating reduce-scatter: its all-to-all
@@ -169,6 +191,12 @@ _EGTP4_FP32_ACCUM = dict(
     expert_tensor_parallel_num_weight_shards=4,
     gtp_remat_reduce_scatter_with_fp32_accumulation=True,
     grad_reduce_in_bf16=True,
+)
+
+
+# The output layer accumulates its grads in a separate FP32 main_grad.
+_FP32_OUTPUT_LAYER = dict(
+    ddp_param_name_patterns_for_fp32_local_accumulation=["*output_layer*"], grad_reduce_in_bf16=True
 )
 
 
@@ -228,6 +256,11 @@ def _train(**flags):
         ),
         (dict(gtp_remat_late_chain_head_fold=True), _EGTP4_FP32_ACCUM),
         (dict(gtp_remat_wgrad_side_stream=True), {}),
+        (dict(gtp_remat_overwrite_fp32_main_grads=True), _FP32_OUTPUT_LAYER),
+        (
+            dict(gtp_remat_overwrite_fp32_main_grads=True, gtp_remat_fused_wgrad_fold=True),
+            _FP32_OUTPUT_LAYER,
+        ),
     ],
     ids=[
         "copy_first",
@@ -236,6 +269,8 @@ def _train(**flags):
         "fused_copy_first_fp32_accum",
         "late_head_fp32_accum",
         "wgrad_side_stream",
+        "overwrite_fp32_main_grads",
+        "overwrite_fp32_main_grads_fused",
     ],
 )
 def test_fold_option_trains_identically(options, setup, caplog):
@@ -244,7 +279,11 @@ def test_fold_option_trains_identically(options, setup, caplog):
         pytest.skip("Requires exactly 4 torchrun ranks")
     with caplog.at_level(logging.WARNING):
         on = _train(**setup, **options)
-    unused = [r.getMessage() for r in caplog.records if r.getMessage().startswith("gtp_remat_")]
+    unused = [
+        m
+        for m in (r.getMessage() for r in caplog.records)
+        if m.startswith("gtp_remat_") and ": engaged," not in m
+    ]
     assert not unused, unused
     off = _train(**setup)
     assert torch.isfinite(on).all(), on

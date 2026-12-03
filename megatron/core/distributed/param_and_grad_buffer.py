@@ -1311,6 +1311,10 @@ class _ParamAndGradBuffer:
         self.param_data = None
         self.grad_data = None
         self.extra_main_grads = []
+        # The ones each step zeroes, and the params whose first write of the step overwrites
+        # theirs instead (ddp_config.gtp_remat_overwrite_fp32_main_grads).
+        self.extra_main_grads_to_zero = []
+        self.params_with_overwritten_main_grads = []
         self.nccl_mem_pool: Optional["torch.cuda.MemPool"] = None
         self.param_nccl_mem_pool: Optional["torch.cuda.MemPool"] = None
         self.nccl_grad_pool_is_separate: bool = self.nccl_ub and self.ddp_config.grad_buffer_offload
@@ -1618,6 +1622,17 @@ class _ParamAndGradBuffer:
                 )  # Slice into .grad_data buffer.
                 param.main_grad = torch.empty_like(param.main_grad, dtype=torch.float32)
                 self.extra_main_grads.append(param.main_grad)
+                if (
+                    self.ddp_config.gtp_remat_overwrite_fp32_main_grads
+                    and getattr(param, "is_gtp_weight_remat", False)
+                    and getattr(param, "allreduce", True)
+                ):
+                    # Only GTP's reduce-scatter fold writes it; its first fold of the step
+                    # overwrites it (see _take_first_main_grad_write), so no zero fill.
+                    param.main_grad_first_write_pending = True
+                    self.params_with_overwritten_main_grads.append(param)
+                else:
+                    self.extra_main_grads_to_zero.append(param.main_grad)
 
             if bucket_id != cur_bucket_id:
                 self.buckets.append(
@@ -1847,10 +1862,15 @@ class _ParamAndGradBuffer:
     def reset(self):
         """
         Zero out the underlying grad_buffer.
+
+        A separate FP32 main_grad whose first write of the step overwrites it is not zeroed;
+        its first-write mark is set again instead.
         """
         self.grad_data.zero_()
-        for grad in self.extra_main_grads:
+        for grad in self.extra_main_grads_to_zero:
             grad.zero_()
+        for param in self.params_with_overwritten_main_grads:
+            param.main_grad_first_write_pending = True
 
     def get_nccl_mem_pools(self) -> set["torch.cuda.MemPool"]:
         """Return this buffer's distinct live NCCL memory pools."""

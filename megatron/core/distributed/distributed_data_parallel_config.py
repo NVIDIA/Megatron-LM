@@ -99,6 +99,13 @@ class DistributedDataParallelConfig:
        Requires reduce_scatter_with_fp32_accumulation, overlap_grad_reduce and
        use_distributed_optimizer."""
 
+    gtp_remat_overwrite_fp32_main_grads: bool = False
+    """Do not zero, at each step's start, the separate FP32 main_grad of a dense GTP_remat
+    weight that param_name_patterns_for_fp32_local_accumulation promotes: GTP's reduce-scatter
+    fold is its only writer, and its first fold of the step overwrites it (a copy instead of an
+    add). Values are identical, except that a -0.0 result stays -0.0. Requires
+    cuda_graph_impl 'none'."""
+
     param_name_patterns_for_fp32_local_accumulation: Tuple[str, ...] = ()
     """List of param_name patterns (in Python's fnmatch format) to match against to do
        local gradient accumulation in FP32. The special pattern 'all' matches every

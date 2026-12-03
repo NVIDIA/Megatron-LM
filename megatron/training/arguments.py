@@ -2994,6 +2994,11 @@ def _add_distributed_args(parser):
                        default=False, help='If set, use a reduce-scatter implementation which sends lower-precision '
                        'values over the wire (using an all-to-all to keep total communication overhead in line '
                        'with the standard ring implementation) but performs accumulation locally in FP32.')
+    group.add_argument('--gtp-remat-overwrite-fp32-main-grads', action='store_true', default=False,
+                       help='Do not zero the separate FP32 main_grads (from '
+                       '--ddp-param-name-patterns-for-fp32-local-accumulation) of dense GTP_remat '
+                       'weights at each step\'s start: their first reduce-scatter fold of the step '
+                       'overwrites them.')
     group.add_argument('--ddp-reduce-scatter-with-fp32-accumulation-on-comm-stream',
                        action='store_true', default=False,
                        help='With --ddp-reduce-scatter-with-fp32-accumulation and --overlap-grad-reduce, '

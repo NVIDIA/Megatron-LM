@@ -2596,6 +2596,7 @@ def setup_model_and_optimizer(
             hold_mtp_layer_gather=cfg.model.transformer.gtp_remat_hold_mtp_layer_gather,
             block_entry_gather=cfg.model.transformer.gtp_remat_block_entry_weight_gather,
             hold_gdp_in_proj_wgrad=cfg.model.transformer.gtp_remat_hold_gdp_in_proj_wgrad,
+            overwrite_fp32_main_grads=cfg.ddp.gtp_remat_overwrite_fp32_main_grads,
             wgrad_side_stream=cfg.model.transformer.gtp_remat_wgrad_side_stream,
             late_chain_head_fold=cfg.model.transformer.gtp_remat_late_chain_head_fold,
             fused_wgrad_fold=cfg.model.transformer.gtp_remat_fused_wgrad_fold,
@@ -4556,6 +4557,10 @@ def train(
     # Temporary args/config duplication during the training-loop refactor:
     # migrated settings use config; remaining settings still use legacy args.
     cfg = get_run_config()
+    # MTP acceptance rates have no consumer without a TensorBoard or W&B writer.
+    MTPLossLoggingHelper.compute_acceptance = bool(
+        cfg.logger.tensorboard_dir or cfg.logger.wandb_project
+    )
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
     train_state = get_train_state()

@@ -648,6 +648,32 @@ def _wgrad_pool_get(shape: tuple, dtype: torch.dtype, device) -> torch.Tensor:
 _GTP_PENDING_WGRAD_ACCUM: set = set()
 
 
+def _take_first_main_grad_write(w) -> bool:
+    """Whether this fold is the step's first write of ``w.main_grad``, which copies instead of
+    adding; clears the marks, so the weight's later folds of the step add.
+
+    Two marks: ``_gtp_main_grad_zero`` (``GTP_CONFIG.copy_first_wgrad_fold``, main_grad still
+    holds zero_grad_buffer's zero) and ``main_grad_first_write_pending`` (DDP's
+    ``gtp_remat_overwrite_fp32_main_grads``: a separate FP32 main_grad the grad buffer did not
+    zero, which still holds the previous step's values).
+    """
+    first = False
+    if getattr(w, "_gtp_main_grad_zero", False):
+        w._gtp_main_grad_zero = False
+        _ENGAGED.add("copy_first_wgrad_fold")
+        first = True
+    if getattr(w, "main_grad_first_write_pending", False):
+        w.main_grad_first_write_pending = False
+        _ENGAGED.add("overwrite_fp32_main_grads")
+        _warn_once(
+            "overwrite_fp32_main_grads_engaged",
+            "gtp_remat_overwrite_fp32_main_grads: engaged, a GTP_remat weight's FP32 main_grad "
+            "is overwritten by its first fold of the step instead of being zeroed",
+        )
+        first = True
+    return first
+
+
 def _fold_wgrad_rs_into_main_grad(owner, wgrads) -> None:
     """Add each of ``owner``'s weights' reduce-scattered wgrad into its main_grad.
 
@@ -656,7 +682,9 @@ def _fold_wgrad_rs_into_main_grad(owner, wgrads) -> None:
     ``grad_added_to_main_grad`` is clear) is cast-written instead: ``0 + x == x`` in the add's
     opmath, so one copy gives the same rounded result without reading main_grad (only a ``-0.0``
     stays ``-0.0`` instead of becoming ``+0.0``). The fold clears the mark, so a later backward
-    of the same weight, a later microbatch or an unmarked weight keeps the add.
+    of the same weight, a later microbatch or an unmarked weight keeps the add. A separate FP32
+    main_grad that the grad buffer does not zero is cast-written on its first fold the same way
+    (``_take_first_main_grad_write``).
 
     With ``GTP_CONFIG.fused_wgrad_fold`` and the fold kernel loaded, see _fold_wgrad_rs_kernel.
 
@@ -672,15 +700,12 @@ def _fold_wgrad_rs_into_main_grad(owner, wgrads) -> None:
         return
     copy_dst, copy_src, add_dst, add_src = [], [], [], []
     for w, g in zip(weights, wgrads):
-        if getattr(w, "_gtp_main_grad_zero", False):
-            w._gtp_main_grad_zero = False
+        if _take_first_main_grad_write(w):
             copy_dst.append(w.main_grad)
             copy_src.append(g)
         else:
             add_dst.append(w.main_grad)
             add_src.append(g)
-    if copy_dst:
-        _ENGAGED.add("copy_first_wgrad_fold")
     if len(copy_dst) == 1:
         copy_dst[0].copy_(copy_src[0])
     elif copy_dst:
@@ -746,10 +771,7 @@ def _fold_wgrad_rs_kernel(kernels, owner, weights, wgrads) -> None:
         slots = (-1,) * len(weights)
     groups = {False: ([], [], [], []), True: ([], [], [], [])}
     for w, g, x, slot in zip(weights, wgrads, shards, slots):
-        add = not getattr(w, "_gtp_main_grad_zero", False)
-        w._gtp_main_grad_zero = False
-        if not add:
-            _ENGAGED.add("copy_first_wgrad_fold")
+        add = not _take_first_main_grad_write(w)
         src, rows = (x, owner.group.size()) if x is not None else (g, 1)
         if kernels.supported(src, rows, w.main_grad):
             for column, value in zip(groups[add], (src, w.main_grad, rows, slot)):
@@ -1211,6 +1233,12 @@ _ENGAGEMENT_CHECKS: Dict[str, Tuple[Callable[[], bool], str]] = {
         "held (that needs two Gated Delta Product mixers on this pipeline stage, with GTP_remat "
         "in_proj weights outside CUDA graphs), so none ran beside a GDP scan",
     ),
+    "overwrite_fp32_main_grads": (
+        lambda: GTP_CONFIG.overwrite_fp32_main_grads,
+        "gtp_remat_overwrite_fp32_main_grads: no fold of a step's backward overwrote a GTP_remat "
+        "weight's FP32 main_grad (no dense GTP_remat weight matches "
+        "--ddp-param-name-patterns-for-fp32-local-accumulation)",
+    ),
 }
 _ENGAGED: set = set()
 # Warnings already logged (by key), so each is logged once per process.
@@ -1362,6 +1390,8 @@ class GTPRematConfig:
     # With wgrad_side_stream: hold a GDP in_proj's wgrad GEMM and reduce-scatter for the next
     # GDP backward scan. See gtp_wgrad_stream.hold.
     hold_gdp_in_proj_wgrad: bool = False
+    # Mirrors DDP's gtp_remat_overwrite_fp32_main_grads, for its run-time check only.
+    overwrite_fp32_main_grads: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -1467,6 +1497,7 @@ def configure_gtp_remat_from_recipe(
     late_chain_head_fold=False,
     wgrad_side_stream=False,
     hold_gdp_in_proj_wgrad=False,
+    overwrite_fp32_main_grads=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -1492,6 +1523,7 @@ def configure_gtp_remat_from_recipe(
         late_chain_head_fold=late_chain_head_fold,
         wgrad_side_stream=wgrad_side_stream,
         hold_gdp_in_proj_wgrad=hold_gdp_in_proj_wgrad,
+        overwrite_fp32_main_grads=overwrite_fp32_main_grads,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
     gtp_wgrad_stream.install(enabled=wgrad_side_stream, hold_deferred=hold_gdp_in_proj_wgrad)

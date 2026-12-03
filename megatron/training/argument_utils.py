@@ -1179,6 +1179,7 @@ def get_megatron_ddp_config(
         kwargs["bucket_size"] = args.ddp_bucket_size
         kwargs["pad_buckets_for_high_nccl_busbw"] = args.ddp_pad_buckets_for_high_nccl_busbw
         kwargs["reduce_scatter_with_fp32_accumulation"] = args.ddp_reduce_scatter_with_fp32_accumulation
+        kwargs["gtp_remat_overwrite_fp32_main_grads"] = args.gtp_remat_overwrite_fp32_main_grads
         kwargs["reduce_scatter_with_fp32_accumulation_on_comm_stream"] = (
             args.ddp_reduce_scatter_with_fp32_accumulation_on_comm_stream
         )
