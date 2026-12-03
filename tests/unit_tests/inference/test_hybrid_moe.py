@@ -30,6 +30,7 @@ from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.ops.ssm.mamba2.mixer import _check_mamba_sequence_packing_support
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention import HAVE_FA3, HAVE_FA4
 from megatron.core.transformer.cuda_graphs import _CudagraphGlobalRecord, delete_cuda_graphs
@@ -163,6 +164,7 @@ class _TestDynamicInferenceBase:
             vocab_size=self.VOCAB_SIZE,
             max_sequence_length=self.MAX_SEQ_LEN,
             hybrid_layer_pattern="ME*",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
         model.cuda()
         model.eval()
@@ -303,6 +305,7 @@ class TestDynamicInferenceNVLS(_TestDynamicInferenceBase):
             vocab_size=self.VOCAB_SIZE,
             max_sequence_length=self.MAX_SEQ_LEN,
             hybrid_layer_pattern="ME*",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         ).cuda()
         model.eval()
 
