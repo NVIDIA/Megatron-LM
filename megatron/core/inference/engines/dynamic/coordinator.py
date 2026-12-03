@@ -33,14 +33,14 @@ from megatron.core.utils import (
     get_asyncio_loop,
     get_pg_rank,
     get_pg_size,
-    get_pg_src_rank,
     internal_api,
     nvtx_range_pop,
     nvtx_range_push,
     trace_async_exceptions,
 )
 
-from ..async_zmq_communicator import AsyncZMQCommunicator, RankedPubSub
+from ..async_zmq_communicator import AsyncZMQCommunicator
+from ..engine_coordinator_client import EngineCoordinatorClient
 from .loop import EngineState
 from .requests import _PROMPT_PREPARATION_ERROR_FIELD
 
@@ -197,22 +197,17 @@ class CoordinatorMixin:
         if disagg_config is not None and not launch_inference_coordinator:
             raise ValueError("native disaggregation requires launch_inference_coordinator=True")
 
+        # Shared singleton context for the EP/world AsyncZMQCommunicator and the
+        # handoff tracker; the coordinator-facing sockets live on the client's own.
         self.zmq_context = zmq.Context.instance()
         self.zmq_sockets = []  # keep track of all sockets created by this engine
 
         # Get world info.
         dp_group = self.pg_collection.dp
-        dp_src = get_pg_src_rank(dp_group)
         dp_size = get_pg_size(self.pg_collection.dp)
         dp_rank = get_pg_rank(self.pg_collection.dp)
 
         mp_group = self.pg_collection.mp
-        mp_src = get_pg_src_rank(mp_group)
-        mp_size = get_pg_size(mp_group)
-        mp_rank = get_pg_rank(mp_group)
-        dp_replica_mp_request_broadcast = RankedPubSub(
-            b"DynamicInferenceEngine.mp_request_broadcast:"
-        )
         tp_rank = get_pg_rank(self.pg_collection.tp)
         pp_rank = get_pg_rank(self.pg_collection.pp)
 
@@ -297,74 +292,37 @@ class CoordinatorMixin:
             )
             [dp_addr] = bcast
 
-        # Find available ports for MP and bind to them.
-        if self.is_mp_coordinator:
-            mp_req_sock = dp_replica_mp_request_broadcast.create_publisher(self.zmq_context)
-            mp_req_sock.bind_to_random_port(f"tcp://{local_ip}")
-            mp_req_addr = mp_req_sock.getsockopt_string(zmq.LAST_ENDPOINT)
-        else:
-            mp_req_addr = None
-
-        # Broadcast addresses to respective ranks.
-        bcast = [dp_addr]
-        torch.distributed.broadcast_object_list(bcast, src=dp_src, group=dp_group)
-        [dp_addr] = bcast
-        bcast = [mp_req_addr]
-        torch.distributed.broadcast_object_list(bcast, src=mp_src, group=mp_group)
-        [mp_req_addr] = bcast
-
         identity = disagg_config.identity if disagg_config is not None else f'mp-coord-{dp_rank}'
-        if self.is_mp_coordinator:
-            # 1. Create dealer sockets where tp_rank = 0 and pp_rank = 0
-            #    These will receive requests from an InferenceCoordinator.
-            self.socket_for_receiving_requests = self.zmq_context.socket(zmq.DEALER)
-
-            self.socket_for_receiving_requests.setsockopt(zmq.IDENTITY, identity.encode('utf-8'))
-            self.socket_for_receiving_requests.connect(dp_addr)
-
-            if disagg_config is not None:
-                self.socket_for_receiving_requests.send(
-                    msgpack.packb(
-                        [
-                            Headers.REGISTER_ROLE.value,
-                            disagg_config.role,
-                            self.context.config.kv_transport_backend,
-                            self._instance_transfer_meta,
-                        ],
-                        use_bin_type=True,
-                    )
-                )
-                if not self.socket_for_receiving_requests.poll(timeout=30_000):
-                    raise TimeoutError("Timed out waiting for disaggregated role registration")
-                registration_reply = msgpack.unpackb(
-                    self.socket_for_receiving_requests.recv(), raw=False
-                )
-                if Headers(registration_reply[0]) != Headers.REGISTER_ROLE_ACK:
-                    raise RuntimeError(
-                        f"Unexpected role registration reply: {registration_reply!r}"
-                    )
-            else:
-                # Empty registration is the aggregated coordinator protocol.
-                self.socket_for_receiving_requests.send(b"")
-
-            # 2. Create a publisher socket. This is used to publish or broadcast
-            #    requests within the model parallel group
-            self.model_parallel_publisher_socket = mp_req_sock
-            self.zmq_sockets += [
-                self.socket_for_receiving_requests,
-                self.model_parallel_publisher_socket,
-            ]
-        # All MP ranks subscribe to the publisher socket
-        self.model_parallel_subscriber_socket = dp_replica_mp_request_broadcast.create_subscriber(
-            self.zmq_context, mp_req_addr, mp_rank
-        )
-
-        self.zmq_sockets += [self.model_parallel_subscriber_socket]
-
-        if self.is_mp_coordinator:
-            dp_replica_mp_request_broadcast.wait_for_subscribers(
-                self.model_parallel_publisher_socket, range(mp_size)
+        if disagg_config is not None:
+            registration = msgpack.packb(
+                [
+                    Headers.REGISTER_ROLE.value,
+                    disagg_config.role,
+                    self.context.config.kv_transport_backend,
+                    self._instance_transfer_meta,
+                ],
+                use_bin_type=True,
             )
+        else:
+            # Empty registration is the aggregated coordinator protocol.
+            registration = b""
+
+        # The DEALER to the DP coordinator and the MP request broadcast live behind
+        # the async client on a private context; it broadcasts the bind addresses
+        # within each group, so the engine holds no coordinator sockets itself.
+        self.coordinator_client = EngineCoordinatorClient(
+            is_mp_coordinator=self.is_mp_coordinator,
+            dp_addr=dp_addr,
+            identity=identity,
+            dp_group=dp_group,
+            mp_group=mp_group,
+            bind_host=hostname,
+            registration=registration,
+        )
+        if self.is_mp_coordinator:
+            dp_addr = self.coordinator_client.dp_addr
+            # A publish before the followers' subscriptions have landed is dropped.
+            await self.coordinator_client.wait_for_followers()
 
         self._setup_handoff_completion_tracking(hostname)
 
@@ -381,6 +339,7 @@ class CoordinatorMixin:
         self._ep_consensus_loop_counter = 0
         self._last_ep_consensus: tuple[int, bool] = (0, False)
         if self.tp_ep_world_size > 1:
+            # NOTE: This will be significantly simplified by the intersection of #4341 and #2276.
             self.expert_parallel_zmq_communicator = AsyncZMQCommunicator(
                 self.zmq_context, process_group=tp_ep_group, hostname=hostname
             )
@@ -396,6 +355,11 @@ class CoordinatorMixin:
                 self.zmq_context, process_group=None, hostname=hostname
             )
 
+        loop = get_asyncio_loop(loop)
+        if disagg_config is not None:
+            # The engine loop starts only once the coordinator accepted this role.
+            await self.coordinator_client.wait_for_registration(timeout=30.0)
+
         if spawn_coordinator:
             await await_process_call(
                 coordinator_ready_event.wait, self.inference_coordinator_process
@@ -404,7 +368,6 @@ class CoordinatorMixin:
             logger.info(f"Data parallel coordinator can be found at {dp_addr}")
 
         # Finally run the engine infinite loop.
-        loop = get_asyncio_loop(loop)
         self.engine_loop_task = loop.create_task(self.run_engine_with_coordinator(loop=loop))
 
         return dp_addr
@@ -425,7 +388,7 @@ class CoordinatorMixin:
             if reply is not None:
                 serialized.append(reply)
         if serialized:
-            self.socket_for_receiving_requests.send_multipart(_engine_reply_frames(serialized))
+            self.coordinator_client.send_to_coordinator(_engine_reply_frames(serialized))
 
     def _record_and_serialize_finished_request(
         self, request: DynamicInferenceRequest
@@ -491,14 +454,14 @@ class CoordinatorMixin:
             stage_result = None
         try:
             reply = self._serialize_finished_request(request, stage_result)
-            self.socket_for_receiving_requests.send_multipart(_engine_reply_frames([reply]))
+            self.coordinator_client.send_to_coordinator(_engine_reply_frames([reply]))
         except Exception:  # pylint: disable=broad-except
             # Most likely stage metadata that cannot be serialized: fail only this request,
             # without the metadata. If this raises too, trace_async_exceptions exits.
             logger.exception("Sending the staged reply failed for request %s", request.uid)
             request.status = Status.FAILED
             reply = self._serialize_finished_request(request, None)
-            self.socket_for_receiving_requests.send_multipart(_engine_reply_frames([reply]))
+            self.coordinator_client.send_to_coordinator(_engine_reply_frames([reply]))
 
     async def _drain_staging_tasks(self) -> None:
         """Wait for in-flight staging tasks so their replies are sent before teardown."""
@@ -608,7 +571,7 @@ class CoordinatorMixin:
             return
 
         nvtx_range_push("coordinator_streaming")
-        self.socket_for_receiving_requests.send_multipart(
+        self.coordinator_client.send_to_coordinator(
             [
                 msgpack.packb(
                     [Headers.ENGINE_REPLY_PARTIAL.value, [p["request_id"] for p in partials]],
@@ -627,85 +590,34 @@ class CoordinatorMixin:
         """Report a terminal request failure from the model-parallel coordinator."""
 
         if self.use_coordinator and self.is_mp_coordinator:
-            self.socket_for_receiving_requests.send(
-                msgpack.packb(
-                    [Headers.REQUEST_ERROR.value, int(request_id), str(error), bool(source_safe)],
-                    use_bin_type=True,
-                )
+            frame = msgpack.packb(
+                [Headers.REQUEST_ERROR.value, int(request_id), str(error), bool(source_safe)],
+                use_bin_type=True,
             )
+            self.coordinator_client.send_to_coordinator([frame])
 
     def _notify_request_aborted(self, request_id: int, *, source_safe: bool) -> None:
         """Report that cancellation can safely complete."""
 
         if self.use_coordinator and self.is_mp_coordinator:
-            self.socket_for_receiving_requests.send(
-                msgpack.packb(
-                    [Headers.REQUEST_ABORTED.value, int(request_id), bool(source_safe)],
-                    use_bin_type=True,
-                )
+            frame = msgpack.packb(
+                [Headers.REQUEST_ABORTED.value, int(request_id), bool(source_safe)],
+                use_bin_type=True,
             )
+            self.coordinator_client.send_to_coordinator([frame])
 
-    @staticmethod
-    def _pack_tp_broadcast(messages: List[List[bytes]]) -> List[bytes]:
-        """Flatten per-message frame lists into one TP-broadcast multipart message.
+    async def schedule_requests(self) -> int:
+        """Collects this iteration's batch of coordinator messages and applies it.
 
-        A message is a list of frames -- metadata first, then any payload bodies.
-        ZMQ multipart is flat, so the frame boundaries would be lost on the wire.
-        They are carried instead in a manifest frame holding one frame count per
-        message, which lets peer ranks rebuild the grouping without any payload
-        being copied, decoded, or re-packed.
-
-        Args:
-            messages: One frame list per message, in delivery order.
-
-        Returns:
-            ``[tp_broadcast_header, manifest, *flattened frames]``.
-        """
-        manifest = msgpack.packb([len(message) for message in messages], use_bin_type=True)
-        return [bytes([Headers.TP_BROADCAST.value]), manifest] + [
-            frame for message in messages for frame in message
-        ]
-
-    @staticmethod
-    def _unpack_tp_broadcast(frames: List[bytes]) -> List[List[bytes]]:
-        """Rebuild per-message frame lists from a TP broadcast.
-
-        Inverse of :meth:`_pack_tp_broadcast`.
-
-        Args:
-            frames: The received multipart message, header frame first.
-
-        Returns:
-            One frame list per message, in the order they were packed.
-        """
-        frame_counts = msgpack.unpackb(frames[1], raw=False)
-        flat = frames[2:]
-        messages = []
-        offset = 0
-        for count in frame_counts:
-            messages.append(flat[offset : offset + count])
-            offset += count
-        assert offset == len(flat), (
-            f"TP broadcast manifest accounts for {offset} frames but {len(flat)} were received; "
-            "sender and receiver disagree on message framing"
-        )
-        return messages
-
-    def schedule_requests(self) -> int:
-        """Drains the ZMQ socket for a batch of requests and adds them to the engine.
-
-        This method is a collective and synchronous operation that must be called
-        by all ranks in a Model Parallel (MP) group at the same time. It ensures
-        that all ranks process the exact same batch of incoming requests and
-        control signals.
+        A collective over the Model Parallel (MP) group: every rank must call it
+        once per engine iteration so all ranks process the exact same batch of
+        incoming requests and control signals.
 
         The synchronization works as follows:
-        1.  The MP rank 0 drains all pending messages from its subscriber socket
+        1.  The MP rank 0 drains all pending messages from its coordinator client
             in a non-blocking manner.
-        2.  MP rank 0 then broadcasts the number of messages it received to all other
-            ranks in its MP group using a dedicated publisher socket.
-        3.  The other MP ranks wait to receive this count, and then receive exactly
-            that many messages from their subscriber sockets.
+        2.  MP rank 0 broadcasts that batch to its MP group through the client.
+        3.  The other MP ranks await the batch from the client.
 
         Once all ranks have the same batch of messages, they are unpacked and
         processed. New requests are added to the engine's queue, and control
@@ -713,21 +625,19 @@ class CoordinatorMixin:
         internal state.
 
         Note:
-            This function is synchronous and must be called collectively by all
-            ranks in a MP group. It should not be launched in a separate coroutine
-            to ensure all ranks execute it in lockstep before proceeding to the
-            next engine step.
+            The awaits yield the event loop (followers wait for the batch);
+            nothing blocks on a socket. All MP ranks must still call it in lockstep.
 
         Returns:
             int: The number of messages that were received and processed in this batch.
         """
 
         nvtx_range_push("drain_zmq_socket")
-        all_messages = []
+        local_messages = []
         if self.is_mp_coordinator:
             # Locally-generated notifications are single-frame messages, so they
             # are wrapped to match the frame-list shape of socket traffic.
-            all_messages.extend(
+            local_messages = [
                 [
                     msgpack.packb(
                         [Headers.KV_HANDOFF_COMPLETE.value, request_id, failed, source_safe],
@@ -735,22 +645,10 @@ class CoordinatorMixin:
                     )
                 ]
                 for request_id, failed, source_safe in self._drain_handoff_completion_notifications()
-            )
-            while True:
-                try:
-                    # Receive messages in a non-blocking way.
-                    message = self.socket_for_receiving_requests.recv_multipart(flags=zmq.NOBLOCK)
-                    all_messages.append(self._prepare_submit_request_message(message))
-                except zmq.Again:
-                    # This exception is hit as soon as the socket is empty.
-                    break
-            self.model_parallel_publisher_socket.send_multipart(
-                self._pack_tp_broadcast(all_messages)
-            )
-        else:
-            all_messages = self._unpack_tp_broadcast(
-                self.model_parallel_subscriber_socket.recv_multipart()
-            )
+            ]
+        all_messages = await self.coordinator_client.exchange_batch(
+            local_messages, prepare=self._prepare_submit_request_message
+        )
 
         nvtx_range_pop("drain_zmq_socket")
 
@@ -979,16 +877,17 @@ class CoordinatorMixin:
 
         # Second pass: apply at most one control signal (the engine loop
         # processes one state transition per iteration).
-        if self._pending_signals:
+        while self._pending_signals:
             message = self._pending_signals.popleft()
             data = msgpack.unpackb(message[0], raw=False)
             header = Headers(data[0])
 
             if header == Headers.PAUSE:
-                if self.state == EngineState.RUNNING:
-                    self.state = EngineState.PAUSING
-                    self._state_events[EngineState.RUNNING].clear()
-                # Any other state can safely ignore PAUSE.
+                if self.state != EngineState.RUNNING:
+                    # Any other state can safely ignore PAUSE, which then takes no iteration.
+                    continue
+                self.state = EngineState.PAUSING
+                self._state_events[EngineState.RUNNING].clear()
 
             elif header == Headers.UNPAUSE:
                 assert self.state == EngineState.PAUSED, f"Received UNPAUSE in state {self.state}"
@@ -1018,6 +917,7 @@ class CoordinatorMixin:
 
             else:
                 raise UnknownHeaderError(header)
+            break
 
         self._collect_failed_requests()
         return len(all_messages)
@@ -1072,6 +972,14 @@ class CoordinatorMixin:
             failed_params[_PROMPT_PREPARATION_ERROR_FIELD] = f"{type(error).__name__}: {error}"
             return _pack(prompt, failed_params)
 
+    def _local_schedulable_count(self) -> int:
+        """The work this rank can step on now: active rows, the queue, an admittable KV import."""
+        return (
+            self.context.get_active_request_count()
+            + len(self.waiting_request_ids)
+            + int(self.has_admittable_kv_import)
+        )
+
     async def _ep_establish_consensus(
         self, local_work: int, signal_consensus: bool
     ) -> tuple[int, bool]:
@@ -1106,13 +1014,14 @@ class CoordinatorMixin:
         # When all ranks receive the signal, global consensus will be -1 and we can process.
 
         if self.tp_ep_world_size > 1:
+            # NOTE: This will be significantly simplified by the intersection of #4341 and #2276.
             # Note that it is important to use a non-blocking asyncio-friendly all-reduce here.
             # The user may have other tasks running in the event loop that need to be serviced.
             # Do not using a torch.distributed blocking all-reduce here using nccl/gloo.
             # We have tried that and it blocks the event loop in megatron-rl.
             global_work, global_consensus = (
                 await self.expert_parallel_zmq_communicator.all_reduce_max(
-                    local_work, consensus_val, async_op=(not self.use_synchronous_zmq_collectives)
+                    local_work, consensus_val
                 )
             )
         else:
@@ -1132,7 +1041,5 @@ class CoordinatorMixin:
         """
         nvtx_range_push("world_barrier")
         if hasattr(self, 'world_zmq_communicator'):
-            await self.world_zmq_communicator.all_reduce_max(
-                1, async_op=(not self.use_synchronous_zmq_collectives)
-            )
+            await self.world_zmq_communicator.all_reduce_max(1)
         nvtx_range_pop("world_barrier")

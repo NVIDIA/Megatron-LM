@@ -1,6 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgpack
@@ -48,9 +47,7 @@ def _runtime(*, request_capacity=32, backend="nixl", ssm_capacity=None):
     coordinator.request_id_to_client_id = {5: b"client", 6: b"client"}
     coordinator.request_id_to_client_request_id = {5: 50, 6: 60}
     coordinator.client_request_to_request_id = {(b"client", 50): 5, (b"client", 60): 6}
-    coordinator.router_socket = SimpleNamespace(
-        send_multipart=lambda message: sent.append((b"client", message))
-    )
+    coordinator.send = lambda message: sent.append((b"client", message))
     coordinator.hash_updates = []
     coordinator.compute_request_hashes = Mock(side_effect=AssertionError("frontend must hash"))
     coordinator._update_rank_hashes = lambda identity, hashes: coordinator.hash_updates.append(

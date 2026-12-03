@@ -426,6 +426,11 @@ class RequestIntakeMixin:
 
         if request.status != Status.FAILED:
             self.waiting_request_ids.append(request_id)
+            if not self.use_coordinator and self._loop.is_running():
+                # Without a coordinator the loop may be waiting on the condition.
+                self._loop.call_soon_threadsafe(
+                    self._loop.create_task, self._notify_cond_for_new_request()
+                )
         else:
             self._handle_failed_request(request_id)
 

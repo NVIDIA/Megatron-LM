@@ -261,10 +261,6 @@ class InferenceSetupConfig:
     inference_coordinator_port: int | None = None
     """This port will be used to setup the inference coordinator on node-0."""
 
-    inference_use_synchronous_zmq_collectives: bool = False
-    """Use synchronous ZMQ collectives for inference. Helps in reducing performance variability for
-    MoEs."""
-
     inference_shards: str | None = None
     """Partition the world using comma-separated ``key=value`` fields per shard, with
     shards separated by ``+`` or ``;``. Keys are ``tp``, ``pp``, ``ep``, ``expt_tp``,
@@ -492,7 +488,6 @@ class InferenceSetupConfig:
             num_speculative_tokens=self.num_speculative_tokens,
             mamba_replay_ssm=self.mamba_replay_ssm,
             mamba_replay_buffer_len=self.mamba_replay_buffer_len,
-            use_synchronous_zmq_collectives=self.inference_use_synchronous_zmq_collectives,
             sampling_backend=self.inference_dynamic_batching_sampling_backend,
             offset_sampling_seed_by_dp_rank=self.offset_sampling_seed_by_dp_rank,
             async_sched_mode=AsyncScheduleMode(self.inference_dynamic_batching_async_sched_mode),

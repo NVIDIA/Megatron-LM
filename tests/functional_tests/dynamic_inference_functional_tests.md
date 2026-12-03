@@ -112,7 +112,7 @@ CLI flags below are verified to exist in `megatron/training/arguments.py` and/or
 
 | Feature | CLI / config | Notes |
 |---|---|---|
-| Data-parallel coordinator (ZMQ) | uses `gpt_dynamic_inference_with_coordinator.py`; `--inference-use-synchronous-zmq-collectives` | Cross-rank routing |
+| Data-parallel coordinator (ZMQ) | uses `gpt_dynamic_inference_with_coordinator.py` | Cross-rank routing |
 | Tensor / pipeline / expert parallel | `--{tensor,pipeline,expert}-model-parallel-size` | Standard parallel knobs |
 
 ### I. Model-family-specific

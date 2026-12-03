@@ -58,7 +58,6 @@ async def test_killed_owner_recovery_restores_prefill_capacity_and_fences_replac
     coordinator = SimpleNamespace(
         instance_id="prefill",
         known_clients=set(),
-        router_socket=router,
         _send_to_client=router.send_multipart,
         identities_of_data_parallel_ranks={b"prefill-engine"},
         handoff_ownership=ownership,

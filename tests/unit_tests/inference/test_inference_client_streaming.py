@@ -3,27 +3,30 @@
 """Unit tests for ``InferenceClient.add_request_streaming``."""
 
 import asyncio
-from unittest.mock import MagicMock, patch
 
 import msgpack
 import pytest
-import zmq
 
 from megatron.core.inference.async_stream import AsyncStream
 from megatron.core.inference.headers import Headers
-from megatron.core.inference.inference_client import InferenceClient, InferenceRequestAborted
+from megatron.core.inference.inference_client import InferenceRequestAborted
 from megatron.core.inference.sampling_params import SamplingParams
+from tests.unit_tests.inference.inference_client_test_utils import last_frames, make_client, settle
 
 pytestmark = pytest.mark.asyncio
 
 
 def _make_client():
-    fake_socket = MagicMock(name="zmq_socket")
-    fake_context = MagicMock(name="zmq_context")
-    fake_context.socket.return_value = fake_socket
-    with patch("megatron.core.inference.inference_client.zmq.Context", return_value=fake_context):
-        client = InferenceClient("tcp://127.0.0.1:5555", deserialize=False)
+    """A started client on a fake socket; sends land in ``fake_socket.sent``."""
+    client, _, fake_socket = make_client(deserialize=False)
     return client, fake_socket
+
+
+def _partial(request_id, body):
+    return (
+        msgpack.packb([Headers.ENGINE_REPLY_PARTIAL.value, request_id], use_bin_type=True),
+        msgpack.packb(body, use_bin_type=True),
+    )
 
 
 async def test_add_request_streaming_emits_partials_then_final():
@@ -31,34 +34,15 @@ async def test_add_request_streaming_emits_partials_then_final():
     client, fake_socket = _make_client()
 
     # Partials and finals both arrive as [metadata, body] frames.
-    recv_queue = [
-        [msgpack.packb([Headers.CONNECT_ACK.value], use_bin_type=True)],
-        [
-            msgpack.packb([Headers.ENGINE_REPLY_PARTIAL.value, 0], use_bin_type=True),
-            msgpack.packb(
-                {"request_id": 0, "new_tokens": [1, 2], "new_log_probs": [-0.1, -0.2]},
-                use_bin_type=True,
-            ),
-        ],
-        [
-            msgpack.packb([Headers.ENGINE_REPLY_PARTIAL.value, 0], use_bin_type=True),
-            msgpack.packb(
-                {"request_id": 0, "new_tokens": [3], "new_log_probs": [-0.3]}, use_bin_type=True
-            ),
-        ],
-        [
-            msgpack.packb([Headers.ENGINE_REPLY.value, 0], use_bin_type=True),
-            msgpack.packb({"request_id": 0, "generated_tokens": [1, 2, 3]}, use_bin_type=True),
-        ],
-    ]
-
-    def fake_recv(*args, **kwargs):
-        if recv_queue:
-            return recv_queue.pop(0)
-        raise zmq.Again()
-
-    fake_socket.recv_multipart.side_effect = fake_recv
-    client.start()
+    fake_socket.deliver(msgpack.packb([Headers.CONNECT_ACK.value], use_bin_type=True))
+    fake_socket.deliver(
+        *_partial(0, {"request_id": 0, "new_tokens": [1, 2], "new_log_probs": [-0.1, -0.2]})
+    )
+    fake_socket.deliver(*_partial(0, {"request_id": 0, "new_tokens": [3], "new_log_probs": [-0.3]}))
+    fake_socket.deliver(
+        msgpack.packb([Headers.ENGINE_REPLY.value, 0], use_bin_type=True),
+        msgpack.packb({"request_id": 0, "generated_tokens": [1, 2, 3]}, use_bin_type=True),
+    )
 
     params = SamplingParams(temperature=0.7, return_log_probs=True)
     assert params.streaming is False  # default
@@ -68,9 +52,7 @@ async def test_add_request_streaming_emits_partials_then_final():
     assert isinstance(iterator, AsyncStream)
     assert params.streaming is True
     assert 0 in client.streams
-    submit_meta, _prompt, block_hashes, media, offload = fake_socket.send_multipart.call_args.args[
-        0
-    ]
+    submit_meta, _prompt, block_hashes, media, offload = last_frames(fake_socket)
     # No hashes passed, so the frame says None and the coordinator hashes.
     assert msgpack.unpackb(block_hashes, raw=False) is None
     # Text-only and no offload params, but both frames are still present: the
@@ -103,24 +85,12 @@ async def test_streaming_partial_for_unknown_request_is_dropped():
     """ENGINE_REPLY_PARTIAL frames whose request_id has no stream are silently ignored."""
     client, fake_socket = _make_client()
 
-    recv_queue = [
-        [msgpack.packb([Headers.CONNECT_ACK.value], use_bin_type=True)],
-        [
-            msgpack.packb([Headers.ENGINE_REPLY_PARTIAL.value, 42], use_bin_type=True),
-            msgpack.packb({"request_id": 42, "new_tokens": [9]}, use_bin_type=True),
-        ],
-    ]
-
-    def fake_recv(*args, **kwargs):
-        if recv_queue:
-            return recv_queue.pop(0)
-        raise zmq.Again()
-
-    fake_socket.recv_multipart.side_effect = fake_recv
-    client.start()
+    fake_socket.deliver(msgpack.packb([Headers.CONNECT_ACK.value], use_bin_type=True))
+    fake_socket.deliver(*_partial(42, {"request_id": 42, "new_tokens": [9]}))
 
     await asyncio.sleep(0.02)
     assert client.streams == {}
+    assert not client.listener.done()  # the stray partial did not kill the listener
 
     client.stop()
 
@@ -129,15 +99,8 @@ async def test_client_stop_terminates_open_streams():
     """stop() finishes open streams so awaiters can exit."""
     client, fake_socket = _make_client()
 
-    recv_queue = [[msgpack.packb([Headers.CONNECT_ACK.value], use_bin_type=True)]]
-
-    def fake_recv(*args, **kwargs):
-        if recv_queue:
-            return recv_queue.pop(0)
-        raise zmq.Again()
-
-    fake_socket.recv_multipart.side_effect = fake_recv
-    client.start()
+    fake_socket.deliver(msgpack.packb([Headers.CONNECT_ACK.value], use_bin_type=True))
+    await settle()
 
     iterator = client.add_request_streaming("hi", SamplingParams())
     client.stop()
@@ -153,13 +116,15 @@ async def test_stream_close_sends_abort_and_reports_cancellation():
 
     await iterator.aclose()
 
-    payload = msgpack.unpackb(fake_socket.send.call_args.args[0], raw=False)
+    payload = msgpack.unpackb(last_frames(fake_socket)[0], raw=False)
     assert payload == [Headers.ABORT_REQUEST.value, iterator.request_id]
     assert iterator.request_id not in client.streams
     assert iterator.request_id not in client.request_submission_times
     with pytest.raises(InferenceRequestAborted) as error:
         await anext(iterator)
     assert not error.value.source_safe
+
+    client.stop()
 
 
 async def test_add_request_with_kv_handoff_streaming_returns_stream():
@@ -178,7 +143,7 @@ async def test_add_request_with_kv_handoff_streaming_returns_stream():
     # Framed as [metadata, prompt, src_block_ids]: src_block_ids names one block
     # per block_size_tokens of prompt, so it grows with the prompt and travels as
     # its own body rather than in the metadata frame the coordinator decodes.
-    meta_frame, prompt_frame, blocks_frame = fake_socket.send_multipart.call_args.args[0]
+    meta_frame, prompt_frame, blocks_frame = last_frames(fake_socket)
     metadata = msgpack.unpackb(meta_frame, raw=False)
     assert metadata[0] == Headers.SUBMIT_REQUEST_WITH_KV.value
     assert metadata[1] == 0
@@ -188,3 +153,4 @@ async def test_add_request_with_kv_handoff_streaming_returns_stream():
     assert msgpack.unpackb(blocks_frame, raw=False) == [10, 11]
 
     await stream.aclose()
+    client.stop()

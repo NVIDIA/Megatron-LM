@@ -370,7 +370,7 @@ def _coordinator_projection(request):
     request_id = request.request_id
     client = b"request-lifecycle-client"
     client_request_id = 1000 + request_id
-    coordinator.router_socket = mock.Mock()
+    coordinator.send = mock.Mock()
     coordinator.request_id_to_client_id = {request_id: client}
     coordinator.request_id_to_client_request_id = {request_id: client_request_id}
     coordinator.client_request_to_request_id = {(client, client_request_id): request_id}
@@ -381,7 +381,7 @@ def _coordinator_projection(request):
     body = msgpack.packb({**request.serialize(), "generated_text": None}, use_bin_type=True)
     handle_engine_reply(coordinator, rank, metadata, [body])
     coordinator.tokenizer.detokenize.assert_called_once()
-    frames = coordinator.router_socket.send_multipart.call_args.args[0]
+    frames = coordinator.send.call_args.args[0]
     assert frames[0] == client
     header, returned_id = msgpack.unpackb(frames[1], raw=False)
     returned = msgpack.unpackb(frames[2], raw=False)

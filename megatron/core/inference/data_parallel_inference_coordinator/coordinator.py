@@ -1,11 +1,10 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-import errno
+import asyncio
 import faulthandler
 import json
 import logging
 import signal
-import socket
 import time
 import uuid
 from collections import OrderedDict, deque
@@ -15,6 +14,7 @@ from multiprocessing.connection import Connection
 import numpy as np
 import torch
 
+from megatron.core.inference.async_zmq_endpoint import AsyncZmqEndpoint
 from megatron.core.inference.config import (
     MediaCacheCoordinatorPolicy,
     PrefixCachingCoordinatorPolicy,
@@ -58,11 +58,11 @@ faulthandler.register(signal.SIGTERM, all_threads=False, chain=True)
 faulthandler.register(signal.SIGINT, all_threads=False, chain=True)
 
 
-class DataParallelInferenceCoordinator:
+class DataParallelInferenceCoordinator(AsyncZmqEndpoint):
     """
     Coordinates inference requests between clients and distributed model engines.
 
-    This class acts as a central server. It uses a ZMQ ROUTER socket to manage
+    This class acts as a central server. It is a ZMQ ROUTER endpoint that manages
     communication flows between multiple clients and multiple data parallel ranks.
 
     The coordinator's main responsibilities are:
@@ -80,12 +80,12 @@ class DataParallelInferenceCoordinator:
     5.  **Control Signal Broadcasting**: It relays control signals (e.g., PAUSE, STOP)
         from a client to all connected data parallel ranks.
 
-    Message handling is split out into handlers.py: the event loop in start()
+    Message handling is split out into handlers.py: the endpoint
     dispatches each message to the handler registered for its header, so
     supporting a new message type requires no changes here.
 
     Attributes:
-        router_socket (zmq.Socket): The central ZMQ ROUTER socket for all communication.
+        socket (zmq.Socket): The central ZMQ ROUTER socket for all communication.
         data_parallel_size (int): The number of data parallel workers to expect.
         identities_of_data_parallel_ranks (deque): A deque holding the ZMQ
             identities of connected data parallel instances, used for request routing.
@@ -130,9 +130,9 @@ class DataParallelInferenceCoordinator:
         """
         Initializes the inference coordinator.
 
-        This sets up the ZMQ context and a ROUTER socket, binding it to the given
-        port. It then enters a blocking loop to wait for all expected data parallel
-        ranks to connect before proceeding.
+        This sets up the ROUTER endpoint, binding it to the given port, and sends its
+        address to the parent process. The expected data parallel ranks connect in
+        `wait_for_data_parallel_ranks`.
 
         Args:
             pipe_connection (Connection): A connecting pipe to the parent process.
@@ -171,7 +171,6 @@ class DataParallelInferenceCoordinator:
         self.pipe_connection = pipe_connection
         self.instance_id = uuid.uuid4().hex
         self.data_parallel_size = data_parallel_size
-        self.context = zmq.Context()
 
         # This is the central router socket
         # 1. data parallel ranks connect to this socket to register themselves
@@ -179,52 +178,23 @@ class DataParallelInferenceCoordinator:
         #    data parallel ranks in a round robin fashion
         # 3. data parallel ranks return completed requests to this socket. We route them back to
         #    the user that had submitted the request originally.
-
-        # Get local IP.
-        local_ip = hostname or socket.gethostname()
-
-        self.router_socket = self.context.socket(zmq.ROUTER)
+        super().__init__(
+            "ROUTER",
+            bind=True,
+            bind_host=hostname,
+            bind_port=inference_coordinator_port,
+            on_message=self._handle_message,
+        )
         # Raise error if the other side of the connection has dropped.
-        self.router_socket.setsockopt(zmq.ROUTER_MANDATORY, 1)
-        is_bound = False
-        if inference_coordinator_port is not None:
-            try:
-                self.router_socket.bind(f"tcp://{local_ip}:{inference_coordinator_port}")
-                is_bound = True
-            except zmq.error.ZMQError as e:
-                if e.errno == errno.EADDRINUSE:
-                    logging.warning(
-                        f"Port {inference_coordinator_port} is already in use. "
-                        "Binding to a random available port instead."
-                    )
-            except Exception:
-                logging.warning(
-                    f"Unknown error when binding to port {inference_coordinator_port}. "
-                    "Attempting to bind to a random available port instead."
-                )
-        if not is_bound:
-            self.router_socket.bind_to_random_port(f"tcp://{local_ip}")
-        self.addr = self.router_socket.getsockopt_string(zmq.LAST_ENDPOINT)
+        self.socket.setsockopt(zmq.ROUTER_MANDATORY, 1)
 
         # Send the address to the parent process.
-        self.pipe_connection.send(self.addr)
+        self.pipe_connection.send(self.address)
         self.pipe_connection.close()
 
-        logging.info("Inference Coordinator: waiting for connections from data parallel ranks...")
-        # First wait for all data parallel ranks to establish connections.
+        # Filled as the data parallel ranks register: see `wait_for_data_parallel_ranks`.
+        self.deterministic_mode = deterministic_mode
         self.identities_of_data_parallel_ranks = deque([])
-        # time.sleep(5)  # Give data parallel ranks time to spawn and connect.
-        for _ in range(data_parallel_size):
-            identity, _ = self.router_socket.recv_multipart()
-            assert identity not in self.identities_of_data_parallel_ranks
-            self.identities_of_data_parallel_ranks.append(identity)
-        logging.info("Inference Coordinator: Connected with data parallel ranks...")
-
-        # In deterministic mode, sort identities for consistent scheduling order.
-        if deterministic_mode:
-            self.identities_of_data_parallel_ranks = deque(
-                sorted(self.identities_of_data_parallel_ranks)
-            )
 
         self.request_id_to_client_id = {}
         self.request_id_to_client_request_id = {}
@@ -255,16 +225,12 @@ class DataParallelInferenceCoordinator:
         self.schedule_output_path = schedule_output_path
         self.schedule_records = [] if schedule_output_path else None
 
-        # Deterministic rank index mapping (sorted identity -> 0-based index).
-        sorted_identities = sorted(self.identities_of_data_parallel_ranks)
-        self.identity_to_rank_index = {
-            identity: idx for idx, identity in enumerate(sorted_identities)
-        }
+        # Rank index mapping (identity -> 0-based index).
+        self.identity_to_rank_index = {}
 
         # Numpy arrays for vectorized scoring (indexed by rank index).
-        n_ranks = len(sorted_identities)
-        self._identities_list = list(sorted_identities)  # rank_index → identity
-        self._pending_counts = np.zeros(n_ranks, dtype=np.int32)
+        self._identities_list = []  # rank_index → identity
+        self._pending_counts = np.zeros(0, dtype=np.int32)
 
         # Hash → {rank_idx: touch_time} dict for prefix cache affinity routing.
         # Each key is a block hash; each value maps rank indices to the monotonic
@@ -311,9 +277,10 @@ class DataParallelInferenceCoordinator:
     def _register_rank_identity(self, identity):
         """Register a new rank identity in the scoring data structures.
 
-        Called when a rank dynamically connects to a running coordinator
-        (e.g. in tests that spawn the coordinator with data_parallel_size=0
-        and let engines register after the fact).
+        Called for the expected ranks as the coordinator starts, and when a rank
+        dynamically connects to a running coordinator (e.g. in tests that spawn
+        the coordinator with data_parallel_size=0 and let engines register after
+        the fact).
         """
         if identity in self.identity_to_rank_index:
             return
@@ -408,7 +375,7 @@ class DataParallelInferenceCoordinator:
             True if the send succeeded, otherwise False.
         """
         try:
-            self.router_socket.send_multipart([identity, *frames])
+            self.send([identity, *frames])
             return True
         except zmq.error.ZMQError as e:
             if e.errno == zmq.EHOSTUNREACH:
@@ -425,7 +392,7 @@ class DataParallelInferenceCoordinator:
         route remain fatal.
         """
         try:
-            self.router_socket.send_multipart(frames)
+            self.send(frames)
             return True
         except zmq.ZMQError as error:
             if error.errno != zmq.EHOSTUNREACH:
@@ -688,52 +655,76 @@ class DataParallelInferenceCoordinator:
             depth += alive
         return depth.astype(np.float64)
 
-    def start(self):
+    async def wait_for_data_parallel_ranks(self):
         """
-        Starts the main event loop for the coordinator.
+        Waits for all expected data parallel ranks to establish connections.
+        """
+        logging.info("Inference Coordinator: waiting for connections from data parallel ranks...")
+        identities = []
+        for _ in range(self.data_parallel_size):
+            identity, _ = await self.recv()
+            assert identity not in identities
+            identities.append(identity)
+        logging.info("Inference Coordinator: Connected with data parallel ranks...")
 
-        This method runs an infinite loop, continuously listening for incoming
-        messages on the ZMQ ROUTER socket. It reads the message header and
-        dispatches to the handler registered for it (see handlers.py).
-        A handler that returns a truthy value stops the loop.
+        # In deterministic mode, sort identities for consistent scheduling order.
+        if self.deterministic_mode:
+            identities.sort()
+        self.identities_of_data_parallel_ranks.extend(identities)
+
+        # Deterministic rank index mapping (sorted identity -> 0-based index).
+        for identity in sorted(identities):
+            self._register_rank_identity(identity)
+
+    async def run(self):
+        """
+        Runs the coordinator until a client asks it to shut down.
+
+        The endpoint hands every incoming message to `_handle_message`.
+        Once a second, the handoffs that expired unclaimed are released.
+        """
+        self.start()
+        while not self.listener.done():
+            self._release_expired_handoffs()
+            await asyncio.wait([self.listener], timeout=1.0)
+
+    def _release_expired_handoffs(self):
+        """Have the source engine of every handoff that expired unclaimed release its KV."""
+        for request_id, engine in self.handoff_ownership.expired_unclaimed():
+            if self._send_to_engine(
+                engine,
+                [msgpack.packb([Headers.RELEASE_KV.value, request_id])],
+                remove_unreachable=False,
+            ):
+                self.handoff_ownership.release(request_id)
+
+    def _handle_message(self, message):
+        """
+        Dispatches one message to the handler registered for its header (see handlers.py).
+
+        Returns:
+            A true value if the handler asked the coordinator to stop.
         """
         # Todo [Siddharth]: Make this more robust to handle invalid messages.
-        self.router_socket.setsockopt(zmq.RCVTIMEO, 1000)
-        next_handoff_sweep = 0.0
-        while True:
-            now = time.monotonic()
-            if now >= next_handoff_sweep:
-                for request_id, engine in self.handoff_ownership.expired_unclaimed():
-                    if self._send_to_engine(
-                        engine,
-                        [msgpack.packb([Headers.RELEASE_KV.value, request_id])],
-                        remove_unreachable=False,
-                    ):
-                        self.handoff_ownership.release(request_id)
-                next_handoff_sweep = now + 1.0
-            # Messages are one or more frames. frames[0] is the metadata frame:
-            # a header plus whatever the coordinator needs to route the message.
-            # Any later frames are opaque payload bodies, forwarded without ever
-            # being decoded here -- that is what keeps this loop's cost
-            # independent of prompt length.
-            try:
-                sender_identity, *frames = self.router_socket.recv_multipart()
-            except zmq.Again:
-                continue
+        # A message is the sender's identity, then one or more frames. frames[0] is
+        # the metadata frame: a header plus whatever the coordinator needs to route
+        # the message. Any later frames are opaque payload bodies, forwarded without
+        # ever being decoded here -- that is what keeps the cost of a message
+        # independent of prompt length.
+        sender_identity, *frames = message
 
-            # An empty payload is a data parallel rank (re-)registering itself.
-            if frames[0] == b"":
-                self._handle_rank_registration(sender_identity)
-                continue
+        # An empty payload is a data parallel rank (re-)registering itself.
+        if frames[0] == b"":
+            self._handle_rank_registration(sender_identity)
+            return False
 
-            metadata = msgpack.unpackb(frames[0], raw=False)
-            header = Headers(metadata[0])
+        metadata = msgpack.unpackb(frames[0], raw=False)
+        header = Headers(metadata[0])
 
-            handler = self._handlers.get(header)
-            if handler is None:
-                raise UnknownHeaderError(header)
-            if handler(self, sender_identity, metadata, frames[1:]):
-                break
+        handler = self._handlers.get(header)
+        if handler is None:
+            raise UnknownHeaderError(header)
+        return handler(self, sender_identity, metadata, frames[1:])
 
     def _handle_rank_registration(self, sender_identity):
         """Register a data parallel rank that connected to a running coordinator."""
@@ -799,8 +790,9 @@ class DataParallelInferenceCoordinator:
         """
         Class method to instantiate and run the coordinator, for use in a separate process.
 
-        This method initializes the coordinator, signals a `ready_event` to indicate
-        that it is fully initialized and listening, and then starts the main event loop.
+        The coordinator lives inside the process's event loop: it is created there,
+        waits for the data parallel ranks, signals a `ready_event` to indicate that it
+        is fully initialized and listening, and serves until a client shuts it down.
 
         Args:
             pipe_connection (Connection): A connecting pipe to the parent process.
@@ -824,32 +816,39 @@ class DataParallelInferenceCoordinator:
             initial_state (CoordinatorState): State the control-signal machine starts in.
                 RUNNING by default; SUSPENDED when the engines are constructed without weights.
         """
-        coordinator = cls(
-            pipe_connection,
-            data_parallel_size,
-            tokenizer,
-            max_requests,
-            inference_coordinator_port,
-            deterministic_mode=deterministic_mode,
-            block_size_tokens=block_size_tokens,
-            enable_prefix_caching=enable_prefix_caching,
-            prefix_caching_coordinator_policy=prefix_caching_coordinator_policy,
-            prefix_caching_routing_alpha=prefix_caching_routing_alpha,
-            prefix_cache_ttl_seconds=prefix_cache_ttl_seconds,
-            media_cache_coordinator_policy=media_cache_coordinator_policy,
-            media_cache_routing_weight=media_cache_routing_weight,
-            vision_embedding_cache_enabled=vision_embedding_cache_enabled,
-            schedule_output_path=schedule_output_path,
-            hostname=hostname,
-            disaggregated=disaggregated,
-            initial_state=initial_state,
-        )
-        ready_event.set()
+
+        async def main():
+            coordinator = cls(
+                pipe_connection,
+                data_parallel_size,
+                tokenizer,
+                max_requests,
+                inference_coordinator_port,
+                deterministic_mode=deterministic_mode,
+                block_size_tokens=block_size_tokens,
+                enable_prefix_caching=enable_prefix_caching,
+                prefix_caching_coordinator_policy=prefix_caching_coordinator_policy,
+                prefix_caching_routing_alpha=prefix_caching_routing_alpha,
+                prefix_cache_ttl_seconds=prefix_cache_ttl_seconds,
+                media_cache_coordinator_policy=media_cache_coordinator_policy,
+                media_cache_routing_weight=media_cache_routing_weight,
+                vision_embedding_cache_enabled=vision_embedding_cache_enabled,
+                schedule_output_path=schedule_output_path,
+                hostname=hostname,
+                disaggregated=disaggregated,
+                initial_state=initial_state,
+            )
+            try:
+                await coordinator.wait_for_data_parallel_ranks()
+                ready_event.set()
+                await coordinator.run()
+            finally:
+                coordinator.stop()
+
         try:
-            coordinator.start()
+            asyncio.run(main())
         except KeyboardInterrupt:
             logging.info("Coordinator process interrupted. Exiting...")
-        coordinator.stop()
         logging.info("Inference Coordinator: shut down successfully.")
 
     def stop(self):
@@ -865,5 +864,6 @@ class DataParallelInferenceCoordinator:
             }
             with open(self.schedule_output_path, "w") as f:
                 json.dump(schedule_data, f, indent=2)
-        self.router_socket.close()
-        self.context.term()
+        # Sends still queued are delivered first: a client may ask for the shutdown
+        # right after a signal that is broadcast to the engines.
+        self.shutdown(linger=None)

@@ -13,7 +13,6 @@ from typing import Dict, List, Optional, Tuple, TypedDict
 import torch
 
 from megatron.core.inference.config import AsyncScheduleMode
-from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import DynamicInferenceRequest, Status
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
@@ -27,13 +26,6 @@ from megatron.core.utils import (
     nvtx_range_push,
     trace_async_exceptions,
 )
-
-try:
-    import msgpack
-
-    HAVE_MSGPACK = True
-except:
-    HAVE_MSGPACK = False
 
 try:
     import wandb  # pylint: disable=unused-import
@@ -663,12 +655,10 @@ class EngineLoopMixin:
                 entry.future.cancel()
 
         # ZMQ cleanup; designed to be idempotent.
-        sock = getattr(self, 'socket_for_receiving_requests', None)
-        if sock is not None and not sock.closed:
-            try:
-                sock.send(msgpack.packb([Headers.DISCONNECT.value], use_bin_type=True))
-            except Exception:
-                pass
+        # The client sends DISCONNECT, closes its sockets and terminates its private context.
+        coordinator_client = getattr(self, "coordinator_client", None)
+        if coordinator_client is not None:
+            coordinator_client.shutdown()
         for socket in getattr(self, 'zmq_sockets', []):
             socket.close(linger=0)
         if hasattr(self, 'zmq_sockets'):
@@ -683,26 +673,24 @@ class EngineLoopMixin:
         # Set the stopped state at the very end.
         self._state_events[EngineState.STOPPED].set()
 
+    # NOTE: This will be eliminated by the intersection of #4341 and #2276.
     @trace_async_exceptions
     async def run_engine(self, *, loop: Optional[asyncio.AbstractEventLoop] = None):
         """Continually steps the engine asynchronously."""
         self._loop = get_asyncio_loop(loop)
         self.use_coordinator = False
+        # Whether the last iteration found nothing to do.
+        idle = False
         try:
             while True:
-                # Wait until there are active requests before proceeding.
-                async with self._cond:
-                    await self._cond.wait_for(
-                        lambda: (
-                            self.state not in (EngineState.SUSPENDED, EngineState.SUSPENDING)
-                            and (
-                                self.context.get_active_request_count() > 0
-                                or self.waiting_request_ids
-                                or self.pending_kv_import_count > 0
-                                or self.pending_kv_push_count > 0
-                            )
-                        )
-                    )
+                if idle:
+                    await self._wait_for_arrival()
+                # An iteration is idle only where it says so below.
+                idle = False
+                if self.state in (EngineState.SUSPENDED, EngineState.SUSPENDING):
+                    # Nothing to run until resume() notifies the condition.
+                    idle = True
+                    continue
                 self._poll_pending_kv_imports()
                 self._poll_pending_kv_pushes()
                 if (
@@ -712,13 +700,34 @@ class EngineLoopMixin:
                 ):
                     await self.async_step()
                 else:
-                    # Reached when there is no model work to step but a handoff transfer is
-                    # still pending. Handles expose polling rather than an async completion
-                    # callback, so yield briefly to avoid busy-spinning while keeping decode
-                    # admission responsive when the transfer completes.
-                    await asyncio.sleep(0.001)
+                    # No model work to step. Handoff uses polling for now.
+                    idle = True
         except asyncio.CancelledError:
             pass
+
+    async def _wait_for_arrival(self) -> None:
+        """Wait on the engine's condition, whether we poll or not."""
+        # NOTE: This will be eliminated by the intersection of #4341 and #2276.
+        polls_ep_consensus = self.use_coordinator and self.tp_ep_world_size > 1
+        polls = polls_ep_consensus or self._polls_handoff_state
+        # With a coordinator, a message that arrives for this rank notifies the condition.
+        arrival = None
+        if self.use_coordinator:
+            arrival = self._loop.create_task(self._notify_of_arrival())
+        try:
+            async with self._cond:
+                await asyncio.wait_for(self._cond.wait(), timeout=0.01 if polls else None)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            if arrival is not None:
+                arrival.cancel()
+
+    async def _notify_of_arrival(self) -> None:
+        """Notify the engine's condition once a message has arrived for this rank."""
+        await self.coordinator_client.readable()
+        async with self._cond:
+            self._cond.notify_all()
 
     @trace_async_exceptions
     async def run_engine_with_coordinator(
@@ -729,26 +738,26 @@ class EngineLoopMixin:
         State-dependent behavior:
         - RUNNING: EP all-reduce to check for work, then step or idle.
         - PAUSING: EP all-reduce to reach consensus, then world barrier.
-        - PAUSED / SUSPENDED: Idle-sleep, wait for signals via schedule_requests().
+        - PAUSED / SUSPENDED: Nothing to run; the loop waits for a signal.
         - UNPAUSING / SUSPENDING / RESUMING / STOPPING: World barrier, then transition.
         - STOPPED: Teardown and exit.
         """
         self._loop = get_asyncio_loop(loop)
         self.use_coordinator = True
 
+        # Whether the last iteration found nothing to do.
+        idle = False
         try:
             while True:
-                self.schedule_requests()
+                if idle:
+                    await self._wait_for_arrival()
+                await self.schedule_requests()
+                # An iteration is idle only where it says so below.
+                idle = False
 
                 if self.state in (EngineState.RUNNING, EngineState.PAUSING):
-                    local_schedulable = (
-                        self.context.get_active_request_count()
-                        + len(self.waiting_request_ids)
-                        + int(self.has_admittable_kv_import)
-                    )
-                    local_pending_transfers = (
-                        self.pending_kv_import_count + self.pending_kv_push_count
-                    )
+                    local_schedulable = self._local_schedulable_count()
+                    # NOTE: This will be simplified by the intersection of #4341 and #2276.
                     global_work_from_last_consensus, _ = self._last_ep_consensus
                     if (
                         self.tp_ep_world_size == 1
@@ -795,10 +804,11 @@ class EngineLoopMixin:
                     else:
                         # No work, but not all pausing means the engine has drained.
                         self._collect_gc_while_idle()
-                        await asyncio.sleep(0.001 if local_pending_transfers > 0 else 0.02)
+                        idle = True
 
-                elif self.state == EngineState.PAUSED:
-                    await asyncio.sleep(0.02)
+                elif self.state in (EngineState.PAUSED, EngineState.SUSPENDED):
+                    # Nothing to run until a signal arrives.
+                    idle = True
 
                 elif self.state == EngineState.UNPAUSING:
                     await self._world_barrier()
@@ -814,9 +824,6 @@ class EngineLoopMixin:
                     await self._world_barrier()
                     self.state = EngineState.SUSPENDED
                     self._state_events[EngineState.SUSPENDED].set()
-
-                elif self.state == EngineState.SUSPENDED:
-                    await asyncio.sleep(0.02)
 
                 elif self.state == EngineState.RESUMING:
                     await self._world_barrier()
