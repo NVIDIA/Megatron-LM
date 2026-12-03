@@ -781,9 +781,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_optimizer_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
             "tests/unit_tests/distributed/mfsdp_v2/test_mcore_muon.py",
+            "tests/unit_tests/distributed/test_mixed_mxfp8_nvfp4_params.py",
         ),
         kind="external-lib",
         notes="multi_tensor l2norm / scale (TE, apex or local fallback) and fused Adam; "
+        "the mixed MXFP8/NVFP4 step (NVFP4 shards quantized before the gather, MXFP8 values staged "
+        "and cast after it) is covered in test_mixed_mxfp8_nvfp4_params.py; "
         "optimizer.py (gradient unscaling) and training/utils/common_utils.py (param / grad norm "
         "logging) launch the same multi_tensor kernels through multi_tensor_applier. The opt-in "
         "per-head split-QKV Muon update (batched Newton-Schulz per head width) is replayed in "
@@ -811,9 +814,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/distributed/test_gradient_scaling.py",
             "tests/unit_tests/rl/test_rl_utils.py",
             "tests/unit_tests/test_layer_wise_optimizer.py",
+            "tests/unit_tests/distributed/test_mixed_mxfp8_nvfp4_params.py",
         ),
         kind="external-lib",
         notes="NCCL reduce-scatter / all-gather; covered by the FSDP/DP cells of the model-level suite. "
+        "With grad-buffer reuse next to NVFP4 params, the post-gather MXFP8 cast of staged values is "
+        "replayed bit-exactly against TE's quantizer into stable storage, and buffers of other "
+        "quantized formats keep high-precision staging. "
         "Relocated parameter storage is checked exactly after all-gather and CUDA graph replay; "
         "the RL test checks exact classic-DDP reduce-scatter after gradient-buffer restoration. "
         "Token scaling is compared exactly with FP32 multiplication in eager and CUDA graph "

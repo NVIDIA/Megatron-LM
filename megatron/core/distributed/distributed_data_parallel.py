@@ -23,6 +23,7 @@ except ImportError:
 from .data_parallel_base import _BaseDataParallel
 from .distributed_data_parallel_config import DistributedDataParallelConfig
 from .param_and_grad_buffer import (
+    _param_uses_mxfp8_storage,
     _param_uses_quantized_storage,
     _ParamAndGradBuffer,
     group_params_for_buffers,
@@ -143,7 +144,7 @@ class DistributedDataParallel(_BaseDataParallel):
 
     @staticmethod
     def _validate_buffer_storage_formats(
-        ddp_config: DistributedDataParallelConfig, buffer_keys
+        ddp_config: DistributedDataParallelConfig, buffer_groups
     ) -> None:
         """Reject MXFP8 params next to NVFP4 params unless the grad buffer is reused.
 
@@ -156,7 +157,11 @@ class DistributedDataParallel(_BaseDataParallel):
             and ddp_config.use_distributed_optimizer
             and not ddp_config.use_megatron_fsdp
             and not ddp_config.reuse_grad_buf_for_mxfp8_param_ag
-            and any(buffer_key.is_mxfp8 for buffer_key in buffer_keys)
+            and any(
+                _param_uses_mxfp8_storage(param)
+                for params, _ in buffer_groups.values()
+                for param in params
+            )
         ):
             raise ValueError(
                 "MXFP8 parameters next to NVFP4 parameters (fp4_param_gather with a per-module "

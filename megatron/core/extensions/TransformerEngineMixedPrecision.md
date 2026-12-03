@@ -42,10 +42,10 @@ does not depend on gradient mode or `model.eval()`.
 
 With the distributed optimizer and `--fp4-param-gather`, a recipe that stores its
 weights as MXFP8 (`fp8_param: true`) also needs `--reuse-grad-buf-for-mxfp8-param-ag`.
-The MXFP8 weights then get a parameter buffer of their own: their data-parallel
-all-gather moves BF16 values through the gradient buffer and each rank quantizes
-them afterwards, as in a pure MXFP8 run, while the NVFP4 weights keep their packed
-parameter buffer and are quantized by the optimizer. Without the flag nothing would
+The NVFP4 weights then get a parameter buffer of their own: they keep their packed
+parameter buffer and are quantized by the optimizer, while the MXFP8 weights'
+data-parallel all-gather moves BF16 values through the gradient buffer and each rank
+quantizes them afterwards, as in a pure MXFP8 run. Without the flag nothing would
 refresh the MXFP8 weights from the optimizer's master weights, so this combination
 is rejected at startup. An optimizer checkpoint written before a recipe changed its
 storage format does not match the new buffer layout.
@@ -106,8 +106,10 @@ for training, add `inherit_model_init_context: true` to the MXFP8 recipe. Otherw
 training keeps BF16 parameter storage while using MXFP8 compute. Use an explicit
 `fp8_param` or `fp4_param` when the recipe should override the enclosing policy.
 
-This recipe stores its weights as MXFP8 in an NVFP4 run, so they are all-gathered
-(and, with GTP, materialized) in MXFP8 instead of BF16; see the limitation above for
+This recipe stores its weights as MXFP8 in an NVFP4 run. Their data-parallel
+synchronization still stages BF16 values through the gradient buffer and quantizes
+them afterwards, as described above, but they are stored in MXFP8 and, with GTP,
+all-gathered and materialized in MXFP8 instead of BF16. See the limitation above for
 the flag it requires.
 ```
 configs:

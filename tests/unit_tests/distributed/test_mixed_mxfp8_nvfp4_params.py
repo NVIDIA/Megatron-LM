@@ -40,39 +40,47 @@ def _is_one_of(params):
 
 
 @contextmanager
-def _storage_formats(mxfp8=(), nvfp4=()):
-    """Make the buffer code see ``mxfp8`` / ``nvfp4`` as params stored in that format."""
+def _storage_formats(mxfp8=(), nvfp4=(), fp8=()):
+    """Make the buffer code see ``mxfp8`` / ``nvfp4`` as params stored in that format.
+
+    ``fp8`` are params stored in another quantized format, such as a per-module tensorwise or
+    blockwise override that sets ``fp8_param``.
+    """
     with ExitStack() as stack:
         for name, params in (
             ('is_mxfp8tensor', mxfp8),
             ('is_nvfp4tensor', nvfp4),
-            # In TE2 this checks QuantizedTensor, so it holds for both formats.
-            ('is_float8tensor', tuple(mxfp8) + tuple(nvfp4)),
+            # In TE2 this checks QuantizedTensor, so it holds for every quantized format.
+            ('is_float8tensor', tuple(mxfp8) + tuple(nvfp4) + tuple(fp8)),
         ):
             stack.enter_context(mock.patch(f'{_PGB}.{name}', side_effect=_is_one_of(params)))
         yield
 
 
-def test_mxfp8_and_nvfp4_params_get_separate_buffers():
-    """Both report uint8 storage, but only MXFP8 shares it with the gradient buffer."""
-    mxfp8, nvfp4, bf16 = _param(), _param(), _param()
+def test_nvfp4_params_get_a_buffer_of_their_own():
+    """All quantized formats report uint8 storage, but only NVFP4 keeps a packed param buffer.
 
-    with _storage_formats(mxfp8=[mxfp8], nvfp4=[nvfp4]):
-        groups = pgb.group_params_for_buffers([mxfp8, nvfp4, bf16], grad_reduce_in_fp32=False)
+    The other quantized formats (MXFP8 and per-module FP8 overrides) stay in one buffer, as
+    without NVFP4 params next to them.
+    """
+    mxfp8, fp8, nvfp4, bf16 = _param(), _param(), _param(), _param()
+
+    with _storage_formats(mxfp8=[mxfp8], nvfp4=[nvfp4], fp8=[fp8]):
+        groups = pgb.group_params_for_buffers([mxfp8, fp8, nvfp4, bf16], grad_reduce_in_fp32=False)
 
     owner = {key: [id(param) for param in params] for key, (params, _) in groups.items()}
     assert owner == {
-        BufferKey(torch.uint8, torch.bfloat16, False, False, is_mxfp8=True): [id(mxfp8)],
-        BufferKey(torch.uint8, torch.bfloat16, False, False, is_mxfp8=False): [id(nvfp4)],
-        BufferKey(torch.bfloat16, torch.bfloat16, False, False, is_mxfp8=False): [id(bf16)],
+        BufferKey(torch.uint8, torch.bfloat16, False, False, is_nvfp4=False): [id(mxfp8), id(fp8)],
+        BufferKey(torch.uint8, torch.bfloat16, False, False, is_nvfp4=True): [id(nvfp4)],
+        BufferKey(torch.bfloat16, torch.bfloat16, False, False, is_nvfp4=False): [id(bf16)],
     }
 
 
-def _make_buffer(param, *, mxfp8, nvfp4):
+def _make_buffer(param, *, mxfp8, nvfp4, fp8=(), fp4_param_gather=True):
     """Build the buffer of one quantized param under reuse_grad_buf_for_mxfp8_param_ag."""
     ddp_config = DistributedDataParallelConfig(
         use_distributed_optimizer=True,
-        fp4_param_gather=True,
+        fp4_param_gather=fp4_param_gather,
         reuse_grad_buf_for_mxfp8_param_ag=True,
         bucket_size=None,
     )
@@ -83,7 +91,7 @@ def _make_buffer(param, *, mxfp8, nvfp4):
     dp_group.size.return_value = 1
     remap = SimpleNamespace()
     with ExitStack() as stack:
-        stack.enter_context(_storage_formats(mxfp8=mxfp8, nvfp4=nvfp4))
+        stack.enter_context(_storage_formats(mxfp8=mxfp8, nvfp4=nvfp4, fp8=fp8))
         stack.enter_context(
             mock.patch(
                 f'{_PGB}.get_nvfp4_rowwise_packed_shape',
@@ -133,6 +141,27 @@ def test_mxfp8_param_shares_the_grad_buffer_and_keeps_its_own_storage():
     remap.nvfp4.assert_not_called()
     assert buffer.param_data.data_ptr() == buffer.grad_data.data_ptr()
     assert not any(bucket.has_nvfp4_params for bucket in buffer.buckets)
+
+
+@pytest.mark.parametrize("fp4_param_gather", [False, True], ids=["mxfp8_run", "nvfp4_run"])
+def test_fp8_override_alone_in_its_buffer_keeps_high_precision_staging(fp4_param_gather):
+    """A per-module tensorwise/blockwise FP8 override that is the only quantized format in its
+    buffer follows the reuse path like MXFP8: the optimizer stages its high-precision master
+    values into the buffer and _post_param_sync quantizes them after the gather. A uint8
+    buffer would truncate them (1.5 -> 1, -2.25 -> 254) before that quantization."""
+    param = _param((8, 8))
+    buffer, remap = _make_buffer(
+        param, mxfp8=[], nvfp4=[], fp8=[param], fp4_param_gather=fp4_param_gather
+    )
+
+    remap.fp8.assert_not_called()
+    assert buffer.param_data.data_ptr() == buffer.grad_data.data_ptr()
+    assert buffer.param_data.is_floating_point()
+    masters = torch.tensor([1.5, -2.25, 0.375, -0.0625], dtype=torch.float32)
+    buffer.param_data[: masters.numel()].copy_(masters)
+    torch.testing.assert_close(
+        buffer.param_data[: masters.numel()].float(), masters, rtol=0, atol=0
+    )
 
 
 def test_post_param_sync_casts_mxfp8_and_leaves_nvfp4_bytes_in_place():
@@ -346,18 +375,63 @@ def test_grad_buffer_reuse_is_accepted_next_to_nvfp4_params():
 
 def test_mxfp8_params_next_to_nvfp4_require_grad_buffer_reuse():
     """Without the reuse nothing would ever refresh the MXFP8 weights from their masters."""
-    keys = [
-        BufferKey(torch.uint8, torch.bfloat16, False, is_mxfp8=True),
-        BufferKey(torch.uint8, torch.bfloat16, False),
-    ]
+    mxfp8, nvfp4 = _param(), _param()
+    groups = {
+        BufferKey(torch.uint8, torch.bfloat16, False): ([mxfp8], [0]),
+        BufferKey(torch.uint8, torch.bfloat16, False, is_nvfp4=True): ([nvfp4], [1]),
+    }
+    nvfp4_only = {key: value for key, value in groups.items() if key.is_nvfp4}
 
-    with pytest.raises(ValueError, match="reuse_grad_buf_for_mxfp8_param_ag"):
+    with _storage_formats(mxfp8=[mxfp8], nvfp4=[nvfp4]):
+        with pytest.raises(ValueError, match="reuse_grad_buf_for_mxfp8_param_ag"):
+            DistributedDataParallel._validate_buffer_storage_formats(
+                _ddp_config(fp4_param_gather=True), groups
+            )
         DistributedDataParallel._validate_buffer_storage_formats(
-            _ddp_config(fp4_param_gather=True), keys
+            _ddp_config(fp4_param_gather=True, reuse_grad_buf_for_mxfp8_param_ag=True), groups
         )
-    DistributedDataParallel._validate_buffer_storage_formats(
-        _ddp_config(fp4_param_gather=True, reuse_grad_buf_for_mxfp8_param_ag=True), keys
-    )
-    DistributedDataParallel._validate_buffer_storage_formats(
-        _ddp_config(fp4_param_gather=True), keys[1:]
-    )
+        DistributedDataParallel._validate_buffer_storage_formats(
+            _ddp_config(fp4_param_gather=True), nvfp4_only
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_post_gather_mxfp8_cast_replays_bit_exactly():
+    """The cast that _post_param_sync runs on staged BF16 values, with real TE MXFP8 storage.
+
+    The same staged values give the same quantized bytes and scales on every replay, into the
+    same storage, and new master values are picked up by the next replay.
+    """
+    te = pytest.importorskip("transformer_engine.pytorch")
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+    from megatron.core.fp8_utils import copy_tensors_to_quantized_params
+
+    available, reason = te.fp8.FP8GlobalStateManager.is_mxfp8_available()
+    if not available:
+        pytest.skip(reason)
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    masters = torch.randn(128, 256, device="cuda", generator=generator)
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
+    param = torch.nn.Parameter(quantizer(torch.zeros_like(masters, dtype=torch.bfloat16)))
+
+    def cast(values):
+        staged = values.to(torch.bfloat16).view(-1)
+        copy_tensors_to_quantized_params([param], [staged])
+        torch.cuda.synchronize()
+        return param._rowwise_data.clone(), param._rowwise_scale_inv.clone()
+
+    data_ptr = param._rowwise_data.data_ptr()
+    first = cast(masters)
+    for _ in range(3):
+        replay = cast(masters)
+        assert all(torch.equal(a, b) for a, b in zip(first, replay))
+    assert param._rowwise_data.data_ptr() == data_ptr
+
+    updated = masters * -1.5 + 0.25
+    changed = cast(updated)
+    assert not torch.equal(changed[0], first[0])
+    expected = quantizer(updated.to(torch.bfloat16))
+    assert torch.equal(changed[0], expected._rowwise_data)
+    assert torch.equal(changed[1], expected._rowwise_scale_inv)

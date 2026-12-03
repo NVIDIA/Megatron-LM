@@ -1601,6 +1601,30 @@ def test_mxfp8_param_gather_optimizer_step_overlap(monkeypatch, param_gather, st
         assert args.reuse_grad_buf_for_mxfp8_param_ag is param_gather
 
 
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_nvfp4_param_gather_honours_the_grad_buffer_reuse_opt_in(monkeypatch, opt_in):
+    """An NVFP4 run whose per-module recipe stores some weights as MXFP8 opts in with the flag.
+
+    Whether a recipe stores MXFP8 weights is not known at argument parsing, so the flag is not
+    derived here as for the MXFP8 recipe: passing it enables the reuse, omitting it does not.
+    """
+    from megatron.core.utils import is_te_min_version
+
+    if not is_te_min_version("2.7.0.dev0"):
+        pytest.skip("--fp4-format requires Transformer Engine >= 2.7.0.dev0")
+    args = _minimal_training_args(monkeypatch)
+    args.optimizer = "adam"
+    args.use_distributed_optimizer = True
+    args.bf16 = True
+    args.fp8 = None
+    args.fp4 = "e2m1"
+    args.fp4_param_gather = True
+    args.reuse_grad_buf_for_mxfp8_param_ag = opt_in
+
+    validate_args(args)
+    assert args.reuse_grad_buf_for_mxfp8_param_ag is opt_in
+
+
 @pytest.mark.parametrize("optimizer", ["adam", "sgd", "muon", "dist_muon"])
 def test_legacy_checkpoint_gloo_requirement_uses_effective_optimizer(monkeypatch, optimizer):
     args = _minimal_training_args(monkeypatch)

@@ -938,9 +938,10 @@ def group_params_for_buffers(
       which requires a separate buffer for the expert data-parallel group. This is true for experts
       when expert-parallelism > 1, expert-tensor-parallelism != tensor-parallelism, or expert-GTP
       != GTP.
-    - is_mxfp8: whether the parameter is stored as MXFP8. MXFP8 parameters share their
-      all-gather storage with the gradient buffer and NVFP4 parameters keep a packed parameter
-      buffer, so a model that stores some weights in each format gets one buffer per format.
+    - is_nvfp4: whether the parameter is stored as NVFP4. NVFP4 parameters keep a packed
+      parameter buffer, while the other quantized formats can share their all-gather storage
+      with the gradient buffer, so a model that stores some weights as NVFP4 and others in
+      another quantized format gets one buffer for each of the two groups.
 
     The param_indices track each parameter's position among same-dtype params (using
     the "fake" high-precision dtype for FP8/NVFP4 params), needed for loading non-native-fp8
@@ -971,14 +972,14 @@ def group_params_for_buffers(
             param, 'is_managed_by_layer_wise_optimizer', False
         )
 
-        is_mxfp8 = _param_uses_mxfp8_storage(param)
+        is_nvfp4 = _param_uses_nvfp4_storage(param)
 
         key = BufferKey(
             param_dtype,
             grad_dtype,
             is_expert_parallel,
             is_managed_by_layer_wise_optimizer,
-            is_mxfp8,
+            is_nvfp4,
         )
         param_list = key_to_params.get(key, [])
         param_list.append(param)
@@ -1198,14 +1199,26 @@ class _ParamAndGradBuffer:
         self.nccl_mem_pool: Optional["torch.cuda.MemPool"] = None
         self.param_nccl_mem_pool: Optional["torch.cuda.MemPool"] = None
         self.nccl_grad_pool_is_separate: bool = self.nccl_ub and self.ddp_config.grad_buffer_offload
+        # MXFP8 params always gather through the gradient buffer. Under the reuse, so do the
+        # other non-NVFP4 quantized params (per-module FP8 overrides): they are not remapped
+        # into param_data below, the optimizer stages their high-precision master values into
+        # it, and _post_param_sync quantizes them after the gather. Their buffer therefore needs
+        # high-precision staging too, not uint8 storage that would truncate those values.
         uses_shared_param_grad_buffer = self.num_optimizer_shards is not None and any(
-            _param_uses_mxfp8_storage(p) for p in self.params
+            _param_uses_mxfp8_storage(p)
+            or (
+                self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+                and _param_uses_quantized_storage(p)
+                and not _param_uses_nvfp4_storage(p)
+            )
+            for p in self.params
         )
-        # group_params_for_buffers gives each format its own buffer. A buffer holding both
-        # would need the shared MXFP8 storage and the packed NVFP4 layout at the same time.
+        # group_params_for_buffers gives NVFP4 params a buffer of their own. A buffer holding
+        # them and grad-shared params would need the shared storage and the packed NVFP4 layout
+        # at the same time.
         assert not (
             uses_shared_param_grad_buffer and self.has_nvfp4_params
-        ), "MXFP8 and NVFP4 parameters cannot share a parameter buffer."
+        ), "NVFP4 parameters cannot share a parameter buffer with grad-shared quantized ones."
         if self.ddp_config.grad_buffer_offload and uses_shared_param_grad_buffer:
             raise ValueError(
                 "Gradient-buffer offload is incompatible with MXFP8 parameters because "
