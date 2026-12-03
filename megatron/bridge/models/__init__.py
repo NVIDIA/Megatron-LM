@@ -34,6 +34,7 @@ from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import Qwen35VLBridge, Qwen
 from packaging.version import Version as _Version
 from transformers import __version__ as _transformers_version
 
-# Inkling 2's configuration classes ship with Transformers 5.23.
+# Inkling 2's configuration classes ship with Transformers 5.23, and the looped Inkling 2 Mini's
+# with 5.24; its bridge registers with Inkling 2's.
 if _Version(_transformers_version) >= _Version("5.23"):
-    from megatron.bridge.models.inkling.inkling2_bridge import Inkling2Bridge
+    from megatron.bridge.models.inkling.inkling2_bridge import Inkling2Bridge, Inkling2LoopBridge
