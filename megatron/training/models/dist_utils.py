@@ -14,11 +14,7 @@ from megatron.core.distributed import (
 )
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV2
 from megatron.core.full_cuda_graph import get_shared_capture_stream
-from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-from megatron.core.optimizer.layer_wise_optimizer import (
-    LayerWiseDistributedOptimizer,
-    tag_params_for_buffer_routing,
-)
+from megatron.core.optimizer.layer_wise_optimizer import configure_ddp_for_layer_wise_optimizer
 
 try:
     from megatron.core.distributed import TorchFullyShardedDataParallel
@@ -61,7 +57,8 @@ def unimodal_build_distributed_models(
     pre_wrap_hook: Callable[[list[MegatronModule]], list[MegatronModule]] | None = None,
     model_type: ModelType = ModelType.encoder_or_decoder,
     use_layer_wise_distributed_optimizer: bool = False,
-    use_layer_wise_param_layout: bool = True,
+    layer_wise_param_layout: str = "padded",
+    device: torch.device | str | None = None,
 ) -> list[MegatronModule]:
     """Build model stages and wrap for distributed training.
 
@@ -86,13 +83,14 @@ def unimodal_build_distributed_models(
         use_torch_fsdp2: Whether to use Torch FSDP 2.0.
         wrap_with_ddp: Set to False to skip the DDP/FSDP wrapper.
         data_parallel_random_init: Whether to broadcast parameters from data-parallel rank 0.
+        device: Explicit final device. None preserves the default placement policy.
         mixed_precision_wrapper: Mixed precision wrapper applied per model stage, e.g. ``Float16Module``.
             Pass ``None`` to skip.
         pre_wrap_hook: Hook applied to the model stage list before any wrapping.
         model_type: Deprecated flag, only used for backwards compatibility.
         use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
-        use_layer_wise_param_layout: When ``use_layer_wise_distributed_optimizer=True``,
-            controls whether to compute and supply a shard-aligned param layout to DDP.
+        layer_wise_param_layout: See
+            ``OptimizerConfig.layer_wise_param_layout``.
 
     Returns:
         List of model stages, wrapped and ready for distributed training.
@@ -130,7 +128,8 @@ def unimodal_build_distributed_models(
         data_parallel_random_init=data_parallel_random_init,
         mixed_precision_wrapper=mixed_precision_wrapper,
         use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
-        use_layer_wise_param_layout=use_layer_wise_param_layout,
+        layer_wise_param_layout=layer_wise_param_layout,
+        device=device,
     )
 
 
@@ -146,7 +145,8 @@ def prepare_existing_model_chunks_for_distributed_training(
     data_parallel_random_init: bool = False,
     mixed_precision_wrapper: Callable[[Any, MegatronModule], MegatronModule] | None = Float16Module,
     use_layer_wise_distributed_optimizer: bool = False,
-    use_layer_wise_param_layout: bool = True,
+    layer_wise_param_layout: str = "padded",
+    device: torch.device | str | None = None,
 ) -> list[MegatronModule]:
     """Apply the shared post-build distributed lifecycle to already-built model chunks.
 
@@ -163,11 +163,12 @@ def prepare_existing_model_chunks_for_distributed_training(
         use_torch_fsdp2: Whether to use Torch FSDP 2.0.
         wrap_with_ddp: Set to False to skip the DDP/FSDP wrapper.
         data_parallel_random_init: Whether to broadcast parameters from data-parallel rank 0.
+        device: Explicit final device. None preserves the default placement policy.
         mixed_precision_wrapper: Mixed precision wrapper applied per model stage, e.g. ``Float16Module``.
             Pass ``None`` to skip.
         use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
-        use_layer_wise_param_layout: When ``use_layer_wise_distributed_optimizer=True``,
-            controls whether to compute and supply a shard-aligned param layout to DDP.
+        layer_wise_param_layout: See
+            ``OptimizerConfig.layer_wise_param_layout``.
 
     Returns:
         List of model chunks, wrapped and ready for distributed training.
@@ -191,16 +192,23 @@ def prepare_existing_model_chunks_for_distributed_training(
     # For FSDP2, we don't allocate GPU memory here. We allocate GPU memory
     # in the fully_shard function of FSDP2 instead.
     use_cpu_initialization = transformer_config.use_cpu_initialization
-    if not use_torch_fsdp2 and not use_cpu_initialization and not init_model_with_meta_device:
-        for model_module in model_list:
-            model_module.cuda(torch.cuda.current_device())
+    if device is not None and (use_torch_fsdp2 or use_megatron_fsdp):
+        raise ValueError("Explicit device placement is not supported with FSDP-managed placement.")
+    target_device = torch.device(device) if device is not None else torch.device("cuda")
+    if not use_torch_fsdp2 and not init_model_with_meta_device:
+        if device is not None or not use_cpu_initialization:
+            for model_module in model_list:
+                if device is None:
+                    model_module.cuda(torch.cuda.current_device())
+                else:
+                    model_module.to(target_device)
 
     model_list = _wrap_with_mp_wrapper(model_list, transformer_config, mixed_precision_wrapper)
 
     # Materialize tensors on meta device (GPU allocation) if not using FSDP2 and not using Megatron FSDP.
     if init_model_with_meta_device and not use_torch_fsdp2 and not use_megatron_fsdp:
         model_list = [
-            to_empty_if_meta_device(model_module, device=torch.device("cuda"))
+            to_empty_if_meta_device(model_module, device=target_device)
             for model_module in model_list
         ]
 
@@ -217,7 +225,7 @@ def prepare_existing_model_chunks_for_distributed_training(
             use_torch_fsdp2=use_torch_fsdp2,
             pg_collection=pg_collection,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
-            use_layer_wise_param_layout=use_layer_wise_param_layout,
+            layer_wise_param_layout=layer_wise_param_layout,
         )
 
     return model_list
@@ -281,7 +289,7 @@ def _ddp_wrap(
     *,
     pg_collection: ProcessGroupCollection,
     use_layer_wise_distributed_optimizer: bool = False,
-    use_layer_wise_param_layout: bool = True,
+    layer_wise_param_layout: str = "padded",
 ) -> list[MegatronModule]:
     """Wrap model with Distributed Data Parallel (DDP) or Fully Sharded Data Parallel (FSDP).
 
@@ -295,9 +303,8 @@ def _ddp_wrap(
         use_torch_fsdp2: Whether to use PyTorch FSDP v2 instead of DDP
         pg_collection: Model communication process groups.
         use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
-        use_layer_wise_param_layout: When ``use_layer_wise_distributed_optimizer=True``,
-            controls whether to compute and supply a shard-aligned param layout to DDP.
-            ``False`` keeps LayerWise on its legacy ``allgather_params`` sync path.
+        layer_wise_param_layout: See
+            ``OptimizerConfig.layer_wise_param_layout``.
 
     Returns:
         list[MegatronModule]: List of DDP/FSDP wrapped model modules
@@ -314,46 +321,26 @@ def _ddp_wrap(
 
 
     if not use_torch_fsdp2:
-        if ddp_config.num_buckets is not None:
-            num_parameters = sum(
-                [sum([p.nelement() for p in model_module.parameters()]) for model_module in model]
-            )
-            ddp_config.bucket_size = num_parameters // ddp_config.num_buckets
+        num_parameters = sum(p.nelement() for chunk in model for p in chunk.parameters())
+        ddp_config.resolve_bucket_size(
+            num_parameters=num_parameters, data_parallel_size=pg_collection.dp_cp.size()
+        )
 
-        # In the Megatron FSDP and DDP use path, we need to initialize the bucket size.
-        # If bucket_size is not provided as an input, use sane default.
-        # If using very large dp_sizes, make buckets larger to ensure that chunks used in NCCL
-        # ring-reduce implementations are large enough to remain bandwidth-bound rather than
-        # latency-bound.
-        if ddp_config.bucket_size is None:
-            ddp_config.bucket_size = max(40000000, 1000000 * pg_collection.dp_cp.size())
-        # Set bucket_size to infinity if overlap_grad_reduce is False.
-        if not ddp_config.overlap_grad_reduce:
-            ddp_config.bucket_size = None
-
-    # Argument validation converts --use-distributed-optimizer into
-    # use_layer_wise_distributed_optimizer and clears the original, so re-enable it here:
-    # the layerwise optimizer needs the reduce-scatter and the shard-aligned param layout
-    # that the distributed-optimizer path provides. Mirrors wrap_model_chunks_with_ddp() in
-    # megatron/training/training.py, which handles the non-ModelBuilder path.
-    compute_full_param_layout = DistributedOptimizer.compute_full_param_layout
-    if (
-        DP is DistributedDataParallel
-        and use_layer_wise_distributed_optimizer
-        and use_layer_wise_param_layout
-    ):
-        ddp_config.use_distributed_optimizer = True
-        compute_full_param_layout = LayerWiseDistributedOptimizer.compute_full_param_layout
-        # Tag params so DDP buffer grouping routes LayerWise-managed matrices
-        # (Muon's Newton-Schulz domain) to a shard-aligned buffer and routes
-        # everything else (embeddings, biases, layernorm) to a separate
-        # DistOpt-style buffer.
-        tag_params_for_buffer_routing(model)
+    compute_full_param_layout = None
+    if DP is DistributedDataParallel:
+        # Same layout decision as wrap_model_chunks_with_ddp() in megatron/training/training.py,
+        # which handles the non-ModelBuilder path.
+        compute_full_param_layout = configure_ddp_for_layer_wise_optimizer(
+            model,
+            ddp_config,
+            use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
+            layer_wise_param_layout=layer_wise_param_layout,
+        )
 
     cuda_graph_impl = get_model_config(model[0]).cuda_graph_impl
     current_stream = torch.cuda.current_stream()
-    if cuda_graph_impl == "full_iteration":
-        # DDP initialization must use the full-iteration capture stream so its retained
+    if cuda_graph_impl in ("full_iteration", "local"):
+        # DDP initialization must use the CUDA graph capture stream so its retained
         # AccumulateGrad nodes do not reference a different, non-capturing stream.
         ddp_stream = get_shared_capture_stream()
     elif cuda_graph_impl == "none":
@@ -392,7 +379,6 @@ def _ddp_wrap(
                 FsdpContext(
                     runtime_policy=RuntimePolicy(
                         use_symmetric_memory=ddp_config.nccl_ub,
-                        caller_managed_grad_sync=True,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
                     )
                 )
@@ -411,7 +397,7 @@ def _ddp_wrap(
 
                 # Pre-compute parameter layouts for the distributed optimizer.
                 # Only pass to DDP; FSDP variants don't accept full_param_layout.
-                if ddp_config.use_distributed_optimizer and DP is DistributedDataParallel:
+                if compute_full_param_layout is not None:
                     all_params = [
                         p for p in model_chunk.parameters() if p.requires_grad
                     ]

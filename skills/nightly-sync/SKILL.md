@@ -356,15 +356,12 @@ Recent regressions the dev-feature audit would have flagged (all
 - `datasets/readme.md` lost the dev-only "Packing Scheduler" section
 - PR #4882 / PR #4318 dropped the `TEFusedDenseMLP` implementation and
   `gpt_layer_specs.py` selection while leaving the config flag and unit test
-- `data_samplers.py` / `utils.py` / `training.py` kept main's
-  `args.hybrid_context_parallel` instead of dev's
-  `args.dynamic_context_parallel` (counts as a MERGE ACCIDENT — dev's
-  reference is present, main's is the deprecated alias that's False
-  when callers pass `--dynamic-context-parallel`). These files are on
-  the override list so the audit treats them as "advisory", but you
-  should still rename `args.hybrid_context_parallel` →
-  `args.dynamic_context_parallel` on every reference after taking
-  main's version of these files.
+- `data_samplers.py` / `utils.py` / `training.py` must consistently use
+  `args.dynamic_context_parallel` so callers passing
+  `--dynamic-context-parallel` activate the scheduler and data-loading paths.
+  These files are on the override list so the audit treats them as
+  "advisory"; still verify every reference after taking main's version of
+  these files.
 
 ### Commit and Push
 
@@ -420,7 +417,7 @@ Phase 3 step 4 and the two-commit policy in Rules).
 - Save the PR number for later phases
 - **Add the `Run functional tests` and `Run MBridge tests` labels** to the
   PR immediately after creation. The `Run functional tests` label ensures
-  `/ok to test` triggers the full CI suite (unit tests + functional/
+  `/ci` triggers the full CI suite (unit tests + functional/
   integration tests with 100-step training and golden value comparison).
   The `Run MBridge tests` label triggers the MBridge test suite. Without
   these labels, only a lightweight subset runs.
@@ -462,7 +459,7 @@ tool call that blocks inline until the wait is resolved.
 Two nested loops. Do NOT conflate them:
 
 - The **outer loop** is YOUR sequence of tool calls (each iteration: one
-  `/ok to test`, one blocking poll, maybe one fix-and-push). It is NOT a
+  `/ci`, one blocking poll, maybe one fix-and-push). It is NOT a
   Bash loop. It advances because you make new tool calls.
 - The **inner loop** is a single blocking Bash tool call using
   `while true; do ... sleep 120; done`. It runs during one iteration of
@@ -479,8 +476,8 @@ does NOT show.
 **Outer-loop iteration (each iteration is a few tool calls):**
 
 1. `latest_sha=$(git rev-parse HEAD)` (one Bash call).
-2. Post `/ok to test $latest_sha` on the PR:
-   `gh pr comment <PR_NUMBER> --repo $REPO --body "/ok to test $latest_sha"`
+2. Post `/ci $latest_sha` on the PR:
+   `gh pr comment <PR_NUMBER> --repo $REPO --body "/ci $latest_sha"`
 3. ONE blocking Bash tool call. This is the inner loop. Copy this
    template verbatim, only changing `REPO` and `PR`:
 
@@ -511,7 +508,7 @@ does NOT show.
        ] | @tsv')
 
      # Sentinel: do NOT declare green until the CI aggregate gate has
-     # reached a terminal state. Before /ok to test triggers the run,
+     # reached a terminal state. Before /ci triggers the run,
      # the sentinel is absent; while CI is running, it's IN_PROGRESS.
      sentinel_line=$(printf '%s\n' "$rollup" | awk -F'\t' -v s="$SENTINEL" '$1 == s')
      sentinel_status=$(printf '%s\n' "$sentinel_line" | awk -F'\t' 'NR==1 {print $2}')
@@ -578,9 +575,9 @@ does NOT show.
      Start a new outer-loop iteration at step 1 with the new HEAD SHA.
    - If `RESULT=GREEN`: outer loop is done. Proceed to Phase 4.
 
-**Why not wait-for-run-to-register first?** `gh pr comment` with
-`/ok to test <sha>` is handled by `copy-pr-bot`, which takes a few
-seconds to trigger the CI run. The `statusCheckRollup` poll in step 3
+**Why not wait-for-run-to-register first?** `/ci <sha>` copies the head
+to `pull-request/<PR_NUMBER>` when needed, which takes a few seconds to
+trigger the CI run, and then releases that run's `public-ci` gate. The `statusCheckRollup` poll in step 3
 will initially show checks in `PENDING` / `QUEUED`; that's fine — the
 inner loop treats those as "keep waiting" and will see them advance as
 CI progresses. No separate registration poll needed.
@@ -604,8 +601,8 @@ CI progresses. No separate registration poll needed.
   step owns your shell; when the step ends, every background process
   is killed and cannot resume.
 - **Do NOT push directly to `pull-request/<PR_NUMBER>` branches.**
-  The community bot manages those branches when it processes
-  `/ok to test`. Pushing to them directly breaks the CI trigger
+  `copy-pr-bot` manages those branches when `/ci` copies the head.
+  Never post `/ok to test` yourself. Pushing to them directly breaks the CI trigger
   mechanism. Always push to your own sync branch (e.g.
   `main2dev/<DATE>`) instead.
 - **Do NOT forget the `Run functional tests` and `Run MBridge tests`
@@ -725,7 +722,7 @@ comment should include:
   subsequent failure (`git commit --amend --no-edit` +
   `git push --force-with-lease`). Never modify the Phase 1 commit
   after pushing it; never let the fix-commit count exceed one.
-- CI triggers via comment: `/ok to test <sha>`
+- CI triggers via comment: `/ci <sha>`
 - CI runs appear on branch `pull-request/<PR_NUMBER>`
 - Git committer identity: `svcnvidia-nemo-ci`
 - After editing imports, run `isort` on those files

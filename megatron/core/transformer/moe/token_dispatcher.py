@@ -14,6 +14,7 @@ from megatron.core.fusions.fused_indices_converter import fused_indices_to_multi
 from megatron.core.fusions.fused_pad_routing_map import fused_pad_routing_map
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.tensor_parallel import (
     all_to_all,
     gather_from_sequence_parallel_region,
@@ -40,6 +41,7 @@ from megatron.core.transformer.moe.fused_a2a import (
     set_deepep_num_sms,
 )
 from megatron.core.transformer.moe.moe_utils import (
+    COMPACT_ROUTE_PROBS_FLEX_BACKENDS,
     ProcessGroupCollection,
     get_align_size_for_quantization,
     get_capacity,
@@ -101,7 +103,6 @@ class MoETokenDispatcher:
         # Attributes that need to be captured in cudagraph. These attributes are returned
         # as cudagraph outputs when the cuda_graph_modules contains moe_preprocess.
         self.cudagraph_attrs = []
-        self.valid_cudagraph_attrs = None
 
     @abstractmethod
     def dispatch_preprocess(
@@ -912,6 +913,7 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             fused=self.config.moe_permute_fusion,
             drop_and_pad=self.drop_and_pad,
             batch_invariant_inverse_map=self.batch_invariant_inverse_permutation_mapping,
+            ep_invariant_combine=self.config.moe_ep_invariant_combine,
         )
 
         # Reshape the output tensor
@@ -977,6 +979,24 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
                 self.d2h_event.synchronize()
 
         return tokens_per_expert
+
+
+def _compact_route_metadata(routing_map: torch.Tensor, probs: torch.Tensor):
+    """Dense top-k indices and the compact per-route probs paired with them, for the 'deepep' /
+    'ncclep' managers.
+
+    With dense indices the router hands these backends [num_tokens, topk] probs in the order of
+    the indices (COMPACT_ROUTE_PROBS_FLEX_BACKENDS). Routes marked -1 must already carry zero
+    weight. Returns int64 indices and the probs.
+    """
+    assert probs.shape == routing_map.shape, (
+        "dense top-k indices need compact [num_tokens, topk] route probs, got probs "
+        f"{tuple(probs.shape)} and indices {tuple(routing_map.shape)}"
+    )
+    token_indices = routing_map.contiguous()
+    if token_indices.dtype != torch.int64:
+        token_indices = token_indices.to(torch.int64)
+    return token_indices, probs
 
 
 class _DispatchManager(ABC):
@@ -1324,6 +1344,10 @@ class _HybridEPManager(_DispatchManager):
         # For drop_and_pad mode, we don't need to reset the num_permuted_tokens and
         # num_dispatched_tokens, because their values never change.
         self.handle = None
+        self.routing_map = None
+        self.topk_idx = None
+        self.token_probs = None
+        self.dispatched_probs = None
         if not self.drop_and_pad:
             self.num_permuted_tokens = None
         self._original_num_tokens = None
@@ -1507,21 +1531,13 @@ class _DeepepManager(_DispatchManager):
     ):
         num_tokens = routing_map.shape[0]
 
-        probs = probs.reshape(num_tokens, -1)
         if routing_map.dtype == torch.bool:
+            probs = probs.reshape(num_tokens, -1)
             routing_map = routing_map.reshape(num_tokens, self.num_experts)
             # Convert the format of routing map from multihot to indices.
             self.token_probs, self.token_indices = torch.topk(probs, self.router_topk, dim=-1)
         else:
-            # Dense top-k indices (TE's fused router output) paired with the full-width
-            # [num_tokens, num_experts] probs; select the weights at those indices here.
-            self.token_indices = routing_map.reshape(num_tokens, -1).contiguous()
-            if self.token_indices.dtype != torch.int64:
-                self.token_indices = self.token_indices.to(torch.int64)
-            # -1 marks an invalid route (padding rows, dropped tokens); give it zero weight.
-            invalid_routes = self.token_indices < 0
-            self.token_probs = probs.gather(1, self.token_indices.masked_fill(invalid_routes, 0))
-            self.token_probs = self.token_probs.masked_fill(invalid_routes, 0)
+            self.token_indices, self.token_probs = _compact_route_metadata(routing_map, probs)
         # Mask the indices of dropped tokens with -1
         if self.capacity_factor is not None:
             mask = self.token_probs == 0
@@ -1943,7 +1959,6 @@ class _NCCLEPManager(_DispatchManager):
         packed_seq_params: Optional[PackedSeqParams] = None,
     ):
         num_tokens = routing_map.shape[0]
-        probs = probs.reshape(num_tokens, -1)
         padding_rows = None
         if padding_mask is not None:
             # The mask is batch-first [b, s] while tokens are flattened from sequence-first
@@ -1954,24 +1969,15 @@ class _NCCLEPManager(_DispatchManager):
             ), f"padding_mask has {padding_rows.shape[0]} tokens, routing_map has {num_tokens}"
         if routing_map.dtype == torch.bool:
             # Convert the multihot routing map to (topk weights, topk indices).
+            probs = probs.reshape(num_tokens, -1)
             self.token_probs, self.token_indices = torch.topk(probs, self.router_topk, dim=-1)
-            if padding_rows is not None:
-                # topk still returns valid ids for a padded row; -1 makes NCCL EP skip the route
-                # and combine writes zeros back for the row.
-                self.token_indices = self.token_indices.masked_fill(padding_rows, -1)
-                self.token_probs = self.token_probs.masked_fill(padding_rows, 0)
         else:
-            # Dense top-k indices (TE's fused router output) paired with the full-width
-            # [num_tokens, num_experts] probs; select the weights at those indices here.
-            self.token_indices = routing_map.reshape(num_tokens, -1).contiguous()
-            if self.token_indices.dtype != torch.int64:
-                self.token_indices = self.token_indices.to(torch.int64)
-            if padding_rows is not None:
-                self.token_indices = self.token_indices.masked_fill(padding_rows, -1)
-            # -1 marks an invalid route (padding rows, dropped tokens); give it zero weight.
-            invalid_routes = self.token_indices < 0
-            self.token_probs = probs.gather(1, self.token_indices.masked_fill(invalid_routes, 0))
-            self.token_probs = self.token_probs.masked_fill(invalid_routes, 0)
+            self.token_indices, self.token_probs = _compact_route_metadata(routing_map, probs)
+        if padding_rows is not None:
+            # topk still returns valid ids for a padded row; -1 makes NCCL EP skip the route
+            # and combine writes zeros back for the row.
+            self.token_indices = self.token_indices.masked_fill(padding_rows, -1)
+            self.token_probs = self.token_probs.masked_fill(padding_rows, 0)
         self.num_local_tokens = num_tokens
         # tokens_per_sample marks fixed-length samples (inter-document masking), whose per-rank
         # count is fixed like BSHD; only variable-length packing needs the config bound.
@@ -2209,6 +2215,13 @@ class _NCCLEPManager(_DispatchManager):
         return hidden_states
 
 
+def _release_nccl_ep_symm_buffers() -> None:
+    """Drop the shared zero-copy symm buffers, which NCCL EP allocated on its communicator."""
+    _NCCLEPManager._zc_fwd_token_buf = None
+    _NCCLEPManager._zc_bwd_token_buf = None
+    _NCCLEPManager._zc_recv_topk_weights_buf = None
+
+
 def nccl_ep_release_context() -> None:
     """Release the process-wide NCCL EP context and the shared zero-copy symm buffers.
 
@@ -2216,10 +2229,13 @@ def nccl_ep_release_context() -> None:
     ``_ensure_bootstrap`` rebuilds both lazily, so the symm-buffer rendezvous lands outside
     CUDA-graph capture.
     """
-    _NCCLEPManager._zc_fwd_token_buf = None
-    _NCCLEPManager._zc_bwd_token_buf = None
-    _NCCLEPManager._zc_recv_topk_weights_buf = None
+    _release_nccl_ep_symm_buffers()
     nccl_ep_finalize()
+
+
+# This module imports fused_a2a, which registered nccl_ep_finalize first, so teardown
+# drops the symm buffers before NCCL EP finalizes, as nccl_ep_release_context() does.
+register_model_parallel_teardown(TeardownStage.RELEASE_COMMUNICATION, _release_nccl_ep_symm_buffers)
 
 
 class MoEFlexTokenDispatcher(MoETokenDispatcher):
@@ -2342,10 +2358,16 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
 
         Bool routing maps are expanded from [num_local_tokens, num_experts] to
         [num_local_tokens, world_size, num_local_experts]. Dense top-k indices are expanded
-        from [num_local_tokens, topk] to [num_local_tokens, topk * expert_tp_size]. probs are
-        always the router's full [num_local_tokens, num_experts] weights and are expanded like a
-        bool map; the backend managers select the per-route weights from them.
+        from [num_local_tokens, topk] to [num_local_tokens, topk * expert_tp_size]. With dense
+        indices the 'deepep' / 'ncclep' backends get compact [num_local_tokens, topk] probs
+        aligned with them (COMPACT_ROUTE_PROBS_FLEX_BACKENDS), which are expanded like the
+        indices; all other probs are the router's full [num_local_tokens, num_experts] weights
+        and are expanded like a bool map.
         """
+        compact_probs = (
+            routing_map.dtype != torch.bool
+            and self.config.moe_flex_dispatcher_backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS
+        )
         num_local_tokens = routing_map.shape[0]
         world_size = self.tp_size * self.ep_size
         if routing_map.dtype == torch.bool:
@@ -2369,6 +2391,12 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
             routing_map = (
                 expanded_indices.reshape(num_local_tokens, -1).to(routing_map.dtype).contiguous()
             )
+        if compact_probs:
+            if self.tp_size > 1:
+                probs = (
+                    probs.unsqueeze(-1).expand(-1, -1, self.tp_size).reshape(num_local_tokens, -1)
+                )
+            return routing_map, probs
         probs = (
             probs.reshape(num_local_tokens, self.ep_size, 1, self.num_local_experts)
             .expand(-1, -1, self.tp_size, -1)

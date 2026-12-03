@@ -463,7 +463,8 @@ def test_dynamic_inference_request_record_checkpoint_and_merge():
     snapshot = LiveRequestSnapshot.from_record(rec)
     assert (snapshot.uid, snapshot.request_id, snapshot.record) == (a.uid, 3, finished)
     payload = snapshot.payload
-    assert (payload.prompt_token_ids, payload.generated_token_ids) == ([1, 2, 3], [10, 11, 12])
+    assert payload.prompt_tokens.tolist() == [1, 2, 3]
+    assert payload.generated_token_ids == [10, 11, 12]
     assert (payload.generated_log_probs, payload.prompt_log_probs) == ([-0.5], [-1.0, -1.1])
     assert payload.routing_indices.tolist() == [[[1, 1]]] * 4 + [[[2, 2]]]
 
@@ -772,7 +773,7 @@ def test_weight_scoped_salt_partitions_the_hash_space():
     Under PERSIST the prefix cache survives a refit, so without this a request
     admitted after new weights land can match KV the old weights computed.
     """
-    from megatron.core.inference.engines.dynamic_engine import _weight_scoped_salt
+    from megatron.core.inference.engines.dynamic.requests import _weight_scoped_salt
 
     tokens = torch.arange(8, dtype=torch.int64)
     gen1 = compute_block_hashes_batched(
@@ -791,7 +792,7 @@ def test_weight_scoped_salt_partitions_the_hash_space():
 
 def test_weight_scoped_salt_is_inert_before_the_first_resume():
     """Epoch 0 hashes exactly as an unsalted engine did, media key and all."""
-    from megatron.core.inference.engines.dynamic_engine import _weight_scoped_salt
+    from megatron.core.inference.engines.dynamic.requests import _weight_scoped_salt
 
     assert _weight_scoped_salt(0, None) is None
     assert _weight_scoped_salt(0, "img-1") == "img-1"
@@ -804,7 +805,7 @@ def test_weight_scoped_salt_is_inert_before_the_first_resume():
 
 def test_weight_scoped_salt_keeps_media_identity_distinct():
     """Within one generation, different media must still not share KV."""
-    from megatron.core.inference.engines.dynamic_engine import _weight_scoped_salt
+    from megatron.core.inference.engines.dynamic.requests import _weight_scoped_salt
 
     tokens = torch.arange(8, dtype=torch.int64)
     a = compute_block_hashes_batched(
@@ -827,7 +828,7 @@ def test_text_request_hashes_are_scoped_to_the_weight_generation():
     common case; testing the helper alone would pass with the engine never
     applying it.
     """
-    from megatron.core.inference.engines.dynamic_engine import _weight_scoped_salt
+    from megatron.core.inference.engines.dynamic.requests import _weight_scoped_salt
 
     tokens = list(range(8))
 
@@ -908,9 +909,9 @@ def test_payload_staging_metadata_survives_checkpoint_and_stays_off_reply():
 
 
 def test_offloaded_request_payload_and_serialize():
-    """The payload copies a finished request's per-token data as plain host-side lists;
-    serialize(payload_offloaded=True) drops that data from the wire, marks the reply, and
-    restores local state; defaults are unchanged."""
+    """The payload copies a finished request's per-token data as plain host-side lists and
+    shares its prompt tensor; serialize(payload_offloaded=True) drops that data from the wire,
+    marks the reply, and restores local state; defaults are unchanged."""
     routing = np.array([[1], [2], [3], [4]])  # total_tokens - 1 rows
     imgs = torch.arange(12, dtype=torch.float32).reshape(1, 3, 4)
 
@@ -932,7 +933,8 @@ def test_offloaded_request_payload_and_serialize():
 
     req = make_request()
     payload = OffloadedRequestPayload.from_request(req)
-    assert payload.prompt_token_ids == [1, 2, 3]
+    assert payload.prompt_tokens is req.prompt_tokens  # the request's host tensor, not a copy
+    assert payload.prompt_tokens.tolist() == [1, 2, 3]
     assert payload.generated_token_ids == [10, 11]
     assert payload.generated_log_probs == [-0.5, -0.25]
     assert payload.prompt_log_probs == [-1.0, -2.0]  # coerced from tensor
@@ -1104,6 +1106,7 @@ def test_served_resume_reproduces_its_snapshot():
     assert FinishedRequestRecord.from_request(served) == snapshot.record
     payload, expected = vars(OffloadedRequestPayload.from_request(served)), vars(snapshot.payload)
     assert payload.pop("routing_indices").tolist() == expected.pop("routing_indices").tolist()
+    assert torch.equal(payload.pop("prompt_tokens"), expected.pop("prompt_tokens"))
     assert payload == expected
 
 
@@ -1199,9 +1202,9 @@ def test_resumed_record_merge(new_epoch):
     payload, telemetry = finish(record, recomputed)
 
     def plain(payload):
-        """The payload's fields with the routing as a list, which equality can compare."""
+        """The payload's fields with its arrays as lists, which equality can compare."""
         fields = dict(vars(payload))
-        return fields.pop("routing_indices").tolist(), fields
+        return [fields.pop(name).tolist() for name in ("routing_indices", "prompt_tokens")], fields
 
     assert plain(payload) == plain(expected_payload) and payload.prompt_log_probs == scores
     assert payload.routing_indices.tolist() == rows.tolist()

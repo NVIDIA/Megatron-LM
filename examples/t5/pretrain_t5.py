@@ -24,15 +24,13 @@ from megatron.core.models.T5.t5_spec import (
     get_t5_encoder_with_local_block_spec,
     get_t5_encoder_with_transformer_engine_block_spec,
 )
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.training import get_args, get_timers, pretrain, print_rank_0
-from megatron.training.arguments import core_transformer_config_from_args, parse_and_validate_args
 from megatron.training.argument_utils import pretrain_cfg_container_from_args
-from megatron.training.global_vars import (
-    get_run_config,
-    get_tokenizer,
-    set_run_config,
-)
-from pretrain_gpt import loss_func
+from megatron.training.arguments import parse_and_validate_args
+from megatron.training.global_vars import get_run_config, get_tokenizer, set_run_config
+from megatron.training.losses import build_loss_func, language_model_loss
+from megatron.training.vocab_utils import model_vocab_size
 
 """
 Pipeline parallelism for T5
@@ -89,17 +87,18 @@ def model_provider(
     Returns:
         T5Model: The returned T5 model
     """
+    if pg_collection is None:
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
-    args = get_args()
     cfg = get_run_config()
-    
+
     if config is None:
-        config = core_transformer_config_from_args(args)
+        config = cfg.model.transformer
 
     encoder_config = deepcopy(config)
-    encoder_config.num_layers = args.encoder_num_layers
+    encoder_config.num_layers = cfg.model.encoder_num_layers
 
-    if args.pipeline_model_parallel_size > 1:
+    if config.pipeline_model_parallel_size > 1:
         raise ValueError("Pipeline parallelism is not supported for T5.")
 
     encoder_layers_per_pipeline = (
@@ -107,10 +106,10 @@ def model_provider(
     )
     decoder_layers_per_pipeline = config.num_layers // config.pipeline_model_parallel_size
 
-    if args.transformer_impl == "local":
+    if config.transformer_impl == "local":
         en_block_spec = get_t5_encoder_with_local_block_spec(encoder_layers_per_pipeline)
         de_block_spec = get_t5_decoder_with_local_block_spec(decoder_layers_per_pipeline)
-    elif args.transformer_impl == "transformer_engine":
+    elif config.transformer_impl == "transformer_engine":
         en_block_spec = get_t5_encoder_with_transformer_engine_block_spec(
             encoder_layers_per_pipeline
         )
@@ -124,19 +123,26 @@ def model_provider(
         encoder_config=encoder_config,
         transformer_encoder_layer_spec=en_block_spec,
         transformer_decoder_layer_spec=de_block_spec,
-        vocab_size=cfg.tokenizer.padded_vocab_size,
-        max_sequence_length=args.max_position_embeddings,
+        vocab_size=model_vocab_size(
+            cfg.model.vocab_size,
+            should_pad_vocab=cfg.model.should_pad_vocab,
+            make_vocab_size_divisible_by=cfg.model.make_vocab_size_divisible_by,
+            tensor_model_parallel_size=cfg.model.transformer.tensor_model_parallel_size,
+        ),
+        max_sequence_length=cfg.model.seq_length,
         pre_process=pre_process,
         post_process=post_process,
-        fp16_lm_cross_entropy=args.fp16_lm_cross_entropy,
+        fp16_lm_cross_entropy=cfg.model.fp16_lm_cross_entropy,
         parallel_output=True,
-        share_embeddings_and_output_weights=not args.untie_embeddings_and_output_weights,
-        position_embedding_type=args.position_embedding_type,
-        rotary_percent=args.rotary_percent,
-        relative_attention_num_buckets=args.relative_attention_num_buckets,
-        relative_attention_max_distance=args.relative_attention_max_distance,
+        share_embeddings_and_output_weights=cfg.model.share_embeddings_and_output_weights,
+        position_embedding_type=cfg.model.position_embedding_type,
+        rotary_percent=cfg.model.rotary_percent,
+        seq_len_interpolation_factor=cfg.model.seq_len_interpolation_factor,
+        relative_attention_num_buckets=cfg.model.relative_attention_num_buckets,
+        relative_attention_max_distance=cfg.model.relative_attention_max_distance,
         add_encoder=add_encoder,
         add_decoder=add_decoder,
+        pg_collection=pg_collection,
     )
 
     return model
@@ -172,7 +178,7 @@ def get_batch(data_iterator, use_local):
     return tokens_enc, tokens_dec, loss_mask, labels, enc_mask, dec_mask, enc_dec_mask
 
 
-def forward_step(data_iterator, model: T5Model):
+def forward_step(data_iterator, model: T5Model, *, loss_func=language_model_loss):
     """Forward training step.
 
     Args:
@@ -196,7 +202,7 @@ def forward_step(data_iterator, model: T5Model):
         tokens_enc, tokens_dec, enc_mask, dec_mask, enc_dec_mask, lm_labels=lm_labels
     )
 
-    return output_tensor, partial(loss_func, loss_mask)
+    return output_tensor, partial(loss_func, loss_mask, model=model)
 
 
 def train_valid_test_datasets_provider(train_val_test_num_samples: int):
@@ -212,8 +218,8 @@ def train_valid_test_datasets_provider(train_val_test_num_samples: int):
 
     config = T5MaskedWordPieceDatasetConfig(
         random_seed=cfg.rng.seed,
-        sequence_length=args.encoder_seq_length,
-        sequence_length_decoder=args.decoder_seq_length,
+        sequence_length=cfg.model.encoder_seq_length,
+        sequence_length_decoder=cfg.model.decoder_seq_length,
         blend=get_blend_from_list(args.data_path),
         blend_per_split=[
             get_blend_from_list(args.train_data_path),
@@ -276,13 +282,17 @@ if __name__ == "__main__":
     train_valid_test_datasets_provider.is_distributed = True
 
     args = parse_and_validate_args(args_defaults={'tokenizer_type': 'BertWordPieceLowerCase'})
-    full_config = pretrain_cfg_container_from_args(args)
+    from megatron.training.argument_utils import model_config_from_args
+    from megatron.training.models import T5ModelConfig
+
+    model_cfg = model_config_from_args(args, model_config_cls=T5ModelConfig)
+    full_config = pretrain_cfg_container_from_args(args, model_cfg)
     set_run_config(full_config)
     pretrain(
         full_config,
         train_valid_test_datasets_provider,
         ModelType.encoder_or_decoder,
-        forward_step,
+        partial(forward_step, loss_func=build_loss_func(full_config)),
         model_provider,
         get_embedding_ranks=t5_embedding_ranks,
         get_position_embedding_ranks=t5_position_embedding_ranks,

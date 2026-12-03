@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from functools import partial
 from unittest import mock
@@ -20,7 +20,7 @@ from tests.unit_tests.dist_checkpointing.test_layer_wise_optimizer import (
     initialize_real_model,
     load_checkpoint_no_arg_checks,
 )
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, sync_checkpoint_config
 
 
 class TestLayerWiseOptimizerCommonStateDict:
@@ -62,6 +62,9 @@ class TestLayerWiseOptimizerCommonStateDict:
         with TempNamedDir(tmp_path_dist_ckpt / 'test_dp_sharding', sync=True) as ckpt_dir:
             mock_args = parse_args(ignore_unknown_args=True)
             mock_args.use_distributed_optimizer = False
+            # dist_muon chains a DistributedOptimizer next to LayerWise; the checkpoint metadata
+            # must name its sharding type.
+            mock_args.use_layer_wise_distributed_optimizer = optimizer_type == 'dist_muon'
             mock_args.save_tokenizer_assets = False
             with mock.patch('megatron.training.checkpointing.get_args', new=lambda: mock_args):
                 # Initialize model and optimizer A
@@ -89,6 +92,7 @@ class TestLayerWiseOptimizerCommonStateDict:
                 init_checkpointing_mock_args(mock_args, ckpt_dir, fully_parallel=fully_parallel)
                 from megatron.training.training import preprocess_common_state_dict
 
+                sync_checkpoint_config(mock_args)
                 save_checkpoint(
                     10,
                     model,
@@ -123,6 +127,7 @@ class TestLayerWiseOptimizerCommonStateDict:
                     )
 
                 # Load optimizer B from checkpoint
+                sync_checkpoint_config(mock_args)
                 load_checkpoint_no_arg_checks(model, optimizer_B, None)
 
                 # Get optimizer B param state
@@ -133,7 +138,8 @@ class TestLayerWiseOptimizerCommonStateDict:
 
     @pytest.mark.parametrize('tp', [1, 2])
     @pytest.mark.parametrize('pp', [1, 2])
-    def test_optimizer_common_state_dict_hybrid(self, tmp_path_dist_ckpt, tp, pp):
+    @pytest.mark.parametrize('param_layout', ['padded', 'compact'])
+    def test_optimizer_common_state_dict_hybrid(self, tmp_path_dist_ckpt, tp, pp, param_layout):
         """End-to-end ``save_checkpoint``/``load_checkpoint`` roundtrip on the
         hybrid LayerWise + DistributedOptimizer path.
 
@@ -145,7 +151,8 @@ class TestLayerWiseOptimizerCommonStateDict:
         ``use_distributed_optimizer`` off in Muon mode -- the DistOpt
         sub-optimizer then defaulted to the deprecated
         ``fully_sharded_model_space`` save path which is incompatible with
-        the post-5ab481cb45 ShardedTensor validation.
+        the post-5ab481cb45 ShardedTensor validation. Runs with the padded and the compact
+        LayerWise layout.
         """
         if tp * pp > 8:
             pytest.skip("TP*PP > 8 is larger than world size")
@@ -170,12 +177,13 @@ class TestLayerWiseOptimizerCommonStateDict:
                     initialize_fn=initialize_gpt_model,
                     dist_opt=True,
                     optimizer='dist_muon',
-                    use_param_layout=True,
+                    param_layout=param_layout,
                 )
 
                 init_checkpointing_mock_args(mock_args, ckpt_dir, fully_parallel=True)
                 from megatron.training.training import preprocess_common_state_dict
 
+                sync_checkpoint_config(mock_args)
                 save_checkpoint(
                     10,
                     model,
@@ -194,9 +202,10 @@ class TestLayerWiseOptimizerCommonStateDict:
                     initialize_fn=initialize_gpt_model,
                     dist_opt=True,
                     optimizer='dist_muon',
-                    use_param_layout=True,
+                    param_layout=param_layout,
                 )
 
+                sync_checkpoint_config(mock_args)
                 load_checkpoint_no_arg_checks(model, optimizer_B, None)
 
                 optim_param_state_B = optimizer_B.state_dict()

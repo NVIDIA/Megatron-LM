@@ -5,12 +5,17 @@ gated-delta-net code paths.
 
 The Mamba training mixer is covered by ``correctness/test_ssm_conv1d.py``; this module drives
 the kernels Megatron ships itself: the Mamba2 varlen chunked scan (``ssd_*`` kernels behind
-``mamba_chunk_scan_combined_varlen``), the decode-time ``selective_state_update`` and
-``causal_conv1d_update``, the varlen causal conv, the Gated Delta Product varlen chunk scan
+``mamba_chunk_scan_combined_varlen``), the cuDNN Mamba-2 training op behind
+``mamba_kernel_backend='cudnn'``, the decode-time ``selective_state_update`` and
+``causal_conv1d_update``, the ReplaySSM speculative-decode kernels, the varlen causal conv,
+the Gated Delta Product varlen chunk scan
 (``gdp/*`` kernels) and its decode kernels -- single-token and speculative, where a step
 carries several draft tokens and the kernels snapshot the conv and recurrent state after
 each of them -- and the torch gated-delta-rule path that ``--deterministic-mode`` selects
 instead of FLA.
+
+The cuDNN GDP training dispatch is replayed with forward/backward for CP=1 and packed
+CP=4, including the CP adapter's summary preparation and saved-context reuse.
 
 Autotuning is the mechanism that can break replay here: ``megatron.core.tuning`` pins a
 single config, while ``ops/common/determinism.py`` selects a zero-initialised, ordered-sum
@@ -18,11 +23,17 @@ workspace when the explicit deterministic policy (or ``torch.use_deterministic_a
 Each kernel is replayed in that mode, including with Triton's autotune cache enabled.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from megatron.core.ssm import mamba_mixer as mamba_mixer_module
 from megatron.core.ssm.ops.common import determinism as ssm_determinism
+from megatron.core.ssm.ops.mamba2.cudnn_ssd import (
+    cudnn_mamba2_unsupported_reason,
+    cudnn_mamba_split_conv1d_scan_combined,
+)
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.tuning import autotune_configs, choice_log
 from megatron.core.tuning import policy as tuning_policy
@@ -124,6 +135,39 @@ def test_mixer_rmsnorm_gamma_replays(mixer_type):
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("clamp_value", [None, 2.0])
+def test_gdp_gating_replays(clamp_value):
+    """GDP's beta and log-decay gating, with and without the optional decay clamp."""
+    from tests.unit_tests.ssm.test_gated_delta_product import HAVE_GDP_DEPS
+    from tests.unit_tests.ssm.test_gated_delta_product import _build_mixer as build_gdp
+    from tests.unit_tests.ssm.test_gated_delta_product import _make_config
+
+    if not HAVE_GDP_DEPS:
+        pytest.skip("needs GDP dependencies")
+
+    seeded()
+    try:
+        Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
+        model_parallel_cuda_manual_seed(123)
+        config = _make_config([])
+        config.gdp_g_clamp_value = clamp_value
+        mixer = build_gdp(config)
+        runtime_cp = mixer._resolve_runtime_cp(None)
+        width = runtime_cp.nheads * (mixer.num_householder + 1)
+        # Wide logits so some decays fall below the clamp and its gradient mask is exercised.
+        ba = (8 * torch.randn(2, 4096, width, device="cuda")).to(torch.bfloat16)
+        ba.requires_grad_(True)
+        assert_replays_bit_exact(
+            lambda ba: mixer._compute_gating(ba, runtime_cp=runtime_cp),
+            (ba,),
+            replays=3,
+            contention=True,
+            what=f"GDP gating (clamp {clamp_value})",
+        )
+    finally:
+        Utils.destroy_model_parallel()
+
+
 def test_mamba_chunk_scan_combined_varlen_replays():
     from megatron.core.ssm.ops.mamba2.ssd_combined import mamba_chunk_scan_combined_varlen
 
@@ -171,6 +215,69 @@ def test_mamba_chunk_scan_combined_varlen_replays():
         replays=4,
         backward=False,
         what="mamba_chunk_scan_combined_varlen",
+    )
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "batch-invariant"])
+@pytest.mark.parametrize("packed", [False, True], ids=["batched", "packed"])
+def test_cudnn_mamba_split_conv1d_scan_combined_replays(monkeypatch, packed, batch_invariant):
+    """The ``mamba_kernel_backend='cudnn'`` training op: conv, cuDNN scan and their backward.
+
+    The dt_bias, A and D gradients reduce over every token, and the conv weight and bias
+    gradients over ``batch * ceil(seqlen / 128)`` blocks, so the shapes put many blocks on each.
+    """
+    reason = cudnn_mamba2_unsupported_reason(64, 128)
+    if reason is not None:
+        pytest.skip(reason)
+    monkeypatch.setenv("CAUSAL_CONV1D_DETERMINISTIC", "1")
+    seeded()
+    batch, seqlen = (1, 8192) if packed else (2, 4096)
+    nheads, headdim, ngroups, dstate, d_conv = 32, 64, 4, 128, 4
+    d_inner = nheads * headdim
+    conv_dim = d_inner + 2 * ngroups * dstate
+    zxBCdt = torch.randn(
+        batch, seqlen, d_inner + conv_dim + nheads, device="cuda", dtype=torch.bfloat16
+    )
+    conv1d_weight = (0.5 * torch.randn(conv_dim, d_conv, device="cuda")).to(torch.bfloat16)
+    conv1d_bias = (0.1 * torch.randn(conv_dim, device="cuda")).to(torch.bfloat16)
+    dt_bias = torch.rand(nheads, device="cuda") - 4.0
+    A = -torch.rand(nheads, device="cuda") - 1.0
+    D = torch.randn(nheads, device="cuda").to(torch.bfloat16)
+    for t in (zxBCdt, conv1d_weight, conv1d_bias, dt_bias, A, D):
+        t.requires_grad_(True)
+    if packed:
+        cu_seqlens = torch.tensor([0, 1000, 3000, 6500, seqlen], dtype=torch.int32, device="cuda")
+        seq_idx = torch.repeat_interleave(
+            torch.arange(4, dtype=torch.int32, device="cuda"), cu_seqlens.diff()
+        ).unsqueeze(0)
+    else:
+        cu_seqlens = torch.arange(0, (batch + 1) * seqlen, seqlen, dtype=torch.int32, device="cuda")
+        seq_idx = None
+    dy = torch.randn(batch, seqlen, d_inner, device="cuda", dtype=torch.bfloat16)
+
+    def fn(zxBCdt, conv1d_weight, conv1d_bias, dt_bias, A, D):
+        return cudnn_mamba_split_conv1d_scan_combined(
+            zxBCdt,
+            conv1d_weight,
+            conv1d_bias,
+            dt_bias,
+            A,
+            D,
+            cu_seqlens,
+            headdim,
+            ngroups,
+            seq_idx=seq_idx,
+            batch_invariant=batch_invariant,
+        )
+
+    assert_replays_bit_exact(
+        fn,
+        (zxBCdt, conv1d_weight, conv1d_bias, dt_bias, A, D),
+        replays=4,
+        grad_outputs={"out": dy},
+        contention=True,
+        what=f"cudnn_mamba_split_conv1d_scan_combined ({'packed' if packed else 'batched'})",
     )
 
 
@@ -229,39 +336,195 @@ def test_batch_invariant_decode_step_replays():
     )
 
 
-def test_selective_state_update_replays():
+@pytest.mark.parametrize(
+    "seq_len,state_dtype", [(1, torch.float32), (4, torch.bfloat16)], ids=["fp32-step", "bf16-spec"]
+)
+def test_selective_state_update_replays(seq_len, state_dtype):
     from megatron.core.ssm.ops.mamba2.mamba_ssm import selective_state_update
 
     seeded()
     batch, nheads, headdim, dstate, ngroups = 256, 32, 64, 128, 1
-    state = torch.randn(batch, nheads, headdim, dstate, device="cuda")
-    x = torch.randn(batch, nheads, headdim, device="cuda", dtype=torch.bfloat16)
-    dt = torch.rand(batch, nheads, device="cuda").unsqueeze(-1).expand(batch, nheads, headdim)
+    state = torch.randn(batch, nheads, headdim, dstate, device="cuda", dtype=state_dtype)
+    step_shape = (batch,) if seq_len == 1 else (batch, seq_len)
+    snapshots = (
+        torch.zeros(batch, seq_len, nheads, headdim, dstate, device="cuda", dtype=state_dtype)
+        if seq_len > 1
+        else None
+    )
+    x = torch.randn(*step_shape, nheads, headdim, device="cuda", dtype=torch.bfloat16)
+    dt = (
+        torch.rand(*step_shape, nheads, device="cuda")
+        .unsqueeze(-1)
+        .expand(*step_shape, nheads, headdim)
+    )
     A = (
         (-torch.rand(nheads, device="cuda") - 1.0)
         .view(nheads, 1, 1)
         .expand(nheads, headdim, dstate)
     )
-    Bm = torch.randn(batch, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
-    Cm = torch.randn(batch, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
+    Bm = torch.randn(*step_shape, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
+    Cm = torch.randn(*step_shape, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
     D = torch.randn(nheads, device="cuda").unsqueeze(-1).expand(nheads, headdim)
     dt_bias = (torch.rand(nheads, device="cuda") - 4.0).unsqueeze(-1).expand(nheads, headdim)
 
-    def fn(state, x, dt, A, Bm, Cm, D, dt_bias):
+    def fn(state, x, dt, A, Bm, Cm, D, dt_bias, snapshots):
         # The kernel picks its TIE_HDIM specialisation from these stride-0 broadcasts, the
         # layout the Mamba mixer dispatches; the harness must hand them over unchanged.
         assert dt.stride(-1) == 0 and A.stride(-1) == 0 and dt_bias.stride(-1) == 0
         out = selective_state_update(
-            state, x, dt, A, Bm, Cm, D=D, dt_bias=dt_bias, dt_softplus=True
+            state,
+            x,
+            dt,
+            A,
+            Bm,
+            Cm,
+            D=D,
+            dt_bias=dt_bias,
+            dt_softplus=True,
+            intermediate_ssm_states=snapshots,
         )
-        return out, state
+        return (out, state, snapshots) if snapshots is not None else (out, state)
 
     assert_replays_bit_exact(
         fn,
-        (state, x, dt, A, Bm, Cm, D, dt_bias),
+        (state, x, dt, A, Bm, Cm, D, dt_bias, snapshots),
         replays=4,
         backward=False,
         what="selective_state_update",
+    )
+
+
+@pytest.mark.parametrize("act_dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
+def test_replayssm_spec_step_replays(act_dtype):
+    """One ReplaySSM speculative step: the fused scatter + B.C precompute, the verify and flush
+    launches, and the cursor commit, with verify, flush, and padding rows in one batch."""
+    from megatron.core.ssm.ops.mamba2.mamba_ssm_replay import (
+        commit_replayssm_spec,
+        selective_state_update_replayssm_spec,
+    )
+
+    seeded()
+    nheads, headdim, dstate, ngroups = 32, 64, 128, 4
+    window, buffer_len = 3, 16  # W, B
+    max_cache_len = buffer_len + window  # L
+    buf = 1 << (max_cache_len - 1).bit_length()
+    batch, num_slots = 64, 96
+    d_inner = nheads * headdim
+
+    # Sparse slots with padding rows, and half the live rows flushing. Fill levels follow the
+    # early-flush invariant: verify rows hold wp + W <= B, flush rows wp + 2W > L.
+    slots = torch.randperm(num_slots, device="cuda")[:batch].to(torch.int32)
+    slots[::8] = -1
+    is_flush = torch.zeros(num_slots, dtype=torch.int8, device="cuda")
+    is_flush[slots[slots >= 0].long()[::2]] = 1
+    verify_wp = torch.randint(0, buffer_len - window + 1, (num_slots,), device="cuda")
+    flush_wp = torch.randint(buffer_len - window + 1, buffer_len + 1, (num_slots,), device="cuda")
+    write_pos = torch.where(is_flush.bool(), flush_wp, verify_wp).to(torch.int32)
+    origin = torch.randint(0, buf, (num_slots,), dtype=torch.int32, device="cuda")
+
+    state = torch.randn(num_slots, nheads, headdim, dstate, device="cuda") * 0.1
+    post_conv_cache = torch.randn(
+        num_slots, buf, d_inner + ngroups * dstate, device="cuda", dtype=act_dtype
+    )
+    dt_cache = torch.randn(num_slots, nheads, buf, device="cuda") * 0.5
+    bc_pre = torch.zeros(batch, ngroups, buf, 1 << (window - 1).bit_length(), device="cuda")
+    conv_out = torch.randn(
+        batch * window, d_inner + 2 * ngroups * dstate, device="cuda", dtype=act_dtype
+    )
+    dt_spec = torch.randn(batch * window, nheads, device="cuda", dtype=act_dtype)
+    A = (
+        (-torch.rand(nheads, device="cuda") - 1.0)
+        .view(nheads, 1, 1)
+        .expand(nheads, headdim, dstate)
+    )
+    D = torch.randn(nheads, device="cuda").unsqueeze(-1).expand(nheads, headdim)
+    dt_bias = torch.rand(nheads, device="cuda") - 4.0
+    qsl = torch.arange(0, (batch + 1) * window, window, dtype=torch.int32, device="cuda")
+    accepted = torch.randint(0, window, (batch,), device="cuda")
+    prefill = torch.zeros(batch, dtype=torch.int32, device="cuda")
+
+    def fn(
+        state,
+        post_conv_cache,
+        dt_cache,
+        bc_pre,
+        write_pos,
+        origin,
+        is_flush,
+        conv_out,
+        dt_spec,
+        A,
+        D,
+        dt_bias,
+        qsl,
+        slots,
+        accepted,
+        prefill,
+    ):
+        # The per-head scalar A (TIE_HDIM) and the broadcast D are the layouts the Mamba mixer
+        # dispatches; the harness must hand them over unchanged.
+        assert A.stride(-1) == 0 and A.stride(-2) == 0 and D.stride(-1) == 0
+        out = selective_state_update_replayssm_spec(
+            state,
+            post_conv_cache,
+            dt_cache,
+            conv_out,
+            dt_spec,
+            A,
+            write_pos=write_pos,
+            post_conv_state_pos=origin,
+            is_flush=is_flush,
+            query_start_loc=qsl,
+            state_batch_indices=slots,
+            max_cache_len=max_cache_len,
+            max_spec_len=window,
+            d_inner=d_inner,
+            ngroups=ngroups,
+            dstate=dstate,
+            D=D,
+            dt_bias=dt_bias,
+            dt_softplus=True,
+            bc_pre=bc_pre,
+        )
+        commit_replayssm_spec(
+            write_pos=write_pos,
+            post_conv_state_pos=origin,
+            is_flush=is_flush,
+            accepted_draft_counts=accepted,
+            prefill_status=prefill,
+            state_batch_indices=slots,
+            max_cache_len=max_cache_len,
+            max_spec_len=window,
+            cache_buf_len=buf,
+        )
+        # Everything the step updates in place: the flushed checkpoint, the ring caches, the
+        # B.C scratch, and the committed cursors.
+        return out, state, post_conv_cache, dt_cache, bc_pre, write_pos, origin, is_flush
+
+    assert_replays_bit_exact(
+        fn,
+        (
+            state,
+            post_conv_cache,
+            dt_cache,
+            bc_pre,
+            write_pos,
+            origin,
+            is_flush,
+            conv_out,
+            dt_spec,
+            A,
+            D,
+            dt_bias,
+            qsl,
+            slots,
+            accepted,
+            prefill,
+        ),
+        replays=4,
+        backward=False,
+        contention=True,
+        what="replayssm_spec_step",
     )
 
 
@@ -430,6 +693,94 @@ def test_causal_conv1d_varlen_replays(monkeypatch, cache_autotuning):
 # --- Gated Delta Product ----------------------------------------------------------------------
 
 
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("cp_size", [1, 4], ids=["non-cp", "packed-cp4"])
+def test_cudnn_gdp_forward_backward_replays(cp_size):
+    """Replay the real cuDNN dispatch with strided Q/K/V and all five input gradients."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("cuDNN GDP requires an SM100-class GPU")
+    if Utils.world_size < cp_size or Utils.world_size % cp_size:
+        pytest.skip(f"CP={cp_size} requires a world size divisible by {cp_size}")
+    pytest.importorskip("cudnn", minversion="1.33.0")
+
+    from megatron.core import parallel_state
+    from megatron.core.ssm import gated_delta_product as gdp
+    from megatron.core.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
+
+    if not gdp.HAVE_CUDNN_GDP or not gdp.HAVE_CUDNN_GDP_CP:
+        pytest.skip("cuDNN Frontend GDP training APIs are unavailable")
+
+    try:
+        Utils.initialize_model_parallel(context_parallel_size=cp_size)
+        cp_group = parallel_state.get_context_parallel_group()
+        seeded(1234 + cp_group.rank())
+        T, H, K, V, R = 4096 // cp_size, 8, 128, 64, 3
+
+        # At CP=4 the middle sequence spans ranks 0-2; rank 3 starts a new sequence.
+        seq_lens = torch.tensor([512, 2560, 1024], dtype=torch.int32, device="cuda")
+        seq_idx = torch.repeat_interleave(
+            torch.arange(3, dtype=torch.int32, device="cuda"), seq_lens
+        ).unsqueeze(0)
+        metadata = build_packed_sequence_cp_metadata(seq_idx, cp_group.rank(), cp_size)
+
+        # Match the noncontiguous views into the mixer's fused V/K/Q convolution output.
+        widths = [R * H * V, R * H * K, H * K]
+        vkq = torch.randn(1, T, sum(widths), device="cuda", dtype=torch.bfloat16)
+        v, k, q = vkq[0].split(widths, dim=-1)
+        inputs = {
+            "q": q.view(T, H, K).requires_grad_(),
+            "k": k.view(T, R, H, K).requires_grad_(),
+            "v": v.view(T, R, H, V).requires_grad_(),
+            "g": (-0.01 * torch.rand(T, H, device="cuda", dtype=torch.float32)).requires_grad_(),
+            "beta": torch.rand(T, R, H, device="cuda", dtype=torch.bfloat16).requires_grad_(),
+        }
+        mixer = gdp.GatedDeltaProductMixer.__new__(gdp.GatedDeltaProductMixer)
+        torch.nn.Module.__init__(mixer)
+        mixer.config = SimpleNamespace(gdp_checkpoint_every_n_tokens=192)
+        mixer.gdp_backend = "cudnn"
+        mixer.d_state, mixer.num_householder = K, R
+        mixer.chunkwise_cp_backend = (
+            gdp.CuDNNGatedDeltaProductCPBackend(
+                checkpoint_every_n_tokens=mixer.config.gdp_checkpoint_every_n_tokens
+            )
+            if cp_size > 1
+            else None
+        )
+        runtime_cp = gdp._GDPRuntimeCP(
+            group=cp_group, helper=None, chunkwise=cp_size > 1, d_inner=H * V, nheads=H, ngroups=H
+        )
+
+        def forward(q, k, v, g, beta):
+            output, _ = mixer._run_gdp_kernel(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                vkq,
+                output_final_state=False,
+                cu_seqlens=metadata.local_cu_seqlens,
+                preceding_rank_start=metadata.preceding_rank_start,
+                following_rank_stop=metadata.following_rank_stop,
+                runtime_cp=runtime_cp,
+            )
+            return output
+
+        output_grad = torch.randn(1, T, H, V, device="cuda", dtype=torch.bfloat16)
+        _, grads = assert_replays_bit_exact(
+            forward,
+            inputs,
+            replays=3,
+            backward=True,
+            grad_outputs={"out": output_grad},
+            contention=True,
+            what=f"cuDNN GDP CP={cp_size}",
+        )
+        assert set(grads) == {"in.q", "in.k", "in.v", "in.g", "in.beta"}
+    finally:
+        Utils.destroy_model_parallel()
+
+
 def _gdp_case(M=2):
     from megatron.core.ssm.ops.gdp.chunk import chunk_gated_delta_product_varlen
 
@@ -537,9 +888,12 @@ def test_fused_recurrent_gated_delta_rule_update_replays(gate_in_kernel):
     )
 
 
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("M", [2, 3])
 @pytest.mark.parametrize("compact_output", [False, True])
-def test_fused_recurrent_gated_delta_rule_update_spec_decode_replays(M, compact_output):
+def test_fused_recurrent_gated_delta_rule_update_spec_decode_replays(
+    M, compact_output, state_dtype
+):
     """Speculative decode: ``S`` draft tokens of ``M`` Householder steps each.
 
     Exercises the slot-indexed state cache and ``intermediate_states``, which the
@@ -558,8 +912,8 @@ def test_fused_recurrent_gated_delta_rule_update_spec_decode_replays(M, compact_
     v = torch.randn(B, T, H, V, device="cuda", dtype=torch.bfloat16)
     g = -torch.rand(B, T, H, device="cuda") * 0.1
     beta = torch.rand(B, T, H, device="cuda", dtype=torch.bfloat16)
-    state = torch.randn(slots, H, K, V, device="cuda")
-    intermediate = torch.zeros(slots, S, H, K, V, device="cuda")
+    state = torch.randn(slots, H, K, V, device="cuda", dtype=state_dtype)
+    intermediate = torch.zeros(slots, S, H, K, V, device="cuda", dtype=state_dtype)
     # Dynamic batching hands out shuffled slots; -1 marks a padding request, whose
     # output is zeroed and whose state and snapshots are left untouched.
     state_indices = torch.randperm(slots, device="cuda")[:B].to(torch.int32)
