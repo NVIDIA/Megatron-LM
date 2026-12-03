@@ -246,6 +246,7 @@ deprecated `export_mcore_gpt_to_hf` instead, which needs `TP=1`:
 - KV-cache quantization (`--export-kv-cache-quant`), and other quantizers or
   weight formats Megatron-Bridge can't pack.
 - Architectures `megatron/bridge` has no bridge for, e.g. Qwen3 and Llama 4.
+- ModelOpt older than 0.49, e.g. the one in `nvcr.io/nvidia/nemo:26.10`.
 - `MLM_EXTRA_ARGS=--modelopt-megatron-exporter`, which selects it explicitly.
 
 To export for the vLLM fake-quant example in

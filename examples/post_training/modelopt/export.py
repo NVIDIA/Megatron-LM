@@ -5,10 +5,11 @@
 Megatron-Bridge (``megatron.bridge``) writes the export at any TP / EP / PP. ModelOpt's
 deprecated ``export_mcore_gpt_to_hf`` writes it, at TP=1, only for what Megatron-Bridge can't
 export yet: EAGLE draft modules, GGML / IQ formats (also PP=1), KV-cache quantizers and other
-quantizers or weight formats it can't pack, architectures it has no bridge for, and
-``--modelopt-megatron-exporter``.
+quantizers or weight formats it can't pack, architectures it has no bridge for, ModelOpt older
+than 0.49, and ``--modelopt-megatron-exporter``.
 """
 
+import inspect
 import json
 import os
 import re
@@ -21,11 +22,18 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.
 import modelopt.torch.export as mtex
 import modelopt.torch.quantization as mtq
 import torch
-from modelopt.torch.export.plugins.vllm_fakequant_megatron import (
-    check_mcore_vllm_fakequant_quantizers,
-)
-from modelopt.torch.export.quant_utils import uses_iq_quantization
-from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
+
+try:
+    from modelopt.torch.export.plugins.vllm_fakequant_megatron import (
+        check_mcore_vllm_fakequant_quantizers,
+    )
+    from modelopt.torch.export.quant_utils import uses_iq_quantization
+    from modelopt.torch.export.quantized_weight_export import get_quantized_weight_export_spec
+
+    # Megatron-Bridge's quantized export needs ModelOpt 0.49+.
+    MODELOPT_SUPPORTS_BRIDGE_EXPORT = True
+except ImportError:
+    MODELOPT_SUPPORTS_BRIDGE_EXPORT = False
 
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.conversion.modelopt_utils import check_exportable_quantizers
@@ -112,8 +120,9 @@ def modelopt_exporter_reason(
     flags = torch.tensor(
         [
             any(hasattr(unwrap_model(chunk), "eagle_module") for chunk in model),
-            any(uses_iq_quantization(unwrap_model(chunk)) for chunk in model),
-            (weight := unpackable_weight(model)) is not None,
+            MODELOPT_SUPPORTS_BRIDGE_EXPORT
+            and any(uses_iq_quantization(unwrap_model(chunk)) for chunk in model),
+            MODELOPT_SUPPORTS_BRIDGE_EXPORT and (weight := unpackable_weight(model)) is not None,
         ],
         dtype=torch.int,
         device=torch.cuda.current_device(),
@@ -128,6 +137,8 @@ def modelopt_exporter_reason(
         return "--export-extra-modules", ggml, eagle
     if ggml:
         return "the checkpoint has GGML / IQ formats", ggml, eagle
+    if not MODELOPT_SUPPORTS_BRIDGE_EXPORT:
+        return "Megatron-Bridge's quantized export needs ModelOpt 0.49 or newer", ggml, eagle
     if not AutoBridge.can_handle(args.pretrained_model_name, trust_remote_code=trust_remote_code):
         reason = f"Megatron-Bridge doesn't support {args.pretrained_model_name}'s architecture"
         return reason, ggml, eagle
@@ -143,7 +154,8 @@ def modelopt_exporter_reason(
 def export_vllm_fq(bridge, model: list, export_dir: str) -> None:
     """Fold the weight quantizers into BF16 weights and save them with Megatron-Bridge."""
     for chunk in model:
-        check_mcore_vllm_fakequant_quantizers(unwrap_model(chunk))
+        if MODELOPT_SUPPORTS_BRIDGE_EXPORT:
+            check_mcore_vllm_fakequant_quantizers(unwrap_model(chunk))
         mtq.fold_weight(unwrap_model(chunk))
     bridge.save_hf_pretrained(model, export_dir)
     if torch.distributed.get_rank() == 0:
@@ -159,16 +171,23 @@ def export_vllm_fq(bridge, model: list, export_dir: str) -> None:
 def export_modelopt(model: list, args, trust_remote_code: bool, eagle: bool) -> None:
     """Export with ModelOpt's deprecated Megatron exporter at TP=1."""
     unwrapped_model = unwrap_model(model)[0]
-    mtex.export_mcore_gpt_to_hf(
-        unwrapped_model,
-        args.pretrained_model_name,
-        export_extra_modules=args.export_extra_modules or eagle,
-        dtype=torch.bfloat16,
-        export_dir=args.export_dir,
-        moe_router_dtype=unwrapped_model.config.moe_router_dtype,
-        trust_remote_code=trust_remote_code,
-        clamp_kv_cache_scales=args.clamp_kv_scales,
-    )
+    export_kwargs = {
+        "export_extra_modules": args.export_extra_modules or eagle,
+        "dtype": torch.bfloat16,
+        "export_dir": args.export_dir,
+        "moe_router_dtype": unwrapped_model.config.moe_router_dtype,
+    }
+    parameters = inspect.signature(mtex.export_mcore_gpt_to_hf).parameters
+    if "trust_remote_code" in parameters:
+        export_kwargs["trust_remote_code"] = trust_remote_code
+    if "clamp_kv_cache_scales" in parameters:
+        export_kwargs["clamp_kv_cache_scales"] = args.clamp_kv_scales
+    elif not args.clamp_kv_scales:
+        raise RuntimeError(
+            "--no-clamp-kv-scales requires a ModelOpt version that supports "
+            "export_mcore_gpt_to_hf(..., clamp_kv_cache_scales=False)."
+        )
+    mtex.export_mcore_gpt_to_hf(unwrapped_model, args.pretrained_model_name, **export_kwargs)
 
 
 if __name__ == "__main__":
