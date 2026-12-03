@@ -49,10 +49,11 @@
 #
 # After publication, PAT-scoped fixed steps post the sanitized service-account
 # explanation with an author-directed DCO reminder, verify the live PR head,
-# and ensure exact-SHA CI exists. When
-# a new mirror/run is needed, they post `/ok to test <full-sha>`; copy-pr-bot
+# and ensure exact-SHA CI exists by posting `/ci <full-sha>`. When
+# a new mirror/run is needed, `/ci` posts `/ok to test`; copy-pr-bot
 # then mirrors the current PR head to NVIDIA's `pull-request/<PR>` branch, which
-# triggers `cicd-main.yml` in the NVIDIA repo.
+# triggers `cicd-main.yml` in the NVIDIA repo. `/ci` also releases the run's
+# `public-ci` gate.
 #
 # MONITOR AND OUTPUTS
 # -------------------
@@ -857,18 +858,10 @@ jobs:
             "$BASE_SHA"
           mirror=$(gh api "repos/$REPO/git/ref/heads/pull-request/$PR_NUMBER" \
             --jq '.object.sha' 2>/dev/null || true)
-          runs=$(gh api --method GET \
-            "repos/$REPO/actions/workflows/cicd-main.yml/runs" \
-            -f branch="pull-request/$PR_NUMBER" -f event=push -f per_page=100)
-          existing=$(jq -r --arg sha "$TARGET_SHA" \
-            --arg branch "pull-request/$PR_NUMBER" \
-            '[.workflow_runs[] |
-              select(.head_sha == $sha and .head_branch == $branch and
-                     .event == "push")] | length' <<<"$runs")
-          if [[ "$mirror" != "$TARGET_SHA" || "$existing" = 0 ]]; then
-            response=$(gh api --method POST \
-              "repos/$REPO/issues/$PR_NUMBER/comments" \
-              -f body="/ok to test $TARGET_SHA")
+          response=$(gh api --method POST \
+            "repos/$REPO/issues/$PR_NUMBER/comments" \
+            -f body="/ci $TARGET_SHA")
+          if [[ "$mirror" != "$TARGET_SHA" ]]; then
             trigger_after=$(jq -r '.created_at // empty' <<<"$response")
             [[ "$trigger_after" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]]
           else

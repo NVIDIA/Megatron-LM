@@ -76,6 +76,7 @@ megatron/post_training/ @NVIDIA/post-training
 megatron/core/transformer/cuda_graphs.py @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/cuda-graphs
 
 megatron/training/ @NVIDIA/training
+megatron/training/distillation/ @NVIDIA/post-training
 
 megatron/bridge/ @NVIDIA/bridge
 
