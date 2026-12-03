@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import torch
 
 from megatron.core import config
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.utils import is_te_min_version
 from megatron.training.initialize import _set_random_seed
@@ -82,6 +83,8 @@ def deterministic_mode():
         "NCCL_NVLS_ENABLE": "0",
         "NVTE_FUSED_ATTN": "0",
         "NCCL_ALGO": "^NVLS",
+        # Preserve expert token order before NCCL EP creates its process-wide group.
+        "NCCL_EP_HT_EM_AG_SCAN_MODE": "1",
         "NVTE_FWD_LAYERNORM_SM_MARGIN": "8",
         "NVTE_BWD_LAYERNORM_SM_MARGIN": "8",
     }
@@ -298,6 +301,7 @@ def build_gpt_model(config, vocab_size=512, max_seq_len=300):
         pre_process=True,
         post_process=True,
         max_sequence_length=max_seq_len,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
     model.cuda()
     return model

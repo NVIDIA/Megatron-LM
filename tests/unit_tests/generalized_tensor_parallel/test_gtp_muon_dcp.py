@@ -18,6 +18,7 @@ if not HAVE_GTP:
 import torch
 
 from megatron.core.dist_checkpointing import load, save
+from megatron.core.process_groups_config import ProcessGroupCollection
 from tests.unit_tests.dist_checkpointing import TempNamedDir, setup_model_and_optimizer
 from tests.unit_tests.test_utilities import Utils
 
@@ -97,6 +98,7 @@ def _initialize_native_fp8_moe_model(
         max_sequence_length=4,
         pre_process=pre_process,
         post_process=post_process,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
     with torch.no_grad():
         for p in model.parameters():
@@ -105,13 +107,15 @@ def _initialize_native_fp8_moe_model(
     return model
 
 
+@pytest.mark.usefixtures("run_config")
 class TestGTPMuonDCP:
     """GTP + Muon (LayerWise) distributed checkpointing tests."""
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
-    def test_gtp_muon_moe_save_load(self, tmp_path_dist_ckpt):
+    @pytest.mark.parametrize('param_layout', ['padded', 'compact'])
+    def test_gtp_muon_moe_save_load(self, tmp_path_dist_ckpt, param_layout):
         """GTP + Muon (LayerWise) optimizer-state checkpoint roundtrip.
 
         GTP-REPLICATED, Muon-managed matrix params (e.g. the MoE router, held identically on every
@@ -119,6 +123,7 @@ class TestGTPMuonDCP:
         param whole, so its optimizer-state ShardedTensor has the same key+offset on all GTP peers
         and the replica_id must distinguish them, or DCP validate_sharding_integrity reports 2
         writers ('Invalid access pattern ... [[2]]'). Adam dodges this by sharding the state.
+        Runs with the padded and the compact LayerWise layout.
         """
         import os
         from functools import partial
@@ -126,6 +131,9 @@ class TestGTPMuonDCP:
         import pytest
 
         from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
+        from tests.unit_tests.dist_checkpointing.test_layer_wise_optimizer import (
+            zero_distopt_padding,
+        )
 
         if not HAVE_GTP:
             pytest.skip("GTP requires TE with hook registry")
@@ -134,11 +142,7 @@ class TestGTPMuonDCP:
 
         from megatron.core import parallel_state as ps
         from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
-        from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
-            GTP_CONFIG,
-            GTPShardedParam,
-            update_gtp_config,
-        )
+        from megatron.core.tensor_parallel.generalized_tensor_parallelism import GTPShardedParam
         from tests.unit_tests.dist_checkpointing.utils import initialize_moe_model
 
         Utils.initialize_model_parallel(1, 1)  # bootstrap torch.distributed + model parallel
@@ -147,11 +151,9 @@ class TestGTPMuonDCP:
             tensor_model_parallel_size=1, pipeline_model_parallel_size=1, gtp_remat_size=2
         )
         model_parallel_cuda_manual_seed(2)
-        # Disable GTP_remat alignment padding so the tiny test dims slice cleanly by gtp_remat_size.
-        _orig_pad = GTP_CONFIG.pad_for_alignment
-        update_gtp_config(pad_for_alignment=0)
-        # GTP_remat dims (divisible by gtp_remat_size=2); GPU init (CPU affine not GTP_remat-aware
-        # for the strided QKV weight).
+        # Dims are multiples of pad_for_alignment(16) * gtp_remat_size(2) == 32, so GTP_remat
+        # padding is a no-op here; GPU init (CPU affine not GTP_remat-aware for the strided QKV
+        # weight).
         moe_cfg = dict(
             hidden_size=64,
             num_attention_heads=8,
@@ -168,7 +170,7 @@ class TestGTPMuonDCP:
                     pp=1,
                     bf16=True,
                     dist_opt=True,
-                    use_param_layout=True,
+                    param_layout=param_layout,
                     initialize_fn=partial(initialize_moe_model, use_te=True, **moe_cfg),
                     optimizer='dist_muon',
                 )
@@ -178,6 +180,8 @@ class TestGTPMuonDCP:
 
                 model_sd_A = model_A[0].sharded_state_dict()
                 optim_sd_A = optimizer_A.sharded_state_dict(model_sd_A, metadata=meta)
+                # DistOpt saves its intra-bucket padding from torch.empty; zero it to compare.
+                zero_distopt_padding(optim_sd_A)
                 save(
                     optim_sd_A, ckpt_dir_A
                 )  # fails (2 writers) before the LayerWise replica_id fix
@@ -188,7 +192,7 @@ class TestGTPMuonDCP:
                     pp=1,
                     bf16=True,
                     dist_opt=True,
-                    use_param_layout=True,
+                    param_layout=param_layout,
                     initialize_fn=partial(initialize_moe_model, use_te=True, **moe_cfg),
                     optimizer='dist_muon',
                 )
@@ -199,9 +203,8 @@ class TestGTPMuonDCP:
                 state_dict = load(load_sharded_sd, ckpt_dir_A)
                 optimizer_B.load_state_dict(state_dict)
                 optim_sd_B = optimizer_B.sharded_state_dict(model_sd_B, metadata=meta)
+                zero_distopt_padding(optim_sd_B)
                 save(optim_sd_B, ckpt_dir_B)
-
-                update_gtp_config(pad_for_alignment=_orig_pad)
 
                 Utils.destroy_model_parallel()
                 Utils.initialize_model_parallel(1, 1)
@@ -247,10 +250,8 @@ class TestGTPMuonDCP:
         from megatron.core.fp8_utils import is_float8tensor
         from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
         from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
-            GTP_CONFIG,
             is_gtp_param,
             tag_gtp_params_with_names,
-            update_gtp_config,
         )
 
         Utils.initialize_model_parallel(1, 1)  # bootstrap torch.distributed + model parallel
@@ -259,10 +260,8 @@ class TestGTPMuonDCP:
             tensor_model_parallel_size=1, pipeline_model_parallel_size=1, gtp_remat_size=2
         )
         model_parallel_cuda_manual_seed(2)
-        # MXFP8 needs shard dims % 32; padding off so dims slice cleanly by the remat size.
-        _orig_pad = GTP_CONFIG.pad_for_alignment
-        update_gtp_config(pad_for_alignment=0)
-
+        # _initialize_native_fp8_moe_model's dims are already sized as multiples of the MXFP8
+        # block (32) times gtp_remat_size, so GTP_remat padding is a no-op here.
         # MXFP8 params can't be aliased into the DDP param buffer (replace_raw_data unsupported);
         # the production native-FP8 path sets reuse_grad_buf_for_mxfp8_param_ag to skip that
         # aliasing. The shared harness builds its own mock args, so wrap init_basic_mock_args to
@@ -288,7 +287,6 @@ class TestGTPMuonDCP:
                 pp=1,
                 bf16=True,
                 dist_opt=True,
-                use_param_layout=True,
                 initialize_fn=init_fn,
                 optimizer='dist_muon',
             )
@@ -309,7 +307,6 @@ class TestGTPMuonDCP:
                 pp=1,
                 bf16=True,
                 dist_opt=True,
-                use_param_layout=True,
                 initialize_fn=init_fn,
                 optimizer='dist_muon',
             )
@@ -322,8 +319,6 @@ class TestGTPMuonDCP:
             optimizer_B.load_state_dict(state_dict)
             optim_sd_B = optimizer_B.sharded_state_dict(model_sd_B, metadata=meta)
             save(optim_sd_B, ckpt_dir_B)
-
-            update_gtp_config(pad_for_alignment=_orig_pad)
 
             Utils.destroy_model_parallel()
             Utils.initialize_model_parallel(1, 1)

@@ -4,14 +4,16 @@
 
 import gc
 import logging
+import os
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional, Tuple, Union
 
 import torch
 
-from megatron.core import parallel_state
+from megatron.core import parallel_state, tensor_parallel  # pylint: disable=unused-import
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict, StateDict
 from megatron.core.jit import jit_fuser
+from megatron.core.transformer.enums import AttnBackend
 from megatron.core.utils import (
     get_pg_rank,
     get_tensor_model_parallel_group_if_none,
@@ -23,6 +25,60 @@ if TYPE_CHECKING:
     from megatron.core.transformer import TransformerConfig
 
 logger = logging.getLogger(__name__)
+
+
+def set_attention_backend(config: 'TransformerConfig') -> None:
+    """Configure Transformer Engine attention backends from a transformer config."""
+    attention_backend = config.attention_backend
+    if isinstance(attention_backend, str):
+        try:
+            attention_backend = AttnBackend[attention_backend]
+        except KeyError as exc:
+            choices = ", ".join(backend.name for backend in AttnBackend)
+            raise ValueError(
+                f"Unknown attention backend {attention_backend!r}; expected one of: {choices}"
+            ) from exc
+
+    if config.batch_invariant_mode:
+        from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+            assert_te_supports_batch_invariant_attention,
+        )
+
+        assert_te_supports_batch_invariant_attention()
+
+    def check_and_set_env_variable(
+        env_variable_name: str, expected_value: int, attn_type: AttnBackend
+    ) -> None:
+        current_value = os.getenv(env_variable_name)
+        assert current_value is None or current_value == str(expected_value), (
+            f'{env_variable_name} is set to {current_value}, but attention_backend='
+            f'{attn_type.name!r} and flash_attention_version='
+            f'{config.flash_attention_version!r} require {expected_value}. Transformer Engine '
+            'attention backend and FlashAttention version controls are process-wide; all models '
+            'constructed in one process must use compatible settings. Unset the NVTE attention '
+            'environment variables before model construction to let the configs set them.'
+        )
+        os.environ[env_variable_name] = str(expected_value)
+
+    backend_flags = {
+        AttnBackend.local: (0, 0, 0),
+        AttnBackend.flash: (1, 0, 0),
+        AttnBackend.fused: (0, 1, 0),
+        AttnBackend.unfused: (0, 0, 1),
+        AttnBackend.auto: (1, 1, 1),
+    }
+    flash, fused, unfused = backend_flags[attention_backend]
+    check_and_set_env_variable('NVTE_FLASH_ATTN', flash, attention_backend)
+    check_and_set_env_variable('NVTE_FUSED_ATTN', fused, attention_backend)
+    check_and_set_env_variable('NVTE_UNFUSED_ATTN', unfused, attention_backend)
+
+    if config.flash_attention_version is not None:
+        for version in (2, 3, 4):
+            check_and_set_env_variable(
+                f'NVTE_FLASH_ATTN_V{version}',
+                int(version == config.flash_attention_version),
+                attention_backend,
+            )
 
 
 def get_linear_layer(rows, columns, init_method, perform_initialization=True):
@@ -528,6 +584,32 @@ def transition_moe_cudagraphs(model, scope: str):
             module.transition_cudagraph_scope(scope)
 
 
+def capped_causal_attention_fraction(
+    total_real_tokens: float, seqlen_squared_sum: float, max_keys: Optional[int]
+) -> float:
+    """Fraction of causal pairs retained when each query attends to at most max_keys.
+
+    Integrate min(position, max_keys) using the same continuous L²/2 convention
+    as dense attention. For packed batches, individual lengths are unavailable,
+    so evaluate the fraction at the token-weighted mean length, sum(L²) / sum(L).
+    """
+    if not max_keys or total_real_tokens <= 0 or seqlen_squared_sum <= 0:
+        return 1.0
+    mean_length = seqlen_squared_sum / total_real_tokens
+    effective_keys = min(max_keys, mean_length)
+    attended = effective_keys * (1 - effective_keys / (2 * mean_length))
+    return attended / (mean_length / 2)
+
+
+def causal_window_max_keys(config, layer_number: Optional[int]) -> Optional[int]:
+    """Maximum past keys plus the current key for a constructed layer's causal window."""
+    window = getattr(config, "window_size", None)
+    if layer_number is not None and window and window[0] >= 0:
+        if is_layer_window_attention(window, config.window_attn_skip_freq, layer_number):
+            return window[0] + 1
+    return None
+
+
 def is_layer_window_attention(
     window_size: Optional[Tuple[int, int]], window_attn_skip_freq: int | list, layer_number: int
 ) -> bool:
@@ -545,3 +627,9 @@ def is_layer_window_attention(
         f"Invalid `window_attn_skip_freq`: {type(window_attn_skip_freq)}, "
         f"{window_attn_skip_freq}"
     )
+
+
+# Moved to megatron.core.activation_policy.recompute.checkpointing.
+from megatron.core.activation_policy.recompute.checkpointing import (  # pylint: disable=unused-import
+    precision_aware_checkpoint,
+)

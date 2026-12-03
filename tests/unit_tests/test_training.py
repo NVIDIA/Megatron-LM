@@ -1,24 +1,159 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import importlib
 from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+import pytest
 import torch
 
 from megatron.core.tokenizers.utils.build_tokenizer import vocab_size_with_padding
+from megatron.training import training
 from megatron.training.checkpointing import save_grads
-from megatron.training.global_vars import set_args
+from megatron.training.config import (
+    CheckpointConfig,
+    StragglerDetectionConfig,
+    TrainingConfig,
+    ValidationConfig,
+)
+from megatron.training.global_vars import (
+    _set_train_state,
+    destroy_global_vars,
+    get_train_state,
+    set_args,
+)
+from megatron.training.models.deepseek_v4 import normalize_dsv4_hybrid_csa_compress_ratios
 from megatron.training.training import (
+    _add_model_freeze_pre_wrap_hook,
+    _consume_embedding_min_norm_metrics,
+    _freeze_all_model_chunks,
     _get_indexer_logging_layer_counts,
+    _get_optimizer_param_scheduler_increment,
+    _pop_samples_seen,
+    _should_compute_params_norm,
     build_train_valid_test_data_iterators,
 )
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
 
+@pytest.mark.parametrize(
+    "overrides,phase,iteration,expected",
+    [
+        ({}, None, 0, (80, 48, 16)),
+        ({"eval_global_batch_size": 4}, None, 0, (80, 24, 8)),
+        ({"full_validation": True}, None, 0, (80, None, 16)),
+        ({"skip_train": True}, None, 0, (80, 16, 16)),
+        ({"start_eval_at_iter": 5}, None, 0, (80, 32, 16)),
+        ({}, [5], 6, (40, 48, 16)),
+    ],
+)
+def test_sample_counts_without_model_or_runtime(monkeypatch, overrides, phase, iteration, expected):
+    train = TrainingConfig(train_iters=10, train_samples=80, global_batch_size=8)
+    validation = ValidationConfig(eval_iters=2, eval_interval=5, **overrides)
+    for name in ("get_args", "get_run_config", "get_train_state"):
+        monkeypatch.setattr(training, name, Mock(side_effect=AssertionError("runtime access")))
+    assert (
+        training.calculate_train_valid_test_num_samples(
+            train, validation, phase_transition_iterations=phase, iteration=iteration
+        )
+        == expected
+    )
+    assert train.train_iters == 10
+    assert validation.eval_global_batch_size == overrides.get("eval_global_batch_size")
+
+
 def mock_train_valid_test_datasets_provider(train_val_test_num_samples):
     return iter([1]), iter([2]), iter([3])
+
+
+@pytest.mark.parametrize("state", [None, SimpleNamespace(iteration=0)])
+def test_sample_counts_before_training_state(monkeypatch, run_config, state):
+    run_config.train.train_iters = 10
+    run_config.train.train_samples = 80
+    run_config.train.global_batch_size = 8
+    run_config.validation.eval_iters = 2
+    run_config.validation.eval_interval = 5
+    monkeypatch.setattr(
+        training, "get_args", lambda: SimpleNamespace(phase_transition_iterations=None)
+    )
+    monkeypatch.setattr(training, "get_train_state", lambda: state)
+    assert training.get_train_valid_test_num_samples() == (80, 48, 16)
+
+
+@pytest.mark.parametrize("enabled", [None, False, True])
+@pytest.mark.parametrize("iteration", [2, 3])
+def test_straggler_reporting_uses_config_and_logger_cadence(
+    monkeypatch, run_config, enabled, iteration
+):
+    # Deliberately no straggler args: the native config owns detector policy.
+    monkeypatch.setattr(training, "get_args", lambda: SimpleNamespace(adlr_autoresume=False))
+    detector = Mock()
+    monkeypatch.setattr(training, "stimer", detector)
+    run_config.straggler = (
+        None if enabled is None else StragglerDetectionConfig(log_straggler=enabled)
+    )
+    run_config.logger.log_interval = 3
+    flops = training.post_training_step_callbacks(None, None, None, iteration, None, 123.0)
+    if enabled and iteration == 3:
+        detector.report.assert_called_once_with(123.0, 3)
+        assert flops == 0.0
+    else:
+        detector.report.assert_not_called()
+        assert flops == 123.0
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    ["pretrain_gpt", "pretrain_hybrid", "megatron.elastification.pretrain_hybrid_flex", "train_rl"],
+)
+@pytest.mark.parametrize("nan_check,spiky_check", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("loss_factor", [None, 3.0])
+def test_entrypoint_loss_checks_read_rerun_config(
+    monkeypatch, run_config, module_name, nan_check, spiky_check, loss_factor
+):
+    with patch("logging.basicConfig"):
+        entrypoint = importlib.import_module(module_name)
+    if module_name in ("pretrain_gpt", "pretrain_hybrid"):
+        # GPT and Hybrid inject a configured callback; the shared module owns its checks.
+        from megatron.training import losses as loss_owner
+    else:
+        loss_owner = entrypoint
+        # Unmigrated application inputs only; there are no rerun fields in args.
+        monkeypatch.setattr(
+            entrypoint, "get_args", lambda: SimpleNamespace(logits_load_dir=None, loss_alpha=1)
+        )
+        if hasattr(entrypoint, "has_nvidia_modelopt"):
+            monkeypatch.setattr(entrypoint, "has_nvidia_modelopt", False)
+    machine = Mock()
+    monkeypatch.setattr(loss_owner, "get_rerun_state_machine", lambda: machine)
+    run_config.rerun_state_machine.check_for_nan_in_loss = nan_check
+    run_config.rerun_state_machine.check_for_spiky_loss = spiky_check
+    if loss_factor is not None:
+        run_config.rerun_state_machine.spiky_loss_factor = loss_factor
+    values = torch.ones(2, device="cuda")
+    if module_name in ("pretrain_gpt", "pretrain_hybrid"):
+        result = entrypoint.build_loss_func(run_config)(values, values)
+        expected_nan_checks = 2
+    elif module_name == "train_rl":
+        result = entrypoint.loss_func(values, values, values, values, values, values, 1, values)
+        expected_nan_checks = 1
+    else:
+        output = (values, (None, {})) if module_name.endswith("_flex") else values
+        result = entrypoint.loss_func(values, output)
+        expected_nan_checks = 2
+    assert result[0].item() == 2
+    assert machine.validate_result.call_count == expected_nan_checks * nan_check + spiky_check
+    for call in machine.validate_result.call_args_list:
+        assert call.kwargs["tolerance"] == 0
+        assert call.kwargs["fatal"] == (call.kwargs["message"] != "Spiky loss")
+        if call.kwargs["message"] == "Spiky loss":
+            threshold = (
+                0.2 if module_name == "train_rl" else (10.0 if loss_factor is None else loss_factor)
+            )
+            assert call.kwargs["rejection_func"].keywords["threshold"] == threshold
 
 
 class _LenDataloader:
@@ -55,10 +190,17 @@ def create_test_args():
     args.start_eval_at_iter = None
     args.full_validation = False
     args.multiple_validation_sets = False
-    args.perform_rl_step = False
     args.phase_transition_iterations = None
 
     return args
+
+
+def test_freeze_hook_appended_to_model_config_without_kd():
+    model_config = Mock(pre_wrap_hooks=[])
+    _add_model_freeze_pre_wrap_hook(
+        model_config, freeze_all_layers=True, freeze_base_model_for_mtp=False
+    )
+    assert model_config.pre_wrap_hooks == [_freeze_all_model_chunks]
 
 
 def test_indexer_logging_counts_only_active_legacy_ratios():
@@ -72,7 +214,95 @@ def test_indexer_logging_counts_only_active_legacy_ratios():
         csa_dense_mode=False,
     )
 
-    assert _get_indexer_logging_layer_counts(args) == (3, 2)
+    model_config = SimpleNamespace(transformer=args, hybrid_layer_pattern=args.hybrid_layer_pattern)
+    assert _get_indexer_logging_layer_counts(model_config) == (3, 2)
+
+
+def test_no_optimizer_does_not_require_training_wrapper_config(monkeypatch):
+    monkeypatch.setattr(training, "get_run_config", lambda: SimpleNamespace())
+    assert not training.should_disable_forward_pre_hook(SimpleNamespace(), None)
+
+
+@pytest.mark.parametrize(
+    "skip_train, rl_step, rl_skip_optimizer, wrapped",
+    [
+        (False, True, False, True),
+        (True, True, False, False),
+        (False, True, True, False),
+        (False, False, True, True),  # The RL section is inert without the RL step.
+    ],
+)
+@pytest.mark.parametrize("fsdp2", [False, True])
+@pytest.mark.parametrize("megatron_fsdp", [False, True])
+def test_native_builder_uses_dist_and_ddp_configs(
+    monkeypatch, run_config, fsdp2, megatron_fsdp, skip_train, rl_step, rl_skip_optimizer, wrapped
+):
+    args = SimpleNamespace(
+        skip_train=False,
+        freeze_all_layers=False,
+        freeze_base_model_for_mtp=False,
+        use_torch_fsdp2=not fsdp2,
+        use_megatron_fsdp=not megatron_fsdp,
+    )
+    run_config.ddp = (
+        training.TorchFullyShardedDataParallelConfig(use_megatron_fsdp=megatron_fsdp)
+        if fsdp2
+        else training.DistributedDataParallelConfig(use_megatron_fsdp=megatron_fsdp)
+    )
+    # --skip-train, and under the RL step --rl-skip-optimizer, build neither the optimizer nor
+    # its wrapper; --no-load-optim is checkpoint policy only.
+    run_config.validation.skip_train = skip_train
+    run_config.checkpoint.load_optim = False
+    run_config.rl.perform_rl_step, run_config.rl.rl_rollout_only = rl_step, True
+    run_config.rl.rl_skip_optimizer = rl_skip_optimizer
+    builder = Mock()
+    from megatron.training.models import GPTModelConfig
+
+    run_config.model = GPTModelConfig(
+        transformer=run_config.model.transformer, seq_length=16, vocab_size=128
+    )
+    monkeypatch.setattr(run_config.model, "get_builder_cls", lambda: Mock(return_value=builder))
+    monkeypatch.setattr(training, "get_args", lambda: args)
+    monkeypatch.setattr(training, "get_timers", Mock())
+    monkeypatch.setattr(training, "get_one_logger", lambda: None)
+    monkeypatch.setattr(training, "has_nvidia_modelopt", False)
+    monkeypatch.setattr(training, "is_gtp_remat_active", lambda args: False)
+    monkeypatch.setattr(training, "_add_model_freeze_pre_wrap_hook", Mock())
+    monkeypatch.setattr("megatron.training.utils.start_memory_history_recording", Mock())
+    # A passed training container must not be replaced by the global container.
+    monkeypatch.setattr(training, "get_run_config", Mock(side_effect=AssertionError("global read")))
+
+    class ReachedBuilder(Exception):
+        pass
+
+    builder.build_distributed_models.side_effect = ReachedBuilder
+    with pytest.raises(ReachedBuilder):
+        training.setup_model_and_optimizer(Mock(), cfg_container=run_config)
+    kwargs = builder.build_distributed_models.call_args.kwargs
+    assert kwargs["ddp_config"] is run_config.ddp
+    assert kwargs["use_torch_fsdp2"] is fsdp2
+    # Forward both flags unchanged, including the pair rejected by the builder.
+    assert kwargs["use_megatron_fsdp"] is megatron_fsdp
+    assert kwargs["wrap_with_ddp"] is wrapped
+
+
+@pytest.mark.parametrize("optimizer", [None, "optimizer"])
+@pytest.mark.parametrize("layer_wise", [False, True])
+def test_should_disable_forward_pre_hook_needs_a_live_optimizer(optimizer, layer_wise, run_config):
+    """The pre-hooks belong to the distributed optimizer's overlapped param-gather, so the loop
+    toggles them only when an optimizer was built (not under --skip-train or
+    --rl-rollout-only --rl-skip-optimizer)."""
+    args = SimpleNamespace(use_megatron_fsdp=True)  # The registered config owns this flag.
+    run_config.optimizer.use_distributed_optimizer = not layer_wise
+    run_config.optimizer.use_layer_wise_distributed_optimizer = layer_wise
+    run_config.optimizer.overlap_param_gather = True
+    assert training.should_disable_forward_pre_hook(args, optimizer) is (optimizer is not None)
+    run_config.optimizer.overlap_param_gather = False
+    assert not training.should_disable_forward_pre_hook(args, optimizer)
+    run_config.optimizer.overlap_param_gather = True
+    run_config.ddp.use_megatron_fsdp = True
+    args.use_megatron_fsdp = False
+    assert not training.should_disable_forward_pre_hook(args, optimizer)
 
 
 def test_indexer_logging_counts_hybrid_mtp_depths_and_dense_mode():
@@ -86,37 +316,185 @@ def test_indexer_logging_counts_hybrid_mtp_depths_and_dense_mode():
         csa_dense_mode=False,
     )
 
-    assert _get_indexer_logging_layer_counts(args) == (5, 5)
+    model_config = SimpleNamespace(transformer=args, hybrid_layer_pattern=args.hybrid_layer_pattern)
+    assert _get_indexer_logging_layer_counts(model_config) == (5, 5)
 
     args.mtp_use_repeated_layer = True
-    assert _get_indexer_logging_layer_counts(args) == (5, 3)
+    assert _get_indexer_logging_layer_counts(model_config) == (5, 3)
 
     args.csa_dense_mode = True
-    assert _get_indexer_logging_layer_counts(args) == (5, 0)
+    assert _get_indexer_logging_layer_counts(model_config) == (5, 0)
+
+
+def test_indexer_logging_uses_normalized_hybrid_layer_positions():
+    """C layers in the main and repeated MTP patterns keep their positional denominator."""
+    args = SimpleNamespace(
+        experimental_attention_variant="dsv4_hybrid",
+        num_layers=3,
+        mtp_num_layers=2,
+        mtp_use_repeated_layer=False,
+        hybrid_layer_pattern="W-C/H-C/H-C",
+        csa_compress_ratios=None,
+        csa_dense_mode=False,
+    )
+    config_kwargs = {}
+
+    normalize_dsv4_hybrid_csa_compress_ratios(args, config_kwargs, args.hybrid_layer_pattern)
+
+    expected_ratios = [0, 0, 4, 128, 0, 4, 128, 0, 4]
+    assert args.csa_compress_ratios == expected_ratios
+    assert config_kwargs["csa_compress_ratios"] == expected_ratios
+    model_config = SimpleNamespace(transformer=args, hybrid_layer_pattern=args.hybrid_layer_pattern)
+    assert _get_indexer_logging_layer_counts(model_config) == (6, 3)
 
 
 class TestTraining:
+    @pytest.fixture(autouse=True)
+    def training_config(self, run_config):
+        run_config.train = TrainingConfig(train_samples=1, train_iters=1, global_batch_size=1)
+        run_config.validation = ValidationConfig(
+            eval_interval=1, eval_iters=1, eval_global_batch_size=1
+        )
+        # These providers return iterators, so use the external loader.
+        run_config.data.dataloader.dataloader_type = "external"
+
     def setup_method(self, method):
         Utils.initialize_model_parallel(1, 1)
         args = create_test_args()
         set_args(args)
+        _set_train_state()
 
-    def test_build_train_valid_test_data_iterators(self):
-        train_iter, valid_iter, test_iter = build_train_valid_test_data_iterators(
-            mock_train_valid_test_datasets_provider
+    @pytest.mark.parametrize("ckpt_format", ["torch", "torch_dist"])
+    @pytest.mark.parametrize("verify_integrity", [False, True])
+    def test_checkpoint_conversion_preserves_supported_integrity_settings(
+        self, monkeypatch, run_config, ckpt_format, verify_integrity
+    ):
+        """Verify the source before clearing integrity checks for unsupported outputs."""
+        run_config.validation.skip_train = True
+        run_config.checkpoint = CheckpointConfig(
+            load="source-checkpoints",
+            ckpt_format="torch_dist",
+            ckpt_convert_format=ckpt_format,
+            ckpt_convert_save="converted-checkpoints",
+            verify_integrity=verify_integrity,
         )
-        train_data = next(train_iter)
-        valid_data = next(valid_iter)
-        test_data = next(test_iter)
-        assert (train_data, valid_data, test_data) == (1, 2, 3)
+        # The namespace carries no checkpoint settings: the section owns them.
+        args = SimpleNamespace(logits_save_dir=None, logits_load_dir=None, moe_use_upcycling=False)
 
-    def test_build_train_valid_test_data_iterators_multi_full_validation(self):
+        def load_checkpoint(*unused_args, **kwargs):
+            # The source checkpoint is loaded under the run's own policy.
+            assert "checkpoint" not in kwargs
+            return 123, 456
+
+        def save_checkpoint(*unused_args, **kwargs):
+            # The target format and directory are passed to this save only.
+            assert "checkpoint" not in kwargs
+            assert kwargs["ckpt_format"] == ckpt_format
+            assert kwargs["save"] == str(Path("converted-checkpoints") / ckpt_format)
+            assert kwargs["verify_integrity"] is (verify_integrity and ckpt_format == "torch_dist")
+            # Neither the registered section nor the namespace is written.
+            assert run_config.checkpoint.ckpt_format == "torch_dist"
+            assert run_config.checkpoint.verify_integrity is verify_integrity
+            assert not hasattr(args, "ckpt_format") and not hasattr(args, "save")
+
+        load = Mock(side_effect=load_checkpoint)
+        save = Mock(side_effect=save_checkpoint)
+        monkeypatch.setattr(training, "get_args", lambda: args)
+        monkeypatch.setattr(training, "get_timers", Mock())
+        monkeypatch.setattr(training, "get_one_logger", lambda: None)
+        monkeypatch.setattr(training, "has_nvidia_modelopt", False)
+        monkeypatch.setattr(training, "get_model", Mock(return_value=[torch.nn.Linear(1, 1)]))
+        monkeypatch.setattr(training, "get_num_microbatches", lambda: 1)
+        monkeypatch.setattr(training, "get_current_global_batch_size", lambda: 1)
+        monkeypatch.setattr(training, "update_num_microbatches", Mock())
+        monkeypatch.setattr(training, "load_checkpoint", load)
+        monkeypatch.setattr(training, "save_checkpoint", save)
+
+        with pytest.raises(SystemExit):
+            training.setup_model_and_optimizer(None, lambda: None, cfg_container=run_config)
+        load.assert_called_once()
+        save.assert_called_once()
+
+    @pytest.mark.parametrize("build_train", [True, False])
+    def test_build_train_valid_test_data_iterators(self, run_config, build_train):
+        """A caller-managed training iterator (build_train_dataloader=False) skips only the
+        training loader; validation and test loaders and the data flags are still built."""
+        train_iter, valid_iter, test_iter = build_train_valid_test_data_iterators(
+            mock_train_valid_test_datasets_provider, build_train_dataloader=build_train
+        )
+        if build_train:
+            assert next(train_iter) == 1
+        else:
+            assert train_iter is None
+        assert (next(valid_iter), next(test_iter)) == (2, 3)
+        train_state = get_train_state()
+        flags = (train_state.do_train, train_state.do_valid, train_state.do_test)
+        assert flags == (True, True, True)
+
+    def test_build_train_valid_test_data_iterators_resume_without_eval_interval(self, run_config):
+        """Resuming without eval_interval should not count any consumed validation samples."""
+        run_config.train.train_samples = None
+        run_config.validation.eval_interval = None
+        train_state = get_train_state()
+        train_state.iteration = 10
+        train_state.consumed_train_samples = 0
+        train_state.consumed_valid_samples = 0
+
+        build_train_valid_test_data_iterators(mock_train_valid_test_datasets_provider)
+
+        assert train_state.consumed_train_samples == 10
+        assert train_state.consumed_valid_samples == 0
+
+    def test_params_norm_is_computed_only_when_it_can_be_logged(self, run_config):
+        args = SimpleNamespace(
+            log_params_norm=True, log_interval=20, tensorboard_dir=None, tensorboard_log_interval=1
+        )
+        run_config.logger = args
+
+        assert _should_compute_params_norm(args, iteration=1, is_first_iteration=True)
+        assert _should_compute_params_norm(args, iteration=20, is_first_iteration=False)
+        assert not _should_compute_params_norm(args, iteration=19, is_first_iteration=False)
+
+        args.tensorboard_dir = "/tmp/tensorboard"
+        args.tensorboard_log_interval = 5
+        assert _should_compute_params_norm(args, iteration=5, is_first_iteration=False)
+
+        args.log_params_norm = False
+        assert not _should_compute_params_norm(args, iteration=20, is_first_iteration=False)
+
+    def test_embedding_min_norm_metrics_combine_model_shards(self, monkeypatch):
+        local_stats = torch.tensor([2.0, 4.0, 0.5, 1.0], dtype=torch.float64, device='cuda')
+        remote_stats = torch.tensor([2.0, 6.0, 1.75, 2.0], dtype=torch.float64, device='cuda')
+        mimo_optimizer = SimpleNamespace(
+            chained_optimizers=[
+                SimpleNamespace(),
+                SimpleNamespace(_consume_embedding_min_norm_stats=lambda: local_stats),
+            ]
+        )
+
+        def fake_all_reduce(stats, op):
+            assert op == torch.distributed.ReduceOp.SUM
+            stats.add_(remote_stats)
+
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+
+        assert _consume_embedding_min_norm_metrics(mimo_optimizer) == {
+            'embedding-min-norm/row-events-rescaled': 4.0,
+            'embedding-min-norm/fraction-rescaled': 0.4,
+            'embedding-min-norm/projection-delta-rms': 0.75,
+            'embedding-min-norm/zero-row-events': 3.0,
+        }
+
+    def test_build_train_valid_test_data_iterators_multi_full_validation(self, run_config):
+        # The provider yields iterators: the external loader type, now read from the section.
+        run_config.data.dataloader.dataloader_type = 'external'
         """multiple_validation_sets + full_validation builds a list of iterators
-        (one per validation set) and sets args.eval_iters to the per-loader
+        (one per validation set) and sets cfg.validation.eval_iters to the per-loader
         lengths MAX-reduced across DP ranks."""
         args = create_test_args()
-        args.multiple_validation_sets = True
-        args.full_validation = True
+        run_config.validation.multiple_validation_sets = True
+        run_config.validation.full_validation = True
         set_args(args)
         _, valid_iters, _ = build_train_valid_test_data_iterators(
             mock_multi_valid_full_datasets_provider
@@ -126,7 +504,7 @@ class TestTraining:
         assert next(valid_iters[0]) == 2
         assert next(valid_iters[1]) == 20
         # data_parallel_size=1, so MAX across DP ranks equals the local lengths
-        assert args.eval_iters == [2, 3]
+        assert run_config.validation.eval_iters == [2, 3]
 
     def test_closed_formula_vocab_size_with_padding(self):
         def old_round_impl(after, multiple):
@@ -141,21 +519,20 @@ class TestTraining:
         for vocab in range(1, 600000, 1000):
             for mult in [1, 17, 32, 64, 128]:
                 args.make_vocab_size_divisible_by = mult
-                assert old_round_impl(vocab, mult) == vocab_size_with_padding(vocab, args, False), (
-                    vocab,
-                    mult,
-                )
+                assert old_round_impl(vocab, mult) == vocab_size_with_padding(
+                    vocab, args.make_vocab_size_divisible_by, args.tensor_model_parallel_size, False
+                ), (vocab, mult)
 
         for vocab in range(1, 10_000, 500):
             for mult in range(1, 1024 + 1):
                 args.make_vocab_size_divisible_by = mult
-                assert old_round_impl(vocab, mult) == vocab_size_with_padding(vocab, args, False), (
-                    vocab,
-                    mult,
-                )
+                assert old_round_impl(vocab, mult) == vocab_size_with_padding(
+                    vocab, args.make_vocab_size_divisible_by, args.tensor_model_parallel_size, False
+                ), (vocab, mult)
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
+        destroy_global_vars()
 
 
 class TestGetModelBucketSizingPgCollection:
@@ -202,6 +579,444 @@ class TestGetModelBucketSizingPgCollection:
         assert bucket_size == 40000000
         # pp rank is driven by pg_collection.pp, not the mpu global.
         assert pp_rank == 3
+
+
+class TestPackedSampleAccounting:
+    @pytest.fixture
+    def sample_schedule_state(self, monkeypatch):
+        from megatron.core import num_microbatches_calculator
+        from megatron.training import global_vars
+
+        # Isolate the two globals while exercising the real calculator and args APIs.
+        monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
+        monkeypatch.setattr(
+            num_microbatches_calculator, "_GLOBAL_NUM_MICROBATCHES_CALCULATOR", None
+        )
+        set_args(SimpleNamespace(seq_length=1))
+
+    @pytest.mark.parametrize("schedule,expected_iters", [(None, 4), ("0:8 32:16", 6)])
+    def test_sample_horizon_uses_config(self, sample_schedule_state, schedule, expected_iters):
+        from megatron.core import num_microbatches_calculator as calculator
+        from megatron.training.config import container
+
+        train = TrainingConfig(
+            micro_batch_size=2,
+            global_batch_size=16,
+            train_samples=64,
+            step_batch_size_schedule=schedule,
+        )
+        calculator.init_num_microbatches_calculator(
+            rank=0,
+            global_batch_size=16,
+            micro_batch_size=2,
+            data_parallel_size=1,
+            step_batch_size_schedule=schedule,
+        )
+        container.update_train_iters(train)
+        assert train.train_iters == expected_iters
+        assert calculator.get_current_global_batch_size() == (8 if schedule else 16)
+
+    @pytest.mark.parametrize(
+        "args,error,match",
+        [
+            (None, AssertionError, "args is not initialized"),
+            (SimpleNamespace(), AttributeError, "seq_length"),
+        ],
+    )
+    def test_sample_schedule_requires_sequence_length_args(
+        self, sample_schedule_state, args, error, match
+    ):
+        from megatron.training.config import container
+
+        set_args(args)
+        train = TrainingConfig(
+            micro_batch_size=2,
+            global_batch_size=16,
+            train_samples=32,
+            step_batch_size_schedule="0:8 32:16",
+        )
+
+        with pytest.raises(error, match=match):
+            container.update_train_iters(train)
+
+    def test_sample_schedule_counts_iterations_before_calculator_init(self, sample_schedule_state):
+        """65 samples on 0:8 32:16 is 7 iterations, and startup can still init afterwards."""
+        from megatron.core.num_microbatches_calculator import init_num_microbatches_calculator
+        from megatron.training.config import container
+
+        train = TrainingConfig(
+            micro_batch_size=2,
+            global_batch_size=16,
+            train_samples=65,
+            step_batch_size_schedule="0:8 32:16",
+        )
+        container.update_train_iters(train)
+        # 4 * 8 + 3 * 16 = 80. The short remainder is still counted.
+        assert train.train_iters == 7
+        init_num_microbatches_calculator(
+            rank=0, global_batch_size=16, micro_batch_size=2, data_parallel_size=1
+        )
+
+    def test_sample_schedule_count_leaves_an_existing_calculator(self, sample_schedule_state):
+        """The iteration count follows the training schedule, not the runtime calculator."""
+        from megatron.core.num_microbatches_calculator import (
+            get_current_global_batch_size,
+            init_num_microbatches_calculator,
+            update_num_microbatches,
+        )
+        from megatron.training.config import container
+
+        init_num_microbatches_calculator(
+            rank=-1,
+            micro_batch_size=1,
+            data_parallel_size=1,
+            global_batch_size=32,
+            step_batch_size_schedule="0:8 100:32",
+        )
+        update_num_microbatches(100, consistency_check=False)
+        assert get_current_global_batch_size() == 32
+        train = TrainingConfig(
+            micro_batch_size=2,
+            global_batch_size=16,
+            train_samples=65,
+            step_batch_size_schedule="0:8 32:16",
+        )
+        container.update_train_iters(train)
+        # 4 * 8 + 3 * 16 = 80. The runtime calculator stays on its own schedule.
+        assert train.train_iters == 7
+        assert get_current_global_batch_size() == 32
+
+    def test_sample_schedule_counts_token_thresholds_from_seq_length(self, sample_schedule_state):
+        """Token thresholds use args.seq_length: 32 tokens at length 4 is 8 samples."""
+        from megatron.training.config import container
+
+        set_args(SimpleNamespace(seq_length=4))
+        train = TrainingConfig(
+            micro_batch_size=2,
+            global_batch_size=16,
+            train_samples=32,
+            step_batch_size_schedule="0:8 32:16",
+        )
+        container.update_train_iters(train)
+        # Threshold 32 tokens is 8 samples, then batches of 16: 8 + 16 + 16.
+        assert train.train_iters == 3
+
+    def test_scheduler_steps_follow_sample_schedule_before_calculator_init(
+        self, run_config, sample_schedule_state
+    ):
+        run_config.train = TrainingConfig(
+            micro_batch_size=2,
+            global_batch_size=16,
+            train_samples=65,
+            step_batch_size_schedule="0:8 32:16",
+        )
+        run_config._resolve_scheduler_step_fields()
+        assert run_config.train.train_iters == 7
+        assert run_config.scheduler.lr_decay_steps == 65
+        assert run_config.scheduler.wd_incr_steps == 65
+
+    @pytest.mark.parametrize(
+        "total_cp,num_sequence_shards,weight_shards,samples",
+        [(1, 1, 4, 8), (4, 2, 2, 2), (2, 2, 4, 4)],
+    )
+    def test_static_cp_sample_count_and_scheduler(
+        self, monkeypatch, run_config, total_cp, num_sequence_shards, weight_shards, samples
+    ):
+        """Sequence shards count each sample once for progress and sample-based LR schedules."""
+        import megatron.training.training as training
+        from megatron.core.transformer import TransformerConfig
+
+        args = SimpleNamespace(
+            gtp_remat_num_sequence_shards=num_sequence_shards,
+            world_size=8,
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            context_parallel_size=total_cp,
+            gtp_weight_remat_size=weight_shards,
+            data_parallel_size=2,
+            micro_batch_size=2,
+            train_iters=None,
+            train_samples=10_000,
+        )
+        monkeypatch.setattr("megatron.training.config.container.safe_get_world_size", lambda: 8)
+        run_config.model.transformer = TransformerConfig(
+            num_layers=2,
+            hidden_size=32,
+            num_attention_heads=4,
+            context_parallel_size=total_cp,
+            tensor_parallel_num_weight_shards=weight_shards,
+            tensor_parallel_num_sequence_shards=num_sequence_shards,
+        )
+        run_config.train = TrainingConfig(micro_batch_size=2, train_samples=10_000)
+        monkeypatch.setattr(training, "get_num_microbatches", lambda: 3)
+        monkeypatch.setattr(training, "is_pp_last_stage", lambda group: True)
+        monkeypatch.setattr(training, "get_pg_size", lambda group: 1)
+
+        count = training._get_samples_seen_in_iteration([{}] * 3, args, SimpleNamespace(pp=None))
+
+        assert count == 3 * 2 * samples
+        assert _get_optimizer_param_scheduler_increment(args, count) == 3 * 2 * samples
+
+    def test_pop_samples_seen_sums_and_removes_metadata(self):
+        losses = [
+            {"lm loss": torch.tensor(1.0), "_samples_seen": torch.tensor(3.0)},
+            {"lm loss": torch.tensor(2.0), "_samples_seen": torch.tensor(5.0)},
+        ]
+
+        assert _pop_samples_seen(losses).item() == 8
+        assert all("_samples_seen" not in loss for loss in losses)
+
+    def test_pop_samples_seen_requires_every_microbatch(self):
+        losses = [
+            {"lm loss": torch.tensor(1.0), "_samples_seen": torch.tensor(3.0)},
+            {"lm loss": torch.tensor(2.0)},
+        ]
+
+        with pytest.raises(ValueError, match="every microbatch"):
+            _pop_samples_seen(losses)
+
+    def test_iteration_schedule_uses_running_batch_size(self, monkeypatch, run_config):
+        args = SimpleNamespace(train_iters=100, train_samples=None)
+        run_config.train = TrainingConfig(train_iters=100)
+        monkeypatch.setattr(
+            "megatron.training.training.get_current_running_global_batch_size", lambda: 256
+        )
+
+        assert _get_optimizer_param_scheduler_increment(args, 3342) == 256
+
+    def test_sample_schedule_uses_samples_seen(self, run_config):
+        args = SimpleNamespace(train_iters=39, train_samples=10_000)
+        run_config.train = TrainingConfig(train_iters=39, train_samples=10_000)
+
+        assert _get_optimizer_param_scheduler_increment(args, 3342) == 3342
+
+
+class TestStepBatchSizeScheduleIterationHorizon:
+    """Iteration-based LR and weight decay phases end on the configured iterations when a
+    step batch size schedule changes the number of samples per iteration."""
+
+    TRAIN_ITERS = 100
+    MAX_LR = 1e-3
+    MIN_LR = 1e-4
+    END_WD = 0.1
+
+    def _build_scheduler(self, monkeypatch, run_config, schedule, data_parallel_size, **lr_args):
+        from megatron.core import num_microbatches_calculator as calculator
+        from megatron.training import global_vars
+        from megatron.training.config.container import PretrainConfigContainer
+        from megatron.training.config.training_config import SchedulerConfig
+
+        # The schedule uses 8 samples per iteration for the first 400 samples (50 iterations),
+        # then 16. Without --global-batch-size, validate_args sets it to mbs * dp size.
+        global_batch_size = 8 if schedule is None else data_parallel_size
+        run_config.train = TrainingConfig(
+            micro_batch_size=1,
+            global_batch_size=global_batch_size,
+            train_iters=self.TRAIN_ITERS,
+            step_batch_size_schedule=schedule,
+        )
+        run_config.optimizer.lr = self.MAX_LR
+        run_config.optimizer.min_lr = self.MIN_LR
+        monkeypatch.setattr(run_config, "get_batch_parallel_size", lambda: data_parallel_size)
+        args = SimpleNamespace(
+            lr_warmup_init=0.0,
+            lr_decay_style="cosine",
+            lr_wsd_decay_style="linear",
+            lr_decay_iters=None,
+            lr_wsd_decay_iters=None,
+            lr_warmup_fraction=None,
+            lr_warmup_iters=0,
+            start_weight_decay=0.0,
+            end_weight_decay=self.END_WD,
+            weight_decay_incr_style="linear",
+            use_checkpoint_opt_param_scheduler=False,
+            override_opt_param_scheduler=False,
+        )
+        vars(args).update(lr_args)
+        monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
+        run_config.scheduler = SchedulerConfig()
+        for key, value in vars(args).items():
+            if hasattr(run_config.scheduler, key):
+                setattr(run_config.scheduler, key, value)
+        # Startup order: finalize() resolves the horizons, then the runtime services create
+        # the global calculator.
+        monkeypatch.setattr(calculator, "_GLOBAL_NUM_MICROBATCHES_CALCULATOR", None)
+        PretrainConfigContainer._resolve_scheduler_step_fields(run_config)
+        assert calculator._GLOBAL_NUM_MICROBATCHES_CALCULATOR is None
+        calculator.init_num_microbatches_calculator(
+            rank=0,
+            global_batch_size=global_batch_size,
+            micro_batch_size=1,
+            data_parallel_size=data_parallel_size,
+            step_batch_size_schedule=schedule,
+        )
+        optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=0.0)
+        scheduler = training.get_optimizer_param_scheduler(optimizer)
+        return args, optimizer, scheduler
+
+    @staticmethod
+    def _first_iteration(values, predicate, start=1):
+        """1-based iteration of the first value at or after ``start`` matching ``predicate``."""
+        return next((i for i, v in enumerate(values, 1) if i >= start and predicate(v)), None)
+
+    @pytest.mark.parametrize("data_parallel_size", [1, 2])
+    @pytest.mark.parametrize("schedule", [None, "0:8 400:16"], ids=["constant", "schedule"])
+    @pytest.mark.parametrize(
+        "lr_args,warmup_end,anneal_start,decay_end",
+        [
+            ({"lr_warmup_iters": 10}, 10, None, 100),
+            ({"lr_warmup_fraction": 0.1, "lr_decay_iters": 80}, 8, None, 80),
+            (
+                {"lr_warmup_iters": 10, "lr_decay_style": "WSD", "lr_wsd_decay_iters": 20},
+                10,
+                81,
+                100,
+            ),
+        ],
+        ids=["cosine", "warmup_fraction", "wsd"],
+    )
+    def test_phases_end_on_configured_iterations(
+        self,
+        monkeypatch,
+        run_config,
+        data_parallel_size,
+        schedule,
+        lr_args,
+        warmup_end,
+        anneal_start,
+        decay_end,
+    ):
+        from megatron.core import num_microbatches_calculator as calculator
+
+        args, optimizer, scheduler = self._build_scheduler(
+            monkeypatch, run_config, schedule, data_parallel_size, **lr_args
+        )
+
+        # Step the scheduler the way train_step does.
+        lrs, wds = [], []
+        consumed_samples = 0
+        for _ in range(self.TRAIN_ITERS):
+            calculator.update_num_microbatches(consumed_samples, consistency_check=True)
+            scheduler.step(increment=_get_optimizer_param_scheduler_increment(args, None))
+            consumed_samples += calculator.get_current_global_batch_size()
+            lrs.append(optimizer.param_groups[0]["lr"])
+            wds.append(optimizer.param_groups[0]["weight_decay"])
+
+        first = self._first_iteration
+        after_warmup = warmup_end + 1
+        assert first(lrs, lambda lr: lr == pytest.approx(self.MAX_LR)) == warmup_end
+        if anneal_start is not None:
+            anneal_at = first(lrs, lambda lr: lr != pytest.approx(self.MAX_LR), start=after_warmup)
+            assert anneal_at == anneal_start
+        min_lr_at = first(lrs, lambda lr: lr == pytest.approx(self.MIN_LR), start=after_warmup)
+        assert min_lr_at == decay_end
+        assert first(wds, lambda wd: wd == pytest.approx(self.END_WD)) == self.TRAIN_ITERS
+
+    @pytest.mark.parametrize(
+        "schedule,expected",
+        [(None, 50.5 * 8), ("0:8 400:16", 400 + 0.5 * 16)],
+        ids=["constant", "schedule"],
+    )
+    def test_fractional_warmup_iterations(self, monkeypatch, run_config, schedule, expected):
+        # 0.5 * 101 = 50.5 warmup iterations. Under the schedule the half iteration uses the
+        # batch of iteration 51, the first one at 16 samples.
+        _, _, scheduler = self._build_scheduler(
+            monkeypatch,
+            run_config,
+            schedule,
+            data_parallel_size=1,
+            lr_warmup_fraction=0.5,
+            lr_decay_iters=101,
+        )
+
+        assert scheduler.lr_warmup_steps == pytest.approx(expected)
+
+    @pytest.mark.parametrize("data_parallel_size", [1, 2])
+    @pytest.mark.parametrize(
+        "lr_args",
+        [
+            {"lr_warmup_iters": 10},
+            {"lr_warmup_fraction": 0.125, "lr_decay_iters": 80},
+            {"lr_decay_style": "WSD", "lr_wsd_decay_iters": 20},
+            {"lr_decay_style": "WSD", "lr_wsd_decay_iters": 150},
+        ],
+        ids=["warmup_iters", "warmup_fraction", "wsd", "wsd_longer_than_decay"],
+    )
+    def test_one_entry_schedule_matches_constant_batch(
+        self, monkeypatch, run_config, data_parallel_size, lr_args
+    ):
+        horizons = []
+        for schedule in (None, "0:8"):
+            _, _, scheduler = self._build_scheduler(
+                monkeypatch, run_config, schedule, data_parallel_size, **lr_args
+            )
+            horizons.append(
+                (
+                    scheduler.lr_warmup_steps,
+                    scheduler.lr_decay_steps,
+                    scheduler.wsd_decay_steps,
+                    scheduler.wd_incr_steps,
+                )
+            )
+
+        assert horizons[1] == horizons[0]
+
+    @pytest.mark.parametrize("sft", [False, True], ids=["sample_thresholds", "sft_tokens"])
+    def test_finalize_resolves_horizons_before_calculator_exists(
+        self, monkeypatch, run_config, sft
+    ):
+        from megatron.core import num_microbatches_calculator as calculator
+        from megatron.training.config import DataConfig
+        from megatron.training.datasets.sft_dataset import MockSFTDataset, SFTDatasetConfig
+
+        schedule = "0:8 400:16"
+        if sft:
+            # finalize() sets the pack width to max_seq_length_per_sample (32), so the
+            # 12800-token threshold is 400 samples. The 16-token sequence_length would give 800.
+            schedule = "0:8 12800:16"
+            run_config.model.seq_length = 64
+            run_config.model.transformer.max_seq_length_per_sample = 32
+            run_config.data = DataConfig(
+                dataset=SFTDatasetConfig(
+                    random_seed=1234,
+                    sequence_length=16,
+                    reset_position_ids=False,
+                    reset_attention_mask=False,
+                    eod_mask_loss=False,
+                ),
+                dataset_type=MockSFTDataset,
+            )
+        run_config.train.micro_batch_size = 1
+        run_config.train.train_iters = self.TRAIN_ITERS
+        run_config.train.step_batch_size_schedule = schedule
+        run_config.scheduler.lr_warmup_iters = 10
+        # initialize_megatron finalizes the config before the runtime services create the
+        # global calculator.
+        monkeypatch.setattr(calculator, "_GLOBAL_NUM_MICROBATCHES_CALCULATOR", None)
+
+        run_config.finalize()
+
+        # 50 iterations at 8 samples, then 50 at 16.
+        assert run_config.scheduler.lr_warmup_steps == 10 * 8
+        assert run_config.scheduler.lr_decay_steps == 50 * 8 + 50 * 16
+        assert run_config.scheduler.wd_incr_steps == 50 * 8 + 50 * 16
+        assert calculator._GLOBAL_NUM_MICROBATCHES_CALCULATOR is None
+
+    def test_max_steps_horizon_uses_scheduled_batches(self, run_config):
+        # scheduler.max_steps sets the LR, WSD and weight decay horizon to 120 iterations.
+        # Iterations 51 to 120 run at 16 samples under the schedule.
+        run_config.train.micro_batch_size = 1
+        run_config.train.train_iters = self.TRAIN_ITERS
+        run_config.train.step_batch_size_schedule = "0:8 400:16"
+        run_config.scheduler.max_steps = 120
+        run_config.scheduler.lr_decay_style = "WSD"
+
+        run_config._resolve_scheduler_step_fields()
+
+        horizon_samples = 50 * 8 + 70 * 16
+        assert run_config.scheduler.lr_decay_steps == horizon_samples
+        assert run_config.scheduler.wsd_decay_steps == horizon_samples
+        assert run_config.scheduler.wd_incr_steps == horizon_samples
 
 
 class TestSaveGrads:

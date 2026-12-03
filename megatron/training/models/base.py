@@ -1,8 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 import abc
-import importlib
-from dataclasses import dataclass, field, is_dataclass
+from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
 from typing import Any, Callable, ClassVar, Generic, Protocol, TypeVar, runtime_checkable
 
@@ -31,11 +30,11 @@ class Serializable(Protocol):
 class ModelConfig:
     """Base class for model configurations.
 
-    Each model type (GPT, T5, Hybrid, etc.) defines a concrete subclass with its
+    Each builder-backed model type (GPT, Hybrid, etc.) defines a concrete subclass with its
     own model-specific parameters. This class is a pure data container - all model
     construction logic lives in the corresponding ``ModelBuilder`` subclass.
 
-    Subclasses must define:
+    Builder-backed subclasses define:
         - ``builder``: a ``ClassVar[str]`` with the full import path to the
           associated ``ModelBuilder`` (e.g.
           ``'megatron.bridge.models.hybrid.HybridModelBuilder'``).
@@ -61,7 +60,10 @@ class ModelConfig:
 
     # === ModelOpt ===
     restore_modelopt_state: bool = False
-    """Restore ModelOpt quantization/sparsity state."""
+    """Megatron-Bridge compatibility only: select the ModelOpt layer spec so Bridge can restore
+    ModelOpt quantization/sparsity state itself. Megatron-LM never sets this; its GPT/Hybrid
+    configs use ``transformations``. Remove together with its spec branches once Bridge no
+    longer needs it."""
 
     extra_checkpoint_metadata: dict[str, Any] | None = None
     """Store for additional model-related metadata to save in the checkpoint. This 
@@ -83,9 +85,13 @@ class ModelConfig:
         """Get the appropriate builder type for this config.
         Dynamically imports the builder from the string path.
         """
-        module_path, class_name = self.builder.rsplit(".", 1)
-        module = importlib.import_module(module_path)
-        builder_cls = getattr(module, class_name)
+        from megatron.training.config.instantiate_utils import _resolve_target
+
+        builder_cls = _resolve_target(self.builder, full_key="_builder_")
+        if not isinstance(builder_cls, type) or not issubclass(builder_cls, ModelBuilder):
+            raise TypeError(
+                f"Builder target must resolve to a ModelBuilder class, got {self.builder!r}"
+            )
         return builder_cls
 
     def as_dict(self) -> dict[str, Any]:
@@ -97,24 +103,13 @@ class ModelConfig:
         - All dataclass fields, including nested dataclasses
         """
 
-        def _as_dict(config):
-            result = {
-                "_target_": f"{config.__class__.__module__}.{config.__class__.__qualname__}",
-            }
-            for f in dataclass_fields(config):
-                value = getattr(config, f.name)
-                # Skip non-serializable fields
-                if callable(value) or f.name.startswith("_") or f.name in ["pre_wrap_hooks", "post_wrap_hooks"]:
-                    continue
+        from megatron.training.config.utils import serialize_dataclass
 
-                if is_dataclass(value):
-                    result[f.name] = _as_dict(value)  # recurse on nested dataclasses
-                else:
-                    result[f.name] = value
-
-            return result
-
-        result = _as_dict(self)
+        result = serialize_dataclass(
+            self,
+            skip_fields=frozenset({"pre_wrap_hooks", "post_wrap_hooks"}),
+            encode_callables=True,
+        )
         result["_builder_"] = self.builder  # Serialize the builder path
         return result
 
@@ -123,7 +118,7 @@ class ModelConfig:
         """Deserialize config from dictionary.
 
         Uses _target_ to determine the correct class to instantiate.
-        The builder is restored from _builder_ or from the class's ClassVar.
+        The builder is restored from the required _builder_ entry.
 
         Args:
             data: Dictionary with _target_ and config fields
@@ -132,30 +127,51 @@ class ModelConfig:
             Instance of the appropriate ModelConfig subclass
         """
 
-        def _from_dict(subdata):
+        def _from_dict(subdata, path):
             target = subdata.get("_target_")
             if target is None:
                 raise ValueError("Cannot deserialize: missing '_target_' field")
 
-            # Import the class from the target path
-            module_path, class_name = target.rsplit(".", 1)
-            module = importlib.import_module(module_path)
-            config_cls = getattr(module, class_name)
+            from megatron.training.config.instantiate_utils import (
+                _resolve_target,
+                validate_target_arguments,
+            )
+
+            config_cls = _resolve_target(target, full_key=path)
 
             # Filter to valid fields for this class
             valid_fields = {f.name for f in dataclass_fields(config_cls)}
             filtered_data = {k: v for k, v in subdata.items() if k in valid_fields and not k.startswith("_")}
 
-            # recurse on serialized nested dataclasses
-            subconfigs = {}
-            for k, v in filtered_data.items():
-                if isinstance(v, dict) and "_target_" in v:
-                    subconfigs[k] = _from_dict(v)
-            filtered_data.update(subconfigs)
+            kwargs = {
+                key: _from_value(value, f"{path}.{key}") for key, value in filtered_data.items()
+            }
+            validate_target_arguments(config_cls, (), kwargs, full_key=path)
+            return config_cls(**kwargs)
 
-            return config_cls(**filtered_data)
+        def _from_value(value, path):
+            if isinstance(value, dict):
+                if "_target_" in value:
+                    from megatron.training.config.instantiate_utils import _resolve_target
 
-        result = _from_dict(data)
+                    _resolve_target(value["_target_"], full_key=path, check_callable=False)
+                    if (
+                        value.get("_call_", True) is False
+                        or value.get("_partial_", False)
+                        or "_args_" in value
+                    ):
+                        from megatron.training.config.instantiate_utils import instantiate
+
+                        return instantiate(value)
+                    return _from_dict(value, path)
+                return {key: _from_value(item, f"{path}.{key}") for key, item in value.items()}
+            if isinstance(value, (list, tuple)):
+                return type(value)(
+                    _from_value(item, f"{path}[{index}]") for index, item in enumerate(value)
+                )
+            return value
+
+        result = _from_dict(data, "model")
         result.builder = data["_builder_"]
 
         return result
@@ -223,7 +239,8 @@ class ModelBuilder(abc.ABC, Generic[ModelT, BuildConfigT]):
         mixed_precision_wrapper: Callable[[Any, MegatronModule], MegatronModule] | None = Float16Module,
         model_type: ModelType = ModelType.encoder_or_decoder,
         use_layer_wise_distributed_optimizer: bool = False,
-        use_layer_wise_param_layout: bool = True,
+        layer_wise_param_layout: str = "padded",
+        device: Any | None = None,
     ) -> list[ModelT]:
         """Build model stages and wrap for distributed training.
 
@@ -238,8 +255,9 @@ class ModelBuilder(abc.ABC, Generic[ModelT, BuildConfigT]):
             mixed_precision_wrapper: Mixed precision wrapper, e.g. ``Float16Module``
             model_type: Deprecated flag, only used for backwards compatibility.
             use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
-            use_layer_wise_param_layout: When ``use_layer_wise_distributed_optimizer=True``,
-                controls whether to compute and supply a shard-aligned param layout to DDP.
+            layer_wise_param_layout: See
+                ``OptimizerConfig.layer_wise_param_layout``.
+            device: Explicit model placement requested by the run configuration.
 
         Returns:
             List of model stages. If the model does not support virtual pipeline parallelism,

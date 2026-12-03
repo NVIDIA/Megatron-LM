@@ -2,8 +2,9 @@
 
 """Megatron Module."""
 
-from functools import partial
-from typing import Optional, Tuple
+import inspect
+from functools import lru_cache
+from typing import Any, Optional, Tuple
 
 import torch
 from torch.autograd import Variable
@@ -23,8 +24,75 @@ _HALF_TYPES = (torch.HalfTensor, torch.cuda.HalfTensor)
 _BF16_TYPES = (torch.BFloat16Tensor, torch.cuda.BFloat16Tensor)
 
 
+# Cache signatures of unbound Python methods without retaining their module instances.
+_cached_signature = lru_cache(maxsize=128)(inspect.signature)
+
+
+def _accepts_forward_grad_enabled(estimate) -> bool:
+    method = getattr(estimate, "__func__", None)
+    try:
+        signature = _cached_signature(method) if method is not None else inspect.signature(estimate)
+    except (TypeError, ValueError):
+        return False
+    param = signature.parameters.get("forward_grad_enabled")
+    return param is not None and param.kind in (param.KEYWORD_ONLY, param.POSITIONAL_OR_KEYWORD)
+
+
+def estimate_layer_flops(
+    layer, *, include_backward=False, forward_grad_enabled=None, **batch_stats
+) -> float:
+    """Pass the modeled grad mode only to hooks that explicitly declare it."""
+    estimate = layer.estimate_flops
+    if isinstance(getattr(estimate, "__self__", None), type):
+        if include_backward:
+            raise NotImplementedError(
+                f"{type(layer).__name__} must implement estimate_flops as an instance method "
+                "with include_backward to estimate backward FLOPs."
+            )
+        return estimate(layer.config, **batch_stats)
+    if forward_grad_enabled is not None and _accepts_forward_grad_enabled(estimate):
+        batch_stats["forward_grad_enabled"] = forward_grad_enabled
+    return estimate(include_backward=include_backward, **batch_stats)
+
+
+class TwoStageAttentionLayer:
+    """Interface for attention-like modules that expose core and post-core stages."""
+
+    def supports_two_stage_attention(self) -> bool:
+        """Return whether this module instance supports two-stage execution."""
+        return True
+
+    def forward_pre_attn_and_core_attn(
+        self, *args: Any, packed_sequence_cp_metadata: Any = None, **kwargs: Any
+    ) -> Any:
+        """Run the pre-attention and core-attention stage."""
+        raise NotImplementedError
+
+    def forward_post_core_attn(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the post-core-attention stage."""
+        raise NotImplementedError
+
+
 def param_is_not_shared(param):  # pylint: disable=missing-function-docstring
     return not hasattr(param, 'shared') or not param.shared
+
+
+def is_first_microbatch_tracked(config) -> bool:
+    """True if ``is_first_microbatch`` is still being kept up to date.
+
+    A training step runs N microbatches. The flag marks microbatch 1 -- the one that
+    re-quantizes the weights and starts a fresh main_grad, while 2..N reuse and accumulate::
+
+        layer is built      ->  flag = True
+        every forward       ->  flag = False   (microbatch 1 is over)
+        start of each step  ->  flag = True    (only quantized configs)
+    """
+    return (
+        config.fp8 is not None
+        or config.fp4 is not None
+        or getattr(config, 'use_kitchen', False)
+        or getattr(config, 'quant_recipe', None) is not None
+    )
 
 
 class MegatronModule(torch.nn.Module):
@@ -41,6 +109,27 @@ class MegatronModule(torch.nn.Module):
     def __init__(self, config: TransformerConfig):
         super().__init__()
         self.config = config
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Estimate this module's work for one global batch.
+
+        Return forward FLOPs by default, or forward plus backward when requested.
+        Each concrete layer implements its own estimate; composites sum their children.
+        Custom layers may declare the optional keyword forward_grad_enabled if their forward
+        work depends on grad mode. Composites pass it to children via estimate_layer_flops.
+
+        Estimates must be pure, finite, nonnegative real numbers. Do not construct
+        modules, mutate state, or run collectives. Count each child execution once.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement estimate_flops for layer FLOP accounting."
+        )
 
     def refresh_cache(self) -> None:
         """Refresh state derived from parameters after an in-place weight refit.
@@ -117,12 +206,7 @@ class MegatronModule(torch.nn.Module):
         If kitchen is being used, kitchen controls quantization level.
         A quant_recipe (e.g. from --te-precision-config-file) also enables the flag.
         """
-        if (
-            self.config.fp8 is not None
-            or self.config.fp4 is not None
-            or getattr(self.config, 'use_kitchen', False)
-            or getattr(self.config, 'quant_recipe', None) is not None
-        ):
+        if is_first_microbatch_tracked(self.config):
             if not hasattr(self, "modules_with_is_first_microbatch"):
                 self.modules_with_is_first_microbatch = []
                 for m in self.modules():
@@ -166,8 +250,7 @@ class MegatronModule(torch.nn.Module):
 
 
 class GraphableMegatronModule(MegatronModule):
-    """Megatron module that can be used to capture and replay CUDA graphs.
-    Now only TransformerLayer and MambaLayer are graphable.
+    """Megatron module that can capture and replay local CUDA graphs.
 
     Args:
         config (TransformerConfig): Transformer config
@@ -186,172 +269,6 @@ class GraphableMegatronModule(MegatronModule):
                 from megatron.core.transformer.cuda_graphs import CudaGraphManager
 
                 self.cudagraph_manager = CudaGraphManager(config)
-        elif config.cuda_graph_impl == "transformer_engine":
-            # List to store CUDA graphs. A list of `N` CUDA graphs for this layer where N is
-            # the number of microbatches. Multiple CUDA graphs per layer is required to support
-            # pipelining which requires running FWD graph of multiple microbatches before BWD
-            # graph. To enable CUDA graph, this list should be populated in the model training
-            # script with the graphs returned by make_graphed_callables API before the first
-            # training step.
-            self.cuda_graphs = []
-            # List to store forward pre-hooks. Forward pre-hooks are not captured into CUDA
-            # graphs. Those hooks and args are collected in this list and should be manually
-            # triggered before CUDA Graph running. This is required to ensure the correct param
-            # all-gather overlap with forward compute.
-            self.cuda_graph_manual_hooks = []
-            # _CudaGraphBackwardDWWrapper object used to manage the wgrad backward computation.
-            # The `backward_dw` func api is the same as `TransformerLayerNode.backward_dw` and
-            # calls wgrad computation in attention module (contains attn and shared expert)
-            # according to CUDA graph scope.
-            self.cuda_graph_backward_dw_wrapper = None
-
-    def init_backward_dw_wrapper(self):
-        """Initialize ``self.backward_dw_wrapper`` for delayed-wgrad scheduling.
-
-        The wrapper coordinates the per-layer wgrad callables (attention
-        wgrad, optional shared-expert wgrad) with cuda-graph replay scope so
-        captured components are not re-run eagerly. The method is defined on
-        ``GraphableMegatronModule`` so any graphable subclass can opt in;
-        ``_BackwardDWWrapper`` itself currently asserts the underlying layer
-        is a ``TransformerLayer``, so MambaLayer-derived modules implement
-        ``backward_dw`` directly and skip this helper.
-        """
-        from megatron.core.models.common.utils import _BackwardDWWrapper
-
-        config = getattr(self, 'config', None)
-        assert config is not None, (
-            "Module must be fully constructed (config set) before calling "
-            "`init_backward_dw_wrapper`."
-        )
-        self.backward_dw_wrapper = _BackwardDWWrapper(self)
-
-    def set_te_cuda_graph_backward_dw_wrapper(self):
-        """Replace the backward_dw callable with dw cuda graph."""
-        assert (
-            self.backward_dw_wrapper is not None
-        ), "`backward_dw_wrapper` must be set when cuda graphs are enabled for ep overlap."
-        self.backward_dw_wrapper.set_graphed_backward_dw_callable(
-            partial(self._te_cuda_graph_backward_dw_graph, self.current_microbatch)
-        )
-
-    def _te_cuda_graph_backward_dw_graph(self, microbatch_idx):
-        """
-        CUDA Graph backward weight gradient computation for current layer.
-        """
-        cg_index = microbatch_idx % len(self.cuda_graphs)
-        if not hasattr(self.cuda_graphs[cg_index], 'backward_dw'):
-            return
-        self.cuda_graphs[cg_index].backward_dw()
-
-    def get_layer_static_inputs(self, seq_length, micro_batch_size):
-        """
-        Get the static inputs for the layer.
-        We assume that the module has one hidden_states input, whose shape is inferred
-        from the seq_length, micro_batch_size, and parallel config.
-        Override this method if the module has other inputs.
-
-        Returns:
-            Dict[str, torch.Tensor]: A dictionary containing the static inputs for the layer.
-        """
-        # Calculate data shape related values.
-        context_parallel_size = self.config.context_parallel_size
-        slen_per_cp = seq_length // context_parallel_size
-        sequence_parallel = self.config.sequence_parallel
-        tensor_model_parallel_size = self.config.tensor_model_parallel_size
-        slen_per_cptp = (
-            slen_per_cp // tensor_model_parallel_size if sequence_parallel else slen_per_cp
-        )
-
-        static_inputs = {}
-        static_inputs["hidden_states"] = torch.ones(
-            (slen_per_cptp, micro_batch_size, self.config.hidden_size),
-            dtype=torch.bfloat16,
-            requires_grad=True,
-            device=torch.cuda.current_device(),
-        )
-        return static_inputs
-
-    def setup_manual_hooks(self, make_hook_func):
-        """
-        Set CUDA Graph manual hooks for the submodules that contain direct parameters and are
-        covered by cudagraphs.
-        """
-        self.cuda_graph_manual_hooks = []
-
-        # Select the modules who contain direct parameters and are covered by cudagraphs.
-        # Add these modules to the `cuda_graph_manual_hooks` because their hooks will not
-        # be automatically triggered when they go through the CUDA Graph path.
-        param_modules = {}
-        for submodule in self._get_submodules_under_cudagraphs():
-            for module in submodule.modules():
-                if next(module.parameters(recurse=False), None) is not None:
-                    # Module contains direct parameters.
-                    param_modules[id(module)] = module
-        for module in param_modules.values():
-            self.cuda_graph_manual_hooks.append((make_hook_func(), (module,)))
-
-    def _get_submodules_under_cudagraphs(self):
-        """
-        Get the submodules that are covered by cudagraphs. Return a list that only contains the
-        module itself if the whole layer is covered by cudagraphs.
-        """
-        return [self]
-
-    def _te_cuda_graph_capture(self, *args, **kwargs):
-        """
-        CUDA Graph capture for this layer using TE interface.
-        Normally it's just a forward pass if we're capturing the entire layer.
-        """
-        return self.forward(*args, **kwargs)
-
-    def _te_cuda_graph_replay(self, *args, **kwargs):
-        """
-        CUDA graph replay for this layer and microbatch `self.current_microbatch` using TE
-        interface. TransformerEngine versions>=1.10 allow keyword arguments with CUDA graph.
-        However, CUDA graph accepts only Tensor inputs.
-        Hence, check if the arguments are all tensors.
-        """
-        for arg in args:
-            assert isinstance(arg, torch.Tensor), "CUDA graph accepts only Tensor inputs."
-        for _, v in kwargs.items():
-            assert v is None or isinstance(
-                v, torch.Tensor
-            ), "CUDA graph accepts only Tensor inputs."
-
-        cg_index = getattr(self, 'current_microbatch', 0) % len(self.cuda_graphs)
-        cudagraph_args, cudagraph_kwargs = self._get_te_cuda_graph_replay_args(*args, **kwargs)
-
-        for hook, hook_args in self.cuda_graph_manual_hooks:
-            hook(*hook_args)
-        return self.cuda_graphs[cg_index](*cudagraph_args, **cudagraph_kwargs)
-
-    def _get_te_cuda_graph_replay_args(self, *args, **kwargs):
-        """Helper function to get tensor arguments for TE CUDA graph."""
-        if len(args) == 0:
-            assert 'hidden_states' in kwargs, "hidden_states is required."
-            hidden_states = kwargs.pop('hidden_states')
-            cudagraph_args = (hidden_states,)
-        else:
-            assert (
-                'hidden_states' not in kwargs
-            ), "hidden_states should only be passed as either a positional or keyword argument."
-            cudagraph_args = tuple(args)
-
-        cudagraph_kwargs = kwargs.copy()
-        cudagraph_kwargs['is_first_microbatch'] = getattr(self, 'current_microbatch', 0) == 0
-        if self.config.fine_grained_activation_offloading and getattr(
-            self, 'offload_module_in_cuda_graph', False
-        ):
-            from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
-                FineGrainedActivationOffloadingInterface as off_interface,
-            )
-
-            # TE captures/replays the module on its own graph stream. Passing the
-            # offload stream/event in lets TE order graph compute with D2H/H2D
-            # transfers managed by the fine-grained offload manager.
-            cudagraph_kwargs['cuda_graph_stream'] = off_interface.cuda_graph_stream()
-            cudagraph_kwargs['cuda_graph_event'] = off_interface.cuda_graph_event()
-        return cudagraph_args, cudagraph_kwargs
 
     def _should_call_local_cudagraph(self, *args, **kwargs):
         """
@@ -359,29 +276,9 @@ class GraphableMegatronModule(MegatronModule):
         """
         return hasattr(self, 'cudagraph_manager')
 
-    def _should_call_te_cudagraph(self, *args, **kwargs):
-        """
-        Check if we should call the TE cudagraph path.
-        """
-        from megatron.core.transformer.cuda_graphs import is_graph_capturing
-
-        return (
-            self.config.cuda_graph_impl == "transformer_engine"
-            and self.training
-            and (is_graph_capturing() or self.cuda_graphs)
-        )
-
     def __call__(self, *args, **kwargs):
         if self._should_call_local_cudagraph(*args, **kwargs):
             return self.cudagraph_manager(self, args, kwargs)
-        elif self._should_call_te_cudagraph(*args, **kwargs):
-            if not self.cuda_graphs:
-                # Do CUDA Graphs capture.
-                cuda_graph_func = self._te_cuda_graph_capture
-            else:
-                # Do CUDA Graphs replay.
-                cuda_graph_func = self._te_cuda_graph_replay
-            return cuda_graph_func(*args, **kwargs)
         return super().__call__(*args, **kwargs)
 
 

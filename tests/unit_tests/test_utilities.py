@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import os
 from argparse import Namespace
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import Literal
 
@@ -9,11 +10,40 @@ from torch._C._distributed_c10d import PrefixStore
 from torch.distributed import rendezvous
 
 import megatron.core.parallel_state as ps
+from megatron.core.inference import utils as inference_utils
+from megatron.core.inference.utils import DeferredFullGC, InferenceMode
+from megatron.core.tensor_parallel import random as tp_random
+from megatron.core.transformer import cuda_graphs, multi_token_prediction
+from megatron.core.transformer.module import MegatronModule
+from megatron.core.utils import is_te_min_version
 from megatron.training.argument_utils import (
     gpt_config_from_args,
     hybrid_config_from_args,
     pretrain_cfg_container_from_args,
 )
+
+try:
+    from transformer_engine.pytorch import distributed as te_distributed
+except ImportError:
+    te_distributed = None
+
+_NVTE_ATTN_ENV_VARS = (
+    'NVTE_FLASH_ATTN',
+    'NVTE_FUSED_ATTN',
+    'NVTE_UNFUSED_ATTN',
+    'NVTE_FLASH_ATTN_V2',
+    'NVTE_FLASH_ATTN_V3',
+    'NVTE_FLASH_ATTN_V4',
+)
+
+
+def make_flops_test_layer(module_type, config, **children):
+    """Build a layer for FLOP accounting without allocating parameters or process groups."""
+    module = module_type.__new__(module_type)
+    MegatronModule.__init__(module, config)
+    for name, child in children.items():
+        setattr(module, name, child)
+    return module
 
 
 class TestModel(torch.nn.Module):
@@ -34,10 +64,142 @@ class TestModel(torch.nn.Module):
 
 
 def clear_nvte_env_vars():
-    """Clear NVTE env vars set by conftest set_env fixture."""
-    os.environ.pop('NVTE_FLASH_ATTN', None)
-    os.environ.pop('NVTE_FUSED_ATTN', None)
-    os.environ.pop('NVTE_UNFUSED_ATTN', None)
+    """Clear NVTE attention backend environment variables."""
+    for name in _NVTE_ATTN_ENV_VARS:
+        os.environ.pop(name, None)
+
+
+def reset_cuda_graph_global_state():
+    """Reset the process-global CUDA-graph state a passing test can leave behind."""
+    record = cuda_graphs._CudagraphGlobalRecord
+    # TestLLaVACudaGraph is an example of where the pool leaks.
+    # TestPackedSeqCudagraphs is an example that is affected by a leaked pool.
+
+    # TestMHCWithCudaGraph is an example of where training records leak.
+    # TestLocalCudagraphPipelineOutput is an example that is affected by leaked training records.
+    if (
+        record.cudagraph_record
+        or record.cudagraph_inference_record
+        or record.cudagraph_created
+        or record._saved_tensors_observer is not None
+        or cuda_graphs.CudaGraphManager.global_mempool is not None
+    ):
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        cuda_graphs.delete_cuda_graphs()
+    # The first CudaGraphManager switches to the capture stream; clear it so the next test's
+    # first manager does so again (the previous capture returned to the default stream).
+    cuda_graphs.CudaGraphManager.global_capture_stream = None
+
+
+def _snapshot_torch_settings():
+    return {
+        "deterministic": (
+            torch.are_deterministic_algorithms_enabled(),
+            torch.is_deterministic_algorithms_warn_only_enabled(),
+        ),
+        "fill_uninitialized_memory": torch.utils.deterministic.fill_uninitialized_memory,
+        "cudnn": (
+            torch.backends.cudnn.deterministic,
+            torch.backends.cudnn.benchmark,
+            torch.backends.cudnn.allow_tf32,
+        ),
+        "matmul": (
+            torch.backends.cuda.matmul.allow_tf32,
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
+            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,
+        ),
+    }
+
+
+def _restore_torch_settings(settings):
+    mode, warn_only = settings["deterministic"]
+    torch.use_deterministic_algorithms(mode, warn_only=warn_only)
+    torch.utils.deterministic.fill_uninitialized_memory = settings["fill_uninitialized_memory"]
+    # PyTorch's common_utils freezes bare cuDNN assignments on import. Restore
+    # the snapshot in the same scoped mutation context used by cudnn.flags(),
+    # preserving the caller's frozen/unfrozen state when the context exits.
+    with torch.backends.__allow_nonbracketed_mutation():
+        (
+            torch.backends.cudnn.deterministic,
+            torch.backends.cudnn.benchmark,
+            torch.backends.cudnn.allow_tf32,
+        ) = settings["cudnn"]
+    (
+        torch.backends.cuda.matmul.allow_tf32,
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
+        torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,
+    ) = settings["matmul"]
+
+
+def test_restore_torch_settings_with_frozen_backend_flags():
+    original = _snapshot_torch_settings()
+    with torch.backends.__allow_nonbracketed_mutation():
+        try:
+            torch.backends.cudnn.deterministic = not original["cudnn"][0]
+            torch.backends.cudnn.benchmark = not original["cudnn"][1]
+            torch.backends.cudnn.allow_tf32 = not original["cudnn"][2]
+            torch.backends.disable_global_flags()
+            _restore_torch_settings(original)
+            assert _snapshot_torch_settings() == original
+            assert torch.backends.flags_frozen()
+        finally:
+            _restore_torch_settings(original)
+
+
+def snapshot_process_state():
+    """Capture process-global settings a test may change; restoring puts back the values."""
+    state = {
+        # Set by every engine, cleared only by suspend(); breaks TestInferenceTopKRouter.
+        "inference_mode": (InferenceMode._is_active, InferenceMode._use_bounded_mxfp8_rows),
+        # Engines stop automatic full collections in the defer_full gc mode; only suspend() or
+        # shutdown() undoes it, so a test that stops short leaves them off for every later test.
+        "gc": DeferredFullGC.is_active(),
+        # The first init fixes the tracker type;
+        # TestPartialCudaGraph forces TE, TestMTPCudaGraphInference the no-op one.
+        "rng_tracker": (
+            tp_random._CUDA_RNG_STATE_TRACKER,
+            tp_random._CUDA_RNG_STATE_TRACKER_INITIALIZED,
+        ),
+        # test_thd_format (deterministic), TestGPTModelBatchInvariant (tf32),
+        # test_guard_agrees_with_config_resolution (fill_uninitialized_memory).
+        "torch": _snapshot_torch_settings(),
+    }
+    if te_distributed is not None:
+        # TestParallelAttention fills it with byte tensors;
+        # test_forward_backward_func_with_full_cuda_graph then expects generators.
+        state["te_rng_states"] = te_distributed._ALL_ACTIVE_RNG_STATES
+    return state
+
+
+def restore_process_state(state):
+    """Return every item captured by `snapshot_process_state` to its captured value."""
+    InferenceMode._is_active, InferenceMode._use_bounded_mxfp8_rows = state["inference_mode"]
+    if DeferredFullGC.is_active() and not state["gc"]:
+        # The garbage whose collection was deferred is only reclaimed by a full collection,
+        # which this runs rather than leave it for CPython's next one.
+        DeferredFullGC.unset_active()
+    tp_random._CUDA_RNG_STATE_TRACKER, tp_random._CUDA_RNG_STATE_TRACKER_INITIALIZED = state[
+        "rng_tracker"
+    ]
+    _restore_torch_settings(state["torch"])
+    if "te_rng_states" in state:
+        te_distributed._ALL_ACTIVE_RNG_STATES = state["te_rng_states"]
+
+
+def reset_transient_process_state():
+    """Drop the lazily built caches no later test may inherit."""
+    reset_cuda_graph_global_state()
+    # Sized at the first num_layers seen; TestMTPLossLoggingHelper reads it back.
+    multi_token_prediction.MTPLossLoggingHelper.tracker.clear()
+    # Built from the first model (TestMTPCudaGraphExpertParallel resets it by hand).
+    inference_utils.moe_layer_cache = None
+    inference_utils._moe_metadata_sync_initialized = False
+
+
+def te_reads_legacy_grouped_env() -> bool:
+    """TE before 2.21 selects single grouped parameters and CuTeDSL fusion through env vars."""
+    return not is_te_min_version("2.21.0")
 
 
 def is_nccl_ep_available():
@@ -123,20 +285,28 @@ class Utils:
     local_rank = int(os.environ.get('LOCAL_RANK', '0'))
     inited = False
     store = None
+    # Default for initialize_model_parallel's create_gloo_process_groups. A package whose
+    # tests never use Gloo groups can turn it off in its conftest.py: each group costs a
+    # TCP rendezvous to create and a blocking teardown to destroy.
+    create_gloo_process_groups = True
+    # Whether destroy_model_parallel also destroys the NCCL groups model-parallel init created.
+    # parallel_state drops its references but torch keeps every group registered until
+    # destroy_process_group(), which then spends ~27 ms on each: 14-35 s at the end of a
+    # multi-rank test process. Destroying a test's groups when it tears down costs less.
+    destroy_nccl_process_groups = False
 
     @staticmethod
     def initialize_distributed():
-
-        os.environ.pop('NVTE_FLASH_ATTN', None)
-        os.environ.pop('NVTE_FUSED_ATTN', None)
-        os.environ.pop('NVTE_UNFUSED_ATTN', None)
+        clear_nvte_env_vars()
+        if torch.cuda.is_available():
+            # Also when another test already created the default group without binding one.
+            torch.cuda.set_device(Utils.local_rank % torch.cuda.device_count())
 
         if not torch.distributed.is_initialized() and Utils.rank >= 0:
             print(
                 f'Initializing torch.distributed with rank: {Utils.rank}, '
                 f'world_size: {Utils.world_size}'
             )
-            torch.cuda.set_device(Utils.local_rank % torch.cuda.device_count())
             init_method = 'tcp://'
             master_ip = os.getenv('MASTER_ADDR', 'localhost')
             master_port = os.getenv('MASTER_PORT', '29500')
@@ -160,6 +330,27 @@ class Utils:
         Utils.inited = True
 
     @staticmethod
+    @contextmanager
+    def interleaved_group(size):
+        """Yield this rank's TP group, interleaving its members across WORLD."""
+        if size <= 0 or Utils.world_size % size:
+            raise ValueError(f"group size {size} must be a positive divisor of {Utils.world_size}")
+        Utils.initialize_distributed()
+        stride = Utils.world_size // size
+        group = None
+        for offset in range(stride):
+            ranks = list(range(offset, Utils.world_size, stride))
+            candidate = torch.distributed.new_group(ranks)
+            if Utils.rank in ranks:
+                group = candidate
+        assert group is not None, "rank must belong to an interleaved group"
+        try:
+            yield group
+        finally:
+            torch.distributed.barrier()
+            torch.distributed.destroy_process_group(group)
+
+    @staticmethod
     def set_world_size(world_size=None, rank=None):
         Utils.world_size = torch.cuda.device_count() if world_size is None else world_size
         if (
@@ -177,9 +368,7 @@ class Utils:
 
     @staticmethod
     def destroy_model_parallel():
-        os.environ.pop('NVTE_FLASH_ATTN', None)
-        os.environ.pop('NVTE_FUSED_ATTN', None)
-        os.environ.pop('NVTE_UNFUSED_ATTN', None)
+        clear_nvte_env_vars()
         if not Utils.inited:
             return
 
@@ -191,6 +380,10 @@ class Utils:
         except Exception:
             Utils.inited = False
             return
+        if Utils.destroy_nccl_process_groups:
+            for group in ps._global_process_group_list or ():
+                if group is not None and torch.distributed.get_backend(group) == "nccl":
+                    torch.distributed.destroy_process_group(group)
         ps.destroy_model_parallel()
         Utils.inited = False
         torch.cuda.memory.empty_cache()
@@ -204,19 +397,26 @@ class Utils:
     ):
         # Need to unset these variables to make sure previous
         # tests setting them doesn't interfere current test.
-        os.environ.pop('NVTE_FLASH_ATTN', None)
-        os.environ.pop('NVTE_FUSED_ATTN', None)
-        os.environ.pop('NVTE_UNFUSED_ATTN', None)
+        clear_nvte_env_vars()
 
+        if torch.distributed.is_initialized():
+            # Groups from an earlier call (e.g. in setup_method) may still be live. Wait until every
+            # rank has finished creating them before tearing them down: a rank that destroys a Gloo
+            # group while its peers are still connecting to it fails them with "Connection closed
+            # by peer", and the ranks fall out of step.
+            torch.cuda.synchronize()
+            torch.distributed.barrier()
         ps.destroy_model_parallel()
         Utils.initialize_distributed()
-        ps.initialize_model_parallel(
+        kwargs.setdefault("create_gloo_process_groups", Utils.create_gloo_process_groups)
+        ag_groups = ps.initialize_model_parallel(
             tensor_model_parallel_size,
             pipeline_model_parallel_size,
             virtual_pipeline_model_parallel_size,
             **kwargs,
         )
         Utils.inited = True
+        return ag_groups
 
     @staticmethod
     def pretrain_config_from_global_args(args: Namespace, model_class: Literal["gpt", "hybrid"]):
@@ -249,3 +449,18 @@ class Utils:
         ps.set_virtual_pipeline_model_parallel_rank(0)
 
         ps.set_pipeline_model_parallel_world_size(pipeline_model_parallel_size)
+
+
+def sync_checkpoint_config(args):
+    """Give the registered run config the checkpoint section these arguments describe.
+
+    Checkpoint settings are owned by the run config's ``CheckpointConfig``, not by the argument
+    namespace. Tests that still describe them on a namespace call this right before saving or
+    loading, after their last write to ``args``; the section is returned for further edits.
+    """
+    from megatron.training.argument_utils import checkpoint_config_from_args
+    from megatron.training.global_vars import get_run_config
+
+    run_config = get_run_config()
+    run_config.checkpoint = checkpoint_config_from_args(args)
+    return run_config.checkpoint

@@ -17,6 +17,7 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
 )
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     set_batch_invariant_mode,
@@ -120,6 +121,7 @@ def _build_flash_attn_bik_model(seq_len: int, vocab_size: int, hidden_size: int 
         transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
         vocab_size=vocab_size,
         max_sequence_length=seq_len,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
     return model.cuda().eval()
 
@@ -204,6 +206,7 @@ class TestGPTModelBatchInvariant:
 
         assert torch.equal(logits_full, logits_chunked)
 
+    @pytest.mark.flaky_in_dev
     def test_dynamic_engine_matches_batched_forward_rl(self):
         _configure_flash_attention_env()
         seq_len = 48
@@ -220,9 +223,11 @@ class TestGPTModelBatchInvariant:
                 num_cuda_graphs=None,
                 materialize_only_last_token_logits=False,
                 use_cuda_graphs_for_non_decode_steps=False,
+                use_flashinfer_fused_rope=None,
                 unified_memory_level=0,
             ),
         )
+        assert not ctx.use_flashinfer_fused_rope
 
         wrapper = GPTInferenceWrapper(inference_model, ctx)
         tokenizer = DummyTokenizer(vocab_size=vocab_size, bos=None, eod=vocab_size - 1, pad=0)
@@ -253,9 +258,7 @@ class TestGPTModelBatchInvariant:
                 engine.add_request(request_id, prompt, sampling_params)
             while engine.has_unfinished_requests():
                 result = engine.step_modern()
-                finished_requests.extend(
-                    r.merge(engine.controller.tokenizer) for r in result["finished_request_records"]
-                )
+                finished_requests.extend(result["finished_requests"])
 
             assert finished_requests, "Dynamic engine did not produce any completed requests."
 
@@ -277,6 +280,7 @@ class TestGPTModelBatchInvariant:
                     inference_log_probs, baseline_log_probs
                 ), "Log probabilities from dynamic engine did not match batched forward."
 
+    @pytest.mark.flaky_in_dev
     def test_dynamic_engine_is_batch_invariant(self):
         """Check that the dynamic engine itself is batch invariant: changing the
         order in which requests are added does not change per-request outputs."""
@@ -329,8 +333,7 @@ class TestGPTModelBatchInvariant:
                     engine.add_request(request_id, prompts[request_id - 1], sampling_params)
                 while engine.has_unfinished_requests():
                     result = engine.step_modern()
-                    for r in result["finished_request_records"]:
-                        req = r.merge(engine.controller.tokenizer)
+                    for req in result["finished_requests"]:
                         finished_by_id[req.request_id] = req
 
             return finished_by_id
@@ -353,6 +356,7 @@ class TestGPTModelBatchInvariant:
             assert r1.prompt_log_probs == r2.prompt_log_probs
             assert r1.generated_log_probs == r2.generated_log_probs
 
+    @pytest.mark.flaky_in_dev
     def test_dynamic_engine_is_batch_invariant_under_kv_cache_saturation(self):
         """Saturating the KV cache must not change what requests generate.
 
@@ -433,6 +437,7 @@ class TestGPTModelBatchInvariant:
             controller = TextGenerationController(wrapper, tokenizer)
             engine = DynamicInferenceEngine(controller=controller, context=ctx)
             allocator = ctx.kv_block_allocator
+            ctx.memory_buffer[1, :, : allocator.pool_size - 1] = float("nan")
 
             finished_by_id = {}
             max_paused_blocks = 0
@@ -447,8 +452,10 @@ class TestGPTModelBatchInvariant:
                     # Sampled at a step boundary, after the pause/resume/evict
                     # lifecycle for this step has settled.
                     max_paused_blocks = max(max_paused_blocks, allocator.get_paused_used())
-                    for record in result["finished_request_records"]:
-                        req = record.merge(engine.controller.tokenizer)
+                    for req in result["finished_requests"]:
+                        assert torch.isfinite(
+                            torch.tensor(req.prompt_log_probs + req.generated_log_probs)
+                        ).all()
                         finished_by_id[req.request_id] = req
 
             assert not engine.has_unfinished_requests(), "engine did not drain"

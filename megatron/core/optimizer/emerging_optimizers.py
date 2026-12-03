@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, Literal, Optional, get_args
 import torch
 from torch.optim.optimizer import ParamsT
 
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
 from megatron.core.utils import (
     get_emerging_optimizers_version,
     get_pg_rank,
@@ -25,7 +25,8 @@ from megatron.core.utils import (
     log_single_rank,
 )
 
-from .optimizer_config import ParamKey, ParamPredicate
+from ..transformer.qkv_layout import QKVLayout
+from .optimizer_config import OptimizerConfig, ParamKey, ParamPredicate
 
 try:
     from emerging_optimizers import registry
@@ -34,11 +35,15 @@ try:
         OrthogonalizedOptimizer,
         get_muon_scale_factor,
     )
+    from emerging_optimizers.orthogonalized_optimizers.muon import Muon
     from emerging_optimizers.orthogonalized_optimizers.muon_utils import NSCoeffT, newton_schulz_tp
 
     # It is necessary to import optimizers for the registry to work.
+    # isort: split
+    from emerging_optimizers.legacy_soap import SOAP  # pylint: disable=unused-import
     from emerging_optimizers.scalar_optimizers import Lion  # pylint: disable=unused-import
-    from emerging_optimizers.soap import SOAP  # pylint: disable=unused-import
+
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.muon import FsdpMuon
 
     HAVE_EMERGING_OPTIMIZERS = True
 except ImportError:
@@ -54,6 +59,12 @@ logger = logging.getLogger(__name__)
 # ".dev0" so pre-release builds of that line are accepted too, matching how the TE minimums
 # elsewhere in the tree are written.
 _SYRK_MIN_EO_VERSION = "0.4.0.dev0"
+# newton_schulz() accepts a batched (3-D) input from this release on (PR #170); 0.2.0 fails
+# inside torch.addmm ("mat1 must be a matrix") on the first step.
+_BATCHED_NS_MIN_EO_VERSION = "0.3.0"
+# newton_schulz() dispatches 3-D inputs to the batched SYRK step (batched_tsyrk_ex, PR #276)
+# from this release on; older releases raise TypeError on a 3-D input with use_syrk.
+_BATCHED_SYRK_MIN_EO_VERSION = "0.5.0a0"
 
 
 def get_supported_coefficient_types() -> tuple[str, ...]:
@@ -104,9 +115,12 @@ class EmergingOptimizerEntry:
     """Everything needed to create and configure an emerging optimizer.
 
     Attributes:
-        optimizer_cls: The torch optimizer class.
+        optimizer_cls: The torch optimizer class (default when config_to_cls is None).
         init_state_fn: Lazily initialises optimizer state (needed for checkpoint formats).
         config_to_kwargs: ``(config, model_chunks, pg_collection) -> dict`` of constructor kwargs.
+        config_to_cls: Optional ``(config) -> type`` callable. When provided, overrides
+            ``optimizer_cls`` so the instantiated class can vary based on config (e.g.
+            selecting ``LayerShardedMuon`` when ``muon_tp_mode == 'layer_sharded'``).
         default_param_overrides: Per-parameter config overrides applied automatically
             (e.g. route non-linear params to Adam).
     """
@@ -114,6 +128,7 @@ class EmergingOptimizerEntry:
     optimizer_cls: type
     init_state_fn: Callable = _eopt_init_state_fn
     config_to_kwargs: Callable | None = None
+    config_to_cls: Callable | None = None
     default_param_overrides: Dict[ParamKey, Dict[str, Any]] = field(
         default_factory=_default_param_overrides_factory
     )
@@ -128,8 +143,20 @@ def _create_emerging_optimizer(config, param_groups, eopt_name, model_chunks, pg
         eopt_kwargs = _default_adam_based_eopt_config_to_kwargs(
             eopt_name, config, model_chunks, pg_collection
         )
-    optimizer = entry.optimizer_cls(param_groups, **eopt_kwargs)
+    optimizer_cls = (
+        entry.config_to_cls(config) if entry.config_to_cls is not None else entry.optimizer_cls
+    )
+    optimizer = optimizer_cls(param_groups, **eopt_kwargs)
     return optimizer, entry.init_state_fn
+
+
+def _create_fsdp_emerging_optimizer(
+    config: OptimizerConfig, param_groups: list[dict[str, Any]]
+) -> torch.optim.Optimizer:
+    """Build FsdpMuon."""
+    kwargs = _kwargs_from_config(Muon, "muon", config)
+    kwargs["weight_decay_method"] = "decoupled" if config.decoupled_weight_decay else "l2"
+    return FsdpMuon(param_groups, **kwargs)
 
 
 # ===========================================================================
@@ -147,19 +174,12 @@ def _is_muon_excluded(param):
     return not getattr(param, 'use_muon', True) or _is_nonlinear_or_embedding(param)
 
 
-def _get_qkv_split_shapes(model_cfg) -> list[int]:
-    """Compute QKV split shapes from model config."""
-    query_projection_size = (
-        model_cfg.num_attention_heads // model_cfg.num_query_groups * model_cfg.kv_channels
-    )
-    if getattr(model_cfg, 'attention_output_gate', False):
-        return [
-            query_projection_size,
-            query_projection_size,
-            model_cfg.kv_channels,
-            model_cfg.kv_channels,
-        ]
-    return [query_projection_size, model_cfg.kv_channels, model_cfg.kv_channels]
+def _get_qkv_split_shapes(model_cfg, split_qkv_per_head: bool = False) -> list[int]:
+    """Split shapes of one fused QKV group of ``model_cfg``: per projection or per head."""
+    layout = QKVLayout.from_transformer_config(model_cfg)
+    if split_qkv_per_head:
+        return list(layout.per_head_split_shapes)
+    return list(layout.projection_split_shapes)
 
 
 # ===========================================================================
@@ -269,7 +289,10 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         pg_collection: Optional[ProcessGroupCollection] = None,
         tp_mode: Literal["blockwise", "duplicated", "distributed", "auto"] = "duplicated",
         use_syrk: bool = False,
+        split_qkv_per_head: bool = False,
     ) -> None:
+        if split_qkv_per_head and not split_qkv:
+            raise ValueError("split_qkv_per_head requires split_qkv=True")
         if num_ns_steps < 1:
             raise ValueError(f"num_ns_steps must be at least 1, got {num_ns_steps}")
         if use_syrk and not is_emerging_optimizers_min_version(_SYRK_MIN_EO_VERSION):
@@ -284,6 +307,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             tp_group: torch.distributed.ProcessGroup,
             partition_dim: int | None = None,
             tp_mode_this_group: str = tp_mode,
+            scale_shape: tuple[int, int] | None = None,
         ) -> torch.Tensor:
             log_single_rank(
                 logger,
@@ -292,9 +316,14 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 f'{coefficient_type} coefficient, '
                 f'{scale_mode} scale mode, extra_scale_factor={extra_scale_factor}',
             )
-            size = [grad.size(-2), grad.size(-1)]
-            if partition_dim is not None:
-                size[partition_dim] *= get_pg_size(tp_group)
+            if scale_shape is None:
+                size = [grad.size(-2), grad.size(-1)]
+                if partition_dim is not None:
+                    size[partition_dim] *= get_pg_size(tp_group)
+            else:
+                # This overrides only the final Muon scalar; NS still uses grad's physical
+                # shape and partition metadata for its collectives.
+                size = scale_shape
             # Only forward the kwarg when enabled; older emerging_optimizers do not
             # accept it at all, and __init__ has already rejected use_syrk on those.
             ns_kwargs = {"use_syrk": True} if use_syrk else {}
@@ -313,6 +342,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         self.pg_collection = pg_collection
         self.tp_mode = tp_mode
         self.split_qkv = split_qkv
+        self.split_qkv_per_head = split_qkv_per_head
         self.is_qkv_fn = is_qkv_fn
         self.qkv_split_shapes = qkv_split_shapes
         # For the tp_mode="auto" cost model (_resolve_tp_mode / _select_tp_mode).
@@ -321,6 +351,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         self.elem_size = 2 if fp32_matmul_prec == "medium" else 4  # bf16 vs tf32/fp32
         self._tp_mode_cache: Dict[tuple, str] = {}
         self._hw_profile = _hardware_profile() if tp_mode == "auto" else None
+        self._warned_qkv_split_disabled = False
 
         weight_decay_method = "decoupled" if use_decoupled_weight_decay else "l2"
         # Use explicit class call instead of super() so that subclasses with
@@ -381,7 +412,9 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             )
         return self._tp_mode_cache[key]
 
-    def scaled_orthogonalize_fn_with_gtp_remat(self, p, grad, tp_group, partition_dim):
+    def scaled_orthogonalize_fn_with_gtp_remat(
+        self, p, grad, tp_group, partition_dim, qkv_split_shapes=None
+    ):
         """Orthogonalize a (possibly GTP-sharded) momentum, then reshard.
 
         When GTP is inactive this is a plain passthrough to ``scaled_orthogonalize_fn``.
@@ -397,15 +430,22 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         GTP_remat may pad dim 0 for alignment (see gtp_remat_shard_dim0). blockwise and
         duplicated strip the padding before calling scaled_orthogonalize_fn and restore it
         after, since every rank holds a uniform, fully-reconstructed tensor by then.
-        distributed does not: it stays row-sharded through its own collective, where
-        stripping isn't safe (known limitation).
+        distributed keeps the padding needed by its collective, but applies Muon's scale
+        factor using the unpadded logical matrix shape.
+
+        ``qkv_split_shapes`` (when set) runs Newton-Schulz on q, k and v separately. The
+        split needs the whole matrix, so under GTP it is available on the duplicated path
+        only -- blockwise and distributed fall back to whole-matrix NS and warn once.
         """
+        if qkv_split_shapes is not None and not qkv_split_shapes:
+            raise ValueError(
+                "qkv_split_shapes must be None (no split) or non-empty; got an empty sequence"
+            )
+
         # TODO: Clean up code that determines if parameter is a MoE layer and which TP group to use
         is_expert = getattr(p, 'expert_tp', False)
         gtp_remat_group = (
-            (self.pg_collection.expt_gtp_remat if is_expert else self.pg_collection.gtp_remat)
-            if self.pg_collection
-            else None
+            resolve_gtp_remat_group(self.pg_collection, is_expert) if self.pg_collection else None
         )
 
         # Parameters with is_gtp_weight_remat=False are not sharded along the
@@ -420,20 +460,74 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
 
         mode = self.tp_mode
         if mode == "auto":
-            # Scoped to dense (GTP) weights for now; expert weights keep today's default.
-            mode = (
-                self._resolve_tp_mode(p.shape[0] * gtp_remat_size, p.shape[1], gtp_remat_size)
-                if gtp_active and not is_expert
-                else "duplicated"
+            if qkv_split_shapes is not None:
+                # Only duplicated can honor a split; the cost model below doesn't know
+                # that, so pin it here instead of letting the shape decide.
+                mode = "duplicated"
+            else:
+                # Scoped to dense (GTP) weights for now; expert weights keep today's default.
+                mode = (
+                    self._resolve_tp_mode(p.shape[0] * gtp_remat_size, p.shape[1], gtp_remat_size)
+                    if gtp_active and not is_expert
+                    else "duplicated"
+                )
+
+        def scaled_orthogonalize_fn_with_qkv_split(grad):
+            """Orthogonalize `grad`, splitting [q|k|v] first when `qkv_split_shapes` is not None.
+
+            `grad` is always GTP-unsharded -- GTP is inactive, or the caller has already
+            gathered. A GTP row shard would cut q/k/v mid-boundary.
+            """
+            if qkv_split_shapes is None:
+                return self.scaled_orthogonalize_fn(
+                    grad, tp_group, partition_dim, tp_mode_this_group=mode
+                )
+            qkv_rows = sum(qkv_split_shapes)
+            if grad.size(0) % qkv_rows != 0:
+                raise RuntimeError(
+                    f"Muon QKV split shape mismatch: grad_shape={tuple(grad.shape)}, "
+                    f"split_shapes={qkv_split_shapes}"
+                )
+            num_query_groups = grad.size(0) // qkv_rows
+            cols = grad.size(-1)
+            qkv_grads = torch.split(
+                grad.view(num_query_groups, qkv_rows, cols), qkv_split_shapes, dim=1
             )
+            qkv_grads = [
+                self.scaled_orthogonalize_fn(
+                    g.reshape(-1, cols), tp_group, partition_dim, tp_mode_this_group=mode
+                ).view(num_query_groups, -1, cols)
+                for g in qkv_grads
+            ]
+            return torch.cat(qkv_grads, dim=1).view(grad.shape)
 
         if not gtp_active:
-            return self.scaled_orthogonalize_fn(
-                grad, tp_group, partition_dim, tp_mode_this_group=mode
-            )
+            return scaled_orthogonalize_fn_with_qkv_split(grad)
 
         gtp_rank = get_pg_rank(gtp_remat_group)
         pad_length = getattr(p, 'pad_length', 0)
+
+        if qkv_split_shapes is not None and mode != "duplicated":
+            # Fall back, not raise: these configs ran before the qkv fix, so an abort
+            # here would break live jobs.
+            if not self._warned_qkv_split_disabled:
+                self._warned_qkv_split_disabled = True
+                debug_name = getattr(p, '_debug_name', '')
+                log_single_rank(
+                    logger,
+                    logging.WARNING,
+                    f"Muon: split-QKV is disabled for GTP-sharded qkv weights under "
+                    f"tp_mode='{mode}'"
+                    + (f" (auto-resolved from '{self.tp_mode}')" if self.tp_mode == "auto" else "")
+                    + (f", first seen on {debug_name}" if debug_name else "")
+                    + "; blockwise/distributed keep the rows sharded, so the q/k/v "
+                    "boundaries are not available on any rank. These weights get "
+                    "whole-matrix Newton-Schulz, which is NOT the update rule the same "
+                    "model gets at TP1. Pass --muon-tp-mode duplicated for a "
+                    "layout-invariant qkv update, or --muon-no-split-qkv to make the "
+                    "whole-matrix rule explicit at every layout.",
+                )
+            qkv_split_shapes = None
 
         if mode == "blockwise":
             # Local block NS on this rank's GTP row-shard (shape [M/gtp_remat_size, K]):
@@ -457,24 +551,34 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             # holds the same padded tensor), orthogonalize the whole matrix
             # (scaled_orthogonalize_fn handles any TP sharding per tp_mode), reshard dim 0.
             gathered_grad = self._all_gather_tensor(grad, gtp_remat_group, 0)
-            result = self.scaled_orthogonalize_fn(
-                self._strip_pad(gathered_grad, pad_length),
-                tp_group,
-                partition_dim,
-                tp_mode_this_group=mode,
+            result = scaled_orthogonalize_fn_with_qkv_split(
+                self._strip_pad(gathered_grad, pad_length)
             )
             result = self._restore_pad(result, pad_length)
             reshard_size = result.size(0) // gtp_remat_size
             return result[gtp_rank * reshard_size : (gtp_rank + 1) * reshard_size].contiguous()
 
         # distributed: NS via the small-Gram all-reduce (no redundant full-matrix NS).
+        # QKV splitting has already fallen back to this unsplit fused layout above, so
+        # pad_length describes grad's full dim-0 layout here. Keep the physical rows for
+        # the collective, but exclude them from Muon's shape-based scale.
+        scale_shape = None
+        if pad_length:
+            if grad.shape != p.shape:
+                raise RuntimeError(
+                    "Distributed GTP Muon padding requires the momentum and parameter "
+                    f"layouts to match, got grad={tuple(grad.shape)} and p={tuple(p.shape)}"
+                )
+            size = [grad.size(-2) * gtp_remat_size - pad_length, grad.size(-1)]
+            if partition_dim is not None:
+                size[partition_dim] *= get_pg_size(tp_group)
+            scale_shape = (size[0], size[1])
+
         # A momentum with both TP and GTP as sharding axes takes two communication steps: an
         # all-gather that eliminates one axis, then the Gram all-reduce that distributes NS over
         # the other. With GTP as the only sharding axis, the Gram all-reduce is the only
         # communication needed. partition_dim is what says whether TP is a sharding axis here,
         # the same signal scaled_orthogonalize_fn and newton_schulz_tp key off.
-        #
-        # GTP_remat's alignment padding is not corrected for here -- see the class docstring.
         needs_two_step_communication = (
             partition_dim is not None and tp_group is not None and get_pg_size(tp_group) > 1
         )
@@ -482,7 +586,11 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         if not needs_two_step_communication:
             # GTP is the only sharding axis: distribute NS over it on the local dim-0 row shard.
             return self.scaled_orthogonalize_fn(
-                grad, gtp_remat_group, partition_dim=0, tp_mode_this_group=mode
+                grad,
+                gtp_remat_group,
+                partition_dim=0,
+                tp_mode_this_group=mode,
+                scale_shape=scale_shape,
             )
 
         # GTP + TP: distributed NS can only operate over one (group, dim) at a
@@ -499,13 +607,78 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
 
         gathered_grad = self._all_gather_tensor(grad, smaller_group, smaller_dim)
         orthogonalized_grad = self.scaled_orthogonalize_fn(
-            gathered_grad, larger_group, larger_dim, tp_mode_this_group=mode
+            gathered_grad,
+            larger_group,
+            larger_dim,
+            tp_mode_this_group=mode,
+            scale_shape=scale_shape,
         )
         shard_size = orthogonalized_grad.size(smaller_dim) // get_pg_size(smaller_group)
         reshard_rank = get_pg_rank(smaller_group)
         return orthogonalized_grad.narrow(
             smaller_dim, reshard_rank * shard_size, shard_size
         ).contiguous()
+
+    def _orthogonalize_qkv_per_head(self, p, grad, head_split_shapes):
+        """Orthogonalize every head of a split QKV weight on its own.
+
+        ``head_split_shapes`` partitions one group (a query group, or an MLA head) of the
+        TP-local rows. TP shards hold complete groups, so heads never cross a TP boundary;
+        GTP_remat shards may, so every rank of a GTP_remat-sharded weight gathers the TP-local
+        rows first, whichever heads its own shard happens to cut. Heads of equal width are
+        orthogonalized in one batched Newton-Schulz when the installed emerging-optimizers
+        supports it. The result does not depend on TP, GTP or ``tp_mode``.
+        """
+        is_expert = getattr(p, 'expert_tp', False)
+        gtp_remat_group = (
+            resolve_gtp_remat_group(self.pg_collection, is_expert) if self.pg_collection else None
+        )
+        gtp_active = (
+            gtp_remat_group is not None
+            and get_pg_size(gtp_remat_group) > 1
+            and getattr(p, 'is_gtp_weight_remat', False)
+        )
+        pad_length = getattr(p, 'pad_length', 0) if gtp_active else 0
+        rows = grad
+        if gtp_active:
+            rows = self._strip_pad(self._all_gather_tensor(grad, gtp_remat_group, 0), pad_length)
+
+        group_rows = sum(head_split_shapes)
+        if rows.size(0) % group_rows != 0:
+            raise RuntimeError(
+                f"Muon per-head QKV split shape mismatch: rows={rows.size(0)}, "
+                f"head_split_shapes={head_split_shapes}"
+            )
+        num_groups = rows.size(0) // group_rows
+        cols = rows.size(-1)
+        heads = torch.split(rows.view(num_groups, group_rows, cols), head_split_shapes, dim=1)
+        batched = is_emerging_optimizers_min_version(_BATCHED_NS_MIN_EO_VERSION) and (
+            not self.use_syrk or is_emerging_optimizers_min_version(_BATCHED_SYRK_MIN_EO_VERSION)
+        )
+
+        def orthogonalize_heads(stacked):
+            # stacked: [num_heads, head_rows, cols]; plain NS on whole local heads.
+            if batched:
+                return self.scaled_orthogonalize_fn(stacked, None, None, "duplicated")
+            return torch.stack(
+                [self.scaled_orthogonalize_fn(h, None, None, "duplicated") for h in stacked]
+            )
+
+        orthogonalized = [None] * len(heads)
+        for width in dict.fromkeys(head_split_shapes):
+            indices = [i for i, w in enumerate(head_split_shapes) if w == width]
+            stacked = torch.stack([heads[i] for i in indices], dim=1).reshape(-1, width, cols)
+            result = orthogonalize_heads(stacked).view(num_groups, len(indices), width, cols)
+            for j, i in enumerate(indices):
+                orthogonalized[i] = result[:, j]
+        rows = torch.cat(orthogonalized, dim=1).view(-1, cols)
+
+        if gtp_active:
+            rows = self._restore_pad(rows, pad_length)
+            shard_rows = rows.size(0) // get_pg_size(gtp_remat_group)
+            gtp_rank = get_pg_rank(gtp_remat_group)
+            rows = rows[gtp_rank * shard_rows : (gtp_rank + 1) * shard_rows]
+        return rows.contiguous()
 
     def orthogonalize(self, p: torch.Tensor, grad: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         """Orthogonalize the momentum.
@@ -532,39 +705,20 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         if partition_dim == -1:
             partition_dim = None
 
+        # Look up the shapes only. `grad` is still this rank's row shard here, so the
+        # split has to wait until the callee has gathered the whole matrix.
+        qkv_split_shapes = None
         if self.split_qkv and self.is_qkv_fn(p):  # type: ignore[misc]
-            grad_shape = grad.shape
             qkv_split_shapes = getattr(p, "qkv_split_shapes", None)
             if qkv_split_shapes is None:
                 qkv_split_shapes = self.qkv_split_shapes
-            if qkv_split_shapes is None:
+            if not qkv_split_shapes:
                 raise RuntimeError("Muon QKV split requested but qkv_split_shapes is not set")
-            qkv_split_dim = sum(qkv_split_shapes)
-            if grad_shape[0] % qkv_split_dim != 0:
-                raise RuntimeError(
-                    f"Muon QKV split shape mismatch: grad_shape={tuple(grad_shape)}, "
-                    f"split_shapes={qkv_split_shapes}"
-                )
-            log_single_rank(
-                logger,
-                logging.DEBUG,
-                f'qkv split grad shape {grad_shape}, split shapes {qkv_split_shapes}',
-            )
-            num_query_groups = grad_shape[0] // qkv_split_dim
-            qkv_grads = torch.split(
-                grad.view(num_query_groups, qkv_split_dim, -1), qkv_split_shapes, dim=1
-            )
-            qkv_grads = [g.reshape(-1, grad_shape[-1]) for g in qkv_grads]
-
-            qkv_grads = [
-                self.scaled_orthogonalize_fn_with_gtp_remat(p, g, tp_group, partition_dim).view(
-                    num_query_groups, -1, grad_shape[-1]
-                )
-                for g in qkv_grads
-            ]
-            grad = torch.cat(qkv_grads, dim=1).view(grad_shape)
-        else:
-            grad = self.scaled_orthogonalize_fn_with_gtp_remat(p, grad, tp_group, partition_dim)
+            if self.split_qkv_per_head:
+                return self._orthogonalize_qkv_per_head(p, grad, qkv_split_shapes)
+        grad = self.scaled_orthogonalize_fn_with_gtp_remat(
+            p, grad, tp_group, partition_dim, qkv_split_shapes=qkv_split_shapes
+        )
         return grad
 
 
@@ -620,6 +774,7 @@ class TensorParallelAdaptiveMuon(TensorParallelMuon, AdaptiveMuon):
         pg_collection: Optional[ProcessGroupCollection] = None,
         tp_mode: Literal["blockwise", "duplicated", "distributed", "auto"] = "duplicated",
         use_syrk: bool = False,
+        split_qkv_per_head: bool = False,
         moment2_method: Literal["adamuon", "normuon"] = "adamuon",
         beta2: float = 0.95,
         eps: float = 1e-8,
@@ -643,6 +798,7 @@ class TensorParallelAdaptiveMuon(TensorParallelMuon, AdaptiveMuon):
             pg_collection=pg_collection,
             tp_mode=tp_mode,
             use_syrk=use_syrk,
+            split_qkv_per_head=split_qkv_per_head,
         )
         self.scale_mode = scale_mode
         self.extra_scale_factor = extra_scale_factor
@@ -679,12 +835,57 @@ def _kwargs_from_config(optimizer_cls: type, prefix: str, config) -> Dict[str, A
     return kwargs
 
 
+def _muon_config_to_cls(config) -> type:
+    """The ``muon`` registry entry's class.
+
+    ``LayerShardedMuon`` when ``muon_tp_mode == 'layer_sharded'`` (a registry-level class
+    selector, not a TensorParallelMuon runtime mode), ``TensorParallelMuon`` otherwise.
+    """
+    if getattr(config, 'muon_tp_mode', 'duplicated') == 'layer_sharded':
+        from megatron.core.optimizer.layer_sharded_muon import LayerShardedMuon
+
+        return LayerShardedMuon
+    return TensorParallelMuon
+
+
 def _muon_config_to_kwargs(config, model_chunks, pg_collection) -> Dict[str, Any]:
-    """Convert OptimizerConfig to TensorParallelMuon constructor kwargs."""
+    """Convert OptimizerConfig to TensorParallelMuon constructor kwargs.
+
+    Shared by ``adaptive_muon`` (which layers its own kwargs on top), so it never
+    dispatches on ``muon_tp_mode='layer_sharded'``; that lives in
+    :func:`_muon_registry_config_to_kwargs`.
+    """
     kwargs = _kwargs_from_config(TensorParallelMuon, "muon", config)
     kwargs["is_qkv_fn"] = lambda p: getattr(p, "is_qkv", False)
-    kwargs["qkv_split_shapes"] = _get_qkv_split_shapes(model_chunks[0].config)
+    kwargs["qkv_split_shapes"] = _get_qkv_split_shapes(
+        model_chunks[0].config, split_qkv_per_head=kwargs.get("split_qkv_per_head", False)
+    )
     kwargs["pg_collection"] = pg_collection
+    return kwargs
+
+
+def _muon_registry_config_to_kwargs(config, model_chunks, pg_collection) -> Dict[str, Any]:
+    """``config_to_kwargs`` for the ``muon`` registry entry.
+
+    TensorParallelMuon kwargs, plus LayerShardedMuon's own when
+    :func:`_muon_config_to_cls` selects it (the same helper the entry's
+    ``config_to_cls`` uses, so class and kwargs cannot disagree).
+    """
+    kwargs = _muon_config_to_kwargs(config, model_chunks, pg_collection)
+    cls = _muon_config_to_cls(config)
+    if cls is TensorParallelMuon:
+        return kwargs
+    # LayerShardedMuon: its own muon-prefixed kwargs (ns_batch_size, concurrent_groups, ...).
+    kwargs.update(_kwargs_from_config(cls, "muon", config))
+    # Layer sharding routes whole matrices to NS homes and implements no QKV split.
+    if kwargs.pop("split_qkv_per_head", False):
+        raise ValueError("muon_tp_mode='layer_sharded' does not implement per-head split-QKV.")
+    # 'layer_sharded' selected the class; it is not a TensorParallelMuon mode, so the
+    # delegated (empty-homes fallback) path runs the bitwise reference mode instead.
+    kwargs["tp_mode"] = "duplicated"
+    # No config attr for these: the (gtp_remat, tp) axes come from the collection.
+    kwargs["gtp_remat_group"] = getattr(pg_collection, "gtp_remat", None)
+    kwargs["tp_group"] = getattr(pg_collection, "tp", None)
     return kwargs
 
 
@@ -699,8 +900,11 @@ def _default_adam_based_eopt_config_to_kwargs(
     eopt_name, config, model_chunks, pg_collection
 ) -> Dict[str, Any]:
     """Convert OptimizerConfig to default emerging optimizer constructor kwargs."""
-    kwargs = _kwargs_from_config(registry.get_optimizer_cls(eopt_name), eopt_name, config)
-    kwargs["betas"] = (config.adam_beta1, config.adam_beta2)
+    optimizer_cls = registry.get_optimizer_cls(eopt_name)
+    kwargs = _kwargs_from_config(optimizer_cls, eopt_name, config)
+    sig = inspect.signature(optimizer_cls.__init__)
+    if "betas" in sig.parameters:
+        kwargs["betas"] = (config.adam_beta1, config.adam_beta2)
     return kwargs
 
 
@@ -712,7 +916,8 @@ _EMERGING_OPTIMIZERS.update(
         'muon': EmergingOptimizerEntry(
             optimizer_cls=TensorParallelMuon,
             init_state_fn=_eopt_init_state_fn,
-            config_to_kwargs=_muon_config_to_kwargs,
+            config_to_kwargs=_muon_registry_config_to_kwargs,
+            config_to_cls=_muon_config_to_cls,
             default_param_overrides={
                 ParamKey(predicate=ParamPredicate(name="muon_excluded", fn=_is_muon_excluded)): {
                     'optimizer': 'adam'

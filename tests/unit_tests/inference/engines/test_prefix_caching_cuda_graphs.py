@@ -19,6 +19,7 @@ import pytest
 import torch
 
 from megatron.core import parallel_state
+from megatron.core.inference.batch_dimensions_utils import TOKEN_ROUNDER
 from megatron.core.inference.config import InferenceConfig, PrefixCachingEvictionPolicy
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
 from megatron.core.inference.engines import DynamicInferenceEngine
@@ -33,6 +34,7 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.cuda_graphs import CudaGraphManager, _CudagraphGlobalRecord
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -55,6 +57,12 @@ def set_rounder(value):
     DynamicInferenceContext.ROUNDER = value
     DynamicInferenceContext.TOKEN_ROUNDER = value
     DynamicInferenceContext.REQUEST_ROUNDER = value
+
+
+def reset_rounder():
+    DynamicInferenceContext.ROUNDER = TOKEN_ROUNDER
+    DynamicInferenceContext.TOKEN_ROUNDER = TOKEN_ROUNDER
+    DynamicInferenceContext.REQUEST_ROUNDER = 4  # the default in dynamic_context.py
 
 
 @pytest.mark.internal
@@ -103,6 +111,7 @@ class TestPrefixCachingCudaGraphs:
                 parallel_output=True,
                 pre_process=parallel_state.is_pipeline_first_stage(),
                 post_process=parallel_state.is_pipeline_last_stage(),
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
             mamba_config = None
         else:  # hybrid
@@ -130,6 +139,7 @@ class TestPrefixCachingCudaGraphs:
                 hybrid_layer_pattern="M*-",
                 pre_process=parallel_state.is_pipeline_first_stage(),
                 post_process=parallel_state.is_pipeline_last_stage(),
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
             mamba_config = ssm_state_config(model)
 
@@ -237,9 +247,8 @@ class TestPrefixCachingCudaGraphs:
                     ctx.using_cuda_graph_this_step(),
                 )
             )
-            for record in result["finished_request_records"]:
-                merged = record.merge()
-                finished[merged.request_id] = list(merged.generated_tokens)
+            for request in result["finished_requests"]:
+                finished[request.request_id] = list(request.generated_tokens)
 
         if batch_structure in ("prefill", "decode"):
             # Add all 4 requests before first step.
@@ -336,13 +345,14 @@ class TestHybridChunkedPrefillIntermediateState:
 
     @classmethod
     def teardown_class(cls):
-        set_rounder(64)
+        reset_rounder()
         Utils.destroy_model_parallel()
 
     def _create_hybrid_model(self, num_cuda_graphs=None, ssm_mixer="mamba"):
         """Create a hybrid (SSM + attention) model with the requested mixer."""
         cuda_graph_impl = "local" if num_cuda_graphs else "none"
         config = TransformerConfig(
+            flash_attention_version=2,
             params_dtype=torch.bfloat16,
             num_layers=3,
             hidden_size=256,
@@ -366,6 +376,7 @@ class TestHybridChunkedPrefillIntermediateState:
             hybrid_layer_pattern="M*-",
             pre_process=parallel_state.is_pipeline_first_stage(),
             post_process=parallel_state.is_pipeline_last_stage(),
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         ).cuda()
         for param in model.parameters():
             param.data = param.data.to(config.params_dtype)
@@ -483,9 +494,8 @@ class TestHybridChunkedPrefillIntermediateState:
         baseline_outputs = {}
         while baseline_engine.has_unfinished_requests():
             result = baseline_engine.step_modern()
-            for record in result["finished_request_records"]:
-                merged = record.merge()
-                baseline_outputs[merged.request_id] = list(merged.generated_tokens)
+            for request in result["finished_requests"]:
+                baseline_outputs[request.request_id] = list(request.generated_tokens)
 
         # Test: prefix caching + chunked prefill, max_tokens=400.
         test_engine = self._build_engine(
@@ -500,9 +510,8 @@ class TestHybridChunkedPrefillIntermediateState:
         test_outputs = {}
 
         def collect_finished(result):
-            for record in result["finished_request_records"]:
-                merged = record.merge()
-                test_outputs[merged.request_id] = list(merged.generated_tokens)
+            for request in result["finished_requests"]:
+                test_outputs[request.request_id] = list(request.generated_tokens)
 
         # Phase 1: run req0 to completion (seeds cache).
         req0 = self._make_request(0, prompt0, enable_pc=True)
@@ -512,7 +521,7 @@ class TestHybridChunkedPrefillIntermediateState:
 
         # Verify req0 cached its Mamba state.
         assert (
-            len(ctx.mamba_slot_allocator.hash_to_block_id) > 0
+            len(ctx.mamba_slot_allocator.registry.mamba_hash_to_block_id) > 0
         ), "req0 should have cached Mamba state"
 
         # Phase 2: add req1 + req2 simultaneously.
@@ -581,9 +590,8 @@ class TestHybridChunkedPrefillIntermediateState:
         outputs = {}
         while engine.has_unfinished_requests():
             result = engine.step_modern()
-            for record in result["finished_request_records"]:
-                merged = record.merge()
-                outputs[merged.request_id] = list(merged.generated_tokens)
+            for request in result["finished_requests"]:
+                outputs[request.request_id] = list(request.generated_tokens)
 
         # Generation completes and produces the requested number of tokens.
         assert len(outputs[0]) == NUM_TOKENS_TO_GENERATE

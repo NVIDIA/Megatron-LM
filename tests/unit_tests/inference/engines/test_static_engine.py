@@ -3,7 +3,7 @@
 import asyncio
 import random
 import string
-from typing import AsyncGenerator, List, Union
+from typing import AsyncGenerator, List
 from unittest import mock
 
 import pytest
@@ -12,11 +12,7 @@ import torch
 from megatron.core import parallel_state
 from megatron.core.inference.contexts import StaticInferenceContext
 from megatron.core.inference.engines import StaticInferenceEngine
-from megatron.core.inference.inference_request import (
-    DynamicInferenceRequestRecord,
-    InferenceRequest,
-    Status,
-)
+from megatron.core.inference.inference_request import InferenceRequest, Status
 from megatron.core.inference.model_inference_wrappers.gpt.gpt_inference_wrapper import (
     GPTInferenceWrapper,
 )
@@ -27,6 +23,7 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.cuda_graphs import delete_cuda_graphs
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -54,6 +51,7 @@ class StaticInferenceEngineTestHarness:
         self.vocab_size = vocab_size
         self.sequence_length = 64
         transformer_config = TransformerConfig(
+            flash_attention_version=2,
             num_layers=4,
             hidden_size=self.hidden_size,
             num_attention_heads=4,
@@ -77,6 +75,7 @@ class StaticInferenceEngineTestHarness:
             parallel_output=True,
             pre_process=parallel_state.is_pipeline_first_stage(),
             post_process=parallel_state.is_pipeline_last_stage(),
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         ).cuda()
         gpt_model.to(inference_config_params_dtype)
 
@@ -181,6 +180,7 @@ class TestStaticInferenceEngine(StaticInferenceEngineTestHarness):
         self.mock_tokenizer.detokenize.return_value = ''.join(
             random.choices(string.ascii_letters, k=random.randint(4, 10))
         )
+        self.mock_tokenizer.eod = self.vocab_size
         assert hasattr(self.static_engine, 'dynamic_engine'), "Dynamic engine not initialized"
         assert (
             self.static_engine.legacy is False
@@ -191,10 +191,9 @@ class TestStaticInferenceEngine(StaticInferenceEngineTestHarness):
                 prompts = ["" for i in range(batch_size)]
             else:
                 prompts = ["sample" * (i + 1) for i in range(batch_size)]
-            results: List[Union[InferenceRequest, DynamicInferenceRequestRecord]] = (
-                self.static_engine.generate(
-                    prompts, sampling_params=SamplingParams(num_tokens_to_generate=10)
-                )
+            self.mock_tokenizer.detokenize.reset_mock()
+            results: List[InferenceRequest] = self.static_engine.generate(
+                prompts, sampling_params=SamplingParams(num_tokens_to_generate=10)
             )
 
             assert len(results) == batch_size
@@ -207,6 +206,7 @@ class TestStaticInferenceEngine(StaticInferenceEngineTestHarness):
                 ), f"Status should be completed but its {result.status}"
                 assert result.generated_length > 0, f"Generated length should be greater than zero"
                 assert result.generated_text is not None, f'Generated text should not be None'
+            assert self.mock_tokenizer.detokenize.call_count == batch_size
 
     @pytest.mark.asyncio
     async def test_streaming(self):
@@ -358,8 +358,7 @@ class TestStaticInferenceEngineParallel(StaticInferenceEngineTestHarness):
     def test_parallel_inference(self, tp_size, pp_size, ep_size, sequence_parallel):
         if tp_size == 1 and pp_size == 1 and ep_size == 1:
             pytest.skip(reason="Test requires tp_size > 1 or pp_size > 1 or ep_size > 1")
-        elif not torch.distributed.is_initialized():
-            pytest.skip("Distributed not initialized")
+        Utils.initialize_distributed()
         world_size = torch.distributed.get_world_size()
         min_world_size = tp_size * pp_size * ep_size
         if world_size < min_world_size:

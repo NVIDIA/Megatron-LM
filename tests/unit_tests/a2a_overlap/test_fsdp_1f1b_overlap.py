@@ -8,6 +8,7 @@ import torch
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.fully_shard import fully_shard_optimizer
+from megatron.core.pipeline_parallel.fine_grained_activation_offload import PipelineOffloadManager
 from megatron.core.pipeline_parallel.utils import set_streams
 from megatron.core.transformer import TransformerLayer
 from megatron.core.utils import is_te_min_version
@@ -24,7 +25,6 @@ from tests.unit_tests.a2a_overlap.utils import (
     overlap_train_step,
     reset_model,
 )
-from tests.unit_tests.test_utilities import Utils
 
 SEQ_LEN = 32
 VOCAB_SIZE = 128
@@ -40,8 +40,9 @@ class TestFSDP1F1BOverlap:
     weights against standard FSDP forward/backward.
     """
 
-    def setup_method(self, method):
-        Utils.initialize_model_parallel(
+    @pytest.fixture(autouse=True)
+    def model_parallel(self, shared_model_parallel):
+        shared_model_parallel(
             tensor_model_parallel_size=1,
             pipeline_model_parallel_size=1,
             expert_model_parallel_size=4,
@@ -49,7 +50,7 @@ class TestFSDP1F1BOverlap:
         set_streams()
 
     def teardown_method(self, method):
-        Utils.destroy_model_parallel()
+        PipelineOffloadManager.reset_instance()
 
     @pytest.mark.skipif(not is_te_min_version("2.3.0"), reason="Requires TE >= 2.3.0")
     @pytest.mark.parametrize("dispatcher_type,flex_backend", get_valid_dispatcher_configs())
