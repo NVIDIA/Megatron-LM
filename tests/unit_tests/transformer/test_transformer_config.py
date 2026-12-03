@@ -166,6 +166,31 @@ def test_ep_a2a_overlap_keeps_single_mtp_layer_features(overrides: dict):
     assert config.mtp_num_layers == 1
 
 
+def test_ep_overlap_unpaired_layer_post_process_requires_ep_overlap():
+    with pytest.raises(AssertionError, match="overlap_moe_expert_parallel_comm must be enabled"):
+        _make_overlap_config(
+            None,
+            overlap_moe_expert_parallel_comm=False,
+            ep_overlap_unpaired_layer_post_process=True,
+        )
+
+
+def test_ep_overlap_unpaired_layer_post_process_accepts_eager_ep_overlap():
+    config = _make_overlap_config(None, ep_overlap_unpaired_layer_post_process=True)
+
+    assert config.ep_overlap_unpaired_layer_post_process
+
+
+def test_ep_overlap_unpaired_layer_post_process_rejects_te_cuda_graphs():
+    # TE partial CUDA graphs capture the layers in the paired 1F1B order; the flag reorders
+    # the unpaired layers, so a graph replay could reuse an input buffer still in use.
+    assert _make_overlap_config(None, cuda_graph_impl="transformer_engine")
+    with pytest.raises(AssertionError, match="not supported with cuda_graph_impl"):
+        _make_overlap_config(
+            None, cuda_graph_impl="transformer_engine", ep_overlap_unpaired_layer_post_process=True
+        )
+
+
 def test_batch_invariant_backend_rejects_unknown_value_at_construction():
     # Programmatic construction bypasses argparse's Literal choices, so
     # __post_init__ must catch typos before model init.
@@ -780,6 +805,52 @@ def test_sequence_packing_rejects_unknown_scheduler():
 def test_sequence_packing_requires_max_seqlen_per_dp_cp_rank():
     with pytest.raises(ValueError, match="max_seqlen_per_dp_cp_rank"):
         _make_packing_config(max_seqlen_per_dp_cp_rank=None)
+
+
+_PADDED_ROUTING_MOE_KWARGS = dict(
+    num_layers=2,
+    hidden_size=128,
+    num_attention_heads=8,
+    num_moe_experts=8,
+    moe_router_dtype="fp32",
+    fp4="e2m1",
+    moe_token_dispatcher_type="alltoall",
+)
+
+# The canonical flag and its deprecated alias must be validated identically.
+_PADDING_FLAGS = ["moe_router_padding_for_quantization", "moe_router_padding_for_fp8"]
+
+
+def test_moe_router_padding_for_fp8_enables_padding_for_quantization():
+    with pytest.warns(UserWarning, match="moe-router-padding-for-fp8"):
+        config = TransformerConfig(**_PADDED_ROUTING_MOE_KWARGS, moe_router_padding_for_fp8=True)
+
+    assert config.moe_router_padding_for_quantization
+
+
+@pytest.mark.parametrize("padding_flag", _PADDING_FLAGS)
+def test_padded_routing_rejects_moe_preprocess_cuda_graph(padding_flag: str):
+    with pytest.raises(AssertionError, match="moe_preprocess cuda graph is not supported"):
+        TransformerConfig(
+            **_PADDED_ROUTING_MOE_KWARGS,
+            cuda_graph_impl="local",
+            cuda_graph_modules=["moe_router", "moe_preprocess"],
+            **{padding_flag: True},
+        )
+
+
+@pytest.mark.parametrize("padding_flag", _PADDING_FLAGS)
+def test_inference_optimized_moe_rejects_padded_routing(padding_flag: str):
+    with pytest.raises(ValueError, match="do not support padded routing map"):
+        TransformerConfig(
+            **_PADDED_ROUTING_MOE_KWARGS,
+            transformer_impl="inference_optimized",
+            gated_linear_unit=False,
+            normalization="RMSNorm",
+            add_bias_linear=False,
+            moe_router_score_function="sigmoid",
+            **{padding_flag: True},
+        )
 
 
 class TestTransformerConfig:
