@@ -763,7 +763,19 @@ class FsdpParameterGroup:
             # DP-outer axis to reduce, so grads already rest finalized.
             self._install_sharded_grads(self.main_grad)
             return
-        self.main_grad.redistribute(self.main_weight.placements, out=self.pre_optimizer_main_grad)
+        # A redistribute reduces one axis, so reduce the changed axes one at a time, innermost
+        # first: the inner axis reduces the whole accumulator, the outer ones only its shard.
+        # Each step writes in place into a view of the persistent accumulator.
+        target = tuple(self.main_weight.placements)
+        placements = list(self.main_grad.placements)
+        source = self.main_grad
+        for axis in reversed(range(len(placements))):
+            if placements[axis] == target[axis]:
+                continue
+            placements[axis] = target[axis]
+            step = tuple(placements)
+            out = self.pre_optimizer_main_grad if step == target else self.main_grad.view(step)
+            source = source.redistribute(step, out=out)
         self._main_grad_is_stale = True
         self._install_sharded_grads(self.pre_optimizer_main_grad)
 

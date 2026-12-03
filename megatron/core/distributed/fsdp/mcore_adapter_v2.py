@@ -255,10 +255,14 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 gradient=[axis.gradient],
                 optimizer=[axis.optimizer],
             )
-        # Tiny dense units (e.g. a lone norm weight) keep replicated compute weights: an
-        # all-gather of a few KiB still synchronizes the whole data-parallel group.
+        # Tiny dense units (e.g. a lone norm weight) keep replicated compute weights and
+        # accumulate their gradients locally until the step's last microbatch: an all-gather
+        # or reduce-scatter of a few KiB still synchronizes the whole data-parallel group, and
+        # on the reduction stream it holds back the large reductions queued behind it.
         replicated_dense_placements = replace(
-            dense_placements, parameter=[Replicate()] * len(dense_placements.parameter)
+            dense_placements,
+            parameter=[Replicate()] * len(dense_placements.parameter),
+            gradient=[Partial("avg")] * len(dense_placements.gradient),
         )
         expert_dp_mesh, expert_placements = _build_expert_mesh_and_placements(
             config, ddp_config, pg_collection, device_type
