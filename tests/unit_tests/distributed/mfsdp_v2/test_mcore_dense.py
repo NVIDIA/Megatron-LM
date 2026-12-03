@@ -2,6 +2,7 @@
 
 """Dense MCore adapter and optimizer integration tests for MFSDP v2."""
 
+from collections.abc import Callable
 from dataclasses import replace
 
 import pytest
@@ -661,7 +662,7 @@ def test_delayed_wgrad_matches_immediate(
         for _ in range(5)
     ]
 
-    def train(layer, *, delay_wgrad_compute=False):
+    def train(layer, backward_dw: Callable[[], None] | None = None):
         model = FullyShardedDataParallel(
             config=config,
             ddp_config=DistributedDataParallelConfig(
@@ -686,14 +687,12 @@ def test_delayed_wgrad_matches_immediate(
             ),
             [model],
         )
-        optimizer.reload_model_params()
         sharded_weight = layer.weight
 
-        def backward_dw():
-            # TE still needs the full parameter object, even though its storage was released.
-            assert layer.weight is not sharded_weight
-            assert layer.weight.untyped_storage().nbytes() == 0
-            layer.backward_dw()
+        def finish_delayed_wgrad():
+            assert backward_dw is not None
+            backward_dw()
+            # Check the binding before finish_grad_sync() can restore it.
             assert layer.weight is sharded_weight
 
         losses = []
@@ -712,15 +711,20 @@ def test_delayed_wgrad_matches_immediate(
                 forward,
                 num_microbatches=num_microbatches,
                 loss_scale=1 / num_microbatches,
-                delayed_wgrad_compute=backward_dw if delay_wgrad_compute else None,
+                delayed_wgrad_compute=finish_delayed_wgrad if backward_dw is not None else None,
             )
             success, _, _ = optimizer.step()
             assert success
             losses.append(torch.stack(microbatch_losses).mean())
         return torch.stack(losses)
 
+    def backward_dw():
+        # Delayed wgrad needs the full parameter binding, but not its weight storage.
+        assert delayed_layer.weight.untyped_storage().nbytes() == 0
+        delayed_layer.backward_dw()
+
     immediate_losses = train(immediate_layer)
-    delayed_losses = train(delayed_layer, delay_wgrad_compute=True)
+    delayed_losses = train(delayed_layer, backward_dw)
     torch.testing.assert_close(delayed_losses, immediate_losses, rtol=0, atol=0)
 
 
