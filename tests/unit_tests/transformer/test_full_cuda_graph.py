@@ -354,21 +354,68 @@ def test_forward_backward_func_with_full_cuda_graph(mocker):
         ("graph_capture_record_stream_reuse:False,graph_capture_record_stream_reuse:True", True),
     ],
 )
-def test_allocator_reuse_setting_is_read_from_the_allocator(monkeypatch, settings, expected):
+def test_allocator_reuse_setting_falls_back_to_the_settings_string(monkeypatch, settings, expected):
+    """A PyTorch build whose snapshot does not report the flag parses the settings string."""
+    monkeypatch.setattr(torch.cuda.memory, "_snapshot", lambda: {"allocator_settings": {}})
     monkeypatch.setattr(
         torch._C, "_accelerator_getAllocatorSettings", lambda: settings, raising=False
     )
     assert full_cuda_graph.allocator_reuses_marked_blocks_during_capture() is expected
 
 
-def test_allocator_reuse_setting_falls_back_to_the_environment(monkeypatch):
-    """A PyTorch build without the settings accessor still has the environment variable."""
+@pytest.mark.parametrize(
+    "cuda_conf,generic_conf,expected",
+    [
+        ("graph_capture_record_stream_reuse:True", None, True),
+        ("expandable_segments:True", None, False),
+        (None, "graph_capture_record_stream_reuse:True", True),
+        # The CUDA allocator ignores PYTORCH_ALLOC_CONF while PYTORCH_CUDA_ALLOC_CONF is set.
+        (
+            "graph_capture_record_stream_reuse:False",
+            "graph_capture_record_stream_reuse:True",
+            False,
+        ),
+        ("graph_capture_record_stream_reuse:True", "graph_capture_record_stream_reuse:False", True),
+    ],
+)
+def test_allocator_reuse_setting_falls_back_to_the_environment(
+    monkeypatch, cuda_conf, generic_conf, expected
+):
+    """A PyTorch build without either source still has the environment variables."""
+    monkeypatch.setattr(torch.cuda.memory, "_snapshot", lambda: {"allocator_settings": {}})
     monkeypatch.delattr(torch._C, "_accelerator_getAllocatorSettings", raising=False)
-    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
-    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "graph_capture_record_stream_reuse:True")
-    assert full_cuda_graph.allocator_reuses_marked_blocks_during_capture()
-    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    assert not full_cuda_graph.allocator_reuses_marked_blocks_during_capture()
+    for name, value in (
+        ("PYTORCH_CUDA_ALLOC_CONF", cuda_conf),
+        ("PYTORCH_ALLOC_CONF", generic_conf),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    assert full_cuda_graph.allocator_reuses_marked_blocks_during_capture() is expected
+
+
+def test_allocator_reuse_setting_survives_an_unrelated_allocator_update(monkeypatch, caplog):
+    """The effective flag, not the last settings string: a later update without the key keeps it."""
+    reported = torch.cuda.memory._snapshot()["allocator_settings"]
+    if "graph_capture_record_stream_reuse" not in reported:
+        pytest.skip("This PyTorch build does not report graph_capture_record_stream_reuse")
+    original = reported["graph_capture_record_stream_reuse"]
+    # Re-applying the current value is an update without the key that changes nothing else.
+    unrelated_update = f"release_lock_on_cudamalloc:{reported['release_lock_on_cudamalloc']}"
+    monkeypatch.setattr(full_cuda_graph, "_warned_allocator_holds_marked_blocks", False)
+    try:
+        torch.cuda.memory._set_allocator_settings("graph_capture_record_stream_reuse:True")
+        torch.cuda.memory._set_allocator_settings(unrelated_update)
+        assert full_cuda_graph.allocator_reuses_marked_blocks_during_capture()
+        with caplog.at_level("WARNING", logger=full_cuda_graph.logger.name):
+            full_cuda_graph._warn_once_if_allocator_holds_marked_blocks()
+        assert "graph_capture_record_stream_reuse" not in caplog.text
+
+        torch.cuda.memory._set_allocator_settings("graph_capture_record_stream_reuse:False")
+        assert not full_cuda_graph.allocator_reuses_marked_blocks_during_capture()
+    finally:
+        torch.cuda.memory._set_allocator_settings(f"graph_capture_record_stream_reuse:{original}")
 
 
 @pytest.mark.parametrize("reuse", [False, True])
