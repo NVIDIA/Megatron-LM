@@ -159,6 +159,29 @@ def test_ep_a2a_overlap_rejects_unsupported_multi_mtp_features(overrides: dict, 
         _make_overlap_config(2, **overrides)
 
 
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({}, "mtp_hsm_history_in_place requires mtp_hsm"),
+        ({"mtp_hsm": True, "context_parallel_size": 2}, "context or sequence parallelism"),
+        (
+            {"mtp_hsm": True, "tensor_model_parallel_size": 2, "sequence_parallel": True},
+            "context or sequence parallelism",
+        ),
+    ],
+)
+def test_mtp_hsm_history_in_place_rejects_unsupported_configs(overrides: dict, match: str):
+    with pytest.raises(ValueError, match=match):
+        TransformerConfig(
+            num_layers=2,
+            hidden_size=64,
+            num_attention_heads=4,
+            mtp_num_layers=2,
+            mtp_hsm_history_in_place=True,
+            **overrides,
+        )
+
+
 @pytest.mark.parametrize("overrides", [{"mtp_use_repeated_layer": True}, _FULL_RECOMPUTE_OVERRIDES])
 def test_ep_a2a_overlap_keeps_single_mtp_layer_features(overrides: dict):
     config = _make_overlap_config(1, **overrides)

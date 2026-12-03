@@ -319,6 +319,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "mtp_ce_loss_weight": 1.0,
     "mtp_detach_heads": False,
     "mtp_hsm": False,
+    "mtp_hsm_history_in_place": False,
     "mtp_hybrid_override_pattern": None,
     "mtp_kd_logit_temperature": 1.0,
     "mtp_kd_loss_scale": None,

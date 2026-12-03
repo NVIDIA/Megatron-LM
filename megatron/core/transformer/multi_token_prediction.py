@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import warnings
 from contextlib import AbstractContextManager, nullcontext
 from copy import copy, deepcopy
@@ -56,6 +57,7 @@ from megatron.core.utils import (
     get_pg_rank,
     get_pg_size,
     is_torch_min_version,
+    log_single_rank,
     make_tp_sharded_tensor_for_checkpoint,
     make_viewless_tensor,
 )
@@ -69,6 +71,8 @@ if is_torch_min_version("1.13.0"):
     dist_all_gather_func = torch.distributed.all_gather_into_tensor
 else:
     dist_all_gather_func = torch.distributed._all_gather_base
+
+logger = logging.getLogger(__name__)
 
 SUPPORTED_ATTN_MASK = [
     AttnMaskType.padding,
@@ -158,6 +162,125 @@ def _mix_hidden_state_history(
     return torch.where(
         use_newest.expand_as(selected_older), newest_hidden_state.unsqueeze(0), selected_older
     ).squeeze(0)
+
+
+def _mix_hidden_state_history_in_place(
+    history: Tensor,
+    states: List[Tensor],
+    *,
+    sequence_parallel: bool = False,
+    tp_group: Optional[torch.distributed.ProcessGroup] = None,
+    cp_group: Optional[torch.distributed.ProcessGroup] = None,
+    rng_tracker_name: Optional[str] = None,
+) -> Tensor:
+    """``_mix_hidden_state_history`` on unshifted states read through offsets.
+
+    ``history[k]`` holds a copy of ``states[k]`` as its depth produced it; ``states[-1]`` is the
+    newest. On roll_tensor's contiguous path (no packing, no CP, no SP), the older state ``k``
+    that ``_mix_hidden_state_history`` reads is ``states[k]`` shifted left ``len(states) - 1 - k``
+    times with zeros rolled in, so token ``t`` reads row ``t + shift`` of slot ``k``. The same
+    selection draw is made; a token whose pick runs past the sequence end, or lands on an
+    all-zero row, takes the newest state, as the rolled path does. One gather selects every
+    token, with no stacked or rolled copies.
+    """
+    num_older_states = len(states) - 1
+    assert num_older_states > 0, "Hidden State Mixing requires an older state."
+    num_states = num_older_states + 1
+    sequence_length, batch_size, hidden_size = states[-1].shape
+    sequence_parallel_size = get_pg_size(tp_group) if sequence_parallel else 1
+    sequence_parallel_rank = get_pg_rank(tp_group) if sequence_parallel else 0
+    sequence_owner_count = sequence_parallel_size * get_pg_size(cp_group)
+    sequence_owner_rank = get_pg_rank(cp_group) * sequence_parallel_size + sequence_parallel_rank
+
+    device = states[-1].device
+    rng_tracker = tensor_parallel.get_cuda_rng_tracker()
+    rng_context = (
+        rng_tracker.fork(rng_tracker_name or tensor_parallel.get_data_parallel_rng_tracker_name())
+        if rng_tracker.is_initialized()
+        else nullcontext()
+    )
+    with rng_context:
+        all_indices = torch.randint(
+            num_states, (1, sequence_owner_count * sequence_length, batch_size, 1), device=device
+        )
+    owner_start = sequence_owner_rank * sequence_length
+    slots = all_indices[0, owner_start : owner_start + sequence_length, :, 0]
+
+    positions = torch.arange(sequence_length, device=device).view(-1, 1)
+    batch = torch.arange(batch_size, device=device).view(1, -1)
+    source = positions + (num_older_states - slots)
+    flat = (slots * sequence_length + source.clamp_max(sequence_length - 1)) * batch_size + batch
+    newest = (num_older_states * sequence_length + positions) * batch_size + batch
+    rows = history[:num_states].reshape(-1, hidden_size)
+    use_newest = (
+        slots.eq(num_older_states)
+        | source.ge(sequence_length)
+        | ~rows.any(dim=-1).index_select(0, flat.view(-1)).view_as(flat)
+    )
+    flat_index = torch.where(use_newest, newest, flat).view(-1)
+    return _SelectFromHistory.apply(history, flat_index, *states)
+
+
+_hsm_history_in_place_logged: set = set()
+
+
+def _hsm_history_in_place(config: TransformerConfig, packed_seq_params) -> bool:
+    """Whether this forward mixes its HSM history in place (``mtp_hsm_history_in_place``).
+
+    Only roll_tensor's contiguous path is a plain left shift; packed sequences roll per
+    document, so they keep the stacked, rolled history with one warning. Startup validation
+    rules out context and sequence parallelism. Logs once per outcome, on rank 0.
+    """
+    if not config.mtp_hsm_history_in_place:
+        return False
+    key = "fallback" if packed_seq_params is not None else "engaged"
+    if key not in _hsm_history_in_place_logged:
+        _hsm_history_in_place_logged.add(key)
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            (
+                "mtp_hsm_history_in_place: packed sequences roll per document, so the HSM history "
+                "is stacked and rolled"
+                if key == "fallback"
+                else "mtp_hsm_history_in_place: engaged, the HSM history is mixed in place"
+            ),
+        )
+    return key == "engaged"
+
+
+class _SelectFromHistory(torch.autograd.Function):
+    """Rows ``flat_index`` of the ``[n, s, b, h]`` history buffer as ``[s, b, h]``.
+
+    The buffer holds copies of ``states``; gradients flow to ``states``. Every source row is
+    selected by at most one token, so the backward writes each token's gradient into its row
+    of a zero history gradient and hands each state its slot.
+    """
+
+    @staticmethod
+    def forward(ctx, history: Tensor, flat_index: Tensor, *states: Tensor) -> Tensor:
+        """Gather the selected rows."""
+        num_states = len(states)
+        shape = states[-1].shape
+        ctx.save_for_backward(flat_index)
+        ctx.history_shape = (num_states, *shape)
+        return history[:num_states].reshape(-1, shape[-1]).index_select(0, flat_index).view(shape)
+
+    @staticmethod
+    def backward(ctx, grad: Tensor) -> tuple[Optional[Tensor], ...]:
+        """Scatter each token's gradient to the state row it read."""
+        (flat_index,) = ctx.saved_tensors
+        num_states, *shape = ctx.history_shape
+        hidden_size = shape[-1]
+        grad_history = (
+            grad.new_zeros(flat_index.numel() * num_states, hidden_size)
+            .index_copy_(0, flat_index, grad.reshape(-1, hidden_size))
+            .view(ctx.history_shape)
+        )
+        grad_states = tuple(
+            grad_history[k] if ctx.needs_input_grad[k + 2] else None for k in range(num_states)
+        )
+        return (None, None) + grad_states
 
 
 def tie_word_embeddings_state_dict(
@@ -2942,10 +3065,18 @@ class MultiTokenPredictionBlock(MegatronModule):
             hidden_states = hidden_states.detach()
 
         hidden_state_mixing_enabled = self.config.mtp_hsm and self.training
+        sp_group = self.tp_group if self.sequence_parallel else None
+        history_in_place = False
         if hidden_state_mixing_enabled:
             hidden_state_history = [hidden_states]
+            history_in_place = _hsm_history_in_place(self.config, packed_seq_params)
+            if history_in_place:
+                # The unshifted states, copied in once each; the mix reads them by offset.
+                history_buffer = hidden_states.new_empty(
+                    (self.config.mtp_num_layers, *hidden_states.shape)
+                )
+                num_buffered = 0
 
-        sp_group = self.tp_group if self.sequence_parallel else None
         for iteration in range(self.config.mtp_num_layers):
             layer_idx = 0 if self.mtp_use_repeated_layer else iteration
 
@@ -2975,7 +3106,20 @@ class MultiTokenPredictionBlock(MegatronModule):
 
             # Older HSM entries predict earlier targets than the newest entry. Roll
             # them once per depth so all candidates correspond to the same target.
-            if hidden_state_mixing_enabled and len(hidden_state_history) > 1:
+            if history_in_place and len(hidden_state_history) > 1:
+                with torch.no_grad():
+                    for k in range(num_buffered, len(hidden_state_history)):
+                        history_buffer[k].copy_(hidden_state_history[k])
+                num_buffered = len(hidden_state_history)
+                hidden_states_input = _mix_hidden_state_history_in_place(
+                    history_buffer,
+                    hidden_state_history,
+                    sequence_parallel=self.sequence_parallel,
+                    tp_group=self.tp_group,
+                    cp_group=cp_group,
+                    rng_tracker_name=self.hidden_state_mixing_rng_tracker_name,
+                )
+            elif hidden_state_mixing_enabled and len(hidden_state_history) > 1:
                 newest_entry = hidden_state_history[-1]
                 stacked = torch.stack(hidden_state_history[:-1], dim=0)
                 rolled_older_hidden_states = _roll_hidden_state_history(

@@ -614,11 +614,20 @@ class TestMultiTokenPredictionLayer:
             seen_embeddings[1], torch.tensor([2.0, 3.0, 0.0, 0.0]).view(4, 1, 1)
         )
 
+    @pytest.mark.parametrize("in_place", [False, True], ids=["rolled", "in_place"])
     @pytest.mark.parametrize("packed", [False, True])
-    def test_hsm_aligns_history_with_target_tokens(self, monkeypatch, packed):
-        """Each reuse of an older HSM state advances it by one target token."""
+    def test_hsm_aligns_history_with_target_tokens(self, monkeypatch, packed, in_place):
+        """Each reuse of an older HSM state advances it by one target token.
+
+        With mtp_hsm_history_in_place, packed sequences fall back to the rolled history.
+        """
         config = TransformerConfig(
-            num_layers=3, hidden_size=1, num_attention_heads=1, mtp_num_layers=3, mtp_hsm=True
+            num_layers=3,
+            hidden_size=1,
+            num_attention_heads=1,
+            mtp_num_layers=3,
+            mtp_hsm=True,
+            mtp_hsm_history_in_place=in_place,
         )
         seen_inputs = []
 
@@ -684,6 +693,76 @@ class TestMultiTokenPredictionLayer:
         torch.testing.assert_close(
             seen_inputs[2], torch.tensor(expected_twice, dtype=torch.float32).view(5, 1, 1)
         )
+
+    def test_hsm_history_in_place_matches_rolled(self, monkeypatch, caplog):
+        """In-place HSM picks the same rows as the rolled history.
+
+        Outputs are bitwise the same. A state's gradient sums its per-depth parts directly
+        rather than through the chain of rolled copies, so it may differ in the last bit.
+        """
+        monkeypatch.setattr(mtp_module, "_hsm_history_in_place_logged", set())
+
+        class _AffineLayer:
+            def __init__(self, scale):
+                self.scale = scale
+
+            def __call__(self, hidden_states, input_ids, position_ids, padding_mask, **kwargs):
+                return (
+                    hidden_states * self.scale + 1,
+                    input_ids,
+                    position_ids,
+                    padding_mask,
+                    kwargs.get("mtp_input_mask"),
+                )
+
+        def run(in_place):
+            config = TransformerConfig(
+                num_layers=4,
+                hidden_size=8,
+                num_attention_heads=1,
+                mtp_num_layers=4,
+                mtp_hsm=True,
+                mtp_hsm_history_in_place=in_place,
+            )
+            block = types.SimpleNamespace(
+                config=config,
+                training=True,
+                vp_stage=None,
+                pp_rank=0,
+                mtp_use_repeated_layer=False,
+                cp_group=None,
+                tp_group=None,
+                hidden_state_mixing_rng_tracker_name=None,
+                sequence_parallel=False,
+                layers=[_AffineLayer(1.5), _AffineLayer(0.5), _AffineLayer(2.0), _AffineLayer(1.0)],
+            )
+            generator = torch.Generator().manual_seed(7)
+            hidden = torch.randn(16, 3, 8, generator=generator)
+            hidden[[2, 9]] = 0  # all-zero rows take the newest state
+            hidden.requires_grad_(True)
+            torch.manual_seed(11)
+            out = MultiTokenPredictionBlock.forward(
+                block,
+                input_ids=torch.zeros(3, 16, dtype=torch.long),
+                position_ids=torch.zeros(3, 16, dtype=torch.long),
+                hidden_states=hidden,
+                attention_mask=torch.ones(1, 1, 16, 16, dtype=torch.bool),
+            )
+            out.backward(torch.randn(out.shape, generator=generator))
+            return out.detach(), hidden.grad
+
+        out_rolled, grad_rolled = run(False)
+        with caplog.at_level("WARNING", logger=mtp_module.__name__):
+            out_in_place, grad_in_place = run(True)
+            run(True)
+        torch.testing.assert_close(out_in_place, out_rolled, atol=0, rtol=0)
+        torch.testing.assert_close(grad_in_place, grad_rolled)
+        messages = [
+            r.getMessage() for r in caplog.records if "mtp_hsm_history_in_place" in r.getMessage()
+        ]
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        engaged = "mtp_hsm_history_in_place: engaged, the HSM history is mixed in place"
+        assert messages == ([engaged] if rank == 0 else [])  # logged on rank 0 only
 
     def test_mtp_detach_heads_config(self):
         """Test that mtp_detach_heads config defaults to False."""

@@ -131,6 +131,15 @@ class TransformerConfig(ModelParallelConfig):
     since a single depth has nothing to mix. Model constructors validate this
     against the resolved architecture."""
 
+    mtp_hsm_history_in_place: bool = False
+    """Mix the HSM history without stacking or rolling it. Each depth's state is copied once
+    into one [depth, s, b, h] buffer, and every token's pick is read at its target's offset with
+    one gather, instead of stacking the older states and rolling them at every depth. Same
+    selections and outputs; a state's gradient adds its per-depth parts in another order, so
+    it can differ in the last bit. Requires mtp_hsm, and no context or sequence
+    parallelism (their rolls cross ranks). Packed sequences keep the rolled history with one
+    warning; the first in-place mix logs one engagement warning."""
+
     mtp_loss_early_backward: bool = False
     """Run each MTP head's vocabulary projection, cross-entropy and their backward back-to-back
     during the forward pass instead of deferring the backward to the main backward pass.
@@ -4297,6 +4306,14 @@ class TransformerConfig(ModelParallelConfig):
             )
         if self.gtp_remat_hold_mtp_layer_gather and not self.mtp_use_repeated_layer:
             raise ValueError("gtp_remat_hold_mtp_layer_gather requires mtp_use_repeated_layer")
+        if self.mtp_hsm_history_in_place:
+            if not self.mtp_hsm:
+                raise ValueError("mtp_hsm_history_in_place requires mtp_hsm")
+            if self.context_parallel_size > 1 or self.sequence_parallel:
+                raise ValueError(
+                    "mtp_hsm_history_in_place does not support context or sequence "
+                    "parallelism: their HSM rolls cross ranks"
+                )
 
         if self.cuda_graph_thd_max_packed_sequences is not None:
             assert self.sequence_packing_scheduler == "dp_balanced"
