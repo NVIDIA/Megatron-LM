@@ -160,25 +160,10 @@ def inference_model_alloc_context():
     return nullcontext()
 
 
-def refit_inference_model(model, inference_model, args, optimizer) -> int:
+def refit_inference_model(model, inference_model, args) -> int:
     """Copy training weights and return the number of destination pools."""
 
     rl_config = get_run_config().rl
-    if optimizer is not None:
-        # An optimizer step leaves the overlapped parameter all-gathers to the pre-hooks of
-        # the next training forward. The refit reads the model before one runs:
-        # without the gathers it copies the shards this rank does not own from before the step.
-        overlapped_chunks = [
-            model_chunk
-            for model_chunk in model
-            if isinstance(model_chunk, DistributedDataParallel)
-            and model_chunk.ddp_config.overlap_param_gather
-        ]
-        if overlapped_chunks:
-            with torch.no_grad():
-                optimizer.prepare_model_params_for_param_sync()
-                for model_chunk in overlapped_chunks:
-                    model_chunk.start_param_sync(force_sync=True)
     num_dst_pools, dst_pool_index = disagg_refit_pools(args.inference_shards, args.world_size)
     prepare_swap_model_weights(
         src_model=model,
@@ -857,6 +842,20 @@ def colocated_inference(
     train_state = get_train_state()
     nvtx_range = get_nvtx_range()
 
+    if optimizer is not None:
+        # An optimizer step leaves the overlapped parameter all-gathers to the next training
+        # forward. Finish them before the offload below, which takes away what some of them
+        # need. Once: neither the refit nor the inference mode repeats it.
+        with torch.no_grad(), nvtx_range("rl/synchronize-inference-parameters", time=True):
+            optimizer.prepare_model_params_for_param_sync()
+            for model_chunk in model:
+                # Non-overlapped gathers already completed in optimizer.step().
+                if (
+                    isinstance(model_chunk, DistributedDataParallel)
+                    and model_chunk.ddp_config.overlap_param_gather
+                ):
+                    model_chunk.start_param_sync(force_sync=True)
+
     if cfg.rl.rl_offload_optimizer_during_inference:
         with nvtx_range("rl/offload-optimizer-before-inference", time=True):
             if not cfg.rl.rl_training_cuda_graphs:
@@ -876,7 +875,7 @@ def colocated_inference(
         with nvtx_range("rl/prefetch-weights-to-gpu", time=True):
             inf_core = unwrap_model(inference_model[0])
             _maybe_prefetch_separate_inference_model_weights(inf_core, to_cpu=False)
-        num_dst_pools = refit_inference_model(model, inference_model, args, optimizer)
+        num_dst_pools = refit_inference_model(model, inference_model, args)
         if cfg.rl.rl_verify_model_weights_swap and num_dst_pools == 1:
             verify_model_weights_swap(
                 train_model=model,
@@ -892,7 +891,7 @@ def colocated_inference(
         loop = get_asyncio_loop()
         with megatron_rl_inference_mode(
             inference_model,
-            optimizer,
+            None,  # synchronized and offloaded above
             args.cuda_graph_impl,
             False, # offload optimizer during rollout collection is handled above
             training_model=model if has_separate_inference_model else None,
@@ -3151,7 +3150,17 @@ def evaluate_rollouts(
         # Swap the training weights onto the inference model first.
         inf_core = unwrap_model(inference_model[0])
         _maybe_prefetch_separate_inference_model_weights(inf_core, to_cpu=False)
-        refit_inference_model(model, inference_model, get_args(), optimizer)
+        if optimizer is not None:
+            # The refit reads the training weights: finish their overlapped gathers first.
+            with torch.no_grad():
+                optimizer.prepare_model_params_for_param_sync()
+                for model_chunk in model:
+                    if (
+                        isinstance(model_chunk, DistributedDataParallel)
+                        and model_chunk.ddp_config.overlap_param_gather
+                    ):
+                        model_chunk.start_param_sync(force_sync=True)
+        refit_inference_model(model, inference_model, get_args())
         eval_model, training_model = inference_model, model
     evaluate_and_print_results_rl(
         eval_model,
@@ -3259,7 +3268,7 @@ def calculate_grpo_loss(
 @contextmanager
 def megatron_rl_inference_mode(
     model: list[LanguageModule],
-    optimizer: MegatronOptimizer,
+    optimizer: Optional[MegatronOptimizer],
     cuda_graph_impl: str,
     offload_optimizer_during_inference: bool,
     training_model: Optional[list[LanguageModule]] = None,
@@ -3268,7 +3277,8 @@ def megatron_rl_inference_mode(
 
     Args:
         model: model to prepare for inference (may be separate inference model).
-        optimizer: optimizer used to train the model.
+        optimizer: optimizer used to train the model; None when the caller has synchronized
+            its parameters and offloaded it.
         cuda_graph_impl: which cuda graph implementation to use.
         offload_optimizer_during_inference: move optimizer to cpu during inference or not.
         training_model: training model (if separate from inference model). Used to offload

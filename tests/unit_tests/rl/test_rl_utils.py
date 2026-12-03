@@ -84,7 +84,7 @@ def test_disagg_refit_reads_migrated_rl_config(monkeypatch):
         patch.object(rl_utils, "prepare_swap_model_weights") as prepare,
         patch.object(rl_utils, "swap_model_weights") as swap,
     ):
-        assert rl_utils.refit_inference_model(model, inference_model, args, None) == 2
+        assert rl_utils.refit_inference_model(model, inference_model, args) == 2
     pools.assert_called_once_with(args.inference_shards, args.world_size)
     prepare.assert_called_once_with(
         src_model=model,
@@ -105,34 +105,55 @@ def test_disagg_refit_reads_migrated_rl_config(monkeypatch):
         pass
 
 
-def test_refit_finishes_overlapped_param_gather(monkeypatch):
-    """An overlapped chunk holds the previous step in other ranks' shards until its gather."""
-    staged = [2]  # the optimizer stages the new value; a gather publishes it only when forced
+@pytest.mark.parametrize("separate", [False, True])
+def test_colocated_inference_finishes_param_gathers_before_the_offload(monkeypatch, separate):
+    """An overlapped chunk holds the previous step in other ranks' shards until its gather. The
+    gathers finish while the optimizer state and the gradient buffers are on the device, once:
+    the inference mode is given no optimizer to synchronize again."""
+    events = []
+
+    class Entered(Exception):
+        pass
+
+    def inference_mode(inference_model, optimizer, *args, **kwargs):
+        events.append(("inference", optimizer))
+        raise Entered
 
     def training_chunk(overlap):
         chunk = MagicMock(spec=DistributedDataParallel)
         chunk.ddp_config = SimpleNamespace(overlap_param_gather=overlap)
-        chunk.weight = [10, 2 if overlap else 20]
-        chunk.start_param_sync.side_effect = lambda force_sync: chunk.weight.__setitem__(
-            1, staged[-1] if force_sync else 2
+        chunk.start_param_sync.side_effect = lambda force_sync: events.append(
+            ("gather", force_sync)
         )
         return chunk
 
-    model, inference_model = [training_chunk(True), training_chunk(False)], []
-    monkeypatch.setattr(rl_utils, "get_run_config", lambda: SimpleNamespace(rl=RLConfig()))
-    monkeypatch.setattr(rl_utils, "disagg_refit_pools", lambda *_: (1, 0))
-    monkeypatch.setattr(rl_utils, "prepare_swap_model_weights", MagicMock())
-    monkeypatch.setattr(
-        rl_utils,
-        "swap_model_weights",
-        lambda src, dst, *args, **kwargs: dst.extend(list(chunk.weight) for chunk in src),
-    )
-    args = SimpleNamespace(inference_shards=None, world_size=1)
-    optimizer = MagicMock()
-    optimizer.prepare_model_params_for_param_sync.side_effect = lambda: staged.append(20)
-    rl_utils.refit_inference_model(model, inference_model, args, optimizer)
-    assert inference_model == [[10, 20], [10, 20]]
-    model[1].start_param_sync.assert_not_called()
+    model, optimizer = [training_chunk(True), training_chunk(False)], MagicMock()
+    optimizer.prepare_model_params_for_param_sync.side_effect = lambda: events.append("stage")
+    model[0].offload_grad_buffers.side_effect = lambda: events.append("offload gradients")
+    optimizer.offload_to_cpu.side_effect = lambda: events.append("offload optimizer")
+    rl_config = RLConfig(rl_offload_optimizer_during_inference=True)
+    monkeypatch.setattr(rl_utils, "get_args", lambda: SimpleNamespace(cuda_graph_impl="none"))
+    monkeypatch.setattr(rl_utils, "get_run_config", lambda: SimpleNamespace(rl=rl_config))
+    monkeypatch.setattr(rl_utils, "get_train_state", MagicMock())
+    monkeypatch.setattr(rl_utils, "get_nvtx_range", lambda: lambda *a, **k: nullcontext())
+    monkeypatch.setattr(rl_utils, "get_asyncio_loop", MagicMock())
+    monkeypatch.setattr(rl_utils, "unwrap_model", MagicMock())
+    monkeypatch.setattr(rl_utils, "_maybe_prefetch_separate_inference_model_weights", MagicMock())
+    monkeypatch.setattr(rl_utils, "refit_inference_model", lambda *a: events.append("refit") or 1)
+    monkeypatch.setattr(rl_utils, "megatron_rl_inference_mode", inference_mode)
+
+    with pytest.raises(Entered):
+        rl_utils.colocated_inference(
+            model, ["inference"] if separate else None, optimizer, n_prompts=2, samples_per_group=1
+        )
+    assert events == [
+        "stage",
+        ("gather", True),  # the overlapped chunk alone
+        "offload gradients",
+        "offload optimizer",
+        *(["refit"] if separate else []),
+        ("inference", None),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -253,6 +274,8 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
     attached; without one it scores the training model as-is."""
     calls = []
     inf_core = object()
+    optimizer = MagicMock()
+    optimizer.prepare_model_params_for_param_sync.side_effect = lambda: calls.append("stage")
     monkeypatch.setattr(rl_utils, "get_args", lambda: "args")
     monkeypatch.setattr(
         rl_utils, "unwrap_model", lambda chunk: calls.append(("unwrap", chunk)) or inf_core
@@ -263,7 +286,7 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
         lambda core, *, to_cpu: calls.append(("prefetch", core, to_cpu)),
     )
     monkeypatch.setattr(
-        rl_utils, "refit_inference_model", lambda m, im, a, o: calls.append(("refit", m, im, a, o))
+        rl_utils, "refit_inference_model", lambda m, im, a: calls.append(("refit", m, im, a))
     )
 
     def evaluate(*args, **kwargs):
@@ -275,7 +298,7 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
     rl_utils.evaluate_rollouts(
         model=["train"],
         inference_model=["inf"] if separate else None,
-        optimizer="optimizer",
+        optimizer=optimizer,
         prefix="iteration 3 on validation set",
         iteration=3,
         verbose=True,
@@ -287,11 +310,12 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
         assert calls == [
             ("unwrap", "inf"),
             ("prefetch", inf_core, False),
-            ("refit", ["train"], ["inf"], "args", "optimizer"),
-            ("eval", (["inf"], "optimizer", 3), eval_kwargs),
+            "stage",  # the training weights' gathers finish before the refit reads them
+            ("refit", ["train"], ["inf"], "args"),
+            ("eval", (["inf"], optimizer, 3), eval_kwargs),
         ]
     else:
-        assert calls == [("eval", (["train"], "optimizer", 3), eval_kwargs)]
+        assert calls == [("eval", (["train"], optimizer, 3), eval_kwargs)]
 
 
 class MockModel(LanguageModule):

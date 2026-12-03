@@ -148,7 +148,7 @@ class _ScriptedAgent(RewardOnlyAgent):
     """Prompt i's episodes play goldens[i] in turn, greedy last: a reward or an exception."""
 
     async def evaluation_prompts(self, num_prompts, validation=False):
-        return [(f't{i}', golden) for i, golden in enumerate(self.goldens)]
+        return [(f"t{i}", golden) for i, golden in enumerate(self.goldens)]
 
     async def get_reward(self, response, golden, finish_reason):
         outcome = golden.pop(0)
@@ -159,7 +159,7 @@ class _ScriptedAgent(RewardOnlyAgent):
 
 def test_pass_at_evaluation_drops_failed_episodes_and_caps_concurrency():
     def evaluate(cap, goldens):
-        agent = _ScriptedAgent(env_id='e', max_k=2, max_concurrent_eval_episodes=cap)
+        agent = _ScriptedAgent(env_id="e", max_k=2, max_concurrent_eval_episodes=cap)
         agent.goldens = goldens
         interface = MockInferenceInterface()
         request = EvaluationRequest(inference_interface=interface, num_prompts=len(goldens))

@@ -45,11 +45,11 @@ class PassAtEvaluationResponse(EvaluationResponse[PassAtEvaluationResult]):
         if self.results:
             pass_at_k_keys = dict.fromkeys(k for el in self.results for k in el.pass_at)
             for k in pass_at_k_keys:
-                metrics[f'pass_at_{k}'] = [el.pass_at[k] for el in self.results if k in el.pass_at]
+                metrics[f"pass_at_{k}"] = [el.pass_at[k] for el in self.results if k in el.pass_at]
             rewards = [el.greedy_reward for el in self.results if el.greedy_reward is not None]
             if rewards:
-                metrics['greedy_reward'] = rewards
-            metrics['failed_samples'] = [el.failed_samples for el in self.results]
+                metrics["greedy_reward"] = rewards
+            metrics["failed_samples"] = [el.failed_samples for el in self.results]
         return metrics
 
 
@@ -81,7 +81,7 @@ class PassAtEvaluationAgent(EvaluationAgent, ABC):
             type(self).__name__,
             self.env_id,
             kind,
-            golden['problem_id'] if golden and 'problem_id' in golden else None,
+            golden["problem_id"] if golden and "problem_id" in golden else None,
             type(error).__name__,
             error,
         )
@@ -98,7 +98,7 @@ class PassAtEvaluationAgent(EvaluationAgent, ABC):
         for failure in failures:
             if not isinstance(failure, Exception):
                 raise failure
-            self._log_failed_episode(golden, 'sampled', failure)
+            self._log_failed_episode(golden, "sampled", failure)
         if not responses:
             raise failures[0]
 
@@ -127,7 +127,7 @@ class PassAtEvaluationAgent(EvaluationAgent, ABC):
         try:
             greedy_responses = await self._capped_evaluation(prompt, golden, greedy_request)
         except Exception as e:
-            self._log_failed_episode(golden, 'greedy', e)
+            self._log_failed_episode(golden, "greedy", e)
             greedy_responses = None
         assert (
             greedy_responses is None or len(greedy_responses.results) == 1
