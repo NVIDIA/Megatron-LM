@@ -2,6 +2,7 @@
 
 """Batched pipeline communication retains eager fences and supports graph replay."""
 
+from contextlib import ExitStack
 from unittest.mock import Mock, patch
 
 import pytest
@@ -48,7 +49,8 @@ def test_batched_p2p_waits_requests_and_only_synchronizes_eagerly(capturing):
 def test_batched_p2p_full_cuda_graph_replays_changed_inputs():
     """Capture real NCCL sends/receives with the default eager race-condition fence enabled."""
     Utils.initialize_model_parallel(pipeline_model_parallel_size=2)
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(Utils.destroy_model_parallel)
         group = parallel_state.get_pipeline_model_parallel_group()
         config = ModelParallelConfig(
             pipeline_model_parallel_size=2,
@@ -73,6 +75,10 @@ def test_batched_p2p_full_cuda_graph_replays_changed_inputs():
             exchange()
         torch.distributed.barrier()
         graph = torch.cuda.CUDAGraph()
+        # The captured sends and receives keep the PP communicator alive. On exit,
+        # drain this rank's GPU and reset the graph before destroying the groups.
+        cleanup.callback(graph.reset)
+        cleanup.callback(torch.cuda.synchronize, inputs.device)
         with torch.cuda.graph(graph):
             output = exchange()
         for iteration in range(4):
@@ -81,5 +87,3 @@ def test_batched_p2p_full_cuda_graph_replays_changed_inputs():
             torch.cuda.synchronize()
             expected = torch.full_like(output, float((1 - group.rank() + iteration + 2) ** 2))
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
-    finally:
-        Utils.destroy_model_parallel()
