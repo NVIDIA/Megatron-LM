@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Register the supported DeepSeek-V3, GPT-OSS, Inkling 2, Llama, Nemotron and Qwen conversion families."""
+"""Register the supported conversion families."""
 
 from packaging.version import Version as _Version
 from transformers import __version__ as _transformers_version
