@@ -286,6 +286,156 @@ class TestDSAIndexShareHelpers:
         assert not hasattr(shared_attention_mask, DSAttention._HOLDER_ATTR)
         assert not hasattr(shared_attention_mask, DSAttention._LENGTH_HOLDER_ATTR)
 
+    @pytest.mark.parametrize(
+        "reuse,offload,packed,use_reentrant",
+        [
+            (False, False, False, True),
+            (True, False, False, True),
+            (False, True, False, True),
+            (True, True, False, True),
+            (True, True, True, True),
+            (True, False, False, False),
+        ],
+        ids=["off", "reuse", "offload", "reuse-offload", "packed", "non-reentrant"],
+    )
+    def test_full_recompute_reuses_first_forward_topk(
+        self, monkeypatch, reuse, offload, packed, use_reentrant
+    ):
+        indexer_calls = [0]
+
+        class Indexer(torch.nn.Module):
+            def __init__(self, config, pg_collection):
+                super().__init__()
+
+            def forward_before_topk(self, x, qr, packed_seq_params):
+                indexer_calls[0] += 1
+                return x.unsqueeze(2), x, x.new_ones(x.shape[:2] + (1,))
+
+        config = SimpleNamespace(
+            dsa_indexer_topk=2,
+            dsa_indexer_topk_freq=2,
+            dsa_indexer_skip_topk_offset=0,
+            dsa_indexer_loss_coeff=0.0,
+            dsa_indexer_use_sparse_loss=False,
+            dsa_indexer_scoring_relu=False,
+            dsa_indexer_reuse_checkpoint_topk=reuse,
+            dsa_indexer_offload_checkpoint_topk=offload,
+            dsa_kernel_backend="none",
+            attention_backend="unfused",
+            experimental_attention_variant="dsa",
+            kv_channels=4,
+            sequence_parallel=False,
+            calculate_per_token_loss=False,
+            fp8=False,
+            fp4=False,
+            enable_mhc_connections=False,
+            distribute_saved_activations=False,
+            recompute_method="uniform",
+            recompute_num_layers=1,
+        )
+
+        class Layer(torch.nn.Module):
+            def __init__(self, layer_number):
+                super().__init__()
+                self.layer_number = layer_number
+                self.attention = DSAttention(
+                    config=config,
+                    submodules=DSAttentionSubmodules(indexer=Indexer),
+                    layer_number=layer_number,
+                    attn_mask_type=AttnMaskType.causal,
+                    attention_type="self",
+                    softmax_scale=1.0,
+                    pg_collection=SimpleNamespace(),
+                )
+
+            def forward(self, hidden_states, attention_mask, packed_seq_params, **_kwargs):
+                query = hidden_states.unsqueeze(2)
+                out = self.attention(
+                    query,
+                    query,
+                    query,
+                    attention_mask,
+                    hidden_states,
+                    hidden_states,
+                    attn_mask_type=AttnMaskType.causal,
+                    packed_seq_params=packed_seq_params,
+                )
+                return hidden_states + out
+
+        # Layers 1 and 3 compute top-k, layers 2 and 4 share it.
+        block = SimpleNamespace(
+            config=config,
+            layers=[Layer(n) for n in range(1, 5)],
+            num_layers_per_pipeline_rank=4,
+            pg_collection=SimpleNamespace(tp=None),
+        )
+        monkeypatch.setattr(
+            "megatron.core.transformer.utils.tensor_parallel.checkpoint",
+            lambda function, _distribute, *args: torch.utils.checkpoint.checkpoint(
+                function, *args, use_reentrant=use_reentrant
+            ),
+        )
+
+        # On GPU, offload really moves the shared top-k to host memory and back.
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+        def make_packed_seq_params():
+            # Two packed sequences, and a new object per forward, as each microbatch gets.
+            if not packed:
+                return None
+            cu_seqlens = torch.tensor([0, 3, 6], dtype=torch.int32, device=device)
+            return PackedSeqParams(
+                qkv_format="thd",
+                cu_seqlens_q=cu_seqlens,
+                cu_seqlens_kv=cu_seqlens,
+                max_seqlen_q=3,
+                max_seqlen_kv=3,
+            )
+
+        torch.manual_seed(0)
+        inputs = [torch.randn(6, 1, 4, device=device, requires_grad=True) for _ in range(2)]
+        carriers = [make_packed_seq_params() for _ in inputs]
+        outputs = [
+            checkpointed_forward(
+                block,
+                hidden_states=hidden_states,
+                attention_mask=None,
+                context=None,
+                context_mask=None,
+                rotary_pos_emb=torch.empty(1),
+                attention_bias=None,
+                packed_seq_params=carrier,
+                use_inner_quantization_context=False,
+            )
+            for hidden_states, carrier in zip(inputs, carriers)
+        ]
+        if packed:
+            # Between the forward and its backward, the packed carrier holds layer 1 and 3's
+            # top-k, in host memory with offload.
+            for carrier in carriers:
+                holder = getattr(carrier, DSAttention._HOLDER_ATTR)
+                assert sorted(holder) == [1, 3]
+                expected_device = "cpu" if offload else torch.device(device).type
+                assert all(t.device.type == expected_device for t in holder.values())
+        for output in outputs:  # Both forwards run before either backward, as under 1F1B.
+            output.square().sum().backward()
+
+        # The recompute reruns the indexer only without reuse; the gradients stay the same.
+        # Non-reentrant checkpoint runs the first forward with grad enabled, and reuse still works.
+        assert indexer_calls[0] == (4 if reuse else 8)
+        if packed and reuse:
+            for carrier in carriers:  # Every first-forward top-k was reused exactly once.
+                assert getattr(carrier, DSAttention._FIRST_CALL_ATTR) == set()
+        torch.manual_seed(0)
+        expected = [torch.randn(6, 1, 4, device=device, requires_grad=True) for _ in range(2)]
+        for hidden_states in expected:
+            carrier = make_packed_seq_params()
+            for layer in block.layers:
+                hidden_states = layer(hidden_states, None, carrier)
+            hidden_states.square().sum().backward()
+        for actual, reference in zip(inputs, expected):
+            torch.testing.assert_close(actual.grad, reference.grad)
+
 
 def _build_packed_causal_mask_for_test(
     query_idx: torch.Tensor, key_idx: torch.Tensor, cu_seqlens: torch.Tensor

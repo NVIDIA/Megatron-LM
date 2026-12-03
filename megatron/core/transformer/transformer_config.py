@@ -395,6 +395,16 @@ class TransformerConfig(ModelParallelConfig):
 
     dsa_indexer_skip_topk_offset: int = 0
     """Layer offset for DSA cross-layer top-k sharing."""
+
+    dsa_indexer_reuse_checkpoint_topk: bool = False
+    """Under activation recompute, the recompute of a top-k computing layer reuses the top-k of its
+    first forward instead of rerunning the indexer. Requires dsa_indexer_topk_freq > 1 and no
+    indexer loss."""
+
+    dsa_indexer_offload_checkpoint_topk: bool = False
+    """Under full activation recompute, hold each forward's shared top-k in pinned host memory
+    until its recompute. Requires dsa_indexer_topk_freq > 1."""
+
     dsa_fwd_use_dense_attn: bool = False
     """Whether DSA min-memory backends use dense GQA attention forward for indexer warmup."""
 
@@ -2241,6 +2251,17 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "dsa_indexer_skip_topk_offset must be non-negative, got "
                     f"{self.dsa_indexer_skip_topk_offset}."
+                )
+            if (
+                self.dsa_indexer_reuse_checkpoint_topk or self.dsa_indexer_offload_checkpoint_topk
+            ) and self.dsa_indexer_topk_freq <= 1:
+                raise ValueError(
+                    "dsa_indexer_reuse_checkpoint_topk and dsa_indexer_offload_checkpoint_topk "
+                    "require dsa_indexer_topk_freq > 1."
+                )
+            if self.dsa_indexer_reuse_checkpoint_topk and (self.dsa_indexer_loss_coeff or 0.0) > 0:
+                raise ValueError(
+                    "dsa_indexer_reuse_checkpoint_topk requires dsa_indexer_loss_coeff=0."
                 )
             if self.dsa_indexer_kpool < 1:
                 raise ValueError(
