@@ -552,7 +552,24 @@ class DBuffer:
                         "Symmetric-memory allgather() requires equal shard sizes."
                     )
                 chunks = self._peer_chunks(view, input_placements, axis)
-                dist.all_gather(chunks, inp.local_buffer, group=group)
+                sizes = [chunk.numel() for chunk in chunks]
+                width = max(sizes)
+                # Keep the existing path when equal-size staging would more than
+                # double the payload. Temporary padding does not change ownership.
+                if not width or width * len(chunks) > 2 * sum(sizes):
+                    dist.all_gather(chunks, inp.local_buffer, group=group)
+                else:
+                    send = inp.local_buffer.new_zeros(width)
+                    send[: inp.local_buffer.numel()].copy_(inp.local_buffer)
+                    received = inp.local_buffer.new_empty(width * len(chunks))
+                    dist.all_gather_into_tensor(received, send, group=group)
+                    destinations = []
+                    sources = []
+                    for peer, (chunk, size) in enumerate(zip(chunks, sizes, strict=True)):
+                        if size:
+                            destinations.append(chunk)
+                            sources.append(received.narrow(0, peer * width, size))
+                    torch._foreach_copy_(destinations, sources)
             inp = view
         return out
 
