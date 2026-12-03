@@ -561,6 +561,13 @@ def _indexer_forward(
       Q descale and score scale are folded into FP32 head weights.
     """
     if scoring_precision == "fp8":
+        capability = _current_sm()
+        if capability[0] != 9:
+            raise ValueError(
+                "DSA indexer scoring_precision='fp8' requires SM90 (Hopper); "
+                f"got SM{capability[0]}{capability[1]}. "
+                "SM100 MXFP8 block scaling is not equivalent to per-vector FP8 scaling."
+            )
         q_fp8, q_scale = _fp8_ue8m0_quantize_last_dim(index_q)
         k_fp8, k_scale = _fp8_ue8m0_quantize_last_dim(index_k)
         # cuDNN SM90 treats FP32 weights as already scaled by Q descale and sm_scale.

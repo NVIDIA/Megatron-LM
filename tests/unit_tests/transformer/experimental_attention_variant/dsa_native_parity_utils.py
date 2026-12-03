@@ -583,6 +583,8 @@ def run_fused_dsa_fp8_integration(*, seqlen: int, rope_fp32: bool) -> None:
     from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels
 
     _skip_if_backend_unavailable("cudnn")
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("Native per-vector FP8 scoring requires SM90 (Hopper)")
 
     Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
     try:

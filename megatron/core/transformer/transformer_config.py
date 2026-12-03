@@ -455,8 +455,9 @@ class TransformerConfig(ModelParallelConfig):
 
     dsa_indexer_scoring_precision: Literal["bf16", "fp8"] = "bf16"
     """Precision of the cuDNN DSA indexer scoring matmul. "fp8" quantizes query/key to E4M3 with
-    UE8M0 per-vector scales; requires the cuDNN backend and ``dsa_indexer_loss_coeff=0``. Enable
-    ``dsa_indexer_rope_fp32`` alongside it to keep the preprocessing in FP32 as well."""
+    UE8M0 per-vector scales; requires SM90 (Hopper), the cuDNN backend, and
+    ``dsa_indexer_loss_coeff=0``. SM100 MXFP8 block scaling is not an equivalent substitute.
+    Enable ``dsa_indexer_rope_fp32`` alongside it to keep the preprocessing in FP32 as well."""
 
     dsa_indexer_weights_proj_use_quantization: bool = True
     """Whether ``DSAIndexer`` weights projection follows the enclosing FP8/FP4

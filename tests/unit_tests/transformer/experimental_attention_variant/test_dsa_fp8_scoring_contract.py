@@ -6,6 +6,16 @@ import torch
 from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels as kernels
 
 
+@pytest.mark.parametrize("capability", [(8, 0), (10, 0)])
+def test_fp8_scoring_rejects_unsupported_architecture(monkeypatch, capability):
+    monkeypatch.setattr(kernels, "_current_sm", lambda: capability)
+    operand = torch.empty(0)
+    with pytest.raises(ValueError, match=f"requires SM90.*SM{capability[0]}{capability[1]}"):
+        kernels._indexer_forward(
+            operand, operand, operand, ratio=1, sm_scale=1.0, scoring_precision="fp8"
+        )
+
+
 def _operands():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("Native FP8 folded-weight contract requires SM90")

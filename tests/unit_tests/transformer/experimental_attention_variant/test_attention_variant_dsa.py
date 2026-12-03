@@ -2743,9 +2743,12 @@ class TestDSAIndexer:
             parser.parse_args(["--dsa-indexer-scoring-precision", "int4"])
 
     @staticmethod
-    def _scoring_skip():
-        if torch.cuda.get_device_capability() < (9, 0):
+    def _scoring_skip(scoring_precision="bf16"):
+        capability = torch.cuda.get_device_capability()
+        if capability < (9, 0):
             pytest.skip("cuDNN DSA scoring requires SM90+ (Hopper or later)")
+        if scoring_precision == "fp8" and capability[0] != 9:
+            pytest.skip("Native per-vector FP8 scoring requires SM90 (Hopper)")
         try:
             from cudnn import DSA  # noqa: F401
         except Exception as exc:  # noqa: BLE001
@@ -2785,7 +2788,7 @@ class TestDSAIndexer:
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_indexer_scoring_fp8_matches_e4m3_reference(self, seqlen):
         """FP8 scoring reproduces an E4M3-quantized score reference and differs from BF16."""
-        self._scoring_skip()
+        self._scoring_skip(scoring_precision="fp8")
         from megatron.core.transformer.experimental_attention_variant import (
             dsa_cudnn_kernels as kern,
         )
