@@ -2244,6 +2244,8 @@ def test_rl_entrypoint_leaves_runtime_setup_to_pretrain(
         batch_invariant_mode=False,
         perform_rl_step=True,
         no_load_optim=False,
+        # A YAML run: the entrypoint leaves the transformer config to gpt_config_from_args.
+        yaml_cfg="rl.yaml",
     )
     model = Mock()
     # The real RL callback derives its rollout interval from these batch values.
