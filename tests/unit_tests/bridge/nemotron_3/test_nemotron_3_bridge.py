@@ -14,6 +14,7 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/53c20f81cb575f19af34ff0ae1749fb13b07999b/tests/unit_tests/models/nemotronh/test_nemotron_h_bridge.py
 # Source license: Apache-2.0.
 # Follow-up fixes from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/b57951ad292e43209f1cc7d4b5500768365a20ac/tests/unit_tests/models/nemotronh/test_nemotron_h_bridge.py
+# Native HF layout tests from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/2e30e74c4dc042c98509468a47d086738f023f75/tests/unit_tests/models/nemotronh/test_nemotron_h_bridge.py
 
 import dataclasses
 import tempfile
@@ -588,6 +589,42 @@ class TestNemotron3BridgeTokenizerKwargs:
 class TestNemotron3BridgeMegatronToHFConfig:
     """Test Megatron provider config export for Nemotron-H."""
 
+    @pytest.mark.parametrize("saved_pattern,separate_mtp", [("M*|E-/-M/-M", None), ("M*|E-", "-M")])
+    def test_checkpoint_layout_overrides_native_reference(
+        self, tmp_path, saved_pattern, separate_mtp
+    ):
+        from transformers import NemotronHConfig
+
+        provider = SimpleNamespace(
+            hybrid_layer_pattern=saved_pattern,
+            mtp_num_layers=2,
+            mtp_hybrid_override_pattern=separate_mtp,
+        )
+        reference = NemotronHConfig(
+            hybrid_override_pattern="ME" * 6, mtp_hybrid_override_pattern="*E"
+        )
+        mapped = Nemotron3Bridge.megatron_to_hf_config(provider)
+        projected = conform_config_to_reference(mapped, reference.to_dict())
+        rebuilt = NemotronHConfig(**_drop_readonly_config_properties(projected, NemotronHConfig))
+        rebuilt.save_pretrained(tmp_path)
+
+        loaded = NemotronHConfig.from_pretrained(tmp_path)
+        assert loaded.num_hidden_layers == 4
+        assert loaded.hybrid_override_pattern == "M*E-"
+        assert loaded.num_nextn_predict_layers == 2
+        assert loaded.mtp_hybrid_override_pattern == "-M"
+
+        legacy = {"hybrid_override_pattern": "ME" * 6, "mtp_hybrid_override_pattern": "*E"}
+        assert conform_config_to_reference(mapped, legacy) == {
+            "hybrid_override_pattern": "M*E-",
+            "mtp_hybrid_override_pattern": "-M",
+        }
+
+    def test_missing_checkpoint_layout_keeps_reference_fields(self):
+        mapped = Nemotron3Bridge.megatron_to_hf_config(SimpleNamespace(mtp_num_layers=0))
+        assert "layers_block_type" not in mapped
+        assert "mtp_layers_block_type" not in mapped
+
     def test_megatron_to_hf_config_splits_unified_mtp_pattern(self):
         """Export HF hybrid_override_pattern without Megatron's unified MTP separator."""
         provider = SimpleNamespace(hybrid_layer_pattern="ME|ME/*E", mtp_num_layers=1)
@@ -649,12 +686,16 @@ class TestNemotron3BridgeMegatronToHFConfig:
     def test_megatron_to_hf_config_disables_mtp_with_zero_physical_layers(self):
         """Export zero physical MTP layers when MTP is disabled."""
         provider = SimpleNamespace(
-            hybrid_layer_pattern="MEME", mtp_num_layers=0, mtp_use_repeated_layer=False
+            hybrid_layer_pattern="MEME",
+            mtp_num_layers=0,
+            mtp_use_repeated_layer=False,
+            mtp_hybrid_override_pattern="*E",
         )
 
         hf_cfg = Nemotron3Bridge.megatron_to_hf_config(provider)
 
         assert hf_cfg["num_nextn_predict_layers"] == 0
+        assert "mtp_layers_block_type" not in hf_cfg
 
     def test_megatron_to_hf_config_rejects_unknown_main_pattern_characters(self):
         """Preserve validation for unknown main hybrid_override_pattern characters."""
