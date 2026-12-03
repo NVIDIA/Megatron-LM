@@ -377,31 +377,40 @@ def test_warmup_skips_without_model_config(tp_group, monkeypatch, caplog):
         assert "Skipping training-kernel warmup" in caplog.text
 
 
-@pytest.mark.parametrize("eval_micro_batch_size", [None, 3])
-def test_warms_up_the_evaluation_residual_kernel(tp_group, eval_micro_batch_size, monkeypatch):
+@pytest.mark.parametrize("eval_micro_batch_size,add_bias", [(None, False), (3, True)])
+def test_warms_up_the_evaluation_residual_kernel(
+    tp_group, eval_micro_batch_size, add_bias, monkeypatch
+):
     """Evaluation uses its own bias-dropout-add function, which no training step compiles.
 
     Under cuda_graph_impl="full_iteration" the first evaluation step is captured, so the
-    function has to be compiled before that, at the shape and grad mode evaluation uses.
+    function has to be compiled before that, for the call evaluation makes.
     """
     from megatron.core.fusions import fused_bias_dropout
 
     config, inputs = configuration(tp_group, torch.bfloat16)
     config.cross_entropy_loss_fusion = False
-    calls = []
-    original = fused_bias_dropout.bias_dropout_add_fused_inference
+    config.add_bias_linear = add_bias
+    warmed_shapes = []
+    compiled = fused_bias_dropout.bias_dropout_add_fused_inference
 
     def recording_inference(x_with_bias, residual, prob):
-        x, bias = x_with_bias
-        calls.append((tuple(x.shape), x.dtype, x.requires_grad, torch.is_grad_enabled(), bias))
-        return original(x_with_bias, residual, prob)
+        warmed_shapes.append(tuple(x_with_bias[0].shape))
+        return compiled(x_with_bias, residual, prob)
 
     monkeypatch.setattr(fused_bias_dropout, "bias_dropout_add_fused_inference", recording_inference)
     _warmup_training_kernels(
         config, tp_group, **inputs, eval_micro_batch_size=eval_micro_batch_size
     )
-
     batch = eval_micro_batch_size or inputs["micro_batch_size"]
     shape = (inputs["seq_length"], batch, config.hidden_size)
-    assert calls, "the inference variant was not warmed up"
-    assert set(calls) == {(shape, torch.bfloat16, False, False, None)}
+    assert set(warmed_shapes) == {shape}
+
+    # The evaluation call, as TransformerLayer and MambaLayer make it: grad enabled around
+    # bias-dropout-add inside evaluation's no_grad(), detached activations, a parameter bias.
+    x = torch.full(shape, 2.0, device="cuda", dtype=torch.bfloat16)
+    residual = torch.full_like(x, 3.0)
+    bias = torch.nn.Parameter(torch.ones_like(x[0, 0])) if add_bias else None
+    with torch.no_grad(), torch.enable_grad(), torch.compiler.set_stance("fail_on_recompile"):
+        output = compiled((x, bias), residual, config.hidden_dropout)
+    torch.testing.assert_close(output, torch.full_like(x, 6.0 if add_bias else 5.0))
