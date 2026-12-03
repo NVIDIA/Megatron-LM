@@ -17,6 +17,7 @@
 
 """Unit tests for the Nemotron Omni bridges: config mapping, weight mappings and export."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -41,6 +42,7 @@ from megatron.bridge.models.nemotron_3.super_vl_bridge import Nemotron35SuperVLB
 from megatron.bridge.models.nemotron_omni import nemotron_omni_bridge as bridge_module
 from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import (
     NemotronOmniBridge,
+    NemotronSuperOmniBridge,
     _LegacyNemotronOmniBridge,
 )
 from megatron.bridge.models.nemotron_omni.nemotron_omni_builder import NemotronOmniModelBuilder
@@ -158,16 +160,16 @@ def test_public_nemotron_omni_architectures_are_registered():
     hf_config = _mock_omni_hf_config()
 
     assert AutoBridge.supports(hf_config)
-    assert isinstance(
-        get_model_bridge("NemotronH_Nano_Omni_Reasoning_V3", hf_config=hf_config),
-        NemotronOmniBridge,
+    assert (
+        type(get_model_bridge("NemotronH_Nano_Omni_Reasoning_V3", hf_config=hf_config))
+        is NemotronOmniBridge
     )
 
     hf_config.architectures = ["NemotronH_Super_Omni_Reasoning_V3"]
     assert AutoBridge.supports(hf_config)
-    assert isinstance(
-        get_model_bridge("NemotronH_Super_Omni_Reasoning_V3", hf_config=hf_config),
-        NemotronOmniBridge,
+    assert (
+        type(get_model_bridge("NemotronH_Super_Omni_Reasoning_V3", hf_config=hf_config))
+        is NemotronSuperOmniBridge
     )
 
 
@@ -194,6 +196,8 @@ def test_super_vl_registration_is_unchanged():
 def test_bridges_record_their_hf_architecture_and_model_type():
     assert NemotronOmniBridge.SOURCE_NAME == "NemotronH_Nano_Omni_Reasoning_V3"
     assert NemotronOmniBridge.MODEL_TYPE == "NemotronH_Nano_Omni_Reasoning_V3"
+    assert NemotronSuperOmniBridge.SOURCE_NAME == "NemotronH_Super_Omni_Reasoning_V3"
+    assert NemotronSuperOmniBridge.MODEL_TYPE == "NemotronH_Super_Omni_Reasoning_V3"
     assert _LegacyNemotronOmniBridge.SOURCE_NAME == "NemotronH_Nano_VL_V2"
     assert _LegacyNemotronOmniBridge.MODEL_TYPE == "nemotron_vl"
 
@@ -789,12 +793,72 @@ def test_run_config_restores_the_nemotron_omni_config_and_builder(tmp_path):
     ) == NemotronOmniBridge.megatron_to_hf_config(model_config)
 
 
+class _SuperOmniReferenceConfig(PretrainedConfig):
+    """Reads a Super Omni ``config.json`` like the checkpoint's remote-code config class."""
+
+    model_type = "NemotronH_Super_Omni_Reasoning_V3"
+
+    def __init__(self, llm_config=None, vision_config=None, sound_config=None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.llm_config = PretrainedConfig(**(llm_config or {}))
+        self.vision_config = PretrainedConfig(**(vision_config or {}))
+        self.sound_config = PretrainedConfig(**sound_config) if sound_config is not None else None
+
+
+def test_config_only_super_omni_export_keeps_the_super_omni_identity(tmp_path):
+    from transformers import AutoConfig
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    label = "NemotronH_Super_Omni_Reasoning_V3"
+    auto_map = {
+        "AutoConfig": f"configuration.{label}_Config",
+        "AutoModel": f"modeling.{label}",
+        "AutoModelForCausalLM": f"modeling.{label}",
+    }
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    (reference / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": [label],
+                "model_type": label,
+                "auto_map": auto_map,
+                "llm_config": {"hidden_size": 256},
+                "vision_config": {},
+                "sound_config": {"hidden_size": 128},
+            }
+        )
+    )
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    _write_run_config(_model_config(), checkpoint)
+
+    AutoConfig.register(label, _SuperOmniReferenceConfig, exist_ok=True)
+    try:
+        # The loader expects a torch_dist checkpoint; this test only exercises its config path.
+        with patch.object(
+            checkpoint_module.dist_checkpointing,
+            "check_is_distributed_checkpoint",
+            return_value=True,
+        ):
+            bridge = AutoBridge.from_auto_config(str(checkpoint), str(reference))
+    finally:
+        CONFIG_MAPPING._extra_content.pop(label, None)
+
+    # Config-only export writes the synthesized config: it must name one model throughout.
+    exported = bridge.hf_pretrained.to_dict()
+    assert exported["architectures"] == [label]
+    assert exported["model_type"] == label
+    assert exported["auto_map"] == auto_map
+    assert type(bridge._model_bridge) is NemotronSuperOmniBridge
+
+
 def test_bridge_module_registers_the_omni_architectures_on_import():
     registered = {
         "NemotronH_Nano_Omni_Reasoning_V3": NemotronOmniBridge,
-        "NemotronH_Super_Omni_Reasoning_V3": NemotronOmniBridge,
+        "NemotronH_Super_Omni_Reasoning_V3": NemotronSuperOmniBridge,
         "NemotronH_Nano_VL_V2": _LegacyNemotronOmniBridge,
     }
     for architecture, bridge_cls in registered.items():
         assert type(get_model_bridge(architecture)) is bridge_cls
-    assert bridge_module.__all__ == ["NemotronOmniBridge"]
+    assert bridge_module.__all__ == ["NemotronOmniBridge", "NemotronSuperOmniBridge"]

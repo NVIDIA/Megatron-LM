@@ -38,7 +38,7 @@ class BridgeSoundEncoder(MegatronModule):
     of shape (batch, frames, mel_bins), not raw audio waveforms.
     """
 
-    def __init__(self, config):
+    def __init__(self, config) -> None:
         super().__init__(config=config)
         parakeet_config = ParakeetEncoderConfig(
             hidden_size=config.hidden_size,

@@ -136,6 +136,7 @@ class NemotronOmniModelBuilder(Nemotron35SuperVLModelBuilder):
                 submodules=_get_transformer_engine_projection_submodules(),
                 projector_type="mlp",
                 input_size=model_config.sound_hidden_size,
+                tp_group=pg_collection.tp,
             )
             # Conversion builds without Float16Module, and the HF sound encoder starts in FP32.
             model.sound_model.to(dtype=model_config.params_dtype)

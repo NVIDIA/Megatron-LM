@@ -62,13 +62,11 @@ def _is_legacy_v2_omni_config(hf_config) -> bool:
     target=Nemotron35SuperVLModel,
     model_type="NemotronH_Nano_Omni_Reasoning_V3",
 )
-@MegatronModelBridge.register_bridge(
-    source="NemotronH_Super_Omni_Reasoning_V3",
-    target=Nemotron35SuperVLModel,
-    model_type="NemotronH_Super_Omni_Reasoning_V3",
-)
 class NemotronOmniBridge(_SuperVLMappingBase):
-    """Bridge for the expanded-sequence Nemotron-3 Nano and Super Omni models."""
+    """Bridge for the expanded-sequence Nemotron-3 Nano Omni model.
+
+    The Super Omni and V2-labeled bridges below reuse it under their own HF names.
+    """
 
     MODEL_CONFIG_CLASS = NemotronOmniModelConfig
 
@@ -169,6 +167,19 @@ class NemotronOmniBridge(_SuperVLMappingBase):
 
 
 @MegatronModelBridge.register_bridge(
+    source="NemotronH_Super_Omni_Reasoning_V3",
+    target=Nemotron35SuperVLModel,
+    model_type="NemotronH_Super_Omni_Reasoning_V3",
+)
+class NemotronSuperOmniBridge(NemotronOmniBridge):
+    """Bridge for the Nemotron-3 Super Omni model.
+
+    The mappings are the Nano Omni ones. A registration records the HF architecture and
+    model type that config export writes, so each architecture needs its own class.
+    """
+
+
+@MegatronModelBridge.register_bridge(
     source="NemotronH_Nano_VL_V2", target=Nemotron35SuperVLModel, model_type="nemotron_vl"
 )
 class _LegacyNemotronOmniBridge(NemotronOmniBridge):
@@ -202,4 +213,4 @@ class _LegacyNemotronOmniBridge(NemotronOmniBridge):
         return super().mapping_registry()
 
 
-__all__ = ["NemotronOmniBridge"]
+__all__ = ["NemotronOmniBridge", "NemotronSuperOmniBridge"]

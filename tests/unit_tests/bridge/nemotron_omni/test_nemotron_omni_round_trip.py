@@ -31,6 +31,7 @@ from megatron.bridge.models.nemotron_3 import super_vl_builder as super_vl_build
 from megatron.bridge.models.nemotron_3.modeling_super_vl import patchify_dynamic_images
 from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import (
     NemotronOmniBridge,
+    NemotronSuperOmniBridge,
     _LegacyNemotronOmniBridge,
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -112,7 +113,7 @@ class _NanoOmniConfig(PretrainedConfig):
 
     model_type = "NemotronH_Nano_Omni_Reasoning_V3"
 
-    def __init__(self, llm_config=None, vision_config=None, sound_config=None, **kwargs):
+    def __init__(self, llm_config=None, vision_config=None, sound_config=None, **kwargs) -> None:
         super().__init__(**kwargs)
         self.llm_config = PretrainedConfig(**(llm_config or {}))
         self.vision_config = PretrainedConfig(**(vision_config or {}))
@@ -124,7 +125,7 @@ class _SuperOmniConfig(_NanoOmniConfig):
 
     # Transformers turns a config subclass without its own __init__ into a dataclass whose
     # generated __init__ skips the parent's, leaving the sub-configs as dicts.
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
 
 
@@ -133,7 +134,7 @@ class _NanoVLV2Config(_NanoOmniConfig):
 
     model_type = "NemotronH_Nano_VL_V2"
 
-    def __init__(self, **kwargs):  # See _SuperOmniConfig.
+    def __init__(self, **kwargs) -> None:  # See _SuperOmniConfig.
         super().__init__(**kwargs)
 
 
@@ -367,7 +368,7 @@ class TestNemotronOmniWeightRoundTrip:
     @pytest.mark.parametrize(
         ("label", "bridge_class"),
         [
-            ("NemotronH_Super_Omni_Reasoning_V3", NemotronOmniBridge),
+            ("NemotronH_Super_Omni_Reasoning_V3", NemotronSuperOmniBridge),
             ("NemotronH_Nano_VL_V2", _LegacyNemotronOmniBridge),
         ],
         ids=("super_omni", "nano_vl_v2"),

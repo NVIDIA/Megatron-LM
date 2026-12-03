@@ -14,8 +14,16 @@
 
 """Nemotron-3 Nano and Super Omni (vision, video and audio) model conversion."""
 
-from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import NemotronOmniBridge
+from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import (
+    NemotronOmniBridge,
+    NemotronSuperOmniBridge,
+)
 from megatron.bridge.models.nemotron_omni.nemotron_omni_builder import NemotronOmniModelBuilder
 from megatron.bridge.models.nemotron_omni.nemotron_omni_config import NemotronOmniModelConfig
 
-__all__ = ["NemotronOmniBridge", "NemotronOmniModelBuilder", "NemotronOmniModelConfig"]
+__all__ = [
+    "NemotronOmniBridge",
+    "NemotronOmniModelBuilder",
+    "NemotronOmniModelConfig",
+    "NemotronSuperOmniBridge",
+]

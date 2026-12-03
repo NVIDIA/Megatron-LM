@@ -65,13 +65,25 @@ class NemotronOmniModelConfig(Nemotron35SuperVLModelConfig):
     """Whether the checkpoint has a sound encoder; disabling it omits the encoder and its projector."""
 
     sound_model_type: str = "parakeet"
+    """Model type of the checkpoint's sound encoder config."""
+
     sound_hidden_size: int = 1024
+    """Width of the sound encoder's output features, which is the sound projector's input size."""
+
     sound_projection_hidden_size: int = 4096
+    """Hidden size of the sound projector's MLP."""
+
     sound_context_token_id: int = 0
+    """Token ID that each projected sound feature replaces."""
+
     sound_config: dict[str, Any] | None = None
+    """The checkpoint's Parakeet encoder config, from which the sound encoder is built."""
 
     freeze_sound_encoder: bool = False
+    """Freeze the sound encoder's parameters."""
+
     freeze_sound_projection: bool = False
+    """Freeze the sound projector's parameters."""
 
     def validate(self) -> None:
         """Check the media, sound and hybrid settings without changing the config."""

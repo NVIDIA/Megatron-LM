@@ -61,7 +61,7 @@ class _DictConfig(SimpleNamespace):
 
 
 class _FakeLanguageModel(nn.Module):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.last_kwargs = None
 
@@ -76,7 +76,7 @@ class _FakeLanguageModel(nn.Module):
 
 
 class _FakeCudaGraphLanguageModel(nn.Module):
-    def __init__(self, *, variable_seq_lengths=False):
+    def __init__(self, *, variable_seq_lengths=False) -> None:
         super().__init__()
         self.config = SimpleNamespace(
             cuda_graph_impl="transformer_engine", variable_seq_lengths=variable_seq_lengths
@@ -89,7 +89,7 @@ class _FakeCudaGraphLanguageModel(nn.Module):
 class _BoundaryModel(Nemotron35SuperVLModel):
     """CPU-only shell that exercises the real expanded-sequence forward."""
 
-    def __init__(self, image_features, sound_features=None):
+    def __init__(self, image_features, sound_features=None) -> None:
         nn.Module.__init__(self)
         self.pre_process = True
         self.image_token_index = 18
@@ -111,7 +111,7 @@ class _BoundaryModel(Nemotron35SuperVLModel):
 
 
 class _FakeSoundModel(nn.Module):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(1))
         self.config = SimpleNamespace(sound_pad_to_clip_duration=False)
@@ -123,7 +123,7 @@ class _FakeSoundModel(nn.Module):
 
 
 class _SoundEncoderBoundaryModel(Nemotron35SuperVLModel):
-    def __init__(self):
+    def __init__(self) -> None:
         nn.Module.__init__(self)
         self.sound_model = _FakeSoundModel()
         self.sound_projection = nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
@@ -132,7 +132,7 @@ class _SoundEncoderBoundaryModel(Nemotron35SuperVLModel):
 
 
 class _RecordingProjection(nn.Module):
-    def __init__(self, *, fp8: bool):
+    def __init__(self, *, fp8: bool) -> None:
         super().__init__()
         self.config = SimpleNamespace(fp8="hybrid" if fp8 else None, fp8_recipe="tensorwise")
         self.input_shape = None
@@ -531,7 +531,7 @@ class _FakeDynamicVisionModel(nn.Module):
     temporal_patch_dim = 1
     add_class_token = False
 
-    def __init__(self, hidden_size: int, patch_dim: int):
+    def __init__(self, hidden_size: int, patch_dim: int) -> None:
         super().__init__()
         self.scale = nn.Parameter(torch.zeros(1))
         self.hidden_size = hidden_size
@@ -721,7 +721,7 @@ def _tiny_sound_encoder_config(**overrides):
 
 def test_bridge_sound_encoder_reconstructs_parakeet_feature_mask_from_valid_length():
     class _RecordingEncoder(nn.Module):
-        def __init__(self):
+        def __init__(self) -> None:
             super().__init__()
             self.attention_mask = None
 

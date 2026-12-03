@@ -313,6 +313,25 @@ def test_builder_builds_the_super_vl_model_and_adds_the_sound_modules(monkeypatc
     assert projection_config.activation_func is squared_relu
 
 
+def test_sound_projector_uses_the_callers_tensor_parallel_group(monkeypatch):
+    model_config = _model_config()
+    model_config.finalize()
+    calls = _record_construction(monkeypatch)
+    pg_collection = _single_stage_process_groups()
+    # A size-two tensor-parallel group that only the caller holds; no global groups are set up.
+    tp_group = Mock()
+    tp_group.rank.return_value = 0
+    tp_group.size.return_value = 2
+    pg_collection.tp = tp_group
+
+    NemotronOmniModelBuilder(model_config).build_model(
+        pg_collection, pre_process=True, post_process=True
+    )
+
+    assert calls["model"]["pg_collection"].tp is tp_group
+    assert calls["sound_projection"]["tp_group"] is tp_group
+
+
 def test_builder_casts_media_encoders_and_freezes(monkeypatch):
     model_config = _model_config()
     model_config.freeze_vision_model = True
