@@ -1216,6 +1216,7 @@ def test_swap_gated_recurrent_variants_matches_fresh_model(variant: str):
             mamba_num_groups=4,
             mamba_state_dim=16,
             gdp_num_householder=2,
+            gdp_backend="fla",  # Full-forward references use small heads and also run on H100.
             is_hybrid_model=True,
             hidden_dropout=0.0,
             attention_dropout=0.0,
