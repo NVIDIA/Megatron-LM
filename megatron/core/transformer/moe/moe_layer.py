@@ -1027,8 +1027,6 @@ class MoELayer(BaseMoELayer):
             shared_expert_output = None
             try:
                 if "route" in self.fwd_execution_map:
-                    if self.moe_scheduler is not None:
-                        hidden_states = self.moe_scheduler.wrap_layer_input(hidden_states)
                     # preprocess rebinds hidden_states to the dispatch input (latent, flattened);
                     # the shared experts always consume the layer input.
                     layer_input = hidden_states
