@@ -3,6 +3,9 @@
 
 import json
 import os
+import traceback
+from contextlib import contextmanager
+from datetime import timedelta
 
 import pytest
 import torch
@@ -10,7 +13,10 @@ import torch.distributed as dist
 from torch import nn
 
 from megatron.core import parallel_state
-from megatron.core.fp8_utils import copy_tensor_to_quantized_param, get_grouped_quantized_members
+from megatron.core.fp8_utils import (
+    copy_back_gathered_bf16_into_fp8_param, copy_tensor_to_quantized_param,
+    get_grouped_quantized_members,
+)
 from megatron.core.transformer.loop.core_replica import CorePipelineReplica
 from megatron.core.transformer.moe.megakernel.mok.weights import (
     _native_single_grouped_weight_view, _native_split_weight_view, _parameter_storage_attr,
@@ -18,6 +24,23 @@ from megatron.core.transformer.moe.megakernel.mok.weights import (
 from tests.unit_tests.test_utilities import Utils
 
 
+@contextmanager
+def _checked(control, phase):
+    """Publish a local failure before its peer enters another GPU collective."""
+    error = None
+    try:
+        yield
+    except Exception:
+        error = f"rank={dist.get_rank()} phase={phase}\n{traceback.format_exc()}"
+        print(error, flush=True)
+    results = [None] * dist.get_world_size(control)
+    dist.all_gather_object(results, error, group=control)
+    failures = [v for v in results if v is not None]
+    if failures:
+        raise RuntimeError("\n".join(failures))
+
+
+@torch.enable_grad()
 def _grouped_experts(single_grouped):
     from transformer_engine.common.recipe import MXFP8BlockScaling
     from transformer_engine.pytorch import GroupedLinear, quantized_model_init
@@ -70,26 +93,36 @@ def _mok_views(module, cached=None):
 
 
 @torch.no_grad()
-def _run_pair(stage, group, single_grouped):
-    actual, oracle = _grouped_experts(single_grouped), _grouped_experts(single_grouped)
-    replica = CorePipelineReplica(actual, group)
-    graph = torch.cuda.CUDAGraph()
+def _run_pair(stage, group, single_grouped, control):
+    with _checked(control, "TE weight construction with training gradient mode"):
+        actual, oracle = _grouped_experts(single_grouped), _grouped_experts(single_grouped)
+        for module in (*actual, *oracle):
+            for field, tensor in _packed_storage(module).items():
+                if not isinstance(tensor, torch.Tensor):
+                    raise ValueError(f"Missing MXFP8 {field} in {type(module).__name__}")
+    with _checked(control, "replica construction"):
+        replica = CorePipelineReplica(actual, group)
+    graph = torch.cuda.CUDAGraph() if single_grouped else None
+    copy_model_weight = (
+        copy_tensor_to_quantized_param if single_grouped else copy_back_gathered_bf16_into_fp8_param
+    )
     cached = [None, None]
     last_pointers = [None, None]
     info = {}
     for version in range(3):
         rng = torch.Generator(device='cuda').manual_seed(11008 + version)
-        for module, ref in zip(actual, oracle):
-            for p, ref_p in zip(_parameters(module), _parameters(ref)):
-                values = torch.randn(p.shape, device=p.device, dtype=torch.bfloat16, generator=rng)
-                values.mul_(2 ** (version * 3))
-                copy_tensor_to_quantized_param(ref_p, values)
-                if stage == 1:
-                    copy_tensor_to_quantized_param(p, values)
-            if stage == 2:
-                for field in _packed_storage(module).values():
-                    field.view(torch.uint8).fill_(0x55)
-        if version == 0:
+        with _checked(control, f"version {version} before publish"):
+            for module, ref in zip(actual, oracle):
+                for p, ref_p in zip(_parameters(module), _parameters(ref)):
+                    values = torch.randn(p.shape, device=p.device, dtype=torch.bfloat16, generator=rng)
+                    values.mul_(2 ** (version * 3))
+                    copy_model_weight(ref_p, values)
+                    if stage == 1:
+                        copy_model_weight(p, values)
+                if stage == 2:
+                    for field in _packed_storage(module).values():
+                        field.view(torch.uint8).fill_(0x55)
+        if not single_grouped or version == 0:
             # Eager priming instantiates communication and grad staging.
             replica.begin_step()
             replica.wait_weights()
@@ -101,34 +134,35 @@ def _run_pair(stage, group, single_grouped):
                     replica.begin_step()
                     replica.wait_weights()
             graph.replay()
-        for i, (module, ref) in enumerate(zip(actual, oracle)):
-            p = _parameters(module)[0]
-            packed, expected = _packed_storage(module), _packed_storage(ref)
-            for name, tensor in packed.items():
-                assert torch.equal(tensor.view(torch.uint8), expected[name].view(torch.uint8)), (
-                    f'FC{i+1} {name} differs at optimizer version {version}'
-                )
-            # The MoK views cache row/column payload addresses and separately
-            # swizzle E8M0 scales each update. Verify what the kernel consumes.
-            view, current = _mok_views(module, cached[i])
-            _, reference = _mok_views(ref)
-            for index, (got, want) in enumerate(zip(current, reference)):
-                assert torch.equal(got.view(torch.uint8), want.view(torch.uint8)), (
-                    f'FC{i+1} MoK view {index} differs at optimizer version {version}'
-                )
-            pointers = tuple(t.data_ptr() for t in current)
-            if last_pointers[i] is not None:
-                assert pointers == last_pointers[i]
-            last_pointers[i] = pointers
-            cached[i] = view
-            info[f'FC{i+1}'] = {
-                'expert_shard_shape': [4, *list(p.shape[-2:])],
-                'bytes': sum(v.numel() * v.element_size() for v in packed.values()),
-                'payload_dtype': str(current[0].dtype),
-                'scale_dtype': str(current[1].dtype),
-            }
+        with _checked(control, f"version {version} validate"):
+            for i, (module, ref) in enumerate(zip(actual, oracle)):
+                p = _parameters(module)[0]
+                packed, expected = _packed_storage(module), _packed_storage(ref)
+                for name, tensor in packed.items():
+                    assert torch.equal(tensor.view(torch.uint8), expected[name].view(torch.uint8)), (
+                        f'FC{i+1} {name} differs at optimizer version {version}'
+                    )
+                # The MoK views cache row/column payload addresses and separately
+                # swizzle E8M0 scales each update. Verify what the kernel consumes.
+                view, current = _mok_views(module, cached[i])
+                _, reference = _mok_views(ref)
+                for index, (got, want) in enumerate(zip(current, reference)):
+                    assert torch.equal(got.view(torch.uint8), want.view(torch.uint8)), (
+                        f'FC{i+1} MoK view {index} differs at optimizer version {version}'
+                    )
+                pointers = tuple(t.data_ptr() for t in current)
+                if last_pointers[i] is not None:
+                    assert pointers == last_pointers[i]
+                last_pointers[i] = pointers
+                cached[i] = view
+                info[f'FC{i+1}'] = {
+                    'expert_shard_shape': [4, *list(p.shape[-2:])],
+                    'bytes': sum(v.numel() * v.element_size() for v in packed.values()),
+                    'payload_dtype': str(current[0].dtype),
+                    'scale_dtype': str(current[1].dtype),
+                }
     if stage == 2:
-        print('PP2 validated MXFP8 expert publications (eager + 2 graph replays):',
+        print('PP2 validated three MXFP8 expert publications:',
               json.dumps({'single_grouped': single_grouped, **info}), flush=True)
 
 
@@ -137,10 +171,19 @@ def _run_pair(stage, group, single_grouped):
 @pytest.mark.parametrize('single_grouped', [False, True], ids=['split-experts', 'single-grouped'])
 def test_mxfp8_mok_expert_payload_and_scales_across_updates(single_grouped):
     Utils.initialize_model_parallel(pipeline_model_parallel_size=4)
-    try:
-        stage = parallel_state.get_pipeline_model_parallel_rank()
+    stage = parallel_state.get_pipeline_model_parallel_rank()
+    group = parallel_state.get_pipeline_model_parallel_group()
+    world_control = dist.new_group(backend='gloo', timeout=timedelta(seconds=90))
+    pair_control = dist.new_group(
+        [dist.get_global_rank(group, i) for i in (1, 2)], backend='gloo',
+        timeout=timedelta(seconds=60),
+    )
+    with _checked(world_control, "MXFP8 owner/replica parity"):
         if stage in (1, 2):
-            _run_pair(stage, parallel_state.get_pipeline_model_parallel_group(), single_grouped)
-        dist.barrier()
-    finally:
-        Utils.destroy_model_parallel()
+            _run_pair(stage, group, single_grouped, pair_control)
+    # Only after every rank has confirmed success: teardown itself synchronizes
+    # CUDA and enters a world NCCL barrier.
+    if stage in (1, 2):
+        dist.destroy_process_group(pair_control)
+    dist.destroy_process_group(world_control)
+    Utils.destroy_model_parallel()
