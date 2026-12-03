@@ -184,6 +184,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "gtp_remat_separate_rs_communicator": False,
     "gtp_remat_wgrad_side_stream": False,
     "gtp_remat_hold_gdp_in_proj_wgrad": False,
+    "gtp_remat_direct_embedding_wgrad": False,
     "glu_linear_offset": 0.0,
     "grad_scale_func": None,
     "mtp_grad_scale_func": None,

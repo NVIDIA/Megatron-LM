@@ -4283,6 +4283,7 @@ class TransformerConfig(ModelParallelConfig):
                 "gtp_remat_late_chain_head_fold",
                 "gtp_remat_separate_rs_communicator",
                 "gtp_remat_wgrad_side_stream",
+                "gtp_remat_direct_embedding_wgrad",
             ):
                 if getattr(self, name):
                     raise ValueError(

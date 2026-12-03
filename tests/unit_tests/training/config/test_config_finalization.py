@@ -730,3 +730,18 @@ def test_overwrite_fp32_main_grads_requires_its_inputs(run_config):
     transformer.cuda_graph_impl = "local"
     with pytest.raises(ValueError, match="gtp_remat_overwrite_fp32_main_grads requires cuda_graph"):
         run_config.validate()
+
+
+def test_direct_embedding_wgrad_requires_bf16_main_grads(run_config):
+    transformer = run_config.model.transformer
+    transformer.gtp_remat_direct_embedding_wgrad = True
+    transformer.bf16 = True
+    run_config.ddp.grad_reduce_in_fp32 = False
+    run_config.validate()
+    run_config.ddp.grad_reduce_in_fp32 = True
+    with pytest.raises(ValueError, match="gtp_remat_direct_embedding_wgrad requires BF16"):
+        run_config.validate()
+    run_config.ddp.grad_reduce_in_fp32 = False
+    transformer.bf16 = False
+    with pytest.raises(ValueError, match="gtp_remat_direct_embedding_wgrad requires BF16"):
+        run_config.validate()

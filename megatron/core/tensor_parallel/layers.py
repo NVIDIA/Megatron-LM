@@ -486,13 +486,20 @@ class VocabParallelEmbedding(torch.nn.Module):
             masked_input = input_
 
         weight = self.weight
-        if self.gtp_remat_size > 1:
+        # Lookup in the gathered GTP table whose backward writes the table grad straight into
+        # the reduce-scatter send buffer (validated: no deterministic_mode).
+        direct_wgrad = self.gtp_remat_size > 1 and self.config.gtp_remat_direct_embedding_wgrad
+        if self.gtp_remat_size > 1 and not direct_wgrad:
             from megatron.core.tensor_parallel.gtp_api import GTPEmbeddingWeight
 
             weight = GTPEmbeddingWeight.apply(self.weight)
 
         # Get the embeddings.
-        if self.deterministic_mode:
+        if direct_wgrad:
+            from megatron.core.tensor_parallel.gtp_api import GTPEmbeddingGatheredLookup
+
+            output_parallel = GTPEmbeddingGatheredLookup.apply(masked_input, self.weight)
+        elif self.deterministic_mode:
             output_parallel = weight[masked_input]
         elif self._fuse_wgrad_accumulation(weight):
             output_parallel = EmbeddingWithGradAccumulationFusion.apply(masked_input, weight)

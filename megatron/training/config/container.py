@@ -551,6 +551,14 @@ class PretrainConfigContainer(ConfigContainerBase):
                 raise ValueError(
                     "gtp_remat_overwrite_fp32_main_grads requires cuda_graph_impl 'none'"
                 )
+        # The zero-copy send buffer has main_grad's dtype; the kernel writes it in the grad's.
+        if transformer.gtp_remat_direct_embedding_wgrad and (
+            not transformer.bf16 or self.ddp.grad_reduce_in_fp32
+        ):
+            raise ValueError(
+                "gtp_remat_direct_embedding_wgrad requires BF16 main grads: --bf16 without "
+                "--grad-reduce-in-fp32 (or --accumulate-allreduce-grads-in-fp32)"
+            )
         self._validate_checkpoint()
         if self.fault_tolerance.enable_ft_package and not self.checkpoint.save:
             raise ValueError("checkpointing save dir must be set to enable fault tolerance")

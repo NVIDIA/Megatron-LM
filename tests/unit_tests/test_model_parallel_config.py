@@ -259,3 +259,23 @@ def test_hold_gdp_in_proj_wgrad_requires_wgrad_side_stream():
     with pytest.raises(ValueError, match="requires gtp_remat_wgrad_side_stream"):
         ModelParallelConfig(**kwargs)
     ModelParallelConfig(gtp_remat_wgrad_side_stream=True, **kwargs)
+
+
+def test_direct_embedding_wgrad_requires_dense_symmetric_reduce_scatter():
+    flag = dict(gtp_remat_direct_embedding_wgrad=True)
+    with pytest.raises(ValueError, match="gtp_remat_direct_embedding_wgrad requires dense"):
+        ModelParallelConfig(
+            expert_tensor_parallel_num_weight_shards=2, gtp_remat_nccl_ub=["rs"], **flag
+        )
+    with pytest.raises(
+        ValueError, match="gtp_remat_direct_embedding_wgrad requires gtp_remat_nccl_ub"
+    ):
+        ModelParallelConfig(tensor_parallel_num_weight_shards=2, gtp_remat_nccl_ub=["ag"], **flag)
+    with pytest.raises(ValueError, match="gtp_remat_direct_embedding_wgrad requires deterministic"):
+        ModelParallelConfig(
+            tensor_parallel_num_weight_shards=2,
+            gtp_remat_nccl_ub=["rs"],
+            deterministic_mode=True,
+            **flag,
+        )
+    ModelParallelConfig(tensor_parallel_num_weight_shards=2, gtp_remat_nccl_ub=["rs"], **flag)

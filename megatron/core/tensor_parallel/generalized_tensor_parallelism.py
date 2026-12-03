@@ -1239,6 +1239,11 @@ _ENGAGEMENT_CHECKS: Dict[str, Tuple[Callable[[], bool], str]] = {
         "weight's FP32 main_grad (no dense GTP_remat weight matches "
         "--ddp-param-name-patterns-for-fp32-local-accumulation)",
     ),
+    "direct_embedding_wgrad": (
+        lambda: GTP_CONFIG.direct_embedding_wgrad,
+        "gtp_remat_direct_embedding_wgrad: no embedding lookup of a step's backward wrote its "
+        "wgrad with the kernel, so the table grad was built with ATen and copied",
+    ),
 }
 _ENGAGED: set = set()
 # Warnings already logged (by key), so each is logged once per process.
@@ -1392,6 +1397,9 @@ class GTPRematConfig:
     hold_gdp_in_proj_wgrad: bool = False
     # Mirrors DDP's gtp_remat_overwrite_fp32_main_grads, for its run-time check only.
     overwrite_fp32_main_grads: bool = False
+    # Write the embedding's table grad straight into its reduce-scatter send buffer with the
+    # CuTe DSL kernel. See GTPEmbeddingGatheredLookup.
+    direct_embedding_wgrad: bool = False
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -1498,6 +1506,7 @@ def configure_gtp_remat_from_recipe(
     wgrad_side_stream=False,
     hold_gdp_in_proj_wgrad=False,
     overwrite_fp32_main_grads=False,
+    direct_embedding_wgrad=False,
 ):
     """
     Configure GTP weight-remat (padding + loss reduction) from the training recipe.
@@ -1524,6 +1533,7 @@ def configure_gtp_remat_from_recipe(
         wgrad_side_stream=wgrad_side_stream,
         hold_gdp_in_proj_wgrad=hold_gdp_in_proj_wgrad,
         overwrite_fp32_main_grads=overwrite_fp32_main_grads,
+        direct_embedding_wgrad=direct_embedding_wgrad,
         pad_for_alignment=resolve_gtp_pad_for_alignment(fp4=fp4, fp8_recipe=fp8_recipe, fp8=fp8),
     )
     gtp_wgrad_stream.install(enabled=wgrad_side_stream, hold_deferred=hold_gdp_in_proj_wgrad)
@@ -4686,6 +4696,112 @@ class GTPEmbeddingWeight(torch.autograd.Function):
         """Reduce-scatter the gradient back to this rank's vocab-dim shard."""
         (weight,) = ctx.saved_tensors
         return weight.wgrad_reduce_scatter(grad_output)
+
+
+_EMBEDDING_WGRAD_KERNEL = {}
+# ATen's embedding_dense_backward takes its sorting path above this many ids; the kernel
+# reproduces that path's summation order only.
+_ATEN_EMBEDDING_BACKWARD_UNSORTED_MAX_IDS = 3072
+
+
+def _embedding_wgrad_kernel():
+    """Return the CuTe DSL embedding wgrad kernel module when
+    ``GTP_CONFIG.direct_embedding_wgrad`` is set and it can run (SM100+ GPU,
+    ``nvidia-cutlass-dsl``), else None. Loaded once; the reason it is unavailable is logged
+    once."""
+    if not GTP_CONFIG.direct_embedding_wgrad:
+        return None
+    if "module" not in _EMBEDDING_WGRAD_KERNEL:
+        module = None
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+            _warn_once(
+                "direct_embedding_wgrad_kernel",
+                "gtp_remat_direct_embedding_wgrad: the CuTe DSL kernel needs an SM100+ GPU, so "
+                "the embedding wgrad is built with ATen",
+            )
+        else:
+            try:
+                from megatron.core.tensor_parallel import gtp_embedding_wgrad_kernel as module
+            except ImportError as e:
+                _warn_once(
+                    "direct_embedding_wgrad_kernel",
+                    f"gtp_remat_direct_embedding_wgrad: the CuTe DSL kernel is unavailable ({e}), "
+                    "so the embedding wgrad is built with ATen",
+                )
+        _EMBEDDING_WGRAD_KERNEL["module"] = module
+    return _EMBEDDING_WGRAD_KERNEL["module"]
+
+
+class GTPEmbeddingGatheredLookup(torch.autograd.Function):
+    """``F.embedding`` in the all-gathered GTP table, whose backward writes the table grad
+    straight into the weight's reduce-scatter send buffer (``--gtp-remat-direct-embedding-wgrad``).
+
+    Forward is ``F.embedding(ids, GTPEmbeddingWeight.forward(weight))``. Backward, with the
+    kernel (``gtp_embedding_wgrad_kernel``) on the zero-copy symmetric path, writes every row of
+    ``get_wgrad_tensor()`` once (the buffer is recycled and holds stale rows): the fp32 sum of
+    the row's token grads in the order of ATen's sorting ``embedding_dense_backward``, rounded
+    once, and zeros for the rows no token hits. The buffer is the reduce-scatter's send buffer,
+    so the reduce-scatter copies nothing. Otherwise backward is ``embedding_dense_backward``
+    then ``GTPEmbeddingWeight.backward``, as without the flag; the reason is logged once.
+
+    Each lookup (the decoder's and each MTP depth's) writes its own buffer and issues its own
+    reduce-scatter.
+    """
+
+    @staticmethod
+    def forward(ctx, ids, weight):
+        """``F.embedding(ids, all-gathered table)``."""
+        table = weight.all_gather_and_prefetch(fwd=True)
+        ctx.num_rows = table.shape[0]
+        ctx.save_for_backward(ids, weight)
+        return torch.nn.functional.embedding(ids, table)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        """Write the table grad into the send buffer (or take ATen's), then reduce-scatter."""
+        ids, weight = ctx.saved_tensors
+        hidden = grad_output.shape[-1]
+        grad = grad_output.reshape(-1, hidden).contiguous()
+        ids = ids.reshape(-1)
+        kernels = _embedding_wgrad_kernel()
+        reason = None
+        if kernels is not None:
+            if ids.numel() <= _ATEN_EMBEDDING_BACKWARD_UNSORTED_MAX_IDS:
+                reason = (
+                    f"a lookup of at most {_ATEN_EMBEDDING_BACKWARD_UNSORTED_MAX_IDS} tokens "
+                    "(ATen sums those in another order)"
+                )
+            elif weight._wgrad_accum_buf is not None:
+                reason = "a lookup whose wgrad is accumulated across backward passes"
+            elif not weight.use_zero_copy_wgrad(grad.dtype):
+                reason = "a lookup whose grad dtype is not main_grad's, or no symmetric buffer"
+            elif kernels.config(hidden) is None:
+                reason = f"a hidden size of {hidden}, which the kernel does not cover"
+        if kernels is not None and reason is None:
+            wgrad = weight.get_wgrad_tensor()
+            assert wgrad.shape[0] == ctx.num_rows, (wgrad.shape, ctx.num_rows)
+            if kernels.supported(grad, wgrad):
+                perm, offs = kernels.segments(ids, ctx.num_rows)
+                kernels.write_rows_(grad, perm, offs, wgrad)
+                _ENGAGED.add("direct_embedding_wgrad")
+                _warn_once(
+                    "direct_embedding_wgrad_engaged",
+                    "gtp_remat_direct_embedding_wgrad: engaged, the embedding wgrad is written "
+                    "into its reduce-scatter buffer by the CuTe DSL kernel",
+                )
+            else:
+                reason = "a grad or send buffer the kernel cannot take (layout or alignment)"
+                wgrad.copy_(
+                    torch.ops.aten.embedding_dense_backward(grad, ids, ctx.num_rows, -1, False)
+                )
+        else:
+            wgrad = torch.ops.aten.embedding_dense_backward(grad, ids, ctx.num_rows, -1, False)
+        if reason is not None:
+            _warn_once(
+                "direct_embedding_wgrad_fallback",
+                f"gtp_remat_direct_embedding_wgrad: {reason} builds its wgrad with ATen",
+            )
+        return None, weight.wgrad_reduce_scatter(wgrad)
 
 
 def reset_gtp_state():

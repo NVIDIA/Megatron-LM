@@ -2597,6 +2597,7 @@ def setup_model_and_optimizer(
             block_entry_gather=cfg.model.transformer.gtp_remat_block_entry_weight_gather,
             hold_gdp_in_proj_wgrad=cfg.model.transformer.gtp_remat_hold_gdp_in_proj_wgrad,
             overwrite_fp32_main_grads=cfg.ddp.gtp_remat_overwrite_fp32_main_grads,
+            direct_embedding_wgrad=cfg.model.transformer.gtp_remat_direct_embedding_wgrad,
             wgrad_side_stream=cfg.model.transformer.gtp_remat_wgrad_side_stream,
             late_chain_head_fold=cfg.model.transformer.gtp_remat_late_chain_head_fold,
             fused_wgrad_fold=cfg.model.transformer.gtp_remat_fused_wgrad_fold,

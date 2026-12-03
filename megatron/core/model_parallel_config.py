@@ -190,6 +190,14 @@ class ModelParallelConfig:
     The reduce-scatter's fold into main_grad is owed late, like a chain head's. Bitwise
     identical."""
 
+    gtp_remat_direct_embedding_wgrad: bool = False
+    """Write the GTP_remat embedding's weight gradient straight into its reduce-scatter send
+    buffer with one CuTe DSL kernel launch per lookup (SM100+ with nvidia-cutlass-dsl), instead
+    of building the dense table gradient with ATen and copying it in. Every row is written once:
+    the fp32 sum of its tokens' gradients in ATen's order, zeros for the rows no token hits.
+    Needs the zero-copy symmetric reduce-scatter (gtp_remat_nccl_ub with rs) and BF16 main
+    grads. Bitwise identical."""
+
     tensor_parallel_num_sequence_shards: Optional[int] = None
     """Number of sequence partitions within a TP x GTP_remat weight-sharding group.
 
@@ -770,6 +778,7 @@ class ModelParallelConfig:
             "gtp_remat_block_entry_weight_gather",
             "gtp_remat_separate_rs_communicator",
             "gtp_remat_wgrad_side_stream",
+            "gtp_remat_direct_embedding_wgrad",
         ):
             if getattr(self, name) and self.gtp_weight_remat_size == 1:
                 raise ValueError(
@@ -793,6 +802,15 @@ class ModelParallelConfig:
             raise ValueError(
                 "gtp_remat_separate_rs_communicator requires gtp_remat_nccl_ub with rs"
             )
+        if self.gtp_remat_direct_embedding_wgrad:
+            # The kernel writes the zero-copy symmetric send buffer (use_zero_copy_wgrad).
+            if "rs" not in (self.gtp_remat_nccl_ub or ()):
+                raise ValueError(
+                    "gtp_remat_direct_embedding_wgrad requires gtp_remat_nccl_ub with rs"
+                )
+            # The deterministic lookup indexes the table instead of calling F.embedding.
+            if self.deterministic_mode:
+                raise ValueError("gtp_remat_direct_embedding_wgrad requires deterministic_mode off")
         if self.gtp_remat_hold_gdp_in_proj_wgrad and not self.gtp_remat_wgrad_side_stream:
             raise ValueError(
                 "gtp_remat_hold_gdp_in_proj_wgrad requires gtp_remat_wgrad_side_stream"
