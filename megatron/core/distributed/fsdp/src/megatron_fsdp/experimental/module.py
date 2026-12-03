@@ -378,7 +378,7 @@ class FsdpModule:
             for group in self._parameter_groups:
                 group.unshard_parameters(phase)
 
-    def _preallocate_partial_grads(self) -> None:
+    def _preallocate_partial_gradients(self) -> None:
         """Prepare fused reduce-scatter inputs before backward writes into them."""
         inner_reduction_stream = self.context.inner_reduction_stream
         for group in self._parameter_groups:
@@ -386,12 +386,10 @@ class FsdpModule:
                 continue
             if not group.fuse_wgrad_accumulation:
                 continue
-            if not group.requires_inner_reduction:
-                continue
             if group.partial_grad is not None:
                 continue
             with torch.cuda.stream(inner_reduction_stream):
-                group.allocate_partial_grad_buffer()
+                group.allocate_partial_gradients()
                 inner_reduction_stream.record_event(self._partial_grad_preallocated)
 
     def _bind_partial_gradients(self) -> None:
@@ -475,7 +473,7 @@ class FsdpModule:
         # The previous module in backward order allocated this module's fused partial_grads;
         # the first module allocates its own. Wait even when the previous module is this one's
         # parent, whose reductions have not run yet.
-        self._preallocate_partial_grads()
+        self._preallocate_partial_gradients()
         self._bind_partial_gradients()
         # With no fused reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
         context.current_stream().wait_event(self._partial_grad_preallocated)
@@ -484,7 +482,7 @@ class FsdpModule:
         if prefetch:
             next_event = context.execution_order.peek()
             if next_event is not None and next_event.phase is Phase.BACKWARD:
-                cast(FsdpModule, next_event.module)._preallocate_partial_grads()
+                cast(FsdpModule, next_event.module)._preallocate_partial_gradients()
 
     def post_backward(self) -> None:
         """Finish this module's backward and release weights when safe."""
@@ -553,9 +551,9 @@ class FsdpModule:
         inner_reduction_stream = self.context.inner_reduction_stream
         if group.partial_grad is None:
             with torch.cuda.stream(inner_reduction_stream):
-                group.allocate_partial_grad_buffer()
+                group.allocate_partial_gradients()
             current_stream.wait_stream(inner_reduction_stream)
-        group.copy_gradients_to_partial_buffer()
+        group.copy_partial_gradients()
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
             group.reduce_inner_gradients()

@@ -81,14 +81,14 @@ def test_partial_grad_buffer_follows_grad_comm_dtype(
 
     # Observe the dtype of the partial-grad buffer FSDP allocates during backward.
     allocated_dtypes: list[torch.dtype] = []
-    original = FsdpParameterGroup.allocate_partial_grad_buffer
+    original = FsdpParameterGroup.allocate_partial_gradients
 
     def spy(self: FsdpParameterGroup):
-        buffer = original(self)
-        allocated_dtypes.append(buffer.dtype)
-        return buffer
+        original(self)
+        assert self.partial_grad is not None
+        allocated_dtypes.append(self.partial_grad.dtype)
 
-    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", spy)
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_gradients", spy)
 
     x = torch.randn(4, 8, device=device, dtype=torch.bfloat16)
     model(x).float().sum().backward()
@@ -188,14 +188,14 @@ def test_mxfp8_partial_grad_buffer_follows_grad_comm_dtype(
         assert group.main_grad.dtype == (main_grads_dtype or torch.bfloat16)
 
     allocated_dtypes: list[torch.dtype] = []
-    original = FsdpParameterGroup.allocate_partial_grad_buffer
+    original = FsdpParameterGroup.allocate_partial_gradients
 
     def spy(self: FsdpParameterGroup):
-        buffer = original(self)
-        allocated_dtypes.append(buffer.dtype)
-        return buffer
+        original(self)
+        assert self.partial_grad is not None
+        allocated_dtypes.append(self.partial_grad.dtype)
 
-    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", spy)
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_gradients", spy)
 
     # FP8 GEMMs need the token count divisible by 8 and the feature dim by 16.
     x = torch.randn(32, 64, device=device, dtype=torch.bfloat16)

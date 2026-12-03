@@ -181,6 +181,8 @@ class FsdpParameterGroup:
                 "ShardLayout.UNPADDED is incompatible with use_symmetric_memory: NCCL "
                 "symmetric-memory collectives require equal shard sizes."
             )
+        # An FsdpModule can own parameters from nested modules with different wgrad fusion
+        # settings, so check the parameter owners in each group.
         self.fuse_wgrad_accumulation = any(
             getattr(get_parameter_owner(owning_module, fqn)[0], "fuse_wgrad_accumulation", False)
             for fqn in fqn_to_parameter
@@ -632,7 +634,7 @@ class FsdpParameterGroup:
             for axis, placement in enumerate(self.main_grad.placements)
         )
 
-    def allocate_partial_grad_buffer(self) -> DBuffer:
+    def allocate_partial_gradients(self) -> None:
         """Allocate and retain the reduce-scatter input, zeroing it for fused accumulation."""
         assert self.main_grad is not None
         assert self.partial_grad is None
@@ -646,7 +648,6 @@ class FsdpParameterGroup:
             )
         if self.fuse_wgrad_accumulation:
             self.partial_grad.local_buffer.zero_()
-        return self.partial_grad
 
     def bind_partial_gradients(self) -> None:
         """Bind TE's fused wgrad output views through each parameter's ``main_grad`` attribute.
@@ -663,10 +664,9 @@ class FsdpParameterGroup:
             # Bindings are installed and removed together; an active binding is already prepared.
             if hasattr(self.fsdp_parameters[0].unsharded, "main_grad"):
                 return
-            if self._main_grad_is_stale or not self._has_sharded_grads():
+            if self._main_grad_is_stale():
                 # The step's first backward. Once .grad is installed, later ones accumulate.
                 buffer.local_buffer.zero_()
-                self._main_grad_is_stale = False
                 self._install_sharded_grads(buffer)
             elif self.grad_scale != 1:
                 # Completed backwards leave main_grad scaled; TE adds raw gradients.
@@ -674,7 +674,7 @@ class FsdpParameterGroup:
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.unsharded.main_grad = buffer.get_tensor_view(index)
 
-    def copy_gradients_to_partial_buffer(self) -> None:
+    def copy_partial_gradients(self) -> None:
         """Pack full local gradients on compute into the reduce-scatter input buffer.
 
         With fuse_wgrad_accumulation, TE has already written the fused weight gradients, so add

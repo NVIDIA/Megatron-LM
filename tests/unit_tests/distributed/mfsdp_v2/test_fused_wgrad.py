@@ -334,7 +334,7 @@ def test_fused_wgrad_without_inner_reduction_writes_into_main_grad(distributed_s
     def unexpected_allocation(self):
         pytest.fail("DP-inner size 1 should not allocate a partial gradient buffer.")
 
-    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", unexpected_allocation)
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_gradients", unexpected_allocation)
     # Registered after fully_shard(), so this runs after MFSDP's backward pre-hook sets main_grad.
     storages = []
     layer.register_full_backward_pre_hook(
@@ -495,14 +495,14 @@ def test_fused_wgrad_buffer_is_freed_after_its_reduce_scatter(distributed_setup,
     """A prepared buffer is dropped once its reduce-scatter is launched."""
     model, _context = _fused_linear_stack(distributed_setup)
     allocated = []
-    original = FsdpParameterGroup.allocate_partial_grad_buffer
+    original = FsdpParameterGroup.allocate_partial_gradients
 
     def spy(self):
-        buffer = original(self)
-        allocated.append(weakref.ref(buffer))
-        return buffer
+        original(self)
+        assert self.partial_grad is not None
+        allocated.append(weakref.ref(self.partial_grad))
 
-    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", spy)
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_gradients", spy)
     alive_when_first_layer_starts = []
 
     def record_alive(_module, _grad_output):
