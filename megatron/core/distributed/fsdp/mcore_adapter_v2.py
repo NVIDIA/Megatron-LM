@@ -292,17 +292,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         prefetch_order = self.prefetch_order_for(config)
         if active_context is None:
             construction_context = fully_shard_context(
-                FsdpContext(
-                    device=device,
-                    gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
-                    runtime_policy=RuntimePolicy(
-                        prefetch_order=prefetch_order,
-                        autograd_completes_execution=False,
-                        use_symmetric_memory=ddp_config.nccl_ub,
-                        overlap_outer_communication=ddp_config.overlap_outer_communication,
-                        rs_prefetch_window=ddp_config.fsdp_max_inflight_gradient_reduce_groups,
-                    ),
-                )
+                self.fsdp_context(ddp_config, config, device=device)
             )
         else:
             if (
@@ -341,6 +331,26 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         super().__init__(config=config, module=module)
         if config.overlap_moe_expert_parallel_comm:
             register_fsdp_module_hooks(self.module)
+
+    @staticmethod
+    def fsdp_context(
+        ddp_config: DistributedDataParallelConfig,
+        config: TransformerConfig,
+        *,
+        device: Optional[torch.device] = None,
+    ) -> FsdpContext:
+        """Build the context for a schedule closed by ``finalize_model_grads()``."""
+        return FsdpContext(
+            device=device,
+            gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
+            runtime_policy=RuntimePolicy(
+                prefetch_order=FullyShardedDataParallelV2.prefetch_order_for(config),
+                autograd_completes_execution=False,
+                use_symmetric_memory=ddp_config.nccl_ub,
+                overlap_outer_communication=ddp_config.overlap_outer_communication,
+                rs_prefetch_window=ddp_config.fsdp_max_inflight_gradient_reduce_groups,
+            ),
+        )
 
     @staticmethod
     def prefetch_order_for(config: TransformerConfig) -> "PrefetchOrder":

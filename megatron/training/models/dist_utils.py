@@ -34,12 +34,7 @@ try:
 except ImportError:
     correct_amax_history_if_needed = None
 
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
-    FsdpContext,
-    GradientFinalizationMode,
-    RuntimePolicy,
-    fully_shard_context,
-)
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import fully_shard_context
 
 logger = logging.getLogger(__name__)
 
@@ -377,18 +372,7 @@ def _ddp_wrap(
         ) and ddp_config.megatron_fsdp_version == 2
         construction_context = (
             fully_shard_context(
-                FsdpContext(
-                    gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
-                    runtime_policy=RuntimePolicy(
-                        prefetch_order=FullyShardedDataParallelV2.prefetch_order_for(
-                            get_model_config(model[0])
-                        ),
-                        autograd_completes_execution=False,
-                        use_symmetric_memory=ddp_config.nccl_ub,
-                        overlap_outer_communication=ddp_config.overlap_outer_communication,
-                        rs_prefetch_window=ddp_config.fsdp_max_inflight_gradient_reduce_groups,
-                    )
-                )
+                FullyShardedDataParallelV2.fsdp_context(ddp_config, get_model_config(model[0]))
             )
             if is_mfsdp_v2
             else nullcontext()
