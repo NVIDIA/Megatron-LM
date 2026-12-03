@@ -1258,7 +1258,11 @@ def test_generic_norm_matches_unfused_oracle(hidden, compact):
         STREAMS=1,
         HAS_RETENTION=False,
         COMPACT_SCALES_FOR_TP=(compact,),
-        PAD_ROWS=compact,
+        PAD_BLOCK=(
+            triton.next_power_of_2(triton.cdiv(128 * triton.cdiv(hidden, 128), rows))
+            if compact
+            else 0
+        ),
         CONFIG=configs._ForwardConfig(WIDTH=triton.next_power_of_2(hidden)),
         num_warps=4,
         enable_fp_fusion=False,
@@ -1535,6 +1539,7 @@ def test_direct_mxfp8_consumer_selection(monkeypatch, eligible):
         module.consumers = list(consumers)
         module.fuse_wgrad_accumulation = False
         module.resolve_formats(gemm_format)
+        module.register_wgrad_hooks()
         return module
 
     with pytest.raises(RuntimeError, match="one or two linked consumers"):
@@ -1564,6 +1569,59 @@ def test_direct_mxfp8_consumer_selection(monkeypatch, eligible):
     assert options["compact_scales_for_tp"] == (eligible,)
     assert isinstance(options["interval"], ReplayInterval) and options["interval"] is only.interval
     assert (slot is not None) == eligible
+
+
+@QUALIFIED
+@pytest.mark.parametrize("refit", [False, True])
+def test_linked_handoff_after_weight_conversion(monkeypatch, refit):
+    from megatron.core.inference.quantization.utils import (
+        quantize_model_to_mxfp8,
+        quantize_params_to_mxfp8,
+    )
+    from megatron.core.tensor_parallel.inference_layers import InferenceColumnParallelLinear
+
+    def projection(tp_size):
+        linear = object.__new__(InferenceColumnParallelLinear)
+        torch.nn.Module.__init__(linear)
+        linear.tp_size, linear.parallel_mode, linear.sequence_parallel = tp_size, "column", False
+        weight = torch.randn(64, 128, device="cuda", dtype=BF16)
+        quantizer = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=True, columnwise=False)
+        linear.weight = torch.nn.Parameter(quantizer(weight), requires_grad=False)
+        return linear.eval()
+
+    local, gathered = projection(1), projection(2)
+    read = object.__new__(wide_residual.WriteReadNorm)
+    torch.nn.Module.__init__(read)
+    read.consumers = ((local, None), (gathered, None))
+    weights = (local.weight, gathered.weight)
+    for _ in range(2):
+        read.resolve_formats(lambda *_: "mxfp8")
+    for linear, weight in zip((local, gathered), weights):
+        assert linear.get_parameter("weight") is weight
+        assert not linear._forward_hooks
+    read.read_map = lambda **_: None
+    read.num_streams, read.eps, read.weight, read.fuse_wgrad_accumulation = 3, 1e-5, None, False
+    monkeypatch.setattr(wide_residual, "fused_seam", lambda *args, **kw: kw["outputs"][0])
+
+    @torch.no_grad()
+    def formats(rows):
+        routed = torch.empty(rows, 128)
+        # Format binding must already be complete before prefill or decode starts.
+        with monkeypatch.context() as patch:
+            patch.setattr(read, "consumers", None)
+            return read.apply_write(PendingWideResidualWrites(None, routed, None, None, None))
+
+    decoder = torch.nn.ModuleList([read, local, gathered]).eval()
+    model = torch.nn.ModuleList([decoder]).eval()
+    assert formats(1) == formats(32) == ("bf16", "bf16")
+    convert = quantize_params_to_mxfp8 if refit else quantize_model_to_mxfp8
+    convert(decoder if refit else model, backend="triton")
+    assert formats(1) == formats(32) == ("mxfp8", "bf16")
+    model.train()
+    assert formats(1) == ("bf16", "bf16")
+    assert formats(32) == ("mxfp8", "mxfp8")
+    model.eval()
+    assert formats(1) == ("mxfp8", "bf16")
 
 
 def _recipe(**overrides):

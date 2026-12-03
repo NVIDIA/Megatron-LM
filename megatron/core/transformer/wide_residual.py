@@ -552,26 +552,55 @@ class WriteReadNorm(_FusedWideResidualConnection):
         self.starts_replay = True
 
     def resolve_formats(self, gemm_format) -> None:
-        """Choose formats in consumer order and hook Linears that need replayed columns."""
+        """Record the linked TE formats and scale layout on this read."""
         if not 1 <= len(self.consumers) <= 2:
             raise RuntimeError("a fused read feeds one or two linked consumers")
         self.consumer_formats = tuple(gemm_format(*consumer) for consumer in self.consumers)
-        self.compact_scales_for_tp = False
+        self.compact_scales_for_tp = any(
+            fmt == "mxfp8" and module.parallel_mode == "column" and module.sequence_parallel
+            for (module, _), fmt in zip(self.consumers, self.consumer_formats)
+        )
+        self.bind_inference_seam_formats()
+
+    def bind_inference_seam_formats(self) -> None:
+        """Bind eval GEMM formats after linking or installing inference weights."""
+        from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+        from megatron.core.tensor_parallel.inference_layers import (
+            InferenceColumnParallelLinear,
+            InferenceLinear,
+        )
+
+        aligned = list(self.consumer_formats)
+        tail = ["bf16"] * len(aligned)
+        for i, (linear, _) in enumerate(self.consumers):
+            if isinstance(linear, (InferenceLinear, InferenceColumnParallelLinear)):
+                # TP column projections gather BF16 before their inference GEMM.
+                local = isinstance(linear, InferenceLinear) or linear.tp_size == 1
+                aligned[i] = tail[i] = (
+                    "mxfp8" if local and isinstance(linear.weight, MXFP8Tensor) else "bf16"
+                )
+        # Index by module training mode, then token alignment.
+        self.no_grad_formats = (
+            (tuple(tail), tuple(aligned)),
+            (("bf16",) * len(aligned), self.consumer_formats),
+        )
+
+    def register_wgrad_hooks(self) -> None:
+        """Attach the TE training replay hooks."""
         for (module, _), fmt in zip(self.consumers, self.consumer_formats):
             if fmt != "mxfp8":
                 continue
-            if getattr(module, "_shortcut_replays_columns", False):
+            if self._install_replayed_columns_for_wgrad in module._forward_hooks.values():
                 raise RuntimeError("a Linear takes at most one fused read as MXFP8")
-            # TE gathers the input (and its replayed columns for wgrad) along tokens.
-            self.compact_scales_for_tp |= (
-                module.parallel_mode == "column" and module.sequence_parallel
-            )
-            module._shortcut_replays_columns = True
             module.register_forward_hook(self._install_replayed_columns_for_wgrad, with_kwargs=True)
 
     @staticmethod
     def _install_replayed_columns_for_wgrad(module, args, kwargs, output):
-        if not torch.is_grad_enabled() or not module.weight.requires_grad:
+        if (
+            InferenceMode.is_active()
+            or not torch.is_grad_enabled()
+            or not module.weight.requires_grad
+        ):
             return
         operand = args[0] if args else next(iter(kwargs.values()))
         slot = column_slot(operand)
@@ -609,13 +638,19 @@ class WriteReadNorm(_FusedWideResidualConnection):
         # Inference builds no autograd graph (and uses the inference MXFP8 eligibility) even with
         # gradients enabled.
         with torch.no_grad() if InferenceMode.is_active() else nullcontext():
-            outputs = tuple(read.consumer_formats for read in reads)
-            if any("mxfp8" in formats for formats in outputs):
-                check_mxfp8_call(pending.routed)  # never falls back to BF16
-            interval, slots = None, (None,) * len(reads)
+            compact = tuple(read.compact_scales_for_tp for read in reads)
             if torch.is_grad_enabled():
+                outputs = tuple(read.consumer_formats for read in reads)
+                if any("mxfp8" in formats for formats in outputs):
+                    check_mxfp8_call(pending.routed)
                 interval = self._open_interval()
                 slots = tuple(ColumnSlot() if "mxfp8" in formats else None for formats in outputs)
+            else:
+                interval, slots = None, (None,) * len(reads)
+                aligned = (pending.routed.numel() // pending.routed.shape[-1]) % 32 == 0
+                outputs = tuple(read.no_grad_formats[read.training][aligned] for read in reads)
+                if not aligned:
+                    compact = (False,) * len(reads)
             # A shortcut seam runs before this read's layer calls it: run its weight's hooks now.
             weight = self.weight if shortcut is None else self._hooked_weight()
             return fused_seam(
@@ -623,7 +658,7 @@ class WriteReadNorm(_FusedWideResidualConnection):
                 tuple(read.read_map(return_logits=True) for read in reads),
                 (weight, *(read.weight for read in reads[1:])),
                 outputs=outputs,
-                compact_scales_for_tp=tuple(read.compact_scales_for_tp for read in reads),
+                compact_scales_for_tp=compact,
                 columns=slots,
                 interval=interval,
                 num_streams=self.num_streams,
@@ -880,6 +915,7 @@ def link_residual_seams(stack, *, prefix: str) -> None:
         for fused in (read, getattr(read, "shortcut", None)):
             if fused is not None:
                 fused.resolve_formats(gemm_format)
+                fused.register_wgrad_hooks()
     if connections:
         layer, _, write = connections[-1]
         if isinstance(write, DeferredWrite):
