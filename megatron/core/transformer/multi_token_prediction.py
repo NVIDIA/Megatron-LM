@@ -2066,7 +2066,8 @@ class MultiTokenPredictionLayer(MegatronModule):
                 MoELayerConfig,
             ):
                 raise ValueError(
-                    "Hybrid repeated MTP sharing requires a /DE depth (one DSA and one MoE sublayer)."
+                    "Hybrid repeated MTP sharing requires a /DE depth "
+                    "(one DSA and one MoE sublayer)."
                 )
         if self.is_hybrid_mtp and not self.mtp_layer_config_list:
             raise ValueError("Hybrid MTP layer config list must be non-empty")

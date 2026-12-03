@@ -5233,7 +5233,8 @@ class DSAttention(MegatronModule):
             or key.size(0) != sq
         ):
             raise ValueError(
-                "Cross-loop DSA requires causal SBHD or packed THD absorbed MLA with TP1 and allgather CP"
+                "Cross-loop DSA requires causal SBHD or packed THD "
+                "absorbed MLA with TP1 and allgather CP"
             )
         sequence_parallel_tp = self.config.sequence_parallel and tp_size > 1
         sequence_parallel_tp_row_start = 0

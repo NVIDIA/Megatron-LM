@@ -14,6 +14,8 @@ logger = logging.getLogger(__name__)
 
 
 class Split(Enum):
+    """Identify the training, validation, or test partition of a dataset."""
+
     train = 0
     valid = 1
     test = 2

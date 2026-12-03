@@ -274,6 +274,7 @@ def fixed_glm_standard(config: Any) -> bool:
 
 
 def fixed_glm_loop(config: Any) -> bool:
+    """Return whether this is a fixed-depth native GLM standard or ring stack."""
     return fixed_glm_ring(config) or fixed_glm_standard(config)
 
 
@@ -761,7 +762,8 @@ def validate_loop_fsdp_config(config: Any, ddp_config: Any) -> None:
     could run different numbers of rounds, i.e. different gather sequences, while the round
     count is agreed over TP x EP only; per-row depths are refused at runtime by
     ``validate_loop_row_depths``), MoR and the attention-residual carrier, HSDP without a fixed
-    depth, and checkpointing except a model-only load (Megatron-FSDP saves and loads ``fsdp_dtensor``,
+    depth, and checkpointing except a model-only load (Megatron-FSDP saves and loads
+    ``fsdp_dtensor``,
     untested with the loop; a ``--load`` with ``--finetune --no-load-optim`` loads a torch_dist
     checkpoint's weights into the built model before the Megatron-FSDP wrap, in training's
     ``_build_loop_megatron_fsdp_models``, which needs materialized weights: no
@@ -909,7 +911,10 @@ RSBF_CODA_RETAIN_RANGE = "loop_rsbf_coda_retain_sublayers outside the coda"
 RSBF_CODA_RETAIN_WITHOUT_EDGES = "loop_rsbf_coda_retain_sublayers needs loop_recompute_edges"
 RSBF_CODA_RECOMPUTE_WITHOUT_DSV4 = "coda mla_up_proj recompute without DSv4 attention"
 RSBF_UNTIED_CORE = "loop_untie_core (a non-loop baseline; eager only)"
-RSBF_CARRIER = "RSBF needs the injection carrier or known-depth native DSA gated_residual without a parameter store"
+RSBF_CARRIER = (
+    "RSBF needs the injection carrier or known-depth native DSA gated_residual "
+    "without a parameter store"
+)
 
 # The CORE item forms: the whole round as one block (stage 3), the block-checkpoint item with
 # stride ``loop_rsbf_block_stride`` (block inputs stashed by the sweep) and the nested item
@@ -1040,6 +1045,7 @@ def validate_rsbf_config(config: "TransformerConfig") -> None:
     balancing = _load_balancing_types(config)
     sampled = config.loop_exit_criterion == "sampled"
     retained = getattr(config, "loop_rsbf_coda_retain_sublayers", 0)
+    refill = getattr(config, "loop_rsbf_fill", "drain") == "refill"
     item_form_rules = rsbf_item_form_violations(
         getattr(config, "loop_rsbf_item_form", "whole_round"),
         getattr(config, "loop_rsbf_block_stride", None),
@@ -1047,16 +1053,10 @@ def validate_rsbf_config(config: "TransformerConfig") -> None:
     )
     unsupported = {
         # The executor drives LoopHybridStack cells: a hybrid Huginn loop with role fields.
-        "refill requires one optimizer-wide wave": getattr(config, "loop_rsbf_fill", "drain")
-        == "refill"
-        and config.loop_rsbf_waves != 1,
-        "refill with MoonEP replica planning": getattr(config, "loop_rsbf_fill", "drain")
-        == "refill"
+        "refill requires one optimizer-wide wave": refill and config.loop_rsbf_waves != 1,
+        "refill with MoonEP replica planning": refill
         and bool(getattr(config, "moe_virtual_expert_load_balance", False)),
-        "refill with a sharded parameter store or Megatron-FSDP": getattr(
-            config, "loop_rsbf_fill", "drain"
-        )
-        == "refill"
+        "refill with a sharded parameter store or Megatron-FSDP": refill
         and (
             getattr(config, "loop_param_store_shard_size", 1) > 1
             or getattr(config, "use_megatron_fsdp", False)
@@ -1479,12 +1479,14 @@ def validate_loop_ring_config(config: "TransformerConfig") -> None:
         RING_MOR: config.loop_architecture == "mor",
         RING_CARRIER: not separate_edges
         and getattr(config, "loop_carrier", "injection") != "injection",
-        "separate edge laps require native GLM gated-residual DSA and three physical chunks": separate_edges
-        and not (
-            config.experimental_attention_variant == "dsa"
-            and config.loop_carrier == "gated_residual"
-            and ring_virtual_pipeline_size(config) == 3
-            and config.loop_iterations >= 1
+        "separate edge laps require native GLM gated-residual DSA and three physical chunks": (
+            separate_edges
+            and not (
+                config.experimental_attention_variant == "dsa"
+                and config.loop_carrier == "gated_residual"
+                and ring_virtual_pipeline_size(config) == 3
+                and config.loop_iterations >= 1
+            )
         ),
         RING_UNTIED_CORE: bool(getattr(config, "loop_untie_core", False)),
         "online stopping requires separate GLM edge laps": (

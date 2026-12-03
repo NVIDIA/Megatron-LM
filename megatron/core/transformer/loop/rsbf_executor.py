@@ -154,6 +154,7 @@ import hashlib
 import json
 import logging
 import math
+import sys
 import weakref
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator, Literal, Optional, Sequence, Union
@@ -561,6 +562,7 @@ class _RSBFAttentionPass(CrossLoopPass):
         self.slot = slot
 
     def publish(self, module: nn.Module, name: str, value: Tensor) -> None:
+        """Store a sweep tensor or attach its consumer gradient during source replay."""
         if self.offload is not None and name == "dsa_latent":
             key = (self.slot, module)
             if self.phase == LoopPhase.SWEEP:
@@ -576,6 +578,7 @@ class _RSBFAttentionPass(CrossLoopPass):
                 value.register_hook(lambda grad: grad + extra_grad)
 
     def read(self, module: nn.Module, name: str) -> Tensor:
+        """Restore the first-pass tensor for the active sweep or backward recomputation."""
         if self.offload is not None and name == "dsa_latent":
             return self.offload.read(
                 (self.slot, module), backward=self.phase == LoopPhase.RECOMPUTE
@@ -982,11 +985,11 @@ class LoopRSBFExecutor:
                 self.stats.sparse_kv_offload = self._kv_offload.close()
                 self._kv_offload = None
                 if log_rank:
-                    # This opt-in measurement must survive applications that configure the root logger.
-                    print(
-                        f"RSBF sparse KV offload {json.dumps(self.stats.sparse_kv_offload)}",
-                        flush=True,
+                    # Write this opt-in measurement even if the root logger is disabled.
+                    sys.stdout.write(
+                        f"RSBF sparse KV offload {json.dumps(self.stats.sparse_kv_offload)}\n"
                     )
+                    sys.stdout.flush()
         if validate_loss is not None:
             # The mean per-microbatch sum: NaN / Inf survive the division, and the spiky-loss
             # history compares like values whatever the microbatch count (batch-size schedules).
@@ -1361,6 +1364,7 @@ class LoopRSBFExecutor:
             self._execute([tick])
             if tick.type != SubRoundType.CORE_F:
                 continue
+            bitmap = None
             if depths is None:
                 self._exit_buf[-1:].copy_(self.program.after_exit_violations.reshape(1))
                 self._exit_reader.start(self._exit_buf)
@@ -1370,7 +1374,8 @@ class LoopRSBFExecutor:
                 if item is None:
                     continue
                 g, r = item.sample, item.round
-                if bool(bitmap[g]) if depths is None else depths[g] == r:
+                stopped = bool(bitmap[g]) if bitmap is not None else depths[g] == r
+                if stopped:
                     exited.extend(self._retire([g], r))
             planner.observe_exits(exited)
         self.stats.refill_ticks = planner.ticks

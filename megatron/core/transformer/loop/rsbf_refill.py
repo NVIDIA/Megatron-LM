@@ -14,6 +14,8 @@ from .rsbf_plan import SUBROUND_TYPE_OF, PlanItem, PlanStats, SubRound, _encode
 
 
 class RefillPlanner:
+    """Schedule new home samples as slots become available between loop rounds."""
+
     def __init__(self, home, num_eus, max_rounds, window):
         self.home = tuple(home)
         self.max_rounds = max_rounds
@@ -38,12 +40,15 @@ class RefillPlanner:
         self.ticks = []
 
     def digest(self):
+        """Return the digest of the issued schedule for cross-rank validation."""
         return self._hash.digest()
 
     def exit_round(self, g):
+        """Return the round in which the sample stopped."""
         return self._depths[g]
 
     def eu_of_round(self, g, r):
+        """Return the home execution unit that handles the sample at this round."""
         return self.home[g]
 
     def _issue(self, kind, visits):

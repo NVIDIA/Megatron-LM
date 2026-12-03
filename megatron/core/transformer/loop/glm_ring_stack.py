@@ -90,6 +90,7 @@ class GLMRingStack(LoopHybridStack):
                 yield term
 
     def ring_microbatch_work(self, sequence, batch, codes, *, depth=None):
+        """Return the work attributed to this chunk at the requested loop depth."""
         if not getattr(self.config, "loop_ring_separate_edges", False):
             return super().ring_microbatch_work(sequence, batch, codes)
         rounds = self.config.loop_iterations
@@ -149,7 +150,8 @@ class GLMRingStack(LoopHybridStack):
             expected = self.config.max_seqlen_per_dp_cp_rank
             if hidden_states.shape[:2] != (expected, 1):
                 raise ValueError(
-                    f"Packed ring input has shape {tuple(hidden_states.shape[:2])}, expected ({expected}, 1)"
+                    f"Packed ring input has shape {tuple(hidden_states.shape[:2])}, "
+                    f"expected ({expected}, 1)"
                 )
         self.loop_losses, self.loop_metrics, self.loop_metric_populations = {}, {}, {}
         ctx.grouped_tail_to_skip = None

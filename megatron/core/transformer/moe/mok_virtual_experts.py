@@ -89,6 +89,7 @@ class _MoKReplicaPool(_VirtualExpertStorage):
         return tuple(result)
 
     def destroy(self):
+        """Release the native expert buffer and drop references to its slot views."""
         super().destroy()
         self.column = None
         self.slot_views = self.slot_grads = ()

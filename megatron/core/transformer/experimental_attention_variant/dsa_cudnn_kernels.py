@@ -318,7 +318,8 @@ class IndexerScorerOptions:
             for ``'mxfp8'``, :func:`_selected_scores_for_indexer_loss`) whichever ran.
         topk_scratch_bytes: Budget for a DeepGEMM BF16 score slab and, separately, a cuDNN
             top-k scratch allocation. DeepSelect reads the slab in place. The budget in bytes
-            comes from ``dsa_cudnn_topk_scratch_gib``; None uses ``_TOPK_WRAPPER_MAX_SCRATCH_BYTES``.
+            comes from ``dsa_cudnn_topk_scratch_gib``. None uses
+            ``_TOPK_WRAPPER_MAX_SCRATCH_BYTES``.
     """
 
     skip_masked_score_fill: bool = False
@@ -3262,7 +3263,8 @@ def _indexer_topk_bshd(
     ):
         scoring_plan = IndexerScoringDecision(
             IndexerScoringPlan.UNFUSED_BOUNDS,
-            "cuDNN indexer_forward_wrapper lacks q_causal_offsets required for causal query segments",
+            "cuDNN indexer_forward_wrapper lacks q_causal_offsets "
+            "required for causal query segments",
         )
     plan = scoring_plan.plan
     report_unfused_scoring_once(scoring_plan, "indexer scoring")

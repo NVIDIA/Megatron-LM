@@ -970,7 +970,7 @@ def get_pp_rank_microbatches(
     *,
     batch_p2p_comm: bool = False,
 ):
-    """Return total visits, whether to receive the first gradient in cooldown, warmup and steady visits.
+    """Return total visits, the first-gradient cooldown flag, and warmup and steady visit counts.
 
     A batched P2P rank whose last forward lands exactly at the ordinary 1F1B
     boundary receives its first gradient in that same NCCL group. Although it

@@ -173,7 +173,8 @@ class _VirtualExpertStorage:
             self.grad_handle = symm_mem.rendezvous(self.grad_arena, group)
         except RuntimeError as exc:
             raise RuntimeError(
-                f"Virtual-expert weights could not allocate {config.symm_backend} symmetric memory for the EP group; "
+                f"Virtual-expert weights could not allocate {config.symm_backend} "
+                "symmetric memory for the EP group; "
                 "the EP group must lie within one NVLink domain."
             ) from exc
         # The fast TMA reduction uses a descriptor with a constant positive peer stride.

@@ -514,9 +514,9 @@ class LoopHybridStack(HybridStack):
         bitwise.
 
         Raises ``ValueError`` on an untied core (``loop_untie_core``: a fixed-depth baseline),
-        on a ring chunk, on a stack wrapped by Megatron-FSDP (``guards.FSDP_ROW_DEPTHS``: data-parallel ranks
-        would issue different parameter gathers) and on a stack holding module-GTP shards
-        (``guards.GTP_ROW_DEPTHS``: their per-use grad-ready count would change per step).
+        on a ring chunk, on a stack wrapped by Megatron-FSDP (``guards.FSDP_ROW_DEPTHS``:
+        data-parallel ranks would issue different parameter gathers) and on a stack holding
+        module-GTP shards (``guards.GTP_ROW_DEPTHS``: the per-use grad-ready count would change).
         """
         if depths is not None and self.config.loop_untie_core:
             raise ValueError("Untied loop baseline requires fixed-depth Huginn (set_loop_depths)")
@@ -669,7 +669,8 @@ class LoopHybridStack(HybridStack):
           ``e`` goes to the injection store; then the round body on ``(zeros, e)``;
         * a later round on the round-start chunk: the round body on ``(received state, e)``;
         * any other chunk: the round body on the received state;
-        * round R on the round-end chunk: after the round body the coda (block-checkpointed with edge recompute),
+        * round R on the round-end chunk: after the round body the coda
+          (block-checkpointed with edge recompute),
           then the loop metrics (``_ring_head_metrics``).
 
         The round body is the Huginn round ``loop_norm(core(adapter([state, e])))`` cut to this

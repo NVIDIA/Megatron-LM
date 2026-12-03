@@ -134,6 +134,7 @@ class RingCrossLoopPass(CrossLoopPass):
     """
 
     def publish(self, module: nn.Module, name: str, value: Tensor) -> None:
+        """Save the first-visit tensor and attach its accumulated consumer gradient."""
         if not self.is_source:
             raise RuntimeError("Only the first ring round can publish attention tensors")
         if self._saved is None:
@@ -370,6 +371,7 @@ class LoopRingRoundView(nn.Module):
         )
 
     def set_input_tensor(self, input_tensor):
+        """Strip online exit metadata before passing activations to the physical chunk."""
         if self.online_exit is not None and input_tensor[0] is not None:
             value = self.online_exit.receive(self.calls, self.lap, input_tensor[0])
             input_tensor = [value]
@@ -790,12 +792,8 @@ class LoopRingSchedule:
         every rank asks at the same step)."""
         layout = _ring_view_layout(states[0].decoder.config, pp_group.rank())
         cache = self._model_work.setdefault(states[0].model, {})
-        key = (
-            int(sequence),
-            int(batch),
-            depth,
-            getattr(states[0].decoder, "ring_issued_sequence", None),
-        )
+        issued_sequence = getattr(states[0].decoder, "ring_issued_sequence", None)
+        key = (int(sequence), int(batch), depth, issued_sequence)
         if key not in cache:
             local = [0.0, 0.0, 0.0]
             for index, state in enumerate(states):
@@ -1073,10 +1071,11 @@ class LoopRingSchedule:
         # eager warmup has already reduced their counts over all ranks for this model
         # and geometry. Reading a NCCL result on the host inside capture is illegal.
         full_graph = getattr(model_config, "cuda_graph_impl", "none") == "full_iteration"
-        if full_graph:
-            records = self._eager_fixed_records.setdefault(states[0].model, {})
-            signature = (num_microbatches, views, forward_only, tuple(model_work))
-        if full_graph and torch.cuda.is_current_stream_capturing():
+        records = self._eager_fixed_records.setdefault(states[0].model, {}) if full_graph else None
+        signature = (
+            (num_microbatches, views, forward_only, tuple(model_work)) if full_graph else None
+        )
+        if records is not None and torch.cuda.is_current_stream_capturing():
             if signature not in records:
                 raise RuntimeError("Warm up the fixed ring schedule before capturing this geometry")
             self.last_step = records[signature]
@@ -1093,7 +1092,7 @@ class LoopRingSchedule:
                 max_depth=model_config.loop_iterations if depths is not None else None,
                 online_decisions=online_exit.records() if online_exit is not None else (),
             )
-            if full_graph:
+            if records is not None:
                 records[signature] = self.last_step
         return output
 

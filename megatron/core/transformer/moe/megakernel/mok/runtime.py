@@ -87,6 +87,7 @@ class _MoKCallSpec(NamedTuple):
 
     @classmethod
     def pack(cls, schedule, activation):
+        """Flatten the native records and retain their tree specification."""
         # MoK exposes tensor-valued dataclasses. MXFP8 activation fields can be
         # (payload, scale) pairs. Preserve field order, views and the native record types.
         records = tuple(
@@ -97,6 +98,7 @@ class _MoKCallSpec(NamedTuple):
         return cls(type(schedule), type(activation), structure), tensors
 
     def unpack(self, tensors):
+        """Restore both native record types from the saved tensors."""
         schedule, activation = _pytree.tree_unflatten(tensors, self.structure)
         return self.schedule_type(*schedule), self.activation_type(*activation)
 

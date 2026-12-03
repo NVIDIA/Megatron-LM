@@ -30,7 +30,9 @@ def _token_major_bmm(a: Tensor, b: Tensor, out_width: int) -> Tensor:
 
 
 class _HeadBatchedMatmul(torch.autograd.Function):
-    """``out[t, h] = x[t, h] @ w[h]`` for token-major ``x`` ``[tokens, n, d]``, ``w`` ``[n, d, k]``."""
+    """Compute ``out[t, h] = x[t, h] @ w[h]`` for token-major ``x`` of shape
+    ``[tokens, n, d]`` and per-head weights ``w`` of shape ``[n, d, k]``.
+    """
 
     @staticmethod
     def forward(ctx, x: Tensor, weight: Tensor) -> Tensor:
@@ -40,7 +42,9 @@ class _HeadBatchedMatmul(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: Tensor) -> Tuple[Tensor, Tensor]:
-        """``dx[t, h] = dout[t, h] @ w[h]^T`` (token-major) and ``dw[h] = x[:, h]^T @ dout[:, h]``."""
+        """Compute token-major ``dx[t, h] = dout[t, h] @ w[h]^T`` and the per-head gradient
+        ``dw[h] = x[:, h]^T @ dout[:, h]``.
+        """
         x, weight = ctx.saved_tensors
         grad_x = grad_weight = None
         if grad_out.stride(-1) != 1:

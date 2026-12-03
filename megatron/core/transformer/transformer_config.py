@@ -310,8 +310,9 @@ class TransformerConfig(ModelParallelConfig):
     core pass 1, core pass 2 and coda. Edge checkpointing also requires loop_recompute_edges."""
 
     loop_ring_recompute_group_sizes: Optional[List[int]] = None
-    """Full uniform recomputation on a fixed standard or separate-edge GLM loop: maximum local sublayers per
-    checkpoint on each visit, in prelude, core pass(es), coda order, shared by all PP stages.
+    """Full uniform recomputation on a fixed standard or separate-edge GLM loop: maximum local
+    sublayers per checkpoint on each visit, in prelude, core pass(es), coda order. All PP
+    stages share these group sizes.
     None uses recompute_num_layers on every visit. The MTP head keeps its own policy."""
 
     loop_ring_trim_cache_before_first_grad_sync: bool = False
@@ -3435,7 +3436,8 @@ class TransformerConfig(ModelParallelConfig):
             ):
                 raise ValueError(
                     "A native DSA hybrid loop requires MLA, one to three tied rounds, full BPTT, "
-                    "TP1 without sequence parallelism or mHC, and standard/RSBF PP1 or separate edge ring PP."
+                    "TP1 without sequence parallelism or mHC, and standard/RSBF "
+                    "PP1 or separate edge ring PP."
                 )
             if self.context_parallel_size > 1 and (
                 self.attention_cp_layout != "zigzag"
@@ -3449,7 +3451,8 @@ class TransformerConfig(ModelParallelConfig):
                 )
             ):
                 raise ValueError(
-                    "Native DSA loop CP requires uniform zigzag shards in each group. Dynamic CP requires a "
+                    "Native DSA loop CP requires uniform zigzag shards "
+                    "in each group. Dynamic CP requires a "
                     "fixed-depth GLM loop."
                 )
             if self.loop_reuse_indexer and not self.loop_reuse_sparse_kv:
@@ -3681,13 +3684,15 @@ class TransformerConfig(ModelParallelConfig):
             )
         ):
             raise ValueError(
-                "loop_recompute_ring_gates requires a fixed standard or separate-edge gated GLM DSA loop"
+                "loop_recompute_ring_gates requires a fixed standard or "
+                "separate-edge gated GLM DSA loop"
             )
         if self.loop_ring_trim_cache_before_first_grad_sync and not (
             standard_glm or self.loop_schedule == "ring"
         ):
             raise ValueError(
-                "loop_ring_trim_cache_before_first_grad_sync requires a ring or fixed standard GLM loop"
+                "loop_ring_trim_cache_before_first_grad_sync requires "
+                "a ring or fixed standard GLM loop"
             )
         if self.loop_ring_recompute_group_sizes is not None:
             if not (
