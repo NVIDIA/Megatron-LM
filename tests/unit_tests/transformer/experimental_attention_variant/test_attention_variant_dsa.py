@@ -31,6 +31,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAttentionSubmodules,
     FusedDSAIndexerLoss,
     _compute_indexer_teacher_probabilities,
+    _fused_indexer_block_size,
     _normalize_indexer_teacher_target,
     _run_sparse_attention,
     _validate_nonpacked_cp_uniform_length,
@@ -496,6 +497,23 @@ def test_dsa_kernel_backend_loader_cache_and_import_errors(monkeypatch):
     monkeypatch.setattr(dsa_kernels, "import_module", fail_import_module)
     with pytest.raises(RuntimeError, match="Failed to import DSA kernel backend"):
         dsa_kernels._load_backend(Config)
+
+
+def test_fused_indexer_block_size_fits_budget_in_whole_waves(monkeypatch):
+    """The fused indexer block fits its logits budget in whole waves of TileLang CTAs."""
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _device: SimpleNamespace(multi_processor_count=132),
+    )
+    device = torch.device("cpu")
+    assert _fused_indexer_block_size(None, 104_000, 32, device) == 8192
+    # 32 indexer heads: 4 query rows per CTA, so 528-row waves on 132 SMs.
+    gib = 1 << 30
+    assert _fused_indexer_block_size(gib, 104_000, 32, device) == 4 * 528  # 2581 rows fit
+    assert _fused_indexer_block_size(gib, 448_000, 32, device) == 528  # 599 rows fit
+    assert _fused_indexer_block_size(1, 448_000, 32, device) == 528  # at least one wave
+    assert _fused_indexer_block_size(gib, 104_000, 64, device) == 9 * 264  # 2 rows per CTA
 
 
 def test_dsa_kernel_hooks_return_none_without_backend_function(monkeypatch):

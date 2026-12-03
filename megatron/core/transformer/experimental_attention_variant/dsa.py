@@ -276,6 +276,22 @@ def _run_sparse_attention(
     )
 
 
+def _fused_indexer_block_size(
+    max_bytes: Optional[int], seq_len_kv: int, index_heads: int, device: torch.device
+) -> int:
+    """Query rows per block of the fused indexer, whose logits are fp32 ``[rows, seq_len_kv]``.
+
+    8192 by default. With ``max_bytes``, the most rows that fit it, rounded down to whole waves
+    of TileLang's indexer forward (``128 // index_heads`` rows per CTA, one CTA per SM), and at
+    least one wave: a partial last wave takes as long as a full one.
+    """
+    if max_bytes is None:
+        return 8192
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    wave = max(1, 128 // index_heads) * num_sms
+    return max(wave, max_bytes // (4 * seq_len_kv) // wave * wave)
+
+
 def _normalize_dsattention_output_rank(output: torch.Tensor, target_ndim: int) -> torch.Tensor:
     """Normalize DSAttention output rank to match caller hidden-state rank."""
     if target_ndim not in (2, 3):
@@ -3518,7 +3534,7 @@ class DSAttention(MegatronModule):
                 output = DSAIndexerLossAutoScaler.apply(output, indexer_loss)
             return _normalize_dsattention_output_rank(output, x.ndim)
 
-        fused_bounds = None
+        fused_bounds = fused_block_size = None
         if use_fused_kernels and computes_topk:
             assert q is not None
             fused_bounds = dsa_masking.build_fused_indexer_varlen_bounds(
@@ -3529,6 +3545,9 @@ class DSAttention(MegatronModule):
                 varlen_starts=varlen_starts,
                 varlen_ends=varlen_ends,
                 key_positions=key_positions,
+            )
+            fused_block_size = _fused_indexer_block_size(
+                self.config.dsa_indexer_logits_max_bytes, k.size(0), q.size(2), q.device
             )
 
         indexer_loss = None
@@ -3559,7 +3578,6 @@ class DSAttention(MegatronModule):
             # ===================================
             if sparse_indexer_loss and fused_bounds is not None:
                 starts_i32, ends_i32 = fused_bounds
-                block_size = int(getattr(self, "fused_indexer_block_size", 8192))
                 fused_topk_with_loss = dsa_kernels.run_fused_qk_topk_with_loss(
                     self.config,
                     q,
@@ -3568,7 +3586,7 @@ class DSAttention(MegatronModule):
                     self.index_topk,
                     starts_i32,
                     ends_i32,
-                    block_size=max(1, block_size),
+                    block_size=fused_block_size,
                     query=query.detach(),
                     key=key.detach(),
                     softmax_scale=self.softmax_scale,
@@ -3634,7 +3652,6 @@ class DSAttention(MegatronModule):
                     self.indexer._kpool_gate_score = None
             elif fused_bounds is not None:
                 starts_i32, ends_i32 = fused_bounds
-                block_size = int(getattr(self, "fused_indexer_block_size", 8192))
                 fused_topk = dsa_kernels.run_fused_qk_topk(
                     self.config,
                     q,
@@ -3643,7 +3660,7 @@ class DSAttention(MegatronModule):
                     self.index_topk,
                     starts_i32,
                     ends_i32,
-                    block_size=max(1, block_size),
+                    block_size=fused_block_size,
                     use_relu=self.config.dsa_indexer_scoring_relu,
                     use_local_indexer_varlen=use_local_indexer_varlen,
                     single_packed_thd_sequence=single_packed_thd_sequence,

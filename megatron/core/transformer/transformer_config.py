@@ -440,6 +440,12 @@ class TransformerConfig(ModelParallelConfig):
     kernels" has no meaning there. ``tilelang`` and ``cudnn`` are rejected rather than silently
     downgraded; see ``__post_init__``."""
 
+    dsa_indexer_logits_max_bytes: Optional[int] = None
+    """Memory budget of one query block of the fused TileLang indexer, whose fp32
+    ``[rows, kv_seq_len]`` logits grow with the context length (8192 rows are 3.25 GiB at 104K
+    keys). The block is rounded down to whole waves of the kernel, at least one. None keeps
+    8192 rows."""
+
     dsa_indexer_rope_interleaved: bool = False
     """Whether DSA indexer RoPE should use MLA-style interleaving."""
 
@@ -2257,6 +2263,14 @@ class TransformerConfig(ModelParallelConfig):
             )
         elif self.experimental_attention_variant == "dsa":
             _validate_dsa_kernel_backend_dependencies(self.dsa_kernel_backend)
+            if (
+                self.dsa_indexer_logits_max_bytes is not None
+                and self.dsa_indexer_logits_max_bytes < 1
+            ):
+                raise ValueError(
+                    "dsa_indexer_logits_max_bytes must be positive, "
+                    f"got {self.dsa_indexer_logits_max_bytes}."
+                )
             if self.add_bias_linear:
                 raise ValueError(
                     "DSA uses AbsorbedMLASelfAttention, which requires add_bias_linear=False. "
