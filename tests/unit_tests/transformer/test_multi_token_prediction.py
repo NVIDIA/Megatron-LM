@@ -3692,6 +3692,74 @@ class TestMultiTokenPrediction:
 
         Utils.destroy_model_parallel()
 
+    @pytest.mark.parametrize("cp", [1, 2])
+    def test_roll_tensor_packed_seq_masks_padding_targets(self, cp):
+        """A slot whose next token is padding must roll to zero.
+
+        process_mtp_loss rolls a default all-ones loss mask when the caller passes none,
+        so a nonzero rolled mask on such a slot would train the MTP head on padding.
+        """
+        Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=cp)
+        cp_group = get_context_parallel_group() if cp > 1 else None
+        cp_rank = torch.distributed.get_rank(group=cp_group) if cp_group is not None else 0
+
+        if cp == 1:
+            # One document [10, 20, 30] padded with 99 to a length of 4.
+            labels = torch.tensor([10, 20, 30, 99], dtype=torch.float32).cuda()
+            expected_labels = torch.tensor([20, 30, 0, 0], dtype=torch.float32).cuda()
+            expected_mask = torch.tensor([1, 1, 0, 0], dtype=torch.float32).cuda()
+            cu_seqlens = torch.tensor([0, 3], dtype=torch.int32).cuda()
+            cu_seqlens_padded = torch.tensor([0, 4], dtype=torch.int32).cuda()
+            max_seqlen = 4
+        else:
+            # seq1 holds 6 real tokens padded to 8, seq2 holds 10 real tokens padded to 12:
+            #   seq1 = [1, 2, 3, 4, 5, 6, 7, 8]                         (7 and 8 are padding)
+            #   seq2 = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22] (21 and 22 are padding)
+            # Zigzag CP gives rank 0 chunks 0 and 3 of each document, rank 1 chunks 1 and 2.
+            if cp_rank == 0:
+                labels = torch.tensor([1, 2, 7, 8, 11, 12, 13, 20, 21, 22], dtype=torch.float32)
+                expected_labels = torch.tensor([2, 3, 0, 0, 12, 13, 14, 0, 0, 0])
+                expected_mask = torch.tensor([1, 1, 0, 0, 1, 1, 1, 0, 0, 0])
+            else:
+                labels = torch.tensor([3, 4, 5, 6, 14, 15, 16, 17, 18, 19], dtype=torch.float32)
+                expected_labels = torch.tensor([4, 5, 6, 0, 15, 16, 17, 18, 19, 20])
+                expected_mask = torch.tensor([1, 1, 1, 0, 1, 1, 1, 1, 1, 1])
+            labels = labels.cuda()
+            expected_labels = expected_labels.float().cuda()
+            expected_mask = expected_mask.float().cuda()
+            cu_seqlens = torch.tensor([0, 6, 16], dtype=torch.int32).cuda()
+            cu_seqlens_padded = torch.tensor([0, 8, 20], dtype=torch.int32).cuda()
+            max_seqlen = 6
+
+        packed_seq_params = PackedSeqParams(
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_kv=cu_seqlens,
+            cu_seqlens_q_padded=cu_seqlens_padded,
+            cu_seqlens_kv_padded=cu_seqlens_padded,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_kv=max_seqlen,
+            qkv_format="thd",
+        )
+        rolled_labels, _ = roll_tensor(
+            labels, shifts=-1, dims=0, cp_group=cp_group, packed_seq_params=packed_seq_params
+        )
+        rolled_mask, _ = roll_tensor(
+            torch.ones_like(labels),
+            shifts=-1,
+            dims=0,
+            cp_group=cp_group,
+            packed_seq_params=packed_seq_params,
+        )
+
+        assert torch.equal(
+            rolled_labels, expected_labels
+        ), f"CP rank {cp_rank}: expected {expected_labels}, got {rolled_labels}"
+        assert torch.equal(
+            rolled_mask, expected_mask
+        ), f"CP rank {cp_rank}: expected {expected_mask}, got {rolled_mask}"
+
+        Utils.destroy_model_parallel()
+
     def test_roll_tensor_with_attention_padded_packed_sequences_without_cp(self):
         tensor = torch.arange(1, 25)
         expected = torch.zeros_like(tensor)
