@@ -118,6 +118,8 @@ cd $TEST_PATH
 UNIT_PROFILES=()
 UNIT_RESULTS_DIR=
 UNIT_TARGETS=()
+# The node ids Testmon selected for tests with the single_rank marker (the keys).
+declare -A UNIT_SINGLE_RANK=()
 MAIN_ARGS=()
 ISOLATED_DIR=tests/unit_tests/inference/isolated
 
@@ -534,8 +536,8 @@ pack_plan() {
 # run_prod_tests ARGS...: the main launch's prod phase over ARGS (the bucket directory, or the
 # node ids Testmon selected, and MAIN_ARGS), packed as pack_plan decided.
 run_prod_tests() {
-    local -a args=(-vs "${IGNORE_ARGS[@]}")
-    local rc=0
+    local -a args=(-vs "${IGNORE_ARGS[@]}") shard_args=()
+    local rc=0 arg
     if (( PACK_SHARDS > 1 )); then
         echo "Running prod tests as $PACK_SHARDS packed shards of $GPUS_PER_NODE GPUs."
         run_sharded "$GPUS_PER_NODE" "$PACK_SHARDS" "${args[@]}" \
@@ -543,9 +545,18 @@ run_prod_tests() {
         return
     fi
     if [[ "$PACK_SINGLE_RANK" == true ]]; then
-        echo "Running single_rank prod tests as $NODE_GPUS one-GPU shards."
-        run_sharded 1 "$NODE_GPUS" "${args[@]}" \
-            -m "not experimental and single_rank and ${MARKER_ARG}" "$@" || return
+        # Testmon selects node ids at GPUS_PER_NODE ranks, and pytest fails on an explicit id
+        # that one rank does not collect (a parametrization can depend on the world size). Of
+        # the node ids, the shards therefore get only the single_rank ones.
+        for arg; do
+            [[ "$arg" == *::* && -z "${UNIT_SINGLE_RANK[$arg]:-}" ]] || shard_args+=("$arg")
+        done
+        # Without a target (an argument beyond MAIN_ARGS) pytest would collect the whole tree.
+        if (( ${#shard_args[@]} > ${#MAIN_ARGS[@]} )); then
+            echo "Running single_rank prod tests as $NODE_GPUS one-GPU shards."
+            run_sharded 1 "$NODE_GPUS" "${args[@]}" \
+                -m "not experimental and single_rank and ${MARKER_ARG}" "${shard_args[@]}" || return
+        fi
         args+=(-m "not experimental and not single_rank and ${MARKER_ARG}")
     else
         args+=(-m "not experimental and ${MARKER_ARG}")
@@ -723,7 +734,9 @@ run_selected_phase() {
     local -a selected_tests=() launch
 
     while IFS= read -r nodeid; do
-        [[ -n "$nodeid" ]] && selected_tests+=("$nodeid")
+        # The selector appends " single_rank" to the node ids of tests with that marker.
+        [[ "$nodeid" != *" single_rank" ]] || UNIT_SINGLE_RANK["${nodeid% single_rank}"]=1
+        [[ -n "$nodeid" ]] && selected_tests+=("${nodeid% single_rank}")
     done < "$selection_file"
     if [[ "${#selected_tests[@]}" -eq 0 ]]; then
         echo "Testmon selected no $phase tests."
