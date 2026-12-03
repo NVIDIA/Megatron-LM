@@ -23,11 +23,18 @@ from typing import TYPE_CHECKING
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.optimizer import OptimizerConfig
 from megatron.core.utils import get_te_version, is_te_min_version, is_torch_min_version
-
 from megatron.training.utils.cuda_graph import has_cuda_graph_module
 
 if TYPE_CHECKING:
-    from megatron.training.models import GPTModelConfig, HybridModelConfig
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.training.models import (
+        BertModelConfig,
+        GPTModelConfig,
+        HybridModelConfig,
+        LLaVAModelConfig,
+        MimoBuildConfig,
+        T5ModelConfig,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -447,12 +454,12 @@ class CommOverlapConfig:
 
     def _get_model_comm_overlap_cfgs(
         self,
-        model_cfg: "GPTModelConfig | HybridModelConfig",
+        transformer_config: "TransformerConfig",
         ddp_config: DistributedDataParallelConfig,
     ) -> _CommOverlapConfig:
         comm_overlap_cfg = _CommOverlapConfig()
 
-        vp_size = model_cfg.virtual_pipeline_model_parallel_size
+        vp_size = transformer_config.virtual_pipeline_model_parallel_size
         if vp_size is None:
             vp_size = 1
 
@@ -466,10 +473,10 @@ class CommOverlapConfig:
 
         # Check if TP overlap can be safely enabled
         if self.user_comm_overlap_cfg.tp_comm_overlap is True:
-            if model_cfg.tensor_model_parallel_size < 2:
+            if transformer_config.tensor_model_parallel_size < 2:
                 logger.warning("Disabling tensor parallel communication overlap due to TP size < 2.")
                 self.user_comm_overlap_cfg.tp_comm_overlap = False
-            elif not model_cfg.sequence_parallel:
+            elif not transformer_config.sequence_parallel:
                 logger.warning("Disabling tensor parallel communication overlap due to sequence_parallel=False.")
                 self.user_comm_overlap_cfg.tp_comm_overlap = False
             elif not HAVE_TE:
@@ -477,7 +484,7 @@ class CommOverlapConfig:
                 self.user_comm_overlap_cfg.tp_comm_overlap = False
 
         # PP overlap
-        if model_cfg.pipeline_model_parallel_size > 1:
+        if transformer_config.pipeline_model_parallel_size > 1:
             if vp_size > 1:
                 comm_overlap_cfg.overlap_p2p_comm = True
                 comm_overlap_cfg.batch_p2p_comm = False
@@ -489,8 +496,8 @@ class CommOverlapConfig:
             comm_overlap_cfg.batch_p2p_comm = False
 
         # MOE expert parallel comm overlap
-        assert hasattr(model_cfg, "overlap_moe_expert_parallel_comm"), (
-            f"model_cfg: {model_cfg} does not have overlap_moe_expert_parallel_comm"
+        assert hasattr(transformer_config, "overlap_moe_expert_parallel_comm"), (
+            f"transformer_config: {transformer_config} does not have overlap_moe_expert_parallel_comm"
         )
 
         # NOTE: The checks below intentionally mirror the
@@ -500,93 +507,93 @@ class CommOverlapConfig:
         # aligned with Core. Ordinary Core configs do not rerun post-init at finalization.
         # TODO: Extract shared EP-overlap validation into Core and call it from both paths.
         if self.user_comm_overlap_cfg.overlap_moe_expert_parallel_comm is True:
-            assert model_cfg.expert_model_parallel_size > 1, (
+            assert transformer_config.expert_model_parallel_size > 1, (
                 "overlap_moe_expert_parallel_comm is only supported when expert_model_parallel_size > 1"
             )
-            assert model_cfg.num_moe_experts > 1, (
+            assert transformer_config.num_moe_experts > 1, (
                 f"overlap_moe_expert_parallel_comm is only supported when num_moe_experts > 1, \
-                    but got {model_cfg.num_moe_experts}"
+                    but got {transformer_config.num_moe_experts}"
             )
-            assert model_cfg.moe_token_dispatcher_type in ["alltoall", "flex"], (
+            assert transformer_config.moe_token_dispatcher_type in ["alltoall", "flex"], (
                 f"overlap_moe_expert_parallel_comm is only supported when moe_token_dispatcher_type == 'alltoall' or 'flex',\
-                      but got {model_cfg.moe_token_dispatcher_type}"
+                      but got {transformer_config.moe_token_dispatcher_type}"
             )
-            assert model_cfg.bf16 or model_cfg.fp16, (
+            assert transformer_config.bf16 or transformer_config.fp16, (
                 "overlap_moe_expert_parallel_comm is only supported when using bf16 or fp16 models"
             )
             assert is_torch_min_version("2.6.0"), "A2A Overlap encounters hang issue with torch version < 2.6.0"
-            if model_cfg.pipeline_model_parallel_size > 1:
-                assert model_cfg.virtual_pipeline_model_parallel_size is not None, (
+            if transformer_config.pipeline_model_parallel_size > 1:
+                assert transformer_config.virtual_pipeline_model_parallel_size is not None, (
                     "If enabling EP A2A overlap, virtual_pipeline_model_parallel_size "
                     "must be specified when pipeline_model_parallel_size > 1"
                 )
-            if model_cfg.recompute_granularity == "full":
-                assert model_cfg.cuda_graph_impl == "none", (
+            if transformer_config.recompute_granularity == "full":
+                assert transformer_config.cuda_graph_impl == "none", (
                     "EP overlap full recompute does not support CUDA graphs"
                 )
-                assert not model_cfg.distribute_saved_activations, (
+                assert not transformer_config.distribute_saved_activations, (
                     "EP overlap full recompute does not support distribute_saved_activations"
                 )
-                if model_cfg.mtp_num_layers and model_cfg.recompute_method == "uniform":
-                    assert model_cfg.recompute_num_layers == 1, (
+                if transformer_config.mtp_num_layers and transformer_config.recompute_method == "uniform":
+                    assert transformer_config.recompute_num_layers == 1, (
                         "recompute_num_layers must be 1 for MTP recompute"
                     )
-                assert model_cfg.attention_dropout == 0.0 and model_cfg.hidden_dropout == 0.0, (
+                assert transformer_config.attention_dropout == 0.0 and transformer_config.hidden_dropout == 0.0, (
                     "EP overlap full recompute requires zero attention and hidden dropout"
                 )
                 # Recipes may supply strings before Core normalizes enum-valued fields.
-                fp8_recipe = getattr(model_cfg.fp8_recipe, "name", model_cfg.fp8_recipe)
-                assert not (model_cfg.fp8 and fp8_recipe == "delayed"), (
+                fp8_recipe = getattr(transformer_config.fp8_recipe, "name", transformer_config.fp8_recipe)
+                assert not (transformer_config.fp8 and fp8_recipe == "delayed"), (
                     "EP overlap full recompute does not support delayed-scaling FP8"
                 )
-                assert not model_cfg.fine_grained_activation_offloading, (
+                assert not transformer_config.fine_grained_activation_offloading, (
                     "EP overlap full recompute does not support fine_grained_activation_offloading"
                 )
-                assert not model_cfg.moe_paged_stash, (
+                assert not transformer_config.moe_paged_stash, (
                     "EP overlap full recompute does not support moe_paged_stash"
                 )
             else:
-                assert model_cfg.recompute_method is None, (
+                assert transformer_config.recompute_method is None, (
                     "disable recomputation method when enabling overlap_moe_expert_parallel_comm"
                 )
-                assert model_cfg.recompute_num_layers is None, (
+                assert transformer_config.recompute_num_layers is None, (
                     "recompute_num_layers must be None when enabling overlap_moe_expert_parallel_comm"
                 )
             # Accept unset modules as well as Core's normalized list.
-            assert "moe" not in (model_cfg.recompute_modules or []), (
+            assert "moe" not in (transformer_config.recompute_modules or []), (
                 "disable moe in recompute_modules when enabling overlap_moe_expert_parallel_comm"
             )
-            assert not model_cfg.moe_shared_expert_overlap, (
+            assert not transformer_config.moe_shared_expert_overlap, (
                 "disable moe_shared_expert_overlap when enabling overlap_moe_expert_parallel_comm"
             )
-            assert model_cfg.mtp_num_layers is None or model_cfg.mtp_num_layers >= 0, (
+            assert transformer_config.mtp_num_layers is None or transformer_config.mtp_num_layers >= 0, (
                 "mtp_num_layers must be non-negative when enabling overlap_moe_expert_parallel_comm"
             )
-            if model_cfg.mtp_num_layers is not None and model_cfg.mtp_num_layers > 1:
-                assert not model_cfg.mtp_use_repeated_layer, (
+            if transformer_config.mtp_num_layers is not None and transformer_config.mtp_num_layers > 1:
+                assert not transformer_config.mtp_use_repeated_layer, (
                     "EP overlap with multiple MTP layers does not support mtp_use_repeated_layer"
                 )
-                assert not model_cfg.mtp_hsm, (
+                assert not transformer_config.mtp_hsm, (
                     "EP overlap with multiple MTP layers does not support mtp_hsm"
                 )
-                assert not model_cfg.enable_mhc_connections, (
+                assert not transformer_config.enable_mhc_connections, (
                     "EP overlap with multiple MTP layers does not support enable_mhc_connections"
                 )
-                assert model_cfg.recompute_granularity != "full", (
+                assert transformer_config.recompute_granularity != "full", (
                     "EP overlap with multiple MTP layers does not support full recompute"
                 )
             if (
-                model_cfg.moe_token_dispatcher_type == "flex"
-                and model_cfg.moe_flex_dispatcher_backend == "ncclep"
+                transformer_config.moe_token_dispatcher_type == "flex"
+                and transformer_config.moe_flex_dispatcher_backend == "ncclep"
             ):
                 assert not (
-                    model_cfg.fine_grained_activation_offloading
-                    and "expert_fc1" in (model_cfg.offload_modules or [])
+                    transformer_config.fine_grained_activation_offloading
+                    and "expert_fc1" in (transformer_config.offload_modules or [])
                 ), "EP overlap with ncclep does not support offloading expert_fc1"
-            if model_cfg.cuda_graph_impl == "transformer_engine":
+            if transformer_config.cuda_graph_impl == "transformer_engine":
                 assert not (
-                    has_cuda_graph_module(model_cfg, "moe")
-                    or has_cuda_graph_module(model_cfg, "mlp")
+                    has_cuda_graph_module(transformer_config, "moe")
+                    or has_cuda_graph_module(transformer_config, "mlp")
                 ), "CUDA graph scope on moe and mlp is not supported with EP overlap"
 
         if self.user_comm_overlap_cfg.delay_wgrad_compute is True:
@@ -595,36 +602,36 @@ class CommOverlapConfig:
                     f"TE version >= 2.7.0 is required for overlap_grad_reduce when using"
                     f"delay_wgrad_compute. Current TE version: {get_te_version()}"
                 )
-            if model_cfg.gradient_accumulation_fusion is True:
+            if transformer_config.gradient_accumulation_fusion is True:
                 assert is_te_min_version("2.7.0"), (
                     f"TE version >= 2.7.0 is required for gradient_accumulation_fusion when using"
                     f"delay_wgrad_compute. Current TE version: {get_te_version()}"
                 )
 
             assert (
-                model_cfg.overlap_moe_expert_parallel_comm
+                transformer_config.overlap_moe_expert_parallel_comm
                 or self.user_comm_overlap_cfg.overlap_moe_expert_parallel_comm
             ), "overlap_moe_expert_parallel_comm is required for delay_wgrad_compute"
 
             # CUDA graph module-specific validations for delayed wgrad.
-            attn_scope_enabled = has_cuda_graph_module(model_cfg, "attn")
-            moe_router_scope_enabled = has_cuda_graph_module(model_cfg, "moe_router")
+            attn_scope_enabled = has_cuda_graph_module(transformer_config, "attn")
+            moe_router_scope_enabled = has_cuda_graph_module(transformer_config, "moe_router")
             wgrad_in_graph_scope = attn_scope_enabled or (
                 moe_router_scope_enabled
-                and getattr(model_cfg, "moe_shared_expert_intermediate_size", None) is not None
-                and not getattr(model_cfg, "moe_shared_expert_overlap", False)
+                and getattr(transformer_config, "moe_shared_expert_intermediate_size", None) is not None
+                and not getattr(transformer_config, "moe_shared_expert_overlap", False)
             )
             if wgrad_in_graph_scope:
                 assert is_te_min_version("2.12.0"), (
                     "CUDA graph with delay_wgrad_compute requires TE version >= 2.12.0."
                 )
-                assert model_cfg.gradient_accumulation_fusion, (
+                assert transformer_config.gradient_accumulation_fusion, (
                     "CUDA graph with delay_wgrad_compute requires gradient_accumulation_fusion "
                     "to be enabled. This is because default gradient accumulation does not use "
                     "static memory addresses, which breaks CUDA graph requirements."
                 )
                 if attn_scope_enabled:
-                    assert not model_cfg.add_bias_linear and not model_cfg.add_qkv_bias, (
+                    assert not transformer_config.add_bias_linear and not transformer_config.add_qkv_bias, (
                         "CUDA graph with delay_wgrad_compute does not support attention bias for now."
                     )
 
@@ -635,9 +642,9 @@ class CommOverlapConfig:
         return comm_overlap_cfg
 
     def _get_optimizer_overlap_cfgs(
-        self, model_cfg: "GPTModelConfig | HybridModelConfig"
+        self, transformer_config: "TransformerConfig"
     ) -> _CommOverlapConfig:
-        vp_size = model_cfg.virtual_pipeline_model_parallel_size
+        vp_size = transformer_config.virtual_pipeline_model_parallel_size
         if vp_size is None:
             vp_size = 1
 
@@ -652,7 +659,7 @@ class CommOverlapConfig:
             comm_overlap_cfg.bucket_size = 128 * 1024 * 1024
             comm_overlap_cfg.overlap_grad_reduce = True
             comm_overlap_cfg.overlap_param_gather = True
-            if model_cfg.pipeline_model_parallel_size > 1 and vp_size > 1:
+            if transformer_config.pipeline_model_parallel_size > 1 and vp_size > 1:
                 # Currently disabled due to an issue with checkpointing
                 # comm_overlap_cfg.overlap_param_gather_with_optimizer_step = True
                 comm_overlap_cfg.align_param_gather = True
@@ -678,20 +685,24 @@ class CommOverlapConfig:
 
     def setup(
         self,
-        model_config: "GPTModelConfig | HybridModelConfig",
+        model_config: "GPTModelConfig | HybridModelConfig | BertModelConfig | T5ModelConfig | LLaVAModelConfig | MimoBuildConfig",
         optimizer_config: OptimizerConfig,
         ddp_config: DistributedDataParallelConfig,
     ) -> None:
         """Set up communication overlap configurations for the model, optimizer, and DDP.
 
         Args:
-            model_config: Model configuration containing parallelism settings
+            model_config: Model configuration with a nested transformer and TP tuning settings.
+                Overlap settings apply to that transformer; other model towers are unchanged.
             optimizer_config: Optimizer configuration for gradient overlap settings
             ddp_config: Distributed data parallel configuration
         """
-        comm_overlap_cfg = self._get_model_comm_overlap_cfgs(model_config, ddp_config)
-        self._apply_cfgs(comm_overlap_cfg, model_config)
-        if model_config.tp_comm_overlap:
+        transformer_config = model_config.transformer
+        comm_overlap_cfg = self._get_model_comm_overlap_cfgs(transformer_config, ddp_config)
+        self._apply_cfgs(comm_overlap_cfg, transformer_config)
+        # TP tuning belongs to the outer model config, not TransformerConfig.
+        model_config.tp_comm_overlap_cfg = comm_overlap_cfg.tp_comm_overlap_cfg
+        if transformer_config.tp_comm_overlap:
             if comm_overlap_cfg.tp_comm_overlap_cfg is None:
                 logger.warning(
                     "Tensor parallel overlap: No overlap config provided. "
@@ -705,7 +716,6 @@ class CommOverlapConfig:
                 model_config.tp_comm_overlap_cfg = {
                     key: value for key, value in model_config.tp_comm_overlap_cfg.items() if value is not None
                 }
-            model_config.tp_comm_bootstrap_backend = comm_overlap_cfg.tp_comm_bootstrap_backend
 
         # Data parallel overlap is only available with the Megatron DDP and Distributed optimizer
         if (
@@ -727,7 +737,7 @@ class CommOverlapConfig:
             # explicit settings are not checked against unresolved default values.
             if self.data_parallel_size is None:
                 return
-            comm_overlap_cfg = self._get_optimizer_overlap_cfgs(model_config)
+            comm_overlap_cfg = self._get_optimizer_overlap_cfgs(transformer_config)
             if optimizer_config.optimizer not in ("adam", "sgd"):
                 # Emerging optimizers use LayerWise distribution, including raw
                 # aliases/DDP-only requests before ConfigContainer normalization.
