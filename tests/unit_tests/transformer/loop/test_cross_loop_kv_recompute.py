@@ -42,6 +42,7 @@ class _Stack(nn.Module):
         super().__init__()
         self.layers = nn.ModuleList([_CoreLayer(), _CoreLayer()])
         self._round_core = len(self.layers)
+        self._standard_recompute_spans = None
         if carrier == "injection":
             self.adapter = nn.Linear(8, 4, bias=False)
             self.norm = nn.LayerNorm(4)

@@ -134,7 +134,7 @@ def test_prelude_and_coda_apply_their_visit_width():
         events[label, in_forward_replay()].append((start, end))
         return run(x, start, end, weights)
 
-    stack = SimpleNamespace(config=config, _run_range=trace)
+    stack = SimpleNamespace(config=config, _run_range=trace, _standard_recompute_spans=None)
     stack._checkpointed_blocks = partial(LoopHybridStack._checkpointed_blocks, stack)
     x = torch.tensor([0.7], dtype=torch.float64, requires_grad=True)
     pre = LoopHybridStack._run_edge(stack, x, 0, 5, None, "prelude")
