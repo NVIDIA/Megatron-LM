@@ -449,7 +449,11 @@ class FsdpModule:
         """Finish this module's backward and release weights when safe."""
         if self.phase is not Phase.BACKWARD:
             return
-        self.release_unsharded_storage()
+        if self._has_delayed_weight_gradients():
+            # Transformer Engine's backward_dw() still needs the full parameter binding.
+            self.release_unsharded_storage()
+        else:
+            self.reshard()
         self.phase = Phase.RESTING
         torch.cuda.nvtx.range_pop()
 
@@ -457,6 +461,9 @@ class FsdpModule:
         """Pack completed gradients and immediately launch their reductions."""
         self.context.validate_grad_sync()
         self._reduce_gradient_groups()
+        if self._has_delayed_weight_gradients():
+            # The last delayed gradient is packed, so TE no longer needs the full bindings.
+            self.bind_sharded_parameters()
 
     def _reduce_gradient_groups(self) -> None:
         """Pack gradients and launch their reductions.

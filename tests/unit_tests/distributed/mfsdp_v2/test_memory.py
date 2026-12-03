@@ -85,6 +85,7 @@ def test_shared_layer_releases_storage(distributed_setup):
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     layer = nn.Linear(4, 4, bias=False, device=device)
     nn.init.ones_(layer.weight)
+    full_weight = layer.weight
     model = nn.Sequential(layer, layer)
     with fully_shard_context(
         FsdpContext(
@@ -93,11 +94,13 @@ def test_shared_layer_releases_storage(distributed_setup):
     ):
         fully_shard(layer, mesh, _default_placements())
 
+    sharded_weight = layer.weight
     completions = []
 
     def check_data_and_grad(module, _grad_input, _grad_output):
         # Each invocation releases its weight storage when its backward finishes.
-        assert module.weight.untyped_storage().nbytes() == 0
+        assert module.weight is sharded_weight
+        assert full_weight.untyped_storage().nbytes() == 0
         if not completions:
             # The shared weight's gradient still awaits the other use's contribution.
             assert module.weight.grad is None
