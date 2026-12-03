@@ -28,6 +28,9 @@ from megatron.core.transformer.experimental_attention_variant.csa import (
     CompressedSparseAttentionBuilder,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
+from megatron.core.transformer.experimental_attention_variant.dsa_kernels import (
+    use_fused_dsa_kernels,
+)
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module, not_none
@@ -732,6 +735,84 @@ class DSv4HybridAttention(Attention):
         return output, bias
 
 
+def dsv4_attention_flops(
+    config: MLATransformerConfig,
+    *,
+    compress_ratio: int,
+    total_real_tokens_in_batch: float,
+    seqlen_squared_sum_in_batch: float,
+    include_backward: bool = False,
+) -> float:
+    """Estimate W/C/H attention, including projections, compression and indexing.
+
+    Packed top-k saturation uses the token-weighted mean sequence length, as the
+    batch aggregates do not retain individual document lengths. At CP=1 without a
+    packing scheduler, the indexer backward estimate assumes SBHD. Includes FMA x2.
+    """
+    if compress_ratio not in (0, 4, 128):
+        raise ValueError(f"Unsupported CSA compression ratio: {compress_ratio}")
+    if total_real_tokens_in_batch == 0:
+        return 0
+    hidden = config.hidden_size
+    heads = config.num_attention_heads
+    # The stack config may still carry ordinary MLA's qk_head_dim default.
+    head_dim = config.v_head_dim
+    q_rank = config.q_lora_rank
+    output_rank = config.output_projection_lora_rank
+    output_groups = config.output_projection_groups
+    sequence_length = seqlen_squared_sum_in_batch / total_real_tokens_in_batch
+    token_term = (
+        q_rank * (hidden + heads * head_dim + 1)
+        + hidden * head_dim
+        + head_dim
+        + heads * head_dim * output_rank
+        + output_groups * output_rank * hidden
+        + heads * config.csa_window_size * head_dim * 2
+    )
+    core_term = 0
+    score_flops = 0
+    if compress_ratio == 128:
+        token_term += hidden * head_dim * 2
+        core_term += heads * head_dim / 128
+    elif compress_ratio == 4:
+        # Ratio-4 compression overlaps two windows.
+        token_term += hidden * (2 * head_dim) * 2
+        if config.csa_dense_mode:
+            core_term += heads * head_dim / 4
+        else:
+            indexer_heads = config.dsa_indexer_n_heads
+            indexer_dim = config.dsa_indexer_head_dim
+            topk = min(config.dsa_indexer_topk, sequence_length // 4)
+            average_compressed_keys = topk * (1 - topk * 4 / (2 * sequence_length))
+            token_term += heads * average_compressed_keys * head_dim * 2
+            token_term += (
+                hidden * (2 * indexer_dim) * 2
+                + q_rank * indexer_heads * indexer_dim
+                + hidden * indexer_heads
+            )
+            pair_flops = 2 * indexer_heads * indexer_dim
+            dense_pairs = seqlen_squared_sum_in_batch / compress_ratio
+            score_flops = pair_flops * dense_pairs
+            if include_backward:
+                native_sbhd = (
+                    config.sequence_packing_scheduler is None
+                    and config.context_parallel_size == 1
+                    and not use_fused_dsa_kernels(config)
+                )
+                # Native SBHD uses dense gradient matmuls even for a masked or zero loss.
+                if native_sbhd or (config.dsa_indexer_loss_coeff or 0.0) > 0:
+                    backward_pairs = (
+                        total_real_tokens_in_batch * average_compressed_keys
+                        if not native_sbhd and config.dsa_indexer_use_sparse_loss
+                        else dense_pairs
+                    )
+                    score_flops += 2 * pair_flops * backward_pairs
+    forward = 2 * (
+        token_term * total_real_tokens_in_batch + core_term * seqlen_squared_sum_in_batch
+    )
+    return (3 if include_backward else 1) * forward + score_flops
+
+
 class DSv4HybridSelfAttention(DSv4HybridAttention):
     """DSv4Hybrid Self-attention layer class
 
@@ -739,62 +820,20 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
     and returns output of the same size.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: MLATransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate forward W/C/H attention, including projections, compression and indexing.
-
-        Packed top-k saturation uses the token-weighted mean sequence length, as the
-        batch aggregates do not retain individual document lengths. Includes FMA x2.
-        """
-        if config.compress_ratio not in (0, 4, 128):
-            raise ValueError(f"Unsupported CSA compression ratio: {config.compress_ratio}")
-        if total_real_tokens_in_batch == 0:
-            return 0
-        hidden = config.hidden_size
-        heads = config.num_attention_heads
-        # The stack config may still carry ordinary MLA's qk_head_dim default.
-        head_dim = config.v_head_dim
-        q_rank = config.q_lora_rank
-        output_rank = config.output_projection_lora_rank
-        output_groups = config.output_projection_groups
-        sequence_length = seqlen_squared_sum_in_batch / total_real_tokens_in_batch
-        token_term = (
-            q_rank * (hidden + heads * head_dim + 1)
-            + hidden * head_dim
-            + head_dim
-            + heads * head_dim * output_rank
-            + output_groups * output_rank * hidden
-            + heads * config.csa_window_size * head_dim * 2
-        )
-        core_term = 0
-        if config.compress_ratio == 128:
-            token_term += hidden * head_dim * 2
-            core_term += heads * head_dim / 128
-        elif config.compress_ratio == 4:
-            # Ratio-4 compression overlaps two windows.
-            token_term += hidden * (2 * head_dim) * 2
-            if config.csa_dense_mode:
-                core_term += heads * head_dim / 4
-            else:
-                indexer_heads = config.dsa_indexer_n_heads
-                indexer_dim = config.dsa_indexer_head_dim
-                topk = min(config.dsa_indexer_topk, sequence_length // 4)
-                average_compressed_keys = topk * (1 - topk * 4 / (2 * sequence_length))
-                token_term += heads * average_compressed_keys * head_dim * 2
-                token_term += (
-                    hidden * (2 * indexer_dim) * 2
-                    + q_rank * indexer_heads * indexer_dim
-                    + hidden * indexer_heads
-                )
-                core_term += indexer_heads * indexer_dim / 4
-        return 2 * (
-            token_term * total_real_tokens_in_batch + core_term * seqlen_squared_sum_in_batch
+        """Estimate W/C/H attention, including projections, compression and indexing."""
+        return dsv4_attention_flops(
+            self.config,
+            compress_ratio=self._dsv4_compress_ratio,
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+            include_backward=include_backward,
         )
 
     def __init__(

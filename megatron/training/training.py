@@ -86,10 +86,7 @@ from megatron.core.optimizer import (
     get_standard_config_overrides,
 )
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-from megatron.core.optimizer.layer_wise_optimizer import (
-    LayerWiseDistributedOptimizer,
-    tag_params_for_buffer_routing,
-)
+from megatron.core.optimizer.layer_wise_optimizer import configure_ddp_for_layer_wise_optimizer
 from megatron.core.optimizer.optimizer import param_group_identifier_keys
 from megatron.core.optimizer.optimizer_cuda_graph import OptimizerCudaGraphWrapper
 from megatron.core.optimizer.qk_clip import clip_qk
@@ -98,7 +95,6 @@ from megatron.core.optimizer_param_scheduler import (
     get_canonical_lr_for_logging,
 )
 from megatron.core.parallel_state import (
-    create_all_gather_groups,
     destroy_global_memory_buffer,
     destroy_model_parallel,
     get_context_parallel_group,
@@ -828,16 +824,15 @@ def _dsv4_attention_flops(transformer_cfg, layer_counts, total_tokens, seqlen_sq
     """Aggregate the layer-owned DSv4 estimates with the training multiplier."""
     from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
     from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-        DSv4HybridSelfAttention,
+        dsv4_attention_flops,
     )
 
     forward = 0
     for symbol, ratio in Symbols.DSV4_COMPRESS_RATIO_MAP.items():
         if layer_counts[symbol]:
-            config = copy.copy(transformer_cfg)
-            config.compress_ratio = ratio
-            forward += layer_counts[symbol] * DSv4HybridSelfAttention.estimate_flops(
-                config,
+            forward += layer_counts[symbol] * dsv4_attention_flops(
+                transformer_cfg,
+                compress_ratio=ratio,
                 total_real_tokens_in_batch=total_tokens,
                 seqlen_squared_sum_in_batch=seqlen_squared_sum,
             )
@@ -878,10 +873,10 @@ def num_floating_point_operations(
             CP-alignment padding or end-of-sequence padding, so neither kind of
             padding shows up in the reported FLOPs.
     """
-    from megatron.core.transformer.attention import SelfAttention
-    from megatron.core.transformer.mlp import MLP
-    from megatron.core.transformer.moe.moe_layer import MoELayer
-    from megatron.core.transformer.multi_latent_attention import MLASelfAttention
+    from megatron.core.transformer.attention import self_attention_flops
+    from megatron.core.transformer.mlp import mlp_flops
+    from megatron.core.transformer.moe.moe_layer import moe_flops
+    from megatron.core.transformer.multi_latent_attention import mla_attention_flops
     from megatron.training.vocab_utils import model_vocab_size
 
     transformer_cfg = model_config.transformer
@@ -909,18 +904,25 @@ def num_floating_point_operations(
     if total_real_tokens_in_batch is None:
         total_real_tokens_in_batch = batch_size * llm_seq_length
 
-    def estimate(layer_type, config=None):
-        return layer_type.estimate_flops(
-            legacy_config if config is None else config,
-            total_real_tokens_in_batch=total_real_tokens_in_batch,
-            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+    batch_stats = dict(
+        total_real_tokens_in_batch=total_real_tokens_in_batch,
+        seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+    )
+
+    def linear_attention_flops():
+        from megatron.core.ssm.gated_delta_net.common import gdn_flops
+
+        return gdn_flops(
+            legacy_config,
+            total_real_tokens_in_batch,
+            use_gdn2=transformer_cfg.experimental_attention_variant == "gdn2",
         )
 
     def indexer_flops(
         num_layers, *, hybrid_layer_pattern=None, mtp_num_layers=0, mtp_use_repeated_layer=False
     ):
         from megatron.core.transformer.experimental_attention_variant.dsa import (
-            DSAIndexer,
+            dsa_indexer_flops,
             is_dsa_skip_topk_layer,
         )
 
@@ -968,11 +970,8 @@ def num_floating_point_operations(
                 num_indexers += parsed.mtp_num_depths * count_pattern(parsed.mtp_pattern)
 
         # The detached indexer has loss-dependent backward costs, unlike the layer's x3.
-        return num_indexers * DSAIndexer.estimate_flops(
-            transformer_cfg,
-            total_real_tokens_in_batch=total_real_tokens_in_batch,
-            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
-            include_backward=True,
+        return num_indexers * dsa_indexer_flops(
+            transformer_cfg, include_backward=True, **batch_stats
         )
 
     def hybrid_flops():
@@ -988,38 +987,42 @@ def num_floating_point_operations(
         attention_config.attention_output_gate = False
         forward = 0
         if counts[Symbols.ATTENTION]:
-            forward += counts[Symbols.ATTENTION] * estimate(SelfAttention, attention_config)
+            forward += counts[Symbols.ATTENTION] * self_attention_flops(
+                attention_config, **batch_stats
+            )
         if counts[Symbols.MLP]:
-            forward += counts[Symbols.MLP] * estimate(MLP)
+            forward += counts[Symbols.MLP] * mlp_flops(legacy_config, total_real_tokens_in_batch)
         if counts[Symbols.MOE]:
-            forward += counts[Symbols.MOE] * estimate(MoELayer)
+            forward += counts[Symbols.MOE] * moe_flops(legacy_config, total_real_tokens_in_batch)
         if counts[Symbols.MAMBA]:
-            from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
-            from megatron.core.ssm.mamba_mixer import MambaMixer
+            from megatron.core.ssm.gated_delta_product import (
+                GatedDeltaProductMixer,
+                gated_delta_product_flops,
+            )
+            from megatron.core.ssm.mamba_mixer import mamba_mixer_flops
 
             spec = getattr(model_config, "hybrid_stack_spec", None)
             layer = getattr(getattr(spec, "submodules", None), "mamba_layer", None)
             mixer = getattr(getattr(layer, "submodules", None), "mixer", None)
-            mixer_type = (
-                GatedDeltaProductMixer
+            mixer_flops = (
+                gated_delta_product_flops
                 if getattr(mixer, "module", None) is GatedDeltaProductMixer
-                else MambaMixer
+                else mamba_mixer_flops
             )
-            forward += counts[Symbols.MAMBA] * estimate(mixer_type)
+            forward += counts[Symbols.MAMBA] * mixer_flops(
+                legacy_config, total_real_tokens_in_batch
+            )
         if counts[Symbols.GDN]:
-            from megatron.core.ssm.gated_delta_net import GatedDeltaNet, GatedDeltaNet2
-
-            gdn_type = (
-                GatedDeltaNet2
-                if transformer_cfg.experimental_attention_variant == "gdn2"
-                else GatedDeltaNet
-            )
-            forward += counts[Symbols.GDN] * estimate(gdn_type)
+            forward += counts[Symbols.GDN] * linear_attention_flops()
         expanded = 0
         if counts[Symbols.DS_ATTENTION]:
-            from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
+            from megatron.core.transformer.experimental_attention_variant.dsa import (
+                dsa_attention_flops,
+            )
 
-            forward += counts[Symbols.DS_ATTENTION] * estimate(DSAttention)
+            forward += counts[Symbols.DS_ATTENTION] * dsa_attention_flops(
+                legacy_config, **batch_stats
+            )
             expanded += indexer_flops(
                 counts[Symbols.DS_ATTENTION], hybrid_layer_pattern=model_config.hybrid_layer_pattern
             )
@@ -1119,14 +1122,7 @@ def num_floating_point_operations(
                     "Invalid experimental_attention_variant: "
                     f"{transformer_cfg.experimental_attention_variant}"
                 )
-            from megatron.core.ssm.gated_delta_net import GatedDeltaNet, GatedDeltaNet2
-
-            linear_type = (
-                GatedDeltaNet2
-                if transformer_cfg.experimental_attention_variant == "gdn2"
-                else GatedDeltaNet
-            )
-            linear_flops = num_linear_attention_layers * estimate(linear_type)
+            linear_flops = num_linear_attention_layers * linear_attention_flops()
         else:
             linear_flops = 0
             num_standard_attention_layers = num_layers
@@ -1135,25 +1131,29 @@ def num_floating_point_operations(
             assert not group_query_attention
         expanded = 0
         if transformer_cfg.experimental_attention_variant == "dsa":
-            from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
+            from megatron.core.transformer.experimental_attention_variant.dsa import (
+                dsa_attention_flops,
+            )
 
-            attention_type = DSAttention
+            attention_flops = dsa_attention_flops
             expanded = indexer_flops(
                 num_layers,
                 mtp_num_layers=mtp_num_layers,
                 mtp_use_repeated_layer=transformer_cfg.mtp_use_repeated_layer,
             )
         else:
-            attention_type = (
-                MLASelfAttention if transformer_cfg.multi_latent_attention else SelfAttention
+            attention_flops = (
+                mla_attention_flops
+                if transformer_cfg.multi_latent_attention
+                else self_attention_flops
             )
         forward = linear_flops
         if num_dense_layers:
-            forward += num_dense_layers * estimate(MLP)
+            forward += num_dense_layers * mlp_flops(legacy_config, total_real_tokens_in_batch)
         if num_moe_layers:
-            forward += num_moe_layers * estimate(MoELayer)
+            forward += num_moe_layers * moe_flops(legacy_config, total_real_tokens_in_batch)
         if num_standard_attention_layers:
-            forward += num_standard_attention_layers * estimate(attention_type)
+            forward += num_standard_attention_layers * attention_flops(legacy_config, **batch_stats)
         # MTP norms/projections and output heads belong to the model, not individual layers.
         hidden_size = transformer_cfg.hidden_size
         forward += (
@@ -1446,7 +1446,7 @@ def pretrain(
     skip_random_seed = isinstance(pg_collection, MultiModuleProcessGroupCollection)
 
     # Initalize and get arguments, timers, and Tensorboard writer.
-    initialize_megatron(
+    initialized_pg_collection = initialize_megatron(
         training=True,
         build_tokenizer=build_tokenizer,
         get_embedding_ranks=get_embedding_ranks,
@@ -1731,6 +1731,16 @@ def pretrain(
             args, train_valid_test_dataset_provider
         )
 
+    # Retain bootstrap groups for model setup without changing the schedule's
+    # caller-provided pg_collection/p2p_communicator pair.
+    model_pg_collection = pg_collection
+    if isinstance(initialized_pg_collection, ProcessGroupCollection):
+        if model_pg_collection is None:
+            model_pg_collection = initialized_pg_collection
+        elif cfg_container.dist.create_separate_param_all_gather_groups:
+            model_pg_collection.dp_cp_ag = initialized_pg_collection.dp_cp_ag
+            model_pg_collection.expt_dp_ag = initialized_pg_collection.expt_dp_ag
+
     # Model, optimizer, and learning rate.
     timers('model-and-optimizer-setup', log_level=0).start(barrier=True)
     with _otel_managed_span('model_init', 'megatron.startup.model_init', is_goodput_span=True):
@@ -1739,13 +1749,11 @@ def pretrain(
             model_provider_func=model_provider,
             checkpointing_context=checkpointing_context,
             cfg_container=cfg_container,
-            # TODO (@maanug): temporary until initialize.py builds a pgcollection as bridge does.
             pg_collection=(
-                pg_collection
-                if pg_collection is not None
+                model_pg_collection
+                if model_pg_collection is not None
                 else ProcessGroupCollection.use_mpu_process_groups()
             ),
-            run_train_loop_without_updates=run_train_loop_without_updates,
         )
     timers('model-and-optimizer-setup').stop()
     print_datetime('after model, optimizer, and learning rate ' 'scheduler are built')
@@ -2008,7 +2016,7 @@ def wrap_model_chunks_with_ddp(
     ddp_config,
     *,
     use_layer_wise_distributed_optimizer=False,
-    use_layer_wise_param_layout=True,
+    layer_wise_param_layout="padded",
     DP=DDP,
     pg_collection=None,
     bucket_sizes=None,
@@ -2019,18 +2027,16 @@ def wrap_model_chunks_with_ddp(
     Centralises the DDP-wrapping wiring shared between :func:`get_model` and
     unit tests.
 
-    For ``use_layer_wise_distributed_optimizer=True`` and ``use_layer_wise_param_layout=True``:
-    forces ``ddp_config.use_distributed_optimizer=True`` (mutated in place; needed
-    for reduce-scatter), and computes per-chunk shard-aligned layouts via
-    :meth:`LayerWiseDistributedOptimizer.compute_full_param_layout`. With
-    ``use_layer_wise_param_layout=False``, no layout is supplied and LayerWise falls back
-    to its legacy ``allgather_params`` sync path.
+    For standard DDP, :func:`configure_ddp_for_layer_wise_optimizer` decides the layout
+    (mutating ``ddp_config`` in place):
 
-    For non-layerwise with ``ddp_config.use_distributed_optimizer=True``:
-    computes per-chunk byte-level layouts via
-    :meth:`DistributedOptimizer.compute_full_param_layout`.
-
-    Otherwise: no layouts are computed.
+    - ``use_layer_wise_distributed_optimizer=True`` forces
+      ``ddp_config.use_distributed_optimizer=True`` and computes per-chunk layouts via
+      :meth:`LayerWiseDistributedOptimizer.compute_full_param_layout` for
+      ``layer_wise_param_layout``.
+    - Non-layerwise with ``ddp_config.use_distributed_optimizer=True`` computes per-chunk
+      byte-level layouts via :meth:`DistributedOptimizer.compute_full_param_layout`.
+    - Otherwise no layouts are computed.
 
     Layouts are only computed when ``DP is DDP`` (i.e. the standard
     ``DistributedDataParallel``); FSDP variants don't accept
@@ -2040,11 +2046,10 @@ def wrap_model_chunks_with_ddp(
         model_chunks: List of model chunks to wrap (un-DDP-wrapped).
         config: :class:`TransformerConfig`.
         ddp_config: :class:`DistributedDataParallelConfig`. Mutated in place when
-            ``use_layer_wise_distributed_optimizer=True`` and ``use_layer_wise_param_layout=True``.
+            ``use_layer_wise_distributed_optimizer=True``.
         use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
-        use_layer_wise_param_layout: When ``use_layer_wise_distributed_optimizer=True``,
-            controls whether to compute and supply a shard-aligned param layout
-            to DDP. ``False`` keeps LayerWise on its legacy sync path.
+        layer_wise_param_layout: See
+            ``OptimizerConfig.layer_wise_param_layout``.
         DP: The DDP class to construct (``DistributedDataParallel`` or an FSDP
             variant).
         pg_collection: Optional :class:`ProcessGroupCollection`. When provided,
@@ -2067,18 +2072,12 @@ def wrap_model_chunks_with_ddp(
     # Compute per-chunk layouts (DDP only).
     per_chunk_layouts = [None] * n
     if DP is DDP:
-        if use_layer_wise_distributed_optimizer and use_layer_wise_param_layout:
-            ddp_config.use_distributed_optimizer = True
-            compute_layout = LayerWiseDistributedOptimizer.compute_full_param_layout
-            # Tag params so DDP buffer grouping routes LayerWise-managed matrices
-            # (Muon's Newton-Schulz domain) to a shard-aligned buffer and routes
-            # everything else (embeddings, biases, layernorm) to a separate
-            # DistOpt-style buffer.
-            tag_params_for_buffer_routing(model_chunks)
-        elif not use_layer_wise_distributed_optimizer and ddp_config.use_distributed_optimizer:
-            compute_layout = DistributedOptimizer.compute_full_param_layout
-        else:
-            compute_layout = None
+        compute_layout = configure_ddp_for_layer_wise_optimizer(
+            model_chunks,
+            ddp_config,
+            use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
+            layer_wise_param_layout=layer_wise_param_layout,
+        )
         if compute_layout is not None:
             layout_pgs = (
                 pg_collection
@@ -2245,20 +2244,9 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         config = cfg.model.transformer
     args.model_type = model_type
     if pg_collection is None:
+        if wrap_with_ddp and cfg.dist.create_separate_param_all_gather_groups:
+            raise RuntimeError("Attach the returned AG handles to pg_collection before get_model")
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-
-        if wrap_with_ddp and ddp_config.create_all_gather_group:
-            timeout = timedelta(minutes=cfg.dist.distributed_timeout_minutes) if cfg.dist.distributed_timeout_minutes else None
-            dp_cp_ag, expt_dp_ag = create_all_gather_groups(
-                for_expert_parallelism=(config.expert_model_parallel_size > 1),
-                timeout=timeout,
-            )
-            pg_collection.dp_cp_ag = dp_cp_ag
-            pg_collection.expt_dp_ag = expt_dp_ag
-
-            print_rank_0("> created all-gather process groups for AG/RS overlap")
-            if expt_dp_ag is not None:
-                print_rank_0(">   including expert parallelism AG group")
 
     # Build model.
     def build_model():
@@ -2422,7 +2410,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
                 config,
                 ddp_config,
                 use_layer_wise_distributed_optimizer=cfg.optimizer.use_layer_wise_distributed_optimizer,
-                use_layer_wise_param_layout=cfg.optimizer.use_layer_wise_param_layout,
+                layer_wise_param_layout=cfg.optimizer.layer_wise_param_layout,
                 DP=DP,
                 pg_collection=pg_collection if ddp_config.use_megatron_fsdp else None,
                 bucket_sizes=per_chunk_bucket_sizes,
@@ -2492,7 +2480,6 @@ def setup_model_and_optimizer(
     *,
     cfg_container: PretrainConfigContainer | None = None,
     pg_collection: ProcessGroupCollection | MultiModuleProcessGroupCollection | None = None,
-    run_train_loop_without_updates: bool = False,
 ):
     """Setup model and optimizer."""
     # Temporary args/config duplication during the training-loop refactor:
@@ -2503,9 +2490,7 @@ def setup_model_and_optimizer(
     timers = get_timers()
     one_logger = get_one_logger()
 
-    build_optimizer = not cfg.validation.skip_train and not (
-        run_train_loop_without_updates and not cfg.checkpoint.load_optim
-    )
+    build_optimizer = cfg.builds_optimizer()
     wrap_with_ddp = build_optimizer
 
     # A typed model config owns inputs without replacing an explicit application callback.
@@ -2551,6 +2536,9 @@ def setup_model_and_optimizer(
                 )
 
             builder = builder_cls(model_config)
+            layout_kwargs = {}
+            if wrap_with_ddp and cfg.optimizer.use_layer_wise_distributed_optimizer:
+                layout_kwargs["layer_wise_param_layout"] = cfg.optimizer.layer_wise_param_layout
             return builder.build_distributed_models(
                 pg_collection=pg_collection,
                 ddp_config=cfg.ddp,
@@ -2560,7 +2548,7 @@ def setup_model_and_optimizer(
                 wrap_with_ddp=wrap_with_ddp,
                 data_parallel_random_init=cfg.rng.data_parallel_random_init,
                 use_layer_wise_distributed_optimizer=cfg.optimizer.use_layer_wise_distributed_optimizer,
-                use_layer_wise_param_layout=cfg.optimizer.use_layer_wise_param_layout,
+                **layout_kwargs,
             )
         else:
             assert model_provider_func is not None, "Must provide a model config via config_container or a model_provider_func."
@@ -3498,10 +3486,7 @@ def training_log(
 ):
     """Log training information such as losses, timing, ...."""
     callback_manager = normalize_callbacks(callback_manager)
-    args = get_args()
     train_state = get_train_state()
-    # Temporary args/config duplication during the training-loop refactor:
-    # migrated settings use config; remaining settings still use legacy args.
     cfg = get_run_config()
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
