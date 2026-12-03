@@ -3694,12 +3694,39 @@ def _add_logits_distillation_args(parser):
     group.add_argument('--logits-load-decode-threads', type=int, default=4,
                        help='Number of decode threads for cached-logits zstd '
                             'decompression and torch.load processing.')
-    group.add_argument('--logits-load-msc-prefetch-depth', type=int, default=2,
-                       help='For MSC/object-storage logits tar shards, number '
-                            'of whole tar shards to prefetch into the MSC '
-                            'cache ahead of sequential tar consumption. For v3 '
-                            'replay, number of blocks each writer stream reads '
-                            'and decodes ahead (one ranged read per block).')
+    group.add_argument(
+        '--logits-load-msc-prefetch-depth',
+        type=int,
+        default=2,
+        help='For MSC/object-storage logits tar shards, number '
+        'of whole tar shards to prefetch into the MSC '
+        'cache ahead of sequential tar consumption. For v3 '
+        'replay, number of blocks each writer stream reads '
+        'and decodes ahead (one ranged read per block). With '
+        'Replay I/O enabled, 0 selects automatic sizing: about '
+        '8 queued blocks per reader, at least 2 per stream.',
+    )
+    group.add_argument(
+        '--logits-load-replay-io',
+        choices=['none', 'file', 'progressive'],
+        default='none',
+        help='V3 Replay remote I/O strategy; uses the existing MSC cache.',
+    )
+    group.add_argument(
+        '--logits-load-replay-io-workers',
+        type=int,
+        default=2,
+        help='Maximum active I/O prefetch tasks per Replay reader.',
+    )
+    group.add_argument(
+        '--logits-load-replay-io-budget-mib',
+        type=int,
+        default=None,
+        help='Per-reader unconsumed I/O lookahead budget in MiB. File mode '
+        'automatically covers registered current/next parts, rounded '
+        'up in 8192-MiB increments. Progressive defaults to 256. Demand reads '
+        'remain allowed above this budget; MSC owns the node disk limit.',
+    )
     group.add_argument('--logits-load-kd-loss-alpha', type=float, default=1.0,
                        help='KD loss alpha for loading logits. Total loss is calculated as '
                             'alpha * kd_loss + (1 - alpha) * lm_loss.')

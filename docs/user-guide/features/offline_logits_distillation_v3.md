@@ -152,6 +152,47 @@ Add these flags to a student launch, with ordinary student model/checkpoint argu
 --eval-iters 0
 ```
 
+### Optional remote Replay I/O lookahead
+
+Remote Replay can use MSC's existing machine-shared cache with separate I/O
+lookahead. The default, `--logits-load-replay-io none`, preserves the existing
+block-read behavior. Select a strategy explicitly:
+
+```sh
+--logits-load-replay-io file \
+--logits-load-replay-io-workers 2 \
+--logits-load-msc-prefetch-depth 0
+```
+
+`file` materializes current/next published parts through native MSC prefetch and
+reads cached local handles. Handles close when their producer advances to another
+part. `progressive` warms cache-aligned ranges asynchronously and allows reading
+before a whole part finishes; its default budget is 256 MiB. It requires an MSC
+version exposing chunk-cache alignment.
+
+With Replay I/O enabled, decoded-block depth `0` targets about eight queued blocks
+across the reader's registered writer streams, with a minimum of two per stream.
+For one, two and four streams, this gives depths eight, four and two. Existing
+queues drain when their limit shrinks. A positive depth remains a fixed per-stream
+override; other loading modes keep their existing depth semantics. The decode
+pool remains separate and does not automatically gain threads as streams multiply.
+
+Without an explicit `--logits-load-replay-io-budget-mib`, file mode covers the
+registered current/next parts across streams, rounded up in 8192-MiB increments.
+For approximately 1-GiB parts, one/two streams fit the 8192-MiB minimum, while four
+streams may need 16384 MiB. An explicit budget disables this automatic sizing.
+
+The budget bounds unconsumed lookahead per reader, not MSC's total disk cache.
+Demand reads remain allowed above it. For useful file lookahead, choose enough
+budget for the current and next parts, and ensure the union of active files across
+local readers fits the node's MSC cache. Use the same cache location/profile for
+colocated readers to share downloads through MSC's existing file/chunk locks.
+Queued speculation yields to demand; running downloads cannot be preempted.
+MSC's native multipart downloader may add concurrency beyond these I/O workers.
+This option applies to paired Replay, not Corpus loading. Decode workers and
+I/O workers remain independent. Their pools are shared by the reader's streams;
+neither pool is a node-wide concurrency limit. No MSC profile changes are required.
+
 Do not provide a training data source just to align the targets. Set `--train-samples`
 or `--train-iters` to the desired student budget. Sequential replay consumes each saved
 sample once. Shuffled replay and corpus blends can repeat samples as described below.

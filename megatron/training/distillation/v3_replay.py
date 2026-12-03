@@ -201,16 +201,29 @@ class _Lane:
 
     def _run(self, items: Callable) -> None:
         reader = self.reader
+        part_reader = None
+        part_name = None
         try:
             for key, (storage, data, schema, entry, label) in items(self.stopped):
                 offset, size = block_range(entry, inputs_only=not reader.targets)
-                raw = storage.read_range(data, offset, size)
+                if reader.io is not None:
+                    if (data, key[0]) != part_name:
+                        if part_reader is not None:
+                            part_reader.close()
+                        part_reader = reader._open_io_part(data, key[0])
+                        part_name = (data, key[0])
+                    raw = part_reader.read(offset, size)
+                else:
+                    raw = storage.read_range(data, offset, size)
                 future = reader.pool.submit(reader.decode_rows, schema, entry, raw, label)
                 if not self._put((key, future)):
                     return
             self._put((None, RuntimeError("Offline KD v3 stream ended before a requested block")))
         except BaseException as error:  # Surface any failure to the consumer.
             self._put((None, error))
+        finally:
+            if part_reader is not None:
+                part_reader.close()
 
     def block(self, key: tuple) -> tuple[dict, tuple | None]:
         """Return the decoded block for ``key``, advancing the stream as needed."""
@@ -231,6 +244,8 @@ class _Lane:
                 self.queue.get_nowait()
             except queue.Empty:
                 break
+        if self.reader.io is not None and self.thread is not threading.current_thread():
+            self.thread.join()
         self.current = None
 
 
@@ -249,6 +264,7 @@ class _BlockReader:
         prefetch_depth: int,
         vocab_size: int | None,
     ):
+        self.io = None
         self.contract = contract
         self.prefix_stable = contract["prefix_stable"]
         self.isolated = contract["attention_mode"] == "isolated_segments"
@@ -324,6 +340,9 @@ class ReplayReader(_BlockReader):
         decode_threads: int = 4,
         prefetch_depth: int = 2,
         vocab_size: int | None = None,
+        io_mode: str = "none",
+        io_workers: int = 2,
+        io_budget_bytes: int | None = None,
     ):
         validate_metadata(metadata)
         super().__init__(
@@ -334,6 +353,11 @@ class ReplayReader(_BlockReader):
             vocab_size=vocab_size,
         )
         self.storage = storage
+        if io_mode != "none" and storage.remote:
+            from .v3_prefetch import ReplayPrefetch
+
+            self.io = ReplayPrefetch(storage, io_mode, io_workers, io_budget_bytes)
+        self.auto_prefetch_depth = self.io is not None and prefetch_depth == 0
         self.metadata = metadata
         self.gbs = self.contract["global_batch_size"]
         self.pinned = None
@@ -429,6 +453,18 @@ class ReplayReader(_BlockReader):
                 flush=True,
             )
 
+    def _open_io_part(self, name: str, group_index: int):
+        """Plan after releasing the old handle, including adjacent repeated groups."""
+        info = self._group(self.groups[group_index])
+        writer = next(i for i, part in enumerate(info["parts"]) if part["path"] == name)
+        planned = [info["parts"][writer]]
+        if group_index + 1 < len(self.groups):
+            following = self._group(self.groups[group_index + 1])
+            if writer < len(following["parts"]):
+                planned.append(following["parts"][writer])
+        self.io.plan(planned)
+        return self.io.open(name)
+
     def _lane(self, writer: int, group_index: int, first_block: int) -> _Lane:
         """Stream one teacher writer's parts in replay order, across flush boundaries.
 
@@ -440,6 +476,21 @@ class ReplayReader(_BlockReader):
             self.lanes.pop(writer).close()
             lane = None
         if lane is None:
+            if self.auto_prefetch_depth:
+                # A per-lane window otherwise multiplies with teacher/student
+                # DP. Keep about eight queued blocks per reader, at least two
+                # per stream. Existing queued blocks drain without being lost.
+                streams = len(self.lanes) + 1
+                self.prefetch_depth = max(2, 8 // streams)
+                for other in self.lanes.values():
+                    with other.queue.not_full:
+                        other.queue.maxsize = self.prefetch_depth
+                        other.queue.not_full.notify_all()
+                print(
+                    f"Replay decoded lookahead: {streams} writer stream(s), "
+                    f"{self.prefetch_depth} blocks per stream (automatic)",
+                    flush=True,
+                )
 
             def items(stopped: threading.Event) -> Any:
                 group, start_block = group_index, first_block
@@ -499,6 +550,8 @@ class ReplayReader(_BlockReader):
             self.closed = True
             self.condition.notify_all()
         super().close()
+        if self.io is not None:
+            self.io.close()
         self.group_cache.clear()
 
 

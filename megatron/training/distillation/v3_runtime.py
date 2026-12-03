@@ -52,6 +52,17 @@ def validate_options(args: Any) -> None:
 
     validate_corpus_dump(args)
     validate_corpus_blend(args)
+    io_mode = getattr(args, "logits_load_replay_io", "none")
+    if io_mode != "none" and (
+        not getattr(args, "logits_load_inputs", False)
+        or getattr(args, "logits_load_corpus_blend", None)
+    ):
+        raise ValueError("--logits-load-replay-io requires paired Replay loading")
+    if getattr(args, "logits_load_replay_io_workers", 2) < 1:
+        raise ValueError("Replay I/O workers must be positive")
+    io_budget = getattr(args, "logits_load_replay_io_budget_mib", None)
+    if io_budget is not None and io_budget < 1:
+        raise ValueError("Replay I/O budget must be positive")
     saving = getattr(args, "logits_save_inputs", False)
     loading = getattr(args, "logits_load_inputs", False)
     if saving and not args.logits_save_dir:
@@ -735,6 +746,13 @@ def build_replay_loader(args: Any, consumed: int) -> torch.utils.data.DataLoader
                 shuffle=args.logits_load_shuffle_shards is not None,
                 seed=args.logits_load_shuffle_shards or 0,
                 passes=_PLAN["passes"],
+                io_mode=getattr(args, "logits_load_replay_io", "none"),
+                io_workers=getattr(args, "logits_load_replay_io_workers", 2),
+                io_budget_bytes=(
+                    (getattr(args, "logits_load_replay_io_budget_mib", None) << 20)
+                    if getattr(args, "logits_load_replay_io_budget_mib", None) is not None
+                    else None
+                ),
                 **options,
             )
         _PLAN["readers"].append(reader)
