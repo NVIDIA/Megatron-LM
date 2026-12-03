@@ -15,7 +15,7 @@
 # Adapted from NVIDIA-NeMo/Megatron-Bridge, Apache-2.0.
 # Source: https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c0d0e9aed1c15cbcf44d53eca6ba6c5d0dec2a0c/src/megatron/bridge/recipes/common.py
 
-"""Shared pretraining and SFT settings; recipes supply native model and data configs."""
+"""Shared pretraining settings; model-specific recipes fill in the model and tokenizer."""
 
 import os
 
@@ -32,44 +32,26 @@ from megatron.training.config import (
     TrainingConfig,
     ValidationConfig,
 )
-from megatron.training.models.base import ModelConfig
 from megatron.training.recipes.utils.optimizer_utils import (
     distributed_fused_adam_with_cosine_annealing,
 )
 
 
-def _pretrain_common(
-    model: ModelConfig,
-    *,
-    seq_length: int = 4096,
-    tokenizer: TokenizerConfig | None = None,
-    output_dir: str | os.PathLike | None = None,
-) -> PretrainConfigContainer:
-    """Build a fresh, editable native pretraining recipe without initializing runtime services.
+def _pretrain_common() -> PretrainConfigContainer:
+    """Build a fresh, editable native pretraining template, matching Bridge's recipe pattern.
 
-    Unlike Bridge's template, the caller supplies a native model config (including
-    transformer precision). The model and an explicitly supplied tokenizer are retained
-    by reference; all other sections are new objects. No validation/finalization,
-    tokenizer downloads, directory creation or global initialization occurs here.
-
-    Args:
-        model: GPT/Hybrid or another native builder-backed model config. Set its
-            transformer precision and positional capacity in the model-specific recipe.
-        seq_length: Dataset content length, independent of model positional capacity.
-        tokenizer: Tokenizer configuration. If omitted, fill in
-            cfg.tokenizer.tokenizer_model before running with the HF tokenizer.
-        output_dir: Run directory for checkpoints and TensorBoard. Defaults to
-            ./nemo_experiments/default, matching Bridge.
+    The caller MUST set cfg.model and configure cfg.tokenizer before validation or
+    training. Set model precision on cfg.model.transformer and data length on
+    cfg.data.dataset.sequence_length. Every call creates fresh config sections.
+    No validation/finalization, tokenizer downloads, directory creation or global
+    initialization occurs here. Recipes can also edit the default checkpoint and
+    TensorBoard paths under ./nemo_experiments/default.
 
     Returns:
         A PretrainConfigContainer with mock GPT data until a blend is supplied.
         cfg.data resolves the real/mock dataset class during runtime finalization.
     """
-    run_dir = (
-        os.fspath(output_dir)
-        if output_dir is not None
-        else os.path.join(os.getcwd(), "nemo_experiments", "default")
-    )
+    run_dir = os.path.join(os.getcwd(), "nemo_experiments", "default")
     checkpoint_dir = os.path.join(run_dir, "checkpoints")
     optimizer, scheduler = distributed_fused_adam_with_cosine_annealing(
         lr_warmup_iters=500, lr_decay_iters=None, max_lr=3e-4, min_lr=3e-5
@@ -78,7 +60,7 @@ def _pretrain_common(
     optimizer.overlap_param_gather = True
 
     return PretrainConfigContainer(
-        model=model,
+        model=None,  # type: ignore[arg-type]  # Filled by the model-specific recipe before use.
         train=TrainingConfig(
             train_iters=300000,
             global_batch_size=32,
@@ -99,7 +81,7 @@ def _pretrain_common(
         data=DataConfig(
             dataset=GPTDatasetConfig(
                 random_seed=1234,
-                sequence_length=seq_length,
+                sequence_length=4096,
                 reset_attention_mask=False,
                 reset_position_ids=False,
                 eod_mask_loss=False,
@@ -114,11 +96,7 @@ def _pretrain_common(
             tensorboard_dir=os.path.join(run_dir, "tb_logs"),
             log_timers_to_tensorboard=True,
         ),
-        tokenizer=(
-            tokenizer
-            if tokenizer is not None
-            else TokenizerConfig(tokenizer_type="HuggingFaceTokenizer")
-        ),
+        tokenizer=TokenizerConfig(tokenizer_type="HuggingFaceTokenizer"),
         checkpoint=CheckpointConfig(
             save_interval=500,
             save=checkpoint_dir,
@@ -128,44 +106,3 @@ def _pretrain_common(
         ),
         rng=RNGConfig(seed=1234),
     )
-
-
-def _sft_common(
-    model: ModelConfig,
-    *,
-    data: DataConfig,
-    tokenizer: TokenizerConfig | None = None,
-    output_dir: str | os.PathLike | None = None,
-) -> PretrainConfigContainer:
-    """Build editable full-finetuning settings around an explicit native dataset.
-
-    Uses Bridge's full-SFT training defaults, without importing its SQuAD
-    preprocessing or offline-packing pipeline. The caller supplies the dataset,
-    loader and sequence-length settings through ``data`` (for example, an
-    SFTDatasetConfig for native messages JSONL). No data is downloaded or built.
-
-    Args:
-        model: Native model config, including transformer precision and capacity.
-        data: Native data config, retained by reference like model and tokenizer.
-            Recipes may edit these objects before runtime finalization.
-        tokenizer: Tokenizer config suitable for the supplied SFT dataset. If
-            omitted, configure the Hugging Face tokenizer before training.
-        output_dir: Run directory for checkpoints and TensorBoard, as in
-            _pretrain_common. Set cfg.checkpoint.pretrained_checkpoint to load
-            initial pretrained weights; cfg.checkpoint.load is the resume path.
-
-    Returns:
-        An unfinalized PretrainConfigContainer for full-parameter SFT, without PEFT.
-    """
-    cfg = _pretrain_common(model, tokenizer=tokenizer, output_dir=output_dir)
-    cfg.data = data
-    cfg.train = TrainingConfig(train_iters=1000, global_batch_size=128, micro_batch_size=1)
-    cfg.validation = ValidationConfig(eval_interval=100, eval_iters=32)
-    cfg.optimizer, cfg.scheduler = distributed_fused_adam_with_cosine_annealing(
-        lr_warmup_iters=50, lr_decay_iters=None, max_lr=5e-6, min_lr=0.0, adam_beta2=0.98
-    )
-    cfg.ddp = DistributedDataParallelConfig(check_for_nan_in_grad=True, grad_reduce_in_fp32=True)
-    cfg.logger.log_interval = 1
-    cfg.checkpoint.save_interval = 100
-    cfg.rng = RNGConfig(seed=5678)
-    return cfg
