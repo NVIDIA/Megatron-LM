@@ -36,6 +36,7 @@ class _Stack(nn.Module):
     """Run actual loop and checkpoint boundaries with two small differentiable KV producers."""
 
     _huginn = LoopHybridStack._huginn
+    _record_standard_visit = LoopHybridStack._record_standard_visit
     _checkpointed_blocks = LoopHybridStack._checkpointed_blocks
 
     def __init__(self, depth, mode, carrier, streams=1):
