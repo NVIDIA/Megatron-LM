@@ -90,8 +90,9 @@ class KernelEntry:
     sources: Tuple[str, ...]
     tests: Tuple[str, ...] = ()
     # Kernel family (``triton``, ``torch.compile``, ``cuda-ext``, ``te-wrapper``, ``torch-op``,
-    # ``external-lib``, ``tilelang``) or ``dispatch``: the sources do not define a kernel but
-    # select among / call external ones (TE, causal_conv1d, mamba_ssm, FLA, FlashInfer, apex).
+    # ``external-lib``, ``tilelang``, ``cute-dsl``) or ``dispatch``: the sources do not define a
+    # kernel but select among / call external ones (TE, causal_conv1d, mamba_ssm, FLA,
+    # FlashInfer, apex).
     # Dispatch entries are covered by the tests of the kernels they call (named in ``notes``),
     # so ``test_manifest`` does not require their tests to import the source module.
     kind: str = ""
@@ -220,6 +221,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="external-lib",
         notes="Replays TE's overwrite_input path when supported, and the MXFP8 gradient "
         "output (cross_entropy_mxfp8_grad) when TE supports grad_quantizer.",
+    ),
+    KernelEntry(
+        name="rmsnorm_cute_dsl",
+        sources=(
+            "megatron/core/extensions/te_rmsnorm_cute_dsl.py",
+            "megatron/core/extensions/rmsnorm_cute_dsl_kernels.py",
+        ),
+        tests=(K + "test_rmsnorm_cute_dsl.py",),
+        kind="cute-dsl",
+        notes="Persistent grid sized by the SM count and margin; each row is reduced in a fixed "
+        "order and the dgamma partials (one row per CTA) are summed in a fixed order by the "
+        "finalize kernel; no atomics.",
     ),
     KernelEntry(
         name="liger_cross_entropy",

@@ -872,6 +872,20 @@ class TransformerConfig(ModelParallelConfig):
     `__post_init__` for the other restrictions.
     """
 
+    rmsnorm_cute_dsl_kernels: bool = False
+    """Run Transformer Engine's RMSNorm forward and backward on CuTe DSL kernels that read the
+    bf16 rows once (``megatron/core/extensions/te_rmsnorm_cute_dsl.py``), at every TE RMSNorm
+    call site: TE ``RMSNorm`` modules, the te.ops fuser, ``LayerNormLinear`` and
+    ``LayerNormMLP``. Same terms and dtypes as TE; only the summation order differs.
+    Installed when a language model is built, process-wide.
+    Requires normalization='RMSNorm', transformer_impl='transformer_engine', rmsnorm_impl='te',
+    bf16, no fp32_residual_connection and no batch_invariant_mode, plus ``nvidia-cutlass-dsl``.
+    On a GPU older than SM100, TE's kernels keep running, with a warning; so does any call
+    the kernels do not cover (another dtype, or a width ``row_layout`` does not take: they
+    take multiples of 512 up to 4096 and some wider ones, e.g. 10240), with one warning per
+    reason. The fused residual-add RMSNorm backward
+    (fused_residual_rmsnorm) stays TE's."""
+
     use_kitchen_attention: bool = False
     """Use the kitchen extension for attention (instead of TE's attention)."""
 
@@ -1993,6 +2007,23 @@ class TransformerConfig(ModelParallelConfig):
         ):
             if self.rmsnorm_impl == "liger" and unsupported:
                 raise ValueError(f"rmsnorm_impl='liger' requires {requirement}.")
+        if self.rmsnorm_cute_dsl_kernels:
+            for unsupported, requirement in (
+                (self.normalization != "RMSNorm", "normalization='RMSNorm'"),
+                (
+                    self.transformer_impl != "transformer_engine",
+                    "transformer_impl='transformer_engine'",
+                ),
+                (self.rmsnorm_impl != "te", "rmsnorm_impl='te'"),
+                (not self.bf16, "bf16=True (the kernels take bf16 activations)"),
+                (
+                    self.fp32_residual_connection,
+                    "fp32_residual_connection=False (norm inputs would be fp32)",
+                ),
+                (self.batch_invariant_mode, "batch_invariant_mode=False"),
+            ):
+                if unsupported:
+                    raise ValueError(f"rmsnorm_cute_dsl_kernels requires {requirement}.")
         self._validate_cp_layouts()
 
         for name in ("mtp_ce_loss_weight", "mtp_kl_loss_weight"):

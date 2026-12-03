@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import re
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 
@@ -881,3 +882,39 @@ def test_dynamic_cp_rejects_unsupported_config(overrides, message):
             sequence_packing_scheduler="default_dynamic_cp",
             **overrides,
         )
+
+
+def _rmsnorm_cute_dsl_config(**overrides):
+    kwargs = dict(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        normalization="RMSNorm",
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        rmsnorm_cute_dsl_kernels=True,
+    )
+    kwargs.update(overrides)
+    return TransformerConfig(**kwargs)
+
+
+def test_rmsnorm_cute_dsl_kernels_accepts_bf16_rmsnorm():
+    assert _rmsnorm_cute_dsl_config().rmsnorm_cute_dsl_kernels
+
+
+@pytest.mark.parametrize(
+    "overrides, requirement",
+    [
+        (dict(normalization="LayerNorm"), "normalization='RMSNorm'"),
+        (dict(transformer_impl="local"), "transformer_impl='transformer_engine'"),
+        (dict(rmsnorm_impl="liger"), "rmsnorm_impl='te'"),
+        (dict(bf16=False, params_dtype=torch.float32), "bf16=True"),
+        (dict(fp32_residual_connection=True), "fp32_residual_connection=False"),
+        (dict(batch_invariant_mode=True), "batch_invariant_mode=False"),
+    ],
+)
+def test_rmsnorm_cute_dsl_kernels_rejects_unmet_requirements(overrides, requirement):
+    with pytest.raises(
+        ValueError, match=re.escape(f"rmsnorm_cute_dsl_kernels requires {requirement}")
+    ):
+        _rmsnorm_cute_dsl_config(**overrides)
