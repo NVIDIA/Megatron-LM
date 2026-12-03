@@ -166,7 +166,7 @@ def build_dataset_caches(args: Any) -> Dict[str, Any]:
         train = _default_config_from_args(TrainingConfig, args)
         validation = _default_config_from_args(ValidationConfig, args)
         # Derive train_iters from --train-samples when needed (pretrain() does the same).
-        update_train_iters(train)
+        update_train_iters(train, seq_length=args.seq_length)
         train_valid_test_num_samples = calculate_train_valid_test_num_samples(
             train,
             validation,

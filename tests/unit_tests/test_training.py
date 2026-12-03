@@ -231,9 +231,20 @@ def test_no_optimizer_does_not_require_training_wrapper_config(monkeypatch):
     assert not training.should_disable_forward_pre_hook(SimpleNamespace(), None)
 
 
+@pytest.mark.parametrize(
+    "skip_train, rl_step, rl_skip_optimizer, wrapped",
+    [
+        (False, True, False, True),
+        (True, True, False, False),
+        (False, True, True, False),
+        (False, False, True, True),  # The RL section is inert without the RL step.
+    ],
+)
 @pytest.mark.parametrize("fsdp2", [False, True])
 @pytest.mark.parametrize("megatron_fsdp", [False, True])
-def test_native_builder_uses_dist_and_ddp_configs(monkeypatch, run_config, fsdp2, megatron_fsdp):
+def test_native_builder_uses_dist_and_ddp_configs(
+    monkeypatch, run_config, fsdp2, megatron_fsdp, skip_train, rl_step, rl_skip_optimizer, wrapped
+):
     args = SimpleNamespace(
         skip_train=False,
         freeze_all_layers=False,
@@ -246,6 +257,12 @@ def test_native_builder_uses_dist_and_ddp_configs(monkeypatch, run_config, fsdp2
         if fsdp2
         else training.DistributedDataParallelConfig(use_megatron_fsdp=megatron_fsdp)
     )
+    # --skip-train, and under the RL step --rl-skip-optimizer, build neither the optimizer nor
+    # its wrapper; --no-load-optim is checkpoint policy only.
+    run_config.validation.skip_train = skip_train
+    run_config.checkpoint.load_optim = False
+    run_config.rl.perform_rl_step, run_config.rl.rl_rollout_only = rl_step, True
+    run_config.rl.rl_skip_optimizer = rl_skip_optimizer
     builder = Mock()
     from megatron.training.models import GPTModelConfig
 
@@ -274,6 +291,7 @@ def test_native_builder_uses_dist_and_ddp_configs(monkeypatch, run_config, fsdp2
     assert kwargs["use_torch_fsdp2"] is fsdp2
     # Forward both flags unchanged, including the pair rejected by the builder.
     assert kwargs["use_megatron_fsdp"] is megatron_fsdp
+    assert kwargs["wrap_with_ddp"] is wrapped
 
 
 @pytest.mark.parametrize("optimizer", [None, "optimizer"])
@@ -281,7 +299,7 @@ def test_native_builder_uses_dist_and_ddp_configs(monkeypatch, run_config, fsdp2
 def test_should_disable_forward_pre_hook_needs_a_live_optimizer(optimizer, layer_wise, run_config):
     """The pre-hooks belong to the distributed optimizer's overlapped param-gather, so the loop
     toggles them only when an optimizer was built (not under --skip-train or
-    --rl-rollout-only --no-load-optim)."""
+    --rl-rollout-only --rl-skip-optimizer)."""
     args = SimpleNamespace(use_megatron_fsdp=True)  # The registered config owns this flag.
     run_config.optimizer.use_distributed_optimizer = not layer_wise
     run_config.optimizer.use_layer_wise_distributed_optimizer = layer_wise
@@ -572,14 +590,22 @@ class TestGetModelBucketSizingPgCollection:
 
 
 class TestPackedSampleAccounting:
+    @pytest.fixture
+    def sample_schedule_state(self, monkeypatch):
+        from megatron.core import num_microbatches_calculator
+        from megatron.training import global_vars
+
+        # Isolate the two globals while exercising the real calculator and args APIs.
+        monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
+        monkeypatch.setattr(
+            num_microbatches_calculator, "_GLOBAL_NUM_MICROBATCHES_CALCULATOR", None
+        )
+        set_args(SimpleNamespace(seq_length=1))
+
     @pytest.mark.parametrize("schedule,expected_iters", [(None, 4), ("0:8 32:16", 6)])
-    def test_sample_horizon_uses_config_and_resets_batch_schedule(
-        self, monkeypatch, schedule, expected_iters
-    ):
+    def test_sample_horizon_uses_config(self, sample_schedule_state, schedule, expected_iters):
         from megatron.core import num_microbatches_calculator as calculator
         from megatron.training.config import container
-
-        monkeypatch.setattr(calculator, "_GLOBAL_NUM_MICROBATCHES_CALCULATOR", None)
 
         train = TrainingConfig(
             micro_batch_size=2,
@@ -597,6 +623,98 @@ class TestPackedSampleAccounting:
         container.update_train_iters(train)
         assert train.train_iters == expected_iters
         assert calculator.get_current_global_batch_size() == (8 if schedule else 16)
+
+    @pytest.mark.parametrize("args", [None, SimpleNamespace()])
+    def test_sample_schedule_uses_explicit_sequence_length(self, sample_schedule_state, args):
+        from megatron.training.config import container
+
+        set_args(args)
+        train = TrainingConfig(
+            micro_batch_size=2,
+            global_batch_size=16,
+            train_samples=32,
+            step_batch_size_schedule="0:8 32:16",
+        )
+
+        container.update_train_iters(train, seq_length=4)
+        assert train.train_iters == 3
+
+    def test_sample_schedule_counts_iterations_before_calculator_init(self, sample_schedule_state):
+        """65 samples on 0:8 32:16 is 7 iterations, and startup can still init afterwards."""
+        from megatron.core.num_microbatches_calculator import init_num_microbatches_calculator
+        from megatron.training.config import container
+
+        train = TrainingConfig(
+            micro_batch_size=2,
+            global_batch_size=16,
+            train_samples=65,
+            step_batch_size_schedule="0:8 32:16",
+        )
+        container.update_train_iters(train)
+        # 4 * 8 + 3 * 16 = 80. The short remainder is still counted.
+        assert train.train_iters == 7
+        init_num_microbatches_calculator(
+            rank=0, global_batch_size=16, micro_batch_size=2, data_parallel_size=1
+        )
+
+    def test_sample_schedule_count_leaves_an_existing_calculator(self, sample_schedule_state):
+        """The iteration count follows the training schedule, not the runtime calculator."""
+        from megatron.core.num_microbatches_calculator import (
+            get_current_global_batch_size,
+            init_num_microbatches_calculator,
+            update_num_microbatches,
+        )
+        from megatron.training.config import container
+
+        init_num_microbatches_calculator(
+            rank=-1,
+            micro_batch_size=1,
+            data_parallel_size=1,
+            global_batch_size=32,
+            step_batch_size_schedule="0:8 100:32",
+        )
+        update_num_microbatches(100, consistency_check=False)
+        assert get_current_global_batch_size() == 32
+        train = TrainingConfig(
+            micro_batch_size=2,
+            global_batch_size=16,
+            train_samples=65,
+            step_batch_size_schedule="0:8 32:16",
+        )
+        container.update_train_iters(train)
+        # 4 * 8 + 3 * 16 = 80. The runtime calculator stays on its own schedule.
+        assert train.train_iters == 7
+        assert get_current_global_batch_size() == 32
+
+    def test_sample_schedule_counts_token_thresholds_from_seq_length(self, sample_schedule_state):
+        """Token thresholds use the supplied length: 32 tokens at length 4 is 8 samples."""
+        from megatron.training.config import container
+
+        set_args(SimpleNamespace(seq_length=4))
+        train = TrainingConfig(
+            micro_batch_size=2,
+            global_batch_size=16,
+            train_samples=32,
+            step_batch_size_schedule="0:8 32:16",
+        )
+        container.update_train_iters(train, seq_length=4)
+        # Threshold 32 tokens is 8 samples, then batches of 16: 8 + 16 + 16.
+        assert train.train_iters == 3
+
+    def test_scheduler_steps_follow_sample_schedule_before_calculator_init(
+        self, run_config, sample_schedule_state
+    ):
+        run_config.model.transformer.max_seq_length_per_sample = 1
+        run_config.train = TrainingConfig(
+            micro_batch_size=2,
+            global_batch_size=16,
+            train_samples=65,
+            step_batch_size_schedule="0:8 32:16",
+        )
+        run_config._resolve_scheduler_step_fields()
+        assert run_config.train.train_iters == 7
+        assert run_config.scheduler.lr_decay_steps == 65
+        assert run_config.scheduler.wd_incr_steps == 65
 
     @pytest.mark.parametrize(
         "total_cp,num_sequence_shards,weight_shards,samples",

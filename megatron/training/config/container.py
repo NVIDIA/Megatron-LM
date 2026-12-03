@@ -372,6 +372,11 @@ class PretrainConfigContainer(ConfigContainerBase):
         """Return independent batch partitions, including GTP batch shards but not CP."""
         return self.get_parallel_layout(self.get_model_world_size()).batch_parallel_size
 
+    def builds_optimizer(self) -> bool:
+        """Whether setup builds the optimizer and its DDP wrapper."""
+        rl_skips_optimizer = self.rl.perform_rl_step and self.rl.rl_skip_optimizer
+        return not (self.validation.skip_train or rl_skips_optimizer)
+
     def _optimizer_with_model_precision(self) -> OptimizerConfig:
         """Return an optimizer copy with authoritative model precision, without mutation."""
         precision = {
@@ -493,7 +498,7 @@ class PretrainConfigContainer(ConfigContainerBase):
             # We need to set training iters for later use. Technically
             # we need to adjust the training samples too (due to last
             # batch being incomplete) but we leave it as is for now.
-            update_train_iters(self.train)
+            update_train_iters(self.train, seq_length=get_training_data_sequence_length(self))
             if self.scheduler.lr_decay_samples is None:
                 self.scheduler.lr_decay_samples = self.train.train_samples
             self.scheduler.lr_decay_steps = self.scheduler.lr_decay_samples
@@ -538,6 +543,8 @@ class PretrainConfigContainer(ConfigContainerBase):
             optimizer = replace(optimizer, **dict.fromkeys(_FROZEN_OPTIMIZER_FLAGS, False))
         # Every optimizer check sees the policy that will run; the live config stays unchanged.
         effective = replace(effective, optimizer=optimizer)
+        if not self.builds_optimizer():
+            effective.checkpoint = replace(self.checkpoint, load_optim=False)
         ConfigContainerBase.validate(effective)
         # Config-only topology checks also run when validating a recipe off-cluster.
         # Launch world-size checks remain in the runtime parallel-size helpers.
@@ -586,6 +593,19 @@ class PretrainConfigContainer(ConfigContainerBase):
             use_torch_fsdp2=isinstance(self.ddp, TorchFullyShardedDataParallelConfig),
             ckpt_format=self.checkpoint.ckpt_format,
         )
+        # A conversion run saves its optimizer under --ckpt-convert-format, which the check above
+        # does not see. A skip_train run builds no optimizer, and --no-save-optim skips its state.
+        if (
+            self.checkpoint.ckpt_convert_format == "torch"
+            and self.checkpoint.save_optim
+            and not self.validation.skip_train
+            and optimizer.uses_layer_wise_distributed_optimizer()
+        ):
+            raise ValueError(
+                "--ckpt-convert-format torch does not save the state of the DistributedOptimizer "
+                "that the LayerWise layouts chain next to the layer-wise optimizer. Use "
+                "--ckpt-convert-format torch_dist, or --no-save-optim to convert the model only."
+            )
         optimizer.validate_model(
             moe_single_grouped_weight=transformer.moe_single_grouped_weight,
             virtual_pipeline_model_parallel_size=transformer.virtual_pipeline_model_parallel_size,
@@ -660,7 +680,8 @@ class PretrainConfigContainer(ConfigContainerBase):
         ):
             # Legacy checkpointing uses Gloo process groups to collect the full distributed
             # optimizer state in the CPU memory of DP rank 0. Emerging optimizers resolve to
-            # the layer-wise path at finalize and save their state separately on each rank.
+            # the layer-wise path at finalize, which rejects the legacy torch format itself
+            # (OptimizerConfig.validate_run).
             assert checkpoint.use_dist_ckpt, (
                 '--use-distributed-optimizer without Gloo process groups requires a distributed '
                 'checkpoint format (--ckpt-format torch_dist, torch_dcp or fsdp_dtensor): the legacy '
@@ -755,8 +776,10 @@ class PretrainConfigContainer(ConfigContainerBase):
         """Check RL policy against the supplied or resolved training batch size."""
         transformer = getattr(self.model, "transformer", None)
         cuda_graph_impl = None if transformer is None else transformer.cuda_graph_impl
+        recompute_granularity = getattr(transformer, "recompute_granularity", None)
         self.rl.validate_run(
             cuda_graph_impl=cuda_graph_impl,
+            recompute_granularity=recompute_granularity,
             micro_batch_size=self.train.micro_batch_size,
             global_batch_size=global_batch_size,
             train_iters=self.train.train_iters,
@@ -981,16 +1004,16 @@ class PretrainConfigContainer(ConfigContainerBase):
             )
 
     def _finalize(self) -> None:
-        # Checkpoint derivations first: the RL check below reads the derived load_optim. The
-        # conditions are validate_args', and the warning fires only when a value changes, so a CLI
-        # run, whose arguments validate_args already normalized, stays silent.
+        # Checkpoint derivations. The conditions are validate_args', and the warning fires only
+        # when a value changes, so a CLI run, whose arguments validate_args already normalized,
+        # stays silent.
         if self.checkpoint.ckpt_convert_format is not None:
             # A conversion run exits instead of training from random weights.
             self.checkpoint.exit_on_missing_checkpoint = True
-        if self.validation.skip_train and self.checkpoint.load_optim:
+        if not self.builds_optimizer() and self.checkpoint.load_optim:
             from megatron.training.utils import warn_rank_0
 
-            warn_rank_0('enabling --no-load-optim when skipping training.')
+            warn_rank_0('enabling --no-load-optim: the run builds no optimizer.')
             self.checkpoint.load_optim = False
         # Resolve model-derived topology before dataset and batch-size calculations,
         # and model precision before deriving the optimizer settings below.
@@ -1126,7 +1149,6 @@ class PretrainConfigContainer(ConfigContainerBase):
             not isinstance(self.ddp, TorchFullyShardedDataParallelConfig)
             and not self.ddp.use_megatron_fsdp
             and self.optimizer.use_layer_wise_distributed_optimizer
-            and self.optimizer.use_layer_wise_param_layout
         )
         if transformer is not None:
             transformer.fp8_param = self.ddp.fp8_param_gather
@@ -1231,8 +1253,11 @@ def _get_samples_for_iterations(
     return consumed_samples
 
 
-def update_train_iters(train: TrainingConfig) -> None:
-    """Resolve the sample-based training horizon on the supplied training config."""
+def update_train_iters(train: TrainingConfig, *, seq_length: int | None = None) -> None:
+    """Resolve the sample-based horizon, using seq_length to convert token thresholds.
+
+    Without seq_length, schedule thresholds are interpreted as sample counts.
+    """
     # Imported lazily: megatron.training.utils imports megatron.training.config.
     from megatron.training.utils import print_rank_0
 
@@ -1241,15 +1266,22 @@ def update_train_iters(train: TrainingConfig) -> None:
         return
 
     if train.step_batch_size_schedule is not None:
-        # Sample based training with step batch size schedule.
+        # Local instance: finalize() may run before the global calculator
+        # exists, and this count must not change one that is already there.
+        calculator = StepBatchsizeNumMicroBatchesCalculator(
+            rank=-1,
+            micro_batch_size=train.micro_batch_size,
+            data_parallel_size=1,
+            decrease_batch_size_if_needed=train.decrease_batch_size_if_needed,
+            schedule=train.step_batch_size_schedule,
+            seq_length=seq_length,
+        )
         iterations = 0
         consumed_samples = 0
         while consumed_samples < train.train_samples:
-            update_num_microbatches(consumed_samples, consistency_check=False)
-            consumed_samples += get_current_global_batch_size()
+            calculator.update(consumed_samples, consistency_check=False)
+            consumed_samples += calculator.get_current_global_batch_size()
             iterations += 1
-        # Reset
-        update_num_microbatches(0, consistency_check=False)
         train.train_iters = iterations
     else:
         # Constant batch size with sample-based training.
