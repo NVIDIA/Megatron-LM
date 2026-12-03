@@ -589,6 +589,9 @@ def initialize_model_parallel(request, monkeypatch):
 
     tp, pp, ep = getattr(request, "param", (1, 1, 1))
     world_size = Utils.world_size
+    # Keep node IDs stable when CI selects on eight ranks and recollects on a smaller shard.
+    if world_size % (tp * pp * ep):
+        pytest.skip(f"world size {world_size} must be divisible by TP {tp} × PP {pp} × EP {ep}")
     Utils.initialize_model_parallel(
         tensor_model_parallel_size=tp,
         pipeline_model_parallel_size=pp,
@@ -722,7 +725,6 @@ class TestCoordinator:
         [
             pytest.param((tp, pp, ep), id=f"tp{tp}-pp{pp}-ep{ep}")
             for tp, pp, ep in itertools.product([1, 2], [1, 2], [1, 2])
-            if tp * pp * ep <= Utils.world_size
         ],
         indirect=["initialize_model_parallel"],
     )
@@ -1391,6 +1393,7 @@ def test_engine_reply_defaults_to_detokenizing():
     assert metadata[1] == [[3, True]]
 
 
+@pytest.mark.single_rank
 def test_engine_reply_honours_an_opt_out():
     """A client that detokenizes for itself lets the coordinator skip the body."""
     from megatron.core.inference.sampling_params import SamplingParams

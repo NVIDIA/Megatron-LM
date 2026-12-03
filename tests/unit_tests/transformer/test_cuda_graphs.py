@@ -2366,6 +2366,78 @@ class TestPartialCudaGraph:
             nccl_ep_finalize()
         Utils.destroy_model_parallel()
 
+    @pytest.mark.flaky
+    @pytest.mark.flaky_in_dev
+    @pytest.mark.skipif(
+        not (HAVE_TE and is_te_min_version("2.10.0")),
+        reason="Partial CUDA graph UT support requires TransformerEngine version >= 2.10.0",
+    )
+    @pytest.mark.parametrize("moe_dispatcher_type", ["deepep", "ncclep"])
+    def test_moe_router_cudagraph_fused_aux_scores(self, moe_dispatcher_type, monkeypatch):
+        """moe_router_fused_aux_scores under a TE CUDA graph of moe_router, with and without
+        moe_preprocess. Without it, replay hands the router outputs to the eager preprocessing
+        as new tensors; the compact probs layout follows from the config, so the fused path
+        stays on and the loss trajectory matches the eager run bit for bit."""
+        from megatron.core.transformer.moe import moe_utils
+        from megatron.core.transformer.moe.router import TopKRouter
+
+        if not (
+            moe_utils.fused_topk_with_aux_loss_scores is not None
+            and moe_utils.fused_topk_with_score_function_supports_topk_indices
+        ):
+            pytest.skip("TE fused_topk_with_aux_loss_scores is not available")
+        if moe_dispatcher_type == "deepep" and not is_deep_ep_available():
+            pytest.skip("Deep EP is not available")
+        if moe_dispatcher_type == "ncclep" and not is_nccl_ep_available():
+            pytest.skip("NCCL EP is not available")
+        ep_size = 4
+        initialize_rng_tracker(use_te_rng_tracker=True, force_reset=True)
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=self.tp_size,
+            context_parallel_size=self.cp_size,
+            pipeline_model_parallel_size=1,
+            expert_tensor_parallel_size=1,
+            expert_model_parallel_size=ep_size,
+        )
+        fused_calls = []
+        fused_routing = TopKRouter._fused_aux_scores_routing
+
+        def counted_fused_routing(router, *args, **kwargs):
+            fused_calls.append(True)
+            return fused_routing(router, *args, **kwargs)
+
+        monkeypatch.setattr(TopKRouter, "_fused_aux_scores_routing", counted_fused_routing)
+        extra_kwargs = dict(
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend=moe_dispatcher_type,
+            moe_router_fused_aux_scores=True,
+            moe_aux_loss_coeff=1e-2,
+        )
+
+        loss_list_ref = self._run_test_helper(ep_size, "none", None, 0, **extra_kwargs)
+        assert fused_calls
+        for cuda_graph_modules in [
+            [CudaGraphModule.mlp, CudaGraphModule.moe_router],
+            [
+                CudaGraphModule.attn,
+                CudaGraphModule.mlp,
+                CudaGraphModule.moe_router,
+                CudaGraphModule.moe_preprocess,
+            ],
+        ]:
+            fused_calls.clear()
+            loss_list = self._run_test_helper(
+                ep_size, "transformer_engine", cuda_graph_modules, 3, **extra_kwargs
+            )
+            assert fused_calls, cuda_graph_modules
+            assert torch.equal(loss_list, loss_list_ref), cuda_graph_modules
+
+        if moe_dispatcher_type == "ncclep":
+            from megatron.core.transformer.moe.fused_a2a import nccl_ep_finalize
+
+            nccl_ep_finalize()
+        Utils.destroy_model_parallel()
+
 
 _PARTIAL_MOE_GRAPH_MODULES = [
     CudaGraphModule.attn,
