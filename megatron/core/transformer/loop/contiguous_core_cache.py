@@ -29,8 +29,12 @@ def _groups(pp, device):
         peers = [dist.get_global_rank(pp, stage) for stage in (1, 2)]
         groups = []
         for _ in range(2):
-            group = dist.new_group(peers, backend=dist.get_backend(pp), use_local_synchronization=True)
-            dist.all_reduce(torch.zeros(1, dtype=torch.int32, device=device), group=group)
+            group = dist.new_group(
+                peers, backend=dist.get_backend(pp), use_local_synchronization=True
+            )
+            dist.all_reduce(
+                torch.zeros(1, dtype=torch.int32, device=device), group=group
+            )
             groups.append(group)
         _GROUPS[pp] = groups
     return _GROUPS[pp]
@@ -75,7 +79,11 @@ class _GradInbox:
 
     def merge(self, layer, gradient):
         buffer, request = self.receives.pop(layer)
-        with torch.cuda.nvtx.range("loop_contiguous/dkv_wait") if buffer.is_cuda else nullcontext():
+        with (
+            torch.cuda.nvtx.range("loop_contiguous/dkv_wait")
+            if buffer.is_cuda
+            else nullcontext()
+        ):
             request.wait()
         self.transport.gradient_merges += 1
         return gradient + buffer
@@ -121,15 +129,21 @@ class _SourcePass(CrossLoopPass):
             raise RuntimeError(f"Out-of-order GLM cache publication for {layer} {name}")
         shape, dtype = geometry.shape(name)
         if name == _INDICES and value.size(-1) < geometry.width:
-            value = torch.nn.functional.pad(value, (0, geometry.width - value.size(-1)), value=-1)
+            value = torch.nn.functional.pad(
+                value, (0, geometry.width - value.size(-1)), value=-1
+            )
         if name != _LATENT:
             value = value.to(dtype=dtype)
         if value.dtype != dtype or tuple(value.shape) != shape:
-            raise ValueError(f"Layer {layer} {name}: expected {shape} {dtype}, got {value.shape} {value.dtype}")
+            raise ValueError(
+                f"Layer {layer} {name}: expected {shape} {dtype}, got {value.shape} {value.dtype}"
+            )
         self.transport.send(value.detach(), backward=False)
         if name == _LATENT and self.inbox is not None:
             if not value.requires_grad:
-                raise RuntimeError("Original source KV must be differentiable under checkpointing")
+                raise RuntimeError(
+                    "Original source KV must be differentiable under checkpointing"
+                )
             # Keep only the adjoint inbox, independently of this producer's forward graph.
             inbox = self.inbox
             value.register_hook(lambda grad: inbox.merge(layer, grad))
@@ -154,11 +168,16 @@ class _ConsumerPass(CrossLoopPass):
         key = (layer if name == _LATENT else self.geometry.selector(layer), name)
         if key not in self._saved:
             value, request = self.receives.pop(key)
-            with torch.cuda.nvtx.range("loop_contiguous/cache_wait") if value.is_cuda else nullcontext():
+            with (
+                torch.cuda.nvtx.range("loop_contiguous/cache_wait")
+                if value.is_cuda
+                else nullcontext()
+            ):
                 request.wait()
             if name == _LATENT and self.outbox is not None:
                 value.requires_grad_()
                 outbox = self.outbox
+
                 # Checkpoint replay reuses the same leaf. Release its gradient as soon
                 # as it has been enqueued for return to the owner.
                 def return_grad(tensor):
@@ -199,15 +218,20 @@ class ContiguousCoreCache:
         first = config.loop_prelude_sublayers // 2 + 1
         stop = (config.num_layers - config.loop_coda_sublayers) // 2 + 1
         geometry = _Geometry(
-            range(first, stop), config.dsa_indexer_topk_freq, rows, batch,
-            config.dsa_indexer_topk, config.kv_lora_rank + config.qk_pos_emb_head_dim,
+            range(first, stop),
+            config.dsa_indexer_topk_freq,
+            rows,
+            batch,
+            config.dsa_indexer_topk,
+            config.kv_lora_rank + config.qk_pos_emb_head_dim,
             config.params_dtype,
         )
         if config.context_parallel_size > 1 and not config.loop_shard_packed_sparse_kv:
             raise ValueError("Contiguous DSA requires packed, CP-sharded first-pass KV")
         device = (
             torch.device("cuda", torch.cuda.current_device())
-            if dist.get_backend(pp) == "nccl" else torch.device("cpu")
+            if dist.get_backend(pp) == "nccl"
+            else torch.device("cpu")
         )
         result = cls(pp, geometry, count, device=device, forward_only=forward_only)
         _ACTIVE[pp] = result
@@ -224,7 +248,11 @@ class ContiguousCoreCache:
     def _receive(self, name, group):
         shape, dtype = self.geometry.shape(name)
         buffer = torch.empty(shape, dtype=dtype, device=self.device)
-        label = "loop_contiguous/recv_dkv" if group is self.backward_group else "loop_contiguous/recv_cache"
+        label = (
+            "loop_contiguous/recv_dkv"
+            if group is self.backward_group
+            else "loop_contiguous/recv_cache"
+        )
         with torch.cuda.nvtx.range(label) if buffer.is_cuda else nullcontext():
             work = dist.irecv(buffer, self.peer, group=group)
         return buffer, work
@@ -245,11 +273,15 @@ class ContiguousCoreCache:
                 inbox.receives[layer] = self._receive(_LATENT, self.backward_group)
             self.backward_receives += 1
         if self.sends:
-            self.sends = [(work, buf) for work, buf in self.sends if not work.is_completed()]
+            self.sends = [
+                (work, buf) for work, buf in self.sends if not work.is_completed()
+            ]
 
     def for_microbatch(self, mb):
         if mb != self.visits or mb >= self.count:
-            raise RuntimeError(f"Unexpected GLM core visit {mb}; expected {self.visits}/{self.count}")
+            raise RuntimeError(
+                f"Unexpected GLM core visit {mb}; expected {self.visits}/{self.count}"
+            )
         self.visits += 1
         if self.stage == 2:
             return _ConsumerPass(self, self.consumer_inputs.pop(mb))
@@ -262,14 +294,20 @@ class ContiguousCoreCache:
 
     def finish(self):
         if self.stage in (1, 2) and self.visits != self.count:
-            raise RuntimeError(f"Only {self.visits}/{self.count} GLM core visits completed")
+            raise RuntimeError(
+                f"Only {self.visits}/{self.count} GLM core visits completed"
+            )
         if self.stage in (1, 2) and not self.forward_only:
             expected = self.count * len(self.geometry.layers)
             observed = self.gradient_merges if self.stage == 1 else self.gradient_sends
             if observed != expected:
-                raise RuntimeError(f"PP{self.stage} processed {observed}/{expected} recurrent KV gradients")
+                raise RuntimeError(
+                    f"PP{self.stage} processed {observed}/{expected} recurrent KV gradients"
+                )
         if self.consumer_inputs or self.inboxes:
-            raise RuntimeError("GLM pipeline finished with unconsumed cache microbatches")
+            raise RuntimeError(
+                "GLM pipeline finished with unconsumed cache microbatches"
+            )
         for work, _ in self.sends:
             work.wait()
         self.sends.clear()

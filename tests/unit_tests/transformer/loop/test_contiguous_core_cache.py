@@ -15,13 +15,23 @@ from megatron.core.transformer.loop.contiguous_core_cache import ContiguousCoreC
 
 def _run_stage(rank, init_file):
     dist.init_process_group(
-        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=4,
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=4,
         timeout=timedelta(seconds=45),
     )
     config = SimpleNamespace(
-        dynamic_context_parallel=False, context_parallel_size=1, loop_prelude_sublayers=4,
-        num_layers=14, loop_coda_sublayers=6, dsa_indexer_topk_freq=2,
-        dsa_indexer_topk=3, kv_lora_rank=2, qk_pos_emb_head_dim=1, params_dtype=torch.float64,
+        dynamic_context_parallel=False,
+        context_parallel_size=1,
+        loop_prelude_sublayers=4,
+        num_layers=14,
+        loop_coda_sublayers=6,
+        dsa_indexer_topk_freq=2,
+        dsa_indexer_topk=3,
+        kv_lora_rank=2,
+        qk_pos_emb_head_dim=1,
+        params_dtype=torch.float64,
     )
     for recompute in (False, True):
         cache = ContiguousCoreCache.begin(dist.group.WORLD, config, 2, 3, 1, False)
@@ -80,7 +90,9 @@ def _run_stage(rank, init_file):
                         received = scope.read(module, "dsa_topk")
                         torch.testing.assert_close(received[..., :2], indices)
                         assert (received[..., 2] == -1).all()
-                        torch.testing.assert_close(scope.read(module, "dsa_topk_length"), lengths)
+                        torch.testing.assert_close(
+                            scope.read(module, "dsa_topk_length"), lengths
+                        )
                         arg = arg + layer * kv.sin()
                     return arg
 
@@ -102,7 +114,9 @@ def _run_stage(rank, init_file):
                 support = torch.full((1, 3, 3), mb, dtype=torch.int32)
                 lengths = torch.full((1, 3), mb + 1, dtype=torch.int32)
                 for key, value in (
-                    ("dsa_latent", latent), ("dsa_topk", support), ("dsa_topk_length", lengths)
+                    ("dsa_latent", latent),
+                    ("dsa_topk", support),
+                    ("dsa_topk_length", lengths),
                 ):
                     if rank == 1:
                         scope.publish(module, key, value)
