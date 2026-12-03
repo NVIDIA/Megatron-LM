@@ -804,7 +804,7 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
     sink.payload_stager.stage.assert_called_once()
     stage = sink.payload_stager.stage.call_args
     assert stage.args[0] == source.uid
-    assert stage.args[1].prompt_token_ids == [1, 2, 3, 4]
+    assert stage.args[1].prompt_tokens.tolist() == [1, 2, 3, 4]
     assert stage.args[1].generated_token_ids == [99]
     assert stage.kwargs["offload_params"] == source.offload_params
     assert list(sink.local_metadata_ledger) == [source.uid]

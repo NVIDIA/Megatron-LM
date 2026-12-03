@@ -342,36 +342,58 @@ def test_batch_invariant_decode_step_replays():
 
 
 @pytest.mark.single_rank
-def test_selective_state_update_replays():
+@pytest.mark.parametrize(
+    "seq_len,state_dtype", [(1, torch.float32), (4, torch.bfloat16)], ids=["fp32-step", "bf16-spec"]
+)
+def test_selective_state_update_replays(seq_len, state_dtype):
     from megatron.core.ssm.ops.mamba2.mamba_ssm import selective_state_update
 
     seeded()
     batch, nheads, headdim, dstate, ngroups = 256, 32, 64, 128, 1
-    state = torch.randn(batch, nheads, headdim, dstate, device="cuda")
-    x = torch.randn(batch, nheads, headdim, device="cuda", dtype=torch.bfloat16)
-    dt = torch.rand(batch, nheads, device="cuda").unsqueeze(-1).expand(batch, nheads, headdim)
+    state = torch.randn(batch, nheads, headdim, dstate, device="cuda", dtype=state_dtype)
+    step_shape = (batch,) if seq_len == 1 else (batch, seq_len)
+    snapshots = (
+        torch.zeros(batch, seq_len, nheads, headdim, dstate, device="cuda", dtype=state_dtype)
+        if seq_len > 1
+        else None
+    )
+    x = torch.randn(*step_shape, nheads, headdim, device="cuda", dtype=torch.bfloat16)
+    dt = (
+        torch.rand(*step_shape, nheads, device="cuda")
+        .unsqueeze(-1)
+        .expand(*step_shape, nheads, headdim)
+    )
     A = (
         (-torch.rand(nheads, device="cuda") - 1.0)
         .view(nheads, 1, 1)
         .expand(nheads, headdim, dstate)
     )
-    Bm = torch.randn(batch, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
-    Cm = torch.randn(batch, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
+    Bm = torch.randn(*step_shape, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
+    Cm = torch.randn(*step_shape, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
     D = torch.randn(nheads, device="cuda").unsqueeze(-1).expand(nheads, headdim)
     dt_bias = (torch.rand(nheads, device="cuda") - 4.0).unsqueeze(-1).expand(nheads, headdim)
 
-    def fn(state, x, dt, A, Bm, Cm, D, dt_bias):
+    def fn(state, x, dt, A, Bm, Cm, D, dt_bias, snapshots):
         # The kernel picks its TIE_HDIM specialisation from these stride-0 broadcasts, the
         # layout the Mamba mixer dispatches; the harness must hand them over unchanged.
         assert dt.stride(-1) == 0 and A.stride(-1) == 0 and dt_bias.stride(-1) == 0
         out = selective_state_update(
-            state, x, dt, A, Bm, Cm, D=D, dt_bias=dt_bias, dt_softplus=True
+            state,
+            x,
+            dt,
+            A,
+            Bm,
+            Cm,
+            D=D,
+            dt_bias=dt_bias,
+            dt_softplus=True,
+            intermediate_ssm_states=snapshots,
         )
-        return out, state
+        return (out, state, snapshots) if snapshots is not None else (out, state)
 
     assert_replays_bit_exact(
         fn,
-        (state, x, dt, A, Bm, Cm, D, dt_bias),
+        (state, x, dt, A, Bm, Cm, D, dt_bias, snapshots),
         replays=4,
         backward=False,
         what="selective_state_update",
@@ -882,10 +904,13 @@ def test_fused_recurrent_gated_delta_rule_update_replays(gate_in_kernel):
     )
 
 
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("M", [2, 3])
 @pytest.mark.parametrize("compact_output", [False, True])
 @pytest.mark.single_rank
-def test_fused_recurrent_gated_delta_rule_update_spec_decode_replays(M, compact_output):
+def test_fused_recurrent_gated_delta_rule_update_spec_decode_replays(
+    M, compact_output, state_dtype
+):
     """Speculative decode: ``S`` draft tokens of ``M`` Householder steps each.
 
     Exercises the slot-indexed state cache and ``intermediate_states``, which the
@@ -904,8 +929,8 @@ def test_fused_recurrent_gated_delta_rule_update_spec_decode_replays(M, compact_
     v = torch.randn(B, T, H, V, device="cuda", dtype=torch.bfloat16)
     g = -torch.rand(B, T, H, device="cuda") * 0.1
     beta = torch.rand(B, T, H, device="cuda", dtype=torch.bfloat16)
-    state = torch.randn(slots, H, K, V, device="cuda")
-    intermediate = torch.zeros(slots, S, H, K, V, device="cuda")
+    state = torch.randn(slots, H, K, V, device="cuda", dtype=state_dtype)
+    intermediate = torch.zeros(slots, S, H, K, V, device="cuda", dtype=state_dtype)
     # Dynamic batching hands out shuffled slots; -1 marks a padding request, whose
     # output is zeroed and whose state and snapshots are left untouched.
     state_indices = torch.randperm(slots, device="cuda")[:B].to(torch.int32)
