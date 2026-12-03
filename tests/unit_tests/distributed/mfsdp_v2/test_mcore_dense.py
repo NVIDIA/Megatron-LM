@@ -721,14 +721,11 @@ def test_delayed_wgrad_matches_immediate(
         # Delayed wgrad needs the full parameter binding, but not its weight storage.
         assert delayed_layer.weight.untyped_storage().nbytes() == 0
         delayed_layer.backward_dw()
-
-    def finish_delayed_wgrad():
-        backward_dw()
         # Check the binding before finish_grad_sync() can restore it.
         assert delayed_layer.weight is sharded_weight
 
     immediate_losses = train(immediate_model)
-    delayed_losses = train(delayed_model, finish_delayed_wgrad)
+    delayed_losses = train(delayed_model, backward_dw)
     torch.testing.assert_close(delayed_losses, immediate_losses, rtol=0, atol=0)
 
 
