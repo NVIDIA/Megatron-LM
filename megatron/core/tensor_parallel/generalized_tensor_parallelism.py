@@ -610,6 +610,22 @@ def initialize_graph_wgrad_rings() -> None:
     )
 
 
+def _join_streams_into_current(streams: Iterable[torch.cuda.Stream]) -> None:
+    """Make the current stream wait on ``streams``.
+
+    While capturing, only streams that joined this capture are waited on: waiting on any other
+    one adds a dependency on uncaptured work (cudaErrorStreamCaptureIsolation).
+    """
+    cur = torch.cuda.current_stream()
+    capturing = torch.cuda.is_current_stream_capturing()
+    for s in streams:
+        if capturing:
+            with torch.cuda.stream(s):
+                if not torch.cuda.is_current_stream_capturing():
+                    continue
+        cur.wait_stream(s)
+
+
 def wait_for_gtp_all_gather_on_current_stream() -> None:
     """Join the GTP all-gather side streams into the current stream after a forward-only step.
 
@@ -618,16 +634,7 @@ def wait_for_gtp_all_gather_on_current_stream() -> None:
     capture then fails with "capturing stream has unjoined work". The reduce-scatter streams are
     deliberately left alone: they carry no forward work. No-op when GTP is inactive.
     """
-    cur = torch.cuda.current_stream()
-    capturing = torch.cuda.is_current_stream_capturing()
-    for s in _AG_STREAMS.values():
-        if capturing:
-            # Only streams that joined this capture: waiting on any other one would add a
-            # dependency on uncaptured work.
-            with torch.cuda.stream(s):
-                if not torch.cuda.is_current_stream_capturing():
-                    continue
-        cur.wait_stream(s)
+    _join_streams_into_current(_AG_STREAMS.values())
 
 
 def wait_for_gtp_grad_reduction_on_current_stream() -> None:
@@ -651,10 +658,7 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     wait_async_comms()
     cur = torch.cuda.current_stream()
     # Join the async AG/RS side streams for both the eager and CUDA-graph capture paths.
-    for s in _AG_STREAMS.values():
-        cur.wait_stream(s)
-    for s in _RS_STREAMS.values():
-        cur.wait_stream(s)
+    _join_streams_into_current([*_AG_STREAMS.values(), *_RS_STREAMS.values()])
     # The optimizer changes the shards next: no gather buffer holds a current weight after this.
     _end_gather_iteration()
     # AFTER the joins: this fires grad-ready, which can dispatch a DP collective that would
