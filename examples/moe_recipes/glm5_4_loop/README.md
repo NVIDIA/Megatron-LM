@@ -194,6 +194,18 @@ DDP with that same 50-block replay policy
 exhausted memory during the first forward on physical block 29. A CP32/DP8 comparison
 against the 640.21 DDP row is pending. [DDP 50-block capacity run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/z3mok-128k-ddp-fix-sel-edge-498052)
 
+## Validation
+
+On the combined implementation, a GB300 job passed 87 tests for replay selection,
+shared-KV gradients, PP7 layer placement and head transport, MoK/FSDP configuration
+and packed document alignment (job 538575). It skipped one CPU/Gloo-only case.
+A separate GB300 job passed all three native DSA forward/backward comparisons,
+covering baseline, sparse-KV/top-k reuse, and reuse with per-visit checkpoint
+grouping (538567). The original shifted layout also passed a seven-rank loss/gradient
+check (479850). The original ZeRO-3 parity run compared 191 parameters per rank
+against DDP over two optimizer updates on eight ranks (497960).
+[Gradient validation](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm-selector-storage-20261201)
+
 ## Integration stack and measured revisions
 
 The stack extends the GLM-5.2 implementation and GB300 recipes from
