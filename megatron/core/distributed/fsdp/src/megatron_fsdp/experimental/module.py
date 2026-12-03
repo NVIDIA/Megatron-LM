@@ -379,14 +379,18 @@ class FsdpModule:
                 group.unshard_parameters(phase)
 
     def _preallocate_partial_gradients(self) -> None:
-        """Prepare fused reduce-scatter inputs before backward writes into them."""
+        """Prepare the destination for fused weight gradients before backward."""
         inner_reduction_stream = self.context.inner_reduction_stream
         for group in self._parameter_groups:
             if not group.requires_grad:
                 continue
             if not group.fuse_wgrad_accumulation:
                 continue
+            # The previous module may have already prepared this buffer during backward prefetch.
             if group.partial_grad is not None:
+                continue
+            if not group.requires_inner_reduction:
+                group.partial_grad = group.main_grad
                 continue
             with torch.cuda.stream(inner_reduction_stream):
                 group.allocate_partial_gradients()

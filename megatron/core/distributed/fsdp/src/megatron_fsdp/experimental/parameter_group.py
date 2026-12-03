@@ -108,7 +108,7 @@ class FsdpParameterGroup:
     # view; the remaining model_weight slices must be all-gathered before compute.
     _model_weight_is_stale: bool
     main_grad: DBuffer | None
-    # Aliases main_grad for local accumulation. Inner reduction uses a temporary buffer.
+    # Aliases main_grad for fused local accumulation. Inner reduction uses a temporary buffer.
     partial_grad: DBuffer | None
     # Optimizer-layout view into main_grad storage, avoiding a second allocation.
     # This is None exactly when main_grad is None.
@@ -397,8 +397,6 @@ class FsdpParameterGroup:
             dtype=grad_dtype,
             device=self.main_weight.device,
         )
-        if not self.requires_inner_reduction:
-            self.partial_grad = self.main_grad
         self.pre_optimizer_main_grad = self.main_grad.view(main_weight_placements)
 
     def _build_fsdp_parameters(
