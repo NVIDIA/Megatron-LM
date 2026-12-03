@@ -413,6 +413,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             master_param = v.get("master_param")
             if master_param is not None and master_param is not inner_param:
                 inner_param.data.copy_(master_param)
+                # Checkpoints and model-only reloads must refer to the live optimizer copy.
+                v["master_param"] = inner_param
 
     @torch.no_grad()
     def update_fp32_param_by_new_param(self):

@@ -319,6 +319,34 @@ def setup_seed(seed):
     torch.backends.cudnn.benchmark = False  # Disable auto-tuner for reproducibility
 
 
+@pytest.mark.parametrize("offload_fraction", [0.0, 1.0])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_hybrid_state_dict_tracks_refreshed_master(
+    offload_fraction: float, dtype: torch.dtype
+) -> None:
+    param = nn.Parameter(torch.tensor([1.0, 2.0], device="cuda", dtype=dtype))
+    optimizer = HybridDeviceOptimizer(
+        [param],
+        offload_fraction=offload_fraction,
+        cpu_optimizer_cls=AdamW,
+        gpu_optimizer_cls=AdamW,
+        param_update_in_fp32=True,
+        overlap_cpu_optimizer_d2h_h2d=False,
+        lr=0.01,
+    )
+    param.grad = torch.ones_like(param)
+    optimizer.step()
+    optimizer.load_state_dict(deepcopy(optimizer.state_dict()))
+
+    # A model-only reload can refresh the master's value before the next optimizer step.
+    with torch.no_grad():
+        param.fill_(3.0)
+    optimizer.update_fp32_param_by_new_param()
+    saved = optimizer.state_dict()["state"][0]["master_param"]
+    assert torch.equal(saved, torch.full_like(saved, 3.0))
+    assert saved is optimizer.param_to_inner_param[param]
+
+
 def test_load_state_dict_with_native_fp32_param():
     """Round-trip state for a BF16 toy net with a parameter marked to stay in FP32."""
     model = Fp32MarkedToyNet().cuda()
