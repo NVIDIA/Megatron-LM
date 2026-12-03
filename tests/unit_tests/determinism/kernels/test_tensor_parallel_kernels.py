@@ -266,7 +266,7 @@ class TestTensorParallelLayers:
         weight.overwrite_main_grad = True
 
         class ReusedLinear(torch.nn.Module):
-            def __init__(self):
+            def __init__(self) -> None:
                 super().__init__()
                 self.linear = linear
 

@@ -1736,7 +1736,7 @@ class TestMegatronFsdpGradAccumFusionReusedWeight:
         hidden, out = self.HIDDEN, self.OUT
 
         class ReusedHead(torch.nn.Module):
-            def __init__(self, config):
+            def __init__(self, config) -> None:
                 super().__init__()
                 self.pre = torch.nn.Linear(hidden, hidden, bias=False)
                 self.head = ColumnParallelLinear(
@@ -1764,6 +1764,7 @@ class TestMegatronFsdpGradAccumFusionReusedWeight:
             params_dtype=torch.bfloat16,
             gradient_accumulation_fusion=gaf,
         )
+        module = ReusedHead(config).cuda().to(torch.bfloat16)
         fsdp_model = FullyShardedDataParallel(
             config=config,
             ddp_config=DistributedDataParallelConfig(
@@ -1772,8 +1773,13 @@ class TestMegatronFsdpGradAccumFusionReusedWeight:
                 overlap_param_gather=True,
                 use_megatron_fsdp=True,
             ),
-            module=ReusedHead(config).cuda().to(torch.bfloat16),
+            module=module,
             fsdp_unit_modules=[ColumnParallelLinear, torch.nn.Linear],
+        )
+        # Megatron-FSDP sets the flag on the unsharded weight, so read it inside the forward.
+        overwrite_flags = []
+        module.head.register_forward_hook(
+            lambda head, args, out: overwrite_flags.append(head.weight.overwrite_main_grad)
         )
         fsdp_model.zero_grad_buffer()
         gen = torch.Generator(device="cuda").manual_seed(1 + torch.distributed.get_rank())
@@ -1789,22 +1795,35 @@ class TestMegatronFsdpGradAccumFusionReusedWeight:
             for name, _ in pgb.optimizer_named_parameters
         }
         fsdp_model.stop_communication()
-        return grads
+        assert len(set(overwrite_flags)) == 1, overwrite_flags
+        return grads, overwrite_flags[0]
 
     @pytest.mark.skipif(
         not is_torch_min_version("2.4.0"), reason="Megatron-FSDP requires torch >= 2.4.0"
     )
     @pytest.mark.skipif(not HAVE_TE, reason="FSDP gradient-accumulation fusion uses TE's GEMM")
-    @pytest.mark.parametrize("sharding_strategy", ["optim_grads_params", "optim_grads"])
+    @pytest.mark.parametrize("sharding_strategy", ["optim_grads_params", "optim_grads", "optim"])
     @pytest.mark.parametrize("microbatches", [1, 2])
     def test_reused_weight_wgrads_accumulate(self, sharding_strategy, microbatches):
         Utils.initialize_model_parallel()
         try:
-            ref = self._sharded_grads(False, sharding_strategy, microbatches)
-            got = self._sharded_grads(True, sharding_strategy, microbatches)
+            ref, _ = self._sharded_grads(False, sharding_strategy, microbatches)
+            got, overwrite_main_grad = self._sharded_grads(True, sharding_strategy, microbatches)
+            # "optim" keeps gradients replicated, so the fused wgrad accumulates across
+            # microbatches instead of overwriting.
+            assert overwrite_main_grad == (sharding_strategy != "optim")
             assert ref.keys() == got.keys()
             for name in ref:
-                assert_close(got[name], ref[name], rtol=0, atol=0, msg=f"wgrad mismatch: {name}")
+                # Accumulating each wgrad into the bf16 buffer rounds in a different order
+                # than summing per microbatch first, so allow a few bf16 ulps at grad scale.
+                atol = 2**-5 * ref[name].abs().max().item() if not overwrite_main_grad else 0
+                assert_close(
+                    got[name],
+                    ref[name],
+                    rtol=0,
+                    atol=atol,
+                    msg=lambda msg: f"wgrad mismatch: {name}: {msg}",
+                )
         finally:
             Utils.destroy_model_parallel()
             gc.collect()
