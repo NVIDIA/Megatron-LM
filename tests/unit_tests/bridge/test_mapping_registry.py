@@ -547,3 +547,64 @@ class TestMegatronMappingRegistryEdgeCases:
         # Bridge should remain unchanged
         assert len(bridge) == original_len
         assert len(bridge.get_all_mappings()) == original_len
+
+
+class TestExportIfMissingFromSource:
+    """A mapping can save its HF weight although the source checkpoint lacks the key."""
+
+    @staticmethod
+    def _registry():
+        return MegatronMappingRegistry(
+            AutoMapping(
+                megatron_param="decoder.layers.*.mlp.router.expert_bias",
+                hf_param="model.layers.*.mlp.gate.bias",
+                export_if_missing_from_source=True,
+            ),
+            AutoMapping(
+                megatron_param="decoder.layers.*.mlp.router.weight",
+                hf_param="model.layers.*.mlp.gate.weight",
+            ),
+        )
+
+    def test_default_is_off(self):
+        assert not AutoMapping("a.weight", "b.weight").export_if_missing_from_source
+        assert not DirectMapping("a.weight", "b.weight").export_if_missing_from_source
+
+    def test_wildcard_resolution_keeps_the_setting(self):
+        registry = self._registry()
+
+        to_hf = registry.megatron_to_hf_lookup("decoder.layers.3.mlp.router.expert_bias")
+        to_megatron = registry.hf_to_megatron_lookup("model.layers.3.mlp.gate.bias")
+
+        assert to_hf.hf_param == "model.layers.3.mlp.gate.bias"
+        assert to_hf.export_if_missing_from_source
+        assert to_megatron.megatron_param == "decoder.layers.3.mlp.router.expert_bias"
+        assert to_megatron.export_if_missing_from_source
+        assert not registry.megatron_to_hf_lookup(
+            "decoder.layers.3.mlp.router.weight"
+        ).export_if_missing_from_source
+
+    def test_exports_if_missing_from_source_names_only_flagged_weights(self):
+        registry = self._registry()
+
+        assert registry.exports_if_missing_from_source("model.layers.3.mlp.gate.bias")
+        assert not registry.exports_if_missing_from_source("model.layers.3.mlp.gate.weight")
+        assert not registry.exports_if_missing_from_source("model.layers.3.mlp.gate.unknown")
+
+    def test_mappings_with_their_own_resolve_keep_the_setting(self):
+        # QKVMapping.resolve() rebuilds the mapping from its names alone.
+        mapping = QKVMapping(
+            megatron_param="decoder.layers.*.self_attention.linear_qkv.weight",
+            q="model.layers.*.self_attn.q_proj.weight",
+            k="model.layers.*.self_attn.k_proj.weight",
+            v="model.layers.*.self_attn.v_proj.weight",
+        )
+        mapping.export_if_missing_from_source = True
+        registry = MegatronMappingRegistry(mapping)
+
+        resolved = registry.megatron_to_hf_lookup(
+            "decoder.layers.2.self_attention.linear_qkv.weight"
+        )
+
+        assert resolved.export_if_missing_from_source
+        assert registry.exports_if_missing_from_source("model.layers.2.self_attn.k_proj.weight")

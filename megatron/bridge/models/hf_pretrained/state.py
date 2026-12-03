@@ -26,14 +26,27 @@ from collections import defaultdict
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
-from typing import Any, Dict, Iterable, List, Optional, Pattern, Set, Tuple, Union, overload
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Pattern,
+    Set,
+    Tuple,
+    Union,
+    overload,
+)
 
 import torch
 
 logger = logging.getLogger(__name__)
 
-# Output shard for tensors that ``save_generator`` accepts through ``extra_key_suffixes``: the source
-# checkpoint has no shard for them.
+# Output shard for tensors that ``save_generator`` writes although the source checkpoint has no such
+# key (``export_if_missing_from_source``). A source checkpoint saved this way already has a shard with
+# this name, so the next save numbers its own extra shard instead.
 EXTRA_KEYS_SHARD_FILENAME = "model-extra-keys.safetensors"
 # Transformers loads ``model.safetensors`` whenever it exists and then ignores the index, so when extra
 # tensors join a single-file checkpoint, both output shards get standard sharded names instead.
@@ -43,8 +56,21 @@ _SINGLE_FILE_WITH_EXTRA_KEYS = (
 )
 
 
+def _unused_shard_name(preferred: str, taken: set[str]) -> str:
+    """Return ``preferred``, or the first ``<stem>-<n>.safetensors`` that ``taken`` does not hold."""
+    if preferred not in taken:
+        return preferred
+    stem = preferred.removesuffix(".safetensors")
+    number = 1
+    while f"{stem}-{number}.safetensors" in taken:
+        number += 1
+    return f"{stem}-{number}.safetensors"
+
+
 def _extra_keys_shards(source_filenames: Iterable[str]) -> tuple[str, dict[str, str]]:
     """Name the shard for extra tensors and the output shards that must be renamed beside it.
+
+    None of the names is a source shard's, so the output of a save can be the source of the next one.
 
     Args:
         source_filenames: The source checkpoint's shard names.
@@ -52,20 +78,14 @@ def _extra_keys_shards(source_filenames: Iterable[str]) -> tuple[str, dict[str, 
     Returns:
         The extra tensors' shard name, and a map from source shard names to the names their output
         shards take when extra tensors are saved.
-
-    Raises:
-        ValueError: If one of those names is already a source shard.
     """
     names = set(source_filenames)
+    renames: dict[str, str] = {}
+    extra = EXTRA_KEYS_SHARD_FILENAME
     if "model.safetensors" in names:
         main, extra = _SINGLE_FILE_WITH_EXTRA_KEYS
-        renames = {"model.safetensors": main}
-    else:
-        extra, renames = EXTRA_KEYS_SHARD_FILENAME, {}
-    taken = names & {extra, *renames.values()}
-    if taken:
-        raise ValueError(f"The source checkpoint already has a shard named {min(taken)!r}.")
-    return extra, renames
+        renames["model.safetensors"] = _unused_shard_name(main, names)
+    return _unused_shard_name(extra, names | set(renames.values())), renames
 
 
 def _validate_safetensors_shard_filename(
@@ -925,7 +945,7 @@ class SafeTensorsStateSource(StateSource):
         save_every_n_ranks: int = 1,
         ignored_source_key_prefixes: Iterable[str] | None = None,
         ignored_source_key_suffixes: Iterable[str] | None = None,
-        extra_key_suffixes: Iterable[str] | None = None,
+        export_if_missing_from_source: Callable[[str], bool] | None = None,
     ) -> Set[str]:
         """
         Saves tensors from a generator to `.safetensors` files, preserving the
@@ -956,14 +976,17 @@ class SafeTensorsStateSource(StateSource):
                 source sharding map when saving.
             ignored_source_key_suffixes: Source tensor key suffixes to omit from the expected
                 source sharding map when saving.
-            extra_key_suffixes: Suffixes of tensor names the generator may yield although the
-                source checkpoint has no such key, such as a buffer that import synthesizes and
-                training updates. Those tensors are written to ``EXTRA_KEYS_SHARD_FILENAME``,
-                which the new index lists. Transformers loads ``model.safetensors`` whenever it
-                exists and then ignores the index, so when the source is that single file, the
-                output shards are named ``model-00001-of-00002.safetensors`` and
-                ``model-00002-of-00002.safetensors`` (the extra tensors) instead. Other names
-                missing from the source are still rejected (strict) or skipped.
+            export_if_missing_from_source: Returns True for a tensor name the generator may
+                yield although the source checkpoint has no such key, such as a buffer that
+                import synthesizes and training updates (see
+                ``MegatronMappingRegistry.exports_if_missing_from_source``). Those tensors are
+                written to ``EXTRA_KEYS_SHARD_FILENAME``, or to a numbered name when a source
+                shard already has that one, and the new index lists them. Transformers loads
+                ``model.safetensors`` whenever it exists and then ignores the index, so when the
+                source is that single file, the output shards are named
+                ``model-00001-of-00002.safetensors`` and ``model-00002-of-00002.safetensors``
+                (the extra tensors) instead. Other names missing from the source are still
+                rejected (strict) or skipped.
 
         Returns:
             Relative paths of safetensors artifacts written by this call.
@@ -977,7 +1000,7 @@ class SafeTensorsStateSource(StateSource):
                 save_every_n_ranks=save_every_n_ranks,
                 ignored_source_key_prefixes=ignored_source_key_prefixes,
                 ignored_source_key_suffixes=ignored_source_key_suffixes,
-                extra_key_suffixes=extra_key_suffixes,
+                export_if_missing_from_source=export_if_missing_from_source,
             )
 
         # In a distributed environment, only rank 0 should write to disk.
@@ -1014,9 +1037,10 @@ class SafeTensorsStateSource(StateSource):
         filename_to_keys_map = defaultdict(set)
         for key, filename in key_to_filename_map.items():
             filename_to_keys_map[filename].add(key)
-        extra_suffixes = tuple(extra_key_suffixes or ())
         extra_shard, extra_renames = (
-            _extra_keys_shards(filename_to_keys_map) if extra_suffixes else (None, {})
+            _extra_keys_shards(filename_to_keys_map)
+            if export_if_missing_from_source is not None
+            else (None, {})
         )
 
         files_to_save = dict(filename_to_keys_map)
@@ -1031,7 +1055,9 @@ class SafeTensorsStateSource(StateSource):
         for name, tensor in generator:
             all_yielded_keys.add(name)
             if name not in all_expected_keys:
-                if extra_suffixes and name.endswith(extra_suffixes):
+                if export_if_missing_from_source is not None and export_if_missing_from_source(
+                    name
+                ):
                     extra_tensors[name] = tensor
                     continue
                 if strict:
@@ -1240,7 +1266,7 @@ class SafeTensorsStateSource(StateSource):
         save_every_n_ranks: int = 1,
         ignored_source_key_prefixes: Iterable[str] | None = None,
         ignored_source_key_suffixes: Iterable[str] | None = None,
-        extra_key_suffixes: Iterable[str] | None = None,
+        export_if_missing_from_source: Callable[[str], bool] | None = None,
     ) -> Set[str]:
         is_distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
         if is_distributed:
@@ -1290,9 +1316,10 @@ class SafeTensorsStateSource(StateSource):
                 torch.distributed.barrier()
             return saved_filenames
 
-        extra_suffixes = tuple(extra_key_suffixes or ())
         extra_shard, extra_renames = (
-            _extra_keys_shards(key_to_filename_map.values()) if extra_suffixes else (None, {})
+            _extra_keys_shards(key_to_filename_map.values())
+            if export_if_missing_from_source is not None
+            else (None, {})
         )
         # The first saver (rank 0, which also writes the index) writes the extra-key shard. Every rank
         # sees the extra keys in the stream, so each saver renames its own shards when they appear.
@@ -1359,7 +1386,9 @@ class SafeTensorsStateSource(StateSource):
 
         for name, tensor in generator:
             if name not in key_to_filename_map:
-                if extra_suffixes and name.endswith(extra_suffixes):
+                if export_if_missing_from_source is not None and export_if_missing_from_source(
+                    name
+                ):
                     saw_extra_keys = True
                     if writes_extra_keys:
                         extra_tensors[name] = tensor

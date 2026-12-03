@@ -450,9 +450,6 @@ class DeepSeekV4Bridge(MegatronModelBridge):
     """
 
     MODEL_CONFIG_CLASS = DeepSeekV4ModelConfig
-    # Import gives a learned router whose source checkpoint has no bias a zero one. Once training
-    # moves it, export keeps it, and saving writes it to an extra shard.
-    HF_EXPORT_EXTRA_KEY_SUFFIXES = (".ffn.gate.bias",)
 
     # ------------------------------------------------------------------
     # Model configuration
@@ -872,7 +869,13 @@ class DeepSeekV4Bridge(MegatronModelBridge):
                 AutoMapping(f"{inner}.pre_mlp_layernorm.weight", f"{ck}.ffn_norm.weight"),
                 # MoE router weight, expert bias, and hash-routing lookup table (buffer).
                 AutoMapping(f"{inner}.mlp.router.weight", f"{ck}.ffn.gate.weight"),
-                _AutoOptional(f"{inner}.mlp.router.expert_bias", f"{ck}.ffn.gate.bias"),
+                # Import gives a learned router whose source checkpoint has no bias a zero one.
+                # Once training moves it, saving writes it although the source lacks the key.
+                _AutoOptional(
+                    f"{inner}.mlp.router.expert_bias",
+                    f"{ck}.ffn.gate.bias",
+                    export_if_missing_from_source=True,
+                ),
                 AutoMapping(f"{inner}.mlp.router.tid2eid", f"{ck}.ffn.gate.tid2eid"),
                 # Routed expert MLP (w1=gate, w3=up, w2=down in V4 naming).
                 GatedMLPMapping(
@@ -974,10 +977,10 @@ class DeepSeekV4Bridge(MegatronModelBridge):
 
         Import synthesizes a zero expert bias for a learned router whose source checkpoint
         has none, and export omits that bias again while it is still zero. A bias that
-        training changed decides expert selection, so it is kept, and saving writes it to an
-        extra shard (``HF_EXPORT_EXTRA_KEY_SUFFIXES``). When ``task.weight_dtype`` is set,
-        skip requantization and return the weights unchanged — the generic export path
-        casts the dtype.
+        training changed decides expert selection, so it is kept; its mapping sets
+        ``export_if_missing_from_source``, so saving writes it to an extra shard. When
+        ``task.weight_dtype`` is set, skip requantization and return the weights unchanged —
+        the generic export path casts the dtype.
         """
         omitted_expert_biases = {
             key

@@ -250,11 +250,18 @@ def _quantize(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return quantized
 
 
-def _toy_checkpoint(directory, *, quantized: bool, drop_suffixes: tuple[str, ...] = ()):
+def _toy_checkpoint(
+    directory,
+    *,
+    quantized: bool,
+    drop_suffixes: tuple[str, ...] = (),
+    second_shard: str | None = None,
+):
     """Save a released-format toy checkpoint and return the path.
 
     Saving needs no Transformers model, so every rank could write it; tests still let rank 0 write
-    one shared copy. ``drop_suffixes`` leaves out the tensors whose names end with them.
+    one shared copy. ``drop_suffixes`` leaves out the tensors whose names end with them. With
+    ``second_shard``, the output head goes to a shard of that name and an index lists both shards.
     """
     config = _toy_hf_config()
     state = _released_state(config)
@@ -264,7 +271,19 @@ def _toy_checkpoint(directory, *, quantized: bool, drop_suffixes: tuple[str, ...
     state = {name: tensor for name, tensor in state.items() if not name.endswith(drop_suffixes)}
     checkpoint = directory / "checkpoint"
     config.save_pretrained(checkpoint)
-    save_file(state, checkpoint / "model.safetensors")
+    if second_shard is None:
+        save_file(state, checkpoint / "model.safetensors")
+        return checkpoint
+    first_shard = "model-00001-of-00002.safetensors"
+    shards = {first_shard: {}, second_shard: {}}
+    for name, tensor in state.items():
+        shards[second_shard if name == "head.weight" else first_shard][name] = tensor
+    weight_map = {}
+    for filename, tensors in shards.items():
+        save_file(tensors, checkpoint / filename)
+        weight_map.update(dict.fromkeys(tensors, filename))
+    index = {"metadata": {}, "weight_map": weight_map}
+    (checkpoint / "model.safetensors.index.json").write_text(json.dumps(index))
     return checkpoint
 
 
@@ -301,18 +320,23 @@ def _dequantized(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     }
 
 
+def _mapping_registry(config: DeepseekV4Config, source_keys: list[str]):
+    """The bridge's mapping registry for a source checkpoint with these keys."""
+    bridge = DeepSeekV4Bridge()
+    bridge.hf_config = config
+    # The registry names the indexer score projection the way the source checkpoint does.
+    source = SimpleNamespace(get_all_keys=lambda: source_keys)
+    bridge.hf_pretrained = SimpleNamespace(state=SimpleNamespace(source=source))
+    return bridge.mapping_registry()
+
+
 class TestDeepSeekV4CheckpointCoverage:
     """Every tensor of a released-format checkpoint maps to a Megatron parameter."""
 
     def test_every_source_tensor_has_a_mapping(self):
         config = _toy_hf_config()
         source_keys = list(_quantize(_released_state(config)))
-        bridge = DeepSeekV4Bridge()
-        bridge.hf_config = config
-        # The registry names the indexer score projection the way the source checkpoint does.
-        source = SimpleNamespace(get_all_keys=lambda: source_keys)
-        bridge.hf_pretrained = SimpleNamespace(state=SimpleNamespace(source=source))
-        registry = bridge.mapping_registry()
+        registry = _mapping_registry(config, source_keys)
 
         # Import consumes the scales while it dequantizes their weights.
         unmapped = [
@@ -370,11 +394,12 @@ def test_trained_router_bias_loads_in_transformers_from_a_single_file_export(
     }
     export = tmp_path / "export"
 
+    registry = _mapping_registry(config, list(source_state))
     SafeTensorsStateSource(source).save_generator(
         iter({**source_state, **trained}.items()),
         export,
         distributed_save=distributed_save,
-        extra_key_suffixes=DeepSeekV4Bridge.HF_EXPORT_EXTRA_KEY_SUFFIXES,
+        export_if_missing_from_source=registry.exports_if_missing_from_source,
     )
     config.save_pretrained(export)
     model, info = DeepseekV4ForCausalLM.from_pretrained(export, output_loading_info=True)
@@ -448,23 +473,36 @@ class TestDeepSeekV4WeightRoundTrip:
         self._assert_same(exported, source)
 
     @pytest.mark.parametrize(
-        ("quantized", "weight_dtype", "strict", "distributed_save"),
+        ("quantized", "weight_dtype", "strict", "distributed_save", "second_shard"),
         [
-            (False, None, True, False),
-            (True, torch.bfloat16, False, False),
-            (False, None, True, True),
+            (False, None, True, False, None),
+            (True, torch.bfloat16, False, False, None),
+            (False, None, True, True, None),
+            # A checkpoint saved with an extra shard already has one with that name.
+            (False, None, True, True, "model-extra-keys.safetensors"),
         ],
-        ids=["default-strict", "bf16-not-strict", "default-strict-distributed-save"],
+        ids=[
+            "default-strict",
+            "bf16-not-strict",
+            "default-strict-distributed-save",
+            "source-shard-named-like-the-extra-shard",
+        ],
     )
     def test_trained_router_bias_absent_from_source_is_saved(
-        self, tmp_path_dist_ckpt, quantized, weight_dtype, strict, distributed_save
+        self, tmp_path_dist_ckpt, quantized, weight_dtype, strict, distributed_save, second_shard
     ):
         """Import gives routers a zero bias when the source has none; saving keeps trained ones."""
         name = "deepseek_v4_trained_router_bias_" + ("quantized" if quantized else "bf16")
         name += "_distributed_save" if distributed_save else ""
+        name += "_sharded" if second_shard else ""
         with TempNamedDir(tmp_path_dist_ckpt / name) as directory:
             if torch.distributed.get_rank() == 0:
-                _toy_checkpoint(directory, quantized=quantized, drop_suffixes=(".ffn.gate.bias",))
+                _toy_checkpoint(
+                    directory,
+                    quantized=quantized,
+                    drop_suffixes=(".ffn.gate.bias",),
+                    second_shard=second_shard,
+                )
             torch.distributed.barrier()
             bridge, models = self._import(directory)
             trained = _train_router_biases(models)
@@ -501,6 +539,10 @@ class TestDeepSeekV4WeightRoundTrip:
         for key, bias in loaded.items():
             assert torch.equal(bias, trained[key]), key
         assert "model.safetensors" not in exported_files
+        if second_shard is not None:
+            # The source's shard keeps its name and tensor; the biases go to a numbered shard.
+            assert weight_map["head.weight"] == second_shard
+            assert {weight_map[key] for key in trained} == {"model-extra-keys-1.safetensors"}
         # Layers 2 and 3 and the MTP layer route by learned scores; the hash layers have no bias.
         assert set(trained) == {
             "layers.2.ffn.gate.bias",

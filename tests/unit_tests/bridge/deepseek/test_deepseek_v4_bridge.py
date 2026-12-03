@@ -201,6 +201,17 @@ class TestDeepSeekV4RouterExpertBias:
         assert isinstance(mapping, AutoMapping)
         assert mapping.allow_hf_name_mismatch
 
+    def test_only_router_biases_are_saved_when_missing_from_source(self, bridge_with_mtp):
+        registry = bridge_with_mtp.mapping_registry()
+
+        flagged = {m.megatron_param for m in registry.mappings if m.export_if_missing_from_source}
+
+        assert flagged and all(name.endswith(".mlp.router.expert_bias") for name in flagged)
+        assert registry.exports_if_missing_from_source("layers.3.ffn.gate.bias")
+        assert registry.exports_if_missing_from_source("mtp.0.ffn.gate.bias")
+        assert not registry.exports_if_missing_from_source("layers.3.ffn.gate.weight")
+        assert not registry.exports_if_missing_from_source("layers.0.ffn.gate.tid2eid")
+
     def test_import_synthesizes_zero_bias_when_hf_checkpoint_omits_it(self):
         bridge = DeepSeekV4Bridge()
         bridge.hf_config = SimpleNamespace(n_routed_experts=8)
@@ -280,7 +291,9 @@ class TestDeepSeekV4RouterExpertBias:
         reference = SafeTensorsStateSource(tmp_path / "source")
         hf_state = reference.load_tensors(reference.get_all_keys())
         bridge = DeepSeekV4Bridge()
-        bridge.hf_config = SimpleNamespace(n_routed_experts=8)
+        bridge.hf_config = SimpleNamespace(
+            n_routed_experts=8, num_hidden_layers=6, num_nextn_predict_layers=0
+        )
         # BF16 stores these values exactly, so both export dtypes keep the trained bias.
         trained = (torch.arange(8, dtype=torch.float32) - 4) / 8
         exported = {}
@@ -299,7 +312,7 @@ class TestDeepSeekV4RouterExpertBias:
             iter(exported.items()),
             tmp_path / "export",
             strict=strict,
-            extra_key_suffixes=DeepSeekV4Bridge.HF_EXPORT_EXTRA_KEY_SUFFIXES,
+            export_if_missing_from_source=bridge.mapping_registry().exports_if_missing_from_source,
         )
 
         saved_source = SafeTensorsStateSource(tmp_path / "export")

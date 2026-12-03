@@ -1,8 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Repeated reads must be independent without caching a whole first pass.
 
-Saving writes the keys a bridge declares as extra to their own shard, and still rejects other keys
-the source checkpoint lacks.
+Saving writes the tensors a mapping exports although the source checkpoint lacks them to their own
+shard, named apart from every source shard, and still rejects other keys the source lacks.
 """
 
 import json
@@ -14,9 +14,15 @@ from safetensors.torch import load_file, save_file
 from megatron.bridge.models.hf_pretrained.state import (
     EXTRA_KEYS_SHARD_FILENAME,
     SafeTensorsStateSource,
+    _extra_keys_shards,
 )
 
 _BIAS = "layers.3.ffn.gate.bias"
+
+
+def _is_router_bias(name):
+    """Stands in for MegatronMappingRegistry.exports_if_missing_from_source."""
+    return name.endswith(".ffn.gate.bias")
 
 
 @pytest.mark.parametrize("reuse_handles", ["0", "1"])
@@ -38,14 +44,14 @@ def test_cache_only_reused_weights_and_preserve_original_values(
     torch.testing.assert_close(source.load_tensors(["weight"])["weight"], expected)
 
 
-def _write_source(directory, *, sharded):
+def _write_source(directory, *, sharded, second_shard="model-00002-of-00002.safetensors"):
     """A two-tensor source checkpoint, as one file or as two shards with an index."""
     weights = {"a.weight": torch.arange(4.0), "b.weight": torch.arange(4.0) + 4}
     directory.mkdir()
     if sharded:
         weight_map = {}
-        for number, (key, value) in enumerate(weights.items(), start=1):
-            filename = f"model-{number:05d}-of-00002.safetensors"
+        filenames = ("model-00001-of-00002.safetensors", second_shard)
+        for filename, (key, value) in zip(filenames, weights.items()):
             save_file({key: value}, directory / filename)
             weight_map[key] = filename
         index = {"metadata": {"total_size": 32}, "weight_map": weight_map}
@@ -71,7 +77,7 @@ def single_process(monkeypatch):
 @pytest.mark.parametrize("distributed_save", [False, True], ids=["rank0-save", "distributed-save"])
 @pytest.mark.parametrize("strict", [True, False], ids=["strict", "not-strict"])
 @pytest.mark.parametrize("sharded", [True, False], ids=["sharded-source", "single-file-source"])
-def test_save_generator_writes_declared_extra_keys_to_their_own_shard(
+def test_save_generator_writes_keys_missing_from_source_to_their_own_shard(
     tmp_path, sharded, strict, distributed_save
 ):
     weights = _write_source(tmp_path / "source", sharded=sharded)
@@ -82,7 +88,7 @@ def test_save_generator_writes_declared_extra_keys_to_their_own_shard(
         tmp_path / "out",
         strict=strict,
         distributed_save=distributed_save,
-        extra_key_suffixes=(".ffn.gate.bias",),
+        export_if_missing_from_source=_is_router_bias,
     )
 
     weight_map, state = _read_output(tmp_path / "out")
@@ -106,6 +112,72 @@ def test_save_generator_writes_declared_extra_keys_to_their_own_shard(
 
 @pytest.mark.usefixtures("single_process")
 @pytest.mark.parametrize("distributed_save", [False, True], ids=["rank0-save", "distributed-save"])
+@pytest.mark.parametrize("missing_key", [False, True], ids=["no-missing-key", "missing-key"])
+def test_save_generator_names_the_extra_shard_apart_from_source_shards(
+    tmp_path, missing_key, distributed_save
+):
+    # A checkpoint saved with an extra shard already has one with that name: it can still be the
+    # source of the next save, which numbers its own extra shard.
+    weights = _write_source(
+        tmp_path / "source", sharded=True, second_shard=EXTRA_KEYS_SHARD_FILENAME
+    )
+    bias = torch.tensor([0.5, -0.25])
+    stream = [*weights.items(), (_BIAS, bias)] if missing_key else list(weights.items())
+
+    saved = SafeTensorsStateSource(tmp_path / "source").save_generator(
+        iter(stream),
+        tmp_path / "out",
+        distributed_save=distributed_save,
+        export_if_missing_from_source=_is_router_bias,
+    )
+
+    weight_map, state = _read_output(tmp_path / "out")
+    shards = {"model-00001-of-00002.safetensors", EXTRA_KEYS_SHARD_FILENAME}
+    if missing_key:
+        shards.add("model-extra-keys-1.safetensors")
+    assert saved == {*shards, "model.safetensors.index.json"}
+    assert {path.name for path in (tmp_path / "out").glob("*.safetensors")} == shards
+    assert weight_map["b.weight"] == EXTRA_KEYS_SHARD_FILENAME
+    expected = {**weights, _BIAS: bias} if missing_key else weights
+    if missing_key:
+        assert weight_map[_BIAS] == "model-extra-keys-1.safetensors"
+    assert set(state) == set(expected)
+    for key, value in expected.items():
+        torch.testing.assert_close(state[key], value, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("source_shards", "extra_shard", "renames"),
+    [
+        (
+            {"model.safetensors"},
+            "model-00002-of-00002.safetensors",
+            {"model.safetensors": "model-00001-of-00002.safetensors"},
+        ),
+        (
+            {"model-00001-of-00001.safetensors", "model-extra-keys.safetensors"},
+            "model-extra-keys-1.safetensors",
+            {},
+        ),
+        (
+            {"model-extra-keys.safetensors", "model-extra-keys-1.safetensors"},
+            "model-extra-keys-2.safetensors",
+            {},
+        ),
+        (
+            {"model.safetensors", "model-00002-of-00002.safetensors"},
+            "model-00002-of-00002-1.safetensors",
+            {"model.safetensors": "model-00001-of-00002.safetensors"},
+        ),
+    ],
+    ids=["single-file", "extra-shard-taken", "numbered-shard-taken", "mixed"],
+)
+def test_extra_shard_names_never_reuse_a_source_shard_name(source_shards, extra_shard, renames):
+    assert _extra_keys_shards(source_shards) == (extra_shard, renames)
+
+
+@pytest.mark.usefixtures("single_process")
+@pytest.mark.parametrize("distributed_save", [False, True], ids=["rank0-save", "distributed-save"])
 def test_save_generator_keeps_a_single_file_when_no_extra_key_arrives(tmp_path, distributed_save):
     weights = _write_source(tmp_path / "source", sharded=False)
 
@@ -113,7 +185,7 @@ def test_save_generator_keeps_a_single_file_when_no_extra_key_arrives(tmp_path, 
         iter(weights.items()),
         tmp_path / "out",
         distributed_save=distributed_save,
-        extra_key_suffixes=(".ffn.gate.bias",),
+        export_if_missing_from_source=_is_router_bias,
     )
 
     assert saved == {"model.safetensors"}
@@ -125,7 +197,7 @@ def test_save_generator_keeps_a_single_file_when_no_extra_key_arrives(tmp_path, 
 
 @pytest.mark.usefixtures("single_process")
 @pytest.mark.parametrize("distributed_save", [False, True], ids=["rank0-save", "distributed-save"])
-def test_save_generator_still_rejects_undeclared_keys(tmp_path, distributed_save):
+def test_save_generator_still_rejects_other_keys_missing_from_source(tmp_path, distributed_save):
     weights = _write_source(tmp_path / "source", sharded=True)
     source = SafeTensorsStateSource(tmp_path / "source")
     stream = [*weights.items(), (_BIAS, torch.ones(2)), ("layers.3.ffn.gate.other", torch.ones(2))]
@@ -135,18 +207,18 @@ def test_save_generator_still_rejects_undeclared_keys(tmp_path, distributed_save
             iter(stream),
             tmp_path / "strict",
             distributed_save=distributed_save,
-            extra_key_suffixes=(".ffn.gate.bias",),
+            export_if_missing_from_source=_is_router_bias,
         )
     with pytest.raises(KeyError, match=_BIAS):
         source.save_generator(
-            iter(stream), tmp_path / "undeclared", distributed_save=distributed_save
+            iter(stream), tmp_path / "not-exported", distributed_save=distributed_save
         )
     source.save_generator(
         iter(stream),
         tmp_path / "not-strict",
         strict=False,
         distributed_save=distributed_save,
-        extra_key_suffixes=(".ffn.gate.bias",),
+        export_if_missing_from_source=_is_router_bias,
     )
 
     weight_map, _ = _read_output(tmp_path / "not-strict")
