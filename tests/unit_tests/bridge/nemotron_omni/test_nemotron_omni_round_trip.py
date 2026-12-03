@@ -31,6 +31,7 @@ from megatron.bridge.models.nemotron_3 import super_vl_builder as super_vl_build
 from megatron.bridge.models.nemotron_3.modeling_super_vl import patchify_dynamic_images
 from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import NemotronOmniBridge
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.enums import AttnBackend
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
@@ -298,6 +299,8 @@ class TestNemotronOmniWeightRoundTrip:
             pipeline_parallel_size,
             expert_model_parallel_size=expert_parallel_size,
         )
+        # The Mamba mixers initialize their weights under Megatron's model-parallel RNG.
+        model_parallel_cuda_manual_seed(123)
         name = (
             f"nemotron_omni_round_trip_tp{tensor_parallel_size}"
             f"_pp{pipeline_parallel_size}_ep{expert_parallel_size}"
@@ -411,6 +414,8 @@ class TestNemotronOmniForwardMatchesTransformers:
             model_config.params_dtype = torch.float32
             model_config.bf16 = False
             model_config.autocast_dtype = torch.float32
+            # The bridge selects flash attention, which has no FP32 kernel.
+            model_config.attention_backend = AttnBackend.unfused
             models = bridge.get_model(
                 model_config, wrap_with_ddp=False, mixed_precision_wrapper=None
             )
