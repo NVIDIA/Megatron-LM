@@ -103,6 +103,9 @@ class TestMambaMixer:
         gate = mixer._use_batch_first_ssm
         # TF32 would make the two GEMM layouts differ by more than the layout change itself.
         monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+        # mamba_ssm accumulates the A_log, dt_bias and D gradients with atomics unless
+        # MAMBA_DETERMINISTIC is set, which would vary them between the two runs.
+        monkeypatch.setenv("MAMBA_DETERMINISTIC", "1")
 
         # Two SSM chunks and a batch that differs from both other dims, so a swapped
         # sequence/batch dim fails loudly.
