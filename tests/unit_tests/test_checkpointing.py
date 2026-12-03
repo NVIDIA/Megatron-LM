@@ -78,6 +78,57 @@ def test_model_only_checkpoint_does_not_trigger_gpt_hybrid_interop(ckpt_args):
     ) == (None, False)
 
 
+@pytest.mark.parametrize(
+    "pp,vpp,gtp,expected",
+    [(1, None, 4, True), (2, None, 4, False), (1, 2, 4, False), (1, None, None, False)],
+)
+def test_single_stage_gtp_checkpoint(pp, vpp, gtp, expected):
+    config = {
+        "transformer": {
+            "pipeline_model_parallel_size": pp,
+            "virtual_pipeline_model_parallel_size": vpp,
+            "gtp_weight_remat_size": gtp,
+        }
+    }
+    assert checkpointing._is_single_stage_gtp_checkpoint(config, None) is expected
+
+
+def test_legacy_gtp_adam_load_keys(monkeypatch):
+    stored = {}
+    request = {}
+    for layer in (0, 4, 8):
+        for slot in ("exp_avg", "exp_avg_sq", "param"):
+            prefix = f"optimizer.state.{slot}."
+            param = f"decoder.layers.{layer}.inner_layer.self_attention.in_proj.weight"
+            key = prefix + param
+            request[key] = checkpointing.dist_checkpointing.ShardedTensor.from_rank_offsets(
+                key, torch.zeros(2)
+            )
+            if layer in (0, 4):
+                stored[prefix + "module.module." + param] = None
+            if layer == 4:
+                stored[key] = None
+
+    metadata = mock.Mock(return_value=stored)
+    monkeypatch.setattr(checkpointing.dist_checkpointing, "load_tensors_metadata", metadata)
+    strategy = mock.sentinel.load_strategy
+    plain_key = "optimizer.state.exp_avg.decoder.layers.0.self_attention.linear_qkv.weight"
+    plain = checkpointing.dist_checkpointing.ShardedTensor.from_rank_offsets(
+        plain_key, torch.zeros(2)
+    )
+    assert (
+        checkpointing._remap_legacy_gtp_adam_keys({"plain": plain}, "checkpoint", strategy) is None
+    )
+    metadata.assert_not_called()
+    assert checkpointing._remap_legacy_gtp_adam_keys(request, "checkpoint", strategy) is stored
+    metadata.assert_called_once_with("checkpoint", strategy)
+    for key, shard in request.items():
+        expected = key
+        if ".layers.0." in key:
+            expected = key.replace(".decoder.", ".module.module.decoder.")
+        assert shard.key == expected
+
+
 @pytest.mark.parametrize("auto_detect", [False, True])
 def test_inference_shards_reject_legacy_checkpoint(create_ckpt_load_args, monkeypatch, auto_detect):
     from megatron.training import checkpointing

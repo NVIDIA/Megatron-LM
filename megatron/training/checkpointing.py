@@ -204,6 +204,45 @@ def _checkpoint_model_arg(model_config, arg_name):
     return transformer.get(arg_name, _MISSING_CONFIG_VALUE)
 
 
+def _is_single_stage_gtp_checkpoint(checkpoint_model, checkpoint_args):
+    """Old GTP debug names identify global layers only with a single source stage/chunk."""
+
+    def saved_arg(name, default):
+        value = _checkpoint_model_arg(checkpoint_model, name)
+        return getattr(checkpoint_args, name, default) if value is _MISSING_CONFIG_VALUE else value
+
+    return (
+        saved_arg("pipeline_model_parallel_size", None) == 1
+        and saved_arg("virtual_pipeline_model_parallel_size", None) in (None, 1)
+        and (saved_arg("gtp_weight_remat_size", 1) or 1) > 1
+    )
+
+
+def _remap_legacy_gtp_adam_keys(state_dict, checkpoint_name, load_strategy):
+    """Resolve explicitly numbered layers and return the metadata for the padding check."""
+    stored = None
+
+    def resolve(value):
+        nonlocal stored
+        if not isinstance(value, dist_checkpointing.ShardedTensor):
+            return value
+        match = re.fullmatch(
+            r"(optimizer\.state\.(?:exp_avg|exp_avg_sq|param)\.)"
+            r"(decoder\.layers\.\d+\.(?:\w+\.)*in_proj\.weight)",
+            value.key,
+        )
+        if match:
+            if stored is None:
+                stored = dist_checkpointing.load_tensors_metadata(checkpoint_name, load_strategy)
+            legacy_key = f"{match[1]}module.module.{match[2]}"
+            if value.key not in stored and legacy_key in stored:
+                return replace(value, key=legacy_key)
+        return value
+
+    dict_list_map_inplace(resolve, state_dict)
+    return stored
+
+
 # ``load_checkpoint(load_dir=_UNSET)``: the run's load directory. ``None`` clears it (the
 # pretrained-checkpoint fallback then applies), a string names another directory.
 _UNSET = object()
@@ -2171,6 +2210,7 @@ def _load_non_persistent_base_checkpoint(
     gtp_pad_for_alignment=None,
     layer_key_alias_models=None,
     *,
+    legacy_gtp_adam_keys=False,
     checkpoint: CheckpointConfig,
 ):
     """Load the base state_dict from a non-persistent distributed checkpoint.
@@ -2195,6 +2235,7 @@ def _load_non_persistent_base_checkpoint(
             checkpoint_group=checkpoint_group,
             gtp_pad_for_alignment=gtp_pad_for_alignment,
             layer_key_alias_models=layer_key_alias_models,
+            legacy_gtp_adam_keys=legacy_gtp_adam_keys,
             checkpoint=checkpoint,
         )
     elif checkpoint.non_persistent_ckpt_type == 'local':
@@ -2240,6 +2281,7 @@ def _load_global_dist_base_checkpoint(
     gtp_pad_for_alignment=None,
     layer_key_alias_models=None,
     *,
+    legacy_gtp_adam_keys=False,
     checkpoint: CheckpointConfig,
 ):
     """Load the base state_dict from the given directory containing the global distributed checkpoint.
@@ -2306,12 +2348,22 @@ def _load_global_dist_base_checkpoint(
             sharded_strategy=load_strategy,
         )
 
+    checkpoint_metadata = None
+    if legacy_gtp_adam_keys:
+        checkpoint_metadata = _remap_legacy_gtp_adam_keys(
+            sharded_state_dict, checkpoint_name, load_strategy
+        )
+
     # Computed fresh, not from GTP_CONFIG (only set when GTP is active): a non-GTP run may still
     # load a checkpoint saved with GTP padding and needs this to recognize it as padding.
     if gtp_pad_for_alignment is None:
         gtp_pad_for_alignment = _gtp_pad_for_alignment_from_args(args)
     grant_shape_mismatch_for_gtp_padding(
-        sharded_state_dict, checkpoint_name, gtp_pad_for_alignment, sharded_strategy=load_strategy
+        sharded_state_dict,
+        checkpoint_name,
+        gtp_pad_for_alignment,
+        sharded_strategy=load_strategy,
+        checkpoint_metadata=checkpoint_metadata,
     )
     state_dict = dist_checkpointing.load(
         sharded_state_dict,
@@ -2360,6 +2412,7 @@ def _load_base_checkpoint(
     use_megatron_fsdp=False,
     layer_key_alias_models=None,
     *,
+    legacy_gtp_adam_keys=False,
     checkpoint: Optional[CheckpointConfig] = None,
     finetune: Optional[bool] = None,
 ):
@@ -2407,6 +2460,7 @@ def _load_base_checkpoint(
                 checkpoint_group=checkpoint_group,
                 gtp_pad_for_alignment=gtp_pad_for_alignment,
                 layer_key_alias_models=layer_key_alias_models,
+                legacy_gtp_adam_keys=legacy_gtp_adam_keys,
                 checkpoint=checkpoint,
             )
         else:
@@ -2465,6 +2519,7 @@ def _load_base_checkpoint(
             checkpoint_group=checkpoint_group,
             gtp_pad_for_alignment=gtp_pad_for_alignment,
             layer_key_alias_models=layer_key_alias_models,
+            legacy_gtp_adam_keys=legacy_gtp_adam_keys,
             checkpoint=checkpoint,
         )
     elif ckpt_format == 'torch':
@@ -3345,6 +3400,14 @@ def load_checkpoint(
                 rerun_state=gen_sd_rerun_state,
                 ckpt_format=load_format,
             )
+
+        if (
+            ckpt_type == CheckpointType.GLOBAL
+            and gen_sd_optim is not None
+            and (sharded_sd_metadata or {}).get('distrib_optim_sharding_type') == 'fully_reshardable'
+            and _is_single_stage_gtp_checkpoint(checkpoint_model, ckpt_args)
+        ):
+            load_kwargs['legacy_gtp_adam_keys'] = True
 
         if gpt_compat_layer_maps is not None:
             from megatron.core.dist_checkpointing.gpt_checkpoint_interop import (

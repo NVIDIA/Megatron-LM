@@ -1200,7 +1200,12 @@ def resolve_gtp_pad_for_alignment(*, fp4=False, fp8_recipe=None, fp8=False):
 
 
 def grant_shape_mismatch_for_gtp_padding(
-    sharded_state_dict, checkpoint_dir, pad_for_alignment, sharded_strategy=None
+    sharded_state_dict,
+    checkpoint_dir,
+    pad_for_alignment,
+    sharded_strategy=None,
+    *,
+    checkpoint_metadata=None,
 ):
     """Decide, per tensor, whether a checkpoint-vs-expected shape mismatch is GTP padding.
 
@@ -1220,7 +1225,8 @@ def grant_shape_mismatch_for_gtp_padding(
     that global is only set when GTP is active in *this* process.
 
     ``sharded_strategy`` reads the checkpoint metadata; pass the strategy of the load that follows
-    so that both share its metadata cache. Defaults to the default load strategy.
+    so that both share its metadata cache. Pass an existing ``checkpoint_metadata`` mapping
+    to avoid reading and constructing the same metadata twice.
     """
     from megatron.core.dist_checkpointing.dict_utils import nested_values
 
@@ -1228,16 +1234,17 @@ def grant_shape_mismatch_for_gtp_padding(
     if not sharded_tensors:
         return
 
-    try:
-        from megatron.core.dist_checkpointing.serialization import load_tensors_metadata
+    if checkpoint_metadata is None:
+        try:
+            from megatron.core.dist_checkpointing.serialization import load_tensors_metadata
 
-        checkpoint_metadata = load_tensors_metadata(str(checkpoint_dir), sharded_strategy)
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            f"grant_shape_mismatch_for_gtp_padding: could not read metadata, "
-            f"skipping GTP padding check: {e}"
-        )
-        return
+            checkpoint_metadata = load_tensors_metadata(str(checkpoint_dir), sharded_strategy)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"grant_shape_mismatch_for_gtp_padding: could not read metadata, "
+                f"skipping GTP padding check: {e}"
+            )
+            return
 
     for sh_ten in sharded_tensors:
         if sh_ten.allow_shape_mismatch:
