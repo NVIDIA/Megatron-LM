@@ -282,7 +282,10 @@ def _mok_composition_layer(
 class TestMoELayerInit:
 
     @pytest.mark.parametrize("already_sharded", [False, True])
-    def test_mok_forward_aligns_padding_for_router_and_backend(self, monkeypatch, already_sharded):
+    @pytest.mark.parametrize("local_tokens,num_chunks", [(4, 1), (4, 2), (1, 2)])
+    def test_mok_forward_aligns_padding_for_router_and_backend(
+        self, monkeypatch, already_sharded, local_tokens, num_chunks
+    ):
         Utils.initialize_model_parallel(2, 1, expert_tensor_parallel_size=1)
         model_parallel_cuda_manual_seed(123)
         try:
@@ -295,21 +298,46 @@ class TestMoELayerInit:
                 sequence_parallel=True,
                 params_dtype=torch.bfloat16,
             ).cuda()
-            hidden = torch.randn(3, 2, 128, device="cuda", dtype=torch.bfloat16)
-            mask = torch.arange(12, device="cuda").view(2, 6) % 3 == 0
-            start = layer.tp_group.rank() * 3
-            local_mask = mask[:, start : start + 3]
-            probs = torch.ones(6, 2, device="cuda")
-            routes = torch.tensor([[True, False], [False, True]], device="cuda").repeat(3, 1)
-            router = Mock(return_value=(probs, routes))
+            hidden = torch.randn(local_tokens, 2, 128, device="cuda", dtype=torch.bfloat16)
+            token_ids = torch.arange(4 * local_tokens, device="cuda").view(2, -1)
+            mask = token_ids % 3 == 0
+            start = layer.tp_group.rank() * local_tokens
+            local_ids = token_ids[:, start : start + local_tokens]
+            local_mask = mask[:, start : start + local_tokens]
+
+            def route(x, *args, **kwargs):
+                rows = x.shape[0] * x.shape[1]
+                return (
+                    torch.ones(rows, 2, device="cuda"),
+                    torch.tensor([True, False], device="cuda").expand(rows, 2),
+                )
+
+            router = Mock(side_effect=route)
             monkeypatch.setattr(layer.router, "forward", router)
-
-            layer(hidden, padding_mask=local_mask if already_sharded else mask)
-
-            torch.testing.assert_close(router.call_args.args[1], local_mask.T)
-            valid = ~local_mask.T.reshape(-1, 1)
-            torch.testing.assert_close(backend.routes[-1][0], probs * valid)
-            torch.testing.assert_close(backend.routes[-1][1], routes & valid)
+            mask, token_ids = (local_mask, local_ids) if already_sharded else (mask, token_ids)
+            if num_chunks == 1:
+                layer(hidden, padding_mask=mask, input_ids=token_ids)
+            else:
+                owner = SimpleNamespace(is_moe_layer=True, mlp=layer)
+                TransformerLayer._run_mlp_in_chunks(
+                    owner, hidden, mask, token_ids, None, num_chunks
+                )
+            pad = max(0, num_chunks - local_tokens)
+            expected_mask = F.pad(local_mask, (0, pad), value=True).T
+            expected_ids = F.pad(local_ids, (0, pad))
+            torch.testing.assert_close(
+                torch.cat([call.args[1] for call in router.call_args_list]), expected_mask
+            )
+            torch.testing.assert_close(
+                torch.cat([call.kwargs["input_ids"] for call in router.call_args_list], dim=1),
+                expected_ids,
+            )
+            valid = ~expected_mask.reshape(-1, 1)
+            torch.testing.assert_close(
+                torch.cat([p for p, _ in backend.routes]), valid.float().expand(-1, 2)
+            )
+            expected_routes = valid & torch.tensor([True, False], device="cuda")
+            torch.testing.assert_close(torch.cat([r for _, r in backend.routes]), expected_routes)
         finally:
             Utils.destroy_model_parallel()
 

@@ -1576,6 +1576,12 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         Returns:
             ``mlp_output_with_bias``: tuple of (mlp_output, mlp_bias).
         """
+        if self.is_moe_layer and getattr(self.mlp, "megakernel_experts", None) is not None:
+            # Megakernels consume local SP tokens. Shard full metadata before chunking or
+            # padding so its token order matches the already-sharded hidden states.
+            padding_mask = self.mlp._align_megakernel_metadata(padding_mask, hidden_states)
+            input_ids = self.mlp._align_megakernel_metadata(input_ids, hidden_states)
+
         seq_len, batch_size = hidden_states.shape[:2]
         router = getattr(self.mlp, "router", None)
         pad = 0
