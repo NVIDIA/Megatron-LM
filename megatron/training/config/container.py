@@ -60,6 +60,7 @@ from megatron.training.config.utils import (
 from megatron.training.config.yaml_utils import safe_yaml_representers
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 from megatron.training.datasets.utils import get_training_data_sequence_length
+from megatron.training.global_vars import get_args
 from megatron.training.models import (
     BertModelConfig,
     LLaVAModelConfig,
@@ -1240,15 +1241,22 @@ def update_train_iters(train: TrainingConfig) -> None:
         return
 
     if train.step_batch_size_schedule is not None:
-        # Sample based training with step batch size schedule.
+        # Local instance: finalize() may run before the global calculator
+        # exists, and this count must not change one that is already there.
+        calculator = StepBatchsizeNumMicroBatchesCalculator(
+            rank=-1,
+            micro_batch_size=train.micro_batch_size,
+            data_parallel_size=1,
+            decrease_batch_size_if_needed=train.decrease_batch_size_if_needed,
+            schedule=train.step_batch_size_schedule,
+            seq_length=get_args().seq_length,
+        )
         iterations = 0
         consumed_samples = 0
         while consumed_samples < train.train_samples:
-            update_num_microbatches(consumed_samples, consistency_check=False)
-            consumed_samples += get_current_global_batch_size()
+            calculator.update(consumed_samples, consistency_check=False)
+            consumed_samples += calculator.get_current_global_batch_size()
             iterations += 1
-        # Reset
-        update_num_microbatches(0, consistency_check=False)
         train.train_iters = iterations
     else:
         # Constant batch size with sample-based training.
