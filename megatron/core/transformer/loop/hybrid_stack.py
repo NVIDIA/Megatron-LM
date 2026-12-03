@@ -298,7 +298,17 @@ class LoopHybridStack(HybridStack):
         # numbers i + 1 + pp_layer_offset; loop_roles are the model's (from the global counts)
         # and loop_ring this chunk's own prelude / core / coda and round flags.
         self.loop_ring: Optional[LoopRingChunk] = None
-        if ring:
+        if config.loop_schedule == "contiguous":
+            from megatron.core.transformer.loop.contiguous_layout import contiguous_stages
+
+            self.contiguous_stage = contiguous_stages(config)[self.pg_collection.pp.rank()]
+            stage = self.contiguous_stage
+            if (pp_layer_offset, len(self.layers)) != (stage.offset, stage.size):
+                raise ValueError("Constructed local GLM layers do not match the contiguous stage")
+            self.loop_roles = LoopRoles(config.loop_prelude_sublayers,
+                config.num_layers - config.loop_prelude_sublayers - config.loop_coda_sublayers,
+                config.loop_coda_sublayers)
+        elif ring:
             self.loop_roles, self.loop_ring = resolve_hybrid_loop_ring_roles(
                 config,
                 self.layer_type_list,
@@ -340,7 +350,12 @@ class LoopHybridStack(HybridStack):
         self._loop_device = loop_device
         loop_dtype = config.params_dtype
         hidden = config.hidden_size
-        if config.loop_carrier == "gated_residual":
+        if config.loop_schedule == "contiguous":
+            ordinal = self.contiguous_stage.core_pass
+            self.loop_gates = nn.ModuleDict({} if ordinal is None else {
+                str(ordinal): LoopResidualGate(config, self.loop_num_streams, loop_device)
+            })
+        elif config.loop_carrier == "gated_residual":
             # Only the last physical rank of the shared core mixes the two full-pass outputs.
             # Its two gates are distinct and keep the same checkpoint names as the PP1 model.
             owns_gates = not getattr(config, "loop_ring_separate_edges", False) or (

@@ -539,6 +539,26 @@ def select_pipeline_segment(
             "explicitly defined by the pipe separators."
         )
 
+    if getattr(config, "loop_schedule", None) == "contiguous":
+        from megatron.core.transformer.loop.contiguous_layout import contiguous_stages
+        from megatron.core.transformer.loop.guards import resolve_hybrid_loop_roles
+
+        if len(segments) != 1 or pp_size != 4 or vp_stage is not None or any(
+            value is not None for value in (first_stage_layers, last_stage_layers)
+        ):
+            raise ValueError("Contiguous GLM requires a unique unsplit pattern on PP4 without VPP")
+        _validate_pattern(main_pattern)
+        resolve_hybrid_loop_roles(config, main_pattern, None)
+        stage = contiguous_stages(config)[pp_rank]
+        pattern = main_pattern[stage.offset : stage.offset + stage.size]
+        layer_utils.validate_tp_comm_overlap(config, pattern)
+        log_on_each_pipeline_stage(
+            logger, logging.INFO,
+            f"Contiguous GLM PP{pp_rank}: logical sublayers {stage.offset + 1}–{stage.offset + stage.size}, "
+            f"core pass {stage.core_pass}", tp_group=tp_group, dp_cp_group=dp_cp_group,
+        )
+        return validate_segment_layers(pattern, config), stage.offset
+
     if len(segments) == 1 and pp_size > 1:
         if vp_stage is not None:
             raise ValueError(

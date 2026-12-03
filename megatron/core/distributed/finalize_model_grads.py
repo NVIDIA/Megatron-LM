@@ -638,6 +638,7 @@ def _update_router_expert_bias(
                 and module.training
                 and module.expert_bias is not None
                 and not getattr(module, 'frozen_expert_bias', False)
+                and not getattr(module, 'loop_core_replica_router', False)
             ):
                 tokens_per_expert_list.append(module.local_tokens_per_expert)
                 expert_bias_list.append(module.expert_bias)
@@ -971,6 +972,12 @@ def finalize_model_grads(
         )
 
         wait_for_gtp_grad_reduction_on_current_stream()
+
+    if getattr(config, "loop_schedule", None) == "contiguous":
+        for chunk in model:
+            replica = get_attr_wrapped_model(chunk, "decoder").loop_core_replica
+            if replica is not None:
+                replica.finish_gradients()
 
     # All-reduce / reduce-scatter across DP replicas.
     if config.timers is not None:

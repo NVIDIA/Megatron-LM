@@ -274,7 +274,8 @@ def fixed_glm_standard(config: Any) -> bool:
 
 
 def fixed_glm_loop(config: Any) -> bool:
-    return fixed_glm_ring(config) or fixed_glm_standard(config)
+    return (fixed_glm_ring(config) or fixed_glm_standard(config)
+            or getattr(config, "loop_schedule", None) == "contiguous")
 
 
 def has_dsv4_attention(layer_symbols: Sequence[str]) -> bool:
@@ -405,7 +406,7 @@ def validate_hybrid_loop_config(config: "TransformerConfig") -> None:
             config.pipeline_model_parallel_size != 1
             or bool(config.virtual_pipeline_model_parallel_size)
         )
-        and not is_ring_loop_config(config),
+        and not (is_ring_loop_config(config) or getattr(config, "loop_schedule", None) == "contiguous"),
         # Native GLM DSA gathers token latents and indexer keys over the CP group.
         # The other loop attention implementations still assume local sequence ownership.
         CONTEXT_PARALLELISM: (config.dynamic_context_parallel and not fixed_glm_loop(config))

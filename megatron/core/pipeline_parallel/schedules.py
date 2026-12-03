@@ -2512,6 +2512,17 @@ def forward_backward_pipelining_without_interleaving(
     else:
         raise ValueError("Provide both p2p_communicator and pg_collection, or neither")
 
+    contiguous_cache = None
+    if getattr(config, "loop_schedule", None) == "contiguous":
+        from megatron.core.transformer.loop.contiguous_core_cache import ContiguousCoreCache
+
+        decoder = get_attr_wrapped_model(model, "decoder")
+        decoder.prepare_contiguous_step(seq_length, micro_batch_size)
+        contiguous_cache = ContiguousCoreCache.begin(
+            pg_collection.pp, config, num_microbatches, seq_length, micro_batch_size, forward_only
+        )
+        p2p_communicator.contiguous_core_cache = contiguous_cache
+
     if is_multimodule:
         p2p_communicator.set_forward_only(forward_only)
 
@@ -2585,6 +2596,25 @@ def forward_backward_pipelining_without_interleaving(
         )
     else:
         backward_func = backward_step
+
+    replica = None
+    if getattr(config, "loop_schedule", None) == "contiguous":
+        replica = get_attr_wrapped_model(model, "decoder").loop_core_replica
+        if replica is not None:
+            replica.begin_step()
+            local_backward = backward_func
+            completed_backwards = 0
+
+            def backward_func(*args):
+                nonlocal completed_backwards
+                completed_backwards += 1
+                final = completed_backwards == num_microbatches
+                if final:
+                    replica.begin_final_backward()
+                grad = local_backward(*args)
+                if final:
+                    replica.end_final_backward()
+                return grad
 
     recv_tensor_shapes = get_tensor_shapes(
         seq_length=seq_length,
@@ -2762,6 +2792,11 @@ def forward_backward_pipelining_without_interleaving(
             if i == num_warmup_microbatches - 1:
                 if config.grad_sync_func is None or grad_sync_first_stage:
                     enable_grad_sync()
+                # PP2 issues parameter gradients before its activation dgrad.
+                # PP1 must issue matching receives before waiting on that dgrad;
+                # NCCL can serialize work across the two communicators.
+                if replica is not None:
+                    replica.post_gradient_receives()
 
             input_tensor = input_tensors.pop(0)
             output_tensor = output_tensors.pop(0)
@@ -2808,5 +2843,9 @@ def forward_backward_pipelining_without_interleaving(
 
     if hasattr(config, 'cuda_graph_impl') and config.cuda_graph_impl == "local":
         create_cudagraphs()
+
+    if contiguous_cache is not None:
+        contiguous_cache.finish()
+        del p2p_communicator.contiguous_core_cache
 
     return forward_data_store

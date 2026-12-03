@@ -223,7 +223,7 @@ class DistributedDataParallel(_BaseDataParallel):
         self.params_with_grad = []
         all_params = []
         for name, param in self.module.named_parameters():
-            if not param.requires_grad:
+            if not param.requires_grad or getattr(param, "loop_core_replica", False):
                 continue
 
             # Track params with grad to enable direct setting
@@ -517,7 +517,7 @@ class DistributedDataParallel(_BaseDataParallel):
         # don't go out of scope.
         self.grad_accs = []
         for param in self.module.parameters():
-            if param.requires_grad:
+            if param.requires_grad and not getattr(param, "loop_core_replica", False):
                 # When delay_wgrad_compute is True and the param is marked with
                 # skip_backward_post_hook, register the backward post hook for its module
                 # instead of the param so that the wgrad accumulation and reduce will be performed

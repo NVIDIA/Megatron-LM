@@ -71,7 +71,7 @@ class GLMDSALoopStack(GLMRingStack):
 
             initialize_ring_pairs(self.pg_collection.pp)
         pattern = self.layer_type_list
-        offset = self.loop_ring.offset if self.loop_ring is not None else 0
+        offset = self.pp_layer_offset
         for i, symbol in enumerate(pattern, offset):
             allowed = (Symbols.DS_ATTENTION,) if i % 2 == 0 else (Symbols.MOE, Symbols.MLP)
             if symbol not in allowed:
@@ -229,9 +229,14 @@ def loop_hybrid_glm_dsa_stack_spec(config):
     core = replace(attention.submodules.core_attention, module=GLMLoopDSAttention)
     attention = replace(attention, submodules=replace(attention.submodules, core_attention=core))
     layer = replace(layer, submodules=replace(layer.submodules, self_attention=attention))
+    module = GLMDSALoopStack
+    if getattr(config, "loop_schedule", None) == "contiguous":
+        from megatron.core.transformer.loop.glm_contiguous_stack import GLMContiguousStack
+
+        module = GLMContiguousStack
     return replace(
         hybrid_stack_spec,
-        module=GLMDSALoopStack,
+        module=module,
         # Repeated MTP has its own native layer numbers, index carrier, and latent-KV scope.
         submodules=replace(submodules, dsa_layer=layer, mtp_stack_submodules=submodules),
     )

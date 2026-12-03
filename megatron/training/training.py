@@ -4054,7 +4054,10 @@ def wrap_model_chunks_with_ddp(
                 else getattr(layout_pgs, "expt_dp", None)
             )
             for i, (chunk, bucket_size) in enumerate(zip(model_chunks, bucket_sizes)):
-                all_params = [p for p in chunk.parameters() if p.requires_grad]
+                all_params = [
+                    p for p in chunk.parameters()
+                    if p.requires_grad and not getattr(p, "loop_core_replica", False)
+                ]
                 per_chunk_layouts[i] = compute_layout(
                     all_params,
                     bucket_size,
@@ -4349,6 +4352,27 @@ def get_model(
     #               the amax_history back.
     # After TE2.x: Below function is an empty function and does nothing.
     correct_amax_history_if_needed(model)
+
+    if getattr(config, "loop_schedule", None) == "contiguous":
+        from megatron.core.transformer.loop.core_replica import CorePipelineReplica
+
+        if ddp_config is not None and (
+            ddp_config.overlap_grad_reduce or ddp_config.overlap_param_gather
+            or ddp_config.param_name_patterns_for_fp32_local_accumulation
+        ):
+            raise ValueError(
+                "Contiguous tied PP requires synchronous DP gradient/parameter sync "
+                "and a uniform local gradient dtype."
+            )
+        for chunk in model:
+            decoder = get_attr_wrapped_model(chunk, "decoder")
+            layers = decoder.loop_shared_core_layers
+            decoder.loop_core_replica = (
+                CorePipelineReplica(
+                    layers, pg_collection.pp,
+                    grad_reduce_in_fp32=bool(ddp_config and ddp_config.grad_reduce_in_fp32),
+                ) if layers else None
+            )
 
     if model_pg_collection is not pg_collection:
         from megatron.training.loop_param_store_setup import install_loop_param_store

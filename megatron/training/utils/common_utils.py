@@ -158,6 +158,8 @@ def calc_params_l2_norm(
 
     for model_chunk in model:
         for param in model_chunk.parameters():
+            if getattr(param, "loop_core_replica", False):
+                continue
             if trainable_only and not param.requires_grad:
                 continue
 

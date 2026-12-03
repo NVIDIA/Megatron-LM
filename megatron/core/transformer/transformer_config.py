@@ -258,7 +258,7 @@ class TransformerConfig(ModelParallelConfig):
     """Hybrid loop: number of sublayers of the main hybrid layer pattern that run once after
     the shared core. Set together with loop_prelude_sublayers."""
 
-    loop_schedule: Literal["standard", "rsbf", "ring"] = "standard"
+    loop_schedule: Literal["standard", "rsbf", "ring", "contiguous"] = "standard"
     """Training schedule of a hybrid Huginn loop. 'rsbf' runs training steps through the
     round-synchronous breadth-first executor (forward_backward_loop_rsbf: per-sample exit,
     round-input checkpoints, per-round backward items); evaluation keeps the standard
@@ -274,6 +274,16 @@ class TransformerConfig(ModelParallelConfig):
     shared core weights live once, on the chunk that holds them. A ring chunk runs only through
     the ring schedule's round views; the supported features are listed by
     loop/guards.py (validate_loop_ring_config, validate_ring_layout)."""
+
+    loop_contiguous_coda_prefix_blocks: int = 0
+    """Number of complete coda blocks executed immediately after core pass two on PP2."""
+
+    loop_contiguous_checkpoint_stride: int = 8
+    """Maximum contiguous trunk sublayers per checkpoint, independent of the MTP policy."""
+
+    loop_contiguous_recompute_blocks: Optional[List[int]] = None
+    """Leading decoder blocks checkpointed on each physical contiguous stage.
+    With full/uniform and no explicit counts all blocks are checkpointed. MTP uses its own policy."""
 
     loop_ring_separate_edges: bool = False
     """Build three physical chunks per PP rank (prelude, tied core, coda) and run the native
@@ -3324,6 +3334,15 @@ class TransformerConfig(ModelParallelConfig):
             if standard_glm and self.cuda_graph_impl == "full_iteration" and self.cuda_graph_warmup_steps < 1:
                 raise ValueError("Fixed GLM full-iteration capture requires an eager warmup step")
 
+        contiguous = self.loop_schedule == "contiguous"
+        if contiguous:
+            from megatron.core.transformer.loop.contiguous_layout import validate_contiguous_config
+
+            validate_contiguous_config(self)
+        elif (self.loop_contiguous_coda_prefix_blocks or self.loop_contiguous_recompute_blocks is not None
+              or self.loop_contiguous_checkpoint_stride != 8):
+            raise ValueError("Contiguous layout options require loop_schedule='contiguous'")
+
         stratified = self.loop_exit_criterion == "stratified"
         online = self.loop_exit_criterion == "online"
         if online:
@@ -3418,7 +3437,7 @@ class TransformerConfig(ModelParallelConfig):
                 and not self.loop_sample_depth
                 and not self.loop_untie_core
                 and self.loop_bptt_iterations == 0
-                and (single_stage or separate_ring)
+                and (single_stage or separate_ring or contiguous)
                 and self.tensor_model_parallel_size == 1
                 and not self.sequence_parallel
                 and not self.enable_mhc_connections
@@ -3432,7 +3451,7 @@ class TransformerConfig(ModelParallelConfig):
                 or self.linear_cp_layout not in (None, "zigzag")
                 or self.cp_partition_mode != "zigzag"
                 or (self.dynamic_context_parallel and not (
-                    (separate_ring or standard_glm) and self.loop_exit_criterion == "fixed"
+                    (separate_ring or standard_glm or contiguous) and self.loop_exit_criterion == "fixed"
                 ))
             ):
                 raise ValueError(
@@ -3455,7 +3474,7 @@ class TransformerConfig(ModelParallelConfig):
         if self.loop_reuse_sparse_kv or self.loop_reuse_indexer:
             # Each schedule owns the source bank within a different lifetime. The ring
             # and RSBF validators below also enforce their schedule-specific layout.
-            if self.loop_schedule == "ring":
+            if self.loop_schedule in ("ring", "contiguous"):
                 supported_layout = self.pipeline_model_parallel_size >= 2
             else:
                 supported_layout = (
@@ -3611,7 +3630,7 @@ class TransformerConfig(ModelParallelConfig):
             ]
             if rsbf_only:
                 raise ValueError(f"{', '.join(rsbf_only)} require loop_schedule='rsbf'")
-        if self.loop_recompute_ring_gates and not standard_glm and not (
+        if self.loop_recompute_ring_gates and not (standard_glm or contiguous) and not (
             self.loop_schedule == "ring"
             and self.loop_ring_separate_edges
             and self.loop_carrier == "gated_residual"

@@ -4012,7 +4012,7 @@ class MultiTokenPredictionBlock(MegatronModule):
             getattr(self.config, "loop_ring_mtp_split_depth", 0)
             and self.pp_rank == self.config.pipeline_model_parallel_size - 1
         ):
-            from megatron.core.transformer.loop.mtp_replica import mark_mtp_checkpoint_replica
+            from megatron.core.transformer.loop.mtp_replica import mark_pipeline_checkpoint_replica
 
-            mark_mtp_checkpoint_replica(sharded_state_dict)
+            mark_pipeline_checkpoint_replica(sharded_state_dict)
         return sharded_state_dict

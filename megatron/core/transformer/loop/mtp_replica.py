@@ -69,8 +69,8 @@ class MTPPipelineReplica:
                 dist.all_reduce(counts, group=self.group)
 
 
-def mark_mtp_checkpoint_replica(state_dict):
-    """Use the serial recurrent block's keys and identify the suffix as a replica."""
+def mark_pipeline_checkpoint_replica(state_dict):
+    """Retain serial keys and mark a second pipeline copy as a non-owning replica."""
     for entry in nested_values(state_dict):
         if isinstance(entry, ShardedBase):
             replica = entry.replica_id
