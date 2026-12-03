@@ -227,10 +227,22 @@ class TestBailingMoeV2ForwardMatchesTransformers:
 
         assert actual.shape == expected.logits.shape
         torch.testing.assert_close(actual, expected.logits, rtol=1e-3, atol=1e-3)
-        assert torch.equal(actual.argmax(-1), expected.logits.argmax(-1))
+        _assert_same_decided_tokens(actual, expected.logits)
         torch.testing.assert_close(actual_mtp, expected.mtp_logits[0], rtol=1e-3, atol=1e-3)
-        assert torch.equal(actual_mtp.argmax(-1), expected.mtp_logits[0].argmax(-1))
+        _assert_same_decided_tokens(actual_mtp, expected.mtp_logits[0])
         assert not torch.allclose(full_rope, expected.logits, rtol=1e-2, atol=1e-2)
+
+
+def _assert_same_decided_tokens(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Top tokens agree wherever the reference's top two logits are more than 0.01 apart.
+
+    FP32 matmuls and attention differ slightly between Megatron Core and Transformers, so a
+    near-tie in the random toy's logits can resolve either way.
+    """
+    top_two = expected.topk(2, dim=-1).values
+    decided = top_two[..., 0] - top_two[..., 1] > 1e-2
+    assert decided.float().mean() > 0.5
+    assert torch.equal(actual.argmax(-1)[decided], expected.argmax(-1)[decided])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
