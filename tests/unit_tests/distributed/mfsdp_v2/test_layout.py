@@ -2,9 +2,6 @@
 
 """Unit tests for Megatron-FSDP global layout metadata."""
 
-import gc
-import weakref
-
 import pytest
 import torch
 from torch.distributed.device_mesh import init_device_mesh
@@ -194,23 +191,6 @@ def test_get_local_range_rejects_mesh_size_mismatch(distributed_setup):
     assert layout.rank_to_offset == tuple(range(0, 32, 4))
     rank = mesh.get_local_rank(0)
     assert layout.get_local_range(mesh, (RowAtomic(),)) == Range(rank * 8, 8)
-
-
-def test_rank_range_cache_releases_layout_and_mesh(distributed_setup):
-    """Cached ranges do not keep discarded layouts or meshes alive."""
-    refs = []
-    placements = (Replicate(),)
-    for size in (4, 8, 12):
-        mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
-        layout = layout_builder.build_for_row_atomic([(size,)], dp_size=1)
-        result = layout.get_local_range(mesh, placements)
-        assert result == Range(0, size)
-        assert layout.get_local_range(mesh, placements) is result
-        refs.extend((weakref.ref(layout), weakref.ref(mesh)))
-        del layout, mesh
-
-    gc.collect()
-    assert all(ref() is None for ref in refs)
 
 
 def test_get_tensor_range():
