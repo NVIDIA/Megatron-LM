@@ -2412,7 +2412,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
                 use_layer_wise_distributed_optimizer=cfg.optimizer.use_layer_wise_distributed_optimizer,
                 layer_wise_param_layout=cfg.optimizer.layer_wise_param_layout,
                 DP=DP,
-                pg_collection=pg_collection if ddp_config.use_megatron_fsdp else None,
+                pg_collection=pg_collection,
                 bucket_sizes=per_chunk_bucket_sizes,
                 disable_bucketing_per_chunk=per_chunk_disable_bucketing,
             )
