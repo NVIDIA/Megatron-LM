@@ -77,6 +77,7 @@ from megatron.core.ops.ssm.gdp.kernels.metadata import (
     max_gdp_chunk_counts,
 )
 from megatron.core.ops.ssm.gdp.mixer import GatedDeltaProductMixer
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.cuda_graphs import delete_cuda_graphs
@@ -193,6 +194,7 @@ def _build_model(tp: int = 1) -> HybridModel:
         vocab_size=_VOCAB_SIZE,
         max_sequence_length=_MAX_SEQ_LEN,
         hybrid_layer_pattern=_LAYER_PATTERN,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
     return model.cuda().eval()
 
@@ -1102,6 +1104,7 @@ class TestGDPDynamicInferenceEngine:
             hybrid_layer_pattern=_LAYER_PATTERN,
             pre_process=parallel_state.is_pipeline_first_stage(),
             post_process=parallel_state.is_pipeline_last_stage(),
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         ).cuda()
         for param in model.parameters():
             param.data = param.data.to(config.params_dtype)
