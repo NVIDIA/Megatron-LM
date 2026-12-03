@@ -192,21 +192,26 @@ def _resolve_target_class(target: str) -> type | None:
     from megatron.training.config.instantiate_utils import (
         InstantiationException,
         _resolve_target,
+        _validate_target_name,
         target_allowlist,
     )
 
+    # Keep legacy handling for absent optional packages, but never suppress a
+    # policy rejection or import a target outside the shared resolver.
     if not target_allowlist.is_allowed(target):
         logger.warning(f"Target '{target}' is not in the allowlist. Skipping resolution.")
         return None
-
+    _validate_target_name(target=target, full_key="")
     try:
         resolved = _resolve_target(target, full_key="", check_callable=False)
-    except InstantiationException as e:
-        cause = e
-        while cause.__cause__ is not None:
-            cause = cause.__cause__
-        logger.warning(f"Could not resolve target '{target}': {cause}")
-        return None
+    except InstantiationException as exc:
+        if isinstance(exc.__cause__, (ImportError, ValueError)):
+            cause = exc.__cause__
+            while cause.__cause__ is not None:
+                cause = cause.__cause__
+            logger.warning(f"Could not resolve target '{target}': {cause}")
+            return None
+        raise
     # Non-class targets, such as the ``Cls.from_dict`` calls the YAML writer emits for
     # Hugging Face configs, have no init=False fields to drop.
     return resolved if isinstance(resolved, type) else None

@@ -32,12 +32,14 @@ from megatron.core.ops.linear.ordered import tp_shard_row_linear
 from megatron.core.ops.norm.torch_norm import LayerNormInterface
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.parallel_state import (
+    TeardownStage,
     get_amax_reduction_group,
     get_context_parallel_group,
     get_hierarchical_context_parallel_groups,
     get_tensor_model_parallel_group,
     get_tensor_model_parallel_world_size,
     model_parallel_is_initialized,
+    register_model_parallel_teardown,
 )
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
@@ -127,6 +129,38 @@ HAVE_TE_GDN = _TE_LINEAR_ATTENTION is not None
 
 _TE_CONFIG_TYPE_KEY = "transformer_engine_config_type"
 _EXPERT_PARAMETER_NAME_PATTERN = re.compile(r"(weight|bias)\d*")
+
+
+def _te_autocast_depth() -> int:
+    """Return the nesting depth of Transformer Engine autocast contexts."""
+    if is_te_min_version("2.15.0"):
+        return FP8GlobalStateManager.quantization_state.autocast_depth
+    if is_te_min_version("2.9.0"):
+        return FP8GlobalStateManager.AUTOCAST_DEPTH
+    return FP8GlobalStateManager.FP8_AUTOCAST_DEPTH
+
+
+def _check_te_autocast_exited() -> None:
+    """Refuse model-parallel teardown inside a Transformer Engine autocast context.
+
+    On exit, an open context can reduce FP8 scaling statistics over its process group,
+    which teardown destroys, and it reads the global state that teardown resets. A
+    negative depth is accepted: in-process restart with NVIDIA Resiliency Extension
+    resets TE before the interrupted main thread unwinds its autocast, whose exit then
+    decrements the reset depth below zero.
+    """
+    if _te_autocast_depth() > 0:
+        raise RuntimeError("Exit Transformer Engine autocast before destroying model parallelism.")
+
+
+def _reset_te_global_state() -> None:
+    """Drop TE's FP8 reduction groups and per-model tensor caches."""
+    FP8GlobalStateManager.reset()
+
+
+if HAVE_TE:
+    register_model_parallel_teardown(TeardownStage.VALIDATE, _check_te_autocast_exited)
+    register_model_parallel_teardown(TeardownStage.RESET_STATE, _reset_te_global_state)
 
 
 def mark_grouped_tensor(*tensors: torch.Tensor | None) -> None:
@@ -2598,6 +2632,30 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
 
         if is_te_min_version("0.12.0", check_equality=False):
             self.te_forward_mask_type = True
+
+        # Batch-invariant CP is TE's all-gather CP: each local query chunk runs one FA4 call
+        # (num_splits=1) on the gathered K/V prefix, the same per-row computation as at CP=1.
+        if self.config.batch_invariant_mode and self.config.context_parallel_size > 1:
+            assert cp_comm_type == "all_gather", (
+                "Batch-invariant context parallelism supports only cp_comm_type='all_gather', "
+                f"got {cp_comm_type!r}."
+            )
+            assert is_te_min_version("2.20.0"), (
+                "Batch-invariant all-gather context parallelism needs FlashAttention 4 in TE's "
+                f"context-parallel attention (Transformer-Engine >= 2.20.0), found "
+                f"v{get_te_version()}."
+            )
+            assert self.config.flash_attention_version == 4, (
+                "Batch-invariant all-gather context parallelism supports only "
+                f"flash_attention_version=4, got {self.config.flash_attention_version}."
+            )
+            assert (
+                self.config.softmax_type == "vanilla"
+            ), "Batch-invariant context parallelism supports only softmax_type='vanilla'."
+            assert not (self.config.qk_clip or self.config.log_max_attention_logit), (
+                "Batch-invariant context parallelism does not support qk_clip or "
+                "log_max_attention_logit."
+            )
 
         # This check is important as CP config can be disabled while having a valid CP group
         # Example - Disabling CP for encoder while a valid CP group exists for decoder
