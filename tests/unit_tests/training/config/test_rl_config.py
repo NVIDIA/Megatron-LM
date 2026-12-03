@@ -176,6 +176,7 @@ def _instantiate(as_dict):
 
 RUN = dict(
     cuda_graph_impl="local",
+    recompute_granularity=None,
     micro_batch_size=1,
     global_batch_size=12,
     train_iters=10,
@@ -192,6 +193,11 @@ RUN = dict(
     "rl_kwargs, run_overrides, match",
     [
         (dict(rl_training_cuda_graphs=True), dict(cuda_graph_impl="none"), "no CUDA graphs"),
+        (
+            dict(rl_training_cuda_graphs=True),
+            dict(recompute_granularity="full"),
+            "recomputes whole layers around them",
+        ),
         (dict(rl_use_sequence_packing=True), dict(micro_batch_size=4), "must be 1"),
         (dict(grpo_iterations=1), dict(global_batch_size=8), "divisible by global_batch_size"),
         (dict(), dict(exit_interval=3), "exit_interval should be divisible"),
@@ -411,6 +417,32 @@ def test_validate_run_at_every_call_site():
     with patch("sys.argv", argv + ["--rl-rollout-only", "--no-load-optim"]):
         args = validate_args(parse_args())
     assert args.rl_rollout_only and args.no_load_optim
+
+
+def test_full_recompute_beside_the_engines_cuda_graphs():
+    """RL switches the engine's local CUDA graphs off around the trainer's passes, so
+    train_rl.py's config builder admits a full recomputation beside them, which
+    TransformerConfig refuses. With --rl-training-cuda-graphs the refusal stays."""
+    with patch("logging.basicConfig"):  # train_rl.py reconfigures the root logger on import
+        import train_rl
+
+    dp = int(os.environ.get("WORLD_SIZE", "1"))
+    argv = (
+        "test_rl_config.py --hybrid-layer-pattern M*- --hidden-size 128 --num-attention-heads 8 "
+        f"--micro-batch-size 1 --global-batch-size {2 * dp} --seq-length 32 "
+        f"--max-position-embeddings 32 --perform-rl-step --grpo-prompts-per-step {dp} "
+        "--grpo-group-size 2 --transformer-impl inference_optimized --normalization RMSNorm "
+        "--disable-bias-linear --cuda-graph-impl local "
+        "--recompute-granularity full --recompute-method uniform --recompute-num-layers 1"
+    ).split()
+    with patch("sys.argv", argv):
+        args = validate_args(parse_args())
+    transformer = train_rl._model_config_from_args(args).transformer
+    assert (transformer.cuda_graph_impl, transformer.recompute_granularity) == ("local", "full")
+
+    args.rl_training_cuda_graphs = True
+    with pytest.raises(AssertionError, match="full recompute is only supported"):
+        train_rl._model_config_from_args(args)
 
 
 def test_validate_args_leaves_derived_values_on_the_section():
