@@ -226,23 +226,38 @@ before running inference with it.
 Export converts a Megatron-LM distributed checkpoint to the unified Hugging
 Face format used for inference with vLLM, TensorRT-LLM, and SGLang. Provide the
 checkpoint through `${MLM_MODEL_CKPT}` and set `${EXPORT_DIR}` to the export
-destination.
+destination. `${HF_MODEL_CKPT}` provides the Hugging Face config and tokenizer.
+Megatron-Bridge (`megatron/bridge`) writes the export at any `TP`, `EP` and
+`PP`, with the quantization config in `config.json`.
 
 ```sh
 \
-    PP=1 \
+    TP=2 \
     MLM_MODEL_CKPT=/tmp/Llama-3.2-1B-Instruct_quant \
     EXPORT_DIR=/tmp/Llama-3.2-1B-Instruct_export \
     ./export.sh meta-llama/Llama-3.2-1B-Instruct
 ```
 
+Until Megatron-Bridge supports them, these checkpoints are exported with ModelOpt's
+deprecated `export_mcore_gpt_to_hf` instead, which needs `TP=1`:
+
+- EAGLE checkpoints (the draft module is exported).
+- GGML / IQ formats, which also need `PP=1`.
+- KV-cache quantization (`--export-kv-cache-quant`), and other quantizers or
+  weight formats Megatron-Bridge can't pack.
+- Architectures `megatron/bridge` has no bridge for, e.g. Qwen3 and Llama 4.
+- `MLM_EXTRA_ARGS=--modelopt-megatron-exporter`, which selects it explicitly.
+
 To export for the vLLM fake-quant example in
 `modelopt/examples/vllm_serve/vllm_serve_fakequant.py`, add
-`--export-vllm-fq`:
+`--export-vllm-fq`. Megatron-Bridge folds the weight quantizers into BF16
+weights and writes the enabled activation and KV-cache quantizers to
+`quantizer_state.pth` and `quant_recipe.yaml`, for architectures
+`megatron/bridge` supports:
 
 ```sh
 \
-    PP=1 \
+    TP=2 \
     MLM_EXTRA_ARGS=--export-vllm-fq \
     MLM_MODEL_CKPT=/tmp/Llama-3.2-1B-Instruct_quant \
     EXPORT_DIR=/tmp/Llama-3.2-1B-Instruct_export \
