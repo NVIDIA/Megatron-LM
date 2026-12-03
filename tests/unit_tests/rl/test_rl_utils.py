@@ -105,6 +105,57 @@ def test_disagg_refit_reads_migrated_rl_config(monkeypatch):
         pass
 
 
+@pytest.mark.parametrize("separate", [False, True])
+def test_colocated_inference_finishes_param_gathers_before_the_offload(monkeypatch, separate):
+    """An overlapped chunk holds the previous step in other ranks' shards until its gather. The
+    gathers finish while the optimizer state and the gradient buffers are on the device, once:
+    the inference mode is given no optimizer to synchronize again."""
+    events = []
+
+    class Entered(Exception):
+        pass
+
+    def inference_mode(inference_model, optimizer, *args, **kwargs):
+        events.append(("inference", optimizer))
+        raise Entered
+
+    def training_chunk(overlap):
+        chunk = MagicMock(spec=DistributedDataParallel)
+        chunk.ddp_config = SimpleNamespace(overlap_param_gather=overlap)
+        chunk.start_param_sync.side_effect = lambda force_sync: events.append(
+            ("gather", force_sync)
+        )
+        return chunk
+
+    model, optimizer = [training_chunk(True), training_chunk(False)], MagicMock()
+    optimizer.prepare_model_params_for_param_sync.side_effect = lambda: events.append("stage")
+    model[0].offload_grad_buffers.side_effect = lambda: events.append("offload gradients")
+    optimizer.offload_to_cpu.side_effect = lambda: events.append("offload optimizer")
+    rl_config = RLConfig(rl_offload_optimizer_during_inference=True)
+    monkeypatch.setattr(rl_utils, "get_args", lambda: SimpleNamespace(cuda_graph_impl="none"))
+    monkeypatch.setattr(rl_utils, "get_run_config", lambda: SimpleNamespace(rl=rl_config))
+    monkeypatch.setattr(rl_utils, "get_train_state", MagicMock())
+    monkeypatch.setattr(rl_utils, "get_nvtx_range", lambda: lambda *a, **k: nullcontext())
+    monkeypatch.setattr(rl_utils, "get_asyncio_loop", MagicMock())
+    monkeypatch.setattr(rl_utils, "unwrap_model", MagicMock())
+    monkeypatch.setattr(rl_utils, "_maybe_prefetch_separate_inference_model_weights", MagicMock())
+    monkeypatch.setattr(rl_utils, "refit_inference_model", lambda *a: events.append("refit") or 1)
+    monkeypatch.setattr(rl_utils, "megatron_rl_inference_mode", inference_mode)
+
+    with pytest.raises(Entered):
+        rl_utils.colocated_inference(
+            model, ["inference"] if separate else None, optimizer, n_prompts=2, samples_per_group=1
+        )
+    assert events == [
+        "stage",
+        ("gather", True),  # the overlapped chunk alone
+        "offload gradients",
+        "offload optimizer",
+        *(["refit"] if separate else []),
+        ("inference", None),
+    ]
+
+
 @pytest.mark.parametrize(
     "skip_train, rollout_only, optimizer, skip_logprobs, mode",
     [
@@ -232,6 +283,8 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
     attached; without one it scores the training model as-is."""
     calls = []
     inf_core = object()
+    optimizer = MagicMock()
+    optimizer.prepare_model_params_for_param_sync.side_effect = lambda: calls.append("stage")
     monkeypatch.setattr(rl_utils, "get_args", lambda: "args")
     monkeypatch.setattr(
         rl_utils, "unwrap_model", lambda chunk: calls.append(("unwrap", chunk)) or inf_core
@@ -254,7 +307,7 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
     rl_utils.evaluate_rollouts(
         model=["train"],
         inference_model=["inf"] if separate else None,
-        optimizer="optimizer",
+        optimizer=optimizer,
         prefix="iteration 3 on validation set",
         iteration=3,
         verbose=True,
@@ -266,11 +319,12 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
         assert calls == [
             ("unwrap", "inf"),
             ("prefetch", inf_core, False),
+            "stage",  # the training weights' gathers finish before the refit reads them
             ("refit", ["train"], ["inf"], "args"),
-            ("eval", (["inf"], "optimizer", 3), eval_kwargs),
+            ("eval", (["inf"], optimizer, 3), eval_kwargs),
         ]
     else:
-        assert calls == [("eval", (["train"], "optimizer", 3), eval_kwargs)]
+        assert calls == [("eval", (["train"], optimizer, 3), eval_kwargs)]
 
 
 def test_rl_inference_interface_shutdown_returns_and_clears_resources(monkeypatch):
@@ -1753,6 +1807,47 @@ class TestRLUtils:
         # All logits are ones in the MockModel.
         # All probabilities should be uniform.
         torch.testing.assert_close(old_logprobs.exp(), torch.ones_like(old_logprobs) / VOCAB)
+
+    def test_prepare_data_for_update_follows_logit_dtype(self, monkeypatch):
+        """bf16 with --output-logit-dtype fp32: both logprob passes get fp32 from the model."""
+        self.create_test_args(
+            bf16=True,
+            logit_dtype="fp32",
+            micro_batch_size=2,
+            seq_length=4,
+            curr_iteration=1,
+            global_batch_size=2 * Utils.world_size,
+            grpo_prompts_per_step=Utils.world_size,
+            grpo_group_size=2,
+            rl_inference_logprobs_is_correction=True,
+        )
+        tokenizer = MockTokenizer()
+        logprobs = torch.tensor([[-0.1, -0.2, -0.3], [-0.4, -0.5, -0.6]])
+        rollouts = [
+            make_token_rollout([[1, 2, 3, tokenizer.eod]], [row], [[False, True, True, True]])
+            for row in logprobs.tolist()
+        ]
+        monkeypatch.setattr(
+            rl_utils, "get_forward_backward_func", lambda: lambda **kwargs: [logprobs]
+        )
+        monkeypatch.setattr(rl_utils, "is_pp_last_stage", lambda group: True)
+        monkeypatch.setattr(rl_utils, "get_pg_size", lambda group: 1)
+        monkeypatch.setattr(rl_utils.mpu, "get_data_parallel_world_size", lambda: 1)
+        monkeypatch.setattr(rl_utils.mpu, "get_data_parallel_rank", lambda: 0)
+        monkeypatch.setattr(torch.Tensor, "cuda", lambda tensor, *args, **kwargs: tensor)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+        data_iterator, _, _ = rl_utils.prepare_data_for_update(
+            [DummyLogprobsModel(SimpleNamespace(), SimpleNamespace())],
+            {},
+            [rollouts],
+            tokenizer,
+            sequence_packing=False,
+            is_correction=True,
+            request_ledger=_ledger_for(*rollouts),
+        )
+        _, _, old_logprobs, _, _, ref_logprobs, _ = next(data_iterator)
+        assert old_logprobs.dtype == ref_logprobs.dtype == torch.float32
 
     @pytest.mark.parametrize(
         "initialize_model_parallel",
