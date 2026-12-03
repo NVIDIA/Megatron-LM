@@ -1,8 +1,12 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import builtins
+import json
+import logging
+import os
+import pathlib
+import tempfile
 import threading
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import Mock
@@ -16,6 +20,32 @@ CONTAINER_REMOVAL_WARNING = (
     "WARNING  Error deleting container task-1-abc: 409 Client Error: Conflict "
     '("removal of container task-1-abc is already in progress")'
 )
+CONTAINER_NAME = "mcore-ci-test-1-task-1-0"
+PASSING_UNIT_TEST_OUTPUT = (
+    "==== 26 passed, 1 skipped, 117 deselected in 90.17s ====\nWrote XML report to coverage.xml"
+)
+
+
+def _write_status_file(job_dir: pathlib.Path, text: str) -> None:
+    """Writes the attempt container's nemo-run status file.
+
+    Args:
+        job_dir: Job directory nemo-run mounts into the container as ``/nemo_run``.
+        text: File content.
+    """
+    (job_dir / f"status_{CONTAINER_NAME}.out").write_text(text)
+
+
+def _nemo_run_status(exit_code: int) -> str:
+    """Renders a status file the way nemo-run's Docker container wrapper writes it.
+
+    Args:
+        exit_code: Exit code of the container's task.
+
+    Returns:
+        The status file content.
+    """
+    return json.dumps({"id": "task-1-abc", "exit_code": str(exit_code)}) + "\n"
 
 
 class _FakeExperiment:
@@ -29,6 +59,10 @@ class _FakeExperiment:
         streamed_output: Output the attempt streams while it runs.
         exit_output: Output nemo-run prints while cleaning up on context exit.
         wait_for_cancel: Whether ``run`` blocks until the flaky-failure monitor cancels.
+        exit_code: Exit code the container records in its status file before it
+            exits; None if it records none, e.g. because it was killed.
+        status_file_text: Raw status file content, written instead of ``exit_code``.
+        container_output: Output the container tees into its own log file.
     """
 
     def __init__(
@@ -38,6 +72,9 @@ class _FakeExperiment:
         streamed_output: str = "",
         exit_output: str = "",
         wait_for_cancel: bool = False,
+        exit_code: Optional[int] = None,
+        status_file_text: Optional[str] = None,
+        container_output: str = "",
     ) -> None:
         self.jobs = []
         self.status_calls = 0
@@ -46,6 +83,10 @@ class _FakeExperiment:
         self._streamed_output = streamed_output
         self._exit_output = exit_output
         self._wait_for_cancel = wait_for_cancel
+        self._status_file_text = status_file_text
+        if status_file_text is None and exit_code is not None:
+            self._status_file_text = _nemo_run_status(exit_code)
+        self._container_output = container_output
         self._cancelled = threading.Event()
 
     def __enter__(self) -> "_FakeExperiment":
@@ -53,14 +94,20 @@ class _FakeExperiment:
         return self
 
     def __exit__(self, *exc_info) -> bool:
-        """Record the waited-on state and print the cleanup output, like nemo-run."""
+        """Leave the container's files, record the waited-on state and print the cleanup output."""
+        job_dir = self.jobs[0].executor.job_dir
+        (job_dir / f"log_{CONTAINER_NAME}.out").write_text(self._container_output)
+        if self._status_file_text is not None:
+            _write_status_file(job_dir, self._status_file_text)
         print(self._exit_output)
         self.jobs[0].state = self._recorded_state
         return False
 
     def add(self, tasks: list, tail_logs: bool, name: str) -> str:
-        """Register the attempt's single job."""
-        self.jobs.append(SimpleNamespace(id=name, state=AppState.UNSUBMITTED))
+        """Register the attempt's single job with a fresh job directory."""
+        job_dir = pathlib.Path(tempfile.mkdtemp(dir=os.getcwd()))
+        executor = SimpleNamespace(job_dir=job_dir)
+        self.jobs.append(SimpleNamespace(id=name, state=AppState.UNSUBMITTED, executor=executor))
         return name
 
     def dryrun(self, log: bool) -> None:
@@ -83,7 +130,8 @@ class _FakeExperiment:
         return {self.jobs[0].id: {"status": reported_state}}
 
     def cancel(self, job_id: str) -> None:
-        """Cancel the attempt."""
+        """Cancel the attempt, recording exit code 1 like nemo-run's Docker scheduler."""
+        _write_status_file(self.jobs[0].executor.job_dir, _nemo_run_status(1))
         self._cancelled.set()
 
 
@@ -257,8 +305,8 @@ def test_resolved_paths_from_overlapping_globs_are_read_once(tmp_path, monkeypat
     opened_paths = []
 
     def counting_open(path, *args, **kwargs):
-        if Path(path).resolve() == rank_log.resolve():
-            opened_paths.append(Path(path))
+        if pathlib.Path(path).resolve() == rank_log.resolve():
+            opened_paths.append(pathlib.Path(path))
         return original_open(path, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "open", counting_open)
@@ -280,7 +328,7 @@ def test_unreadable_log_is_ignored(tmp_path, monkeypatch, caplog):
     original_open = builtins.open
 
     def failing_open(path, *args, **kwargs):
-        if Path(path) == log_path:
+        if pathlib.Path(path) == log_path:
             raise OSError("simulated read failure")
         return original_open(path, *args, **kwargs)
 
@@ -413,3 +461,134 @@ def test_attempt_cancelled_by_flaky_monitor_restarts(monkeypatch, tmp_path):
     ]
 
     assert _launch(monkeypatch, tmp_path, attempts) == (0, 2)
+
+
+def test_failed_state_of_container_that_exited_zero_succeeds(monkeypatch, tmp_path, caplog):
+    """A passing attempt nemo-run reports FAILED, e.g. for a dead container, is not failed."""
+    caplog.set_level(logging.INFO)
+    attempt = _FakeExperiment(
+        recorded_state=AppState.FAILED, streamed_output=PASSING_UNIT_TEST_OUTPUT, exit_code=0
+    )
+
+    assert _launch(monkeypatch, tmp_path, [attempt]) == (0, 1)
+    assert (
+        f"nemo-run state FAILED; container exit codes status_{CONTAINER_NAME}.out=0" in caplog.text
+    )
+    assert "nemo-run reported FAILED, but the containers' exit codes say SUCCEEDED" in caplog.text
+
+
+def test_failed_state_without_exit_code_still_fails(monkeypatch, tmp_path, caplog):
+    """Without a recorded exit code, a FAILED state still fails the job, as before."""
+    caplog.set_level(logging.INFO)
+    attempt = _FakeExperiment(
+        recorded_state=AppState.FAILED, streamed_output=PASSING_UNIT_TEST_OUTPUT
+    )
+
+    assert _launch(monkeypatch, tmp_path, [attempt]) == (1, 1)
+    assert "container exit codes none" in caplog.text
+    assert "No readable container exit code" in caplog.text
+
+
+def test_nonzero_exit_code_fails_without_restart(monkeypatch, tmp_path, capsys):
+    """A real test failure still fails the job and prints the tail of the container's log."""
+    attempt = _FakeExperiment(
+        recorded_state=AppState.FAILED,
+        streamed_output="1 failed, 2427 passed",
+        exit_code=1,
+        container_output="1 failed\nCommand failed with exit code 1: bash run_ci_test.sh\n",
+    )
+
+    assert _launch(monkeypatch, tmp_path, [attempt]) == (1, 1)
+    assert "Command failed with exit code 1: bash run_ci_test.sh" in capsys.readouterr().out
+
+
+def test_nonzero_exit_code_with_flaky_signature_restarts(monkeypatch, tmp_path):
+    """A failed exit code with a flaky signature restarts the bucket."""
+    attempts = [
+        _FakeExperiment(
+            recorded_state=AppState.FAILED,
+            streamed_output="Fatal Python error: Segmentation fault",
+            exit_code=139,
+        ),
+        _FakeExperiment(recorded_state=AppState.SUCCEEDED, exit_code=0),
+    ]
+
+    assert _launch(monkeypatch, tmp_path, attempts) == (0, 2)
+
+
+def test_unreadable_status_file_falls_back_to_nemo_run_state(monkeypatch, tmp_path, caplog):
+    """A status file that does not parse leaves the verdict to nemo-run's state."""
+    caplog.set_level(logging.INFO)
+    attempt = _FakeExperiment(
+        recorded_state=AppState.FAILED, streamed_output="2428 passed", status_file_text=""
+    )
+
+    assert _launch(monkeypatch, tmp_path, [attempt]) == (1, 1)
+    assert f"status_{CONTAINER_NAME}.out=unreadable" in caplog.text
+
+
+def test_exit_code_settles_state_that_never_turns_terminal(monkeypatch, tmp_path):
+    """A recorded exit code settles an attempt whose re-queried state never turns terminal."""
+    clock = _FakeClock()
+    attempt = _FakeExperiment(
+        recorded_state=AppState.RUNNING, streamed_output=PASSING_UNIT_TEST_OUTPUT, exit_code=0
+    )
+
+    assert _launch(monkeypatch, tmp_path, [attempt], clock) == (0, 1)
+
+
+def test_succeeded_state_survives_late_cancel_status(monkeypatch, tmp_path, caplog):
+    """A cancel that lands after the wait recorded SUCCEEDED does not fail or restart the job."""
+    caplog.set_level(logging.INFO)
+    attempt = _FakeExperiment(
+        recorded_state=AppState.SUCCEEDED,
+        streamed_output="Watchdog caught collective operation timeout",
+        wait_for_cancel=True,
+    )
+
+    assert _launch(monkeypatch, tmp_path, [attempt]) == (0, 1)
+    assert (
+        f"nemo-run state SUCCEEDED; container exit codes status_{CONTAINER_NAME}.out=1"
+        in caplog.text
+    )
+
+
+@pytest.mark.parametrize(
+    "nemo_run_state, exit_codes, verdict",
+    [
+        (AppState.FAILED, {"status_a.out": 0}, AppState.SUCCEEDED),
+        (AppState.UNKNOWN, {"status_a.out": 0}, AppState.SUCCEEDED),
+        (AppState.FAILED, {"status_a.out": 1}, AppState.FAILED),
+        (AppState.FAILED, {"status_a.out": 0, "status_b.out": 1}, AppState.FAILED),
+        (AppState.SUCCEEDED, {"status_a.out": 1}, AppState.SUCCEEDED),
+        (AppState.SUCCEEDED, {"status_a.out": 0, "status_b.out": 1}, AppState.SUCCEEDED),
+        (AppState.FAILED, {}, AppState.FAILED),
+        (AppState.PENDING, {}, AppState.PENDING),
+        (AppState.FAILED, {"status_a.out": 0, "status_b.out": None}, AppState.FAILED),
+    ],
+)
+def test_judge_attempt_lets_exit_codes_overturn_only_non_success(
+    nemo_run_state, exit_codes, verdict
+):
+    """Complete exit codes decide the verdict unless nemo-run already reported SUCCEEDED."""
+    assert launch_nemo_run_workload._judge_attempt(nemo_run_state, exit_codes) == verdict
+
+
+@pytest.mark.parametrize(
+    "text, exit_code",
+    [
+        ('{"id": "task-1-abc", "exit_code": "0"}\n', 0),
+        ('{"id": "task-1-abc", "exit_code": "137"}\n', 137),
+        ("", None),
+        ('{"id": "task-1-abc"}\n', None),
+        ('{"id": "task-1-abc", "exit_code": ""}\n', None),
+    ],
+)
+def test_read_exit_code_parses_nemo_run_status_file(tmp_path, text, exit_code):
+    """The status file nemo-run's container wrapper writes yields the task's exit code."""
+    _write_status_file(tmp_path, text)
+
+    assert (
+        launch_nemo_run_workload._read_exit_code(tmp_path / f"status_{CONTAINER_NAME}.out")
+        == exit_code
+    )

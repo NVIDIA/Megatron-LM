@@ -260,6 +260,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "standalone replay is in test_fused_activations. The DSv4 module tests cover static-spec "
         "construction and optional latent norms around the registered TE / RoPE / CSA kernels.",
     ),
+    KernelEntry(
+        name="beam_output_gate_and_router_gemm",
+        sources=("megatron/bridge/models/beam/modeling_beam/model.py",),
+        tests=(K + "test_beam_kernels.py",),
+        kind="torch.compile",
+        notes="Beam's apply_output_gate (jit_fuser) gates the attention output with "
+        "sigmoid(gate + per-head bias) in FP32; the bias gradient reduces over tokens and head width. "
+        "Its router GEMM runs in Torch for an FP32/FP64 router dtype and through TE's general_gemm "
+        "otherwise. test_beam_kernels.py replays both with input, weight and bias gradients.",
+    ),
     # ---------------------------------------------------------------- Megatron Triton fusions
     KernelEntry(
         name="fused_pad_routing_map",
@@ -512,7 +522,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Global-batch QB also compares histograms and the compact-output compatibility fallback. "
         "Micro/global-batch QB diagnostic bias and load observations replay byte-exactly. "
         "Fused aux_loss, seq_aux_loss and global_aux_loss replay their logged scalar, "
-        "input and router-weight gradients with fused TopK routing, and compare to the unfused reference.",
+        "input and router-weight gradients with fused TopK routing, and compare to the unfused reference. "
+        "Flex deepep/ncclep dense routing replays dense indices with compact probs gathered at them. "
+        "moe_router_fused_aux_scores (TE fused_topk_with_aux_loss_scores: per-token warp math, "
+        "integer-atomic token counts) replays compact probs, indices, expert-bias counts and gradients.",
     ),
     KernelEntry(
         name="moe_token_dispatchers",
@@ -782,7 +795,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="external-lib",
         notes="multi_tensor l2norm / scale (TE, apex or local fallback) and fused Adam; "
         "optimizer.py (gradient unscaling) and training/utils/common_utils.py (param / grad norm "
-        "logging) launch the same multi_tensor kernels through multi_tensor_applier. "
+        "logging) launch the same multi_tensor kernels through multi_tensor_applier. The opt-in "
+        "per-head split-QKV Muon update (batched Newton-Schulz per head width) is replayed in "
+        "test_optimizer_kernels.py. "
         "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies.",
     ),
     KernelEntry(
@@ -796,19 +811,26 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="ddp_grad_buffer_reductions",
-        sources=("megatron/core/distributed/param_and_grad_buffer.py",),
+        sources=(
+            "megatron/core/distributed/param_and_grad_buffer.py",
+            "megatron/core/distributed/param_gather.py",
+        ),
         tests=(
             C + "test_gpt_model.py",
             "tests/unit_tests/distributed/test_param_storage_copyback.py",
             "tests/unit_tests/distributed/test_gradient_scaling.py",
             "tests/unit_tests/rl/test_rl_utils.py",
+            "tests/unit_tests/test_layer_wise_optimizer.py",
         ),
         kind="external-lib",
         notes="NCCL reduce-scatter / all-gather; covered by the FSDP/DP cells of the model-level suite. "
         "Relocated parameter storage is checked exactly after all-gather and CUDA graph replay; "
         "the RL test checks exact classic-DDP reduce-scatter after gradient-buffer restoration. "
         "Token scaling is compared exactly with FP32 multiplication in eager and CUDA graph "
-        "replay, including changing factors and low-precision gradient buffers.",
+        "replay, including changing factors and low-precision gradient buffers. The LayerWise "
+        "all-reduce grad collective (all-reduced LayerWise buckets next to reduce-scattered "
+        "DistOpt buckets, uneven whole-param gathers with overlap) is replayed bit-exactly over "
+        "three training steps.",
     ),
     KernelEntry(
         name="nccl_allocator",
@@ -1071,7 +1093,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "test_fp8_determinism.py), NVFP4 quantize_master_weights (needs TE>=2.7 + Blackwell, "
         "uncovered) and the apex multi_tensor_scale used by Megatron-FSDP mixed precision "
         "(kernel replayed in test_optimizer_kernels.py). TP forward ordered-reduction dispatch "
-        "is replayed by test_ordered_reduce_kernels.py and the quantized TE row-linear tests.",
+        "is replayed by test_ordered_reduce_kernels.py and the quantized TE row-linear tests. "
+        "The whole-param BF16 -> MXFP8 / blockwise requantization of LayerWise gathers is "
+        "replayed in test_optimizer_kernels.py (blockwise on Hopper, MXFP8 on Blackwell).",
     ),
     KernelEntry(
         name="inference_mxfp8_quantization",
@@ -1270,6 +1294,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "training/decode numerical parity coverage in "
         "tests/unit_tests/transformer/experimental_attention_variant/test_dsa_gqa_inference.py, "
         "including empty/ragged requests, causal masks, and graph page-table refresh.",
+    ),
+    KernelEntry(
+        name="dsa_flashinfer_plan",
+        sources=("megatron/core/inference/contexts/attention_context/dsa_flashinfer_plan.py",),
+        tests=(K + "test_dsa_flashinfer_plan.py",),
+        kind="torch-op",
+        training_path=False,
+        notes="Per-step FlashInfer DSA page-table fill (one torch.add over the block table); the "
+        "rest of the step plan is built on the host.",
     ),
     # ---------------------------------------------------------------- DeepSeek sparse attention (TileLang)
     KernelEntry(
