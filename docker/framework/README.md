@@ -1,0 +1,85 @@
+# Framework images with MLM-owned Bridge
+
+Build the base and conversion Dockerfiles with the Megatron-LM repository root as the context.
+The context must include a clean, complete Git checkout and its `.git` directory.
+Do not use a source archive or a sparse checkout. Resolve the requested MCore
+branch, tag or commit once, check out that full SHA and pass both values:
+
+```bash
+MCORE_SHA=$(git rev-parse HEAD)
+docker build -f docker/framework/Dockerfile.fw_base \
+  --build-arg NEMO_FW_BASE_IMAGE="$PYTORCH_IMAGE" \
+  --build-arg FW_DEP_BUILDER=base --build-arg FW_BASE_FINAL=fw_toolkit_builder \
+  --build-arg VLLM_WHEEL_SRC=vllm_wheel_none -t framework-base .
+docker build -f docker/framework/Dockerfile.bridge \
+  --build-arg BASE_IMAGE=framework-base --build-arg MCORE_SHA="$MCORE_SHA" \
+  --build-arg MCORE_REF="$REQUESTED_MCORE_REF" --build-arg MBRIDGE_SHA="$SCRIPTS_SHA" \
+  -t framework-bridge .
+```
+
+`Dockerfile.bridge` installs the selected root `megatron-core[bridge]` project
+and lock in `/opt/Megatron-LM`. It also installs that lock's `test` group because
+MLM currently declares the conversion launcher's `nemo-run` dependency there;
+`torchx` is part of its locked dependency closure. The image checks both imports
+before verifying the selected package. The independent pinned source in
+`/opt/Megatron-Bridge` is a scripts checkout. It is not an installed distribution.
+Do not run that checkout's `uv sync`, preparation dispatcher or editable install,
+or add its `src` directory to `PYTHONPATH`.
+
+Use the image-owned dispatcher for conversion. It verifies the selected source
+in the worker interpreter, executes MLM's native conversion entry point and
+checks provenance again afterward. The standalone scripts need no patches:
+
+```bash
+BRIDGE_SOURCE_MODE=mcore /opt/venv/bin/python \
+  /opt/Megatron-LM/docker/framework/common/run_conversion.py roundtrip \
+  --device gpu --hf-model /path/to/local/model --tp 1 --pp 1 --ep 1 --etp 1
+```
+
+## Final-image prerequisite
+
+The final Framework assembly and its support project, including the Lightning
+stub dependency manifest, require a maintainer follow-up at their original paths.
+They are not part of this base/conversion change. Do not select
+`docker/framework/Dockerfile.fw_final` or activate final-image nightly/release jobs
+until that follow-up lands and its dependency and source guards are validated.
+The complete final assembly must keep both Megatron distributions excluded from
+dependency installation and verify source provenance after every installation.
+
+The image contains `/opt/NeMo-FW/bridge_source.json` and full revision labels.
+For each conversion run, create a fresh observed report in its artifact directory:
+
+```bash
+/opt/venv/bin/python /opt/NeMo-FW/bridge_source.py --output bridge_source.json
+```
+
+The verifier checks real `AutoBridge` imports and editable distribution metadata.
+Fixture tests verify the guard's behavior, not a real image or conversion run:
+
+```bash
+python -m unittest discover -s docker/framework/tests -v
+```
+
+## Runtime limits and activation prerequisites
+
+MLM's current Bridge package provides conversion APIs. It does not provide the
+standalone `training`, `recipes`, `perf_recipes` or `diffusion` APIs. These images
+are not a drop-in replacement for standalone Bridge training jobs.
+
+The maintainer final-assembly follow-up also needs validated runtime dependencies,
+including FlashAttention-4, Transformer Engine and system and virtualenv wandb.
+This minimal conversion layer does not build those kernels. Before activating
+this image stack, validate those dependencies in its chosen runtime layer and
+run the unchanged final import/security checks. Keep legacy training jobs on
+their existing image until their API migration is separately complete.
+
+Real image-build, nightly and release source-selection runs remain required;
+CPU context, syntax and fixture tests do not satisfy those execution criteria.
+
+## Code provenance
+
+The Framework base Dockerfile and its support inputs are adapted from
+[NVIDIA-NeMo/Megatron-Bridge](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/88c69034ade976b6fa21e9851c4d56b1274cb2ee/docker)
+at `88c69034ade976b6fa21e9851c4d56b1274cb2ee`, licensed under Apache-2.0.
+Each migrated file retains its original notices and identifies its source path.
+MLM's root project, root lock and existing Dockerfiles are unchanged.
