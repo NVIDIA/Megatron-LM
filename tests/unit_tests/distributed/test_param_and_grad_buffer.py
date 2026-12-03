@@ -1444,3 +1444,59 @@ def test_ub_pool_hook_reaches_dense_and_expert_buffers(grad_buffer_offload):
         assert _in_pool(dense_buffer.param_data, dense_buffer.param_nccl_mem_pool)
 
     Utils.destroy_model_parallel()
+
+
+def test_offload_to_cpu_allocates_pinned_host_buffer_directly():
+    """First offload allocates a pinned host tensor directly without an intermediate .cpu() copy."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    expected = torch.arange(16, dtype=torch.bfloat16, device=device)
+
+    buf = _ParamAndGradBuffer.__new__(_ParamAndGradBuffer)
+    buf.param_data = expected.clone()
+    buf.grad_data = torch.zeros(16, dtype=torch.float32, device=device)
+    buf.param_data_cpu = None
+    buf.param_data_size = 0
+    buf.grad_data_size = 0
+
+    orig_empty = torch.empty
+    empty_calls = []
+
+    def tracking_empty(*args, **kwargs):
+        empty_calls.append(kwargs.copy())
+        if not torch.cuda.is_available():
+            kwargs = {**kwargs, "pin_memory": False}
+        return orig_empty(*args, **kwargs)
+
+    with (
+        mock.patch.object(torch, "empty", side_effect=tracking_empty),
+        mock.patch.object(
+            torch.Tensor,
+            "cpu",
+            side_effect=AssertionError("should not allocate intermediate .cpu() copy"),
+        ),
+    ):
+        buf.offload_to_cpu(move_params=True, move_grads=True)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+        assert len(empty_calls) == 1
+        assert empty_calls[0]["device"] == "cpu"
+        assert empty_calls[0]["pin_memory"] is True
+        assert buf.param_data.storage().size() == 0
+        assert buf.grad_data.storage().size() == 0
+        if torch.cuda.is_available():
+            assert buf.param_data_cpu.is_pinned()
+        assert torch.equal(buf.param_data_cpu, expected.to("cpu"))
+
+        # Reload and offload a second time: should reuse existing param_data_cpu without re-allocating.
+        first_cpu_ptr = buf.param_data_cpu.data_ptr()
+        buf.reload_from_cpu(move_params=True, move_grads=True)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        assert torch.equal(buf.param_data, expected)
+
+        buf.offload_to_cpu(move_params=True, move_grads=True)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        assert len(empty_calls) == 1
+        assert buf.param_data_cpu.data_ptr() == first_cpu_ptr

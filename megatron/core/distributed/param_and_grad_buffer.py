@@ -1790,10 +1790,14 @@ class _ParamAndGradBuffer:
             self.grad_data.storage().resize_(0)
         if move_params and self.param_data is not None and self.param_data.storage().size() > 0:
             self.param_data_size = self.param_data.storage().size()
-            if self.param_data_cpu is not None:
-                self.param_data_cpu.copy_(self.param_data, non_blocking=True)
-            else:
-                self.param_data_cpu = self.param_data.cpu().pin_memory()
+            if self.param_data_cpu is None:
+                self.param_data_cpu = torch.empty(
+                    self.param_data.shape,
+                    dtype=self.param_data.dtype,
+                    device='cpu',
+                    pin_memory=True,
+                )
+            self.param_data_cpu.copy_(self.param_data, non_blocking=True)
             self.param_data.storage().resize_(0)
 
     def reload_from_cpu(self, move_params: bool = True, move_grads: bool = True):
