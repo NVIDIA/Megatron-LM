@@ -429,7 +429,9 @@ class ModelParallelConfig:
     """Enable the heterogeneous training."""
 
     hetero_pipeline_layer_split: list = None
-    """A list of lists, each sublist contains numbers of layers to be processed in the corresponding pipeline stages for one device type."""
+    """A list of lists, each sublist contains numbers of layers to be processed
+    in the corresponding pipeline stages for one device type.
+    """
     ######## FlagScale End ########
 
     def __post_init__(self):
@@ -452,15 +454,6 @@ class ModelParallelConfig:
 
         if self.autocast_dtype is None:
             self.autocast_dtype = self.params_dtype
-
-        if self.cross_entropy_loss_fusion and self.cross_entropy_fusion_impl == 'te':
-            warnings.warn(
-                "Transformer Engine cross entropy loss fusion has known stability issues. "
-                "Megatron-LM training args validation rejects this combination by default. "
-                "Use cross_entropy_fusion_impl='native', or disable cross_entropy_loss_fusion.",
-                UserWarning,
-                stacklevel=2,
-            )
 
         if self.defer_embedding_wgrad_compute and self.pipeline_model_parallel_size == 1:
             raise ValueError(
