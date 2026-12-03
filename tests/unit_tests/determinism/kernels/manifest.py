@@ -1231,6 +1231,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Deterministic learned-indexer SBHD forwards preserve key order and output bits across "
         "no-grad and training dispatch, including zero and positive sparse indexer loss.",
     ),
+    KernelEntry(
+        name="minimax_m3_vision_attention",
+        sources=("megatron/bridge/models/minimax_m3/modeling_minimax_m3_vl/model.py",),
+        tests=(K + "test_minimax_m3_vision_attention.py",),
+        kind="dispatch",
+        notes="The MiniMax-M3 vision tower calls F.scaled_dot_product_attention once per image or "
+        "video segment (BF16, head width 80), which PyTorch dispatches to its flash or "
+        "memory-efficient kernels. The replay covers two images and a two-frame video with the "
+        "input and parameter gradients under torch.use_deterministic_algorithms(True), as "
+        "--deterministic-mode sets it.",
+    ),
     # ---------------------------------------------------------------- Compressed sparse attention teacher LSE
     KernelEntry(
         name="csa_teacher_lse",
