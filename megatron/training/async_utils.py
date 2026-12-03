@@ -114,6 +114,8 @@ def maybe_finalize_async_save(blocking: bool = False, terminate=False):
         terminate (bool, optional): if True, the asynchronous queue will
                 be closed as the last action of this function.
     """
+    global _async_calls_queue
+
     if not get_run_config().checkpoint.async_save:
         return
 
@@ -130,6 +132,8 @@ def maybe_finalize_async_save(blocking: bool = False, terminate=False):
 
     if terminate and async_calls_queue is not None:
         async_calls_queue.close()
+        # Drop the closed queue so a repeated terminate call is a no-op.
+        _async_calls_queue = None
 
 
 def is_empty_async_queue() -> bool:
