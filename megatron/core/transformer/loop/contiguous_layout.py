@@ -45,7 +45,6 @@ def validate_contiguous_config(config):
         and config.loop_carrier == "gated_residual"
         and config.loop_exit_criterion == "fixed"
         and config.loop_reuse_sparse_kv
-        and config.loop_reuse_indexer
         and config.pipeline_model_parallel_size == 4
         and not config.virtual_pipeline_model_parallel_size
         and config.cuda_graph_impl == "none"

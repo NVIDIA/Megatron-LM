@@ -25,7 +25,7 @@ def config(**changes):
         loop_carrier="gated_residual",
         loop_exit_criterion="fixed",
         loop_reuse_sparse_kv=True,
-        loop_reuse_indexer=True,
+        loop_reuse_indexer=False,
         pipeline_model_parallel_size=4,
         virtual_pipeline_model_parallel_size=None,
         cuda_graph_impl="none",
