@@ -347,6 +347,48 @@ def test_hybrid_state_dict_tracks_refreshed_master(
     assert saved is optimizer.param_to_inner_param[param]
 
 
+@pytest.mark.parametrize("active", [None, 0, 1])
+def test_hybrid_restore_preserves_lazy_adam_state(active: int | None) -> None:
+    def construct():
+        params = [
+            nn.Parameter(torch.tensor([value], device="cuda", dtype=torch.bfloat16))
+            for value in (1.0, 2.0)
+        ]
+        optimizer = HybridDeviceOptimizer(
+            params,
+            offload_fraction=0.5,
+            cpu_optimizer_cls=AdamW,
+            gpu_optimizer_cls=AdamW,
+            param_update_in_fp32=True,
+            overlap_cpu_optimizer_d2h_h2d=False,
+            lr=0.01,
+        )
+        return params, optimizer
+
+    source, optimizer = construct()
+    if active is not None:
+        source[active].grad = torch.ones_like(source[active])
+        optimizer.step()
+    restored, resumed = construct()
+    for old, new in zip(source, restored):
+        new.data.copy_(old)
+    resumed.load_state_dict(deepcopy(optimizer.state_dict()))
+    for i, param in enumerate(restored):
+        assert (param in resumed.state) == (i == active)
+
+    # All parameters now receive a gradient. Previously inactive parameters must
+    # initialize Adam at step one, while the active parameter continues at step two.
+    for params, owner in ((source, optimizer), (restored, resumed)):
+        for i, param in enumerate(params):
+            param.grad = torch.full_like(param, 0.25 * (i + 1))
+        owner.step()
+    for i, (old, new) in enumerate(zip(source, restored)):
+        assert torch.equal(old, new)
+        assert resumed.state[new]["step"].item() == (2 if i == active else 1)
+        for key in ("exp_avg", "exp_avg_sq", "master_param"):
+            assert torch.equal(optimizer.state[old][key], resumed.state[new][key])
+
+
 def test_load_state_dict_with_native_fp32_param():
     """Round-trip state for a BF16 toy net with a parameter marked to stay in FP32."""
     model = Fp32MarkedToyNet().cuda()
