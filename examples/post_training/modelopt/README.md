@@ -228,7 +228,8 @@ Face format used for inference with vLLM, TensorRT-LLM, and SGLang. Provide the
 checkpoint through `${MLM_MODEL_CKPT}` and set `${EXPORT_DIR}` to the export
 destination. `${HF_MODEL_CKPT}` provides the Hugging Face config and tokenizer.
 Megatron-Bridge (`megatron/bridge`) writes the export at any `TP`, `EP` and
-`PP`, with the quantization config in `config.json`.
+`PP`, with the quantization config in `config.json`. It exports from GPU, so
+raise `TP` (or `PP`) for models that don't fit; the old exporter ran on CPU.
 
 ```sh
 \
@@ -241,7 +242,7 @@ Megatron-Bridge (`megatron/bridge`) writes the export at any `TP`, `EP` and
 Until Megatron-Bridge supports them, these checkpoints are exported with ModelOpt's
 deprecated `export_mcore_gpt_to_hf` instead, which needs `TP=1`:
 
-- EAGLE checkpoints (the draft module is exported).
+- EAGLE / Medusa checkpoints (the draft module is exported).
 - GGML / IQ formats, which also need `PP=1`.
 - KV-cache quantization (`--export-kv-cache-quant`), and other quantizers or
   weight formats Megatron-Bridge can't pack.
@@ -253,8 +254,10 @@ To export for the vLLM fake-quant example in
 `modelopt/examples/vllm_serve/vllm_serve_fakequant.py`, add
 `--export-vllm-fq`. Megatron-Bridge folds the weight quantizers into BF16
 weights and writes the enabled activation and KV-cache quantizers to
-`quantizer_state.pth` and `quant_recipe.yaml`, for architectures
-`megatron/bridge` supports:
+`quantizer_state.pth` and `quant_recipe.yaml`. ModelOpt's
+`export_mcore_gpt_to_hf_vllm_fq` writes it instead, at `TP=1`, for EAGLE /
+Medusa checkpoints, architectures `megatron/bridge` has no bridge for, and
+`--modelopt-megatron-exporter`:
 
 ```sh
 \

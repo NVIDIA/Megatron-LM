@@ -4,9 +4,11 @@
 
 Megatron-Bridge (``megatron.bridge``) writes the export at any TP / EP / PP. ModelOpt's
 deprecated ``export_mcore_gpt_to_hf`` writes it, at TP=1, only for what Megatron-Bridge can't
-export yet: EAGLE draft modules, GGML / IQ formats (also PP=1), KV-cache quantizers and other
-quantizers or weight formats it can't pack, architectures it has no bridge for, ModelOpt older
-than 0.49, and ``--modelopt-megatron-exporter``.
+export yet: speculative-decoding (EAGLE / Medusa) modules, GGML / IQ formats (also PP=1),
+KV-cache quantizers and other quantizers or weight formats it can't pack, architectures it has no
+bridge for, ModelOpt older than 0.49, and ``--modelopt-megatron-exporter``. With
+``--export-vllm-fq``, ModelOpt's ``export_mcore_gpt_to_hf_vllm_fq`` writes it, at TP=1, for
+speculative-decoding modules, architectures with no bridge and ``--modelopt-megatron-exporter``.
 """
 
 import inspect
@@ -59,8 +61,8 @@ def add_modelopt_export_args(parser):
     group.add_argument(
         "--export-extra-modules",
         action="store_true",
-        help="Export extra modules such as EAGLE with ModelOpt's exporter. Implied when the "
-        "checkpoint has an EAGLE module.",
+        help="Export extra modules such as EAGLE or Medusa with ModelOpt's exporter. Implied "
+        "when the checkpoint has one.",
     )
     group.add_argument(
         "--pretrained-model-name",
@@ -78,8 +80,7 @@ def add_modelopt_export_args(parser):
     group.add_argument(
         "--modelopt-megatron-exporter",
         action="store_true",
-        help="Export with ModelOpt's deprecated Megatron exporter (TP=1) instead of "
-        "Megatron-Bridge.",
+        help="Export with ModelOpt's Megatron exporters (TP=1) instead of Megatron-Bridge.",
     )
     group.add_argument(
         "--no-clamp-kv-scales",
@@ -113,13 +114,18 @@ def modelopt_exporter_reason(
 ) -> tuple[str | None, bool, bool]:
     """Why Megatron-Bridge can't export this checkpoint (None if it can), alike on every rank.
 
-    Also returns whether the checkpoint has GGML / IQ formats, which need TP=1 and PP=1, and
-    whether it has an EAGLE module, which only the last pipeline stage holds.
+    Also returns whether the checkpoint has GGML / IQ formats, which need TP=1 and PP=1 in
+    ModelOpt's unified exporter, and whether it has a speculative-decoding module, which only the
+    last pipeline stage holds.
     """
     # Pipeline stages hold different layers: agree on every rank's findings first.
     flags = torch.tensor(
         [
-            any(hasattr(unwrap_model(chunk), "eagle_module") for chunk in model),
+            any(
+                hasattr(unwrap_model(chunk), "eagle_module")
+                or hasattr(unwrap_model(chunk), "medusa_heads")
+                for chunk in model
+            ),
             MODELOPT_SUPPORTS_BRIDGE_EXPORT
             and any(uses_iq_quantization(unwrap_model(chunk)) for chunk in model),
             MODELOPT_SUPPORTS_BRIDGE_EXPORT and (weight := unpackable_weight(model)) is not None,
@@ -128,27 +134,30 @@ def modelopt_exporter_reason(
         device=torch.cuda.current_device(),
     )
     torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
-    eagle, ggml, unpackable = (bool(flag) for flag in flags.tolist())
+    speculative, ggml, unpackable = (bool(flag) for flag in flags.tolist())
     if args.modelopt_megatron_exporter:
-        return "--modelopt-megatron-exporter", ggml, eagle
-    if eagle:
-        return "the checkpoint has an EAGLE draft module", ggml, eagle
-    if args.export_extra_modules:
-        return "--export-extra-modules", ggml, eagle
-    if ggml:
-        return "the checkpoint has GGML / IQ formats", ggml, eagle
-    if not MODELOPT_SUPPORTS_BRIDGE_EXPORT:
-        return "Megatron-Bridge's quantized export needs ModelOpt 0.49 or newer", ggml, eagle
-    if not AutoBridge.can_handle(args.pretrained_model_name, trust_remote_code=trust_remote_code):
+        reason = "--modelopt-megatron-exporter"
+    elif speculative:
+        reason = "the checkpoint has a speculative-decoding module"
+    elif args.export_extra_modules:
+        reason = "--export-extra-modules"
+    elif not AutoBridge.can_handle(args.pretrained_model_name, trust_remote_code=trust_remote_code):
         reason = f"Megatron-Bridge doesn't support {args.pretrained_model_name}'s architecture"
-        return reason, ggml, eagle
-    if unpackable:
-        return f"Megatron-Bridge can't pack {weight or 'a weight on another rank'}", ggml, eagle
-    try:
-        check_exportable_quantizers(model)  # collective: raises on every rank
-    except RuntimeError as e:
-        return str(e), ggml, eagle
-    return None, ggml, eagle
+    elif args.export_vllm_fq:
+        reason = None  # Megatron-Bridge folds every weight format and saves the quantizers.
+    elif ggml:
+        reason = "the checkpoint has GGML / IQ formats"
+    elif not MODELOPT_SUPPORTS_BRIDGE_EXPORT:
+        reason = "Megatron-Bridge's quantized export needs ModelOpt 0.49 or newer"
+    elif unpackable:
+        reason = f"Megatron-Bridge can't pack {weight or 'a weight on another rank'}"
+    else:
+        try:
+            check_exportable_quantizers(model)  # collective: raises on every rank
+            reason = None
+        except RuntimeError as e:
+            reason = str(e)
+    return reason, ggml, speculative
 
 
 def export_vllm_fq(bridge, model: list, export_dir: str) -> None:
@@ -168,16 +177,19 @@ def export_vllm_fq(bridge, model: list, export_dir: str) -> None:
     torch.distributed.barrier()
 
 
-def export_modelopt(model: list, args, trust_remote_code: bool, eagle: bool) -> None:
-    """Export with ModelOpt's deprecated Megatron exporter at TP=1."""
+def export_modelopt(model: list, args, trust_remote_code: bool, speculative: bool) -> None:
+    """Export with ModelOpt's Megatron exporter (the vLLM fake-quant one for --export-vllm-fq)."""
     unwrapped_model = unwrap_model(model)[0]
+    export_fn = (
+        mtex.export_mcore_gpt_to_hf_vllm_fq if args.export_vllm_fq else mtex.export_mcore_gpt_to_hf
+    )
     export_kwargs = {
-        "export_extra_modules": args.export_extra_modules or eagle,
+        "export_extra_modules": args.export_extra_modules or speculative,
         "dtype": torch.bfloat16,
         "export_dir": args.export_dir,
         "moe_router_dtype": unwrapped_model.config.moe_router_dtype,
     }
-    parameters = inspect.signature(mtex.export_mcore_gpt_to_hf).parameters
+    parameters = inspect.signature(export_fn).parameters
     if "trust_remote_code" in parameters:
         export_kwargs["trust_remote_code"] = trust_remote_code
     if "clamp_kv_cache_scales" in parameters:
@@ -185,9 +197,9 @@ def export_modelopt(model: list, args, trust_remote_code: bool, eagle: bool) -> 
     elif not args.clamp_kv_scales:
         raise RuntimeError(
             "--no-clamp-kv-scales requires a ModelOpt version that supports "
-            "export_mcore_gpt_to_hf(..., clamp_kv_cache_scales=False)."
+            f"{export_fn.__name__}(..., clamp_kv_cache_scales=False)."
         )
-    mtex.export_mcore_gpt_to_hf(unwrapped_model, args.pretrained_model_name, **export_kwargs)
+    export_fn(unwrapped_model, args.pretrained_model_name, **export_kwargs)
 
 
 if __name__ == "__main__":
@@ -208,8 +220,6 @@ if __name__ == "__main__":
 
     args = get_args()
     trust_remote_code = cfg.tokenizer.trust_remote_code
-    if args.export_vllm_fq and args.modelopt_megatron_exporter:
-        raise ValueError("--modelopt-megatron-exporter doesn't apply to --export-vllm-fq.")
 
     # Meta device initialization for ParallelLinear only works if using cpu initialization.
     # Meta device initialization is used such that models can be materialized in low-precision
@@ -230,18 +240,8 @@ if __name__ == "__main__":
     else:
         raise ValueError(f"Invalid load checkpoint directory: {cfg.checkpoint.load}")
 
-    # The vLLM fake-quant export always goes through Megatron-Bridge.
-    reason, ggml, eagle = None, False, False
-    if not args.export_vllm_fq:
-        reason, ggml, eagle = modelopt_exporter_reason(model, args, trust_remote_code)
+    reason, ggml, speculative = modelopt_exporter_reason(model, args, trust_remote_code)
     if reason is None:
-        if args.export_vllm_fq and not AutoBridge.can_handle(
-            args.pretrained_model_name, trust_remote_code=trust_remote_code
-        ):
-            raise ValueError(
-                f"--export-vllm-fq: Megatron-Bridge doesn't support {args.pretrained_model_name}'s "
-                "architecture."
-            )
         bridge = AutoBridge.from_hf_pretrained(
             args.pretrained_model_name, trust_remote_code=trust_remote_code
         )
@@ -252,13 +252,19 @@ if __name__ == "__main__":
         else:
             bridge.save_hf_pretrained_modelopt(model, args.export_dir)
     else:
-        parallelism = "TP=1 and PP=1" if ggml else "TP=1"
+        exporter = (
+            "export_mcore_gpt_to_hf_vllm_fq"
+            if args.export_vllm_fq
+            else "deprecated export_mcore_gpt_to_hf"
+        )
+        needs_pp1 = ggml and not args.export_vllm_fq
+        parallelism = "TP=1 and PP=1" if needs_pp1 else "TP=1"
         if args.tensor_model_parallel_size != 1 or (
-            ggml and args.pipeline_model_parallel_size != 1
+            needs_pp1 and args.pipeline_model_parallel_size != 1
         ):
             raise ValueError(
                 f"Megatron-Bridge can't export this checkpoint ({reason}), and ModelOpt's "
-                f"Megatron exporter needs {parallelism}: export with {parallelism}."
+                f"{exporter} needs {parallelism}: export with {parallelism}."
             )
-        print_rank_0(f"Exporting with ModelOpt's deprecated export_mcore_gpt_to_hf ({reason}).")
-        export_modelopt(model, args, trust_remote_code, eagle)
+        print_rank_0(f"Exporting with ModelOpt's {exporter} ({reason}).")
+        export_modelopt(model, args, trust_remote_code, speculative)
