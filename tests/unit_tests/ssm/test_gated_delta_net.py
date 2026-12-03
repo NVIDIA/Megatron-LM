@@ -453,6 +453,8 @@ class TestFusedPreGatedDeltaRule:
             unfused_outputs,
             atol=1e-3,
             rtol=1e-3,
+            # Fused and unfused L2 reductions can round Q/K to adjacent BF16
+            # values. One ULP can be as large as 2**-7 relative to the value.
             output_tolerances={"query": (1e-3, 8e-3), "key": (1e-3, 8e-3), "g": (1e-3, 3e-3)},
         )
 
