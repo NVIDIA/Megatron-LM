@@ -161,6 +161,45 @@ def test_dsa_weights_projection_replays():
     assert outputs["out"].dtype == torch.float32
 
 
+@pytest.mark.parametrize("precision", ["bf16", "fp8"])
+def test_dsa_indexer_scoring_replays(precision):
+    """Replay the cuDNN DSA indexer scoring choke point for BF16 and FP8 precision."""
+    from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels as kern
+
+    capability = torch.cuda.get_device_capability()
+    if capability < (9, 0):
+        pytest.skip("cuDNN DSA scoring requires SM90+ (Hopper or later)")
+    if precision == "fp8" and capability[0] != 9:
+        pytest.skip("Native per-vector FP8 scoring requires SM90 (Hopper)")
+    try:
+        from cudnn import DSA  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"cuDNN DSA bindings unavailable: {exc}")
+
+    kern._ensure_dsa_namespace()
+    seeded()
+    b, sq, sk, h, d = 1, 128, 128, 32, 128
+    q = torch.randn(b, sq, h, d, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(b, sk, 1, d, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(b, sq, h, device="cuda", dtype=torch.bfloat16)
+
+    assert_replays_bit_exact(
+        lambda query, key, weights: kern._indexer_forward(
+            query,
+            key,
+            weights,
+            ratio=kern._INDEXER_RATIO,
+            sm_scale=kern._INDEXER_SOFTMAX_SCALE,
+            scoring_precision=precision,
+        )["scores"],
+        (q.float(), k.float(), w.float() * (h**-0.5) * (d**-0.5)),
+        replays=3,
+        backward=False,
+        contention=True,
+        what=f"DSA indexer scoring {precision}",
+    )
+
+
 def test_dsa_kpool_chunked_selection_replays(monkeypatch):
     """Replay the fixed-memory KPool score and top-k path across query chunks."""
     from megatron.core.transformer.experimental_attention_variant import dsa

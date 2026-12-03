@@ -53,6 +53,7 @@ def test_dsa_indexer_runtime_cp_rope_replays(fused_rope, last_rank):
             apply_rope_fusion=fused_rope,
             rotary_interleaved=False,
             dsa_indexer_rope_interleaved=False,
+            dsa_indexer_scoring_precision="bf16",
         ),
     )
     hidden = torch.randn(320, 1, 2, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
