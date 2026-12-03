@@ -2139,11 +2139,7 @@ def _deepgemm_packed_thd_logits(
 
 
 def _deepgemm_row_chunks(
-    n_rows: int,
-    num_heads: int,
-    *,
-    score_width: int = 0,
-    scratch_bytes: Optional[int] = None,
+    n_rows: int, num_heads: int, *, score_width: int = 0, scratch_bytes: Optional[int] = None
 ) -> list[tuple[int, int]]:
     """Partition independent queries by kernel limits and physical BF16 score bytes.
 
@@ -3248,8 +3244,7 @@ def _indexer_topk_bshd(
         ).mul_(sk)
         packed_max_seqlen_q = packed_max_seqlen_k = sk
         scoring_plan = IndexerScoringDecision(
-            IndexerScoringPlan.PACKED_THD_GENERAL,
-            "one SBHD sequence in canonical zigzag CP order",
+            IndexerScoringPlan.PACKED_THD_GENERAL, "one SBHD sequence in canonical zigzag CP order"
         )
     elif (
         packed_scorer
@@ -3906,7 +3901,9 @@ def run_kpool_pool_topk(
             deterministic=deterministic,
             options=options,
         )
-    runs = [] if packed_cu_seqlens is not None else _normalize_kpool_query_runs(query_runs, num_pools)
+    runs = (
+        [] if packed_cu_seqlens is not None else _normalize_kpool_query_runs(query_runs, num_pools)
+    )
     for run_start, run_end, run_position, key_start, key_count in runs:
         if run_end == run_start:
             continue

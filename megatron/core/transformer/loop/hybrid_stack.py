@@ -110,6 +110,8 @@ from megatron.core.transformer.loop.guards import (
     RING_ROW_DEPTHS,
     LoopRingChunk,
     LoopRoles,
+    fixed_glm_loop,
+    fixed_glm_standard,
     has_dsv4_attention,
     has_module_gtp_shards,
     is_ring_loop_config,
@@ -123,8 +125,6 @@ from megatron.core.transformer.loop.guards import (
     validate_loop_carrier_stack,
     validate_loop_gtp_shards,
     validate_loop_mtp_pattern,
-    fixed_glm_loop,
-    fixed_glm_standard,
     validate_loop_ring_config,
     validate_loop_row_depths,
     validate_loop_stack_construction,
@@ -609,8 +609,7 @@ class LoopHybridStack(HybridStack):
             )
             for phase, value in zip(("forward", "backward", "recompute"), self._work):
                 self.loop_metrics[f"loop {phase} flops per token"] = (
-                    _metric_scalar(value, hidden_states.device)
-                    / tokens
+                    _metric_scalar(value, hidden_states.device) / tokens
                 )
             # Carrier diagnostics (enable_carrier_diagnostics): merged, never rebound. Every
             # round 1..loop_iterations has its metric (the loss-dict reduction needs one key set
@@ -932,7 +931,9 @@ class LoopHybridStack(HybridStack):
         # from a Python scalar can copy via pageable host memory during capture.
         self.loop_metrics = {
             "loop depth": torch.full((), float(depth), dtype=torch.float32, device=device),
-            "loop active token layers": torch.full((), rows * core, dtype=torch.float32, device=device),
+            "loop active token layers": torch.full(
+                (), rows * core, dtype=torch.float32, device=device
+            ),
             "loop backward token layers": torch.full(
                 (), rows * core if grad else 0.0, dtype=torch.float32, device=device
             ),
@@ -1204,8 +1205,7 @@ class LoopHybridStack(HybridStack):
                         lap = 0 if start == 0 else self.config.loop_iterations + 1
                         stride = _local_glm_visit_stride(self.config, lap)
                     x = self._checkpointed_blocks(
-                        x, None, start, split, ctx, label,
-                        block_stride=stride,
+                        x, None, start, split, ctx, label, block_stride=stride
                     )
                 if retain_sublayers:
                     x = self._run_range(x, split, end, ctx, label)
@@ -1444,7 +1444,9 @@ class LoopHybridStack(HybridStack):
 
     def _ring_global_sequence(self, local_sequence):
         """Issued document extent for fixed-shape work counters, including packed subgroups."""
-        return getattr(self, "ring_issued_sequence", local_sequence * self.config.context_parallel_size)
+        return getattr(
+            self, "ring_issued_sequence", local_sequence * self.config.context_parallel_size
+        )
 
     def head_work_terms(self, tokens, squared_lengths, sequence):
         """``(forward work, backward factor)`` of the output layer and the MTP depths, in the
@@ -1623,6 +1625,7 @@ class LoopHybridStack(HybridStack):
                                 state, None, core_start, core_end, ctx, round_label, null_owner=True
                             )
                         else:
+
                             def null_round(h, start=core_start, end=core_end):
                                 return self._run_null_experts(h, start, end)
 
@@ -1740,7 +1743,9 @@ class LoopHybridStack(HybridStack):
                         state,
                         embedding,
                         label=f"{label}/loop={step + 1}",
-                        round_ends_in_layer=online or separate_gate or not (injection_carrier or gated),
+                        round_ends_in_layer=online
+                        or separate_gate
+                        or not (injection_carrier or gated),
                     )
                 else:
                     updated = recurrence(state, embedding)
@@ -1760,9 +1765,12 @@ class LoopHybridStack(HybridStack):
                 realized = step + 1
                 if realized < depth:
                     stop, score = online_exit_decision(
-                        self.config, state, realized,
+                        self.config,
+                        state,
+                        realized,
                         valid=None if ctx.padding_mask is None else ~ctx.padding_mask,
-                        cp_group=self.pg_collection.cp, return_score=True,
+                        cp_group=self.pg_collection.cp,
+                        return_score=True,
                     )
                     scores.append(score[0])
                     # Copy the home flag and the EP maximum together after the collective.

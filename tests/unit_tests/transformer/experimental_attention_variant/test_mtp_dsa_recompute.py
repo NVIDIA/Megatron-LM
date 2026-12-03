@@ -534,9 +534,9 @@ def test_real_mtp_block_full_recompute_replays_computing_indexer_loss(monkeypatc
 @pytest.mark.launch_on_gb200
 def test_hybrid_seven_depths_share_dsa_and_preserve_gradients():
     """Seven uses of one /DE with native CP2. Compare selective and whole-depth replay."""
+    from megatron.core import parallel_state
     from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
     from megatron.core.process_groups_config import ProcessGroupCollection
-    from megatron.core import parallel_state
 
     if Utils.world_size < 2:
         pytest.skip("The hybrid shared-MTP gate needs CP2")

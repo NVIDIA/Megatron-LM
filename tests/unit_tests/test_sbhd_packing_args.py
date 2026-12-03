@@ -273,7 +273,9 @@ def test_pretrain_hybrid_padding_mask_switch_and_dataset_config(monkeypatch):
     config = pretrain_hybrid.core_gpt_dataset_config_from_args(args, tokenizer=tokenizer)
     assert config.sbhd_document_packing and config.sbhd_packing_open_rows == 64
     args.sbhd_document_packing = False
-    assert not pretrain_hybrid.core_gpt_dataset_config_from_args(args, tokenizer=tokenizer).sbhd_document_packing
+    assert not pretrain_hybrid.core_gpt_dataset_config_from_args(
+        args, tokenizer=tokenizer
+    ).sbhd_document_packing
 
 
 @pytest.mark.parametrize(
@@ -302,7 +304,9 @@ def test_model_config_backstop(monkeypatch, variant, loop_architecture, backend,
         mtp_num_layers=None,
         cuda_graph_impl="none",
     )
-    monkeypatch.setattr(pretrain_hybrid, "get_run_config", lambda: Namespace(model=Namespace(transformer=built)))
+    monkeypatch.setattr(
+        pretrain_hybrid, "get_run_config", lambda: Namespace(model=Namespace(transformer=built))
+    )
     pretrain_hybrid._check_sbhd_packing_model_config(Namespace(sbhd_document_packing=False))
     if match is None:
         pretrain_hybrid._check_sbhd_packing_model_config(Namespace(sbhd_document_packing=True))
@@ -407,7 +411,6 @@ def test_seq_aux_loss_mbs_warning(monkeypatch):
 
 def test_unwired_entry_points_raise(monkeypatch):
     import pretrain_gpt
-
     from megatron.training import global_vars
 
     dataset = Namespace(sbhd_document_packing=True, varlen_sbhd_validation=False)

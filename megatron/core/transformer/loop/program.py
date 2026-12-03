@@ -570,7 +570,9 @@ class OnlineExitCriterion(ExitCriterion):
         # authority to change the live queue or the original sample's exit.
         if isinstance(r, int) and r == self.config.loop_iterations:
             self.last_score = None
-            return CriterionStep(torch.ones(state.shape[1], dtype=torch.bool, device=state.device), crit_state)
+            return CriterionStep(
+                torch.ones(state.shape[1], dtype=torch.bool, device=state.device), crit_state
+            )
         stop, self.last_score = online_exit_decision(
             self.config, state, r, valid=valid, cp_group=self.cp_group, return_score=True
         )
@@ -820,8 +822,11 @@ class LoopProgram:
         self.dtype = torch.float32 if config.fp32_residual_connection else config.params_dtype
         self.check_ports = check_ports
         self.criterion = (
-            exit_criterion if exit_criterion is not None
-            else build_exit_criterion(config, getattr(getattr(hybrid, "pg_collection", None), "cp", None))
+            exit_criterion
+            if exit_criterion is not None
+            else build_exit_criterion(
+                config, getattr(getattr(hybrid, "pg_collection", None), "cp", None)
+            )
         )
         if isinstance(self.criterion, SampledDepthCriterion) and (
             len(self.criterion.probs) != self.max_rounds

@@ -1702,6 +1702,7 @@ class RandomSTE(torch.autograd.Function):
         Returns:
             torch.Tensor: The random logits.
         """
+
         def draw():
             with get_cuda_rng_tracker().fork(get_expert_parallel_rng_tracker_name()):
                 return logits.clone().normal_()

@@ -2504,6 +2504,7 @@ def test_sparse_score_recompute_topk_alignment(monkeypatch, sm):
 
 def test_dsa_fwd_flash_mla_pads_topk_to_flashmla_block(monkeypatch):
     from contextlib import nullcontext
+
     monkeypatch.setattr(torch.cuda.nvtx, "range", lambda *args: nullcontext())
     seen = {}
 
@@ -4687,11 +4688,25 @@ def test_fused_qk_topk_backward_matches_direct_apply_arity(num_inputs: int) -> N
 def test_cudnn_sbhd_zigzag_uses_absolute_causal_key_prefixes(monkeypatch, cp_rank):
     cp_size, sq, topk = 16, 8, 6
     sk = sq * cp_size
-    query_pos = torch.arange(sk).view(2 * cp_size, -1)[[cp_rank, 2 * cp_size - 1 - cp_rank]].flatten()
+    query_pos = (
+        torch.arange(sk).view(2 * cp_size, -1)[[cp_rank, 2 * cp_size - 1 - cp_rank]].flatten()
+    )
     starts, ends = torch.zeros_like(query_pos), query_pos + 1
     calls = []
 
-    def score(q, k, w, seq_lens, k_count, with_scores, *, query_causal_start, deterministic, topk_backend, topk_scratch_bytes):
+    def score(
+        q,
+        k,
+        w,
+        seq_lens,
+        k_count,
+        with_scores,
+        *,
+        query_causal_start,
+        deterministic,
+        topk_backend,
+        topk_scratch_bytes,
+    ):
         calls.append((query_causal_start, k.size(1)))
         scores = k[:, :, 0, 0].unsqueeze(1).expand(-1, q.size(1), -1)
         scores = scores.masked_fill(scores >= seq_lens.view(1, -1, 1), -torch.inf)
@@ -4737,9 +4752,11 @@ def test_cudnn_real_kernel_sbhd_zigzag_selection_and_loss_gradients(monkeypatch,
     cp_size, sq, sk, topk = 2, 64, 128, 32
     half = sq // 2
     # Construct absolute positions independently of the production segment scorer.
-    query_pos = torch.arange(sk, device=device).view(2 * cp_size, half)[
-        [cp_rank, 2 * cp_size - 1 - cp_rank]
-    ].flatten()
+    query_pos = (
+        torch.arange(sk, device=device)
+        .view(2 * cp_size, half)[[cp_rank, 2 * cp_size - 1 - cp_rank]]
+        .flatten()
+    )
     starts = torch.zeros_like(query_pos, dtype=torch.int32)
     ends = (query_pos + 1).int()
     query = torch.randn(sq, 1, 64, 576, **options)

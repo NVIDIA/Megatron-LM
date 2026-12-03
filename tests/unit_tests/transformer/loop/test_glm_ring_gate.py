@@ -215,7 +215,9 @@ def test_stratified_laps_skip_exited_core_and_backpropagate_two_sparse_reads(
         torch.testing.assert_close(check.grad, ref.grad)
 
 
-@pytest.mark.parametrize("width, bounds", [(1, [(i, i + 1) for i in range(6)]), (4, [(0, 4), (4, 6)])])
+@pytest.mark.parametrize(
+    "width, bounds", [(1, [(i, i + 1) for i in range(6)]), (4, [(0, 4), (4, 6)])]
+)
 def test_full_uniform_groups_remain_local_and_replay_in_reverse(width, bounds):
     from functools import partial
 

@@ -53,7 +53,9 @@ def _discover_local_layers(model):
                 # An ordinary MTP layer owns a TransformerLayer, while a hybrid
                 # /DE depth owns a stack of separately executable sublayers.
                 physical = (
-                    model_layer.layers if getattr(mtp_layer, "is_hybrid_mtp", False) else (model_layer,)
+                    model_layer.layers
+                    if getattr(mtp_layer, "is_hybrid_mtp", False)
+                    else (model_layer,)
                 )
                 local_layers.extend((layer, True, chunk_with_decoder) for layer in physical)
     return local_layers

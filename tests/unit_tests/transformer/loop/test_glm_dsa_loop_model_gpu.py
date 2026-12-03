@@ -45,7 +45,7 @@ def _config(
     loop_iterations=2,
     prelude=10,
     coda=6,
-    **loop_options
+    **loop_options,
 ):
     return MLATransformerConfig(
         num_layers=num_layers,
@@ -227,18 +227,20 @@ def _run(model, rows, reuse, monkeypatch):
     return [loss.detach() for loss in losses], grads
 
 
-@pytest.mark.parametrize(
-    "reuse,visit_groups", [(False, None), (True, None), (True, [8, 4, 2, 8])]
-)
+@pytest.mark.parametrize("reuse,visit_groups", [(False, None), (True, None), (True, [8, 4, 2, 8])])
 def test_native_two_pass_training_with_checkpointed_groups(reuse, visit_groups, monkeypatch):
     torch.manual_seed(54)
     reference = _model(reuse, False)
     full = (
         dict(
-            recompute_granularity="full", recompute_method="uniform", recompute_num_layers=8,
-            loop_ring_recompute_group_sizes=visit_groups, loop_recompute_ring_gates=True,
+            recompute_granularity="full",
+            recompute_method="uniform",
+            recompute_num_layers=8,
+            loop_ring_recompute_group_sizes=visit_groups,
+            loop_recompute_ring_gates=True,
         )
-        if visit_groups is not None else {}
+        if visit_groups is not None
+        else {}
     )
     checkpointed = _model(reuse, True, **full)
     for block_index, layer in enumerate(checkpointed.decoder.layers):

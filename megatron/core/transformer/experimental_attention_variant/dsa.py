@@ -47,9 +47,6 @@ from megatron.core.transformer.experimental_attention_variant.dsa_layout import 
 from megatron.core.transformer.experimental_attention_variant.dsa_logging import (
     DSAIndexerLossLoggingHelper,
 )
-from megatron.core.transformer.experimental_attention_variant.head_batched_matmul import (
-    head_batched_matmul,
-)
 from megatron.core.transformer.experimental_attention_variant.dsa_loop_kv import (
     compact_loop_source_topk,
     gather_packed_window_kv,
@@ -57,6 +54,9 @@ from megatron.core.transformer.experimental_attention_variant.dsa_loop_kv import
     packed_window_positions,
     two_bank_topk,
     zigzag_window_positions,
+)
+from megatron.core.transformer.experimental_attention_variant.head_batched_matmul import (
+    head_batched_matmul,
 )
 from megatron.core.transformer.loop.cross_loop_kv import current_cross_loop_pass
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
@@ -511,9 +511,11 @@ class _DeferredCpKvGather:
         """Queue the all-gathers on NCCL; a no-op once launched."""
         if self._handles is None:
             self._handles = tuple(
-                None
-                if local is None
-                else async_gather_from_sequence_parallel_region(local, group=self._cp_group)
+                (
+                    None
+                    if local is None
+                    else async_gather_from_sequence_parallel_region(local, group=self._cp_group)
+                )
                 for local in self._inputs
             )
 
@@ -5532,7 +5534,10 @@ class DSAttention(MegatronModule):
                     layout_cache,
                     ("sbhd_kv_reorder", local_len, cp_size, query.device),
                     lambda: dsa_layout.build_zigzag_allgather_cp_key_reorder(
-                        sq=local_len, cp_size=cp_size, device=query.device, return_inverse_key_reorder=True
+                        sq=local_len,
+                        cp_size=cp_size,
+                        device=query.device,
+                        return_inverse_key_reorder=True,
                     ),
                 )
 
@@ -5659,7 +5664,9 @@ class DSAttention(MegatronModule):
                 canonical_rows = varlen_ends - 1
                 document = torch.searchsorted(padded_cu[1:], canonical_rows, right=True)
                 real_lengths = real_cu[1:] - real_cu[:-1]
-                query_valid_rows = (canonical_rows - varlen_starts < real_lengths[document])[None, :]
+                query_valid_rows = (canonical_rows - varlen_starts < real_lengths[document])[
+                    None, :
+                ]
         if loop_pass is not None and not loop_pass.is_source:
             # The saved bank stays in global order. Current-window indices address
             # either the compact local+halo bank or the complete gathered bank.
@@ -5681,8 +5688,12 @@ class DSAttention(MegatronModule):
                 bank_positions, window_ends = self._memoized(
                     layout_cache,
                     (
-                        "packed_window_positions", packed_window_offsets, cp_size, cp_rank,
-                        window, query.device,
+                        "packed_window_positions",
+                        packed_window_offsets,
+                        cp_size,
+                        cp_rank,
+                        window,
+                        query.device,
                     ),
                     lambda: packed_window_positions(
                         packed_window_offsets, cp_size, cp_rank, window, query.device
@@ -6596,15 +6607,29 @@ class DSAttention(MegatronModule):
                 # These are the inputs to build_dsattention_forward_mask's packed branch
                 # and the packed real-token mask. Include CP ownership and document bounds.
                 packed_layout = (
-                    packed_seq_params, packed_seq_params.cu_seqlens_q,
-                    packed_seq_params.cu_seqlens_q_padded, packed_seq_params.cu_seqlens_kv,
+                    packed_seq_params,
+                    packed_seq_params.cu_seqlens_q,
+                    packed_seq_params.cu_seqlens_q_padded,
+                    packed_seq_params.cu_seqlens_kv,
                     packed_seq_params.cu_seqlens_kv_padded,
-                    getattr(packed_seq_params, "real_token_mask_q", None), packed_query_positions,
-                    attention_mask, cp_group, self.cp_comm_type, cp_size, cp_rank, b, sq, skv,
+                    getattr(packed_seq_params, "real_token_mask_q", None),
+                    packed_query_positions,
+                    attention_mask,
+                    cp_group,
+                    self.cp_comm_type,
+                    cp_size,
+                    cp_rank,
+                    b,
+                    sq,
+                    skv,
                 )
             shared_indices, shared_lengths = compact_loop_source_topk(
-                loop_pass, topk_indices, topk_length, causal_ends=varlen_ends,
-                causal_starts=varlen_starts if packed_thd else None, valid_rows=query_valid_rows,
+                loop_pass,
+                topk_indices,
+                topk_length,
+                causal_ends=varlen_ends,
+                causal_starts=varlen_starts if packed_thd else None,
+                valid_rows=query_valid_rows,
                 packed_layout=packed_layout,
             )
             loop_pass.publish(

@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """An online stop depends on the current output and agrees across zigzag CP shards."""
+
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,7 @@ from megatron.core.transformer.loop.online_exit import online_exit_decision, rou
 
 def test_round_output_changes_the_exit_of_the_same_row():
     cfg = SimpleNamespace(loop_iterations=3, loop_exit_thresholds=[0.0, -2.0])
-    state = torch.tensor([[[4., 0., 0., 1.], [1., 0., 0., 4.]]])
+    state = torch.tensor([[[4.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 4.0]]])
     stop, score = online_exit_decision(cfg, state, 1, return_score=True)
     assert stop.tolist() == [False, True]
     assert (score[0] > 0) and (score[1] < 0)
@@ -28,10 +29,15 @@ def _check_zigzag(rank, filename):
         # Four different terminal owners/positions, including an empty sequence.
         last = torch.tensor([15, 10, 2, -1])
         valid = torch.arange(16)[None, :] <= last[:, None]
-        for values, mask in ((full, None), (full.masked_fill(~valid.T[..., None], float('nan')), valid)):
+        for values, mask in (
+            (full, None),
+            (full.masked_fill(~valid.T[..., None], float('nan')), valid),
+        ):
             chunks = torch.arange(16).chunk(4)
-            idx = torch.cat((chunks[rank], chunks[3-rank]))
-            actual = round_exit_score(values[idx], None if mask is None else mask[:, idx], dist.group.WORLD)
+            idx = torch.cat((chunks[rank], chunks[3 - rank]))
+            actual = round_exit_score(
+                values[idx], None if mask is None else mask[:, idx], dist.group.WORLD
+            )
             expected = round_exit_score(values, mask)
             torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
             if mask is not None:

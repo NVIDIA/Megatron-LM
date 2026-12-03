@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Unit tests for the THD full-iteration CUDA graph static-input contract.
 
@@ -977,7 +977,9 @@ def test_dynamic_cp1_dev_contract_certifies_and_finalizes_after_static_round_tri
     )
     assert hybrid_batch.get_batch()["tokens"] is static_batch["tokens"]
     assert hybrid_batch.get_packed_seq_params().cp_singleton_group is singleton
-    assert hybrid_batch.get_batch()["cu_seqlens"].data_ptr() == static_batch["cu_seqlens"].data_ptr()
+    assert (
+        hybrid_batch.get_batch()["cu_seqlens"].data_ptr() == static_batch["cu_seqlens"].data_ptr()
+    )
 
 
 class TestThdStaticPPCommunicationShapes:

@@ -33,9 +33,9 @@ from megatron.core.transformer.loop.rsbf_plan import (
     block_slot,
     chain_slots,
     known_depth_plan,
-    validate_home_lockstep_depths,
     parse_sublayer_slot,
     trace_slot,
+    validate_home_lockstep_depths,
 )
 
 BATCH = ("tokens", "position_ids", "labels", "loss_mask")

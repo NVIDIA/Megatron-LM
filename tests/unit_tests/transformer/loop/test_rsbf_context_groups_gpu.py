@@ -40,13 +40,18 @@ def test_fixed_context_group_and_masked_token_normalization():
             LoopRSBFExecutor._setup_lockstep(context, dispatcher)
 
         config = TransformerConfig(
-            num_layers=1, hidden_size=8, num_attention_heads=1,
-            context_parallel_size=2, calculate_per_token_loss=True,
+            num_layers=1,
+            hidden_size=8,
+            num_attention_heads=1,
+            context_parallel_size=2,
+            calculate_per_token_loss=True,
         )
         module = torch.nn.Linear(1, 1, bias=False, device="cuda")
         module.config = config
         model = DistributedDataParallel(
-            config, DistributedDataParallelConfig(overlap_grad_reduce=False), module,
+            config,
+            DistributedDataParallelConfig(overlap_grad_reduce=False),
+            module,
             pg_collection=groups,
         )
         model.zero_grad_buffer()

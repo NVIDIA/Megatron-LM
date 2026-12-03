@@ -215,6 +215,7 @@ def test_four_round_work_counts_only_issued_sparse_producers(
     reuse_kv, reuse_indexer, block_checkpoint
 ):
     import torch
+
     from megatron.core.transformer.loop.hybrid_stack import LoopHybridStack
 
     cfg = _config(

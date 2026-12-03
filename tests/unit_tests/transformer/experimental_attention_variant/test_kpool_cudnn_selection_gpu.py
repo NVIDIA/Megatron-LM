@@ -180,9 +180,7 @@ def test_cudnn_kpool_selection_matches_torch_scorer_on_packed_documents(
     ],
 )
 @pytest.mark.parametrize("hf_scoring", [True, False])
-def test_cudnn_kpool_device_selection_matches_torch_scorer_on_packed_documents(
-    lengths, hf_scoring
-):
+def test_cudnn_kpool_device_selection_matches_torch_scorer_on_packed_documents(lengths, hf_scoring):
     """Packed THD without CP, from the pack's device boundaries (one THD indexer call)."""
     if not dsa_cudnn_kernels._supports_indexer_q_causal_offsets():
         pytest.skip("this cuDNN frontend has no q_causal_offsets")

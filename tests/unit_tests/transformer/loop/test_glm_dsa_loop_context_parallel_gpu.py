@@ -34,7 +34,9 @@ def test_two_pass_checkpointed_decoder_cp2_matches_cp1(monkeypatch):
         expected = reference(row[:, :-1].cuda(), positions.cuda(), None, labels=row[:, 1:].cuda())
         expected.sum().backward()
         gradients = {
-            n: p.grad.detach().clone() for n, p in reference.named_parameters() if p.grad is not None
+            n: p.grad.detach().clone()
+            for n, p in reference.named_parameters()
+            if p.grad is not None
         }
         expected = expected.detach()
         del reference

@@ -177,7 +177,9 @@ def test_moon_sharded_owner_transport_uses_the_current_vjp_gradient_views(monkey
         return torch.tensor([g.data_ptr() for g in group], dtype=torch.int64)
 
     monkeypatch.setitem(
-        sys.modules, "mok", SimpleNamespace(ops=SimpleNamespace(make_routed_d_weight_storage_table=build_table))
+        sys.modules,
+        "mok",
+        SimpleNamespace(ops=SimpleNamespace(make_routed_d_weight_storage_table=build_table)),
     )
     transport = MoKVirtualExperts.__new__(MoKVirtualExperts)
     transport.clear()
@@ -190,9 +192,13 @@ def test_moon_sharded_owner_transport_uses_the_current_vjp_gradient_views(monkey
     layout = MoKVirtualLayout.__new__(MoKVirtualLayout)
     layout.transport = transport
     layout.grad_tables = layout.grad_fingerprint = None
-    model = SimpleNamespace(routed_fc1_parameters=(fc1,), routed_fc2_parameters=(fc2,),
-                            shared_fc1_weight=None, shared_fc2_weight=None,
-                            native_single_grouped_weights=False)
+    model = SimpleNamespace(
+        routed_fc1_parameters=(fc1,),
+        routed_fc2_parameters=(fc2,),
+        shared_fc1_weight=None,
+        shared_fc2_weight=None,
+        native_single_grouped_weights=False,
+    )
     old = torch.zeros(2, 4)
     fresh = torch.ones(2, 4)
     for current in (old, fresh):
@@ -857,8 +863,8 @@ def test_runtime_requires_output_gate_main_grad(monkeypatch):
 
 @pytest.mark.parametrize("register", [False, True])
 def test_checkpoint_releases_mok_call_activations_and_preserves_views(monkeypatch, register):
-    from dataclasses import dataclass
     import weakref
+    from dataclasses import dataclass
 
     from torch.utils.checkpoint import checkpoint
 
@@ -881,6 +887,7 @@ def test_checkpoint_releases_mok_call_activations_and_preserves_views(monkeypatc
     private = []
     functional.get_workspace = lambda *args, **kwargs: workspace
     functional.build_schedule = lambda ws, cfg, ids, **kwargs: Schedule(ids, ids + 1)
+
     def forward(cfg, ws, schedule, x, routes, *args, **kwargs):
         shared = x + 1
         scale = routes + 3
@@ -891,7 +898,10 @@ def test_checkpoint_releases_mok_call_activations_and_preserves_views(monkeypatc
     def backward(cfg, ws, schedule, activation, d_out, x, routes, *args, **kwargs):
         assert ws is workspace
         assert isinstance(schedule, Schedule) and isinstance(activation, Activation)
-        assert activation.routed[0].untyped_storage().data_ptr() == activation.shared.untyped_storage().data_ptr()
+        assert (
+            activation.routed[0].untyped_storage().data_ptr()
+            == activation.shared.untyped_storage().data_ptr()
+        )
         torch.testing.assert_close(activation.shared, x + 1)
         torch.testing.assert_close(activation.routed[1], routes + 3)
         torch.testing.assert_close(schedule.offsets, schedule.route + 1)

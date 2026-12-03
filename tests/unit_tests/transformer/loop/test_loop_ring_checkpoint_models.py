@@ -134,7 +134,9 @@ def test_coverage_check_runs_on_every_chunk(cpu_ring, stages, chunks):
         del incomplete[f"model{chunks - 1}"]
         with pytest.raises(RuntimeError, match=rf"\(load\) chunk {chunks - 1}"):
             lc.check_loop_sharded_state_dict(
-                wrapped, when="load", sharded_state_dict=lc.loop_model_state_dicts(incomplete, wrapped)
+                wrapped,
+                when="load",
+                sharded_state_dict=lc.loop_model_state_dicts(incomplete, wrapped),
             )
         context = {}
         lc.check_loop_sharded_state_dict(
@@ -486,8 +488,8 @@ def test_training_selects_the_ring_schedule_and_refuses_what_it_cannot_run():
 
 
 def test_fixed_glm_ring_full_iteration_graph_needs_positive_warmup():
-    from megatron.training.training import get_loop_ring_forward_backward_func
     from megatron.core.transformer.loop.ring_pp import get_loop_ring_schedule
+    from megatron.training.training import get_loop_ring_forward_backward_func
 
     config = SimpleNamespace(
         loop_architecture="huginn",

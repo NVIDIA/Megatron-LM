@@ -61,7 +61,9 @@ def round_exit_score(state, valid=None, cp_group=None):
 
 
 @torch.no_grad()
-def online_exit_decision(config, state, round_number, *, valid=None, cp_group=None, return_score=False):
+def online_exit_decision(
+    config, state, round_number, *, valid=None, cp_group=None, return_score=False
+):
     """Stop at/below the round's threshold, or unconditionally at the cap."""
     if isinstance(round_number, int):
         if not 1 <= round_number <= config.loop_iterations:
@@ -70,8 +72,11 @@ def online_exit_decision(config, state, round_number, *, valid=None, cp_group=No
             return torch.ones(state.shape[1], dtype=torch.bool, device=state.device)
     score = round_exit_score(state, valid=valid, cp_group=cp_group)
     if isinstance(round_number, int):
-        stop = (torch.ones_like(score, dtype=torch.bool) if round_number == config.loop_iterations
-                else score <= config.loop_exit_thresholds[round_number - 1])
+        stop = (
+            torch.ones_like(score, dtype=torch.bool)
+            if round_number == config.loop_iterations
+            else score <= config.loop_exit_thresholds[round_number - 1]
+        )
     else:
         # Cell programs may present the round as a device scalar.
         stop = (round_number == config.loop_iterations).expand_as(score)

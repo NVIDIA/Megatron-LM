@@ -202,7 +202,11 @@ def forced_router_draw(logits: torch.Tensor, draw: Callable[[], torch.Tensor]) -
         raise RuntimeError("Activation recompute requested an extra forced-router draw")
     result = tape.forced_logits[tape.forced_cursor]
     tape.forced_cursor += 1
-    if result.shape != logits.shape or result.device != logits.device or result.dtype != logits.dtype:
+    if (
+        result.shape != logits.shape
+        or result.device != logits.device
+        or result.dtype != logits.dtype
+    ):
         raise RuntimeError("Forced-router logits changed geometry on activation recompute")
     return result
 

@@ -26,8 +26,11 @@ def run_online(depths, window):
     for g, d in enumerate(depths):
         assert planner.exit_round(g) == d
         assert visits[g] == (
-            [("prelude_sweep", 0)] + [("core_sweep", r) for r in range(1, d + 1)]
-            + [("coda", d)] + [("core", r) for r in range(d, 0, -1)] + [("prelude", 0)]
+            [("prelude_sweep", 0)]
+            + [("core_sweep", r) for r in range(1, d + 1)]
+            + [("coda", d)]
+            + [("core", r) for r in range(d, 0, -1)]
+            + [("prelude", 0)]
         )
     assert planner.peak_live <= window
     return planner
@@ -56,7 +59,9 @@ def test_mok_null_buffer_lifetime(keep_backward):
     import weakref
     from contextlib import nullcontext
     from types import SimpleNamespace
+
     import torch
+
     from megatron.core.transformer.loop.null_items import FORM_MOK, _null_forward_chain
 
     saved = []
@@ -82,15 +87,30 @@ def test_mok_null_buffer_lifetime(keep_backward):
         @staticmethod
         def null_forward(entry, hidden, signature):
             assert torch.is_grad_enabled() and hidden.requires_grad
-            assert sum(ref() is not None for ref in saved) == (entry.layer_number if keep_backward else 0)
+            assert sum(ref() is not None for ref in saved) == (
+                entry.layer_number if keep_backward else 0
+            )
             return Capture.apply(hidden, entry.layer_number)
 
-    entries = [SimpleNamespace(module=i, layer_number=i, form=FORM_MOK, wrap=None, adapter=Adapter(),
-                               layer_config=SimpleNamespace(hidden_size=2)) for i in range(4)]
+    entries = [
+        SimpleNamespace(
+            module=i,
+            layer_number=i,
+            form=FORM_MOK,
+            wrap=None,
+            adapter=Adapter(),
+            layer_config=SimpleNamespace(hidden_size=2),
+        )
+        for i in range(4)
+    ]
     sig = SimpleNamespace(hidden_dtype=torch.float32, hidden_requires_grad=True)
     result = _null_forward_chain(
-        SimpleNamespace(signature={i: sig for i in range(4)}), entries, sequence=4,
-        device=torch.device("cpu"), inner_context=lambda *args: nullcontext(), keep_backward=keep_backward,
+        SimpleNamespace(signature={i: sig for i in range(4)}),
+        entries,
+        sequence=4,
+        device=torch.device("cpu"),
+        inner_context=lambda *args: nullcontext(),
+        keep_backward=keep_backward,
     )
     if keep_backward:
         result.sum().backward()

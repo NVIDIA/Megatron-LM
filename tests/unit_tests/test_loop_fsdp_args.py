@@ -37,7 +37,10 @@ import torch.distributed as dist
 from megatron.core.transformer.loop import guards
 from megatron.training import arguments as megatron_arguments
 from megatron.training import checkpointing, training
-from megatron.training.argument_utils import core_transformer_config_from_args, get_megatron_ddp_config
+from megatron.training.argument_utils import (
+    core_transformer_config_from_args,
+    get_megatron_ddp_config,
+)
 from megatron.training.arguments import _validate_loop_fsdp, parse_args, validate_args
 
 HYBRID_LOOP = dict(loop_architecture="huginn", loop_prelude_sublayers=2, loop_coda_sublayers=2)
@@ -415,8 +418,9 @@ def test_setup_loads_before_the_wrap_and_skips_the_second_load():
     skip = source.index("if loaded_before_wrap:")
     post_wrap = source.index("load_checkpoint(\n")
     assert skip < post_wrap
-    assert "elif (\n        cfg.checkpoint.load is not None or cfg.checkpoint.pretrained_checkpoint is not None" in (
-        source[skip:post_wrap]
+    assert (
+        "elif (\n        cfg.checkpoint.load is not None or cfg.checkpoint.pretrained_checkpoint is not None"
+        in (source[skip:post_wrap])
     )
 
 

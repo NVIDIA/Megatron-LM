@@ -80,7 +80,9 @@ class SparseKVOffload:
                 torch.empty(value.shape, dtype=value.dtype, device="cpu", pin_memory=True)
             )
             self.pinned_bytes += slot.host.nbytes
-            self.stats["peak_pinned_bytes"] = max(self.stats["peak_pinned_bytes"], self.pinned_bytes)
+            self.stats["peak_pinned_bytes"] = max(
+                self.stats["peak_pinned_bytes"], self.pinned_bytes
+            )
         slot.has_adjoint = False
         self._spill(slot, value, "kv_d2h")
 
@@ -90,6 +92,7 @@ class SparseKVOffload:
             raise RuntimeError("A two-pass RSBF sparse KV consumer read after its backward")
         restored = self._load(slot, "kv_h2d")
         if backward:
+
             def spill_adjoint(grad):
                 # Autograd combines all contributions to this one consumer leaf. Later
                 # rounds would require a separate lifetime and gradient accumulation.

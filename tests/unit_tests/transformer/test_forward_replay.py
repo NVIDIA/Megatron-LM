@@ -231,7 +231,9 @@ def test_forced_router_recompute_reuses_logits_and_preserves_straight_through(mo
     from megatron.core.transformer.forward_replay import RoutingTape, record_routing, replay_routing
     from megatron.core.transformer.moe import moe_utils
 
-    monkeypatch.setattr(moe_utils, "get_cuda_rng_tracker", lambda: SimpleNamespace(fork=lambda _: nullcontext()))
+    monkeypatch.setattr(
+        moe_utils, "get_cuda_rng_tracker", lambda: SimpleNamespace(fork=lambda _: nullcontext())
+    )
     logits = torch.zeros(9, 16, requires_grad=True)
     tape = RoutingTape()
     with record_routing(tape):

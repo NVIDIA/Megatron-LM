@@ -58,7 +58,6 @@ def test_mok_virtual_expert_config_supports_eager_native_routing():
         _mok_transformer_config(**kwargs, cuda_graph_impl="local")
 
 
-
 def test_mxfp8_shared_expert_config_expresses_bf16_module(monkeypatch, recwarn):
     original_recipe = object()
     config = SimpleNamespace(

@@ -8,10 +8,8 @@ import pytest
 import torch
 from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
-from megatron.core.transformer.experimental_attention_variant import (
-    dsa,
-    dsa_cudnn_kernels as kernels,
-)
+from megatron.core.transformer.experimental_attention_variant import dsa
+from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels as kernels
 from megatron.core.transformer.loop.flops import native_dsa_forward_work
 from megatron.core.transformer.loop.glm_dsa import GLMDSALoopStack
 from megatron.core.transformer.loop.glm_ring_stack import GLMRingStack
@@ -146,6 +144,8 @@ def test_mxfp8_on_glm_nonreentrant_replay(train, monkeypatch):
     from tests.unit_tests.test_utilities import Utils
     from tests.unit_tests.transformer.experimental_attention_variant import (
         test_dsa_checkpoint_topk_reuse as reuse,
+    )
+    from tests.unit_tests.transformer.experimental_attention_variant import (
         test_dsa_deepgemm_layer_gpu as gpu,
     )
 
@@ -216,6 +216,8 @@ def test_sbhd_deepgemm_deepselect_matches_one_document(monkeypatch):
     from megatron.core.transformer.experimental_attention_variant import dsa_deepselect_topk
     from tests.unit_tests.transformer.experimental_attention_variant import (
         test_dsa_cudnn_mxfp8_scorer_gpu as inputs,
+    )
+    from tests.unit_tests.transformer.experimental_attention_variant import (
         test_dsa_deepgemm_layer_gpu as gpu,
     )
 
@@ -276,7 +278,7 @@ def test_sbhd_deepgemm_deepselect_matches_one_document(monkeypatch):
 
 
 def test_loop_carrier_and_mtp_record_ownership():
-    from megatron.core.transformer.loop.glm_dsa import GLMLoopDSAttention, _INDEX_SHARE
+    from megatron.core.transformer.loop.glm_dsa import _INDEX_SHARE, GLMLoopDSAttention
 
     layer = object.__new__(GLMLoopDSAttention)
     torch.nn.Module.__init__(layer)
@@ -306,8 +308,8 @@ def test_loop_carrier_and_mtp_record_ownership():
 def test_pipeline_prewarm_physical_mtp_and_loop_indexers():
     from megatron.core.pipeline_parallel.parallel_prewarm import _discover_local_layers
     from megatron.core.transformer.loop.glm_dsa import (
-        GLMLoopDSAttention,
         _INDEX_SHARE,
+        GLMLoopDSAttention,
         loop_hybrid_glm_dsa_stack_spec,
     )
 

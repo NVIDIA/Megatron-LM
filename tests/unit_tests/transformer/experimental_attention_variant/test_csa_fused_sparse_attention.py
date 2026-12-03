@@ -704,10 +704,10 @@ def test_zero_indexer_loss_skips_teacher_and_preserves_gradients(
 def test_ratio4_training_dispatch_never_touches_native_dense_fallback(monkeypatch, reuse):
     from contextlib import nullcontext
 
-    from megatron.core.transformer.loop.cross_loop_kv import CrossLoopPass
     import torch.nn as nn
 
     from megatron.core.transformer.experimental_attention_variant import csa as csa_module
+    from megatron.core.transformer.loop.cross_loop_kv import CrossLoopPass
 
     module = csa_module.CompressedSparseAttention.__new__(csa_module.CompressedSparseAttention)
     nn.Module.__init__(module)

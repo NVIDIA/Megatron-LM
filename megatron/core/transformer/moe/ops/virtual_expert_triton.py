@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Triton kernels for virtual-expert planning and intra-node virtual-expert transport.
 
@@ -472,7 +472,11 @@ class VirtualExpertPlannerWorkspace:
     :func:`_scratch_layout`; :meth:`field` views one field for inspection."""
 
     def __init__(
-        self, *, num_experts: int, device: torch.device, group: dist.ProcessGroup,
+        self,
+        *,
+        num_experts: int,
+        device: torch.device,
+        group: dist.ProcessGroup,
         symm_backend: str = "NCCL",
     ) -> None:
         _check_triton_version()

@@ -168,6 +168,7 @@ def test_logical_schedule_reuses_one_core_and_restricts_endpoints(stage):
 )
 def test_empty_core_laps_remove_p2p_slots_keep_coda_and_sample_order(depths, logical):
     from collections import Counter
+
     from megatron.core.pipeline_parallel.schedules import convert_schedule_table_to_order
     from megatron.core.transformer.loop.ring_pp import _scheduled_laps
 

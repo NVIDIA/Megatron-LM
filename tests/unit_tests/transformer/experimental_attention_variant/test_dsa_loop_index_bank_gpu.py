@@ -15,6 +15,8 @@ from megatron.core.transformer.loop.ring_pp import RingCrossLoopPass
 from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.transformer.experimental_attention_variant import (
     test_dsa_checkpoint_topk_reuse as kernels,
+)
+from tests.unit_tests.transformer.experimental_attention_variant import (
     test_dsa_cudnn_skip_score_fill_layer as layer,
 )
 

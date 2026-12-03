@@ -195,8 +195,11 @@ def test_compact_support_respects_source_views_masks_boundaries_and_visit_lifeti
     assert first[0].tolist() == [[[0, -1], [-1, -1]]]
 
     for changed in (
-        dict(indices=raw.clone()), dict(lengths=counts.clone()),
-        dict(begin=starts.clone()), dict(end=ends.clone()), dict(mask=valid.clone()),
+        dict(indices=raw.clone()),
+        dict(lengths=counts.clone()),
+        dict(begin=starts.clone()),
+        dict(end=ends.clone()),
+        dict(mask=valid.clone()),
         dict(src=CrossLoopPass(0, {})),
     ):
         current = compact()

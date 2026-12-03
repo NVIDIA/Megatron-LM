@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """CPU checks of the interleaved (VPP) plumbing that THD full-iteration CUDA graphs rely on.
 

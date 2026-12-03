@@ -1315,9 +1315,11 @@ def _process_mtp_e2e_tv_loss(
             def select_rows(tensor):
                 # Sequence-parallel projections gather this slice from each TP
                 # rank in rank-major order. Keep batch and vocabulary intact.
-                return tensor.unflatten(0, (shards, local_length)).narrow(
-                    1, start, width
-                ).flatten(0, 1)
+                return (
+                    tensor.unflatten(0, (shards, local_length))
+                    .narrow(1, start, width)
+                    .flatten(0, 1)
+                )
 
             if row_indices is None:
                 target = select_rows(target)
@@ -2415,10 +2417,20 @@ class MultiTokenPredictionLayer(MegatronModule):
             # The block selects pre-aligned rows only without a conditioning mask, and
             # it scatters the aligned padding mask to the SP-local layout itself.
             assert mtp_input_mask is None, "Pre-aligned MTP inputs carry no conditioning mask."
-            if return_rolled_padding_mask and padding_mask is not None and padding_mask.shape != input_ids.shape:
-                rolled_padding_mask = gather_from_sequence_parallel_region(
-                    padding_mask.transpose(0, 1).contiguous(), tensor_parallel_output_grad=False, group=self.tp_group
-                ).transpose(0, 1).contiguous()
+            if (
+                return_rolled_padding_mask
+                and padding_mask is not None
+                and padding_mask.shape != input_ids.shape
+            ):
+                rolled_padding_mask = (
+                    gather_from_sequence_parallel_region(
+                        padding_mask.transpose(0, 1).contiguous(),
+                        tensor_parallel_output_grad=False,
+                        group=self.tp_group,
+                    )
+                    .transpose(0, 1)
+                    .contiguous()
+                )
         decoder_input = embedding(input_ids=input_ids, position_ids=position_ids)
         if mtp_input_mask is not None:
             valid_decoder_input = mtp_input_mask.transpose(0, 1).unsqueeze(-1)

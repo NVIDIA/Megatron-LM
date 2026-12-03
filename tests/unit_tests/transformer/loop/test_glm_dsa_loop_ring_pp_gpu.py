@@ -13,6 +13,7 @@ from contextlib import ExitStack, contextmanager
 import pytest
 import torch
 import torch.distributed as dist
+
 from megatron.core import parallel_state as ps
 from megatron.core.distributed import (
     DistributedDataParallel,
@@ -27,7 +28,6 @@ from megatron.core.transformer.loop.glm_dsa import loop_hybrid_glm_dsa_stack_spe
 from megatron.core.transformer.loop.ring_pp import LoopRingSchedule
 from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 from megatron.core.utils import get_attr_wrapped_model
-
 from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.transformer.loop.hybrid_loop_utils import CUDA, VOCAB
 from tests.unit_tests.transformer.loop.test_glm_dsa_loop_model_gpu import SEQUENCE, _config

@@ -31,8 +31,13 @@ def test_packed_current_window_never_crosses_document_or_loses_remote_rows(cp_si
         ends = q + 1
         compact_starts = compact_ends - (ends - starts).clamp(max=window)
         idx, lengths = two_bank_topk(
-            source, source_lengths, window, causal_ends=compact_ends,
-            causal_starts=compact_starts, valid_rows=valid, bank_size=size,
+            source,
+            source_lengths,
+            window,
+            causal_ends=compact_ends,
+            causal_starts=compact_starts,
+            valid_rows=valid,
+            bank_size=size,
         )
         assert torch.equal(key_positions[:size], torch.arange(size))
         for row, pos in enumerate(q.tolist()):

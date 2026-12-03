@@ -40,10 +40,7 @@ def _copy_native_record(record):
     if isinstance(record, tuple):
         return tuple(_copy_native_record(item) for item in record)
     return type(record)(
-        **{
-            field.name: _copy_native_record(getattr(record, field.name))
-            for field in fields(record)
-        }
+        **{field.name: _copy_native_record(getattr(record, field.name)) for field in fields(record)}
     )
 
 
@@ -57,9 +54,7 @@ def _assert_bytes(actual, expected):
 def _check_mxfp8_native_backward(monkeypatch, functional):
     """Compare saved and replayed native state at the actual upstream gradient of each visit."""
     from megatron.core.transformer.moe.megakernel.mok.runtime import _MoKAutograd
-    from megatron.core.transformer.moe.megakernel.parameter_bridge import (
-        main_grad_buffer,
-    )
+    from megatron.core.transformer.moe.megakernel.parameter_bridge import main_grad_buffer
 
     run_layer = GLMRingStack._run_sublayer
     bridge_forward, bridge_backward = _MoKAutograd.forward, _MoKAutograd.backward
@@ -112,20 +107,10 @@ def _check_mxfp8_native_backward(monkeypatch, functional):
         finally:
             backward_key = previous
 
-    def backward(
-        config, workspace, schedule, context, dy, x, router_weights, *weights, **options
-    ):
+    def backward(config, workspace, schedule, context, dy, x, router_weights, *weights, **options):
         if backward_key is None:
             return native_backward(
-                config,
-                workspace,
-                schedule,
-                context,
-                dy,
-                x,
-                router_weights,
-                *weights,
-                **options,
+                config, workspace, schedule, context, dy, x, router_weights, *weights, **options
             )
         old_schedule, old_context, old_x, old_probs = originals.pop(backward_key)
         _assert_bytes(x, old_x)
@@ -135,9 +120,7 @@ def _check_mxfp8_native_backward(monkeypatch, functional):
         active = int(schedule.num_tokens.item())
         assert active > 0
         for attr in ("peer_rank", "peer_token_idx"):
-            _assert_bytes(
-                getattr(schedule, attr)[:active], getattr(old_schedule, attr)[:active]
-            )
+            _assert_bytes(getattr(schedule, attr)[:active], getattr(old_schedule, attr)[:active])
 
         # Native MoK writes directly to the parameters' FP32 accumulation buffers.
         # Restore them before the second call so both see identical initial accumulators.
@@ -150,39 +133,19 @@ def _check_mxfp8_native_backward(monkeypatch, functional):
         assert len(grad_buffers) == 2 * (moe.EXPERTS // moe.EP) + 2
         before = {name: buf.clone() for name, buf in grad_buffers.items()}
         reference = native_backward(
-            config,
-            workspace,
-            old_schedule,
-            old_context,
-            dy,
-            x,
-            router_weights,
-            *weights,
-            **options,
+            config, workspace, old_schedule, old_context, dy, x, router_weights, *weights, **options
         )
         expected_dx, expected_router = (g.clone() for g in reference[:2])
         expected_weights = {name: buf.clone() for name, buf in grad_buffers.items()}
         for name, buf in grad_buffers.items():
             buf.copy_(before[name])
         actual = native_backward(
-            config,
-            workspace,
-            schedule,
-            context,
-            dy,
-            x,
-            router_weights,
-            *weights,
-            **options,
+            config, workspace, schedule, context, dy, x, router_weights, *weights, **options
         )
-        for grad, expected in zip(
-            actual[:2], (expected_dx, expected_router), strict=True
-        ):
+        for grad, expected in zip(actual[:2], (expected_dx, expected_router), strict=True):
             assert torch.isfinite(grad).all() and grad.count_nonzero()
             _assert_bytes(grad, expected)
-        assert any(
-            not torch.equal(expected_weights[n], before[n]) for n in grad_buffers
-        )
+        assert any(not torch.equal(expected_weights[n], before[n]) for n in grad_buffers)
         for name, buf in grad_buffers.items():
             assert torch.isfinite(buf).all()
             _assert_bytes(buf, expected_weights[name])
@@ -197,13 +160,12 @@ def _check_mxfp8_native_backward(monkeypatch, functional):
     return checked
 
 
-@pytest.mark.skipif(
-    not CUDA or oracle.ring.WORLD != 8, reason="requires eight CUDA ranks"
-)
+@pytest.mark.skipif(not CUDA or oracle.ring.WORLD != 8, reason="requires eight CUDA ranks")
 @pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16", "mxfp8"])
 def test_mok_context_lifetime_and_gradients_on_two_pass_ring(monkeypatch, mxfp8):
-    from megatron.core.fp8_utils import get_fp8_context
     from mok import functional
+
+    from megatron.core.fp8_utils import get_fp8_context
 
     modes = iter((False, True))
     phase = False
@@ -288,9 +250,7 @@ def test_mok_context_lifetime_and_gradients_on_two_pass_ring(monkeypatch, mxfp8)
                 for k in ("x_routed", "gate_routed", "up_routed", "hidden_routed")
             )
             excluded = workspace_ids | stage_sources.pop(id(schedule))
-            excluded.update(
-                ref for _, ref, _ in _storages((x, router_weights, weights, output))
-            )
+            excluded.update(ref for _, ref, _ in _storages((x, router_weights, weights, output)))
             unique = {}
             for kind, obj in (("schedule", schedule), ("context", context)):
                 for name, ref, size in _storages(obj, kind):
@@ -311,9 +271,7 @@ def test_mok_context_lifetime_and_gradients_on_two_pass_ring(monkeypatch, mxfp8)
             per_call = []
             for buffers in pending:
                 issued = sum(size for name, size in buffers.values())
-                retained = sum(
-                    size for ref, (name, size) in buffers.items() if not ref.expired()
-                )
+                retained = sum(size for ref, (name, size) in buffers.items() if not ref.expired())
                 assert issued > 0
                 per_call.append((issued, retained))
             visits[phase, label] = per_call
@@ -336,9 +294,7 @@ def test_mok_context_lifetime_and_gradients_on_two_pass_ring(monkeypatch, mxfp8)
             with moe.parallel(2):
                 chunks = models(("CCCC", "CCCC"))
                 stage = ps.get_pipeline_model_parallel_rank()
-                offsets = [
-                    sum(map(len, moe.CHUNKS[: vp * 2 + stage])) for vp in range(3)
-                ]
+                offsets = [sum(map(len, moe.CHUNKS[: vp * 2 + stage])) for vp in range(3)]
                 batches = oracle.layout._batches(moe.sample_rows(), 2)
                 oracle._run(chunks, offsets, batches, "CCCC")
                 assert checked == Counter({(enabled, 1): 1, (enabled, 2): 1})
@@ -352,9 +308,7 @@ def test_mok_context_lifetime_and_gradients_on_two_pass_ring(monkeypatch, mxfp8)
     bytes_by_case = Counter()
     total = 0
     for label in labels:
-        for baseline, candidate in zip(
-            visits[False, label], visits[True, label], strict=True
-        ):
+        for baseline, candidate in zip(visits[False, label], visits[True, label], strict=True):
             allocated, retained = baseline
             assert allocated == candidate[0] and candidate[1] == 0 < retained, (
                 label,

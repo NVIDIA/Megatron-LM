@@ -589,9 +589,13 @@ def test_scripts_delegate_to_the_shared_provider_body(monkeypatch):
 
 
 @pytest.mark.parametrize("document_packing,validation", [(True, False), (False, True)])
-def test_typed_sbhd_dataset_builds_on_every_pipeline_stage(monkeypatch, document_packing, validation):
+def test_typed_sbhd_dataset_builds_on_every_pipeline_stage(
+    monkeypatch, document_packing, validation
+):
     """Typed placement must make the row-tail mask available without any legacy arguments."""
-    dataset = SimpleNamespace(sbhd_document_packing=document_packing, varlen_sbhd_validation=validation)
+    dataset = SimpleNamespace(
+        sbhd_document_packing=document_packing, varlen_sbhd_validation=validation
+    )
     data = SimpleNamespace(builder_inputs=lambda: (object, dataset, False))
     checked = []
 

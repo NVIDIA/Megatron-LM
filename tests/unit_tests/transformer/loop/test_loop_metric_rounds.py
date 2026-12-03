@@ -276,7 +276,9 @@ def test_untied_core_metric_normalizers_count_the_core_once():
     def counts(namespace):
         moe = training._hybrid_metric_moe_layers(namespace, namespace.hybrid_layer_pattern)
         _, indexers = training._get_indexer_logging_layer_counts(
-            SimpleNamespace(transformer=namespace, hybrid_layer_pattern=namespace.hybrid_layer_pattern)
+            SimpleNamespace(
+                transformer=namespace, hybrid_layer_pattern=namespace.hybrid_layer_pattern
+            )
         )
         dsa = training._num_hybrid_dsa_indexer_layers(
             namespace.hybrid_layer_pattern.replace("C", "D"),

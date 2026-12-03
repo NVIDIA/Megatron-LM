@@ -342,13 +342,7 @@ def test_eager_hybrid_zigzag_preserves_certified_mtp_halo(
     )
 
     cp = _group(2)
-    pg = ProcessGroupCollection(
-        tp=_group(1),
-        pp=_group(1),
-        cp=cp,
-        tp_cp=cp,
-        dynamic_cp={2: cp},
-    )
+    pg = ProcessGroupCollection(tp=_group(1), pp=_group(1), cp=cp, tp_cp=cp, dynamic_cp={2: cp})
     batch = _batch([32, 32])
     batch["local_cp_size"] = torch.tensor(2, dtype=torch.int32)
     if certificate is not None:
@@ -359,9 +353,7 @@ def test_eager_hybrid_zigzag_preserves_certified_mtp_halo(
         dynamic_cp=True,
         pg_collection=pg,
         config=SimpleNamespace(
-            linear_cp_layout="contiguous",
-            attention_cp_layout="zigzag",
-            sequence_parallel=False,
+            linear_cp_layout="contiguous", attention_cp_layout="zigzag", sequence_parallel=False
         ),
         return_context_parallel_batch=True,
     )
@@ -389,12 +381,7 @@ def test_eager_hybrid_zigzag_preserves_certified_mtp_halo(
 def test_dynamic_hybrid_caps_mtp_halo_to_tp_aligned_tail(cpu_batch_communication):
     cp, tp, tp_cp = _group(2), _group(4), _group(8)
     pg = ProcessGroupCollection(
-        tp=tp,
-        pp=_group(1),
-        cp=cp,
-        tp_cp=tp_cp,
-        dynamic_cp={2: cp},
-        dynamic_tp_cp={2: tp_cp},
+        tp=tp, pp=_group(1), cp=cp, tp_cp=tp_cp, dynamic_cp={2: cp}, dynamic_tp_cp={2: tp_cp}
     )
     batch = _batch([20, 0])
     batch.update(
@@ -407,9 +394,7 @@ def test_dynamic_hybrid_caps_mtp_halo_to_tp_aligned_tail(cpu_batch_communication
         dynamic_cp=True,
         pg_collection=pg,
         config=SimpleNamespace(
-            linear_cp_layout="zigzag",
-            attention_cp_layout="zigzag",
-            sequence_parallel=True,
+            linear_cp_layout="zigzag", attention_cp_layout="zigzag", sequence_parallel=True
         ),
         return_context_parallel_batch=True,
     )

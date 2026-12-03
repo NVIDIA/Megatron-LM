@@ -555,7 +555,9 @@ def test_partial_backward_flushes_each_live_subset_before_its_next_use(cpu_colle
     grads, masks = fake.shards()
     for name, want in expected.items():
         key = f"units.0.{name}"
-        torch.testing.assert_close(grads[key][masks[key]], torch.full_like(grads[key][masks[key]], want))
+        torch.testing.assert_close(
+            grads[key][masks[key]], torch.full_like(grads[key][masks[key]], want)
+        )
 
 
 def test_coalesced_partial_backward_clears_ready_siblings(cpu_collectives):
@@ -568,7 +570,7 @@ def test_coalesced_partial_backward_clears_ready_siblings(cpu_collectives):
         with pipeline.partial_backward(fake.suggested_RS_queue_capacity):
             for idx in current:
                 for p in core.units[idx].parameters():
-                    p.get_main_grad().add_(1.)
+                    p.get_main_grad().add_(1.0)
                     p.grad_added_to_main_grad = True
                     fake._post_accumulate_grad(p)
     pipeline.reset()

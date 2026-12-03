@@ -258,9 +258,13 @@ class DSAIndexerLossLoggingHelper:
         sums[layer_number - 1].add_(tail_mass_sum.detach().to(sums.dtype), alpha=weight)
         rows[layer_number - 1].add_(row_count.detach().to(rows.dtype), alpha=weight)
         for key, value in zip(_TAIL_MASS_KEYS, (tail_mass_sum, row_count)):
-            weighted = DSAIndexerLossLoggingHelper._cp_weighted_buffer(tracker, "cp_weighted_" + key)
+            weighted = DSAIndexerLossLoggingHelper._cp_weighted_buffer(
+                tracker, "cp_weighted_" + key
+            )
             if weighted is not None:
-                weighted[layer_number - 1].add_(value.detach(), alpha=weight * _logging_group_size(reduce_group))
+                weighted[layer_number - 1].add_(
+                    value.detach(), alpha=weight * _logging_group_size(reduce_group)
+                )
         tracker["tail_mass_recorded"] = True
         tracker["reduce_group"] = reduce_group
         tracker["avg_group"] = avg_group
@@ -627,14 +631,17 @@ class DSAIndexerLossLoggingHelper:
             for target, key in metric_keys
         ]
         if loop_rounds is not None:
-            pairs.append((
-                DSAIndexerLossLoggingHelper.round_bins(loop_rounds),
-                DSAIndexerLossLoggingHelper.round_bins(loop_rounds, cp_weighted=True),
-            ))
+            pairs.append(
+                (
+                    DSAIndexerLossLoggingHelper.round_bins(loop_rounds),
+                    DSAIndexerLossLoggingHelper.round_bins(loop_rounds, cp_weighted=True),
+                )
+            )
         contributing_ranks = get_pg_size(dp_cp_group)
         gtp_remat_group = getattr(pg_collection, "gtp_remat", None)
         gtp_reduction = (
-            gtp_remat_group is not None and get_pg_size(gtp_remat_group) > 1
+            gtp_remat_group is not None
+            and get_pg_size(gtp_remat_group) > 1
             and not _group_spans(dp_cp_group, gtp_remat_group)
         )
         if gtp_reduction:
@@ -983,11 +990,15 @@ def initialize_dsa_metric_tracker(
         for key in ("values", "raw_values", *_TAIL_MASS_KEYS):
             tracker["cp_weighted_" + key] = torch.zeros_like(tracker["values"])
         chunks = model if isinstance(model, (list, tuple)) else [model]
-        rounds = max((
-            getattr(module.config, "loop_iterations", 0) or 0
-            for chunk in chunks for module in chunk.modules()
-            if getattr(getattr(module, "config", None), "loop_architecture", "none") != "none"
-        ), default=0)
+        rounds = max(
+            (
+                getattr(module.config, "loop_iterations", 0) or 0
+                for chunk in chunks
+                for module in chunk.modules()
+                if getattr(getattr(module, "config", None), "loop_architecture", "none") != "none"
+            ),
+            default=0,
+        )
         if rounds:
             DSAIndexerLossLoggingHelper.round_bins(rounds)
             DSAIndexerLossLoggingHelper.round_bins(rounds, cp_weighted=True)

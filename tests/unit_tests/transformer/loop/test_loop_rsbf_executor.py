@@ -105,10 +105,12 @@ def hybrid(monkeypatch):
     monkeypatch.setattr(
         pretrain_hybrid,
         "get_run_config",
-        lambda: SimpleNamespace(rerun_state_machine=SimpleNamespace(
-            check_for_nan_in_loss=args.check_for_nan_in_loss_and_grad,
-            check_for_spiky_loss=args.check_for_spiky_loss,
-        )),
+        lambda: SimpleNamespace(
+            rerun_state_machine=SimpleNamespace(
+                check_for_nan_in_loss=args.check_for_nan_in_loss_and_grad,
+                check_for_spiky_loss=args.check_for_spiky_loss,
+            )
+        ),
     )
     monkeypatch.setattr(pretrain_hybrid, "has_nvidia_modelopt", False, raising=False)
     monkeypatch.setattr(pretrain_hybrid, "test_args", args, raising=False)

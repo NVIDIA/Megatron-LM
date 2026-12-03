@@ -119,9 +119,14 @@ def _run(models, offsets, batches, plan, *, norm_calls=None):
                 # VP1 is the physical core visited twice per sample. Count distinct norm
                 # executions so a config silently discarding selective recompute fails.
                 for name, norm in chunk.decoder.named_modules():
-                    if name.endswith(("input_layernorm", "pre_mlp_layernorm")) and next(norm.parameters(), None) is not None:
+                    if (
+                        name.endswith(("input_layernorm", "pre_mlp_layernorm"))
+                        and next(norm.parameters(), None) is not None
+                    ):
+
                         def count_norm(module, inputs, key=(vp, name)):
                             norm_calls[key] += 1
+
                         hooks.callback(norm.register_forward_pre_hook(count_norm).remove)
             for name, layer in chunk.named_modules():
                 if isinstance(layer, GLMLoopDSAttention):
@@ -199,7 +204,9 @@ def _compare_plans(reference_plans, candidate_plans, *, selective_layernorm=Fals
         if selective_layernorm:
             core_keys = [key for key in test_calls if key[0] == 1]
             counts = ring._gather_objects([(ref_calls[k], test_calls[k]) for k in core_keys])
-            assert all(any(replayed > saved > 0 for saved, replayed in rank) for rank in counts), counts
+            assert all(
+                any(replayed > saved > 0 for saved, replayed in rank) for rank in counts
+            ), counts
 
         # The layout oracle expects the complete logical reference for this EP owner.
         # Gather only its two PP stages. The MTP tail duplicates the input embedding.
@@ -222,13 +229,7 @@ def test_mok_two_pass_ccnc_matches_cccc():
 @pytest.mark.skipif(not CUDA or ring.WORLD != moe.SAMPLES, reason="requires eight CUDA ranks")
 @pytest.mark.parametrize(
     "candidate",
-    [
-        ("CnnC", "CnnC"),
-        ("Cnnn", "Cnnn"),
-        ("nnnn", "Cnnn"),
-        ("Cnnn", "nnnn"),
-        ("nnnn", "nnnn"),
-    ],
+    [("CnnC", "CnnC"), ("Cnnn", "Cnnn"), ("nnnn", "Cnnn"), ("Cnnn", "nnnn"), ("nnnn", "nnnn")],
     ids=[
         "keep-both-core-passes",
         "also-keep-coda",

@@ -328,7 +328,9 @@ def set_auxiliary_loss_scales(
     # Set the loss scale for the auxiliary loss of the MoE layer.
     # Since we use a trick to do backward on the auxiliary loss, we need to set the scale
     # explicitly.
-    if getattr(config, 'num_moe_experts', None) is not None or getattr(config, '_hybrid_has_moe_layers', False):
+    if getattr(config, 'num_moe_experts', None) is not None or getattr(
+        config, '_hybrid_has_moe_layers', False
+    ):
         device = device_fn()
         loss_scale = _get_moe_loss_scale(config, device)
         # Set the loss scale

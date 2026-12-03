@@ -10,16 +10,16 @@ import torch
 from megatron.core.transformer.loop.cross_loop_kv import current_cross_loop_pass
 from megatron.core.transformer.loop.program import FixedDepthCriterion, LoopPhase
 from megatron.core.transformer.loop.rsbf_executor import _RSBFAttentionPass
+from megatron.core.transformer.loop.rsbf_plan import MovePhase, known_depth_plan
 from tests.unit_tests.transformer.loop import test_loop_param_store_rsbf as store_test
 from tests.unit_tests.transformer.loop import test_loop_rsbf_executor as base
-from megatron.core.transformer.loop.rsbf_plan import MovePhase, known_depth_plan
 from tests.unit_tests.transformer.loop.hybrid_loop_utils import CUDA, model_parallel_once
-from tests.unit_tests.transformer.loop.test_loop_rsbf_plan import _home, _planner
 from tests.unit_tests.transformer.loop.test_loop_attn_res_dsv4_gpu import (
     _hadamard_fallback,
     _model,
     full_precision_gemms,
 )
+from tests.unit_tests.transformer.loop.test_loop_rsbf_plan import _home, _planner
 
 hybrid = base.hybrid
 deterministic_algorithms = base.deterministic_algorithms

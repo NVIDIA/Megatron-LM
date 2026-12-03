@@ -17,8 +17,9 @@ from tests.unit_tests.transformer.loop import glm_ring_mok_utils as moe
 from tests.unit_tests.transformer.loop import test_glm_ring_mok_recompute_gpu as checkpoint
 from tests.unit_tests.transformer.loop.hybrid_loop_utils import CUDA
 
-
-pytestmark = pytest.mark.skipif(not CUDA or checkpoint.ring.WORLD != 8, reason="requires eight CUDA ranks")
+pytestmark = pytest.mark.skipif(
+    not CUDA or checkpoint.ring.WORLD != 8, reason="requires eight CUDA ranks"
+)
 
 
 def _check_uniform_sublayers(monkeypatch, group_size):
@@ -88,6 +89,7 @@ def _check_uniform_sublayers(monkeypatch, group_size):
         return dense(*args, **kwargs)
 
     monkeypatch.setattr(dsa_cudnn_kernels, "_indexer_topk_bshd", record_selection)
+
     # Trunk checkpoints mark their own non-reentrant replays. The MTP /E also uses
     # reentrant tensor-parallel checkpoints with full recompute. Its nested original
     # calls during autograd backward belong to the same sample as the first MTP call.
@@ -125,7 +127,9 @@ def _check_uniform_sublayers(monkeypatch, group_size):
     # The longer PP stage owns eight consecutive core sublayers. A group must span
     # its full requested width there, and stop at the shorter stage boundary on its peer.
     longest_visit = max(layer for label, layer, replay in visits[1]) + 1
-    candidate_widths = [end - first for size, label, first, end, replay in ranges if size == group_size]
+    candidate_widths = [
+        end - first for size, label, first, end, replay in ranges if size == group_size
+    ]
     assert max(candidate_widths) == min(group_size, longest_visit)
     print(
         f"uniform {group_size}: verified {len(visits[group_size])} original/replay sublayer visits, "

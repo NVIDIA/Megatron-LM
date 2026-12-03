@@ -122,7 +122,9 @@ class GLMDSALoopStack(GLMRingStack):
         body, _, replay = next(terms)
         tokens = sequence * batch
         reuse_first = 1 < lap <= self.config.loop_iterations and self._cross_loop_attention_layers
-        yield from self._dsa_body_terms(body, 0, len(self.layers), tokens, sequence, replay, reuse_first)
+        yield from self._dsa_body_terms(
+            body, 0, len(self.layers), tokens, sequence, replay, reuse_first
+        )
         yield from terms
 
     def _dsa_body_terms(self, body, start, end, tokens, sequence, replay, reuse_first):
@@ -158,12 +160,27 @@ class GLMDSALoopStack(GLMRingStack):
                 yield select, 2 if train else 0, compute_replay
 
     def _record_range(
-        self, start, end, tokens, squared_lengths, sequence, *, backward=True,
-        recompute=False, extra=0, arbitrary_mask=False, cross_loop_pass=None,
+        self,
+        start,
+        end,
+        tokens,
+        squared_lengths,
+        sequence,
+        *,
+        backward=True,
+        recompute=False,
+        extra=0,
+        arbitrary_mask=False,
+        cross_loop_pass=None,
     ):
         body = self.range_forward_flops(
-            start, end, tokens, squared_lengths, sequence,
-            arbitrary_mask=arbitrary_mask, cross_loop_pass=cross_loop_pass,
+            start,
+            end,
+            tokens,
+            squared_lengths,
+            sequence,
+            arbitrary_mask=arbitrary_mask,
+            cross_loop_pass=cross_loop_pass,
         )
         reuse = cross_loop_pass is not None and not cross_loop_pass.is_source
         for value, factor, replay in self._dsa_body_terms(
@@ -171,7 +188,9 @@ class GLMDSALoopStack(GLMRingStack):
         ):
             self._add_work(value, backward=backward, backward_factor=factor, recompute=replay)
         # Under full/uniform the residual gate lives outside the sublayer groups.
-        separate = self.config.recompute_granularity == "full" or self.config.loop_recompute_ring_gates
+        separate = (
+            self.config.recompute_granularity == "full" or self.config.loop_recompute_ring_gates
+        )
         gate_replay = self.config.loop_recompute_ring_gates if separate else recompute
         self._add_work(extra, backward=backward, recompute=gate_replay)
 

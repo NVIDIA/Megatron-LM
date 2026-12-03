@@ -2,9 +2,9 @@
 """Fixed-depth standard PP1 uses local autograd through both GLM visits."""
 
 from collections import defaultdict
-from functools import partial
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 
 import pytest

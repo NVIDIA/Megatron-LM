@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """``head_batched_matmul`` equals the per-head einsum of absorbed MLA, forward and backward,
 and reads and writes the token-major layout without copy kernels."""

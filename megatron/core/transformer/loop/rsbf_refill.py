@@ -10,7 +10,7 @@ always process real samples. No activation or KV bank leaves its home.
 import hashlib
 from collections import deque
 
-from .rsbf_plan import PlanItem, PlanStats, SUBROUND_TYPE_OF, SubRound, _encode
+from .rsbf_plan import SUBROUND_TYPE_OF, PlanItem, PlanStats, SubRound, _encode
 
 
 class RefillPlanner:
@@ -22,7 +22,9 @@ class RefillPlanner:
         for g, eu in enumerate(home):
             self.waiting[eu].append(g)
         if window < 1 or max_rounds < 1 or len({len(q) for q in self.waiting}) != 1:
-            raise ValueError("RSBF refill needs equal home sample counts and a positive window and depth")
+            raise ValueError(
+                "RSBF refill needs equal home sample counts and a positive window and depth"
+            )
         self.forward = [deque() for _ in range(num_eus)]
         self.coda = [deque() for _ in range(num_eus)]
         self.backward = [deque() for _ in range(num_eus)]
