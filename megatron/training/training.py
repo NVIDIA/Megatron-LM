@@ -6019,14 +6019,13 @@ def build_train_valid_test_data_iterators(
     # loaded by now, so train_state.iteration is the iteration whose state we need.
     train_state = get_train_state()
     if train_data_iterator is not None and train_state.iteration > 0:
-        dataloader_state_path = getattr(args, 'dataloader_load', None) or getattr(
-            args, 'dataloader_save', None
-        )
+        dataloader_cfg = cfg.data.dataloader
+        dataloader_state_path = dataloader_cfg.dataloader_load or dataloader_cfg.dataloader_save
         maybe_load_dataloader_state(
             train_data_iterator,
             train_state.iteration,
             dataloader_state_path,
-            strict=getattr(args, 'strict_dataloader_state_load', False),
+            strict=dataloader_cfg.strict_dataloader_state_load,
         )
 
     if valid_dataloaders is not None:

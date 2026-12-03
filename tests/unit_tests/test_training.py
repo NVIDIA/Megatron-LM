@@ -21,7 +21,6 @@ from megatron.training.config import (
 from megatron.training.global_vars import (
     _set_train_state,
     destroy_global_vars,
-    get_args,
     get_train_state,
     set_args,
 )
@@ -466,16 +465,15 @@ class TestTraining:
         assert train_state.consumed_train_samples == 10
         assert train_state.consumed_valid_samples == 0
 
-    def _configure_dataloader_resume(self, tmp_path, iteration, strict=False):
+    def _configure_dataloader_resume(self, run_config, tmp_path, iteration, strict=False):
         """Save a loader cursor of 100 at iteration 5, and resume at `iteration`."""
         state_dir = str(tmp_path)
         maybe_save_dataloader_state(
             SimpleNamespace(iterable=_StatefulLoader(cursor=100)), 5, state_dir
         )
-        args = get_args()
-        args.dataloader_save = state_dir
-        args.dataloader_load = None
-        args.strict_dataloader_state_load = strict
+        dataloader_cfg = run_config.data.dataloader
+        dataloader_cfg.dataloader_save = state_dir
+        dataloader_cfg.strict_dataloader_state_load = strict
         get_train_state().iteration = iteration
 
     @staticmethod
@@ -487,21 +485,21 @@ class TestTraining:
     ):
         """The saved cursor at a nonzero model iteration decides the first sample."""
         run_config.data.dataloader.dataloader_type = 'external'
-        self._configure_dataloader_resume(tmp_path, iteration=5)
+        self._configure_dataloader_resume(run_config, tmp_path, iteration=5)
         train_iter, _, _ = build_train_valid_test_data_iterators(self._stateful_provider)
         assert next(train_iter) == 101
 
     def test_build_iterators_wrong_iteration_does_not_restore(self, run_config, tmp_path):
         """State saved for another iteration is not picked up (iteration is forwarded)."""
         run_config.data.dataloader.dataloader_type = 'external'
-        self._configure_dataloader_resume(tmp_path, iteration=6)
+        self._configure_dataloader_resume(run_config, tmp_path, iteration=6)
         train_iter, _, _ = build_train_valid_test_data_iterators(self._stateful_provider)
         assert next(train_iter) == 1
 
     def test_build_iterators_strict_after_length_probe(self, run_config, tmp_path):
         """A separate length probe is side-effect free and does not mask strict errors."""
         run_config.data.dataloader.dataloader_type = 'external'
-        self._configure_dataloader_resume(tmp_path, iteration=6, strict=True)
+        self._configure_dataloader_resume(run_config, tmp_path, iteration=6, strict=True)
         probe_train, _, _ = self._stateful_provider([1, 1, 1])
         assert probe_train.cursor == 0
         with pytest.raises(FileNotFoundError):
@@ -510,7 +508,7 @@ class TestTraining:
     def test_build_iterators_initial_load_starts_fresh(self, run_config, tmp_path):
         """At iteration 0 no state is restored, even in strict mode."""
         run_config.data.dataloader.dataloader_type = 'external'
-        self._configure_dataloader_resume(tmp_path, iteration=0, strict=True)
+        self._configure_dataloader_resume(run_config, tmp_path, iteration=0, strict=True)
         train_iter, _, _ = build_train_valid_test_data_iterators(self._stateful_provider)
         assert next(train_iter) == 1
 
