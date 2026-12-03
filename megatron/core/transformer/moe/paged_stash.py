@@ -491,16 +491,23 @@ class PipelinePostScheduleFunction(torch.autograd.Function):
                 ctx.vp_stage + 1, ctx.layer_no, ctx.microbatch_no
             )
             next_index = stash_manager.current_schedule_index + 1
-            ctx.kept_on_gpu = stash_manager._pp_schedule[next_index] == -ctx.schedule_layer
+            ctx.kept_on_gpu = (
+                next_index < len(stash_manager._pp_schedule)
+                and stash_manager._pp_schedule[next_index] == -ctx.schedule_layer
+            )
             restore_before_stash = not ctx.kept_on_gpu and not stash_manager.stash_first
+            restore_current = False
             if restore_before_stash:
-                stash_manager.prefetch_reloads(next_index)
+                restore_current = stash_manager.prefetch_reloads(
+                    next_index, pending_stash=ctx.schedule_layer
+                )
             if ctx.kept_on_gpu:
                 stash_manager.remove_paged_tensor_from_stash()
             else:
                 stash_manager.stash_paged_tensors(ctx.schedule_layer)
-            # At depth > 1 the stash just submitted may also be eligible to restore.
-            if not restore_before_stash or stash_manager.restore_lookahead > 1:
+            if restore_current:
+                stash_manager.reload_paged_tensors(ctx.schedule_layer)
+            elif not restore_before_stash:
                 stash_manager.prefetch_reloads(next_index)
 
         ctx.stash_manager.current_schedule_index += 1
@@ -577,6 +584,7 @@ class PagedStashManager:
         # If element is +ve, it denotes forward pass of vp stage,
         # if -ve, it denotes backward pass of vp stage
         self._pp_schedule = None
+        self._groups_with_backward: set[int] = set()
         self.current_layer = None
         self.current_microbatch = None
         self.current_schedule_index = None
@@ -678,6 +686,10 @@ class PagedStashManager:
         assert pp_schedule_layer not in self._pending_reloads
         tensors = self.paged_tensors_to_stash
         self.paged_tensors_to_stash = []
+        if pp_schedule_layer not in self._groups_with_backward:
+            # A checkpoint's initial no-grad forward has no backward to consume a reload.
+            assert not tensors, "Saved tensors for a group with no matching backward"
+            return
         self.paged_tensors_to_reload[pp_schedule_layer] = tensors
         if not tensors:
             return
@@ -711,13 +723,19 @@ class PagedStashManager:
         while len(self.paged_tensors_stash_in_progress) > self.max_inflight_stashes:
             self._release_oldest_stash(wait=True)
 
-    def prefetch_reloads(self, next_index):
-        """Restore available batches in the order of their backward groups."""
+    def prefetch_reloads(self, next_index, *, pending_stash: int | None = None) -> bool:
+        """Restore available batches and report whether the pending stash is in range."""
         end = min(next_index + self.restore_lookahead, len(self._pp_schedule))
+        restore_pending = False
         for index in range(next_index, end):
             entry = self._pp_schedule[index]
-            if entry < 0 and -entry in self.paged_tensors_to_reload:
+            if entry >= 0:
+                continue
+            if -entry == pending_stash:
+                restore_pending = True
+            elif -entry in self.paged_tensors_to_reload:
                 self.reload_paged_tensors(-entry)
+        return restore_pending
 
     def reload_paged_tensors(self, pp_schedule_layer):
         """Submit one restore batch and retain its completion events."""
@@ -1179,6 +1197,9 @@ def paged_stash_reset(enabled=True, config=None):
         if not torch.cuda.is_current_stream_capturing():
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
+        stash_manager._groups_with_backward = {
+            -entry for entry in (stash_manager._pp_schedule or ()) if entry < 0
+        }
         stash_manager.status = 'captured'
         cuda_factor = config.moe_paged_stash_buffer_size_factor_cuda if config is not None else 1.10
         cpu_factor = config.moe_paged_stash_buffer_size_factor_cpu if config is not None else 0.0

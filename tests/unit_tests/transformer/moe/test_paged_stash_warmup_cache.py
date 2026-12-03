@@ -18,6 +18,7 @@ def _manager(allocate):
         overflow=Mock(),
         host_spill=Mock(),
         vp_size=1,
+        _pp_schedule=None,
         paged_tensors_to_stash=[],
         paged_tensors_stash_in_progress=[],
         paged_tensors_to_reload={},

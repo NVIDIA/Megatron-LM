@@ -501,6 +501,16 @@ Unlike recomputation (which trades compute for memory), offloading trades **GPU-
 
 For more details, see `docs/user-guide/features/fine_grained_activation_offloading.md`
 
+#### Paged Stashing
+
+With paged stashing and CUDA graphs, PyTorch's experimental
+`graph_capture_record_stream_reuse` option can reduce peak GPU memory during capture
+by allowing its native CUDA allocator to reuse storage recorded on the copy streams.
+It is disabled by default. To opt in, set
+`PYTORCH_CUDA_ALLOC_CONF=graph_capture_record_stream_reuse:True` before launching
+training, or append `graph_capture_record_stream_reuse:True` to your existing allocator
+options. See [PyTorch CUDA memory management](https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-alloc-conf).
+
 ### Communication Optimization
 
 Distributed training introduces communication overhead from various parallelism strategies. Megatron Core supports overlapping communication with computation to hide latency and improve throughput.

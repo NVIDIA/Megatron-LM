@@ -42,6 +42,52 @@ def test_paged_stash_offload_factor_requires_finite_nonnegative_value(value):
         _config(moe_paged_stash_offload_factor=value)
 
 
+@pytest.mark.parametrize("has_backward", [True, False], ids=["matched", "forward-only"])
+def test_restore_first_scans_once(monkeypatch, has_backward):
+    manager = object.__new__(paged_stash.PagedStashManager)
+    manager.status = 'captured'
+    manager.current_vp_stage = 0
+    manager.current_schedule_index = 1
+    manager._pp_schedule = [1, 2, 3, -3, -2, -1] if has_backward else [1, 2, -1]
+    manager._groups_with_backward = {-entry for entry in manager._pp_schedule if entry < 0}
+    manager.stash_first = False
+    manager.restore_lookahead = 4
+    manager.paged_tensors_to_stash = []
+    manager.paged_tensors_to_reload = {1: []}
+    manager._pending_reloads = {}
+    monkeypatch.setattr(manager, "update_pp_schedule", lambda *_: (2, 1))
+    monkeypatch.setattr(manager, "get_schedule_layer", lambda *_: 2)
+
+    operations = []
+    prefetch = manager.prefetch_reloads
+    stash = manager.stash_paged_tensors
+    reload = manager.reload_paged_tensors
+
+    def track_prefetch(next_index, **kwargs):
+        operations.append(("scan", next_index))
+        return prefetch(next_index, **kwargs)
+
+    def track_stash(group):
+        operations.append(("stash", group))
+        stash(group)
+
+    def track_reload(group):
+        operations.append(("restore", group))
+        reload(group)
+
+    monkeypatch.setattr(manager, "prefetch_reloads", track_prefetch)
+    monkeypatch.setattr(manager, "stash_paged_tensors", track_stash)
+    monkeypatch.setattr(manager, "reload_paged_tensors", track_reload)
+    paged_stash.PipelinePostScheduleFunction.forward(SimpleNamespace(), None, manager)
+
+    expected = [("scan", 2), ("restore", 1), ("stash", 2)]
+    if has_backward:
+        expected.append(("restore", 2))
+    assert operations == expected
+    assert not manager.paged_tensors_to_reload
+    assert manager._pending_reloads == ({1: None, 2: None} if has_backward else {1: None})
+
+
 @pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("offload_factor", [0.0, 0.5])

@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from megatron.core import config
+from megatron.core import config, parallel_state
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
@@ -32,6 +32,7 @@ from megatron.core.transformer.moe.paged_stash import (
 from megatron.core.transformer.moe.token_dispatcher import nccl_ep_release_context
 from megatron.core.transformer.spec_utils import get_submodules
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.utils import precision_aware_checkpoint
 from megatron.core.utils import is_te_min_version
 from megatron.training.initialize import _set_random_seed
 from tests.unit_tests.test_utilities import (
@@ -300,6 +301,8 @@ class MoEModelTestContainer:
             bias_activation_fusion=kwargs.get("bias_activation_fusion", False),
             activation_func_fp8_input_store=kwargs.get("activation_func_fp8_input_store", False),
             recompute_granularity=kwargs.get("recompute_granularity", None),
+            recompute_method=kwargs.get("recompute_method", None),
+            recompute_num_layers=kwargs.get("recompute_num_layers", None),
             recompute_modules=kwargs.get("recompute_modules", None),
             moe_router_force_biased=kwargs.get("moe_router_force_biased", None),
             # Shrinking the CUDA factor and zeroing the CPU one (no host-spill fallback) is how
@@ -312,6 +315,7 @@ class MoEModelTestContainer:
                 "moe_paged_stash_buffer_size_factor_cpu", 1.5
             ),
             moe_paged_stash_offload_factor=kwargs.get("moe_paged_stash_offload_factor", 0.0),
+            moe_paged_stash_restore_lookahead=kwargs.get("moe_paged_stash_restore_lookahead", 1),
         )
         self.moe_layers = [self._create_moe_layer(layer_number=i) for i in range(num_layers)]
         self.moe_layer = self.moe_layers[0]
@@ -766,6 +770,74 @@ class TestNcclEpPagedStashing:
         self.container.zero_grad()
         torch.cuda.synchronize()
         return out, input_grad
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.internal
+    @pytest.mark.parametrize("restore_lookahead", [0, 1])
+    def test_full_recompute_drains_stash_schedule(self, restore_lookahead):
+        """Initial checkpoint forwards have no backward and must never enqueue a restore."""
+        config.ENABLE_EXPERIMENTAL = True
+        self.container = MoEModelTestContainer(
+            tp_size=1,
+            ep_size=4,
+            pp_size=1,
+            num_moe_experts=8,
+            num_layers=2,
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="ncclep",
+            moe_permute_fusion=True,
+            hidden_size=1024,
+            test_dtype=torch.bfloat16,
+            moe_grouped_gemm=True,
+            moe_paged_stash=True,
+            moe_expert_rank_capacity_factor=4.0,
+            moe_paged_stash_buffer_size_factor_cuda=4.0,
+            moe_paged_stash_restore_lookahead=restore_lookahead,
+            use_transformer_engine_op_fuser=True,
+            moe_mlp_glu_interleave_size=32,
+            moe_router_padding_for_quantization=True,
+            gated_linear_unit=True,
+            activation_func=F.silu,
+            recompute_granularity="full",
+            recompute_method="uniform",
+            recompute_num_layers=2,
+        )
+        cfg = self.container.config
+        stash_manager = PagedStashManager.get_instance()
+        grad_modes = []
+
+        def forward_block(hidden):
+            grad_modes.append(torch.is_grad_enabled())
+            with get_fp8_context(cfg):
+                for layer in self.container.moe_layers:
+                    hidden, _ = layer(hidden)
+            return hidden
+
+        def run_step():
+            paged_stash_reset(config=cfg)
+            paged_stash_init_chunk_handler(1, 0)
+            hidden = torch.randn(
+                (256, 1, cfg.hidden_size), dtype=cfg.params_dtype, device="cuda", requires_grad=True
+            )
+            out = precision_aware_checkpoint(
+                forward_block, cfg, parallel_state.get_tensor_model_parallel_group(), hidden
+            )
+            out.backward(torch.ones_like(out))
+            assert hidden.grad is not None and torch.isfinite(hidden.grad).all().item()
+            assert not check_paged_stash_overflow().item()
+            stash_manager.assert_copy_schedule_drained()
+            self.container.zero_grad()
+            torch.cuda.synchronize()
+
+        run_step()
+        schedule = stash_manager._pp_schedule
+        backward_groups = {-entry for entry in schedule if entry < 0}
+        forward_only_groups = {entry for entry in schedule if entry > 0} - backward_groups
+        assert len(forward_only_groups) == len(self.container.moe_layers), schedule
+
+        run_step()
+        run_step()
+        assert grad_modes == [False, True] * 3
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.internal
