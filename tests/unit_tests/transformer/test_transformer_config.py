@@ -166,6 +166,31 @@ def test_ep_a2a_overlap_keeps_single_mtp_layer_features(overrides: dict):
     assert config.mtp_num_layers == 1
 
 
+def test_ep_overlap_unpaired_layer_post_process_requires_ep_overlap():
+    with pytest.raises(AssertionError, match="overlap_moe_expert_parallel_comm must be enabled"):
+        _make_overlap_config(
+            None,
+            overlap_moe_expert_parallel_comm=False,
+            ep_overlap_unpaired_layer_post_process=True,
+        )
+
+
+def test_ep_overlap_unpaired_layer_post_process_accepts_eager_ep_overlap():
+    config = _make_overlap_config(None, ep_overlap_unpaired_layer_post_process=True)
+
+    assert config.ep_overlap_unpaired_layer_post_process
+
+
+def test_ep_overlap_unpaired_layer_post_process_rejects_te_cuda_graphs():
+    # TE partial CUDA graphs capture the layers in the paired 1F1B order; the flag reorders
+    # the unpaired layers, so a graph replay could reuse an input buffer still in use.
+    assert _make_overlap_config(None, cuda_graph_impl="transformer_engine")
+    with pytest.raises(AssertionError, match="not supported with cuda_graph_impl"):
+        _make_overlap_config(
+            None, cuda_graph_impl="transformer_engine", ep_overlap_unpaired_layer_post_process=True
+        )
+
+
 def test_batch_invariant_backend_rejects_unknown_value_at_construction():
     # Programmatic construction bypasses argparse's Literal choices, so
     # __post_init__ must catch typos before model init.
