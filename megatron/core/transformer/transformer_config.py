@@ -3324,19 +3324,30 @@ class TransformerConfig(ModelParallelConfig):
             from megatron.core.transformer.loop.guards import fixed_glm_standard
 
             standard_glm = fixed_glm_standard(self)
-            if standard_glm and self.cuda_graph_impl == "full_iteration" and self.cuda_graph_warmup_steps < 1:
+            if (
+                standard_glm
+                and self.cuda_graph_impl == "full_iteration"
+                and self.cuda_graph_warmup_steps < 1
+            ):
                 raise ValueError("Fixed GLM full-iteration capture requires an eager warmup step")
 
         stratified = self.loop_exit_criterion == "stratified"
         online = self.loop_exit_criterion == "online"
         if online:
-            if not (native_dsa_loop and self.loop_iterations == 3 and self.loop_min_rounds == 1
-                    and self.loop_carrier == "gated_residual"
-                    and self.loop_schedule in ("standard", "rsbf", "ring")
-                    and (self.loop_schedule != "ring" or self.loop_ring_separate_edges)):
+            if not (
+                native_dsa_loop
+                and self.loop_iterations == 3
+                and self.loop_min_rounds == 1
+                and self.loop_carrier == "gated_residual"
+                and self.loop_schedule in ("standard", "rsbf", "ring")
+                and (self.loop_schedule != "ring" or self.loop_ring_separate_edges)
+            ):
                 raise ValueError("online exit requires a native gated DSA loop with three rounds")
-            if (self.loop_exit_thresholds is None or len(self.loop_exit_thresholds) != 2
-                    or not all(math.isfinite(value) for value in self.loop_exit_thresholds)):
+            if (
+                self.loop_exit_thresholds is None
+                or len(self.loop_exit_thresholds) != 2
+                or not all(math.isfinite(value) for value in self.loop_exit_thresholds)
+            ):
                 raise ValueError("online exit needs two finite loop_exit_thresholds for R1 and R2")
             if self.loop_schedule == "rsbf" and self.loop_rsbf_fill != "refill":
                 raise ValueError("online DSA RSBF requires the refill scheduling policy")
@@ -3346,14 +3357,20 @@ class TransformerConfig(ModelParallelConfig):
                 ):
                     raise ValueError("standard online DSA MoE on PP1 requires owner-only MoK")
                 if "global_aux_loss" in self.moe_router_load_balancing_type:
-                    raise ValueError("online DSA on PP1 cannot synchronize a cross-replica global_aux_loss")
+                    raise ValueError(
+                        "online DSA on PP1 cannot synchronize a cross-replica global_aux_loss"
+                    )
             if self.loop_depth_probs is not None or self.loop_sample_depth:
                 raise ValueError("online exit uses the round output and forbids sampled depths")
         elif self.loop_exit_thresholds is not None:
             raise ValueError("loop_exit_thresholds require online exit")
         if self.loop_rsbf_fill == "refill":
-            if not (online and self.loop_schedule == "rsbf" and self.loop_rsbf_waves == 1
-                    and self.loop_rsbf_refill_window >= 1):
+            if not (
+                online
+                and self.loop_schedule == "rsbf"
+                and self.loop_rsbf_waves == 1
+                and self.loop_rsbf_refill_window >= 1
+            ):
                 raise ValueError("RSBF refill requires online exit, one wave and a positive window")
         elif self.loop_rsbf_refill_window != 2:
             raise ValueError("loop_rsbf_refill_window requires refill scheduling")
@@ -3365,13 +3382,18 @@ class TransformerConfig(ModelParallelConfig):
             ):
                 raise ValueError("stratified exit requires RSBF or a native DSA separate-edge ring")
             if self.loop_depth_probs is not None:
-                raise ValueError("stratified exit uses loop_depth_counts instead of loop_depth_probs")
+                raise ValueError(
+                    "stratified exit uses loop_depth_counts instead of loop_depth_probs"
+                )
             validate_stratified_depth(self)
         elif self.loop_depth_counts is not None or self.loop_depth_group_size != 1:
             raise ValueError("loop_depth_counts and loop_depth_group_size require stratified exit")
         if self.loop_rsbf_offload_sparse_kv and not (
-            native_dsa_loop and self.loop_schedule == "rsbf" and self.loop_reuse_sparse_kv
-            and self.loop_iterations == 2 and self.loop_exit_criterion == "fixed"
+            native_dsa_loop
+            and self.loop_schedule == "rsbf"
+            and self.loop_reuse_sparse_kv
+            and self.loop_iterations == 2
+            and self.loop_exit_criterion == "fixed"
         ):
             raise ValueError(
                 "loop_rsbf_offload_sparse_kv requires native two-pass DSA RSBF sparse KV reuse"
@@ -3419,9 +3441,12 @@ class TransformerConfig(ModelParallelConfig):
                 self.attention_cp_layout != "zigzag"
                 or self.linear_cp_layout not in (None, "zigzag")
                 or self.cp_partition_mode != "zigzag"
-                or (self.dynamic_context_parallel and not (
-                    (separate_ring or standard_glm) and self.loop_exit_criterion == "fixed"
-                ))
+                or (
+                    self.dynamic_context_parallel
+                    and not (
+                        (separate_ring or standard_glm) and self.loop_exit_criterion == "fixed"
+                    )
+                )
             ):
                 raise ValueError(
                     "Native DSA loop CP requires uniform zigzag shards in each group. Dynamic CP requires a "
@@ -3455,7 +3480,10 @@ class TransformerConfig(ModelParallelConfig):
                 hybrid_loop_roles
                 and (self.experimental_attention_variant == "dsv4_hybrid" or native_dsa_loop)
                 and self.loop_architecture == "huginn"
-                and (self.loop_exit_criterion == "fixed" or (native_dsa_loop and (stratified or online)))
+                and (
+                    self.loop_exit_criterion == "fixed"
+                    or (native_dsa_loop and (stratified or online))
+                )
                 and not self.loop_sample_depth
                 and (self.loop_iterations >= 2 or (native_dsa_loop and self.loop_iterations == 1))
                 and self.loop_carrier in ("injection", "residual", "gated_residual")
@@ -3585,7 +3613,10 @@ class TransformerConfig(ModelParallelConfig):
             rsbf_only = [
                 name
                 for name, is_set in (
-                    ("loop_exit_criterion", self.loop_exit_criterion not in ("fixed", "stratified", "online")),
+                    (
+                        "loop_exit_criterion",
+                        self.loop_exit_criterion not in ("fixed", "stratified", "online"),
+                    ),
                     ("loop_depth_probs", self.loop_depth_probs is not None),
                     ("loop_min_rounds", self.loop_min_rounds != 1),
                     ("loop_rsbf_waves", self.loop_rsbf_waves != 1),
@@ -3639,14 +3670,22 @@ class TransformerConfig(ModelParallelConfig):
                         "Offloading the shared TV teacher requires all draft heads checkpointed"
                     )
 
-        if self.loop_recompute_ring_gates and not standard_glm and not (
-            self.loop_schedule == "ring"
-            and self.loop_ring_separate_edges
-            and self.loop_carrier == "gated_residual"
-            and self.experimental_attention_variant == "dsa"
+        if (
+            self.loop_recompute_ring_gates
+            and not standard_glm
+            and not (
+                self.loop_schedule == "ring"
+                and self.loop_ring_separate_edges
+                and self.loop_carrier == "gated_residual"
+                and self.experimental_attention_variant == "dsa"
+            )
         ):
-            raise ValueError("loop_recompute_ring_gates requires a fixed standard or separate-edge gated GLM DSA loop")
-        if self.loop_ring_trim_cache_before_first_grad_sync and not (standard_glm or self.loop_schedule == "ring"):
+            raise ValueError(
+                "loop_recompute_ring_gates requires a fixed standard or separate-edge gated GLM DSA loop"
+            )
+        if self.loop_ring_trim_cache_before_first_grad_sync and not (
+            standard_glm or self.loop_schedule == "ring"
+        ):
             raise ValueError(
                 "loop_ring_trim_cache_before_first_grad_sync requires a ring or fixed standard GLM loop"
             )

@@ -1194,8 +1194,12 @@ def get_batch_on_this_rank_for_sequence_packing(
                 raise ValueError("Static packed hybrid batches require one physical CP layout")
             tokens, labels, loss_mask, attention_mask, positions, packed, padding_mask = values
             batch = dict(
-                tokens=tokens, labels=labels, loss_mask=loss_mask,
-                attention_mask=attention_mask, position_ids=positions, padding_mask=padding_mask,
+                tokens=tokens,
+                labels=labels,
+                loss_mask=loss_mask,
+                attention_mask=attention_mask,
+                position_ids=positions,
+                padding_mask=padding_mask,
                 cu_seqlens=packed.cu_seqlens_q.unsqueeze(0),
                 cu_seqlens_padded=packed.cu_seqlens_q_padded.unsqueeze(0),
             )
@@ -1446,7 +1450,9 @@ def get_batch_on_this_rank_for_sequence_packing(
     if return_context_parallel_batch:
         if config is None:
             raise ValueError("config is required when returning ContextParallelBatch")
-        runtime_cp_group = dynamic_cp_group_func(group_size=local_cp_size) if dynamic_cp else cp_group
+        runtime_cp_group = (
+            dynamic_cp_group_func(group_size=local_cp_size) if dynamic_cp else cp_group
+        )
         batch['dynamic_cp_group'] = runtime_cp_group if dynamic_cp else None
         # The CP batch sharders expect (1, num_seqs + 1) cu_seqlens, as returned by
         # flatten_batch_for_packed_sequences; the per-document sharder reads row 0.

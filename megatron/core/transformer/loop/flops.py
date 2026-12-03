@@ -398,7 +398,11 @@ def native_dsa_forward_work(config, tokens, sequence, *, project_kv=True, select
     indexer = 0
     if select:
         dim, n = config.dsa_indexer_head_dim, config.dsa_indexer_n_heads
-        indexer = 2 * tokens * (query * n * dim + hidden * dim + hidden * n + n * dim * (sequence + 1) / 2)
+        indexer = (
+            2
+            * tokens
+            * (query * n * dim + hidden * dim + hidden * n + n * dim * (sequence + 1) / 2)
+        )
     return attention, indexer
 
 

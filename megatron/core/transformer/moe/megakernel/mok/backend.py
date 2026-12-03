@@ -86,7 +86,9 @@ class MoKMegakernel(MegakernelBackend):
                 f"size, got routed={self.intermediate_size}, "
                 f"shared={shared_intermediate_size}"
             )
-        self.checkpoint_forward_context = getattr(config, "moe_mok_checkpoint_forward_context", False)
+        self.checkpoint_forward_context = getattr(
+            config, "moe_mok_checkpoint_forward_context", False
+        )
         self.topk = config.moe_router_topk
         self.swiglu_limit = config.activation_func_clamp_value
         self.situ_beta = (

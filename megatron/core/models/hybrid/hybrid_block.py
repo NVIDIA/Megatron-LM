@@ -1241,9 +1241,7 @@ class HybridStack(MegatronModule):
                 )
             # Layers have 1-indexed layer numbers attribute.
             inner_quant_context = ctx.quant_context_factory(layer_config, layer.layer_number - 1)
-            is_custom_layer = (
-                layer_utils.get_custom_layer_type(layer_config) is not None
-            )
+            is_custom_layer = layer_utils.get_custom_layer_type(layer_config) is not None
             layer_input_ids = ctx.input_ids
             if is_custom_layer and ctx.cp_layout_state is not None:
                 layer_input_ids = ctx.cp_layout_state.get_layer_input_ids(
@@ -1280,9 +1278,7 @@ class HybridStack(MegatronModule):
                     if layer_cp_metadata is not None:
                         layer_kwargs["packed_sequence_cp_metadata"] = layer_cp_metadata
                     hidden_states = layer(**layer_kwargs)
-                elif is_custom_layer and not isinstance(
-                    layer, HyperConnectionHybridLayer
-                ):
+                elif is_custom_layer and not isinstance(layer, HyperConnectionHybridLayer):
                     hidden_states = layer_utils.invoke_custom_layer(
                         layer,
                         hidden_states,

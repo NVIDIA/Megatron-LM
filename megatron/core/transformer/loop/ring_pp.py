@@ -790,7 +790,12 @@ class LoopRingSchedule:
         every rank asks at the same step)."""
         layout = _ring_view_layout(states[0].decoder.config, pp_group.rank())
         cache = self._model_work.setdefault(states[0].model, {})
-        key = (int(sequence), int(batch), depth, getattr(states[0].decoder, "ring_issued_sequence", None))
+        key = (
+            int(sequence),
+            int(batch),
+            depth,
+            getattr(states[0].decoder, "ring_issued_sequence", None),
+        )
         if key not in cache:
             local = [0.0, 0.0, 0.0]
             for index, state in enumerate(states):

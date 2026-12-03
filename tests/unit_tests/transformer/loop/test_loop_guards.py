@@ -171,7 +171,9 @@ def test_native_dsa_context_parallel(cp):
     config = _native_dsa_config(context_parallel_size=cp, cp_comm_type="allgather")
     validate_hybrid_loop_config(config)
     with pytest.raises(ValueError, match="uniform zigzag"):
-        _native_dsa_config(context_parallel_size=cp, cp_comm_type="allgather", attention_cp_layout="contiguous")
+        _native_dsa_config(
+            context_parallel_size=cp, cp_comm_type="allgather", attention_cp_layout="contiguous"
+        )
 
 
 @pytest.mark.parametrize(
@@ -179,9 +181,15 @@ def test_native_dsa_context_parallel(cp):
     [
         ({"loop_iterations": 4}, "one to three tied rounds"),
         ({"loop_sparse_kv_window_size": 0}, "must be positive"),
-        ({"recompute_granularity": "selective", "recompute_modules": ["core_attn"]}, "attention replay"),
+        (
+            {"recompute_granularity": "selective", "recompute_modules": ["core_attn"]},
+            "attention replay",
+        ),
         ({"enable_mhc_connections": True}, "without sequence parallelism or mHC"),
-        ({"loop_reuse_indexer": True, "loop_reuse_sparse_kv": False}, "requires loop_reuse_sparse_kv"),
+        (
+            {"loop_reuse_indexer": True, "loop_reuse_sparse_kv": False},
+            "requires loop_reuse_sparse_kv",
+        ),
     ],
 )
 def test_native_dsa_reuse_guard(overrides, message):
@@ -1757,10 +1765,14 @@ def test_fsdp_wrapper_checks_the_loop_rules():
 
 
 def test_accumulate_flag_requires_megatron_fsdp_v1():
-    DistributedDataParallelConfig(use_megatron_fsdp=True, megatron_fsdp_accumulate_main_grad=True).finalize()
+    DistributedDataParallelConfig(
+        use_megatron_fsdp=True, megatron_fsdp_accumulate_main_grad=True
+    ).finalize()
     for fields in (dict(), dict(use_megatron_fsdp=True, megatron_fsdp_version=2)):
         with pytest.raises(ValueError, match="megatron_fsdp_accumulate_main_grad requires"):
-            DistributedDataParallelConfig(megatron_fsdp_accumulate_main_grad=True, **fields).finalize()
+            DistributedDataParallelConfig(
+                megatron_fsdp_accumulate_main_grad=True, **fields
+            ).finalize()
 
 
 _PER_USE_DDP = dict(

@@ -983,8 +983,10 @@ def _lockstep_moe_options(config: Any) -> List[str]:
     # The executor checks equal per-depth home counts before dispatch or replay.
     home_lockstep_mok = (
         getattr(config, "moe_megakernel_backend", None) == "mok"
-        and (getattr(config, "loop_exit_criterion", None) in ("fixed", "stratified")
-             or getattr(config, "loop_rsbf_fill", "drain") == "refill")
+        and (
+            getattr(config, "loop_exit_criterion", None) in ("fixed", "stratified")
+            or getattr(config, "loop_rsbf_fill", "drain") == "refill"
+        )
         and not getattr(config, "loop_sample_depth", False)
     )
     options = {
@@ -1045,12 +1047,20 @@ def validate_rsbf_config(config: "TransformerConfig") -> None:
     )
     unsupported = {
         # The executor drives LoopHybridStack cells: a hybrid Huginn loop with role fields.
-        "refill requires one optimizer-wide wave": getattr(config, "loop_rsbf_fill", "drain") == "refill"
+        "refill requires one optimizer-wide wave": getattr(config, "loop_rsbf_fill", "drain")
+        == "refill"
         and config.loop_rsbf_waves != 1,
-        "refill with MoonEP replica planning": getattr(config, "loop_rsbf_fill", "drain") == "refill"
+        "refill with MoonEP replica planning": getattr(config, "loop_rsbf_fill", "drain")
+        == "refill"
         and bool(getattr(config, "moe_virtual_expert_load_balance", False)),
-        "refill with a sharded parameter store or Megatron-FSDP": getattr(config, "loop_rsbf_fill", "drain") == "refill"
-        and (getattr(config, "loop_param_store_shard_size", 1) > 1 or getattr(config, "use_megatron_fsdp", False)),
+        "refill with a sharded parameter store or Megatron-FSDP": getattr(
+            config, "loop_rsbf_fill", "drain"
+        )
+        == "refill"
+        and (
+            getattr(config, "loop_param_store_shard_size", 1) > 1
+            or getattr(config, "use_megatron_fsdp", False)
+        ),
         RSBF_WITHOUT_HYBRID_ROLES: not is_hybrid_loop_config(config),
         # MoR (token-level exit) stays on the eager path.
         RSBF_MOR: config.loop_architecture == "mor",
@@ -1060,8 +1070,10 @@ def validate_rsbf_config(config: "TransformerConfig") -> None:
         and not (
             config.loop_carrier == "gated_residual"
             and getattr(config, "experimental_attention_variant", None) == "dsa"
-            and (config.loop_exit_criterion in ("fixed", "stratified")
-                 or getattr(config, "loop_rsbf_fill", "drain") == "refill")
+            and (
+                config.loop_exit_criterion in ("fixed", "stratified")
+                or getattr(config, "loop_rsbf_fill", "drain") == "refill"
+            )
         ),
         # The cells run one tied core with one adapter.
         RSBF_UNTIED_CORE: bool(getattr(config, "loop_untie_core", False)),

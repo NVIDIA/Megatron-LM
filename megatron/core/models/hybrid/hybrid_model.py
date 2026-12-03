@@ -441,9 +441,13 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                     validate_ring_layout,
                 )
 
-                validate_hybrid_loop_pattern(self.config, parsed_pattern.main_pattern or "", self.mtp_pattern)
+                validate_hybrid_loop_pattern(
+                    self.config, parsed_pattern.main_pattern or "", self.mtp_pattern
+                )
                 if is_ring_loop_config(self.config):
-                    validate_ring_layout(self.config, parsed_pattern.main_pattern or "", hash_moe_layer_threshold)
+                    validate_ring_layout(
+                        self.config, parsed_pattern.main_pattern or "", hash_moe_layer_threshold
+                    )
             if self.mtp_num_depths > 0:
                 if self.config.mtp_num_layers is None:
                     self.config.mtp_num_layers = self.mtp_num_depths
@@ -963,7 +967,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         cp_layout_plan = cp_batch.thd_plan if cp_batch is not None else None
 
         decoder_rotary_pos_emb = (
-            None if self.hybrid_layer_config_list is not None and self._decoder_uses_mla
+            None
+            if self.hybrid_layer_config_list is not None and self._decoder_uses_mla
             else rotary_pos_emb
         )
         # Run decoder.
