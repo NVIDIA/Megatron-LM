@@ -1368,6 +1368,35 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "in FP32 regardless of the parameter dtype, which "
         "test_sparse_attention_backward_torch_accumulates_repeated_keys_in_fp32 pins.",
     ),
+    # ---------------------------------------------------------------- Inkling 2 (megatron.bridge)
+    KernelEntry(
+        name="inkling2_compiled_ops",
+        sources=("megatron/bridge/models/inkling/modeling_inkling2/ops.py",),
+        tests=(K + "test_inkling2_kernels.py",),
+        kind="torch.compile",
+        notes="With inkling2_compile_ops, the AttnRes mixture, FP32 residual add, static and dynamic "
+        "short convolutions and L2 clip each run as one full-graph compile. Query, tap and "
+        "clip-scale gradients reduce over every token. The experts' SiTU-GLU is fused_bias_swiglu.",
+    ),
+    KernelEntry(
+        name="inkling2_flex_attention",
+        sources=("megatron/bridge/models/inkling/modeling_inkling2/attention.py",),
+        tests=(K + "test_inkling2_kernels.py",),
+        kind="torch.compile",
+        notes="Compiled FlexAttention with a relative-logit score_mod, sliding-window and document "
+        "block masks, and the sink applied through the returned log-normalizer; with and without "
+        "context parallelism. The backward also produces the relative-logit and sink gradients.",
+    ),
+    KernelEntry(
+        name="inkling2_vision_attention",
+        sources=("megatron/bridge/models/inkling/modeling_inkling2/vision.py",),
+        tests=(K + "test_inkling2_kernels.py",),
+        kind="dispatch",
+        notes="The image encoder calls F.scaled_dot_product_attention once per image (BF16, head width "
+        "64), which PyTorch dispatches to its flash or memory-efficient kernels. The replay covers "
+        "several images with the input and parameter gradients under "
+        "torch.use_deterministic_algorithms(True), as --deterministic-mode sets it.",
+    ),
 )
 
 
