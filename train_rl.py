@@ -269,9 +269,9 @@ def forward_step(data_iterator, model: GPTModel, loss_only: bool = False):
         (
             tokens,
             advantages,
-            old_logprobs,
             loss_mask,
             position_ids,
+            old_logprobs,
             ref_logprobs,
             inference_logprobs,
         ) = batch_data
