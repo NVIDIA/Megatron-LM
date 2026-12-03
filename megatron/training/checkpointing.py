@@ -289,6 +289,49 @@ def _resolve_load_iteration(
     return iteration, release, tracker_filename
 
 
+def _warn_if_save_tracks_past_ckpt_step(checkpoint: CheckpointConfig, iteration: int) -> None:
+    """Warn when ``--save`` tracks an iteration after the ``--ckpt-step`` one this run loaded.
+
+    Best effort: only rank 0 reads ``--save``, with no collective. It stays silent with
+    non-persistent checkpoints, ``--override-ckpt-iteration``, a loaded iteration other than
+    ``--ckpt-step``, a release or malformed tracker, and on any error.
+    """
+    save_dir = checkpoint.save
+    if (
+        save_dir is None
+        or iteration != checkpoint.ckpt_step
+        or checkpoint.non_persistent_ckpt_type is not None
+        or checkpoint.override_ckpt_iteration is not None
+    ):
+        return
+    try:
+        if get_rank_safe() != 0:
+            return
+        from megatron.training.state import TrainState
+
+        # Read --save as _resolve_load_iteration does, without read_train_state's broadcast.
+        train_state_filename = get_checkpoint_train_state_filename(save_dir, prefix="latest")
+        if file_exists(train_state_filename):
+            train_state = TrainState()
+            train_state.load_state_dict(
+                maybe_msc.torch.load(train_state_filename, map_location="cpu", weights_only=True)
+            )
+            tracked = "release" if train_state.release else str(train_state.iteration)
+        else:
+            with maybe_msc.open(get_checkpoint_tracker_filename(save_dir), "r") as f:
+                tracked = f.read().strip()
+        if tracked.isdecimal() and int(tracked) > iteration:
+            print_rank_0(
+                f"WARNING: --ckpt-step {iteration}: --save {save_dir} tracks iteration {tracked}. "
+                "A restart that loads --save without --ckpt-step before this run's first save "
+                f"would resume iteration {tracked}, and this run's saves may overwrite the iter_* "
+                f"checkpoints after iteration {iteration}. To roll back for good, save into a new "
+                "--save directory and load it in later launches."
+            )
+    except Exception as e:
+        logger.debug(f"Skipped the --ckpt-step check of --save {save_dir}: {e!r}")
+
+
 def get_load_checkpoint_path(load_dir: str, checkpoint: CheckpointConfig) -> str:
     """The base directory a load reads: the tracked iteration of ``load_dir`` (the directory the
     load resolved, after a pretrained-checkpoint fallback), or ``checkpoint.ckpt_step``.
@@ -2917,6 +2960,7 @@ def load_checkpoint(
         applied finetune semantics (--finetune, the pretrained-checkpoint fallback,
         --freeze-all-layers). The primary training-state load passes True; auxiliary loads
         (RL's reference weights and reload, the distillation teacher) leave the field alone.
+        True also enables the check of ``--save`` for a ``--ckpt-step`` run.
     skip_load_to_model_and_opt (bool): whether to call `load_state_dict`
         for :attr:`model` and :attr:`optimizer`. In case of running FSDP2 with mcore distributed
         checkpointing, the tensors are already loaded in-place by `_load_base_checkpoint`.
@@ -3617,6 +3661,18 @@ def load_checkpoint(
             current_train_state.consumed_train_samples = iteration * cfg.train.global_batch_size
             current_train_state.skipped_train_samples = 0
         print_rank_0(f'--override-ckpt-iteration: start at iteration {iteration} ')
+
+    # --freeze-all-layers loads are finetune loads that may start at --ckpt-step, but their restarts
+    # load --load rather than --save, so the check skips all finetune loads.
+    if record_finetune and checkpoint.ckpt_step and not finetune:
+        train_iters = getattr(getattr(cfg, "train", None), "train_iters", None)
+        never_saves = (
+            getattr(getattr(cfg, "validation", None), "skip_train", False)
+            or checkpoint.ckpt_convert_format is not None
+            or (train_iters is not None and iteration >= train_iters)
+        )
+        if not never_saves:
+            _warn_if_save_tracks_past_ckpt_step(checkpoint, iteration)
 
     def load_model_state_dict(module, state_dict, strict: bool):
         """Helper function to load state dict with fallback for missing extra states."""

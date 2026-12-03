@@ -2,6 +2,7 @@
 # Note: --ckpt-format torch_dist has tests in tests/unit_tests/dist_checkpointing.
 import contextlib
 import os
+import warnings
 from dataclasses import fields, replace
 from types import SimpleNamespace
 from typing import Optional
@@ -2201,6 +2202,146 @@ def test_only_the_primary_load_records_the_finetune_classification(
     load_checkpoint([object()], None, None, restore_training_state=True, record_finetune=True)
     assert train_state.effective_finetune is False
     assert run_config.checkpoint.finetune is False
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "warns",
+        "load_differs",
+        "no_ckpt_step",
+        "finetune",
+        "frozen",
+        "release_load",
+        "auxiliary_load",
+        "skip_train",
+        "no_iterations_left",
+        "convert_format",
+        "non_persistent",
+        "override",
+        "loaded_other_iteration",
+    ],
+)
+def test_only_the_primary_ckpt_step_load_warns_when_save_tracks_a_later_iteration(
+    monkeypatch, capsys, run_config, tmp_path, case
+):
+    """The primary load of a --ckpt-step run that saves warns when --save tracks a later
+    iteration, on any rank. Finetune (also --freeze-all-layers), release and auxiliary loads, runs
+    that never save into --save, and the setups the check does not handle stay silent. The base
+    load is stubbed."""
+    save_dir = str(tmp_path)
+    train_state_filename = get_checkpoint_train_state_filename(save_dir, prefix="latest")
+    torch.save(TrainState(iteration=4).state_dict(), train_state_filename)
+    checkpoint = run_config.checkpoint
+    checkpoint.save = save_dir
+    checkpoint.load = str(tmp_path / "old") if case == "load_differs" else save_dir
+    checkpoint.ckpt_step = None if case == "no_ckpt_step" else 2
+    checkpoint.finetune = case == "finetune"
+    checkpoint.ckpt_convert_format = "torch" if case == "convert_format" else None
+    checkpoint.non_persistent_ckpt_type = "local" if case == "non_persistent" else None
+    checkpoint.override_ckpt_iteration = 2 if case == "override" else None
+    run_config.validation.skip_train = case == "skip_train"
+    run_config.train.train_iters = 2 if case == "no_iterations_left" else 8
+    run_config.train.freeze_all_layers = case == "frozen"
+    monkeypatch.setattr(checkpointing, "read_frozen_resume_iteration", lambda save_dir: 2)
+    run_config.train.global_batch_size = 8
+    _stub_loader_to_the_policy(monkeypatch, _loader_args(), (checkpoint.load,), [])
+    loaded = {"iteration": 3 if case == "loaded_other_iteration" else 2, "model": {}}
+
+    def base_load(load_dir, run_args, *args, rank0, **kwargs):
+        if rank0:
+            return None, "", False, None
+        return loaded, str(tmp_path / "loaded"), case == "release_load", CheckpointType.GLOBAL
+
+    class StopAtTheModelLoad(Exception):
+        pass
+
+    class Model:
+        def load_state_dict(self, state_dict, strict=True):
+            raise StopAtTheModelLoad
+
+    monkeypatch.setattr(checkpointing, "_load_base_checkpoint", base_load)
+    monkeypatch.setattr(checkpointing, "validate_glu_checkpoint_backend", mock.Mock())
+    monkeypatch.setattr(checkpointing, "validate_glu_optimizer_layout", mock.Mock())
+    monkeypatch.setattr(checkpointing, "prepare_glu_checkpoint_for_load", lambda sd, args: sd)
+    monkeypatch.setattr(checkpointing, "set_checkpoint_version", lambda value: None)
+    monkeypatch.setattr(checkpointing, "get_train_state", lambda: TrainState())
+    monkeypatch.setattr(checkpointing, "get_rank_safe", lambda: 0)
+    monkeypatch.setattr(checkpointing, "print_rank_0", lambda message: print(message))
+    primary = case != "auxiliary_load"
+    with pytest.raises(StopAtTheModelLoad):
+        load_checkpoint([Model()], None, None, restore_training_state=True, record_finetune=primary)
+    expected = (
+        f"WARNING: --ckpt-step 2: --save {save_dir} tracks iteration 4. A restart that loads "
+        "--save without --ckpt-step before this run's first save would resume iteration 4, and "
+        "this run's saves may overwrite the iter_* checkpoints after iteration 2. To roll back "
+        "for good, save into a new --save directory and load it in later launches."
+    )
+    lines = capsys.readouterr().out.splitlines()
+    warned = [line for line in lines if line.startswith("WARNING: --ckpt-step")]
+    assert warned == ([expected] if case in ("warns", "load_differs") else [])
+
+
+@pytest.mark.parametrize(
+    "case, warns",
+    [
+        ("legacy_tracker", True),
+        ("malformed_tracker", False),
+        ("empty_tracker", False),
+        ("both_trackers", False),
+        ("release_train_state", False),
+        ("release_tracker", False),
+        ("no_tracker", False),
+        ("read_error", False),
+        ("other_rank", False),
+        ("unknown_rank", False),
+    ],
+)
+def test_the_ckpt_step_check_reads_save_on_rank_0_only_without_collectives(
+    monkeypatch, capsys, run_config, tmp_path, case, warns
+):
+    """Only rank 0 reads --save, with no collective even when torch.distributed is initialized;
+    latest_train_state.pt takes precedence over the legacy tracker; a release or malformed
+    tracker, and any error, skip the warning; nothing raises, even with warnings as errors and
+    no rank known."""
+    save_dir = str(tmp_path)
+    trackers = {
+        "legacy_tracker": "4",
+        "malformed_tracker": "9" * 4301,
+        "empty_tracker": "",
+        "both_trackers": "9",
+        "release_tracker": "release",
+        "unknown_rank": "4",
+    }
+    if case in trackers:
+        with open(get_checkpoint_tracker_filename(save_dir), "w") as f:
+            f.write(trackers[case])
+    train_state_filename = get_checkpoint_train_state_filename(save_dir, prefix="latest")
+    if case == "read_error":
+        with open(train_state_filename, "wb") as f:
+            f.write(b"not a train state")
+    elif case in ("both_trackers", "release_train_state", "other_rank"):
+        iteration = 2 if case == "both_trackers" else 4
+        state = TrainState(iteration=iteration, release=case == "release_train_state")
+        torch.save(state.state_dict(), train_state_filename)
+    collectives = []
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: case != "unknown_rank")
+    for name in ("RANK", "SLURM_PROCID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda *args: int(case == "other_rank"))
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda *args: 2)
+    for name in ("barrier", "broadcast", "broadcast_object_list", "all_reduce"):
+        monkeypatch.setattr(
+            torch.distributed, name, lambda *args, name=name, **kwargs: collectives.append(name)
+        )
+    exists = mock.Mock(side_effect=os.path.exists)
+    monkeypatch.setattr(checkpointing, "file_exists", exists)
+    run_config.checkpoint.save, run_config.checkpoint.ckpt_step = save_dir, 2
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        checkpointing._warn_if_save_tracks_past_ckpt_step(run_config.checkpoint, 2)
+    assert ("WARNING: --ckpt-step" in capsys.readouterr().out) is warns
+    assert collectives == [] and exists.called is (case not in ("other_rank", "unknown_rank"))
 
 
 @pytest.mark.parametrize("progress_iteration", [0, 250])

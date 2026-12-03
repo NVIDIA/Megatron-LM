@@ -613,7 +613,9 @@ class CheckpointConfig:
     """Directory containing a pretrained model checkpoint for finetuning."""
 
     ckpt_step: int | None = None
-    """Checkpoint step to load model from."""
+    """Checkpoint step to load model from. It applies to this launch only; to roll back for good,
+    save into a new --save directory and have later launches load it, with
+    --exit-on-missing-checkpoint until its first save."""
 
     use_checkpoint_args: bool = False
     """Override model-related command-line arguments with arguments from checkpoint"""
