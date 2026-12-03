@@ -24,10 +24,10 @@ run again during backward.
 
 | Context | Model | Layout | GB300 GPUs | GBS | CP config / document | EP | Updates | s/step | Valid tok/s/GPU | Effective TFLOP/s/GPU | Trunk replay | MTP replay (body / projection) | W&B |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|
-| 4K | GLM-5.2 | PP4 | 256 | 2,048 | 64 / 1 | 64 | 13–32 | 12.428 | 2,555 | **890.08** | LayerNorm only | 0 / 0 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm52-origin-256-4k-trained-469854) |
+| 4K | GLM-5.2 | PP4 | 256 | 2,048 | 64 / 1 | 64 | 13–32 | 12.428 | 2,555 | **890.08** | Selective RMSNorm | 0 / 0 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm52-origin-256-4k-trained-469854) |
 | 4K | Loop | PP7/VPP4 | 224 | 2,048 | 16 / 1 | 32 | 13–32 | 31.811 | 1,141 | **516.12** | 26/28/0/24 + LayerNorm | 0 / 0 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/pp7-4k-ep32-dp2-g2048-muon-r1-470806) |
 | 4K | Loop | DP | 256 | 2,048 | 16 / 1 | 64 | 13–32 | 29.199 | 1,087 | **492.00** | 26/28/28/24 | 7 / 7 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/dp16-4k-256g-ep64-g2048-muon-l32-r1-470813) |
-| 128K | GLM-5.2 | PP4 | 256 | 64 | 64 / 32 | 64 | 13–32 | 14.449 | 2,197 | **830.10** | LayerNorm only | 0 / 0 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm52-origin-256-128k-trained-469854) |
+| 128K | GLM-5.2 | PP4 | 256 | 64 | 64 / 32 | 64 | 13–32 | 14.449 | 2,197 | **830.10** | Selective RMSNorm | 0 / 0 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm52-origin-256-128k-trained-469854) |
 | 128K | Loop | PP7/VPP4 | 224 | 64 | 16 / 16 | 32 | 5–12 | 32.598 | 1,113 | **542.99** | 26/28/28/24 | 7 / 7 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/pp7-shifted-128k-ep32-dp2-g64-nsys-u13-r1-479849) |
 | 128K | Loop | DP | 256 | 64 | 16 / 16 | 64 | 9–16 | 24.520 | 1,295 | **631.64** | 26/28/2/24 | 0 / 0 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/gf-128k-g1-tail26-time-497932) |
 | 1M | GLM-5.2 | PP4/VPP2 | 256 | 8 | 64 / 64 | 64 | 13–32 | 23.282 | 1,363 | **625.08** | 78/78 blocks | 7 / 0 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm52-origin-256-1m-trained-469854) |
@@ -128,19 +128,19 @@ is the complementary measure of training data processed.
 
 A trunk block contains one attention sublayer and one FFN sublayer. Loop trunk
 counts below are replayed **block visits** in prelude / first core / second
-core / coda order. Group widths count consecutive **hybrid sublayers** within
-a local visit. MTP columns count the seven draft depths. Native CE computes the
+core / coda order. Loop group widths count consecutive **hybrid sublayers** within
+a local visit. Native GLM-5.2 uses the GPT decoder. MTP columns count the seven draft depths. Native CE computes the
 main LM projection once. Linear CE recomputes that projection in backward.
 
 | Context and recipe | Trunk block visits replayed | Checkpoint grouping or selective modules | Residual gate replay | MTP bodies replayed | Draft TV projections replayed | Main LM CE |
 |---|---|---|---|---|---|---|
-| [4K native PP4](https://github.com/NVIDIA/Megatron-LM/blob/79aef04012e67efa5de9161df0e5f9592bbb390d/examples/moe_recipes/glm5_2/gb300/mxfp8_THD4K_256GPU_TP1PP4EP64CP64_full_cg_mok.yaml) | 0 full blocks | Selective LayerNorm | — | 0 full bodies | 0 | Native |
+| [4K native PP4](https://github.com/NVIDIA/Megatron-LM/blob/79aef04012e67efa5de9161df0e5f9592bbb390d/examples/moe_recipes/glm5_2/gb300/mxfp8_THD4K_256GPU_TP1PP4EP64CP64_full_cg_mok.yaml) | 0 full blocks | Selective RMSNorm | — | 0 full bodies | 0 | Native |
 | [4K Loop PP7](gb300/pp7_4k.yaml) | 26/28/0/24 | `CCnC` on each rank, width 4, plus selective LayerNorm | No | 0 full bodies | 0 | Native |
 | [4K Loop DP](gb300/dp_4k.yaml) | 26/28/28/24 | Uniform, widths 8/4/4/4 | Yes | 1–7 | 1–7 | Linear |
-| [128K native PP4](https://github.com/NVIDIA/Megatron-LM/blob/79aef04012e67efa5de9161df0e5f9592bbb390d/examples/moe_recipes/glm5_2/gb300/mxfp8_THD128K_256GPU_TP1PP4EP64CP64_full_cg_mok.yaml) | 0 full blocks | Selective LayerNorm | — | 0 full bodies | 0 | Native |
+| [128K native PP4](https://github.com/NVIDIA/Megatron-LM/blob/79aef04012e67efa5de9161df0e5f9592bbb390d/examples/moe_recipes/glm5_2/gb300/mxfp8_THD128K_256GPU_TP1PP4EP64CP64_full_cg_mok.yaml) | 0 full blocks | Selective RMSNorm | — | 0 full bodies | 0 | Native |
 | [128K Loop PP7](gb300/pp7_128k.yaml) | 26/28/28/24 | `CCCC` on each rank, uniform widths 8/4/4/4 | Yes | 1–7 | 1–7 | Linear |
 | [128K Loop DP](gb300/dp_128k.yaml) | 26/28/2/24 (80 total) | Uniform widths 4/4/4/4. Replay blocks 1–2 of the second core visit. | No | 0 | 0 | Linear |
-| [1M native PP4/VPP2](https://github.com/NVIDIA/Megatron-LM/blob/79aef04012e67efa5de9161df0e5f9592bbb390d/examples/moe_recipes/glm5_2/gb300/mxfp8_THD1M_256GPU_TP1PP4EP64CP64_full_cg_mok.yaml) | 78 | Full uniform, `recompute_num_layers=1` (one local hybrid sublayer per group) | — | 1–7 | 0 | Native |
+| [1M native PP4/VPP2](https://github.com/NVIDIA/Megatron-LM/blob/79aef04012e67efa5de9161df0e5f9592bbb390d/examples/moe_recipes/glm5_2/gb300/mxfp8_THD1M_256GPU_TP1PP4EP64CP64_full_cg_mok.yaml) | 78 | Full uniform, `recompute_num_layers=1` (one GPT decoder block per group) | — | 1–7 | 0 | Native |
 | [1M Loop PP7](gb300/pp7_1m.yaml) | 26/28/28/24 | `CCCC` on each rank, uniform widths 8/4/4/4 | Yes | 1–7 | 0 | Linear |
 | [1M Loop DP](gb300/dp_1m.yaml) | 26/28/28/24 | Uniform, widths 8/4/4/4 | No | 1–4 | 1–7 | Linear |
 
@@ -152,6 +152,36 @@ top-k reuse and MoK context checkpointing off. Recurrent sparse-KV and top-k sha
 in every Loop row. Draft TV projection replay and main LM projection replay
 are separate decisions. The 1M PP7 run, for example, keeps all seven draft
 outputs and recomputes the main LM projection.
+
+### Native PP4 memory and checkpoint scope
+
+The native 4K and 128K logs from job 469854 record `recompute_granularity=selective`,
+`recompute_modules=['layernorm']` and an unset `recompute_method`. Both complete
+32 updates without checkpointing a whole trunk or draft block. The selected modules
+are standalone RMSNorms before attention and before MoE. The dense FFN's input
+norm is fused with FC1. Operator-internal work is accounted for separately.
+For example, the trained MXFP8 DSA indexer recomputes scores for already selected
+keys for its auxiliary loss. The native 128K update-13 profile contains these
+score kernels and preserves the forward top-k selection.
+[Native model and layout](../glm5_2/README.md#workloads) ·
+[Indexer loss implementation](https://github.com/NVIDIA/Megatron-LM/blob/75174a6145962d13d2f9d00339926487ac097791/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py#L1944-L1987) ·
+[128K profile run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm52-tracker-256-128k-trained-nsys-u13-472187)
+
+| Context | CP per document | Padded positions per rank per microbatch | Peak allocated / reserved (GiB) |
+|---|---:|---:|---:|
+| 4K | 1 | 4,096 | 213.98 / 218.25 |
+| 128K | 32 | 4,096 | 233.95 / 245.88 |
+| 1M | 64 | 16,384 | 159.26 / 178.76 |
+
+Memory values are cumulative PyTorch peaks reported after update 32, maximized
+across all 256 ranks. At 128K, PP0–PP3 own 22/24/24/8 trunk blocks, with all
+seven MTP depths on PP3. Their allocated peaks were 233.95/211.22/170.77/93.56 GiB.
+The recipe disables optimizer CPU offload and fine-grained activation offload.
+The 224-GPU Loop PP7 row uses CP16 and processes 8,192 padded positions locally.
+With all four visits checkpointed its observed peak allocation was 87.22 GiB.
+That measurement leaves the minimum replay needed on this topology open.
+[Native PP4 timing run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm52-origin-256-128k-trained-469854) ·
+[Loop PP7 run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/pp7-shifted-128k-ep32-dp2-g64-nsys-u13-r1-479849)
 
 ## Recipe details and follow-up measurements
 
