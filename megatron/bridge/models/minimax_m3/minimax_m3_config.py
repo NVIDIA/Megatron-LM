@@ -57,16 +57,30 @@ class MiniMaxM3VLTransformerConfig(TransformerConfig):
     """Hugging Face vision config of the checkpoint."""
 
     image_token_id: int = 200025
+    """Token ID of the image placeholders, whose embeddings become image features."""
+
     video_token_id: int = 200026
+    """Token ID of the video placeholders, whose embeddings become video features."""
+
     projector_hidden_size: int = 6144
+    """Hidden width of both projector MLPs: the one that maps each vision patch to the language
+    model's width, and the one that merges each block of ``spatial_merge_size`` x
+    ``spatial_merge_size`` patches into one token."""
+
     multimodal_projector_bias: bool = True
+    """Whether the linear layers of both projector MLPs have biases."""
+
     spatial_merge_size: int = 2
+    """Side length, in patches, of the square patch block that becomes one image or video token."""
 
     lightning_indexer_layers: list[int] = field(default_factory=list)
     """Decoder layers whose Lightning Indexer weights the model keeps as frozen state."""
 
     index_n_heads: int = 4
+    """Query heads of each Lightning Indexer, which set the shapes of its frozen weights."""
+
     index_head_dim: int = 128
+    """Head width of each Lightning Indexer, which sets the shapes of its frozen weights."""
 
 
 @dataclass(kw_only=True)
@@ -83,15 +97,23 @@ class MiniMaxM3VLModelConfig(MiniMaxM3ModelConfig):
     transformer_config_class: ClassVar[type[TransformerConfig]] = MiniMaxM3VLTransformerConfig
 
     scatter_embedding_sequence_parallel: bool = False
+    """Off: ``MiniMaxM3VLModel`` scatters the merged embeddings for sequence parallelism itself."""
 
     hf_config_dict: dict[str, Any] = field(default_factory=dict)
     """The source Hugging Face config, which export starts from."""
 
     temporal_patch_size: int = 2
+    """Video frames per temporal patch of the vision tower, which export writes to the Hugging Face
+    config."""
 
     freeze_language_model: bool = False
+    """Freeze the language model (``language_model``)."""
+
     freeze_vision_model: bool = False
+    """Freeze the vision tower (``vision_tower``)."""
+
     freeze_vision_projection: bool = False
+    """Freeze both projector MLPs (``multi_modal_projector`` and ``patch_merge_mlp``)."""
 
     @property
     def special_token_ids(self) -> dict[str, int]:
