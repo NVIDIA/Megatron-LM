@@ -6,6 +6,7 @@ from torch import Tensor
 
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
+from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.transformer import TransformerConfig
@@ -14,6 +15,7 @@ from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import (
     MegatronModule,
     convert_module_to_dtype_except_fp32_marked,
+    estimate_layer_flops,
 )
 from megatron.core.transformer.transformer_layer import TransformerLayer
 
@@ -41,6 +43,12 @@ class HyperConnectionHybridLayer(MegatronModule):
         if hasattr(layer, 'tp_group'):
             self.tp_group = layer.tp_group
 
+    def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
+        """Delegate to the wrapped layer; residual mixing remains outside the estimate."""
+        return estimate_layer_flops(
+            self.inner_layer, forward_grad_enabled=forward_grad_enabled, **kwargs
+        )
+
     def mamba_state_shapes_per_request(self) -> Optional[Tuple[Tuple[int], Tuple[int]]]:
         """Delegate Mamba inference state shape requests to the wrapped layer."""
         if hasattr(self.inner_layer, 'mamba_state_shapes_per_request'):
@@ -62,6 +70,17 @@ class HyperConnectionHybridLayer(MegatronModule):
         padding_mask: Optional[Tensor],
         input_ids: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Optional[Tensor]]:
+        if layer_utils.get_custom_layer_type(getattr(self.inner_layer, "config", None)) is not None:
+            output = layer_utils.invoke_custom_layer(
+                self.inner_layer,
+                hidden_states,
+                attention_mask=attention_mask,
+                rotary_pos_emb=rotary_pos_emb,
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
+                input_ids=input_ids,
+            )
+            return output, None
         if isinstance(self.inner_layer, TransformerLayer):
             output = self.inner_layer(
                 hidden_states,
@@ -110,6 +129,8 @@ class HyperConnectionHybridLayer(MegatronModule):
         own that operation directly.
         """
         if not isinstance(self.inner_layer, TransformerLayer):
+            return None
+        if layer_utils.get_custom_layer_type(self.inner_layer.config) is not None:
             return None
 
         layer = self.inner_layer

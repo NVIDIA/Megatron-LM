@@ -157,11 +157,10 @@ class InferenceSetupConfig:
     scheduling phases by reordering them to prepare-before-resolve. Select "legacy" to disable
     async scheduling and use the resolve-before-prepare path."""
 
-    inference_gc_mode: Literal["default", "freeze", "freeze_overlap"] = "freeze_overlap"
+    inference_gc_mode: Literal["default", "defer_full"] = "defer_full"
     """Python garbage collection policy while the inference engine serves requests. `default`
-    leaves automatic collection unchanged. `freeze` freezes the long-lived heap after engine
-    setup so collections skip it. `freeze_overlap` also runs due collections right after each
-    forward pass is submitted, overlapping them with GPU work. Defaults to `freeze_overlap`."""
+    leaves automatic collection unchanged. `defer_full` keeps collecting young objects and defers
+    full collections until the engine is idle, suspended or shut down. Defaults to `defer_full`."""
 
     inference_dynamic_batching_logprobs_mode: Literal["raw_logprobs", "processed_logprobs"] = (
         "raw_logprobs"
@@ -190,6 +189,15 @@ class InferenceSetupConfig:
 
     num_speculative_tokens: int = 0
     """Number of speculative tokens generated during decode."""
+
+    mamba_replay_ssm: bool = False
+    """For Mamba speculative decoding: enable ReplaySSM state management — checkpoint SSM state +
+    ring buffer of cached inputs, output-only decode, flush-on-buffer-full, and pointer-move
+    rollback. Requires a per-head scalar A (Mamba-2 / TIE_HDIM). Mirrors `--mamba-replay-ssm`."""
+
+    mamba_replay_buffer_len: int = 16
+    """ReplaySSM committed-history buffer length B (tokens); logical flush threshold is
+    B + (1 + num_speculative_tokens). Mirrors `--mamba-replay-buffer-len`."""
 
     # ---------------- Prefix caching ----------------
 
@@ -482,6 +490,8 @@ class InferenceSetupConfig:
             metrics_writer=metrics_writer,
             logging_step_interval=self.inference_logging_step_interval,
             num_speculative_tokens=self.num_speculative_tokens,
+            mamba_replay_ssm=self.mamba_replay_ssm,
+            mamba_replay_buffer_len=self.mamba_replay_buffer_len,
             use_synchronous_zmq_collectives=self.inference_use_synchronous_zmq_collectives,
             sampling_backend=self.inference_dynamic_batching_sampling_backend,
             offset_sampling_seed_by_dp_rank=self.offset_sampling_seed_by_dp_rank,

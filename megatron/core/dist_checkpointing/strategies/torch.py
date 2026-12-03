@@ -2,12 +2,12 @@
 
 """Strategies using PyTorch distributed.checkpoint as an underlying format."""
 
-import inspect
+import dataclasses
 import io
 import os
 import pickle
 import warnings
-from collections import defaultdict
+from collections import ChainMap, defaultdict
 from contextlib import contextmanager
 from itertools import product
 from logging import getLogger
@@ -37,6 +37,7 @@ from torch.distributed.checkpoint import (
 )
 from torch.distributed.checkpoint._nested_dict import FLATTEN_MAPPING, unflatten_state_dict
 from torch.distributed.checkpoint._traverse import OBJ_PATH, traverse_state_dict
+from torch.distributed.checkpoint.default_planner import create_default_global_save_plan
 from torch.distributed.checkpoint.metadata import Metadata
 from torch.distributed.checkpoint.planner import WriteItemType
 from torch.distributed.checkpoint.planner_helpers import _create_write_items
@@ -52,6 +53,7 @@ from ..mapping import (
     is_main_replica,
 )
 from .checkpointable import CheckpointableShardedTensor, LocalShardsContainer
+from .global_plan_validation import validate_global_plan
 from .nvrx import has_nvrx_async_support, make_nvrx_async_request
 
 if TYPE_CHECKING:
@@ -497,6 +499,48 @@ class MCoreSavePlanner(DefaultSavePlanner):
             object = object.dequantize()
         return object
 
+    def _create_global_plan(self, all_plans: List[SavePlan]) -> Tuple[List[SavePlan], Metadata]:
+        """Merge the gathered local plans into the global plan and metadata.
+
+        Same steps as ``DefaultSavePlanner._create_global_plan`` (deduplicate, build the global
+        plan and metadata, validate), with torch's ``_validate_global_plan`` replaced by
+        :func:`validate_global_plan`. torch validates chunk overlap with a sweep along the
+        largest tensor dimension, which for Megatron's expert-axis-sharded MoE weights keeps
+        thousands of chunks active and degenerates to O(n^2) per key. The replacement
+        derives the algorithm from the chunk layout and is linear for Megatron's grids while
+        giving the same verdict; see ``global_plan_validation.py``.
+
+        Args:
+            all_plans: local plans of every rank in the planning group.
+
+        Returns:
+            The global plan and the checkpoint metadata, as the base planner does.
+        """
+        # TorchDistSaveShardedStrategy already dedups plans, so dedup here is a NOP.
+        deduped_plans = all_plans
+        global_plan, metadata = create_default_global_save_plan(deduped_plans)
+        if self.flatten_state_dict:
+            planner_data_dict = [p.planner_data for p in global_plan]
+            merged_mappings = dict(ChainMap(*planner_data_dict))
+            metadata = dataclasses.replace(metadata, planner_data=merged_mappings)
+        validation_errors = validate_global_plan(global_plan, metadata)
+        if validation_errors:
+            error_summary = "; ".join(validation_errors)
+            if len(error_summary) > 500:
+                error_summary = error_summary[:500] + "... (truncated)"
+            raise ValueError(f"Failed to validate global plan: {error_summary}")
+        return global_plan, metadata
+
+    if not hasattr(DefaultSavePlanner, '_create_global_plan'):
+        # torch < 2.7 builds the global plan inside create_global_plan itself; route it through
+        # the override above so the layout-aware validation applies there too.
+        def create_global_plan(self, all_plans: List[SavePlan]) -> Tuple[List[SavePlan], Metadata]:
+            """Create the global plan (torch < 2.7 entry point)."""
+            global_plan, metadata = self._create_global_plan(all_plans)
+            self.global_plan = global_plan
+            self.metadata = metadata
+            return global_plan, metadata
+
 
 class MCoreLoadPlanner(DefaultLoadPlanner):
     """Adds global shape validation to the default planner.
@@ -815,24 +859,16 @@ class TorchDistSaveShardedStrategy:
 
             if self._metadata_cache is None:
                 self._metadata_cache = CheckpointMetadataCache()
-                if self.cached_global_metadata is not None and hasattr(
-                    self._metadata_cache, "set_cached_global_metadata"
-                ):
+                if self.cached_global_metadata is not None:
                     self._metadata_cache.set_cached_global_metadata(self.cached_global_metadata)
+                    # The cache keeps its own compact copy of the loaded metadata. Drop this
+                    # reference so that the loaded metadata can be freed instead of being
+                    # traversed by every garbage collection for the rest of training.
+                    self.cached_global_metadata = None
             # Define additional arguments
             async_writer_kwargs["use_cached_data_structure"] = self.use_cached_ckpt_structure
             if self.cpu_shm_mode:
-                if (
-                    "use_cpu_shm_for_gpu_tensors"
-                    in inspect.signature(FileSystemWriterAsync.__init__).parameters
-                ):
-                    async_writer_kwargs["use_cpu_shm_for_gpu_tensors"] = True
-                else:
-                    raise AssertionError(
-                        "Installed nvidia-resiliency-ext does not support "
-                        "use_cpu_shm_for_gpu_tensors. Update nvidia-resiliency-ext "
-                        "to enable cpu_shm_mode."
-                    )
+                async_writer_kwargs["use_cpu_shm_for_gpu_tensors"] = True
             state_dict_saver_kwargs["enable_cache"] = self.use_cached_ckpt_structure
             state_dict_saver_kwargs["metadata_cache"] = self._metadata_cache
 
@@ -847,7 +883,7 @@ class TorchDistSaveShardedStrategy:
 
             # This should be set differently if we run in a smaller process group than the default
             coordinator = 0
-            save_state_dict_ret = save_state_dict_async_plan(
+            pending_save = save_state_dict_async_plan(
                 pyt_state_dict,
                 writer,
                 None,
@@ -867,9 +903,9 @@ class TorchDistSaveShardedStrategy:
                 "Please install it to use the async save strategy."
             )
 
-        return self._get_save_and_finalize_callbacks(writer, save_state_dict_ret)
+        return self._get_save_and_finalize_callbacks(writer, pending_save)
 
-    def _get_save_and_finalize_callbacks(self, writer, save_state_dict_ret) -> AsyncRequest:
+    def _get_save_and_finalize_callbacks(self, writer, pending_save) -> AsyncRequest:
         from nvidia_resiliency_ext.checkpointing.async_ckpt.core import AsyncRequest
         from nvidia_resiliency_ext.checkpointing.async_ckpt.state_dict_saver import (
             save_state_dict_async_finalize,
@@ -879,7 +915,7 @@ class TorchDistSaveShardedStrategy:
         save_fn, preload_fn, save_args = save_fn_args
 
         def finalize_fn():
-            save_state_dict_async_finalize(*save_state_dict_ret)
+            save_state_dict_async_finalize(pending_save)
 
         return make_nvrx_async_request(
             AsyncRequest, save_fn, save_args, [finalize_fn], preload_fn=preload_fn
@@ -1002,7 +1038,7 @@ class TorchDistLoadShardedStrategy:
     def load_tensors_metadata(self, checkpoint_dir: Path, metadata: Metadata = None):
         """Uses tensors metadata stored in the metadata file."""
         if metadata is None:
-            fs_reader = _get_filesystem_reader(checkpoint_dir)
+            fs_reader = _get_filesystem_reader(checkpoint_dir, cache_metadata=self.cache_metadata)
             metadata = fs_reader.read_metadata()
 
         mcore_data = getattr(metadata, 'mcore_data', {})
@@ -1019,7 +1055,7 @@ class TorchDistLoadShardedStrategy:
 
     def load_sharded_metadata(self, checkpoint_dir: Path) -> ShardedStateDict:
         """Uses tensors and objects metadata stored in the metadata file."""
-        fs_reader = _get_filesystem_reader(checkpoint_dir)
+        fs_reader = _get_filesystem_reader(checkpoint_dir, cache_metadata=self.cache_metadata)
         metadata = fs_reader.read_metadata()
 
         sharded_metadata = {}
