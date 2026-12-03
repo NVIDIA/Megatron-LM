@@ -275,6 +275,8 @@ def test_mtp_cp_logged_loss_uses_global_count(cp_group, device, monkeypatch, per
             cp_group,
             training=True,
         )
+        if per_token:
+            MTPLossLoggingHelper.scale_per_token_losses(1.0 / mask.sum().clamp(min=1))
         MTPLossLoggingHelper.reduce_metrics_in_tracker()
         actual = MTPLossLoggingHelper.tracker["loss_values"][0]
         losses = F.cross_entropy(

@@ -824,3 +824,8 @@ def finalize_model_grads(
         scaling = 1.0 / safe_num_tokens
         for model_chunk in model:
             model_chunk.scale_gradients(scaling)
+
+        if getattr(config, "mtp_num_layers", None):
+            from ..transformer.multi_token_prediction import MTPLossLoggingHelper
+
+            MTPLossLoggingHelper.scale_per_token_losses(scaling)

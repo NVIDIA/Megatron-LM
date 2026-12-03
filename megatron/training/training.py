@@ -3156,7 +3156,12 @@ def train_step(
                                      (iteration + 1) % checkpoint.save_wgrads_interval == 0)
     save_dgrads_in_this_iteration = (checkpoint.save_dgrads_interval is not None and
                                      (iteration + 1) % checkpoint.save_dgrads_interval == 0)
+    is_rerun = False
     while rerun_state_machine.should_run_forward_backward(rerun_data_iterator):
+        if is_rerun and cfg.model.transformer.mtp_num_layers:
+            # Keep only the metrics from the attempt whose gradients will be used.
+            MTPLossLoggingHelper.clean_metrics_in_tracker()
+        is_rerun = True
         # Set grad to zero.
         for model_chunk in model:
             model_chunk.zero_grad_buffer()
@@ -3745,7 +3750,15 @@ def training_log(
     if cfg.model.transformer.mtp_num_layers is not None:
         mtp_loss_scale = 1 / (num_microbatches or get_num_microbatches())
         MTPLossLoggingHelper.track_mtp_metrics(
-            mtp_loss_scale, iteration, writer, wandb_writer, total_loss_dict
+            mtp_loss_scale,
+            iteration,
+            writer,
+            wandb_writer,
+            total_loss_dict,
+            log_losses=not (
+                cfg.model.transformer.calculate_per_token_loss
+                and getattr(cfg.train, "freeze_all_layers", False)
+            ),
         )
 
     # Track sparse attention indexer loss.

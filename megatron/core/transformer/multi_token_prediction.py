@@ -528,6 +528,7 @@ class MTPLossLoggingHelper:
     """Helper class for logging MTP losses and acceptance rates."""
 
     tracker = {}
+    _loss_keys = ("loss_values", "ce_loss_values", "kd_loss_values")
 
     @staticmethod
     def save_metrics_to_tracker(
@@ -538,91 +539,51 @@ class MTPLossLoggingHelper:
         num_layers: int,
         reduce_group: torch.distributed.ProcessGroup = None,
         avg_group: torch.distributed.ProcessGroup = None,
-        num_tokens: Optional[torch.Tensor] = None,
+        per_token: bool = False,
         ce_loss: Optional[torch.Tensor] = None,
+        kd_loss: Optional[torch.Tensor] = None,
     ):
-        """Save the mtp metrics (loss, correct, total) for logging.
+        """Accumulate one head's loss contributions and acceptance counts.
 
-        Args:
-            loss (torch.Tensor): Weighted CE + KL mean, or sum when num_tokens is supplied.
-            correct (torch.Tensor): Number of correct predictions.
-            total (torch.Tensor): Total number of predictions.
-            layer_number (int): Layer index of the loss.
-            num_layers (int): The number of total layers.
-            reduce_group (torch.distributed.ProcessGroup): The group for reducing the loss.
-            avg_group (torch.distributed.ProcessGroup): The group for averaging the loss.
-            ce_loss (Optional[torch.Tensor]): Unweighted CE mean, or sum with num_tokens.
-            num_tokens (torch.Tensor): Local valid-token count for per-token loss logging.
-                Sums and counts are accumulated across microbatches and reduced with SUM
-                over both groups before division. Omit to preserve legacy mean logging.
+        In legacy mode the losses are microbatch means. In per-token mode they are
+        objective numerators, scaled once by the global main-token divisor during
+        gradient finalization. CE and KD exclude their individual objective weights.
         """
-        # Skip mtp loss logging if layer_number is None.
         if layer_number is None:
             return
 
         tracker = MTPLossLoggingHelper.tracker
-        per_token = num_tokens is not None
         if tracker.get("per_token", per_token) != per_token:
-            # Retain the mode across graph replays, but allow a new model/config
-            # to start a fresh logging window in this process. Only this uncommon
-            # reconfiguration path synchronizes accumulator contents to the host.
+            # Only the uncommon model/config transition needs a host-side check.
             if any(
                 torch.count_nonzero(tracker[key]).item()
-                for key in (
-                    "loss_values",
-                    "correct_values",
-                    "total_values",
-                    "loss_sums",
-                    "loss_token_counts",
-                )
+                for key in MTPLossLoggingHelper._loss_keys + ("correct_values", "total_values")
                 if key in tracker
             ):
                 raise ValueError(
                     "Cannot mix calculate_per_token_loss modes within an MTP logging window"
                 )
         tracker["per_token"] = per_token
-        if "loss_values" not in tracker:
-            tracker["loss_values"] = loss.new_zeros(num_layers, dtype=torch.float32)
-        if "correct_values" not in tracker:
-            tracker["correct_values"] = torch.zeros(num_layers, device=torch.cuda.current_device())
-        if "total_values" not in tracker:
-            tracker["total_values"] = torch.zeros(num_layers, device=torch.cuda.current_device())
-
-        if per_token:
-            assert num_tokens is not None
-            if "loss_sums" not in tracker:
-                tracker["loss_sums"] = torch.zeros_like(tracker["loss_values"])
-                tracker["loss_token_counts"] = torch.zeros_like(tracker["loss_values"])
-            tracker["loss_sums"][layer_number] += loss.detach()
-            tracker["loss_token_counts"][layer_number] += num_tokens.detach()
-            if ce_loss is not None:
-                if "ce_loss_sums" not in tracker:
-                    tracker["ce_loss_sums"] = torch.zeros_like(tracker["loss_values"])
-                tracker["ce_loss_sums"][layer_number] += ce_loss.detach()
-                ce_loss = ce_loss / num_tokens.clamp(min=1)
-            # Keep local normalized diagnostics available until the global reduction.
-            loss = loss / num_tokens.clamp(min=1)
-        tracker["loss_values"][layer_number] += loss.detach()
-        if ce_loss is not None:
-            if "ce_loss_values" not in tracker:
-                tracker["ce_loss_values"] = ce_loss.new_zeros(num_layers, dtype=torch.float32)
-            tracker["ce_loss_values"][layer_number] += ce_loss.detach()
-        tracker["correct_values"][layer_number] += correct.detach()
-        tracker["total_values"][layer_number] += total.detach()
         tracker["reduce_group"] = reduce_group
         tracker["avg_group"] = avg_group
+        for key, value in zip(
+            MTPLossLoggingHelper._loss_keys + ("correct_values", "total_values"),
+            (loss, ce_loss, kd_loss, correct, total),
+        ):
+            if value is None:
+                continue
+            if key not in tracker:
+                tracker[key] = value.new_zeros(num_layers, dtype=torch.float32)
+            tracker[key][layer_number] += value.detach()
 
     @staticmethod
-    def save_kd_loss_to_tracker(loss_sum, count, layer_number, num_layers, avg_group):
-        """Accumulate unweighted KL sums/counts, independently of the combined objective tracker."""
+    def scale_per_token_losses(scale: torch.Tensor):
+        """Apply the already reduced main-loss token divisor before logging."""
         tracker = MTPLossLoggingHelper.tracker
-        if "kd_loss_values" not in tracker:
-            tracker["kd_loss_values"] = loss_sum.new_zeros(num_layers, dtype=torch.float32)
-            tracker["kd_loss_counts"] = loss_sum.new_zeros(num_layers, dtype=torch.float32)
-        tracker["kd_loss_values"][layer_number] += loss_sum.detach()
-        # Match the source objective's empty-microbatch logging convention.
-        tracker["kd_loss_counts"][layer_number] += count.detach().float().clamp(min=1)
-        tracker["kd_avg_group"] = avg_group
+        if tracker.get("per_token", False):
+            for key in MTPLossLoggingHelper._loss_keys:
+                if key in tracker:
+                    tracker[key].mul_(scale)
 
     @staticmethod
     def reset_metrics_tracker():
@@ -634,58 +595,34 @@ class MTPLossLoggingHelper:
 
     @staticmethod
     def clean_metrics_in_tracker():
-        """Clear the mtp metrics."""
+        """Clear the current window while preserving storage and CUDA graph metadata."""
         tracker = MTPLossLoggingHelper.tracker
-        for key in ("ce_loss_values", "kd_loss_values", "kd_loss_counts"):
+        for key in MTPLossLoggingHelper._loss_keys + ("correct_values", "total_values"):
             if key in tracker:
                 tracker[key].zero_()
-        if "loss_values" in tracker:
-            tracker["loss_values"].zero_()
-        if "correct_values" in tracker:
-            tracker["correct_values"].zero_()
-        if "total_values" in tracker:
-            tracker["total_values"].zero_()
-        for key in ("loss_sums", "loss_token_counts", "ce_loss_sums"):
-            if key in tracker:
-                tracker[key].zero_()
-        # Keep per_token, reduce_group and avg_group across logging intervals: CUDA graph
-        # replay updates the tensors but does not repeat save_metrics_to_tracker's Python
-        # assignments. A new eager forward will overwrite them.
 
     @staticmethod
-    def reduce_metrics_in_tracker():
+    def reduce_metrics_in_tracker(*, reduce_losses=True):
         """Collect and reduce the mtp metrics across ranks."""
         tracker = MTPLossLoggingHelper.tracker
         if "loss_values" not in tracker:
             return
 
-        loss_values = tracker["loss_values"]
-        if tracker.get("per_token", False):
-            for key in ("loss_sums", "loss_token_counts", "ce_loss_sums"):
-                if key not in tracker:
-                    continue
-                for group_key in ("reduce_group", "avg_group"):
-                    if tracker.get(group_key) is not None:
-                        torch.distributed.all_reduce(
-                            tracker[key],
-                            group=tracker[group_key],
-                            op=torch.distributed.ReduceOp.SUM,
-                        )
-            denominator = tracker["loss_token_counts"].clamp(min=1)
-            loss_values.copy_(tracker["loss_sums"] / denominator)
-            if "ce_loss_sums" in tracker:
-                tracker["ce_loss_values"].copy_(tracker["ce_loss_sums"] / denominator)
-        else:
-            for key in ("loss_values", "ce_loss_values"):
-                if key not in tracker:
-                    continue
-                values = tracker[key]
-                if tracker.get("reduce_group") is not None:
-                    torch.distributed.all_reduce(values, group=tracker["reduce_group"])
-                if tracker.get("avg_group") is not None:
-                    torch.distributed.all_reduce(
-                        values, group=tracker["avg_group"], op=torch.distributed.ReduceOp.AVG
-                    )
+        # Per-token losses already share the same global denominator. Sum
+        # contributions over ranks. Legacy losses still average over DP and CP.
+        avg_op = (
+            torch.distributed.ReduceOp.SUM
+            if tracker.get("per_token", False)
+            else torch.distributed.ReduceOp.AVG
+        )
+        for key in MTPLossLoggingHelper._loss_keys if reduce_losses else ():
+            if key not in tracker:
+                continue
+            values = tracker[key]
+            if tracker.get("reduce_group") is not None:
+                torch.distributed.all_reduce(values, group=tracker["reduce_group"])
+            if tracker.get("avg_group") is not None:
+                torch.distributed.all_reduce(values, group=tracker["avg_group"], op=avg_op)
 
         for key in ["correct_values", "total_values"]:
             if key not in tracker:
@@ -699,33 +636,25 @@ class MTPLossLoggingHelper:
                 )
 
     @staticmethod
-    def track_mtp_metrics(loss_scale, iteration, writer, wandb_writer=None, total_loss_dict=None):
-        """Track the Multi-Token Prediction (MTP) metrics for logging."""
-        MTPLossLoggingHelper.reduce_metrics_in_tracker()
+    def track_mtp_metrics(
+        loss_scale, iteration, writer, wandb_writer=None, total_loss_dict=None, *, log_losses=True
+    ):
+        """Log MTP metrics. Forward-only steps can omit losses without a final divisor."""
+        MTPLossLoggingHelper.reduce_metrics_in_tracker(reduce_losses=log_losses)
         tracker = MTPLossLoggingHelper.tracker
-        if "kd_loss_values" in tracker:
-            metrics = torch.stack((tracker["kd_loss_values"], tracker["kd_loss_counts"]))
-            if tracker.get("kd_avg_group") is not None:
-                torch.distributed.all_reduce(metrics, group=tracker["kd_avg_group"])
-            # Sums/counts already account for microbatches; do not apply loss_scale again.
-            for i, loss in enumerate(metrics[0] / metrics[1].clamp(min=1)):
-                name = f"mtp_{i+1} kd_logit_loss"
-                if total_loss_dict is not None:
-                    total_loss_dict[name] = total_loss_dict.get(name, 0) + loss
-                if writer is not None:
-                    writer.add_scalar(name, loss, iteration)
-                if wandb_writer is not None:
-                    wandb_writer.log({name: loss}, iteration)
         if "loss_values" not in tracker:
-            MTPLossLoggingHelper.clean_metrics_in_tracker()
             return
 
-        # Per-token losses are already normalized across all scheduled microbatches.
-        mtp_losses = tracker["loss_values"] * (
-            1.0 if tracker.get("per_token", False) else loss_scale
+        # Gradient finalization has already normalized per-token losses for the whole step.
+        metric_scale = 1.0 if tracker.get("per_token", False) else loss_scale
+        loss_values = tracker["loss_values"]
+        mtp_corrects = tracker.get("correct_values", torch.zeros_like(loss_values))
+        mtp_totals = tracker.get("total_values", torch.ones_like(loss_values))
+        loss_metrics = (
+            ("loss_values", "loss"),
+            ("ce_loss_values", "ce_loss"),
+            ("kd_loss_values", "kd_logit_loss"),
         )
-        mtp_corrects = tracker.get("correct_values", torch.zeros_like(mtp_losses))
-        mtp_totals = tracker.get("total_values", torch.ones_like(mtp_losses))
 
         # Process-local logging state; cumulative rates intentionally reset after restart/resume.
         if (
@@ -746,41 +675,33 @@ class MTPLossLoggingHelper:
 
         mtp_num_layers = mtp_corrects.shape[0]
         for i in range(mtp_num_layers):
-            loss_name = f"mtp_{i+1} loss"
             step_acc_name = f"mtp_{i+1}_acceptance_rate"
             cum_acc_name = f"mtp_{i+1}_cumulative_acceptance_rate"
 
-            loss = mtp_losses[i]
-            if "ce_loss_values" in tracker:
-                ce_name = f"mtp_{i+1} ce_loss"
-                ce_loss = tracker["ce_loss_values"][i] * (
-                    1.0 if tracker.get("per_token", False) else loss_scale
-                )
-                if total_loss_dict is not None:
-                    total_loss_dict[ce_name] = total_loss_dict.get(ce_name, 0) + ce_loss
-                if writer is not None:
-                    writer.add_scalar(ce_name, ce_loss, iteration)
-                if wandb_writer is not None:
-                    wandb_writer.log({ce_name: ce_loss}, iteration)
+            if log_losses:
+                for key, suffix in loss_metrics:
+                    if key not in tracker:
+                        continue
+                    name = f"mtp_{i+1} {suffix}"
+                    loss = tracker[key][i] * metric_scale
+                    if total_loss_dict is not None:
+                        total_loss_dict[name] = total_loss_dict.get(name, 0) + loss
+                    if writer is not None:
+                        writer.add_scalar(name, loss, iteration)
+                    if wandb_writer is not None:
+                        wandb_writer.log({name: loss}, iteration)
             # Empty masks can leave no valid MTP positions, so clamp denominators to avoid NaNs.
             step_rate = (mtp_corrects[i] / torch.clamp(mtp_totals[i], min=1)) * 100.0
             cum_rate = (
                 mtp_cumulative_corrects[i] / torch.clamp(mtp_cumulative_totals[i], min=1)
             ) * 100.0
 
-            if total_loss_dict is not None:
-                total_loss_dict[loss_name] = (
-                    total_loss_dict.get(loss_name, torch.zeros_like(loss)) + loss
-                )
-
             if writer is not None:
-                writer.add_scalar(loss_name, loss, iteration)
                 writer.add_scalar(step_acc_name, step_rate, iteration)
                 writer.add_scalar(cum_acc_name, cum_rate, iteration)
             if wandb_writer is not None:
-                wandb_writer.log({f"{loss_name}": loss}, iteration)
-                wandb_writer.log({f"{step_acc_name}": step_rate}, iteration)
-                wandb_writer.log({f"{cum_acc_name}": cum_rate}, iteration)
+                wandb_writer.log({step_acc_name: step_rate}, iteration)
+                wandb_writer.log({cum_acc_name: cum_rate}, iteration)
 
         MTPLossLoggingHelper.clean_metrics_in_tracker()
 
@@ -1449,64 +1370,49 @@ def process_mtp_loss(
             normalization_tokens = num_tokens
         safe_normalization_tokens = normalization_tokens.clamp(min=1)
 
-        if is_training:
-            # Logging only: detach so nothing here keeps this head's graph alive.
-            combined_sum = getattr(config, "mtp_ce_loss_weight", 1.0) * ce_sum if ce_enabled else 0
-            if kd_enabled:
-                combined_sum = combined_sum + config.mtp_kl_loss_weight * kd_sum
-            mtp_loss_for_log = combined_sum
-            ce_loss_for_log = ce_sum if ce_enabled else None
-            if not config.calculate_per_token_loss:
-                mtp_loss_for_log = (
-                    mtp_loss_for_log * (normalization_tokens > 0).to(mtp_loss.dtype) * cp_size
-                ) / safe_normalization_tokens
-                if ce_loss_for_log is not None:
-                    ce_loss_for_log = (
-                        ce_loss_for_log * (normalization_tokens > 0).to(mtp_loss.dtype) * cp_size
-                    ) / safe_normalization_tokens
+        mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
+        if config.calculate_per_token_loss and getattr(
+            config, "mtp_normalize_loss_by_main_tokens", False
+        ):
+            # Preserve the loss as a sum. Gradient finalization divides the accumulated main
+            # and MTP gradients once by the global main-loss token count.
+            mtp_loss_normalized = mtp_loss_scale * mtp_loss
+            metric_scale = 1.0
+        elif config.calculate_per_token_loss:
+            # Use the CP-wide main/MTP ratio for this logical microbatch.
+            metric_scale = normalization_original_tokens / safe_normalization_tokens
+            mtp_loss_normalized = mtp_loss_scale * mtp_loss * metric_scale
+        else:
+            # Legacy DDP averages over DP and CP. Compensate for averaging over CP
+            # when the microbatch denominator is already CP-wide.
+            mtp_loss_normalized = mtp_loss_scale * cp_size * mtp_loss / safe_normalization_tokens
+            metric_scale = cp_size / safe_normalization_tokens
 
+        if is_training:
+            # The component sums are detached and exclude the outer MTP scale.
+            ce_metric = ce_sum * metric_scale if ce_enabled else None
+            kd_metric = kd_sum * metric_scale if kd_enabled else None
+            combined_metric = (
+                getattr(config, "mtp_ce_loss_weight", 1.0) * ce_metric if ce_enabled else 0
+            )
+            if kd_enabled:
+                combined_metric = combined_metric + config.mtp_kl_loss_weight * kd_metric
             if metric_avg_group is None:
                 # Compatibility fallback for callers that have not migrated to explicit groups.
                 metric_avg_group = parallel_state.get_data_parallel_group(
                     with_context_parallel=True
                 )
             MTPLossLoggingHelper.save_metrics_to_tracker(
-                mtp_loss_for_log,
+                combined_metric,
                 correct,
                 total,
                 mtp_layer_number,
                 config.mtp_num_layers,
                 avg_group=metric_avg_group,
-                ce_loss=ce_loss_for_log,
-                num_tokens=num_tokens if config.calculate_per_token_loss else None,
+                per_token=config.calculate_per_token_loss,
+                ce_loss=ce_metric,
+                kd_loss=kd_metric,
             )
-            if kd_enabled:
-                MTPLossLoggingHelper.save_kd_loss_to_tracker(
-                    kd_sum, num_tokens, mtp_layer_number, config.mtp_num_layers, metric_avg_group
-                )
-        mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
-        if config.calculate_per_token_loss and getattr(
-            config, "mtp_normalize_loss_by_main_tokens", False
-        ):
-            # Preserve the loss as a sum. Gradient finalization divides the accumulated main
-            # and MTP gradients once by the global main-loss token count, making the result
-            # invariant to rank and microbatch partitioning.
-            mtp_loss_normalized = mtp_loss_scale * mtp_loss
-        elif config.calculate_per_token_loss:
-            # finalize_model_grads divides by the global main-loss token count.
-            # Use the CP-wide main/MTP ratio for this logical microbatch. Keep
-            # local counts unchanged for logging, which sums them over DP+CP.
-            # This preserves CP partition invariance, not a global MTP-token mean
-            # across different DP microbatches with different main/MTP ratios.
-            mtp_loss_normalized = (
-                mtp_loss_scale
-                * mtp_loss
-                * (normalization_original_tokens / safe_normalization_tokens)
-            )
-        else:
-            # The legacy path averages parameter gradients over DP and CP.
-            # Compensate the CP average when using a CP-wide denominator.
-            mtp_loss_normalized = mtp_loss_scale * cp_size * mtp_loss / safe_normalization_tokens
 
         if early_backward:
             # Same upstream gradient MTPLossAutoScaler.backward would supply, applied now. This

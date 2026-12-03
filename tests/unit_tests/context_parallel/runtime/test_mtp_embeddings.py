@@ -256,7 +256,7 @@ def test_process_mtp_per_token_loss_uses_explicit_metric_group(monkeypatch):
     def capture_metrics(*args, **kwargs):
         captured["avg_group"] = kwargs["avg_group"]
         captured["loss"] = args[0]
-        captured["num_tokens"] = kwargs["num_tokens"]
+        captured["per_token"] = kwargs["per_token"]
 
     monkeypatch.setattr(
         mtp_module.parallel_state, "get_data_parallel_group", unexpected_global_read
@@ -290,8 +290,5 @@ def test_process_mtp_per_token_loss_uses_explicit_metric_group(monkeypatch):
     )
 
     assert captured["avg_group"] is metric_avg_group
-    assert captured["loss"].item() == (seq_len - 1 if per_token else 1)
-    if per_token:
-        assert captured["num_tokens"].item() == seq_len - 1
-    else:
-        assert captured["num_tokens"] is None
+    assert captured["loss"].item() == pytest.approx(seq_len if per_token else 1)
+    assert captured["per_token"] is per_token

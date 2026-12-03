@@ -189,14 +189,14 @@ def test_weighted_mtp_gradients(
             if loss_scale is not None:
                 kd = kd * (loss_scale / 4.0)
             loss = loss + kl_weight * kd
+        factor = mask.sum() if per_token else 1
         if training and enabled:
             torch.testing.assert_close(
                 MTPLossLoggingHelper.tracker["loss_values"][depth - 1],
-                (loss * depth_mask).sum() / depth_mask.sum().clamp(min=1),
+                (loss * depth_mask).sum() * factor / depth_mask.sum().clamp(min=1),
                 rtol=1e-4,
                 atol=4e-6,
             )
-        factor = mask.sum() if per_token else 1
         expected = expected + config.mtp_loss_scaling_factor / 2 * factor * (
             loss * depth_mask
         ).sum() / depth_mask.sum().clamp(min=1)
@@ -233,34 +233,6 @@ def test_teacher_alignment_with_packed_padding(layout):
             if end - start > depth:
                 expected[start : end - depth] = tensor[start + depth : end]
         torch.testing.assert_close(shifted, expected)
-
-
-def test_kd_logging_without_ce_and_after_cleanup():
-    group = parallel_state.get_data_parallel_group(with_context_parallel=True)
-    for iteration in (1, 2):
-        for numerator, count in [(6.0, 2.0), (8.0, 4.0), (0.0, 0.0)]:
-            MTPLossLoggingHelper.save_kd_loss_to_tracker(
-                torch.tensor(numerator, device="cuda"),
-                torch.tensor(count, device="cuda"),
-                0,
-                1,
-                group,
-            )
-        MTPLossLoggingHelper.save_metrics_to_tracker(
-            torch.tensor(2.0, device="cuda"),
-            torch.tensor(3.0, device="cuda"),
-            torch.tensor(4.0, device="cuda"),
-            0,
-            1,
-            avg_group=group,
-        )
-        metrics = {}
-        MTPLossLoggingHelper.track_mtp_metrics(0.125, iteration, None, total_loss_dict=metrics)
-        assert set(metrics) == {"mtp_1 loss", "mtp_1 kd_logit_loss"}
-        assert metrics["mtp_1 loss"].item() == 0.25
-        assert metrics["mtp_1 kd_logit_loss"].item() == 2.0
-        assert MTPLossLoggingHelper.tracker["kd_avg_group"] is group
-        assert MTPLossLoggingHelper.tracker["kd_loss_counts"].sum() == 0
 
 
 @pytest.mark.parametrize(
@@ -465,9 +437,8 @@ def test_combined_and_component_logging(ce_weight, kd_weight):
     writer, wandb_writer = Writer(), Writer()
     scalar = lambda value: torch.tensor(value, device="cuda")
     for iteration, multiplier in enumerate((1.0, 2.0), start=1):
-        # Unequal token counts exercise the distinct aggregation rules:
-        # combined/CE average microbatch means; KD divides total sums by counts.
-        for ce, kd, count in ((2.0, 4.0, 2.0), (6.0, 2.0, 4.0)):
+        # The losses are already normalized for each microbatch in legacy mode.
+        for ce, kd in ((2.0, 4.0), (6.0, 2.0)):
             MTPLossLoggingHelper.save_metrics_to_tracker(
                 scalar(multiplier * (ce_weight * ce + kd_weight * kd)),
                 scalar(1.0),
@@ -475,11 +446,8 @@ def test_combined_and_component_logging(ce_weight, kd_weight):
                 0,
                 1,
                 ce_loss=scalar(multiplier * ce) if ce_weight else None,
+                kd_loss=scalar(multiplier * kd) if kd_weight else None,
             )
-            if kd_weight:
-                MTPLossLoggingHelper.save_kd_loss_to_tracker(
-                    scalar(multiplier * kd * count), scalar(count), 0, 1, None
-                )
         metrics = {}
         MTPLossLoggingHelper.track_mtp_metrics(
             0.5, iteration, writer, wandb_writer, total_loss_dict=metrics
@@ -488,7 +456,7 @@ def test_combined_and_component_logging(ce_weight, kd_weight):
         if ce_weight:
             expected["mtp_1 ce_loss"] = multiplier * 4.0
         if kd_weight:
-            expected["mtp_1 kd_logit_loss"] = multiplier * 16.0 / 6.0
+            expected["mtp_1 kd_logit_loss"] = multiplier * 3.0
         assert set(metrics) == set(expected)
         for name, value in expected.items():
             assert metrics[name].item() == pytest.approx(value)
@@ -496,7 +464,7 @@ def test_combined_and_component_logging(ce_weight, kd_weight):
             assert wandb_writer.values[name] == pytest.approx(value)
         assert writer.values["mtp_1_acceptance_rate"] == 50.0
         assert writer.values["mtp_1_cumulative_acceptance_rate"] == 50.0
-        for key in ("loss_values", "ce_loss_values", "kd_loss_values", "kd_loss_counts"):
+        for key in ("loss_values", "ce_loss_values", "kd_loss_values"):
             if key in MTPLossLoggingHelper.tracker:
                 assert MTPLossLoggingHelper.tracker[key].count_nonzero() == 0
 
@@ -572,16 +540,24 @@ def test_per_token_combined_and_component_logging(ce_weight, kd_weight):
                 0,
                 1,
                 ce_loss=scalar(ce * count) if ce_weight else None,
-                num_tokens=scalar(count),
+                kd_loss=scalar(kd * count) if kd_weight else None,
+                per_token=True,
             )
+        MTPLossLoggingHelper.scale_per_token_losses(scalar(1.0 / 9.0))
         metrics = {}
         MTPLossLoggingHelper.track_mtp_metrics(0.125, iteration, None, total_loss_dict=metrics)
         assert metrics["mtp_1 loss"].item() == pytest.approx(
-            (ce_weight * 28.0 + kd_weight * 16.0) / 6.0
+            (ce_weight * 28.0 + kd_weight * 16.0) / 9.0
         )
         if ce_weight:
-            assert metrics["mtp_1 ce_loss"].item() == pytest.approx(28.0 / 6.0)
-        for key in ("loss_sums", "loss_token_counts", "ce_loss_sums"):
+            assert metrics["mtp_1 ce_loss"].item() == pytest.approx(28.0 / 9.0)
+        else:
+            assert "mtp_1 ce_loss" not in metrics
+        if kd_weight:
+            assert metrics["mtp_1 kd_logit_loss"].item() == pytest.approx(16.0 / 9.0)
+        else:
+            assert "mtp_1 kd_logit_loss" not in metrics
+        for key in ("loss_values", "ce_loss_values", "kd_loss_values"):
             if key in MTPLossLoggingHelper.tracker:
                 assert MTPLossLoggingHelper.tracker[key].count_nonzero() == 0
 
