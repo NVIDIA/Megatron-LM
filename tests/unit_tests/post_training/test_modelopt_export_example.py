@@ -6,8 +6,15 @@ import json
 from types import SimpleNamespace
 
 import torch
+from safetensors import safe_open
+from tokenizers import Tokenizer, models
+from transformers import LlamaConfig, PreTrainedTokenizerFast
 
 from examples.post_training.modelopt import export as export_example
+from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -55,3 +62,75 @@ class TestModelOptExportExample:
             assert not (tmp_path / "hf_quant_config.json").exists()
             assert (tmp_path / "quantizer_state.pth").exists()
             assert (tmp_path / "quant_recipe.yaml").exists()
+
+    def test_config_only_reference_exports_loaded_model_dimensions(self, tmp_path):
+        # A reference with only a config and tokenizer, for a larger model than the pruned one.
+        reference = tmp_path / "reference"
+        LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            vocab_size=128,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+        ).save_pretrained(reference)
+        tokenizer = Tokenizer(models.WordLevel({"<unk>": 0}, unk_token="<unk>"))
+        PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="<unk>").save_pretrained(
+            reference
+        )
+        model_parallel_cuda_manual_seed(123)
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=64,
+            ffn_hidden_size=96,
+            num_attention_heads=2,
+            num_query_groups=1,
+            kv_channels=32,
+            normalization="RMSNorm",
+            gated_linear_unit=True,
+            activation_func=torch.nn.functional.silu,
+            add_bias_linear=False,
+        )
+        model = GPTModel(
+            config=config,
+            transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
+            vocab_size=128,
+            max_sequence_length=32,
+            position_embedding_type="rope",
+            share_embeddings_and_output_weights=False,
+        ).cuda()
+        args = SimpleNamespace(pretrained_model_name=str(reference))
+
+        bridge = export_example.build_bridge([model], args, trust_remote_code=False)
+        export_example.export_bf16(bridge, [model], tmp_path / "export", vllm_fq=False)
+
+        if Utils.rank == 0:
+            exported = json.loads((tmp_path / "export" / "config.json").read_text())
+            assert {
+                key: exported[key]
+                for key in (
+                    "num_hidden_layers",
+                    "hidden_size",
+                    "intermediate_size",
+                    "num_attention_heads",
+                    "num_key_value_heads",
+                    "head_dim",
+                )
+            } == {
+                "num_hidden_layers": 1,
+                "hidden_size": 64,
+                "intermediate_size": 96,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 32,
+            }
+            with safe_open(tmp_path / "export" / "model.safetensors", "pt") as tensors:
+                shapes = {
+                    name: tuple(tensors.get_slice(name).get_shape()) for name in tensors.keys()
+                }
+            assert not any(name.startswith("model.layers.1.") for name in shapes)
+            assert shapes["model.layers.0.self_attn.q_proj.weight"] == (64, 64)
+            assert shapes["model.layers.0.self_attn.k_proj.weight"] == (32, 64)
+            assert shapes["model.layers.0.mlp.gate_proj.weight"] == (96, 64)
