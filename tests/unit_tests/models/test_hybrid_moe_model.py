@@ -13,6 +13,7 @@ import torch
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import AttnBackend
@@ -60,6 +61,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "batch_invariant_backend": "te_native",
     "batch_invariant_collective": "ordered",
     "batch_invariant_mode": False,
+    "batch_invariant_peer_tp_size": None,
     "batch_p2p_comm": True,
     "batch_p2p_sync": True,
     "bf16": True,
@@ -128,6 +130,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "enable_cuda_graph": False,
     "enable_mhc_connections": False,
     "ep_overlap_early_attn_memory_release": False,
+    "ep_overlap_unpaired_layer_post_process": False,
     "experimental_attention_variant": None,
     "experimental_attention_variant_loss_scale_func": None,
     "expert_model_parallel_size": 4,
@@ -165,9 +168,9 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "fused_single_qkv_rope": False,
     "gated_linear_unit": False,
     "gdn_kernel_backend": "fla",
-    "gdp_cutedsl_kernel": False,
+    "gdp_backend": "cudnn",
+    "gdp_checkpoint_every_n_tokens": 192,
     "gdp_g_clamp_value": None,
-    "gdp_num_chunk_states_to_recompute": 2,
     "gdp_num_householder": 3,
     "gtp_remat_opt_in_modules": [],
     "gtp_weight_remat_size": 1,
@@ -208,6 +211,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "linear_value_head_dim": 128,
     "log_max_attention_logit": False,
     "mamba_head_dim": 64,
+    "mamba_kernel_backend": "triton",
     "mamba_num_groups": 8,
     "mamba_num_heads": 64,
     "mamba_state_dim": 128,
@@ -219,6 +223,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "mhc_keep_mappings_in_fp32": False,
     "mhc_learned_output_contract": True,
     "mhc_norm_eps_inside_sqrt": False,
+    "mhc_recompute_attn_cuda_graph_split": False,
     "mhc_recompute_layer_num": None,
     "mhc_sinkhorn_iterations": 20,
     "microbatch_group_size_per_vp_stage": 1,
@@ -262,6 +267,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_permute_fusion": False,
     "moe_permute_fusion_into_hybridep": False,
     "moe_router_aux_loss_fusion": False,
+    "moe_router_fused_aux_scores": False,
     "moe_router_bias_update_rate": 0.001,
     "moe_router_dtype": "fp64",
     "moe_router_enable_expert_bias": True,
@@ -657,6 +663,7 @@ class TestHybridMoEModel:
             position_embedding_type=args.position_embedding_type,
             rotary_base=args.rotary_base,
             rotary_percent=args.rotary_percent,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def teardown_method(self, method):
