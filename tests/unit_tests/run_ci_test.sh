@@ -561,7 +561,8 @@ run_large_tests() {
         echo "No test file under $target is marked large; nothing to run."
         return 0
     fi
-    # The conftest writes each collected case's ranks to UNIT_TEST_LARGE_PLAN.
+    # For UNIT_TEST_LARGE_PLAN the conftest adds the Testmon selector's output plugin, which
+    # lists each collected case as "<node id>[ single_rank] ranks=<N>".
     plan="$(cd "$LOG_DIR" && pwd)/large-cases.txt"
     UNIT_TEST_LARGE_PLAN="$plan" uv run --no-sync python -m pytest --collect-only -q \
         -p no:cacheprovider -m "$MARKER_ARG" "$target" > "$LOG_DIR/collected.txt" || rc=$?
@@ -571,7 +572,13 @@ run_large_tests() {
         (( rc != 5 )) || { echo "No case marked large under $target matches -m '$MARKER_ARG'." >&2; rc=1; }
         return "$rc"
     fi
-    mapfile -t cases < "$plan"
+    while IFS= read -r case_id; do
+        ranks=1
+        if [[ "$case_id" =~ ^(.*)\ ranks=([0-9]+)$ ]]; then
+            case_id=${BASH_REMATCH[1]} ranks=${BASH_REMATCH[2]}
+        fi
+        cases+=("$ranks ${case_id% single_rank}")
+    done < "$plan"
 
     UNIT_RESULTS_DIR="$(cd "$LOG_DIR" && pwd)/unit-results"
     UNIT_RESULTS_MODE=full

@@ -140,8 +140,8 @@ def test_large_launch_passes_a_bucket_without_large_tests(tmp_path):
 
 
 # A stand-in for "uv run --no-sync python ...": pytest's collection writes the plan, as the
-# conftest does; a case's torchrun records its GPUs and writes one report per rank; and the
-# result check runs in this interpreter.
+# Testmon selector's output plugin does; a case's torchrun records its GPUs and writes one report
+# per rank; and the result check runs in this interpreter.
 FAKE_UV = r'''
 uv() {
     shift 3
@@ -176,7 +176,12 @@ def test_large_cases_share_the_gpus_one_process_each(tmp_path, failing):
     mark = "large"
     (bucket / "test_big.py").write_text(f"import pytest\n\npytestmark = pytest.mark.{mark}\n")
     (tmp_path / "logs").mkdir()
-    cases = ["1 t.py::a", "1 t.py::b", "2 t.py::pair", "1 t.py::c" + ("fails" if failing else "")]
+    cases = [
+        "t.py::a ranks=1",
+        "t.py::b single_rank ranks=1",
+        "t.py::pair ranks=2",
+        "t.py::c" + ("fails" if failing else "") + " ranks=1",
+    ]
     result = _run_bash(
         FAKE_UV
         + "CASES=("
@@ -194,13 +199,13 @@ def test_large_cases_share_the_gpus_one_process_each(tmp_path, failing):
         line.split(" devices=")
         for line in (tmp_path / "logs/launches.txt").read_text().splitlines()
     )
-    assert sorted(launches) == sorted(case.split(" ", 1)[1] for case in cases)
+    assert sorted(launches) == sorted(case.split(" ")[0] for case in cases)
     # a and b start at once on GPUs of their own. The pair, next in order, waits for one of
     # them to free a second GPU, and the last case for the other.
     assert (launches["t.py::a"], launches["t.py::b"]) == ("0", "1")
     pair = launches.pop("t.py::pair").split(",")
     assert sorted(pair) in (["0", "2"], ["1", "2"])
-    last = launches[cases[-1].split(" ", 1)[1]]
+    last = launches[cases[-1].split(" ")[0]]
     assert last in ("0", "1") and last not in pair
 
 
@@ -238,17 +243,31 @@ def test_large_case_must_run_on_every_rank_without_a_skip(tmp_path, ranks, repor
 
 
 def test_conftest_writes_each_case_ranks_from_its_marker(tmp_path, monkeypatch):
-    """The large marker's ranks argument reaches run_ci_test.sh's plan; one by default."""
+    """For the large scope's collection the conftest adds the Testmon selector's output plugin,
+    which gives each case its large marker's ranks, one by default."""
 
-    def item(nodeid, **kwargs):
-        marker = SimpleNamespace(kwargs=kwargs)
-        return SimpleNamespace(
-            nodeid=nodeid, get_closest_marker=lambda name: marker if name == "large" else None
-        )
+    def item(nodeid, *marks, **kwargs):
+        markers = {mark: SimpleNamespace(kwargs=kwargs) for mark in marks}
+        return SimpleNamespace(nodeid=nodeid, get_closest_marker=markers.get)
 
     plan = tmp_path / "plan.txt"
     monkeypatch.setenv("UNIT_TEST_LARGE_PLAN", str(plan))
-    conftest.pytest_collection_finish(
-        SimpleNamespace(items=[item("t.py::one"), item("t.py::pair", ranks=2)])
+    plugins = []
+    conftest.pytest_configure(
+        SimpleNamespace(pluginmanager=SimpleNamespace(register=plugins.append))
     )
-    assert plan.read_text().splitlines() == ["1 t.py::one", "2 t.py::pair"]
+    (plugin,) = plugins
+    plugin.pytest_collection_finish(
+        SimpleNamespace(
+            items=[
+                item("t.py::one", "large"),
+                item("t.py::pair", "large", ranks=2),
+                item("t.py::alone", "large", "single_rank"),
+            ]
+        )
+    )
+    assert plan.read_text().splitlines() == [
+        "t.py::alone single_rank ranks=1",
+        "t.py::one ranks=1",
+        "t.py::pair ranks=2",
+    ]
