@@ -2090,6 +2090,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             model_sharded_state_dict
         )
         for sh_base in nested_values(model_sharded_state_dict):
+            # GDP/GDN save named model chunks but Adam stores the padded GTP shard.
+            # PP may have remapped the factory key since the shard was created.
+            shard = getattr(sh_base.data, "_gtp_unsplit_checkpoint_shard", None)
+            if shard is not None:
+                sh_base = replace(shard, key=sh_base.key, replica_id=sh_base.replica_id)
             param_to_sharded_metadata[get_checkpoint_parameter_id(sh_base.data)] = sh_base
 
         prefix = 'optimizer.state'
@@ -2126,9 +2131,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 ) in buffer.param_index_map.items():
                     sharded_metadata = param_to_sharded_metadata.get(id(model_param))
                     if sharded_metadata is None:
-                        # An SSM ``in_proj`` under GTP_remat is saved through a split factory
-                        # that does not expose the param: save its state per GTP shard, as the
-                        # Muon path does.
+                        # Gathered factories (e.g. Mamba in_proj) do not expose the
+                        # local parameter. Recover its shard as the Muon path does.
                         gtp_metadata = {}
                         _backfill_gtp_sharded_param_map(
                             gtp_metadata, [[model_param]], model_sharded_state_dict

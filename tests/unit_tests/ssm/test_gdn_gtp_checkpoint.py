@@ -146,12 +146,8 @@ def test_gdn_in_proj_gtp_shards_save_the_non_gtp_chunks(gtp_size, local_rows):
 
 @pytest.mark.parametrize("gtp", [True, False], ids=["gtp", "no_gtp"])
 def test_gdn_in_proj_adam_fully_reshardable_state(gtp):
-    """Adam's ``fully_reshardable`` join saves the state of a GTP-sharded ``in_proj`` per shard.
-
-    The GTP entry does not expose the parameter, so the join cannot follow it as it follows the
-    plain split; the per-shard entry is a stand-in here, the real one needs process groups.
-    """
-    from megatron.core.optimizer import distrib_optimizer
+    """Adam uses the unsplit GTP shard and follows the plain factory without GTP."""
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 
     key, real_rows = "mixer.in_proj.weight", sum(_SECTIONS)
     if gtp:
@@ -160,7 +156,6 @@ def test_gdn_in_proj_adam_fully_reshardable_state(gtp):
     else:
         weight = torch.nn.Parameter(torch.zeros(real_rows, 2))
         model_entry = _in_proj_factory(_SECTIONS, _NAMES, weight, 0, 1)
-    per_shard = ShardedTensor.from_rank_offsets(key, weight, (0, 1, 2))
     moment = torch.arange(weight.numel(), dtype=torch.float32)
     buffer = SimpleNamespace(buckets=[None], param_index_map={weight: (0, weight.numel(), 0)})
     optimizer = SimpleNamespace(
@@ -168,25 +163,16 @@ def test_gdn_in_proj_adam_fully_reshardable_state(gtp):
         buffers=[buffer],
         get_parameter_state_dp_zero=lambda **kwargs: {0: {torch.float32: {"exp_avg": moment}}},
     )
-    with patch.object(
-        distrib_optimizer,
-        "_backfill_gtp_sharded_param_map",
-        side_effect=lambda id_map, groups, model_sd: id_map.update({0: per_shard}),
-        create=True,
-    ) as rebuild:
-        state = distrib_optimizer.DistributedOptimizer.sharded_param_state_fully_reshardable(
-            optimizer, {key: model_entry}, metadata={}
-        )
+    state = DistributedOptimizer.sharded_param_state_fully_reshardable(
+        optimizer, {key: model_entry}, metadata={}
+    )
     entry = state[0]["exp_avg"]
     if gtp:
-        rebuild.assert_called_once()
-        assert rebuild.call_args.args[1][0][0] is weight
         assert isinstance(entry, ShardedTensor), type(entry)
         assert entry.key == f"optimizer.state.exp_avg.{key}"
         assert entry.global_shape == (real_rows, 2) and entry.global_offset == (real_rows // 2, 0)
         assert entry.dtype == torch.float32 and torch.equal(entry.data.flatten(), moment)
     else:
-        rebuild.assert_not_called()
         assert [chunk.key for chunk in entry.build()] == [
             f"optimizer.state.exp_avg.{key}.{name}" for name in _NAMES
         ]

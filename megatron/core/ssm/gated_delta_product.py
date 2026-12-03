@@ -1919,10 +1919,10 @@ def _gtp_split_tensor_factory(
         merged[valid_rows:].zero_()
         return merged
 
-    # A fresh view, so the optimizer's identity match against the live param (or against the
-    # ``_gtp_dequant_src`` backlink of a dequantized copy) does not pick up this factory; the
-    # optimizer keeps saving its per-shard GTP state (see _backfill_gtp_sharded_param_map).
+    # Keep the split factory out of the regular optimizer identity join. Adam saves
+    # the unsplit, padded shard and takes its final key from the factory after PP remapping.
     data = orig_sh_ten.data.view_as(orig_sh_ten.data)
+    data._gtp_unsplit_checkpoint_shard = orig_sh_ten
     return ShardedTensorFactory(
         orig_sh_ten.key, data, sh_ten_build_fn, sh_ten_merge_fn, orig_sh_ten.replica_id
     )

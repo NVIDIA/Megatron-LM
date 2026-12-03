@@ -1171,15 +1171,13 @@ def make_tp_sharded_tensor_for_checkpoint(
         *new_offsets,
         replica_id=replica_id,
         prepend_axis_num=prepend_axis_num,
+        gtp_pad_length=gtp_pad_length,
         **kwargs,
     )
     if is_torch_fsdp2_param:
         # Marker used downstream for FSDP2-related logic, such as TP-DP
         # sharding / loading for non-trivial parameters like SwiGLU.
         sharded_tensor.is_torch_fsdp2_param = is_torch_fsdp2_param
-    # Plain attribute (not a ShardedTensor field, so DCP never serializes it): global_shape minus
-    # this gives the true unpadded dim0. Read later by grant_shape_mismatch_for_gtp_padding.
-    sharded_tensor.gtp_pad_length = gtp_pad_length
     return sharded_tensor
 
 
