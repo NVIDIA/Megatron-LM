@@ -569,13 +569,25 @@ class _RecordingLanguageModel(torch.nn.Module):
         return torch.zeros(1) if self._forward is None else self._forward(**kwargs)
 
 
-def _embedding_stage(*, cp=1, cp_rank=0, sequence_parallel=False, language_model=None):
+def _embedding_stage(
+    *,
+    cp=1,
+    cp_rank=0,
+    sequence_parallel=False,
+    cuda_graph_impl="none",
+    flash_decode=False,
+    language_model=None,
+):
     """The wrapper on the pipeline stage that embeds tokens, as its builder passes its groups."""
     model = MiniMaxM3VLModel.__new__(MiniMaxM3VLModel)
     torch.nn.Module.__init__(model)
     model.pre_process = True
     model.config = SimpleNamespace(
-        sequence_parallel=sequence_parallel, image_token_id=7, video_token_id=8
+        sequence_parallel=sequence_parallel,
+        cuda_graph_impl=cuda_graph_impl,
+        flash_decode=flash_decode,
+        image_token_id=7,
+        video_token_id=8,
     )
     model.pg_collection = SimpleNamespace(tp=_Group(1), cp=_Group(cp, cp_rank))
     model.language_model = language_model or _RecordingLanguageModel()
@@ -661,7 +673,9 @@ def test_token_ids_reach_gpt_preprocessing_in_static_batching_with_local_cuda_gr
         )
         return preprocessed[4]  # sequence_len_offset
 
-    model = _embedding_stage(language_model=_RecordingLanguageModel(forward=preprocess))
+    model = _embedding_stage(
+        cuda_graph_impl="local", language_model=_RecordingLanguageModel(forward=preprocess)
+    )
     tokens = torch.tensor([[11, 12], [21, 22]])
     position_ids = torch.arange(2).expand(2, -1)
 
@@ -669,6 +683,30 @@ def test_token_ids_reach_gpt_preprocessing_in_static_batching_with_local_cuda_gr
     sequence_len_offset = model(tokens, position_ids, None, inference_context=inference_context)
 
     torch.testing.assert_close(sequence_len_offset, torch.tensor([3, 3], dtype=torch.int32))
+
+
+@pytest.mark.parametrize(
+    ("cuda_graph_impl", "flash_decode"), [("local", False), ("none", True)], ids=("graphs", "flash")
+)
+def test_embeddings_without_token_ids_are_rejected_where_gpt_reads_their_batch_size(
+    cuda_graph_impl, flash_decode, monkeypatch
+):
+    """Static batching with local CUDA graphs or flash decoding needs the token IDs."""
+    from megatron.core.inference.utils import InferenceMode
+
+    model = _embedding_stage(cuda_graph_impl=cuda_graph_impl, flash_decode=flash_decode)
+    inference_context = SimpleNamespace(is_static_batching=lambda: True)
+    inputs_embeds = torch.zeros(1, 2, _HIDDEN)
+
+    monkeypatch.setattr(InferenceMode, "_is_active", True)
+    with pytest.raises(ValueError, match="needs input_ids"):
+        model(inputs_embeds=inputs_embeds, inference_context=inference_context)
+    assert not model.language_model.calls
+
+    # Outside inference the embeddings alone still reach the language model.
+    monkeypatch.setattr(InferenceMode, "_is_active", False)
+    model(inputs_embeds=inputs_embeds, inference_context=inference_context)
+    assert model.language_model.calls[0]["input_ids"] is None
 
 
 def test_padding_mask_follows_the_embeddings_into_sequence_parallel_regions(monkeypatch):

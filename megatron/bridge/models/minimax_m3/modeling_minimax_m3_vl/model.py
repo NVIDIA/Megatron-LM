@@ -38,6 +38,7 @@ from megatron.bridge.utils.common import (
 )
 from megatron.bridge.utils.packed_seq import get_packed_seq_cp_partition_indices
 from megatron.core.inference.contexts import BaseInferenceContext
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.utils import get_batch_on_this_cp_rank
@@ -616,6 +617,21 @@ class MiniMaxM3VLModel(MegatronModule):
         # The Transformers processor emits this metadata, but MiniMax-M3's text
         # backbone uses standard 1D RoPE and does not consume token-type IDs.
         del mm_token_type_ids
+
+        # GPTModel reads the token IDs' batch size in static batching with local CUDA graphs or
+        # flash decoding, so embeddings alone cannot run there.
+        context = inference_context if inference_context is not None else inference_params
+        if (
+            input_ids is None
+            and InferenceMode.is_active()
+            and context is not None
+            and (self.config.cuda_graph_impl == "local" or self.config.flash_decode)
+            and context.is_static_batching()
+        ):
+            raise ValueError(
+                "MiniMax-M3 static batching with local CUDA graphs or flash decoding needs "
+                "input_ids; pass them with inputs_embeds."
+            )
 
         if self.pre_process:
             if inputs_embeds is None:
