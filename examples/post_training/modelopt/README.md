@@ -226,10 +226,13 @@ before running inference with it.
 Export converts a Megatron-LM distributed checkpoint to the unified Hugging
 Face format used for inference with vLLM, TensorRT-LLM, and SGLang. Provide the
 checkpoint through `${MLM_MODEL_CKPT}` and set `${EXPORT_DIR}` to the export
-destination. `${HF_MODEL_CKPT}` provides the Hugging Face config and tokenizer.
+destination. `${HF_MODEL_CKPT}` provides the Hugging Face config and tokenizer;
+its weights aren't needed. The layer count, hidden size, attention heads and FFN
+size come from the Megatron-Core checkpoint, e.g. after pruning.
 Megatron-Bridge (`megatron/bridge`) writes the export at any `TP`, `EP` and
-`PP`, with the quantization config in `config.json`. It exports from GPU, so
-raise `TP` (or `PP`) for models that don't fit; the old exporter ran on CPU.
+`PP`, with the quantization config in `config.json`, or with BF16 weights for
+an unquantized checkpoint. It exports from GPU, so raise `TP` (or `PP`) for
+models that don't fit; the old exporter ran on CPU.
 
 ```sh
 \
