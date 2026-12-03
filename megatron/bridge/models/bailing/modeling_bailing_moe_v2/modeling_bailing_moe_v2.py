@@ -1173,6 +1173,14 @@ class BailingMoeV2PreTrainedModel(PreTrainedModel):
             module.weight.data.normal_(mean=0.0, std=std)
             if module.padding_idx is not None:
                 module.weight.data[module.padding_idx].zero_()
+        elif isinstance(module, BailingMoeV2RotaryEmbedding):
+            # Transformers 5 loads checkpoints into a model built on the meta device and restores
+            # non-persistent buffers such as inv_freq only through _init_weights.
+            inv_freq, module.attention_scaling = module.rope_init_fn(
+                module.config, module.inv_freq.device
+            )
+            module.inv_freq.copy_(inv_freq)
+            module.original_inv_freq = module.inv_freq
 
 
 BAILINGMOEV2_INPUTS_DOCSTRING = r"""

@@ -24,6 +24,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from transformers import AutoConfig, AutoModelForCausalLM
 
 from megatron.bridge.models import AutoBridge
@@ -312,6 +313,32 @@ class TestBailingMoeV2LocalClasses:
         expected = 1.0 / (600000 ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim))
         assert torch.equal(rotary_embedding.inv_freq, expected)
         assert cos.shape[-1] == sin.shape[-1] == dim
+
+    def test_from_pretrained_restores_rotary_frequencies(self, tmp_path):
+        """Transformers 5 restores the non-persistent inv_freq buffer only through _init_weights."""
+        config = _toy_config(partial_rotary_factor=0.5, torch_dtype="float32")
+        config._attn_implementation = "eager"
+        torch.manual_seed(0)
+        model = BailingMoeV2ForCausalLM(config).eval()
+        config.save_pretrained(tmp_path)
+        state_dict = {name: tensor.contiguous() for name, tensor in model.state_dict().items()}
+        save_file(state_dict, tmp_path / "model.safetensors")
+
+        loaded = BailingMoeV2ForCausalLM.from_pretrained(
+            tmp_path, dtype=torch.float32, attn_implementation="eager"
+        ).eval()
+
+        # head_dim 8 with partial_rotary_factor 0.5 rotates 4 channels.
+        expected = 1.0 / (
+            config.rope_theta ** (torch.arange(0, 4, 2, dtype=torch.int64).float() / 4)
+        )
+        assert torch.equal(model.model.rotary_emb.inv_freq, expected)
+        assert torch.equal(loaded.model.rotary_emb.inv_freq, expected)
+        input_ids = torch.arange(12)[None]
+        with torch.no_grad():
+            actual = loaded(input_ids=input_ids, use_cache=False).logits
+            reference = model(input_ids=input_ids, use_cache=False).logits
+        assert torch.equal(actual, reference)
 
     def test_rope_matches_megatron_core_partial_rope(self, monkeypatch):
         """Both sides rotate the first rotary_percent of each head and pass the rest through."""
