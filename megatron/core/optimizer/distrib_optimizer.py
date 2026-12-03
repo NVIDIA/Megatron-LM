@@ -2853,11 +2853,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         A dp_zero checkpoint stores one flat tensor per parameter buffer, laid out with the
         bucketing and padding of the run that saved it. Quantized parameters (fp8 / fp4 param
         gather) live in their own torch.uint8 buffers, and an FP4 model whose quant_recipe gives
-        some linears MXFP8 parameters has two of them (NVFP4 and MXFP8). A checkpoint saved with a
-        different set of buffers (for example without fp8/fp4 param gather, or with NVFP4 experts
-        but BF16 non-expert linears) cannot be split into this run's buffers from the flat
-        tensors alone: the per-parameter padding of the saving run is not recorded. Such
-        checkpoints must be loaded with a resharding format (dp_reshardable or
+        some linears MXFP8 parameters has two of them (NVFP4 and MXFP8).
+
+        A checkpoint saved without quantized param storage keeps the quantized params and the
+        high-precision params in one buffer, and is split into this run's buffers when the run has
+        a single quantized buffer. With several quantized buffers, or when the checkpoint's buffers
+        differ in another way (for example NVFP4 experts but BF16 non-expert linears), the flat
+        tensors cannot be split: the per-parameter padding of the saving run is not recorded.
+        Such checkpoints must be loaded with a resharding format (dp_reshardable or
         fully_reshardable), which store the state per parameter.
         """
         if not any(buffer.param_dtype == torch.uint8 for buffer in self.buffers):
@@ -2872,7 +2875,23 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             (gbuf_idx, tuple(sorted(gbuf_range_maps.keys())))
             for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges)
         )
-        if checkpoint_layout != run_layout:
+        if checkpoint_layout == run_layout:
+            return
+
+        # A checkpoint saved without quantized param storage keeps the quantized params and the
+        # high-precision params in one buffer; it can be split into a run with a single quantized
+        # buffer, whose params the checkpoint's buffer layout identifies. With several quantized
+        # buffers (e.g. NVFP4 and MXFP8) the split is ambiguous, and a checkpoint that already
+        # holds quantized buffers differs in some other way.
+        saved_has_quantized_buffer = any(
+            isinstance(dtype, str) and dtype.startswith('param_torch:uint8')
+            for _, dtypes in checkpoint_layout
+            for dtype in dtypes
+        )
+        if (
+            sum(buffer.param_dtype == torch.uint8 for buffer in self.buffers) != 1
+            or saved_has_quantized_buffer
+        ):
             raise ValueError(
                 "The dp_zero optimizer checkpoint was saved with a different parameter-buffer "
                 f"layout ({checkpoint_layout}) than this run ({run_layout}), e.g. with a different "
@@ -2880,6 +2899,116 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 "with a resharding distributed-optimizer checkpoint format (dp_reshardable or "
                 "fully_reshardable) instead."
             )
+
+        fp8_gbuf_indices = [
+            gbuf_idx
+            for gbuf_idx in range(len(self.gbuf_ranges))
+            if self._is_distopt_quantized_param(self.buffers[gbuf_idx].params[0])
+        ]
+        dtype_to_gbuf_idx = {}
+        for key in state_dict.keys():
+            if key != 'buckets_coalesced':
+                for dtype in state_dict[key].keys():
+                    assert dtype not in dtype_to_gbuf_idx
+                    dtype_to_gbuf_idx[dtype] = key
+
+        # 1. Replace the gbuf_idx in the checkpoint with the new gbuf_idx.
+        # 2. Copy the non-tensor data (i.e., the "buckets_coalesced") to `new_state_dict`.
+        new_state_dict = {'buckets_coalesced': state_dict['buckets_coalesced']}
+        for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges):
+            for dtype, _ in gbuf_range_maps.items():
+                if not self._is_distopt_quantized_param(self.buffers[gbuf_idx].params[0]):
+                    new_state_dict[gbuf_idx] = state_dict[dtype_to_gbuf_idx[dtype]]
+
+        for fp8_gbuf_idx in fp8_gbuf_indices:
+            # Note that `self.buffers[fp8_gbuf_idx].params[0].dtype` is the dummy dtype of
+            # `Float8Tensor`, not torch.uint8.
+            non_fp8_dtype_key = _get_dtype_key(self.buffers[fp8_gbuf_idx].params[0].dtype)
+
+            # Iterate through all buffers to find the one that needs to be split.
+            non_fp8_gbuf_idx = None
+            for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges):
+                for dtype, _ in gbuf_range_maps.items():
+                    if dtype == non_fp8_dtype_key:
+                        non_fp8_gbuf_idx = gbuf_idx
+            assert non_fp8_gbuf_idx is not None
+
+            # We need the fp8_flags to determine the order of weight (fp8) and bias (fp16/bf16) in
+            # the buffer.
+            index_to_fp8_map = {}
+            for index in self.buffers[fp8_gbuf_idx].param_indices:
+                assert index not in index_to_fp8_map
+                index_to_fp8_map[index] = True
+            for index in self.buffers[non_fp8_gbuf_idx].param_indices:
+                assert index not in index_to_fp8_map
+                index_to_fp8_map[index] = False
+            param_indices = (
+                self.buffers[fp8_gbuf_idx].param_indices
+                + self.buffers[non_fp8_gbuf_idx].param_indices
+            )
+            assert min(param_indices) == 0
+            assert max(param_indices) == len(param_indices) - 1
+            fp8_flags = []
+            for i in range(len(param_indices)):
+                fp8_flags.append(index_to_fp8_map[i])
+
+            fp8_buffer = self.buffers[fp8_gbuf_idx]
+            non_fp8_buffer = self.buffers[non_fp8_gbuf_idx]
+
+            fp8_idx = len(fp8_buffer.params) - 1
+            non_fp8_idx = len(non_fp8_buffer.params) - 1
+            offsets, fp8_offsets, non_fp8_offsets = [0], [0], [0]
+
+            # Because the parameters in `_ParamAndGradBuffer` are traversed in reverse order, the
+            # flag here also needs to be traversed in reverse order.
+            for fp8_flag in fp8_flags[::-1]:
+                if fp8_flag:
+                    numel = fp8_buffer.params[fp8_idx].nelement()
+                    fp8_idx -= 1
+                    offsets.append(offsets[-1] + numel)
+                    fp8_offsets.append(fp8_offsets[-1] + numel)
+                else:
+                    numel = non_fp8_buffer.params[non_fp8_idx].nelement()
+                    non_fp8_idx -= 1
+                    offsets.append(offsets[-1] + numel)
+                    non_fp8_offsets.append(non_fp8_offsets[-1] + numel)
+
+            # Split the target buffer into two separate buffers.
+            fp8_state_dict, non_fp8_state_dict = {}, {}
+            for key in ('param',) + self.optimizer_state_keys:
+                # Read the source at its checkpoint index; the outputs keep the current one.
+                tensor = state_dict[dtype_to_gbuf_idx[non_fp8_dtype_key]][non_fp8_dtype_key][key]
+                fp8_tensor = torch.empty([fp8_offsets[-1]], dtype=tensor.dtype)
+                non_fp8_tensor = torch.empty([non_fp8_offsets[-1]], dtype=tensor.dtype)
+
+                fp8_idx, non_fp8_idx = 0, 0
+                for i in range(len(offsets) - 1):
+                    if fp8_flags[-(i + 1)]:
+                        fp8_tensor[fp8_offsets[fp8_idx] : fp8_offsets[fp8_idx + 1]].copy_(
+                            tensor[offsets[i] : offsets[i + 1]]
+                        )
+                        fp8_idx += 1
+                    else:
+                        non_fp8_tensor[
+                            non_fp8_offsets[non_fp8_idx] : non_fp8_offsets[non_fp8_idx + 1]
+                        ].copy_(tensor[offsets[i] : offsets[i + 1]])
+                        non_fp8_idx += 1
+
+                fp8_state_dict[key] = fp8_tensor
+                non_fp8_state_dict[key] = non_fp8_tensor
+
+            fp8_state_dict['numel_unpadded'] = fp8_offsets[-1]
+            non_fp8_state_dict['numel_unpadded'] = non_fp8_offsets[-1]
+
+            # Add the two separate buffers into `new_state_dict`.
+            fp8_dtype_key = _get_dtype_key(torch.uint8)
+            new_state_dict[fp8_gbuf_idx] = {fp8_dtype_key: fp8_state_dict}
+            new_state_dict[non_fp8_gbuf_idx] = {non_fp8_dtype_key: non_fp8_state_dict}
+
+        # Inplace update state_dict
+        state_dict.clear()
+        for key, value in new_state_dict.items():
+            state_dict[key] = value
 
     def load_parameter_state(self, filename: str, *, update_legacy_format=False):
         """Load the distributed parameter state from disk.
