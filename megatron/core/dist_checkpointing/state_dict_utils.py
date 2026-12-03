@@ -1,12 +1,13 @@
 # Copyright (c) 2022-2023, NVIDIA CORPORATION.  All rights reserved.
 
-""" Utilities for transforming state_dict."""
+"""Utilities for transforming state_dict."""
 
 from typing import Callable, Union
 
-from .dict_utils import dict_list_map_inplace, extract_matching_values
+from .dict_utils import dict_list_map_inplace, extract_matching_values, nested_values
 from .mapping import (
     CommonStateDict,
+    ShardedBase,
     ShardedStateDict,
     ShardedTensor,
     ShardedTensorFactory,
@@ -59,13 +60,17 @@ def save_preprocess(
     return sharded_part, common_state_dict
 
 
-def load_preprocess(sharded_state_dict: ShardedStateDict):
+def load_preprocess(
+    sharded_state_dict: ShardedStateDict, checkpoint_metadata: dict[str, ShardedBase] | None = None
+):
     """Preprocesses the given state dictionary by applying factories
     and extracting non-persistent data, without modifying the original dictionary.
 
     Args:
         sharded_state_dict (ShardedStateDict):
             The initial state dictionary to be processed (remains unchanged).
+        checkpoint_metadata: Stored shards for an explicit strictness check. When supplied,
+            factory merges follow the same selection as the sharded load.
 
     Returns:
         Tuple[ShardedStateDict, dict, dict]:
@@ -84,6 +89,16 @@ def load_preprocess(sharded_state_dict: ShardedStateDict):
         return_lists_as_dicts=True,
     )
     apply_factories(sharded_state_dict)
+    if sh_ten_factories and checkpoint_metadata is not None:
+        checkpoint_keys = {shard.key for shard in checkpoint_metadata.values()}
+        if any(
+            isinstance(leaf, ShardedBase) and leaf.key not in checkpoint_keys
+            for leaf in nested_values(sharded_state_dict)
+        ):
+            # Filter before separating the factory's sharded and local objects.
+            sh_ten_factories = _filter_factory_merges(
+                sharded_state_dict, sh_ten_factories, checkpoint_keys
+            )
 
     # Data inside sh_ten_factories no longer needed so delete them to reduce memory usage
     dict_list_map_inplace(ShardedTensorFactory.without_data, sh_ten_factories)
@@ -91,6 +106,44 @@ def load_preprocess(sharded_state_dict: ShardedStateDict):
     nonpersistent_state_dict, sharded_state_dict = extract_nonpersistent(sharded_state_dict)
     dict_list_map_inplace(lambda o: o.unwrap(), nonpersistent_state_dict)
     return sharded_state_dict, nonpersistent_state_dict, sh_ten_factories
+
+
+def _filter_factory_merges(
+    sharded_state_dict: ShardedStateDict, factories: ShardedStateDict, checkpoint_keys: set[str]
+) -> ShardedStateDict:
+    """Keep merge functions at the paths retained by a non-strict read.
+
+    A factory's checkpoint keys come from its built subtree, which need not
+    use the factory's own key. Non-strict reads compact lists on removal.
+    The merge tree represents list positions as integer dictionary keys.
+    """
+
+    def kept(leaf):
+        return not isinstance(leaf, ShardedBase) or leaf.key in checkpoint_keys
+
+    def visit(value, factory):
+        if isinstance(factory, ShardedTensorFactory):
+            leaves = nested_values(value) if isinstance(value, (dict, list)) else (value,)
+            leaves = iter(leaves)
+            first = next(leaves, None)
+            keep = first is None or kept(first) or any(kept(leaf) for leaf in leaves)
+            return keep, factory if keep else None
+        if not isinstance(value, (dict, list)):
+            return kept(value), None
+
+        is_list = isinstance(value, list)
+        items = enumerate(value) if is_list else value.items()
+        result = {}
+        retained = 0
+        for key, child in items:
+            keep, merge = visit(child, factory.get(key) if factory else None)
+            if keep:
+                if merge is not None:
+                    result[retained if is_list else key] = merge
+                retained += 1
+        return bool(retained) or not value, result or None
+
+    return visit(sharded_state_dict, factories)[1] or {}
 
 
 def filter_out_empty_flatten_tensor(sharded_state_dict: Union[dict, list]):
