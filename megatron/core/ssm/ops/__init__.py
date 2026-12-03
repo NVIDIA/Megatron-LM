@@ -4,7 +4,8 @@
 
 The historical names resolve from the modules that define them.
 The optional kernel entry points keep their historical value of ``None`` when their
-kernels cannot be imported.
+kernels cannot be imported. This module then holds that ``None`` itself, as the
+historical package did, so the names can still be assigned and patched here.
 """
 
 from megatron.core.ops._compat import deprecated_module
@@ -27,6 +28,8 @@ def __getattr__(name: str) -> object:
     try:
         return _forward(name)
     except ImportError:
-        if name in _OPTIONAL:
-            return None
-        raise
+        if name not in _OPTIONAL:
+            raise
+    # Writes to a name this module holds stay here instead of importing the kernels again.
+    globals()[name] = None
+    return None

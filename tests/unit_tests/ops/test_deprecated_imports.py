@@ -397,7 +397,8 @@ def test_package_child_import_stays_lazy(monkeypatch):
 
 
 def test_old_ssm_entry_points_preserve_missing_dependency_behavior(monkeypatch):
-    """The historical optional entry points still return None when kernels are absent."""
+    """The historical optional entry points are None without kernels and can still be patched."""
+    names = ['mamba_chunk_scan_combined_varlen', 'causal_conv1d_varlen_fn']
     kernels = set(EXPORTS['megatron.core.ssm.ops'].values())
     real_import = _compat.import_module
 
@@ -410,11 +411,58 @@ def test_old_ssm_entry_points_preserve_missing_dependency_behavior(monkeypatch):
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', DeprecationWarning)
         old = importlib.import_module('megatron.core.ssm.ops')
-    assert old.__all__ == ['mamba_chunk_scan_combined_varlen', 'causal_conv1d_varlen_fn']
-    assert old.mamba_chunk_scan_combined_varlen is None
-    assert old.causal_conv1d_varlen_fn is None
+    try:
+        assert old.__all__ == names
+        assert old.mamba_chunk_scan_combined_varlen is None
+        assert old.causal_conv1d_varlen_fn is None
+        # The forwarder now holds each fallback, so writes stay on it and every undo restores
+        # None. A write that reached for the kernels would raise ImportError here.
+        replacement = object()
+        for name in names:
+            with mock.patch.object(old, name, replacement):
+                assert getattr(old, name) is replacement
+            assert getattr(old, name) is None
+            with mock.patch(f'megatron.core.ssm.ops.{name}', replacement):
+                assert getattr(old, name) is replacement
+            assert getattr(old, name) is None
+            with pytest.MonkeyPatch.context() as patcher:
+                patcher.setattr(old, name, replacement)
+                assert getattr(old, name) is replacement
+            assert getattr(old, name) is None
+            setattr(old, name, replacement)
+            assert getattr(old, name) is replacement
+            delattr(old, name)
+            assert getattr(old, name) is None
+    finally:
+        # Later tests read the real kernels; drop the fallbacks this test made the forwarder hold.
+        for name in names:
+            vars(old).pop(name, None)
     # The fallback belongs to the deprecated path only; the canonical package exports nothing.
     assert not hasattr(importlib.import_module('megatron.core.ops.ssm'), '__all__')
+
+
+def test_old_ssm_entry_points_write_through_to_importable_kernels(monkeypatch):
+    """With importable kernels, writes to the optional entry points reach the kernel modules."""
+    exports = EXPORTS['megatron.core.ssm.ops']
+    kernels = {home: ModuleType(home) for home in exports.values()}
+    for name, home in exports.items():
+        setattr(kernels[home], name, object())
+    real_import = _compat.import_module
+
+    def importable(name):
+        return kernels.get(name) or real_import(name)
+
+    monkeypatch.setattr(_compat, 'import_module', importable)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', DeprecationWarning)
+        old = importlib.import_module('megatron.core.ssm.ops')
+    replacement = object()
+    for name, home in exports.items():
+        original = getattr(kernels[home], name)
+        assert getattr(old, name) is original and name not in vars(old)
+        with mock.patch.object(old, name, replacement):
+            assert getattr(kernels[home], name) is replacement
+        assert getattr(kernels[home], name) is original and name not in vars(old)
 
 
 def test_gdn_package_exports_canonical_classes():
