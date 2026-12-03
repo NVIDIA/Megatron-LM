@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from megatron.training import arguments, global_vars, training
+from megatron.training import arguments, global_vars, optim, training
 from megatron.training.argument_utils import _default_config_from_args
 from megatron.training.config import SchedulerConfig, TrainingConfig, container
 
@@ -77,7 +77,7 @@ def test_deprecated_no_weight_decay_cond_type_is_not_a_cli_argument():
 def build_scheduler(monkeypatch, run_config):
     """Resolve the scheduler steps at finalize, then run the real get_optimizer_param_scheduler."""
     scheduler_cls = Mock()
-    monkeypatch.setattr(training, "OptimizerParamScheduler", scheduler_cls)
+    monkeypatch.setattr(optim, "OptimizerParamScheduler", scheduler_cls)
     monkeypatch.setattr(container, "update_train_iters", Mock())
 
     def build(config, **train):
