@@ -568,14 +568,18 @@ def new_group_with_same_ranks(group):
     The result is a different communicator with the same ranks, so a test can tell whether a
     component used the group it was given or read the global one. Creating groups is collective:
     call this on every rank, each with its own group of one kind (its TP group, for example), or
-    with None on a rank outside every such group, which then gets None back. Destroy the result
-    with torch.distributed.destroy_process_group.
+    with None on a rank outside every such group, which then gets None back. When every rank
+    passes None, every rank gets None back. Destroy the result with
+    torch.distributed.destroy_process_group.
     """
     ranks = None if group is None else torch.distributed.get_process_group_ranks(group)
     ranks_of_every_rank = [None] * torch.distributed.get_world_size()
     torch.distributed.all_gather_object(ranks_of_every_rank, ranks)
     # Every rank creates every group, in the same order.
     rank_lists = sorted({tuple(r) for r in ranks_of_every_rank if r is not None})
+    if not rank_lists:
+        # No rank holds such a group, so there is none to copy.
+        return None
     new_group, _ = torch.distributed.new_subgroups_by_enumeration([list(r) for r in rank_lists])
     return new_group
 

@@ -205,6 +205,10 @@ class TestNewGroupWithSameRanks:
                 if group is not None:
                     torch.distributed.destroy_process_group(group)
 
+    def test_none_on_every_rank(self):
+        # A group that no rank holds, such as a disabled optional group, has nothing to copy.
+        assert new_group_with_same_ranks(None) is None
+
 
 @pytest.mark.parametrize(
     "tp, pp, cp, ep, expt_tp, order",
