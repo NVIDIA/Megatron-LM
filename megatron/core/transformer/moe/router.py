@@ -857,7 +857,8 @@ class TopKRouter(Router):
             # output, has the layer's backward wait for it and compute the loss.
             if self._pending_global_aux_loss is not None:
                 raise RuntimeError("the previous deferred global aux loss was not finished")
-            local_tokens_per_expert = routing_map.sum(dim=0)
+            if local_tokens_per_expert is None:
+                local_tokens_per_expert = routing_map.sum(dim=0)
             # The all-reduce runs in place on this new tensor.
             counts = local_tokens_per_expert.clone()
             work = None
@@ -868,7 +869,11 @@ class TopKRouter(Router):
             if with_padding_mask:
                 local_num_tokens = local_tokens_per_expert.sum() // self.topk
             else:
-                local_num_tokens = routing_map.shape[0]
+                local_num_tokens = (
+                    routing_map.shape[0]
+                    if routing_map is not None
+                    else scores_for_aux_loss.shape[0]
+                )
             # The backward adds the counts in launch order (see _fold_deferred_global_counts).
             self._deferred_global_counts.append([work, counts, None])
             self._pending_global_aux_loss = (
