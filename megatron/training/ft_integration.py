@@ -33,6 +33,7 @@ ft_launcher \
 ```
 """
 
+import contextlib
 import json
 import os
 import random
@@ -198,6 +199,37 @@ def on_checkpointing_start() -> None:
     rmon_cli = get_rank_monitor_client()
     if rmon_cli is not None:
         rmon_cli.start_section("checkpointing")
+
+
+_checkpoint_save_depth = 0
+
+
+@contextlib.contextmanager
+def checkpoint_save_section():
+    """Report one checkpoint save to the fault-tolerance monitor.
+
+    Reentrant: only the outermost use reports, so a manager that calls ``super().save()`` (or any
+    nested ``save_checkpoint``) is counted once. The "checkpointing" section is closed on success
+    or exception; the save is counted and the timeouts updated only if the body returns normally.
+    Also usable as a decorator.
+    """
+    global _checkpoint_save_depth
+    outermost = _checkpoint_save_depth == 0
+    _checkpoint_save_depth += 1
+    if outermost:
+        on_checkpointing_start()
+    try:
+        yield
+    except BaseException:
+        _checkpoint_save_depth -= 1
+        if outermost:
+            rmon_cli = get_rank_monitor_client()
+            if rmon_cli is not None:
+                rmon_cli.end_section("checkpointing")
+        raise
+    _checkpoint_save_depth -= 1
+    if outermost:
+        on_checkpointing_end(is_async_finalization=False)
 
 
 def on_checkpointing_end(is_async_finalization: bool) -> None:
