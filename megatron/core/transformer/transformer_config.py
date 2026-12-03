@@ -1232,6 +1232,19 @@ class TransformerConfig(ModelParallelConfig):
     ``__post_init__``.
     """
 
+    moe_router_fused_aux_scores: bool = False
+    """Compute the top-k routing, the aux-loss scores and both token counts (aux loss and expert
+    bias) in one Transformer Engine kernel (``fused_topk_with_aux_loss_scores``) for the 'deepep'
+    / 'ncclep' flex dispatcher. Like the unfused router for these backends, it returns dense
+    [num_tokens, topk] indices with compact [num_tokens, topk] probabilities; with expert TP 1
+    the probabilities are float32, the dtype the dispatcher uses. Results are bitwise identical
+    to ``moe_router_fusion`` with ``moe_router_aux_loss_fusion``, which it requires. TE runs
+    DeepSeek-V3 routing (sigmoid scores, 256 experts, top-8, optionally 8 groups with group
+    top-4) as a single kernel in each direction and composes other router configurations from its
+    separate router kernels. Used for training steps without padding mask, token dropping or
+    router replay, and not with moe_router_pre_softmax (softmax scores); all other calls take the
+    unfused path."""
+
     moe_apply_probs_on_input: bool = False
     """Apply probs on input of experts instead of applying after activation and glu."""
 
@@ -1763,17 +1776,14 @@ class TransformerConfig(ModelParallelConfig):
     available; there is no automatic fallback. Inference and the non-memory-efficient path
     always use the Triton kernels."""
 
-    gdp_cutedsl_kernel: bool = False
-    """Whether to use the CuTeDSL kernel for the GatedDeltaProduct mixer."""
+    gdp_backend: Literal["cudnn", "fla"] = "cudnn"
+    """GDP training kernel provider, defaulting to cuDNN Frontend.
+    The selected backend must be installed and does not fall back."""
 
-    gdp_num_chunk_states_to_recompute: int = 2
-    """Checkpoint-coarsening ratio N in [0, 64] for the CuTeDSL GatedDeltaProduct kernel.
-    N=0 checkpoints every chunk state for the backward pass (dense, no recompute). N>=1
-    stores one checkpoint per group of N+1 chunks (1/(N+1) the checkpoint memory) and the
-    backward recomputes each group's N missing chunk states, trading recompute time for
-    activation memory monotonically in N (sweet spot N=2..3). Only honored by kernel
-    builds that expose ``recompute_chunk_num`` or the legacy
-    ``num_chunk_states_to_recompute`` argument."""
+    gdp_checkpoint_every_n_tokens: int = 192
+    """cuDNN FE GDP checkpoint interval in expanded sub-token rows, a positive multiple of 64.
+    Checkpoints use FP32 at every interval. Larger intervals save fewer states and
+    require more backward recomputation. Only used when cuDNN Frontend is selected."""
 
     mlp_chunks_for_prefill: int = 1
     """The number of chunks along the sequence dimension to use for MLP computation
@@ -2012,6 +2022,13 @@ class TransformerConfig(ModelParallelConfig):
         # downstream reads a plain bool.
         if self.moe_router_aux_loss_fusion is None:
             self.moe_router_aux_loss_fusion = self.moe_router_fusion
+        if self.moe_router_fused_aux_scores and not (
+            self.moe_router_fusion and self.moe_router_aux_loss_fusion
+        ):
+            raise ValueError(
+                "moe_router_fused_aux_scores requires moe_router_fusion and "
+                "moe_router_aux_loss_fusion."
+            )
 
         if self.wide_residual is not None:
             if self.enable_mhc_connections:
@@ -2066,6 +2083,15 @@ class TransformerConfig(ModelParallelConfig):
             self.experimental_attention_variant = normalize_experimental_attention_variant(
                 self.experimental_attention_variant
             )
+
+        # Likewise fold the deprecated moe_router_padding_for_fp8 alias into
+        # moe_router_padding_for_quantization before any check below reads it.
+        if self.moe_router_padding_for_fp8:
+            warnings.warn(
+                "--moe-router-padding-for-fp8 is deprecated. "
+                "Use --moe-router-padding-for-quantization instead."
+            )
+            self.moe_router_padding_for_quantization = True
 
         if self.dsa_kernel_backend is None:
             self.dsa_kernel_backend = (
@@ -3639,10 +3665,15 @@ class TransformerConfig(ModelParallelConfig):
                         f"with expert_fc1 or moe_act. Remove: {moe_partial_offload}"
                     )
 
-        if self.gdp_cutedsl_kernel:
-            assert 0 <= self.gdp_num_chunk_states_to_recompute <= 64, (
-                "gdp_num_chunk_states_to_recompute must be in range [0, 64], got "
-                f"{self.gdp_num_chunk_states_to_recompute}."
+        if self.gdp_backend not in ("cudnn", "fla"):
+            raise ValueError(f"Unsupported GDP backend: {self.gdp_backend!r}.")
+        if self.gdp_backend == "cudnn":
+            assert (
+                self.gdp_checkpoint_every_n_tokens > 0
+                and self.gdp_checkpoint_every_n_tokens % 64 == 0
+            ), (
+                "gdp_checkpoint_every_n_tokens must be a positive multiple of 64, got "
+                f"{self.gdp_checkpoint_every_n_tokens}."
             )
 
         if self.gtp_remat_opt_in_modules:
@@ -4202,14 +4233,6 @@ class TransformerConfig(ModelParallelConfig):
                     f"but your version is {get_te_version()}."
                 )
 
-        if self.moe_router_padding_for_fp8:
-            # enable moe_router_padding_for_quantization
-            warnings.warn(
-                "--moe-router-padding-for-fp8 is going to be deprecated. "
-                "Use --moe-router-padding-for-quantization instead."
-            )
-            self.moe_router_padding_for_quantization = True
-
         if self.moe_router_padding_for_quantization:
             if self.fp8 is None and self.fp4 is None:
                 raise ValueError(
@@ -4526,7 +4549,7 @@ class TransformerConfig(ModelParallelConfig):
                         ), 'moe cuda graph is only supported with drop-padding MoE.'
                         if self.moe_token_dispatcher_type == 'alltoall' and (
                             self.moe_expert_capacity_factor is not None
-                            or self.moe_router_padding_for_fp8
+                            or self.moe_router_padding_for_quantization
                         ):
                             assert CudaGraphModule.moe_preprocess not in self.cuda_graph_modules, (
                                 'moe_preprocess cuda graph is not supported when there are '
@@ -4876,6 +4899,21 @@ class TransformerConfig(ModelParallelConfig):
             assert self.overlap_moe_expert_parallel_comm, (
                 'overlap_moe_expert_parallel_comm must be enabled when enabling '
                 'ep_overlap_early_attn_memory_release'
+            )
+
+        if self.ep_overlap_unpaired_layer_post_process:
+            assert self.overlap_moe_expert_parallel_comm, (
+                'overlap_moe_expert_parallel_comm must be enabled when enabling '
+                'ep_overlap_unpaired_layer_post_process'
+            )
+            # TE partial CUDA graphs capture the layers of a 1F1B step in the paired order
+            # (get_te_cuda_graph_overlap_moe_expert_parallel_comm_order). This flag runs the
+            # unpaired forward layers before the paired ones, so a replay could reuse a static
+            # input buffer that a pending backward still needs.
+            assert self.cuda_graph_impl != "transformer_engine", (
+                'ep_overlap_unpaired_layer_post_process is not supported with '
+                'cuda_graph_impl="transformer_engine" (TE partial CUDA graphs): the TE capture '
+                'order does not match the reordered layer schedule'
             )
 
         if self.context_parallel_size > 1 and self.cp_comm_type is not None:
@@ -5374,7 +5412,23 @@ class MLATransformerConfig(TransformerConfig):
     at run time; custom recipes use the unfused path), zero attention
     dropout and qk_head_dim=128, qk_pos_emb_head_dim=64, v_head_dim=128; layers with TP or CP
     above 1, THD inputs, FP16 inputs, recomputed up-projections or checkpointed core attention,
-    NVTE_FP8_DPA_BWD=0 and evaluation use the unfused path."""
+    NVTE_FP8_DPA_BWD=0 and evaluation use the unfused path.
+
+    When Transformer Engine provides the kernels, the query RoPE and its quantization also run in
+    one kernel, and the query and key/value kernels write the MXFP8 scales in the layout attention
+    consumes (BHSD-permuted, GEMM-swizzled), so that the separate scale permute and swizzle
+    (mxfp8_transpose_swizzle) does not run. Also bitwise identical. It needs BF16 RoPE tables and a
+    BF16 key/value up-projection output below 2 GiB, and is not combined with
+    use_fused_mla_q_uproj, whose query is already quantized; otherwise only the key/value kernel
+    is fused.
+
+    On that path, when Transformer Engine provides the kernels and both up-projections are TE
+    linears whose backward quantizes grad_output to MXFP8 E4M3 (an MXFP8 recipe with fp8_format
+    E4M3, outside TE debug iterations), the query RoPE backward and the key/value split backward
+    also write the gradients of the query and key/value up-projection outputs already quantized
+    to MXFP8 (row-wise and column-wise, GEMM-swizzled scales), which the projections' backward uses
+    as its grad_output, instead of BF16 gradients that the projections then quantize. Also bitwise
+    identical."""
 
     q_lora_rank: int = 512
     """Rank of Query tensor's low rank representation."""

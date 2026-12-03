@@ -74,7 +74,7 @@ MIXERS = {
     "gdp": (
         GatedDeltaProductMixer,
         gdp_stack_spec,
-        dict(num_attention_heads=4, mamba_num_heads=4, mamba_num_groups=2),
+        dict(num_attention_heads=4, mamba_num_heads=4, mamba_num_groups=2, gdp_backend="fla"),
     ),
 }
 requires_fla = pytest.mark.skipif(not HAVE_FLA, reason="GDP needs flash-linear-attention")
@@ -216,6 +216,12 @@ def _scan_without_support(monkeypatch, mixer):
     return "_ScanWithoutSupport does not yet"
 
 
+def _cudnn_backend(monkeypatch, mixer):
+    # The mixer reads the backend from this attribute. The refusal comes before the kernel.
+    monkeypatch.setattr(mixer, "gdp_backend", "cudnn")
+    return "needs the FLA backend"
+
+
 @requires_cuda
 class TestSharedPrefixMixer:
 
@@ -245,11 +251,13 @@ class TestSharedPrefixMixer:
             ("mamba", _captured_stream),
             ("mamba", _scan_without_support),
             pytest.param("gdp", _captured_stream, marks=requires_fla),
+            pytest.param("gdp", _cudnn_backend, marks=requires_fla),
         ],
     )
     def test_refuses(self, monkeypatch, kind, change):
-        """A CUDA graph, which would replay the plan of the pack it was captured with, and a
-        scan module that does not declare support, which the mixer never calls."""
+        """A CUDA graph, which would replay the plan of the pack it was captured with, a scan
+        module that does not declare support, which the mixer never calls, and the cuDNN
+        backend of GDP, which is the default and gets no initial state."""
         mixer = _mixer(kind, torch.bfloat16)
         message = change(monkeypatch, mixer)
         shared_params, _, _ = _packs()
