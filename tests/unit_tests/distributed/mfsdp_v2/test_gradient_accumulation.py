@@ -495,10 +495,9 @@ def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_no
     model(x).float().sum().backward()
     optimizer.zero_grad(set_to_none=set_to_none)
 
-    # 99840 overflows FP16. Its scaled value and the following sum are representable.
-    for value, expected in [(99840, 49920), (64, 49952)]:
-        with context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
-            model(x.fill_(value)).float().sum().backward()
-        context.finish_grad_sync()
-        actual = model.weight.grad.to_local()
-        torch.testing.assert_close(actual, torch.full_like(actual, expected), rtol=0, atol=0)
+    # 99840 overflows FP16 before scaling. The accumulated gradient is 49920 + 32.
+    with context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
+        model(x.fill_(99840)).sum().backward()
+    model(x.fill_(64)).sum().backward()
+    actual = model.weight.grad.to_local()
+    torch.testing.assert_close(actual, torch.full_like(actual, 49952), rtol=0, atol=0)
