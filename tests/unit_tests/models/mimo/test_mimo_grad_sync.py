@@ -38,7 +38,7 @@ def test_token_normalization_scale(num_tokens, expected):
 
 
 def test_configure_grad_sync_installs_production_overlap_hooks(run_config):
-    run_config.ddp.overlap_grad_reduce = True
+    run_config.data_parallel.overlap_grad_reduce = True
 
     def no_sync():
         return None

@@ -334,10 +334,10 @@ def test_validate_run_at_every_call_site():
 
     offload_container = container(rl_offload_optimizer_during_inference=True)
     offload_container.validate()
-    assert not offload_container.ddp.grad_buffer_offload
+    assert not offload_container.data_parallel.grad_buffer_offload
     offload_container.rl.rl_offload_optimizer_during_inference = False
     offload_container.validate()
-    assert not offload_container.ddp.grad_buffer_offload
+    assert not offload_container.data_parallel.grad_buffer_offload
     offload_container.rl.rl_offload_optimizer_during_inference = True
     offload_container.optimizer.reuse_grad_buf_for_mxfp8_param_ag = True
     with pytest.raises(ValueError, match="parameters share the gradient-buffer storage"):
@@ -348,12 +348,12 @@ def test_validate_run_at_every_call_site():
     )
     cuda_graph_container.model.transformer.cuda_graph_impl = "local"
     cuda_graph_container.validate()
-    assert not cuda_graph_container.ddp.grad_buffer_offload
+    assert not cuda_graph_container.data_parallel.grad_buffer_offload
     explicit_layout_container = container(rl=RLConfig())
-    explicit_layout_container.ddp.grad_buffer_offload = True
+    explicit_layout_container.data_parallel.grad_buffer_offload = True
     explicit_layout_container.validate()
-    assert explicit_layout_container.ddp.grad_buffer_offload
-    explicit_layout_container.ddp.fp8_param_gather = True
+    assert explicit_layout_container.data_parallel.grad_buffer_offload
+    explicit_layout_container.data_parallel.fp8_param_gather = True
     explicit_layout_container.optimizer.reuse_grad_buf_for_mxfp8_param_ag = True
     with pytest.raises(ValueError, match="parameters share the gradient-buffer storage"):
         explicit_layout_container.validate()
@@ -446,7 +446,7 @@ def test_ddp_layout_validation_and_finalization(
         rl_training_cuda_graphs=cuda_graphs,
     )
     ddp = DistributedDataParallelConfig(grad_buffer_offload=explicit_layout)
-    run_config.ddp = ddp
+    run_config.data_parallel = ddp
     run_config.train.micro_batch_size = 1
     run_config.train.global_batch_size = 8
     if cuda_graphs:
@@ -469,7 +469,7 @@ def test_ddp_finalization_rejects_aliasing_before_mutation(run_config):
     ddp = DistributedDataParallelConfig(
         fp8_param_gather=True, reuse_grad_buf_for_mxfp8_param_ag=True
     )
-    run_config.ddp = ddp
+    run_config.data_parallel = ddp
     run_config.optimizer.reuse_grad_buf_for_mxfp8_param_ag = True
     run_config.train.micro_batch_size = 1
     run_config.train.global_batch_size = 8
@@ -492,7 +492,7 @@ def test_ddp_finalization_preserves_subclass_fields(
     )
     run_config.rl = RLConfig(perform_rl_step=True, rl_offload_optimizer_during_inference=True)
     ddp = TorchFullyShardedDataParallelConfig(reshard_after_forward=False)
-    run_config.ddp = ddp
+    run_config.data_parallel = ddp
     run_config.train.micro_batch_size = 1
     run_config.train.global_batch_size = 8
     run_config.model.transformer.gradient_accumulation_fusion = False
@@ -538,7 +538,7 @@ def test_model_setup_uses_owned_ddp_config(
     run_config.rl = RLConfig(
         perform_rl_step=perform_rl_step, rl_offload_optimizer_during_inference=True
     )
-    ddp = run_config.ddp
+    ddp = run_config.data_parallel
     monkeypatch.setattr(training, "get_args", lambda: args)
     monkeypatch.setattr(training, "get_timers", Mock())
     monkeypatch.setattr(training, "get_one_logger", lambda: None)
@@ -551,9 +551,9 @@ def test_model_setup_uses_owned_ddp_config(
         pass
 
     def construct(*unused_args, **kwargs):
-        assert kwargs["ddp_config"] is ddp
+        assert kwargs["data_parallel_config"] is ddp
         assert ddp.grad_buffer_offload is perform_rl_step
-        assert run_config.ddp is ddp
+        assert run_config.data_parallel is ddp
         raise ReachedConstruction
 
     if native_builder:

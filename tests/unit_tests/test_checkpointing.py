@@ -12,7 +12,7 @@ import torch
 import torch.distributed.checkpoint
 import yaml
 
-from megatron.core.distributed import DistributedDataParallelConfig
+from megatron.core.distributed import FullyShardedDataParallelConfig
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.models.gpt import GPTModel
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
@@ -112,7 +112,8 @@ def test_checkpoint_backend_uses_config(
     args.use_megatron_fsdp = not fsdp
     run_config.checkpoint.load = "unused"
     run_config.checkpoint.auto_detect_ckpt_format = True
-    run_config.ddp.use_megatron_fsdp = fsdp
+    if fsdp:
+        run_config.data_parallel = FullyShardedDataParallelConfig()
     run_config.checkpoint.ckpt_format = "fsdp_dtensor" if fsdp else "torch_dist"
     cfg = (
         InferenceConfigContainer(
@@ -1031,11 +1032,7 @@ def test_save_checkpoint(
     optimizer = MockState({"optimizer": "optimizer_state"})
     if ckpt_format == "fsdp_dtensor":
         model = FullyShardedDataParallel(
-            config=config,
-            ddp_config=DistributedDataParallelConfig(
-                use_distributed_optimizer=True, use_megatron_fsdp=True
-            ),
-            module=model,
+            config=config, fsdp_config=FullyShardedDataParallelConfig(), module=model
         )
         optimizer = MockState({"state": {}})
     opt_param_scheduler = MockState({"opt_param_scheduler": "scheduler_state"})

@@ -9,9 +9,11 @@ import torch
 import torch.distributed as dist
 
 from megatron.core import parallel_state as ps
-from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.mcore_adapter_v1 import FullyShardedDataParallelV1
 from megatron.core.distributed.fsdp.src.megatron_fsdp.fully_shard import fully_shard_optimizer
+from megatron.core.distributed.fully_sharded_data_parallel_config import (
+    FullyShardedDataParallelConfig,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.distributed.mfsdp_v1.test_mfsdp_expert_gradient_scaling import (
     ToyExpertParallelModel,
@@ -222,7 +224,7 @@ def assert_training_matches_reference(
         gradient_accumulation_fusion=False,
         num_moe_experts=2 if expert else None,
     )
-    ddp = DistributedDataParallelConfig(
+    ddp = FullyShardedDataParallelConfig(
         data_parallel_sharding_strategy=strategy,
         outer_dp_sharding_strategy=outer_strategy,
         num_distributed_optimizer_instances=instances,

@@ -9,6 +9,9 @@ from torch import nn
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.muon import FsdpMuon
+from megatron.core.distributed.fully_sharded_data_parallel_config import (
+    FullyShardedDataParallelConfig,
+)
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.optimizer.optimizer import ChainedOptimizer, MegatronOptimizer
@@ -112,12 +115,11 @@ def test_mcore_muon_adam_losses(distributed_setup, pg_collection, dtype: torch.d
     module.load_state_dict(reference_model.state_dict())
     model = FullyShardedDataParallel(
         config,
-        DistributedDataParallelConfig(
-            use_megatron_fsdp=True,
-            megatron_fsdp_version=2,
-            data_parallel_sharding_strategy="optim_grads_params",
+        FullyShardedDataParallelConfig(
+            version=2,
+            data_parallel_sharding_strategy='optim_grads_params',
             # FP32 gradient reduction keeps BF16 rounding from depending on the DP size.
-            megatron_fsdp_grad_comm_dtype=torch.float32,
+            grad_comm_dtype=torch.float32,
         ),
         module,
         pg_collection=pg_collection,

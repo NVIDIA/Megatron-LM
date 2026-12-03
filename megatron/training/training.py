@@ -48,6 +48,7 @@ from megatron.core.datasets.data_schedule import wrap_data_iterator
 from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.distributed import (
     DistributedDataParallelConfig,
+    FullyShardedDataParallelConfig,
     TorchFullyShardedDataParallelConfig,
     finalize_model_grads,
 )
@@ -2017,7 +2018,7 @@ def pretrain(
 def wrap_model_chunks_with_ddp(
     model_chunks,
     config,
-    ddp_config,
+    data_parallel_config,
     *,
     use_layer_wise_distributed_optimizer=False,
     use_layer_wise_param_layout=True,
@@ -2032,13 +2033,13 @@ def wrap_model_chunks_with_ddp(
     unit tests.
 
     For ``use_layer_wise_distributed_optimizer=True`` and ``use_layer_wise_param_layout=True``:
-    forces ``ddp_config.use_distributed_optimizer=True`` (mutated in place; needed
+    forces ``data_parallel_config.use_distributed_optimizer=True`` (mutated in place; needed
     for reduce-scatter), and computes per-chunk shard-aligned layouts via
     :meth:`LayerWiseDistributedOptimizer.compute_full_param_layout`. With
     ``use_layer_wise_param_layout=False``, no layout is supplied and LayerWise falls back
     to its legacy ``allgather_params`` sync path.
 
-    For non-layerwise with ``ddp_config.use_distributed_optimizer=True``:
+    For non-layerwise with ``data_parallel_config.use_distributed_optimizer=True``:
     computes per-chunk byte-level layouts via
     :meth:`DistributedOptimizer.compute_full_param_layout`.
 
@@ -2051,7 +2052,7 @@ def wrap_model_chunks_with_ddp(
     Args:
         model_chunks: List of model chunks to wrap (un-DDP-wrapped).
         config: :class:`TransformerConfig`.
-        ddp_config: :class:`DistributedDataParallelConfig`. Mutated in place when
+        data_parallel_config: :class:`DistributedDataParallelConfig`. Mutated in place when
             ``use_layer_wise_distributed_optimizer=True`` and ``use_layer_wise_param_layout=True``.
         use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
         use_layer_wise_param_layout: When ``use_layer_wise_distributed_optimizer=True``,
@@ -2063,16 +2064,21 @@ def wrap_model_chunks_with_ddp(
             forwarded to both standard DDP and FSDP variants, and used to source
             DP world sizes for layout computation.
         bucket_sizes: Optional per-chunk bucket size override; defaults to
-            ``[ddp_config.bucket_size] * len(model_chunks)``.
+            ``[data_parallel_config.bucket_size] * len(model_chunks)``.
         disable_bucketing_per_chunk: Optional per-chunk disable_bucketing flag;
             defaults to ``[False] * len(model_chunks)``.
 
     Returns:
         List of DDP-wrapped chunks.
     """
+    if isinstance(data_parallel_config, FullyShardedDataParallelConfig) and DP is DDP:
+        DP = FullyShardedDataParallel
+    if DP in (FullyShardedDataParallel, FullyShardedDataParallelV1, FullyShardedDataParallelV2):
+        if not isinstance(data_parallel_config, FullyShardedDataParallelConfig):
+            raise TypeError("Megatron-FSDP requires FullyShardedDataParallelConfig")
     n = len(model_chunks)
     if bucket_sizes is None:
-        bucket_sizes = [ddp_config.bucket_size] * n
+        bucket_sizes = [data_parallel_config.bucket_size] * n
     if disable_bucketing_per_chunk is None:
         disable_bucketing_per_chunk = [False] * n
 
@@ -2080,14 +2086,14 @@ def wrap_model_chunks_with_ddp(
     per_chunk_layouts = [None] * n
     if DP is DDP:
         if use_layer_wise_distributed_optimizer and use_layer_wise_param_layout:
-            ddp_config.use_distributed_optimizer = True
+            data_parallel_config.use_distributed_optimizer = True
             compute_layout = LayerWiseDistributedOptimizer.compute_full_param_layout
             # Tag params so DDP buffer grouping routes LayerWise-managed matrices
             # (Muon's Newton-Schulz domain) to a shard-aligned buffer and routes
             # everything else (embeddings, biases, layernorm) to a separate
             # DistOpt-style buffer.
             tag_params_for_buffer_routing(model_chunks)
-        elif not use_layer_wise_distributed_optimizer and ddp_config.use_distributed_optimizer:
+        elif not use_layer_wise_distributed_optimizer and data_parallel_config.use_distributed_optimizer:
             compute_layout = DistributedOptimizer.compute_full_param_layout
         else:
             compute_layout = None
@@ -2123,7 +2129,7 @@ def wrap_model_chunks_with_ddp(
                     all_params,
                     bucket_size,
                     data_parallel_world_size,
-                    ddp_config,
+                    data_parallel_config,
                     expert_data_parallel_world_size=expert_data_parallel_world_size,
                 )
 
@@ -2139,16 +2145,16 @@ def wrap_model_chunks_with_ddp(
     # one when none is (see ``current_fully_shard_context``), so opening one ambient context
     # around the loop below puts every chunk of this call on the same context, sharing
     # communication streams and prefetch orders. This scope owns the single finalize call.
-    is_mfsdp_v2 = (
-        DP is FullyShardedDataParallel or DP is FullyShardedDataParallelV2
-    ) and ddp_config.megatron_fsdp_version == 2
+    is_mfsdp_v2 = (DP is FullyShardedDataParallel or DP is FullyShardedDataParallelV2) and (
+        data_parallel_config.version
+    ) == 2
     construction_context = (
         fully_shard_context(
             FsdpContext(
                 gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
                 runtime_policy=RuntimePolicy(
-                    use_symmetric_memory=ddp_config.nccl_ub,
-                    overlap_outer_communication=ddp_config.overlap_outer_communication,
+                    use_symmetric_memory=data_parallel_config.nccl_ub,
+                    overlap_outer_communication=data_parallel_config.overlap_outer_communication,
                 )
             )
         )
@@ -2166,10 +2172,13 @@ def wrap_model_chunks_with_ddp(
                 chunk_kwargs["pg_collection"] = pg_collection
             if layout is not None:
                 chunk_kwargs["full_param_layout"] = layout
+            if isinstance(data_parallel_config, FullyShardedDataParallelConfig):
+                chunk_kwargs["fsdp_config"] = data_parallel_config
+            else:
+                chunk_kwargs["ddp_config"] = data_parallel_config
             wrapped.append(
                 DP(
                     config=config,
-                    ddp_config=ddp_config,
                     module=chunk,
                     disable_bucketing=False if is_mfsdp_v2 else disable_bucketing,
                     **chunk_kwargs,
@@ -2247,11 +2256,18 @@ def _forward_backward_grad_context(train_config):
     return grad_context, forward_only
 
 
-def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap_with_ddp=True, config=None, pg_collection=None, ddp_config=None):
-    """Build the model using a supplied or registered finalized wrapper configuration."""
+def get_model(
+    model_provider_func,
+    model_type=ModelType.encoder_or_decoder,
+    wrap_with_ddp=True,
+    config=None,
+    pg_collection=None,
+    data_parallel_config=None,
+):
+    """Build the model using the supplied data-parallel config or the finalized run config."""
     cfg = get_run_config()
-    if ddp_config is None and isinstance(cfg, PretrainConfigContainer):
-        ddp_config = cfg.ddp
+    if data_parallel_config is None and isinstance(cfg, PretrainConfigContainer):
+        data_parallel_config = cfg.data_parallel
     args = get_args()
     if config is None:
         config = cfg.model.transformer
@@ -2343,8 +2359,8 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
     # in the fully_shard function of FSDP2 instead.
     if (
         not (
-            ddp_config is not None
-            and isinstance(ddp_config, TorchFullyShardedDataParallelConfig)
+            data_parallel_config is not None
+            and isinstance(data_parallel_config, TorchFullyShardedDataParallelConfig)
             and config.use_cpu_initialization
         )
         and not config.init_model_with_meta_device
@@ -2359,8 +2375,8 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
 
     # Materialize tensors on meta device (GPU allocation) if not using FSDP2 and not using Megatron FSDP.
     if config.init_model_with_meta_device and not (
-        ddp_config is not None
-        and (isinstance(ddp_config, TorchFullyShardedDataParallelConfig) or ddp_config.use_megatron_fsdp)
+        data_parallel_config is not None
+        and (isinstance(data_parallel_config, TorchFullyShardedDataParallelConfig) or isinstance(data_parallel_config, FullyShardedDataParallelConfig))
     ):
         model = [to_empty_if_meta_device(model_module, device=torch.device("cuda")) for model_module in model]
 
@@ -2372,19 +2388,19 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
     correct_amax_history_if_needed(model)
 
     if wrap_with_ddp:
-        if isinstance(ddp_config, TorchFullyShardedDataParallelConfig):
+        if isinstance(data_parallel_config, TorchFullyShardedDataParallelConfig):
             assert HAVE_FSDP2, "Torch FSDP2 requires torch>=2.4.0"
             DP = torch_FSDP
-        elif ddp_config.use_megatron_fsdp:
+        elif isinstance(data_parallel_config, FullyShardedDataParallelConfig):
             DP = FullyShardedDataParallel
         else:
             DP = DDP
 
         config = get_model_config(model[0])
 
-        if not isinstance(ddp_config, TorchFullyShardedDataParallelConfig):
+        if not isinstance(data_parallel_config, TorchFullyShardedDataParallelConfig):
             # In the Megatron FSDP and DDP use path, we need to initialize the bucket size.
-            ddp_config.resolve_bucket_size(
+            data_parallel_config.resolve_bucket_size(
                 num_parameters=num_parameters,
                 data_parallel_size=get_pg_size(pg_collection.dp_cp),
             )
@@ -2398,7 +2414,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
             for chunk_idx in range(len(model))
         ]
         per_chunk_bucket_sizes = [
-            None if (disable or pp_rank > 0) else ddp_config.bucket_size
+            None if (disable or pp_rank > 0) else data_parallel_config.bucket_size
             for disable in per_chunk_disable_bucketing
         ]
 
@@ -2421,11 +2437,11 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
             model = wrap_model_chunks_with_ddp(
                 model,
                 config,
-                ddp_config,
+                data_parallel_config,
                 use_layer_wise_distributed_optimizer=cfg.optimizer.use_layer_wise_distributed_optimizer,
                 use_layer_wise_param_layout=cfg.optimizer.use_layer_wise_param_layout,
                 DP=DP,
-                pg_collection=pg_collection if ddp_config.use_megatron_fsdp else None,
+                pg_collection=pg_collection if DP is FullyShardedDataParallel else None,
                 bucket_sizes=per_chunk_bucket_sizes,
                 disable_bucketing_per_chunk=per_chunk_disable_bucketing,
             )
@@ -2554,10 +2570,10 @@ def setup_model_and_optimizer(
             builder = builder_cls(model_config)
             return builder.build_distributed_models(
                 pg_collection=pg_collection,
-                ddp_config=cfg.ddp,
+                data_parallel_config=cfg.data_parallel_config,
                 overlap_param_gather_with_optimizer_step=cfg.optimizer.overlap_param_gather_with_optimizer_step,
-                use_megatron_fsdp=cfg.ddp.use_megatron_fsdp,
-                use_torch_fsdp2=isinstance(cfg.ddp, TorchFullyShardedDataParallelConfig),
+                use_megatron_fsdp=isinstance(cfg.data_parallel, FullyShardedDataParallelConfig),
+                use_torch_fsdp2=isinstance(cfg.data_parallel, TorchFullyShardedDataParallelConfig),
                 wrap_with_ddp=wrap_with_ddp,
                 data_parallel_random_init=cfg.rng.data_parallel_random_init,
                 use_layer_wise_distributed_optimizer=cfg.optimizer.use_layer_wise_distributed_optimizer,
@@ -2571,7 +2587,7 @@ def setup_model_and_optimizer(
                 wrap_with_ddp=wrap_with_ddp,
                 pg_collection=pg_collection,
                 config=transformer_config if transformer_config is not None else cfg.model.transformer,
-                ddp_config=cfg.ddp,
+                data_parallel_config=cfg.data_parallel,
             )
 
     # Configure GTP weight-remat padding/loss reduction before model construction (pad
@@ -2589,7 +2605,10 @@ def setup_model_and_optimizer(
             fp8_recipe=cfg.model.transformer.fp8_recipe,
             fp8=cfg.model.transformer.fp8 is not None,
             calculate_per_token_loss=cfg.model.transformer.calculate_per_token_loss,
-            reduce_scatter_with_fp32_accumulation=cfg.ddp.gtp_remat_reduce_scatter_with_fp32_accumulation,
+            reduce_scatter_with_fp32_accumulation=(
+                isinstance(cfg.data_parallel, DistributedDataParallelConfig)
+                and cfg.data_parallel.gtp_remat_reduce_scatter_with_fp32_accumulation
+            ),
         )
 
         if cfg.model.transformer.gtp_remat_nccl_ub:
@@ -2773,7 +2792,7 @@ def setup_model_and_optimizer(
                 restore_training_state=True,
                 record_finetune=True,
                 skip_load_to_model_and_opt=HAVE_FSDP2
-                and isinstance(cfg.ddp, TorchFullyShardedDataParallelConfig)
+                and isinstance(cfg.data_parallel, TorchFullyShardedDataParallelConfig)
                 and cfg.checkpoint.ckpt_format == "torch_dist",
                 tp_group=ckpt_pgc.tp if ckpt_pgc is not None else None,
                 pp_group=ckpt_pgc.pp if ckpt_pgc is not None else None,
@@ -3198,6 +3217,7 @@ def train_step(
             for optim_instance in optimizer_instances
             if (
                 isinstance(optim_instance, DistributedOptimizer)
+                and optim_instance.ddp_config is not None
                 and optim_instance.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
                 and optim_instance.ddp_config.overlap_param_gather
             )
@@ -4650,7 +4670,7 @@ def train(
     # DDP and MFSDP v1 instead reduce during backward only when overlap_grad_reduce is on,
     # so without that flag there is nothing for no_sync to suppress.
     if isinstance(model[0], FullyShardedDataParallelV2) or (
-        isinstance(model[0], (FullyShardedDataParallelV1, DDP)) and cfg.ddp.overlap_grad_reduce
+        isinstance(model[0], (FullyShardedDataParallelV1, DDP)) and cfg.data_parallel.overlap_grad_reduce
     ):
         assert config.no_sync_func is None, (
             'When overlap_grad_reduce is True, config.no_sync_func must be None; '
@@ -4663,7 +4683,11 @@ def train(
             config.grad_sync_func = [model_chunk.start_grad_sync for model_chunk in model]
             if len(model) == 1:
                 config.grad_sync_func = config.grad_sync_func[0]
-    if cfg.optimizer.overlap_param_gather and cfg.ddp.align_param_gather:
+    if (
+        isinstance(cfg.data_parallel, DistributedDataParallelConfig)
+        and cfg.optimizer.overlap_param_gather
+        and cfg.data_parallel.align_param_gather
+    ):
         config.param_sync_func = [model_chunk.start_param_sync for model_chunk in model]
         if len(model) == 1:
             config.param_sync_func = config.param_sync_func[0]
@@ -5137,16 +5161,16 @@ def train(
 
         # If requested, manually register FSDP communication buffers after a short warmup.
         if (
-            cfg.ddp.fsdp_manual_registration
-            and cfg.ddp.nccl_ub
-            and cfg.ddp.use_megatron_fsdp
+            isinstance(cfg.data_parallel, FullyShardedDataParallelConfig)
+            and cfg.data_parallel.manual_registration
+            and cfg.data_parallel.nccl_ub
             and iteration ==  start_iteration + 1
         ):
             for model_chunk in model:
                 if isinstance(
                     model_chunk, (FullyShardedDataParallelV1, FullyShardedDataParallelV2)
                 ) and getattr(
-                    model_chunk.ddp_config, "fsdp_manual_registration", False
+                    model_chunk.fsdp_config, "manual_registration", False
                 ):
                     param_and_grad_buffer = getattr(model_chunk, "param_and_grad_buffer", None)
                     if param_and_grad_buffer is not None:
@@ -6085,7 +6109,7 @@ def should_disable_forward_pre_hook(args, optimizer):
     cfg = get_run_config()
     return (
         has_optimizer
-        and not cfg.ddp.use_megatron_fsdp
+        and not isinstance(cfg.data_parallel, FullyShardedDataParallelConfig)
         and (
             cfg.optimizer.use_distributed_optimizer
             or cfg.optimizer.use_layer_wise_distributed_optimizer

@@ -10,6 +10,9 @@ from unittest.mock import Mock, patch
 import pytest
 
 from megatron.core.distributed import TorchFullyShardedDataParallelConfig
+from megatron.core.distributed.fully_sharded_data_parallel_config import (
+    FullyShardedDataParallelConfig,
+)
 from megatron.training import async_utils, global_vars, training
 from megatron.training.argument_utils import (
     checkpoint_config_from_args,
@@ -279,11 +282,14 @@ def test_construction_runs_no_checks():
     "setup, match",
     [
         (
-            dict(ddp=TorchFullyShardedDataParallelConfig(), checkpoint=dict(ckpt_format="torch")),
+            dict(
+                data_parallel=TorchFullyShardedDataParallelConfig(),
+                checkpoint=dict(ckpt_format="torch"),
+            ),
             "--use-torch-fsdp2 requires",
         ),
         (dict(checkpoint=dict(ckpt_format="torch_dcp")), "only tested with FSDP"),
-        (dict(ddp=dict(use_megatron_fsdp=True)), "Megatron-FSDP requires"),
+        (dict(data_parallel=FullyShardedDataParallelConfig()), "Megatron-FSDP requires"),
         (dict(checkpoint=dict(ckpt_format="fsdp_dtensor")), "only tested with Megatron FSDP"),
         (
             dict(

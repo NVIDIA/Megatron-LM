@@ -9,6 +9,9 @@ import torch
 from megatron.core.distributed import DistributedDataParallelConfig, finalize_model_grads
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import fully_shard_optimizer
+from megatron.core.distributed.fully_sharded_data_parallel_config import (
+    FullyShardedDataParallelConfig,
+)
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper, StaticBufferLoader
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
@@ -89,12 +92,10 @@ class TestMFSDPv2EPOverlapCudaGraph:
             ).cuda()
             model = FullyShardedDataParallel(
                 config=config,
-                ddp_config=DistributedDataParallelConfig(
-                    use_megatron_fsdp=True,
-                    megatron_fsdp_version=2,
-                    use_distributed_optimizer=False,
-                    data_parallel_sharding_strategy="optim_grads_params",
-                    megatron_fsdp_cuda_graph_mode=True,
+                fsdp_config=FullyShardedDataParallelConfig(
+                    version=2,
+                    data_parallel_sharding_strategy='optim_grads_params',
+                    cuda_graph_mode=True,
                 ),
                 module=model,
                 pg_collection=process_group_collection,

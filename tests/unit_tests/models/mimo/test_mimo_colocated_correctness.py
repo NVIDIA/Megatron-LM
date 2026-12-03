@@ -840,7 +840,7 @@ class TestColocatedGradientScalingCorrectness:
 
     @pytest.fixture(autouse=True)
     def configure_wrapper(self, run_config):
-        run_config.ddp.overlap_grad_reduce = True
+        run_config.data_parallel.overlap_grad_reduce = True
 
     @classmethod
     def teardown_class(cls):

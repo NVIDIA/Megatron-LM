@@ -7,11 +7,13 @@ from copy import deepcopy
 import pytest
 import torch
 
-from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.fsdp_unit_collector import FsdpUnitCollector
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
     chunk_metadata_by_fqn,
+)
+from megatron.core.distributed.fully_sharded_data_parallel_config import (
+    FullyShardedDataParallelConfig,
 )
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -173,11 +175,9 @@ def test_mhc_training_matches_reference(process_group_collection, recompute_mhc,
     model.load_state_dict(reference.state_dict())
     model = FullyShardedDataParallel(
         config=config,
-        ddp_config=DistributedDataParallelConfig(
-            use_megatron_fsdp=True,
-            megatron_fsdp_version=2,
-            use_distributed_optimizer=False,
-            data_parallel_sharding_strategy="optim_grads_params",
+        fsdp_config=FullyShardedDataParallelConfig(
+            version=2,
+            data_parallel_sharding_strategy='optim_grads_params',
             # Gather on demand so prefetch cannot hide missing replay hooks.
             suggested_communication_unit_size=0,
         ),

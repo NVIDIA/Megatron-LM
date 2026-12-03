@@ -138,7 +138,9 @@ def container_factory(monkeypatch):
     from megatron.training import argument_utils
 
     monkeypatch.setattr(
-        argument_utils, "get_megatron_ddp_config", lambda args, **_: DistributedDataParallelConfig()
+        argument_utils,
+        "get_megatron_data_parallel_config",
+        lambda args, **_: DistributedDataParallelConfig(),
     )
 
     def build(argv, *, data=False, **kwargs):

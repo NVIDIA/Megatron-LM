@@ -18,8 +18,10 @@ from megatron.core.distributed.distributed_data_parallel import (
     DistributedDataParallel,
     _BucketParamReadyCallback,
 )
-from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV1
+from megatron.core.distributed.fully_sharded_data_parallel_config import (
+    FullyShardedDataParallelConfig,
+)
 from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.experimental_attention_variant import csa
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
@@ -173,7 +175,7 @@ class TestDSAFineGrainedReadiness:
         )
 
         recurse_types = FullyShardedDataParallelV1._fine_grained_recurse_module_types(
-            config, DistributedDataParallelConfig()
+            config, FullyShardedDataParallelConfig()
         )
 
         assert DSAttention in recurse_types
@@ -182,7 +184,7 @@ class TestDSAFineGrainedReadiness:
         config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=1)
 
         recurse_types = FullyShardedDataParallelV1._fine_grained_recurse_module_types(
-            config, DistributedDataParallelConfig()
+            config, FullyShardedDataParallelConfig()
         )
 
         assert DSAttention not in recurse_types
@@ -231,7 +233,7 @@ class TestFusedQKNormRoPEFineGrainedReadiness:
         )
 
         recurse_types = FullyShardedDataParallelV1._fine_grained_recurse_module_types(
-            config, DistributedDataParallelConfig()
+            config, FullyShardedDataParallelConfig()
         )
 
         assert SelfAttention in recurse_types
@@ -242,7 +244,7 @@ class TestFusedQKNormRoPEFineGrainedReadiness:
         )
 
         recurse_types = FullyShardedDataParallelV1._fine_grained_recurse_module_types(
-            config, DistributedDataParallelConfig()
+            config, FullyShardedDataParallelConfig()
         )
 
         assert SelfAttention not in recurse_types

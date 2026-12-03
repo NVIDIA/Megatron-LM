@@ -202,7 +202,7 @@ def configure_grad_sync(args, mimo_model: MimoModel, topology: HeteroTopology) -
     mimo_model.config.grad_scale_func = lambda loss: loss
 
     cfg = get_run_config()
-    if cfg.ddp.overlap_grad_reduce:
+    if cfg.data_parallel.overlap_grad_reduce:
         assert mimo_model.config.no_sync_func is None, (
             "MIMO overlap owns config.no_sync_func; a second synchronization context "
             "cannot be composed safely"
