@@ -79,7 +79,8 @@ def forward(
     readers fold unrounded values. ``retain`` None is a static identity retention (not zero
     logits). ``outputs`` gives each reader's format (``OUTPUT_FORMATS``, default BF16), whatever
     the residual dtype: ``"mxfp8"`` is rowwise MXFP8 and ``"both"`` emits BF16 and MXFP8 from the
-    same normalized values. A true entry in compact_scales_for_tp selects the scale layout for a TE
+    same normalized values. In inference, any positive row count is valid for a rowwise cast.
+    A true entry in compact_scales_for_tp selects the scale layout for a TE
     sequence-parallel all-gather and records it for backward replay.
 
     ``batch_invariant`` (inference) schedules every batch size like the smallest one.
@@ -131,8 +132,8 @@ def forward(
         aligned = ((residual,) if packets or tma else ()) + (tuple(updates) if tma else ())
         if any(t.data_ptr() % 16 for t in aligned):
             raise ValueError("FP32 packet or training TMA operands must be 16-byte aligned")
-    if mxfp8 and (m % 32 or h % 32):
-        raise ValueError("MXFP8 outputs require rows and hidden width divisible by 32")
+    if mxfp8 and (h % 32 or (not inference and m % 32)):
+        raise ValueError("MXFP8 requires aligned hidden width and, for training, aligned rows")
 
     current = torch.empty_like(residual)
     summed = torch.empty_like(updates[0]) if shortcut_add and not inference else None
@@ -150,8 +151,8 @@ def forward(
             if fmt == "bf16"
             else allocate_operand((m, h), device, compact_scales_for_tp=compact)
         )
-        # Inference pads rows in-kernel; partial scale columns still need clearing.
-        if mx is not None and (h % 128 or (m % 128 and not inference)):
+        # Inference initializes the full scale tile in the forward launch.
+        if mx is not None and not inference and m % 128:
             mx._rowwise_scale_inv.zero_()
         buffers.append(
             (bf16, getattr(mx, "_rowwise_data", None), getattr(mx, "_rowwise_scale_inv", None))
@@ -178,6 +179,7 @@ def forward(
     write_args = _WriteArgs(
         residual, updates[0], updates[1] if shortcut_add else None, current, summed
     )
+    tile_words = 128 * triton.cdiv(h, 128) if inference and mxfp8 and m % 128 else 0
     kwargs = dict(
         read_tensors=_ReadArgs(gammas, stats, *zip(*buffers)),
         H=h,
@@ -189,7 +191,11 @@ def forward(
         controllers=(write, retain, reads[0], reads[-1]),
         saved_coefficients=c,
         COMPACT_SCALES_FOR_TP=compact_scales_for_tp,
-        PAD_ROWS=inference and mxfp8 and bool(m % 128),
+        PAD_BLOCK=(
+            triton.next_power_of_2(triton.cdiv(tile_words, m * config.PARTS * config.CLUSTER))
+            if tile_words
+            else 0
+        ),
         DEPENDENT=dependent,
         EXCHANGE=None,
         enable_fp_fusion=False,
@@ -207,6 +213,10 @@ def forward(
             and _as_cluster(kernel, write_args, grid, config.CLUSTER, kwargs)
         ):
             kwargs.update(CONFIG=config._replace(CLUSTER=1), EXCHANGE=None)
+            if tile_words:
+                kwargs["PAD_BLOCK"] = triton.next_power_of_2(
+                    triton.cdiv(tile_words, m * config.PARTS)
+                )
     kernel[grid](write_args, **kwargs)
     return current, saved, tuple(operands)
 
@@ -245,7 +255,7 @@ def _exchange_asm(ctas, partials):
             setp.eq.u32 lead, tid, 0;
             mov.u32 mbar, xbar;
             @lead mbarrier.init.shared::cta.b64 [mbar], 1;
-            @lead mbarrier.arrive.expect_tx.shared::cta.b64 _, [mbar], {(ctas - 1) * partials * 4};
+            @lead mbarrier.arrive.expect_tx.shared::cta.b64 _, [mbar], {ctas * partials * 4};
             fence.mbarrier_init.release.cluster;
             barrier.cluster.arrive.relaxed.aligned;
             mov.u32 $0, 0;
@@ -253,29 +263,29 @@ def _exchange_asm(ctas, partials):
     """
     lines = ["""
         {
-            .reg .pred lead, send, own, done;
+            .reg .pred send, done;
             .reg .u32 tid, rank, buf, mbar, slot, peer_mbar, peer_slot;
             .reg .f32 v;
             mov.u32 tid, %tid.x;
             mov.u32 rank, %cluster_ctarank;
-            setp.eq.u32 lead, tid, 0;
             mov.u32 buf, xbuf;
             mov.u32 mbar, xbar;
             mad.lo.u32 slot, rank, 4, buf;
             barrier.cluster.wait.aligned;
     """]
-    for peer in range(ctas):
-        lines += [
-            f"setp.ne.and.u32 send, rank, {peer}, lead;",
-            f"@send mapa.shared::cluster.u32 peer_mbar, mbar, {peer};",
-            f"@send mapa.shared::cluster.u32 peer_slot, slot, {peer};",
-        ]
-        for k in range(partials):
-            if k:
-                lines.append(f"@send add.u32 peer_slot, peer_slot, {ctas * 4};")
-            lines.append(
-                f"@send st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [peer_slot], ${partials + k}, [peer_mbar];"
-            )
+    # Lane p sends the local partial to CTA p, including this CTA. Every receiver
+    # then reads a complete contiguous row of partials in the same rank order.
+    lines += [
+        f"setp.lt.u32 send, tid, {ctas};",
+        "@send mapa.shared::cluster.u32 peer_mbar, mbar, tid;",
+        "@send mapa.shared::cluster.u32 peer_slot, slot, tid;",
+    ]
+    for k in range(partials):
+        if k:
+            lines.append(f"@send add.u32 peer_slot, peer_slot, {ctas * 4};")
+        lines.append(
+            f"@send st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [peer_slot], ${partials + k}, [peer_mbar];"
+        )
     lines += [
         "WAIT_${:uid}:",
         "mbarrier.try_wait.parity.shared::cta.b64 done, [mbar], 0;",
@@ -283,11 +293,7 @@ def _exchange_asm(ctas, partials):
     ]
     for k in range(partials):
         for peer in range(ctas):
-            lines += [
-                f"setp.eq.u32 own, rank, {peer};",
-                f"@own mov.f32 v, ${partials + k};",
-                f"@!own ld.shared.f32 v, [buf + {(k * ctas + peer) * 4}];",
-            ]
+            lines.append(f"ld.shared.f32 v, [buf + {(k * ctas + peer) * 4}];")
             if peer:
                 lines.append(f"add.rn.f32 ${k}, ${k}, v;")
             else:
@@ -435,37 +441,19 @@ def _owns_columns(cols, H: gl.constexpr, CONFIG: gl.constexpr):
 
 
 @g.jit
-def _emit_mxfp8(y, data, scale, coordinates, COMPACT_SCALES_FOR_TP: gl.constexpr, rows=None):
-    """Store MXFP8 data and compact or GEMM-swizzled E8M0 scales of 32-value blocks per row.
-
-    ``rows`` zeroes padded-row scales.
-    """
+def _emit_mxfp8(y, data, scale, row, group, H: gl.constexpr, COMPACT: gl.constexpr):
+    """Store rowwise E4M3 data and E8M0 scales, including the unused scale columns."""
     exponent, bits = _e8m0_scale(gl.max(gl.abs(y), 1))
-    outer, inner, width = coordinates
-    stride = gl.cdiv(width, 128) * 4
-    index = (
-        outer * stride + inner
-        if COMPACT_SCALES_FOR_TP
-        else _swizzled_scale_index(outer, inner, width)
-    )
+    stride: gl.constexpr = gl.cdiv(H, 128) * 4
+    index = row * stride + group if COMPACT else _swizzled_scale_index(row, group, H)
     scale_pointer, scale_mask = scale
     data_pointer, data_mask = data
-    if rows is not None:
-        for offset in gl.static_range(32, 128, 32):
-            padding = (
-                (outer // 128 == (rows - 1) // 128) & (outer % 128 < 32) & (outer + offset >= rows)
-            )
-            gl.store(
-                scale_pointer
-                + index
-                + (offset * stride if COMPACT_SCALES_FOR_TP else offset // 32 * 4),
-                0,
-                scale_mask & padding,
-            )
     q = y * gl.expand_dims(bits.to(gl.float32, bitcast=True), 1)
     q = q.to(gl.float8e4nv).to(gl.uint8, bitcast=True)
     gl.store(data_pointer, gl.reshape(q, data_pointer.shape), data_mask)
     gl.store(scale_pointer + index, exponent.to(gl.uint8), scale_mask)
+    for offset in gl.static_range(1, 1 + stride - H // 32):
+        gl.store(scale_pointer + index + offset, 0, scale_mask & (group == H // 32 - 1))
 
 
 @g.jit
@@ -478,11 +466,8 @@ def _emit(
     H: gl.constexpr,
     CONFIG: gl.constexpr,
     COMPACT_SCALES_FOR_TP: gl.constexpr,
-    rows,
 ):
-    """Normalize a queued fragment and emit its reader's requested formats.
-    When supplied, rows gives the true row count for padding the MXFP8 scales.
-    """
+    """Normalize a queued fragment and emit its reader's requested formats."""
     x, weight, rstd = fragment
     output, quantized, scales = reads.outputs[target], reads.quantized[target], reads.scales[target]
     mask = (cols < H) & _owns_columns(cols, H, CONFIG)
@@ -496,9 +481,10 @@ def _emit(
             grouped,
             (quantized + row * H + cols, mask),
             (scales, (group < H // 32) & _owns_columns(group, H // 32, CONFIG)),
-            (row, group, H),
+            row,
+            group,
+            H,
             COMPACT_SCALES_FOR_TP,
-            rows,
         )
 
 
@@ -560,6 +546,30 @@ def _prepare_coefficients(
     return coefficient
 
 
+@g.jit
+def _clear_scale_rows(
+    scales, compact: gl.constexpr, H: gl.constexpr, CONFIG: gl.constexpr, BLOCK: gl.constexpr
+):
+    """Zero the unused rows of the final scale tile in disjoint four-byte stores."""
+    rows = gl.num_programs(0) // CONFIG.CLUSTER
+    tile_words: gl.constexpr = 128 * gl.cdiv(H, 128)
+    pid = gl.program_id(0) * CONFIG.PARTS + gl.program_id(2)
+    if pid * BLOCK < tile_words:
+        layout: gl.constexpr = BlockedLayout([1], [32], [gl.num_warps()], [0])
+        word = pid * BLOCK + gl.arange(0, BLOCK, layout=layout)
+        for target in gl.static_range(len(scales)):
+            if scales[target] is not None:
+                if not CONFIG.SPLIT or target == gl.program_id(1):
+                    # In a swizzled tile, four consecutive words belong to rows 32 apart.
+                    tile_row = (
+                        word // gl.cdiv(H, 128)
+                        if compact[target]
+                        else word % 128 // 4 + word % 4 * 32
+                    )
+                    ptr = scales[target].to(gl.pointer_type(gl.uint32)) + rows // 128 * tile_words
+                    gl.store(ptr + word, 0, (word < tile_words) & (tile_row >= rows % 128))
+
+
 def _forward_body(
     write_tensors,
     saved_coefficients,
@@ -571,7 +581,7 @@ def _forward_body(
     CONFIG: gl.constexpr,
     EPSILON: gl.constexpr = 1.0e-5,
     COMPACT_SCALES_FOR_TP: gl.constexpr = (False, False),
-    PAD_ROWS: gl.constexpr = False,
+    PAD_BLOCK: gl.constexpr = 0,
     DEPENDENT: gl.constexpr = False,
     EXCHANGE: gl.constexpr = None,
 ):
@@ -626,13 +636,23 @@ def _forward_body(
             loaded += (
                 _load_fragment(write_tensors, row, cols + segment * width, H, STREAMS, CONFIG),
             )
+    early_weight = None
     if EXCHANGE is not None:
+        # A single segment tiles this CTA's slice exactly. Overlap one gamma load
+        # with the residual loads. Holding two gammas here costs occupancy on wide rows.
+        if NUM_SEGMENTS == 1 and len(gammas) == 1:
+            early_weight = gl.load(gammas[0] + cols).to(gl.float32)
         # With the loads in flight, arm this CTA's exchange barrier and signal the cluster
         # (``_exchange_asm``'s PTX: Gluon cannot address peer shared memory).
         zero = gl.full([1], 0, gl.int32, layout=lane_layout)
         gl.inline_asm_elementwise(
             EXCHANGE[0], "=r,r", [zero], dtype=gl.int32, is_pure=False, pack=1
         )
+
+    # Wide six-stream rows use the registers for the residual loads before clearing scales.
+    pad_late: gl.constexpr = STREAMS == 6 and H >= 8192
+    if PAD_BLOCK and not pad_late:
+        _clear_scale_rows(read_tensors.scales, COMPACT_SCALES_FOR_TP, H, CONFIG, PAD_BLOCK)
 
     for segment in gl.static_range(NUM_SEGMENTS):
         cc = cols + segment * width
@@ -685,12 +705,15 @@ def _forward_body(
         ):
             if segment < NUM_SEGMENTS:
                 cc = cols + segment * width
-                # Keep the segment as a load immediate after forming the base pointer.
-                weight = gl.load(
-                    gammas[reader] + cols + segment * width,
-                    (cc < H) & _owns_columns(cc, H, CONFIG),
-                    0,
-                ).to(gl.float32)
+                if early_weight is not None:
+                    weight = early_weight
+                else:
+                    # Keep the segment as a load immediate after forming the base pointer.
+                    weight = gl.load(
+                        gammas[reader] + cols + segment * width,
+                        (cc < H) & _owns_columns(cc, H, CONFIG),
+                        0,
+                    ).to(gl.float32)
 
                 if segment == 0 and (not paired or reader == 0):
                     if paired:
@@ -727,7 +750,6 @@ def _forward_body(
                 for target in gl.static_range(len(read_tensors.gammas)):
                     if target == (gl.program_id(1) if CONFIG.SPLIT else stage // NUM_SEGMENTS):
                         output_cols = cols + (stage % NUM_SEGMENTS) * width
-                        rows = gl.num_programs(0) // K if PAD_ROWS else None
                         _emit(
                             queue[0],
                             read_tensors,
@@ -737,9 +759,11 @@ def _forward_body(
                             H,
                             CONFIG,
                             COMPACT_SCALES_FOR_TP[target],
-                            rows,
                         )
                 queue = queue[1:]
+
+    if PAD_BLOCK and pad_late:
+        _clear_scale_rows(read_tensors.scales, COMPACT_SCALES_FOR_TP, H, CONFIG, PAD_BLOCK)
 
 
 def _forward_kernel_name(outputs):

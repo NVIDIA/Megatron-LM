@@ -87,16 +87,32 @@ def _inference_config(m, h, streams, readers, bf16_residual, outputs):
         if readers == 2 and 32 <= m <= 64:
             # Without a suitable cluster, dedicate a CTA to each reader of a short batch.
             cfg = cfg._replace(PIPELINE_DEPTH=1, SPLIT=True)
-        if m * readers <= 192:
-            # Each cluster reduces one row per reader. Limit the total grid to 512 CTAs.
-            warps = 4 * readers
-            for width in (512, 1024, 2048) if h <= 4096 else (2048, 1024):
+        mxfp8 = m < 128 and any(fmt != "bf16" for fmt in outputs)
+        if m * readers <= 192 or mxfp8:
+            widths = (512, 1024, 2048) if h <= 4096 else (2048, 1024)
+            if (
+                mxfp8
+                and h % 1024 == 0
+                and ((m >= 32 and h <= 4096) or (m * readers <= 16 and 4096 < h <= 8192))
+            ):
+                widths = (1024, 2048)
+            elif mxfp8 and h >= 12288 and m * (h // 2048) >= 512:
+                widths = (4096, 2048, 1024)
+            for width in widths:
                 ctas, tail = divmod(h, width)
+                # Once single-reader clusters fill the device, sharing the residual loads
+                # across both MXFP8 decode readers is cheaper than doubling the grid.
+                shared = mxfp8 and m * ctas >= 256
+                split = readers == 2 and not shared
+                four_warps = shared and width <= 1024
+                if mxfp8 and split and width >= 1024 and m * ctas >= SMS:
+                    four_warps = True
+                warps = 4 if four_warps else 4 * readers
                 if not tail and 1 < ctas <= 8 and width >= 128 * warps:
-                    if m * readers * ctas > 512:
+                    if m * (1 + split) * ctas > 512:
                         return cfg
                     return _ForwardConfig(
-                        width, 0, 0, False, 0, warps, None, True, 1, readers == 2, True, ctas
+                        width, 0, 0, False, 0, warps, None, True, 1, split, True, ctas
                     )
             if m <= 64 and not cfg.SPLIT:
                 # Replicate a row when the grid is small and its width cannot tile a cluster.

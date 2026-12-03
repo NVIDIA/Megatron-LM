@@ -65,6 +65,14 @@ def allocate_operand(shape, device, *, rowwise=True, columnwise=False, compact_s
 
     quantizer = MXFP8Quantizer(DType.kFloat8E4M3, rowwise=rowwise, columnwise=columnwise)
     quantizer.optimize_for_gemm = not compact_scales_for_tp
+    if rowwise and not columnwise and shape[0] % 32:
+        # The TE allocator enforces its GEMM row alignment. MCore consumes the raw rowwise
+        # bytes at their logical shape and requires padding only in the scale storage.
+        data = torch.empty(shape, dtype=torch.uint8, device=device)
+        scales = data.new_empty(quantizer.get_scale_shape(shape, columnwise=False))
+        operand = quantizer.create_tensor_from_data(data, scales, torch.bfloat16)
+        operand._with_gemm_swizzled_scales = quantizer.optimize_for_gemm
+        return operand
     return quantizer.make_empty(shape, dtype=torch.bfloat16, device=device)
 
 
