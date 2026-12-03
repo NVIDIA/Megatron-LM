@@ -669,7 +669,11 @@ class FsdpParameterGroup:
                 # A Python float scale leaves a BF16 product in BF16 even with an FP32
                 # destination. Promote the input so scaling uses the wider precision.
                 scale_dtype = torch.promote_types(grad.dtype, destination.dtype)
-                torch.mul(grad.to(scale_dtype), self.grad_scale, out=destination)
+                if grad.dtype != destination.dtype and scale_dtype == destination.dtype:
+                    # Widen directly into the destination to avoid a temporary gradient buffer.
+                    destination.copy_(grad).mul_(self.grad_scale)
+                else:
+                    torch.mul(grad.to(scale_dtype), self.grad_scale, out=destination)
         if stale:
             self._install_sharded_grads(self.main_grad)
 
