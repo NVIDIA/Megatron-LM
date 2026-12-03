@@ -460,7 +460,7 @@ class CommOverlapConfig:
         comm_overlap_cfg.tp_comm_overlap = False
         comm_overlap_cfg.tp_comm_overlap_cfg = None
         comm_overlap_cfg.defer_embedding_wgrad_compute = False
-        comm_overlap_cfg.wgrad_deferral_limit = -1
+        comm_overlap_cfg.wgrad_deferral_limit = 0
         comm_overlap_cfg.overlap_moe_expert_parallel_comm = False
         comm_overlap_cfg.delay_wgrad_compute = False
 
@@ -496,11 +496,9 @@ class CommOverlapConfig:
         # NOTE: The checks below intentionally mirror the
         # ``overlap_moe_expert_parallel_comm`` validation in Megatron-Core's
         # ``TransformerConfig.__post_init__`` (megatron/core/transformer/transformer_config.py).
-        # They run earlier -- at comm-overlap setup, before model finalize -- to surface
-        # misconfigurations sooner and to keep this path unit-testable without a full model
-        # build (see tests/unit_tests/training/test_comm_overlap.py). Megatron-Core re-validates
-        # the same invariants at finalize and is the authoritative gate, so any change here must
-        # be kept in sync with the Megatron-Core copy (and vice versa) to avoid silent drift.
+        # Setup can enable overlap after Core construction, so these checks must stay
+        # aligned with Core. Ordinary Core configs do not rerun post-init at finalization.
+        # TODO: Extract shared EP-overlap validation into Core and call it from both paths.
         if self.user_comm_overlap_cfg.overlap_moe_expert_parallel_comm is True:
             assert model_cfg.expert_model_parallel_size > 1, (
                 "overlap_moe_expert_parallel_comm is only supported when expert_model_parallel_size > 1"
@@ -522,26 +520,74 @@ class CommOverlapConfig:
                     "If enabling EP A2A overlap, virtual_pipeline_model_parallel_size "
                     "must be specified when pipeline_model_parallel_size > 1"
                 )
-            assert model_cfg.recompute_granularity != "full", (
-                "disable full recomputation when enabling overlap_moe_expert_parallel_comm"
-            )
-            assert model_cfg.recompute_method is None, (
-                "disable recomputation method when enabling overlap_moe_expert_parallel_comm"
-            )
-            assert model_cfg.recompute_num_layers is None, (
-                "recompute_num_layers must be None when enabling overlap_moe_expert_parallel_comm"
-            )
-            # ``recompute_modules`` may still be None here (Megatron-Core normalizes it to
-            # ["core_attn"] in __post_init__, which runs after this pre-finalize check).
+            if model_cfg.recompute_granularity == "full":
+                assert model_cfg.cuda_graph_impl == "none", (
+                    "EP overlap full recompute does not support CUDA graphs"
+                )
+                assert not model_cfg.distribute_saved_activations, (
+                    "EP overlap full recompute does not support distribute_saved_activations"
+                )
+                if model_cfg.mtp_num_layers and model_cfg.recompute_method == "uniform":
+                    assert model_cfg.recompute_num_layers == 1, (
+                        "recompute_num_layers must be 1 for MTP recompute"
+                    )
+                assert model_cfg.attention_dropout == 0.0 and model_cfg.hidden_dropout == 0.0, (
+                    "EP overlap full recompute requires zero attention and hidden dropout"
+                )
+                # Recipes may supply strings before Core normalizes enum-valued fields.
+                fp8_recipe = getattr(model_cfg.fp8_recipe, "name", model_cfg.fp8_recipe)
+                assert not (model_cfg.fp8 and fp8_recipe == "delayed"), (
+                    "EP overlap full recompute does not support delayed-scaling FP8"
+                )
+                assert not model_cfg.fine_grained_activation_offloading, (
+                    "EP overlap full recompute does not support fine_grained_activation_offloading"
+                )
+                assert not model_cfg.moe_paged_stash, (
+                    "EP overlap full recompute does not support moe_paged_stash"
+                )
+            else:
+                assert model_cfg.recompute_method is None, (
+                    "disable recomputation method when enabling overlap_moe_expert_parallel_comm"
+                )
+                assert model_cfg.recompute_num_layers is None, (
+                    "recompute_num_layers must be None when enabling overlap_moe_expert_parallel_comm"
+                )
+            # Accept unset modules as well as Core's normalized list.
             assert "moe" not in (model_cfg.recompute_modules or []), (
                 "disable moe in recompute_modules when enabling overlap_moe_expert_parallel_comm"
             )
             assert not model_cfg.moe_shared_expert_overlap, (
                 "disable moe_shared_expert_overlap when enabling overlap_moe_expert_parallel_comm"
             )
-            assert model_cfg.mtp_num_layers in (None, 0, 1), (
-                "MTP supports at most one layer when enabling overlap_moe_expert_parallel_comm."
+            assert model_cfg.mtp_num_layers is None or model_cfg.mtp_num_layers >= 0, (
+                "mtp_num_layers must be non-negative when enabling overlap_moe_expert_parallel_comm"
             )
+            if model_cfg.mtp_num_layers is not None and model_cfg.mtp_num_layers > 1:
+                assert not model_cfg.mtp_use_repeated_layer, (
+                    "EP overlap with multiple MTP layers does not support mtp_use_repeated_layer"
+                )
+                assert not model_cfg.mtp_hsm, (
+                    "EP overlap with multiple MTP layers does not support mtp_hsm"
+                )
+                assert not model_cfg.enable_mhc_connections, (
+                    "EP overlap with multiple MTP layers does not support enable_mhc_connections"
+                )
+                assert model_cfg.recompute_granularity != "full", (
+                    "EP overlap with multiple MTP layers does not support full recompute"
+                )
+            if (
+                model_cfg.moe_token_dispatcher_type == "flex"
+                and model_cfg.moe_flex_dispatcher_backend == "ncclep"
+            ):
+                assert not (
+                    model_cfg.fine_grained_activation_offloading
+                    and "expert_fc1" in (model_cfg.offload_modules or [])
+                ), "EP overlap with ncclep does not support offloading expert_fc1"
+            if model_cfg.cuda_graph_impl == "transformer_engine":
+                assert not (
+                    has_cuda_graph_module(model_cfg, "moe")
+                    or has_cuda_graph_module(model_cfg, "mlp")
+                ), "CUDA graph scope on moe and mlp is not supported with EP overlap"
 
         if self.user_comm_overlap_cfg.delay_wgrad_compute is True:
             if ddp_config.overlap_grad_reduce or self.user_comm_overlap_cfg.overlap_grad_reduce:
@@ -583,6 +629,9 @@ class CommOverlapConfig:
                     )
 
         comm_overlap_cfg = self._override_user_cfgs(comm_overlap_cfg)
+        if comm_overlap_cfg.defer_embedding_wgrad_compute:
+            if comm_overlap_cfg.wgrad_deferral_limit < 0:
+                raise ValueError("wgrad_deferral_limit must be non-negative when deferral is enabled")
         return comm_overlap_cfg
 
     def _get_optimizer_overlap_cfgs(
@@ -667,6 +716,17 @@ class CommOverlapConfig:
                 (optimizer_config.use_distributed_optimizer or optimizer_config.use_layer_wise_distributed_optimizer or optimizer_config.optimizer.startswith("dist_"))
             )
         ):
+            if (
+                ddp_config.num_buckets is not None
+                and self.user_comm_overlap_cfg.bucket_size is not None
+            ):
+                raise ValueError(
+                    "Cannot specify both ddp.num_buckets and comm_overlap.bucket_size"
+                )
+            # Offline validation has no launch DP. Defer this entire update so
+            # explicit settings are not checked against unresolved default values.
+            if self.data_parallel_size is None:
+                return
             comm_overlap_cfg = self._get_optimizer_overlap_cfgs(model_config)
             if optimizer_config.optimizer not in ("adam", "sgd"):
                 # Emerging optimizers use LayerWise distribution, including raw
@@ -678,5 +738,15 @@ class CommOverlapConfig:
                     # DP1 can still reduce gradients across CP ranks. Retain the
                     # existing setting instead of adopting the ordinary DistOpt preset.
                     comm_overlap_cfg.overlap_grad_reduce = ddp_config.overlap_grad_reduce
+                if self.user_comm_overlap_cfg.overlap_param_gather is None:
+                    # Derived gather overlap requires gradient overlap; explicit
+                    # incompatible requests remain visible to optimizer validation.
+                    comm_overlap_cfg.overlap_param_gather = (
+                        comm_overlap_cfg.overlap_param_gather
+                        and comm_overlap_cfg.overlap_grad_reduce
+                    )
+            if ddp_config.num_buckets is not None:
+                # DDP owns count-based resolution; retain any previously resolved size.
+                comm_overlap_cfg.bucket_size = ddp_config.bucket_size
             self._apply_cfgs(comm_overlap_cfg, optimizer_config)
             self._apply_cfgs(comm_overlap_cfg, ddp_config)

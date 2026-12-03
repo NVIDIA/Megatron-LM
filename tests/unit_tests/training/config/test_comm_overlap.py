@@ -517,37 +517,6 @@ class TestCommOverlapConfig:
 
         assert result.overlap_moe_expert_parallel_comm is True
 
-    def test_moe_ep_overlap_rejects_multiple_mtp_layers(self):
-        comm_cfg = CommOverlapConfig(
-            tp_comm_overlap=False, data_parallel_size=1, overlap_moe_expert_parallel_comm=True
-        )
-        comm_cfg.finalize()
-
-        model_cfg = create_gpt_config(
-            tensor_model_parallel_size=1,
-            pipeline_model_parallel_size=1,
-            virtual_pipeline_model_parallel_size=None,
-            sequence_parallel=False,
-            expert_model_parallel_size=2,
-            num_moe_experts=2,
-            moe_token_dispatcher_type="alltoall",
-            bf16=True,
-            fp16=False,
-            recompute_granularity=None,
-            recompute_method=None,
-            recompute_num_layers=None,
-            moe_shared_expert_overlap=False,
-            mtp_num_layers=2,
-            add_bias_linear=False,
-        )
-        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
-
-        with (
-            patch("megatron.training.config.comm_overlap.is_torch_min_version", return_value=True),
-            pytest.raises(AssertionError, match="at most one layer"),
-        ):
-            comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
-
     def test_moe_ep_overlap_rejects_moe_in_recompute_modules(self):
         comm_cfg = CommOverlapConfig(
             tp_comm_overlap=False, data_parallel_size=1, overlap_moe_expert_parallel_comm=True
@@ -790,6 +759,39 @@ def test_layerwise_overlap_configuration(name, layerwise, overlap):
 
 
 @pytest.mark.parametrize(
+    "name,dp_size,grad_overlap,gather_override,expected_gather",
+    [
+        ("muon", 2, False, None, False),
+        ("dist_muon", 2, False, None, False),
+        ("soap", 2, False, None, False),
+        ("muon", 2, True, None, True),
+        ("muon", 1, True, None, False),
+        ("muon", 2, True, False, False),
+        ("muon", 2, False, True, True),
+    ],
+)
+def test_layerwise_gather_defaults_require_gradient_overlap(
+    name, dp_size, grad_overlap, gather_override, expected_gather
+):
+    optimizer = OptimizerConfig(optimizer=name, use_layer_wise_distributed_optimizer=True)
+    ddp = DistributedDataParallelConfig(overlap_grad_reduce=grad_overlap)
+    comm = CommOverlapConfig(
+        tp_comm_overlap=False, data_parallel_size=dp_size, overlap_param_gather=gather_override
+    )
+    comm.finalize()
+    comm.setup(create_gpt_config(), optimizer, ddp)
+
+    assert ddp.overlap_grad_reduce is grad_overlap
+    assert ddp.overlap_param_gather is expected_gather
+    assert optimizer.overlap_param_gather is expected_gather
+    if gather_override is True and not grad_overlap:
+        with pytest.raises(AssertionError, match="overlap-grad-reduce"):
+            optimizer.validate_run(ddp_config=ddp, use_torch_fsdp2=False, ckpt_format="torch_dist")
+    else:
+        optimizer.validate_run(ddp_config=ddp, use_torch_fsdp2=False, ckpt_format="torch_dist")
+
+
+@pytest.mark.parametrize(
     "name,source",
     [
         (name, source)
@@ -820,6 +822,52 @@ def test_overlap_bucket_policy(name, source, dp_size, ddp_bucket, bucket_overrid
     overlap.setup(model, optimizer, ddp)
     expected = (128 * 1024 * 1024 if dp_size > 1 else None) if ordinary else ddp_bucket
     assert ddp.bucket_size == (bucket_override if bucket_override is not None else expected)
+
+
+@pytest.mark.parametrize("name", ["adam", "sgd", "muon"])
+@pytest.mark.parametrize("resolved", [False, True])
+def test_overlap_preserves_num_buckets_policy(name, resolved):
+    optimizer = OptimizerConfig(optimizer=name, use_distributed_optimizer=True)
+    ddp = DistributedDataParallelConfig(num_buckets=4, overlap_grad_reduce=True)
+    if resolved:
+        ddp.resolve_bucket_size(num_parameters=8000, data_parallel_size=2)
+    overlap = CommOverlapConfig(tp_comm_overlap=False, data_parallel_size=2)
+    overlap.finalize()
+
+    overlap.setup(create_gpt_config(), optimizer, ddp)
+
+    assert ddp.num_buckets == 4
+    assert ddp.bucket_size == (2000 if resolved else None)
+    ddp.resolve_bucket_size(num_parameters=16000, data_parallel_size=2)
+    assert ddp.bucket_size == 4000
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+def test_overlap_rejects_explicit_bucket_size_with_num_buckets(resolved):
+    optimizer = OptimizerConfig(use_distributed_optimizer=True)
+    ddp = DistributedDataParallelConfig(num_buckets=4, overlap_grad_reduce=True)
+    if resolved:
+        ddp.resolve_bucket_size(num_parameters=8000, data_parallel_size=2)
+    overlap = CommOverlapConfig(tp_comm_overlap=False, data_parallel_size=2, bucket_size=2000)
+    overlap.finalize()
+
+    with pytest.raises(ValueError, match="ddp.num_buckets and comm_overlap.bucket_size"):
+        overlap.setup(create_gpt_config(), optimizer, ddp)
+
+
+@pytest.mark.parametrize("bucket_override,expected", [(None, 128 * 1024 * 1024), (2000, 2000)])
+def test_overlap_bucket_size_survives_ddp_resolution(bucket_override, expected):
+    optimizer = OptimizerConfig(use_distributed_optimizer=True)
+    ddp = DistributedDataParallelConfig()
+    overlap = CommOverlapConfig(
+        tp_comm_overlap=False, data_parallel_size=2, bucket_size=bucket_override
+    )
+    overlap.finalize()
+
+    overlap.setup(create_gpt_config(), optimizer, ddp)
+    ddp.resolve_bucket_size(num_parameters=16000, data_parallel_size=2)
+
+    assert ddp.bucket_size == expected
 
 
 @pytest.mark.parametrize("name", ["muon", "dist_muon"])
@@ -871,3 +919,89 @@ def test_gradient_overlap_preserves_layerwise_defaults(
     overlap.setup(model, optimizer, ddp)
     expected = dp_size > 1 if name in ("adam", "sgd") else ddp_overlap
     assert ddp.overlap_grad_reduce is (expected if overlap_override is None else overlap_override)
+
+
+@pytest.mark.parametrize(
+    "overrides,error",
+    [
+        pytest.param({}, None, id="full-uniform"),
+        pytest.param({"mtp_num_layers": 1}, None, id="full-uniform-mtp"),
+        pytest.param(
+            {
+                "mtp_num_layers": 2,
+                "recompute_granularity": None,
+                "recompute_method": None,
+                "recompute_num_layers": None,
+            },
+            None,
+            id="multiple-mtp",
+        ),
+        pytest.param({"hidden_dropout": 0.1}, "dropout", id="hidden-dropout"),
+        pytest.param({"attention_dropout": 0.1}, "dropout", id="attention-dropout"),
+        pytest.param({"cuda_graph_impl": "full_iteration"}, "graph", id="full-graphs"),
+        pytest.param(
+            {"mtp_num_layers": 1, "recompute_num_layers": 2},
+            "recompute_num_layers",
+            id="mtp-segment-size",
+        ),
+        pytest.param({"mtp_num_layers": 2}, "full recompute", id="multiple-mtp-full"),
+        pytest.param(
+            {
+                "mtp_num_layers": 2,
+                "mtp_use_repeated_layer": True,
+                "recompute_granularity": None,
+                "recompute_method": None,
+                "recompute_num_layers": None,
+            },
+            "mtp_use_repeated_layer",
+            id="repeated-mtp",
+        ),
+        pytest.param(
+            {
+                "mtp_num_layers": 2,
+                "mtp_hsm": True,
+                "recompute_granularity": None,
+                "recompute_method": None,
+                "recompute_num_layers": None,
+            },
+            "mtp_hsm",
+            id="mtp-hidden-mixing",
+        ),
+    ],
+)
+def test_ep_overlap_recompute_and_mtp_match_core(monkeypatch, overrides, error):
+    # Exercise Core's real constructor as the reference, not a mocked validator.
+    monkeypatch.setattr(
+        "megatron.core.transformer.transformer_config.is_torch_min_version", lambda _: True
+    )
+    settings = dict(
+        num_layers=8,
+        hidden_size=128,
+        num_attention_heads=4,
+        expert_model_parallel_size=2,
+        num_moe_experts=2,
+        moe_token_dispatcher_type="alltoall",
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        add_bias_linear=False,
+        recompute_granularity="full",
+        recompute_method="uniform",
+        recompute_num_layers=1,
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+    )
+    settings.update(overrides)
+    comm = CommOverlapConfig(tp_comm_overlap=False, overlap_moe_expert_parallel_comm=True)
+    comm.finalize()
+    model = create_gpt_config(**settings)
+    ddp = DistributedDataParallelConfig()
+    if error is None:
+        core = TransformerConfig(**settings, overlap_moe_expert_parallel_comm=True)
+        comm.setup(model, OptimizerConfig(), ddp)
+        assert core.overlap_moe_expert_parallel_comm is True
+        assert model.transformer.overlap_moe_expert_parallel_comm is True
+    else:
+        with pytest.raises((AssertionError, ValueError), match=error):
+            TransformerConfig(**settings, overlap_moe_expert_parallel_comm=True)
+        with pytest.raises(AssertionError, match=error):
+            comm.setup(model, OptimizerConfig(), ddp)

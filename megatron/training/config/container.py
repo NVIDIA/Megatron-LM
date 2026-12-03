@@ -541,7 +541,6 @@ class PretrainConfigContainer(ConfigContainerBase):
             effective_optim = self._optimizer_with_model_precision()
         if self.comm_overlap is not None:
             effective_comm = copy.deepcopy(self.comm_overlap)
-            effective_comm.data_parallel_size = self.get_data_parallel_size()
             effective_comm.finalize()
             effective_comm.setup(effective_model, effective_optim, effective_ddp)
 
@@ -1023,6 +1022,8 @@ class PretrainConfigContainer(ConfigContainerBase):
             self.comm_overlap.data_parallel_size = self.get_data_parallel_size()
             self.comm_overlap.finalize()
             self.comm_overlap.setup(self.model, self.optimizer, self.ddp)
+            # DP-dependent defaults and overrides are now available to validators.
+            self.validate()
 
         # Checkpoint derivations. The conditions are validate_args', and the warning fires only
         # when a value changes, so a CLI run, whose arguments validate_args already normalized,

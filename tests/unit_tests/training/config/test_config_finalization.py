@@ -9,6 +9,8 @@ import pytest
 import torch
 
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
+from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
+from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
 from megatron.core.rerun_state_machine import RerunStateMachine
 from megatron.core.transformer import TransformerConfig
 from megatron.training import global_vars
@@ -79,6 +81,7 @@ def test_mixed_precision_validation_uses_effective_ddp_for_cpu_offload(
 @pytest.mark.parametrize("as_string", [False, True], ids=["object", "recipe"])
 def test_mixed_precision_finalization_applies_overrides_before_derivation(run_config, as_string):
     cfg = run_config
+    cfg.train.micro_batch_size = 1
     cfg.mixed_precision = "bf16_mixed" if as_string else bf16_mixed()
     cfg.model.transformer.fp16 = True
     cfg.model.transformer.params_dtype = torch.float16
@@ -106,8 +109,102 @@ def test_mixed_precision_finalization_applies_overrides_before_derivation(run_co
     assert cfg.to_dict() == resolved
 
 
+def test_mixed_precision_reaches_non_proxy_model_transformer(run_config, monkeypatch):
+    cfg = run_config
+    cfg.train.micro_batch_size = 1
+    cfg.model = BertModelConfig(transformer=cfg.model.transformer, seq_length=16)
+    cfg.mixed_precision = "bf16_mixed"
+    before = copy.deepcopy(cfg.to_dict())
+    validated_transformers = []
+    validate_model = BertModelConfig.validate
+
+    def validate_effective_model(model):
+        validated_transformers.append(model.transformer)
+        assert model.transformer.bf16 is True
+        assert model.transformer.params_dtype == torch.bfloat16
+        validate_model(model)
+
+    monkeypatch.setattr(BertModelConfig, "validate", validate_effective_model)
+    cfg.validate()
+
+    assert validated_transformers
+    assert all(transformer is not cfg.model.transformer for transformer in validated_transformers)
+    assert cfg.to_dict() == before
+    assert not cfg._finalized
+
+    cfg.finalize()
+
+    assert cfg.model.transformer.bf16 is True
+    assert cfg.model.transformer.params_dtype == torch.bfloat16
+    assert cfg.model.transformer.pipeline_dtype == torch.bfloat16
+    assert cfg.optimizer.bf16 is True
+    assert cfg.optimizer.params_dtype == torch.bfloat16
+    assert cfg._finalized
+
+
+@pytest.mark.parametrize(
+    "recipe,dtype", [("bf16_mixed", torch.bfloat16), ("fp16_mixed", torch.float16)]
+)
+@pytest.mark.parametrize("fp32_residual", [False, True])
+def test_mixed_precision_pipeline_buffers_match_residual_dtype(
+    run_config, monkeypatch, recipe, dtype, fp32_residual
+):
+    monkeypatch.setattr("megatron.training.config.container.safe_get_world_size", lambda: 2)
+    cfg = run_config
+    cfg.train.micro_batch_size = 1
+    cfg.mixed_precision = recipe
+    cfg.model.transformer = TransformerConfig(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=4,
+        pipeline_model_parallel_size=2,
+        pipeline_dtype=dtype,
+        fp32_residual_connection=fp32_residual,
+        batch_p2p_sync=False,
+    )
+    before = copy.deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+    cfg.finalize()
+    transformer = cfg.model.transformer
+    expected_dtype = torch.float32 if fp32_residual else dtype
+    assert transformer.params_dtype == dtype
+    assert cfg.optimizer.params_dtype == dtype
+    assert transformer.pipeline_dtype == expected_dtype
+
+    # Exercise Core's residual conversion without distributed embedding initialization.
+    embedding = LanguageModelEmbedding.__new__(LanguageModelEmbedding)
+    torch.nn.Module.__init__(embedding)
+    embedding.config = transformer
+    embedding.word_embeddings = torch.nn.Embedding(8, transformer.hidden_size, dtype=dtype)
+    embedding.add_position_embedding = False
+    embedding.reduce_scatter_embeddings = False
+    embedding.tokentype_embeddings = None
+    embedding.embedding_dropout = torch.nn.Identity()
+    residual = embedding(torch.tensor([[1, 2]]), position_ids=None)
+
+    # Keep native receive allocation, but use CPU tensors and skip transport.
+    communicator = P2PCommunicator.__new__(P2PCommunicator)
+    communicator.config = transformer
+    communicator.pp_group = None
+    communicator.prev_rank = 0
+    communicator.next_rank = 0
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    monkeypatch.setattr(
+        "megatron.core.pipeline_parallel.p2p_communication._batched_p2p_ops", lambda **kwargs: []
+    )
+    recv_prev, recv_next, _ = communicator._communicate(
+        tensor_send_next=None,
+        tensor_send_prev=None,
+        recv_prev=True,
+        recv_next=True,
+        tensor_shape=residual.shape,
+    )
+    assert residual.dtype == recv_prev.dtype == recv_next.dtype == expected_dtype
+
+
 @pytest.mark.parametrize("with_mixed_precision", [False, True])
-@pytest.mark.parametrize("effective_grad_reduce", [False, True], ids=["invalid", "valid"])
+@pytest.mark.parametrize("effective_grad_reduce", [False, True], ids=["disable", "enable"])
 def test_comm_overlap_validation_uses_private_effective_configs(
     run_config, monkeypatch, with_mixed_precision, effective_grad_reduce
 ):
@@ -118,7 +215,7 @@ def test_comm_overlap_validation_uses_private_effective_configs(
     cfg.model.transformer.batch_p2p_comm = True
     cfg.comm_overlap = CommOverlapConfig(
         tp_comm_overlap=True,  # TP=1 disables this on the private overlap config.
-        data_parallel_size=99,  # The container must derive DP from the launch layout.
+        data_parallel_size=None,  # DP-dependent updates wait for finalization.
         overlap_param_gather=True,
         overlap_grad_reduce=effective_grad_reduce,
     )
@@ -128,15 +225,93 @@ def test_comm_overlap_validation_uses_private_effective_configs(
     overlap_before = copy.deepcopy(vars(cfg.comm_overlap))
 
     for _ in range(2):
-        if effective_grad_reduce:
-            cfg.validate()
-        else:
-            with pytest.raises(AssertionError, match="overlap-grad-reduce"):
-                cfg.validate()
+        cfg.validate()  # Optimizer/DDP overlap overrides are deferred until finalization.
         assert cfg.to_dict() == before
         # Serialization omits the dynamically captured user overrides.
         assert vars(cfg.comm_overlap) == overlap_before
         assert not cfg._finalized
+
+
+@pytest.mark.parametrize("launch_world_size", [1, 4])
+def test_comm_overlap_validates_offline_and_finalizes_against_launch(
+    run_config, monkeypatch, launch_world_size
+):
+    cfg = run_config
+    cfg.train.micro_batch_size = 1
+    cfg.model.transformer.context_parallel_size = 2
+    cfg.optimizer.use_distributed_optimizer = True
+    cfg.comm_overlap = CommOverlapConfig(tp_comm_overlap=False)
+    before = copy.deepcopy(cfg.to_dict())
+    overlap_before = copy.deepcopy(vars(cfg.comm_overlap))
+    monkeypatch.setattr(
+        "megatron.training.config.container.safe_get_world_size",
+        Mock(side_effect=AssertionError("offline validation must not inspect the launch")),
+    )
+
+    cfg.validate()
+    assert cfg.to_dict() == before
+    assert vars(cfg.comm_overlap) == overlap_before
+
+    monkeypatch.setattr(
+        "megatron.training.config.container.safe_get_world_size", lambda: launch_world_size
+    )
+    if launch_world_size == 1:
+        with pytest.raises(ValueError, match="divisible"):
+            cfg.finalize()
+        assert cfg.to_dict() == before
+        assert vars(cfg.comm_overlap) == overlap_before
+        assert not cfg._finalized
+    else:
+        cfg.finalize()
+        assert cfg.comm_overlap.data_parallel_size == 2
+        assert cfg.optimizer.overlap_param_gather is True
+        assert cfg.ddp.overlap_grad_reduce is True
+        assert cfg._finalized
+
+
+@pytest.mark.parametrize("launch_world_size", [1, 2])
+def test_comm_overlap_defers_optimizer_checks_until_dp_is_known(
+    run_config, monkeypatch, launch_world_size
+):
+    cfg = run_config
+    cfg.train.micro_batch_size = 1
+    cfg.optimizer.use_distributed_optimizer = True
+    cfg.comm_overlap = CommOverlapConfig(tp_comm_overlap=False, overlap_param_gather=True)
+    before = copy.deepcopy(cfg.to_dict())
+    monkeypatch.setattr(
+        "megatron.training.config.container.safe_get_world_size",
+        Mock(side_effect=AssertionError("offline validation must not inspect the launch")),
+    )
+    cfg.validate()
+    assert cfg.to_dict() == before
+
+    monkeypatch.setattr(
+        "megatron.training.config.container.safe_get_world_size", lambda: launch_world_size
+    )
+    if launch_world_size == 1:
+        with pytest.raises(AssertionError, match="overlap-grad-reduce"):
+            cfg.finalize()
+        assert not cfg._finalized
+    else:
+        cfg.finalize()
+        assert cfg.optimizer.overlap_param_gather is True
+        assert cfg.ddp.overlap_grad_reduce is True
+        assert cfg._finalized
+
+
+def test_comm_overlap_rejects_explicit_bucket_conflict_offline(run_config, monkeypatch):
+    cfg = run_config
+    cfg.optimizer.use_distributed_optimizer = True
+    cfg.ddp.num_buckets = 4
+    cfg.comm_overlap = CommOverlapConfig(tp_comm_overlap=False, bucket_size=1024)
+    before = copy.deepcopy(cfg.to_dict())
+    monkeypatch.setattr(
+        "megatron.training.config.container.safe_get_world_size",
+        Mock(side_effect=AssertionError("offline validation must not inspect the launch")),
+    )
+    with pytest.raises(ValueError, match="ddp.num_buckets and comm_overlap.bucket_size"):
+        cfg.validate()
+    assert cfg.to_dict() == before
 
 
 @pytest.mark.parametrize("dp_size", [1, 4])

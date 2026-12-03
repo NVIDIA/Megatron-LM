@@ -21,12 +21,20 @@ from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any, Callable
 
 import torch
+
 from megatron.core.utils import is_te_min_version
 
 if TYPE_CHECKING:
-    from megatron.training.models import GPTModelConfig, HybridModelConfig
     from megatron.core.distributed import DistributedDataParallelConfig
     from megatron.core.optimizer import OptimizerConfig
+    from megatron.training.models import (
+        BertModelConfig,
+        GPTModelConfig,
+        HybridModelConfig,
+        LLaVAModelConfig,
+        MimoBuildConfig,
+        T5ModelConfig,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -105,19 +113,24 @@ class MixedPrecisionConfig:
 
     def setup(
         self,
-        model_config: "GPTModelConfig | HybridModelConfig",
+        model_config: "GPTModelConfig | HybridModelConfig | BertModelConfig | T5ModelConfig | LLaVAModelConfig | MimoBuildConfig",
         optimizer_config: "OptimizerConfig | None" = None,
         ddp_config: "DistributedDataParallelConfig | None" = None,
     ) -> None:
         """Apply mixed precision configs to model, optimizer, and DDP configs.
 
         Args:
-            model_config: Model configuration to update with dtype settings
+            model_config: Model configuration whose nested transformer receives dtype settings.
             optimizer_config: Optional optimizer configuration to update
             ddp_config: Optional DDP configuration to update
         """
         # Update model config
-        model_config = update_config_with_precision_overrides(self, model_config)
+        transformer = model_config.transformer
+        update_config_with_precision_overrides(self, transformer)
+        # Overrides run after Core TransformerConfig post-init; retain its residual-stream dtype invariant.
+        # TODO(@maanug): remove this after TransformerConfig post-init is split into validate and finalize
+        if transformer.fp32_residual_connection:
+            transformer.pipeline_dtype = torch.float32
 
         # Update optimizer config if provided
         if optimizer_config is not None:
