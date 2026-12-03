@@ -108,6 +108,8 @@ FORWARD = [
         (8192, 10240, 3, ("bf16",), 2, F, T, F32, 1e-3),
         (2048, 3072, 3, ("bf16", "both"), 2, F, T, BF16, 1e-5),
         (32, 32, 1, ("mxfp8", "bf16"), 1, T, T, F32, 1e-5),
+        (4, 3072, 3, ("mxfp8", "both"), 2, T, T, F32, 1e-5),  # split decode clusters
+        (96, 10240, 3, ("mxfp8", "both"), 2, T, T, F32, 1e-5),  # shared decode cluster
         (160, 18432, 6, ("mxfp8", "bf16"), 2, F, T, F32, 1e-5),
         (1024, 10240, 3, ("both",), 1, T, T, BF16, 1e-5),
         (1056, 2048, 3, ("bf16", "mxfp8"), 2, T, T, F32, 1e-5),
@@ -139,6 +141,43 @@ BACKWARD = [
 # fmt: on
 # reduction: (streams, readers, retention)
 REDUCTION = [(1, 1, F), (3, 2, T), (6, 1, T), (6, 2, F)]
+
+
+@QUALIFIED
+@pytest.mark.parametrize("rows,hidden", [(1, 2048), (16, 3072), (33, 160), (128, 96), (129, 256)])
+def test_inference_mxfp8_matches_fp32_cast(rows, hidden):
+    """Check the fused cast against TE's FP32 quantizer, including the partial scale tile."""
+    from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+    from megatron.core.inference.quantization.utils import mm_mxfp8
+
+    raw = seam.inputs(3, 1, hidden, rows)
+
+    weight = MXFP8Tensor.from_bf16(
+        torch.randn(128, hidden, device="cuda", dtype=BF16), backend="triton"
+    )
+
+    def execute():
+        _, _, (mx,) = seam.fwd(raw, outputs=("mxfp8",), inference=True)
+        with patch.object(MXFP8Tensor, "from_bf16", side_effect=AssertionError("unexpected cast")):
+            result = mm_mxfp8(mx.view(rows, 1, hidden), weight)
+        return mx._rowwise_data, mx._rowwise_scale_inv, result
+
+    # Recover the FP32 normalization before casting. Pad only the TE reference so its
+    # quantizer accepts the shape and every unused scale corresponds to an all-zero group.
+    _, saved, _ = taped_forward(raw)
+    normalized = seam.normalized_reader(saved, raw[0])
+    padded = torch.nn.functional.pad(normalized, (0, -hidden % 128, 0, -rows % 128))
+    reference = seam.reference_mxfp8(padded, columnwise=False)
+    data, scales = (
+        reference._rowwise_data[:rows, :hidden].contiguous(),
+        reference._rowwise_scale_inv,
+    )
+    operand = MXFP8Tensor(
+        data.view(torch.float8_e4m3fn), scales.view(-1).view(weight.scale.dtype), backend="triton"
+    )
+    expected = [data, scales, mm_mxfp8(operand, weight)]
+    seam.all_bytes_equal(execute(), expected)
+    graph_replay(execute, expected)
 
 
 @pytest.mark.parametrize(
