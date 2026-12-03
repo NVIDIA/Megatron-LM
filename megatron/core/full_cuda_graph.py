@@ -313,7 +313,7 @@ class FullCudaGraphWrapper:
         training_str = 'training' if training else 'validation'
         curr_iteration = self.curr_iter(training_str)
         warmup_steps = self.cuda_graph_warmup_steps
-        if not training and FullCudaGraphWrapper.cuda_graph['training'] is not None:
+        if not training and FullCudaGraphWrapper.cuda_graph["training"] is not None:
             # Capture the validation graph on its first step once the training graph exists.
             # Warmup is there to build lazily created state eagerly, and the training warmup
             # has done that. Eager validation steps would have to reserve their working
