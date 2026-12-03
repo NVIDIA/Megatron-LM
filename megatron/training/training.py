@@ -6016,9 +6016,14 @@ def build_train_valid_test_data_iterators(
         train_data_iterator = None
 
     # Resume external-dataloader state saved by save_checkpoint. The model checkpoint has been
-    # loaded by now, so train_state.iteration is the iteration whose state we need.
+    # loaded by now, so train_state.iteration is the iteration whose state we need. An initial
+    # finetune or pretrained-checkpoint load at iteration 0 starts the data stream fresh; an
+    # ordinary load that resolves to iteration 0 still looks for state, so strict mode catches it.
     train_state = get_train_state()
-    if train_data_iterator is not None and train_state.iteration > 0:
+    initial_weights_only_load = train_state.iteration == 0 and (
+        train_state.effective_finetune or cfg.checkpoint.pretrained_checkpoint is not None
+    )
+    if train_data_iterator is not None and not initial_weights_only_load:
         dataloader_cfg = cfg.data.dataloader
         dataloader_state_path = dataloader_cfg.dataloader_load or dataloader_cfg.dataloader_save
         maybe_load_dataloader_state(
