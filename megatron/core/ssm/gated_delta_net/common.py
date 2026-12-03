@@ -335,6 +335,13 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         self.conv_dim = self.qk_dim * 2 + self.v_dim
         self.conv_dim_local_tp = self.conv_dim // self.tp_size
 
+        # Checkpoint loaders already have weights and can stage them on the CPU.
+        # Fresh weights use the tensor-parallel CUDA RNG stream in reset_parameters.
+        device = (
+            "cpu"
+            if config.use_cpu_initialization and not config.perform_initialization
+            else torch.cuda.current_device()
+        )
         self.conv1d = nn.Conv1d(
             in_channels=self.conv_dim_local_tp,
             out_channels=self.conv_dim_local_tp,
@@ -342,7 +349,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             kernel_size=self.conv_kernel_dim,
             groups=self.conv_dim_local_tp,
             padding=self.conv_kernel_dim - 1,
-            device=torch.cuda.current_device(),
+            device=device,
             dtype=config.params_dtype,
         )
         setattr(self.conv1d.weight, "tensor_model_parallel", True)
@@ -355,7 +362,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             torch.empty(
                 self.dt_bias_dim,
                 dtype=getattr(self, "gate_params_dtype", self.config.params_dtype),
-                device=torch.cuda.current_device(),
+                device=device,
             )
         )
         setattr(self.dt_bias, "tensor_model_parallel", True)
@@ -365,7 +372,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             torch.empty(
                 self.a_log_dim,
                 dtype=getattr(self, "gate_params_dtype", self.config.params_dtype),
-                device=torch.cuda.current_device(),
+                device=device,
             )
         )
         setattr(self.A_log, "tensor_model_parallel", True)
