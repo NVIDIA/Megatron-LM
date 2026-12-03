@@ -122,6 +122,9 @@ class TestForbidGlobalProcessGroups:
             assert ps.is_initialized()
             with pytest.raises(AssertionError, match="get_tensor_model_parallel_group"):
                 ps.get_tensor_model_parallel_group()
+            # Its own call to the shim passes, but the component under test still cannot call it.
+            with pytest.raises(AssertionError, match="use_mpu_process_groups"):
+                ProcessGroupCollection.use_mpu_process_groups(["tp"])
 
     def test_allow_and_opt_outs(self):
         tp_group = ps.get_tensor_model_parallel_group()

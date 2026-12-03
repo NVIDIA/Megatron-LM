@@ -520,7 +520,13 @@ def forbid_global_process_groups(*, allow=(), forbid_shim=True, forbid_stage_pre
     originals = {name: vars(ps)[name] for name in names if name not in allow}
     # Code in these modules may read the grid, like the files the checker exempts.
     exempt_modules = {id(vars(ps))}
-    if not forbid_shim:
+    # Code in these modules reads the grid on behalf of its caller (the shim and its fallbacks),
+    # so a read it makes is judged by that caller: allowed when initialize_model_parallel builds
+    # its collection through the shim, rejected when the component under test calls it.
+    pass_through_modules = set()
+    if forbid_shim:
+        pass_through_modules.add(id(vars(process_groups_config)))
+    else:
         exempt_modules.add(id(vars(process_groups_config)))
     active = True
 
@@ -528,7 +534,10 @@ def forbid_global_process_groups(*, allow=(), forbid_shim=True, forbid_stage_pre
         def read_global_grid(*args, **kwargs):
             caller = sys._getframe(1)
             # The stub of a nested block delegates to this one; judge the call by its caller.
-            while caller.f_code is read_global_grid.__code__:
+            while (
+                caller.f_code is read_global_grid.__code__
+                or id(caller.f_globals) in pass_through_modules
+            ):
                 caller = caller.f_back
             # A reference taken inside the block keeps working after it.
             if active and id(caller.f_globals) not in exempt_modules:
