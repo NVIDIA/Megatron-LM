@@ -9,19 +9,19 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.core.datasets.gpt_dataset import GPTDataset, MockGPTDataset
-from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
-from megatron.core.transformer import TransformerConfig
-from megatron.training.config import PretrainConfigContainer, TokenizerConfig
-from megatron.training.models import GPTModelConfig, HybridModelConfig
-from megatron.training.recipes.common import _pretrain_common
-from megatron.training.recipes.utils.dataset_utils import get_blend_fields_from_data_paths
-from megatron.training.recipes.utils.optimizer_utils import (
+from megatron.bridge.recipes.common import _pretrain_common
+from megatron.bridge.recipes.utils.optimizer_utils import (
     distributed_fused_adam_with_cosine_annealing,
     distributed_fused_adam_with_cosine_annealing_samples,
     distributed_muon_with_cosine_annealing,
 )
-from megatron.training.utils import get_blend_and_blend_per_split
+from megatron.core.datasets.gpt_dataset import GPTDataset, MockGPTDataset
+from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.core.transformer import TransformerConfig
+from megatron.training.config import PretrainConfigContainer, TokenizerConfig
+from megatron.training.datasets.utils import get_blend_and_blend_per_split
+from megatron.training.models import GPTModelConfig, HybridModelConfig
+from megatron.training.utils import get_blend_and_blend_per_split as get_cli_blends
 
 
 def make_recipe(model_type=GPTModelConfig):
@@ -76,7 +76,7 @@ def test_recipe_edits_survive_validation_serialization_and_finalization(
     assert restored.scheduler.start_weight_decay == 0.2
     assert restored.scheduler.end_weight_decay == 0.2
 
-    assert not (tmp_path / "nemo_experiments").exists()
+    assert not (tmp_path / "megatron_experiments").exists()
 
 
 @pytest.mark.parametrize("mode", ["adam-iters", "adam-samples", "muon-iters"])
@@ -132,7 +132,7 @@ def test_recipe_scheduler_reaches_warmup_peak_and_decay_floor(mode):
 def test_recipe_and_cli_share_data_path_parsing(source, tmp_path):
     kwargs = {}
     if source == "inline":
-        kwargs = {"data_paths": ["3", "a", "1", "b"], "train_data_path": ["ignored"]}
+        kwargs = {"data_paths": ["3", "a", "1", "b"], "train_data_paths": ["ignored"]}
     elif source == "file":
         path = tmp_path / "blend.txt"
         path.write_text("3 a 1 b")
@@ -141,31 +141,25 @@ def test_recipe_and_cli_share_data_path_parsing(source, tmp_path):
         path = tmp_path / "splits.json"
         path.write_text(json.dumps({"train": "3 a 1 b", "valid": ["c"], "test": None}))
         kwargs = {"per_split_data_args_path": str(path)}
-    blend, per_split, split = get_blend_fields_from_data_paths(**kwargs)
+    blend, per_split = get_blend_and_blend_per_split(**kwargs)
     expected = (["a", "b"], [3.0, 1.0])
     if source == "per-split":
-        assert blend is None and split is None
+        assert blend is None
         assert per_split == [expected, (["c"], None), None]
     else:
         assert blend == expected and per_split is None
-        assert split == "9999,8,2"
     args = SimpleNamespace(
         data_path=kwargs.get("data_paths"),
         data_args_path=kwargs.get("data_args_path"),
-        train_data_path=kwargs.get("train_data_path"),
+        train_data_path=kwargs.get("train_data_paths"),
         valid_data_path=None,
         test_data_path=None,
         per_split_data_args_path=kwargs.get("per_split_data_args_path"),
     )
-    assert get_blend_and_blend_per_split(args) == (blend, per_split)
+    assert get_cli_blends(args) == (blend, per_split)
 
 
-def test_mock_recipe_does_not_read_paths_and_conflicting_sources_are_rejected():
-    assert get_blend_fields_from_data_paths(mock=True, data_args_path="does-not-exist") == (
-        None,
-        None,
-        "1,1,1",
-    )
-    assert get_blend_fields_from_data_paths() == (None, None, "1,1,1")
+def test_no_data_paths_and_conflicting_sources():
+    assert get_blend_and_blend_per_split() == (None, None)
     with pytest.raises(AssertionError):
-        get_blend_fields_from_data_paths(data_paths=["a"], data_args_path="does-not-exist")
+        get_blend_and_blend_per_split(data_paths=["a"], data_args_path="does-not-exist")

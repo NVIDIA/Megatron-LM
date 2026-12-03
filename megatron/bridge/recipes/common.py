@@ -19,6 +19,9 @@
 
 import os
 
+from megatron.bridge.recipes.utils.optimizer_utils import (
+    distributed_fused_adam_with_cosine_annealing,
+)
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.training.config import (
@@ -32,9 +35,6 @@ from megatron.training.config import (
     TrainingConfig,
     ValidationConfig,
 )
-from megatron.training.recipes.utils.optimizer_utils import (
-    distributed_fused_adam_with_cosine_annealing,
-)
 
 
 def _pretrain_common() -> PretrainConfigContainer:
@@ -45,13 +45,13 @@ def _pretrain_common() -> PretrainConfigContainer:
     cfg.data.dataset.sequence_length. Every call creates fresh config sections.
     No validation/finalization, tokenizer downloads, directory creation or global
     initialization occurs here. Recipes can also edit the default checkpoint and
-    TensorBoard paths under ./nemo_experiments/default.
+    TensorBoard paths under ./megatron_experiments/default.
 
     Returns:
         A PretrainConfigContainer with mock GPT data until a blend is supplied.
         cfg.data resolves the real/mock dataset class during runtime finalization.
     """
-    run_dir = os.path.join(os.getcwd(), "nemo_experiments", "default")
+    run_dir = os.path.join(os.getcwd(), "megatron_experiments", "default")
     checkpoint_dir = os.path.join(run_dir, "checkpoints")
     optimizer, scheduler = distributed_fused_adam_with_cosine_annealing(
         lr_warmup_iters=500, lr_decay_iters=None, max_lr=3e-4, min_lr=3e-5
