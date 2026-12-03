@@ -672,6 +672,10 @@ class FsdpParameterGroup:
 
     def _main_grad_is_stale(self) -> bool:
         """Whether the next contribution must overwrite main_grad before accumulation."""
+        # zero_grad(False) may clear only the optimizer-owned slice of main_grad.
+        if self._optimizer_grad_view_installed:
+            return True
+
         has_any_grad = False
         has_any_missing_grad = False
         for fsdp_parameter in self.fsdp_parameters:
@@ -679,11 +683,9 @@ class FsdpParameterGroup:
                 has_any_missing_grad = True
             else:
                 has_any_grad = True
-        if has_any_grad and has_any_missing_grad:
-            raise RuntimeError("FSDP sharded gradients must be either all set or all None.")
-        # zero_grad(True) drops the views. zero_grad(False) keeps them, but a
-        # distinct optimizer view may cover only part of main_grad.
-        return not has_any_grad or self._optimizer_grad_view_installed
+            if has_any_grad and has_any_missing_grad:
+                raise RuntimeError("FSDP sharded gradients must be either all set or all None.")
+        return not has_any_grad
 
     def reduce_inner_gradients(self, partial_grad: DBuffer) -> None:
         """Reduce a packed partial gradient across DP-inner and accumulate into main_grad.
