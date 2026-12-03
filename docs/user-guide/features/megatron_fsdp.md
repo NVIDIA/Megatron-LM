@@ -561,6 +561,19 @@ Visualization of how parameters are assigned un-evenly to the flat per-unit buff
 | **Weight Gradient Accumulation Fusion** | When using TransformerEngine modules, Megatron-FSDP implements `get_main_grad` to allocate un-sharded gradient buffers called by TransformerEngine, to avoid `COPY`-ing the gradient to Megatron-FSDP communication buffers. Used by default and can be deactivated with `--no-gradient-accumulation-fusion`. | `--no-gradient-accumulation-fusion` | N/A (Megatron-Core Only) |
 | **Precision-Aware Optimizer** | Use the TransformerEngine `FusedAdam` optimizer, and Megatron-FSDP will install the gradient in a temporary attribute `Parameter.decoupled_grad` which is consumed by `FusedAdam`. Megatron-FSDP manages the main parameters, but the optimizer state precision can be customized with `--exp-avg-dtype` and `--exp-avg-sq-dtype`, which both support `fp8` optimization state. | `--use-precision-aware-optimizer` | `use_decoupled_grad=True` |
 
+To keep Megatron-FSDP v2 main weights and accumulated gradients in FP32 while
+using BF16 gradient communication buffers, set these options together:
+
+```bash
+--megatron-fsdp-main-params-dtype fp32 \
+--megatron-fsdp-main-grads-dtype fp32 \
+--megatron-fsdp-grad-comm-dtype bf16
+```
+
+Leave the legacy `--accumulate-allreduce-grads-in-fp32` flag off for this combination. It
+requires FP32 communication when enabled. BF16 communication can change
+gradient rounding, so validate training numerics for the target workload.
+
 #### Quantization
 
 Quantization is an extremely important feature for Megatron-FSDP as it reduces memory utilization and communication size for both activations and parameters, which directly affects the viability and performance of FSDP.
