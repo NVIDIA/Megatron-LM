@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Optional
 
+import numpy as np
 import torch
 
 from megatron.core._rank_utils import safe_get_rank as _safe_get_rank
@@ -38,11 +39,16 @@ except ImportError:
 from megatron.core import mpu
 from megatron.core.datasets.utils import get_blend_from_list
 from megatron.core.models.mimo.config.role import MIMO_LANGUAGE_MODULE_KEY
+from megatron.core.optimizer import cute_dsl_multi_tensor
+from megatron.core.optimizer.distrib_optimizer import params_norm_partial_addresses
 from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
     ProcessGroupCollection,
 )
-from megatron.core.tensor_parallel import param_is_not_tensor_parallel_duplicate
+from megatron.core.tensor_parallel import (
+    gtp_local_pad_zero_count,
+    param_is_not_tensor_parallel_duplicate,
+)
 from megatron.core.transformer.module import param_is_not_shared
 from megatron.core.utils import (
     get_data_parallel_group_if_dtensor,
@@ -52,6 +58,8 @@ from megatron.core.utils import (
 )
 from megatron.training import get_adlr_autoresume, get_args, get_timers, get_train_state
 from megatron.training.global_vars import get_run_config
+
+multi_tensor_l2norm = cute_dsl_multi_tensor.l2norm_impl(multi_tensor_l2norm)
 
 
 def _compute_norm_2(params_list):
@@ -65,6 +73,49 @@ def _compute_norm_2(params_list):
     return torch.zeros((1,), dtype=torch.float32, device='cuda')
 
 
+_PARAMS_NORM_TABLE = {}
+"""The device copy of the last gathered params-norm address table (``_sharded_norms_2``)."""
+
+
+def _sharded_norms_2(lists_data, lists_main):
+    """``_compute_norm_2`` of each list of sharded main-param data, taken from the per-chunk
+    sums of squares the optimizer's fused Adam left when it last updated those main params
+    (``params_norm_partial_addresses``): one launch for every list, the same fp32 partials and
+    final reduction the L2 norm kernel computes over each list. Each list's own pass where the
+    partials do not hold the params as read here."""
+    mains = [main for lst in lists_main for main in lst]
+    addresses = params_norm_partial_addresses(mains) if mains else None
+    if addresses is not None and all(
+        data.numel() == main.numel() - (getattr(main, 'gtp_pad_zeros', 0) or 0)
+        and data.data_ptr() == main.data_ptr()
+        for lst_data, lst_main in zip(lists_data, lists_main)
+        for data, main in zip(lst_data, lst_main)
+    ):
+        addrs = np.concatenate(addresses)
+        seg = np.zeros(len(lists_main) + 1, dtype=np.int64)
+        position = 0
+        for k, lst in enumerate(lists_main):
+            seg[k + 1] = seg[k] + sum(a.size for a in addresses[position : position + len(lst)])
+            position += len(lst)
+        cached = _PARAMS_NORM_TABLE.get('host')
+        if cached is None or not (
+            np.array_equal(cached[0], addrs) and np.array_equal(cached[1], seg)
+        ):
+            device = torch.cuda.current_device()
+            _PARAMS_NORM_TABLE['host'] = (addrs, seg)
+            _PARAMS_NORM_TABLE['device'] = (
+                torch.from_numpy(addrs).to(device), torch.from_numpy(seg).to(device)
+            )
+        norms = cute_dsl_multi_tensor.gather_norms(*_PARAMS_NORM_TABLE['device'])
+        return [
+            norms[k : k + 1] * norms[k : k + 1]
+            if lst
+            else torch.zeros((1,), dtype=torch.float32, device='cuda')
+            for k, lst in enumerate(lists_main)
+        ]
+    return [_compute_norm_2(lst) for lst in lists_data]
+
+
 def _get_param_data(param, force_create_fp32_copy, bf16):
     """Extract the appropriate data tensor from a param for norm computation.
 
@@ -75,10 +126,28 @@ def _get_param_data(param, force_create_fp32_copy, bf16):
         if not force_create_fp32_copy:
             if getattr(param, 'main_param_sharded', False):
                 return getattr(param, 'main_param', None), True
+            if hasattr(param, 'params_norm_shard'):
+                # An fp32 param of a DistributedOptimizer: its shard on this rank, or None.
+                return param.params_norm_shard, True
             if hasattr(param, 'main_param'):
                 return param.main_param, False
         return param.data.float(), False
     return param.data, False
+
+
+def _get_unpadded_param_data(param, data):
+    """Exclude structural GTP padding from norm inputs without modifying weights."""
+    if data is None:
+        return None
+    # DistributedOptimizer records padding for each flattened master fragment.
+    # Whole masters/model copies use the original parameter's shard geometry;
+    # .data and .float() do not necessarily preserve that metadata.
+    padding = getattr(data, 'gtp_pad_zeros', None)
+    if padding is None:
+        padding = gtp_local_pad_zero_count(param, 0, param.numel())
+    if padding:
+        data = data.reshape(-1)[: data.numel() - padding]
+    return data if data.numel() else None
 
 
 def calc_params_l2_norm(
@@ -134,6 +203,16 @@ def calc_params_l2_norm(
     moe_sharded_params_data = []    # MoE, sharded → reduce over expert_dp
     moe_gtp_params_data = []        # MoE-GTP_remat, non-sharded
     moe_gtp_sharded_params_data = []  # MoE-GTP_remat sharded → expert_dp
+    # The main params the sharded buckets' data were read from, in the same order.
+    sharded_mains = {
+        id(lst): []
+        for lst in (
+            sharded_params_data,
+            gtp_sharded_params_data,
+            moe_sharded_params_data,
+            moe_gtp_sharded_params_data,
+        )
+    }
 
     if pg_collection is None:
         gtp_rank = mpu.get_gtp_weight_remat_rank()
@@ -184,38 +263,42 @@ def calc_params_l2_norm(
             # Route to the correct bucket.
             if is_expert:
                 assert param_is_not_shared(param)
-                param = to_local_if_dtensor(param)
-                data, is_sharded = _get_param_data(
-                    param, force_create_fp32_copy, cfg.model.transformer.bf16
-                )
-                if data is None:
-                    continue
+            elif not param_is_not_shared(param):
+                continue
+            param = to_local_if_dtensor(param)
+            main, is_sharded = _get_param_data(
+                param, force_create_fp32_copy, cfg.model.transformer.bf16
+            )
+            data = _get_unpadded_param_data(param, main)
+            if data is None:
+                continue
+            if is_expert:
                 if is_gtp:
-                    (moe_gtp_sharded_params_data if is_sharded else moe_gtp_params_data).append(data)
+                    bucket = moe_gtp_sharded_params_data if is_sharded else moe_gtp_params_data
                 else:
-                    (moe_sharded_params_data if is_sharded else moe_params_data).append(data)
+                    bucket = moe_sharded_params_data if is_sharded else moe_params_data
+            elif is_gtp:
+                bucket = gtp_sharded_params_data if is_sharded else gtp_params_data
             else:
-                if param_is_not_shared(param):
-                    param = to_local_if_dtensor(param)
-                    data, is_sharded = _get_param_data(
-                        param, force_create_fp32_copy, cfg.model.transformer.bf16
-                    )
-                    if data is None:
-                        continue
-                    if is_gtp:
-                        (gtp_sharded_params_data if is_sharded else gtp_params_data).append(data)
-                    else:
-                        (sharded_params_data if is_sharded else params_data).append(data)
+                bucket = sharded_params_data if is_sharded else params_data
+            bucket.append(data)
+            if is_sharded:
+                sharded_mains[id(bucket)].append(main)
 
     # --- Compute local norm^2 for each bucket ---
     params_norm_2 = _compute_norm_2(params_data)
-    sharded_norm_2 = _compute_norm_2(sharded_params_data)
     gtp_norm_2 = _compute_norm_2(gtp_params_data)
-    gtp_sharded_norm_2 = _compute_norm_2(gtp_sharded_params_data)
     moe_norm_2 = _compute_norm_2(moe_params_data)
-    moe_sharded_norm_2 = _compute_norm_2(moe_sharded_params_data)
     moe_gtp_norm_2 = _compute_norm_2(moe_gtp_params_data)
-    moe_gtp_sharded_norm_2 = _compute_norm_2(moe_gtp_sharded_params_data)
+    sharded_lists = (
+        sharded_params_data,
+        gtp_sharded_params_data,
+        moe_sharded_params_data,
+        moe_gtp_sharded_params_data,
+    )
+    sharded_norm_2, gtp_sharded_norm_2, moe_sharded_norm_2, moe_gtp_sharded_norm_2 = (
+        _sharded_norms_2(sharded_lists, [sharded_mains[id(lst)] for lst in sharded_lists])
+    )
 
     def _sum_reduce(tensor, group):
         torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.SUM, group=group)

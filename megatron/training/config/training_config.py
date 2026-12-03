@@ -19,6 +19,37 @@ class TrainingConfig:
     This does not change gradient clipping or the optimizer's own norm calculation.
     """
 
+    coalesce_step_tail_reductions: bool = False
+    """Reduce the step's scalars in one world all-reduce and one host read: the grad-norm term,
+    the zero count (--log-num-zeros-in-grad), the per-token-loss token count (with
+    --fold-per-token-grad-scale), the rerun state machine's rerun request and the exit-duration
+    flag, instead of one collective and one host read each. The post-step model-parallel
+    reductions of the update result and the grad statistics are skipped, as every rank already
+    holds the same values. Requires the distributed optimizer (not the layer-wise one) without
+    Megatron FSDP, a loss scaler, a grad-norm skip threshold, DSA indexer clipping, separately
+    clipped MTP heads or vision pretraining, and --fold-per-token-grad-scale with
+    --calculate-per-token-loss (checked at startup). Where the grad statistics are not one SUM
+    over the world it warns and the step runs as usual; where the token count's data-parallel
+    group is not the world it warns and the count is reduced on its own."""
+
+    step_tail_cuda_graph: bool = False
+    """With ``coalesce_step_tail_reductions``, capture the step tail after the DP grad sync (the
+    rest of finalize_model_grads, the grad-norm and zero-count read, the one scalar all-reduce and
+    the Adam grad scales) in a CUDA graph on the third step and replay it on every later step.
+    Requires ``overlap_param_update_with_forward`` (the grads stay uncast for its deferred
+    updates), --log-num-zeros-in-grad (the norm and the zero count are one fused read) and
+    --timing-log-level 0 (checked at startup). Where it still cannot capture (the deferred updates
+    or the CuTe DSL kernels did not apply, TE has no device-scalar scale kernel), it warns and the
+    tail runs eagerly."""
+
+    step_tail_device_predicate: bool = False
+    """With ``step_tail_cuda_graph``, let the captured step tail decide the update on the device:
+    the clip norm's read of the reduced grads also flags NaN / Inf, the flag is summed with the
+    step's other scalars, and a nonzero sum (or a rerun request) sets a device flag every fused
+    Adam launch of the step reads, withholding the update on every rank. The host then reads the
+    step's scalars after the step, where it logs them, instead of before the optimizer step,
+    and fails there if the update was withheld. Applies only with the captured tail."""
+
     vision_pretraining_type: Literal["classify", "inpaint", "dino"] | None = None
     """Vision pretraining objective, or None when vision pretraining is disabled."""
 
@@ -122,6 +153,36 @@ class TrainingConfig:
 
     iterations_to_skip: list[int] = field(default_factory=list)
     """List of 1-indexed iterations to skip during training, empty by default."""
+
+    def validate(self) -> None:
+        """Check the step-tail flags' requirements within this section.
+
+        Raises:
+            ValueError: naming the flag and the requirement it misses.
+        """
+        requirements = (
+            (
+                "--coalesce-step-tail-reductions",
+                self.coalesce_step_tail_reductions,
+                "no vision pretraining",
+                self.vision_pretraining_type is None,
+            ),
+            (
+                "--step-tail-cuda-graph",
+                self.step_tail_cuda_graph,
+                "--coalesce-step-tail-reductions",
+                self.coalesce_step_tail_reductions,
+            ),
+            (
+                "--step-tail-device-predicate",
+                self.step_tail_device_predicate,
+                "--step-tail-cuda-graph",
+                self.step_tail_cuda_graph,
+            ),
+        )
+        for flag, enabled, requirement, met in requirements:
+            if enabled and not met:
+                raise ValueError(f"{flag} requires {requirement}")
 
 
 @dataclass(kw_only=True)
@@ -352,6 +413,11 @@ class LoggerConfig:
 
     log_params_norm: bool = False
     """If set, calculate and log parameters norm."""
+
+    defer_loss_log_reads: bool = False
+    """If set, the stdout line of a log point reads its loss averages from the device with one
+    non-blocking copy and is printed at the next log point (or at the end of training), so the
+    training loop never waits on the device to log. The printed values are unchanged."""
 
     log_throughput: bool = False
     """If set, calculate and log throughput per GPU."""

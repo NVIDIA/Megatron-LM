@@ -568,6 +568,7 @@ class PretrainConfigContainer(ConfigContainerBase):
             moe_single_grouped_weight=transformer.moe_single_grouped_weight,
             virtual_pipeline_model_parallel_size=transformer.virtual_pipeline_model_parallel_size,
         )
+        self._validate_optimizer_step_flags(optimizer)
         self.scheduler.validate_run(
             train_iters=self.train.train_iters,
             train_samples=self.train.train_samples,
@@ -575,6 +576,73 @@ class PretrainConfigContainer(ConfigContainerBase):
             weight_decay=self.optimizer.weight_decay,
         )
         self._validate_data_section()
+
+    def _validate_optimizer_step_flags(self, optimizer: OptimizerConfig) -> None:
+        """Check the optimizer-step flags' requirements that span sections.
+
+        Args:
+            optimizer: The optimizer config with the model's precision.
+
+        Raises:
+            ValueError: naming the flag and every requirement it misses.
+        """
+        transformer = self.model.transformer
+        # The MTP heads' params then form a grad-norm group clipped separately.
+        separate_grad_norm = bool(transformer.mtp_detach_heads)
+        requirements = {
+            "--overlap-param-update-with-forward": (
+                optimizer.overlap_param_update_with_forward,
+                (
+                    ("no --use-megatron-fsdp", not self.ddp.use_megatron_fsdp),
+                    ("bf16 grads (--grad-reduce-in-bf16)", not self.ddp.grad_reduce_in_fp32),
+                    (
+                        "no --cuda-graph-impl full_iteration",
+                        transformer.cuda_graph_impl != "full_iteration",
+                    ),
+                    ("no --mtp-detach-heads", not separate_grad_norm),
+                ),
+            ),
+            "--coalesce-step-tail-reductions": (
+                self.train.coalesce_step_tail_reductions,
+                (
+                    (
+                        "--use-distributed-optimizer (not the layer-wise one)",
+                        optimizer.use_distributed_optimizer
+                        and not optimizer.use_layer_wise_distributed_optimizer
+                        and optimizer.optimizer in ("sgd", "adam"),
+                    ),
+                    ("no --use-megatron-fsdp", not self.ddp.use_megatron_fsdp),
+                    ("no --fp16", not optimizer.fp16),
+                    ("no --loss-scale", optimizer.loss_scale is None),
+                    (
+                        "no --grad-norm-skip-threshold",
+                        optimizer.grad_norm_skip_threshold == float("inf"),
+                    ),
+                    ("no --dsa-indexer-clip-grad", optimizer.dsa_indexer_clip_grad is None),
+                    ("no --mtp-detach-heads", not separate_grad_norm),
+                    (
+                        "--fold-per-token-grad-scale with --calculate-per-token-loss",
+                        optimizer.fold_per_token_grad_scale
+                        or not transformer.calculate_per_token_loss,
+                    ),
+                ),
+            ),
+            "--step-tail-cuda-graph": (
+                self.train.step_tail_cuda_graph,
+                (
+                    (
+                        "--overlap-param-update-with-forward",
+                        optimizer.overlap_param_update_with_forward,
+                    ),
+                    ("--log-num-zeros-in-grad", optimizer.log_num_zeros_in_grad),
+                    ("--timing-log-level 0", self.logger.timing_log_level == 0),
+                ),
+            ),
+        }
+        for flag, (enabled, conditions) in requirements.items():
+            unmet = [requirement for requirement, met in conditions if not met]
+            if enabled and unmet:
+                raise ValueError(f"{flag} requires " + ", ".join(unmet))
 
     def _validate_distillation(self) -> None:
         """Check distillation against the student model and training settings.

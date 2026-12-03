@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 # Third-party.
+import numpy as np
 import torch
 import torch.distributed
 
@@ -46,6 +47,11 @@ from megatron.core import mpu, tensor_parallel
 from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
 from megatron.core.datasets.data_schedule import wrap_data_iterator
 from megatron.core.distributed import DistributedDataParallel as DDP
+from megatron.core.distributed.finalize_model_grads import (
+    defer_step_tail,
+    mark_quantile_bounds_validated,
+    scale_grads_by_num_tokens,
+)
 from megatron.core.distributed import (
     DistributedDataParallelConfig,
     TorchFullyShardedDataParallelConfig,
@@ -85,7 +91,11 @@ from megatron.core.optimizer import (
     get_mup_config_overrides,
     get_standard_config_overrides,
 )
-from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.clip_grads import multi_tensor_scale_tensor_impl
+from megatron.core.optimizer.distrib_optimizer import (
+    DistributedOptimizer,
+    issue_deferred_param_updates,
+)
 from megatron.core.optimizer.layer_wise_optimizer import (
     LayerWiseDistributedOptimizer,
     tag_params_for_buffer_routing,
@@ -247,6 +257,7 @@ _STARTUP_TIMESTAMPS = {
 }
 
 stimer = StragglerDetector()
+logger = logging.getLogger(__name__)
 
 # Per-iteration packed-sequence (THD) accumulator. The tensor holds TWO stats,
 # both computed from the REAL ``cu_seqlens`` (i.e. unpadded sub-sequence lengths
@@ -3102,6 +3113,455 @@ def _reduce_microbatch_losses(losses_reduced, *, is_sft, sft_loss_log_mode, grou
     return loss_reduced
 
 
+_STEP_TAIL = {}
+"""Per process: 'supported', the world's agreement (settled by the first train_step) that every
+step runs its tail through _StepTail (one all-reduce of its scalars); 'exit', the
+exit-duration decision the last of them reduced, for checkpoint_and_decide_exit."""
+
+
+def _step_tail_supported(cfg, optimizer) -> bool:
+    """Whether train_step reduces the step's scalars in one world all-reduce.
+
+    Requires --coalesce-step-tail-reductions and, on every rank, an optimizer whose grad
+    statistics are a world SUM and whose post-step reductions are redundant
+    (``ChainedOptimizer.step_tail_unsupported_reason``). A rank that cannot apply it warns why.
+    """
+    supported = _STEP_TAIL.get('supported')
+    if supported is None:
+        reason = None
+        if cfg.train.coalesce_step_tail_reductions:
+            if cfg.train.vision_pretraining_type is not None:
+                reason = "vision pretraining"
+            elif not hasattr(optimizer, 'step_tail_unsupported_reason'):
+                reason = "the optimizer is not a ChainedOptimizer"
+            else:
+                reason = optimizer.step_tail_unsupported_reason()
+            if reason is not None:
+                logger.warning(
+                    "--coalesce-step-tail-reductions is set but not applied: %s. Every step "
+                    "reduces its scalars separately.",
+                    reason,
+                )
+        local = cfg.train.coalesce_step_tail_reductions and reason is None
+        flag = torch.tensor([int(local)], dtype=torch.int, device='cuda')
+        torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
+        supported = _STEP_TAIL['supported'] = bool(flag.item())
+    return supported
+
+
+def _grad_norm_on_host(norm_total: float, num_tokens: Optional[int]) -> float:
+    """The float ``.item()`` gives for the grad norm the device computes from the reduced fp64
+    norm term ``norm_total`` and token count: the same fp32 operations, each correctly rounded on
+    both sides (the fp64 -> fp32 cast, ``pow(0.5)`` (a sqrt), ``1.0 / clamp(n, 1)``
+    (``Tensor.__rtruediv__``: ``reciprocal()`` times 1.0) and the product)."""
+    grad_norm = np.sqrt(np.float32(norm_total))
+    if num_tokens is not None:
+        grad_norm = grad_norm * (np.float32(1.0) / np.float32(max(num_tokens, 1)))
+    return float(grad_norm)
+
+
+def _step_tail_host_terms(cfg, rerun_state_machine):
+    """The step tail's host terms, as the separate reductions it replaces would reduce them.
+
+    Returns:
+        ``(terms, rerun, train_time)``: the initial run's rerun request and the exit-duration
+        flag (those present), whether the first is present, and the training time the second
+        compares.
+    """
+    terms = []
+    rerun = rerun_state_machine.is_initial_run()
+    if rerun:
+        terms.append(float(rerun_state_machine.rerun_requested))
+    train_time = None
+    if cfg.train.exit_duration_in_mins:
+        train_time = (time.time() - _TRAIN_START_TIME) / 60.0
+        terms.append(float(train_time > cfg.train.exit_duration_in_mins))
+    return terms, rerun, train_time
+
+
+class _StepTailReadback:
+    """The scalars one step tail left in its pinned output, parsed once they are read.
+
+    ``resolve`` waits on the tail's completion event and parses the reduced scalars: the grad
+    norm as the float ``.item()`` gives, the zero count, the token count, the initial run's rerun
+    request (any rank), the exit-duration decision, and with the device predicate the world's
+    count of non-finite flags (the clip norm's read of the reduced grads). A step whose update
+    the predicate withheld fails here, on every rank alike.
+    """
+
+    def __init__(
+        self, runner, count, has_zeros, has_tokens, has_rerun, exit_time, has_predicate, deferred
+    ):
+        self.runner = runner
+        self.count = count
+        self.has_zeros = has_zeros
+        self.has_tokens = has_tokens
+        self.has_rerun = has_rerun
+        self.exit_time = exit_time  # (train_time,) with --exit-duration-in-mins, else None
+        self.has_predicate = has_predicate
+        self.deferred = deferred
+        self.values = None
+
+    def resolve(self):
+        """Read the scalars once.
+
+        Returns:
+            ``(grad_norm_float, num_zeros, rerun_requested)``.
+        """
+        if self.values is not None:
+            return self.values
+        runner = self.runner
+        runner.done.synchronize()
+        reduced = runner.out[: self.count].tolist()
+        if runner.pending is self:
+            runner.pending = None
+        position = 1
+        num_zeros = None
+        if self.has_zeros:
+            num_zeros = int(reduced[position])
+            position += 1
+        total_tokens = None
+        if self.has_tokens:
+            total_tokens = int(reduced[position])
+            position += 1
+        nonfinite = 0
+        if self.has_predicate:
+            nonfinite = int(reduced[position])
+            position += 1
+        rerun = False
+        if self.has_rerun:
+            rerun = reduced[position] > 0
+            position += 1
+        if self.exit_time is not None:
+            _STEP_TAIL['exit'] = (reduced[position] > 0, self.exit_time[0])
+        self.values = (_grad_norm_on_host(reduced[0], total_tokens), num_zeros, rerun)
+        if nonfinite or (self.deferred and rerun):
+            runner.raise_withheld(nonfinite, rerun)
+        return self.values
+
+    def for_log(self, log_num_zeros: bool):
+        """``(grad_norm, num_zeros_in_grad)`` as train_step returns them without the readback."""
+        grad_norm, num_zeros, _ = self.resolve()
+        if log_num_zeros and num_zeros is not None:
+            num_zeros = float(np.float32(num_zeros))
+        return grad_norm, num_zeros
+
+
+def _resolve_step_tail_readback(cfg, grad_norm, num_zeros_in_grad):
+    """train_step's ``(grad_norm, num_zeros_in_grad)``, read from its step tail where the host
+    left that read for after the step (a ``_StepTailReadback``)."""
+    if isinstance(grad_norm, _StepTailReadback):
+        return grad_norm.for_log(cfg.optimizer.log_num_zeros_in_grad)
+    return grad_norm, num_zeros_in_grad
+
+
+class _StepTail:
+    """The step's tail after the DP grad sync, and its scalars in one all-reduce and one read.
+
+    On the current stream: the deferred rest of finalize_model_grads (``DeferredStepTail``), the
+    optimizer's grad-norm and zero-count terms, one world SUM all-reduce that also carries, as
+    the separate reductions it replaces would, the token count finalize_model_grads left, the
+    initial run's rerun request (any) and the exit-duration flag (any), then the grad norm and
+    the Adam grad scales from it. With --step-tail-cuda-graph, the first ``WARMUP_CALLS`` calls
+    run it eagerly, the next captures it once in a CUDA graph, where its shapes, addresses and
+    launches are fixed, and every later call replays that graph: no host work runs between its
+    launches. The host terms enter through a pinned buffer written before the replay, and the
+    reduced scalars leave through one written by it; the host reads them once, after the
+    optimizer's grad bookkeeping (``prepare_grads``), which runs while the replay does.
+
+    With --step-tail-device-predicate the captured tail also decides the update on the device:
+    the clip norm's one read of the reduced grads flags any NaN / Inf among them and the
+    all-reduce sums that flag over the world; a nonzero sum, or a rerun request, sets the
+    persistent ``skip`` flag every fused Adam launch of the step reads, so the update is
+    withheld on every rank without a host decision. A replayed step returns before its scalars
+    are read: the train loop reads them where it logs them (``_StepTailReadback``) and fails
+    there if the update was withheld, while the host issues the optimizer step and the next
+    work behind the graph instead of waiting on it.
+    """
+
+    WARMUP_CALLS = 2
+    """Eager calls before the capture (lazy initialization, the quantile routers' stacked
+    histogram)."""
+
+    MAX_SCALARS = 8
+
+    def __init__(self):
+        self.calls = 0
+        self.graph = None
+        self.key = None
+        self.host_in = None
+        self.out = None
+        self.done = None
+        self.tokens = None
+        self.result = None
+        self.host_state = ()
+        self.cast_in_shares = False
+        self.local_grad_stats = None
+        self.predicate_active = False
+        self.skip = None
+        self.local_nonfinite = None
+        self.pending = None
+
+    def raise_withheld(self, nonfinite, rerun):
+        """Fail a step whose update the device predicate withheld (every rank reads the same
+        reduced counts), naming what this rank flagged."""
+        local = bool(self.local_nonfinite is not None and self.local_nonfinite.item())
+        raise RuntimeError(
+            f"Rank {torch.distributed.get_rank()}: the step tail withheld this step's update: "
+            f"{nonfinite} non-finite flag(s) over the world"
+            + (", a result validation requested a rerun" if rerun else "")
+            + f"; NaN/Inf in this rank's clip-norm read of the reduced grads: {local}"
+        )
+
+    def resolve_pending(self):
+        """Read the last replayed step's scalars if the train loop has not."""
+        if self.pending is not None:
+            self.pending.resolve()
+
+    def _device(
+        self,
+        optimizer,
+        tail,
+        num_tokens,
+        local_grad_stats,
+        num_host,
+        prepare,
+        predicate=False,
+        rerun_slot=None,
+    ):
+        """The tail's device work.
+
+        With ``predicate``, ``local_grad_stats`` also returns the clip read's non-finite flag
+        (None: built here, after ``prepare_grads``), the reduced flags join the scalars after the
+        token count, and ``skip`` is set from them and the rerun request at host term
+        ``rerun_slot``.
+
+        Returns:
+            ``(grad_norm, number of scalars, has zero count, predicate)``.
+        """
+        if tail is not None:
+            tail.run(num_tokens)
+        if prepare:
+            assert not optimizer.prepare_grads(), "no grad scaler: the grads are never non-finite"
+            # The step consumes the update plan, so the capture reads this record of it.
+            self.cast_in_shares = self._grads_cast_in_shares(optimizer)
+        if local_grad_stats is None:
+            local_grad_stats = optimizer.local_grad_stats_launcher(with_nonfinite=True)
+            assert local_grad_stats is not None, "the device predicate needs the fused clip read"
+        stats = local_grad_stats()
+        norm_term, num_zeros = stats[0], stats[1]
+        device_terms = [norm_term] + ([num_zeros] if num_zeros is not None else [])
+        tokens_index = None
+        if num_tokens is not None:
+            tokens_index = len(device_terms)
+            device_terms.append(num_tokens)
+        if predicate:
+            self.local_nonfinite = stats[2]
+            device_terms.append(stats[2].to(torch.float64))
+        count = len(device_terms) + num_host
+        scalars = torch.empty(count, dtype=torch.float64, device='cuda')
+        for i, term in enumerate(device_terms):
+            scalars[i].copy_(term.reshape(()))
+        if num_host:
+            scalars[len(device_terms) :].copy_(self.host_in[:num_host], non_blocking=True)
+        torch.distributed.all_reduce(scalars, op=torch.distributed.ReduceOp.SUM)
+        self.out[:count].copy_(scalars, non_blocking=True)
+        if predicate:
+            withheld = scalars[len(device_terms) - 1 : len(device_terms)] > 0
+            if rerun_slot is not None:
+                host = len(device_terms) + rerun_slot
+                withheld = withheld | (scalars[host : host + 1] > 0)
+            self.skip.copy_(withheld)
+        if num_tokens is not None:
+            num_tokens.copy_(scalars[tokens_index])
+            scale_grads_by_num_tokens(tail.model, num_tokens)
+        grad_norm = optimizer.reduced_grad_norm(scalars[0:1].to(torch.float32))
+        optimizer.prepare_adam_grad_scales(grad_norm)
+        return grad_norm, count, num_zeros is not None, predicate
+
+    @staticmethod
+    def _grads_cast_in_shares(optimizer) -> bool:
+        """Whether every chained optimizer with params casts its grads in its shares: then
+        ``prepare_grads`` launches nothing and the grads the norm reads stay in place."""
+        return all(
+            getattr(opt, 'grads_cast_in_shares', False)
+            for opt in optimizer.chained_optimizers
+            if not getattr(opt, 'is_stub_optimizer', False) and opt.get_parameters()
+        )
+
+    def _try_capture(self, cfg, optimizer, tail, num_host, key, rerun_slot):
+        """On the capture step: capture the tail and replay it, and return its device result;
+        run it eagerly where the norm's fused read cannot be captured; None (nothing ran) where
+        it does not qualify. Never tried again after this step; where it is not captured, it
+        warns why."""
+        predicate = cfg.train.step_tail_device_predicate
+
+        def not_captured(reason):
+            logger.warning(
+                "--step-tail-cuda-graph%s is set but not applied: %s. The step tail runs "
+                "eagerly.",
+                " (and with it --step-tail-device-predicate)" if predicate else "",
+                reason,
+            )
+
+        # Timers below log level 1 are no-ops; finish_grad_norm_fp32 stays on the device.
+        reason = None
+        if cfg.logger.timing_log_level > 0:
+            reason = "--timing-log-level is above 0"
+        elif multi_tensor_scale_tensor_impl is None:
+            reason = "Transformer Engine has no multi_tensor_scale_tensor"
+        elif not self.cast_in_shares:  # as the last prepare_grads left it
+            reason = (
+                "the grads are not left uncast for the deferred param updates "
+                "(--overlap-param-update-with-forward did not apply)"
+            )
+        if reason is not None:
+            not_captured(reason)
+            return None
+        # Host bookkeeping only (the grads are cast in the shares): it may precede the tail.
+        assert not optimizer.prepare_grads(), "no grad scaler: the grads are never non-finite"
+        num_tokens = None if tail is None else tail.num_tokens
+        local_grad_stats = optimizer.local_grad_stats_launcher(with_nonfinite=predicate)
+        if local_grad_stats is None:
+            not_captured(
+                "one fused launch cannot read the grad norm and the zero count (the CuTe DSL "
+                "kernels did not load, or the zero count's regions are not the norm's grads)"
+            )
+            return self._device(
+                optimizer, tail, num_tokens, optimizer.local_grad_stats, num_host, False
+            )
+        if num_tokens is not None:
+            self.tokens = num_tokens.clone()
+        if predicate:
+            self.skip = torch.zeros(1, dtype=torch.int32, device='cuda')
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(
+            graph, stream=get_shared_capture_stream(), capture_error_mode='thread_local'
+        ):
+            self.result = self._device(
+                optimizer,
+                tail,
+                self.tokens,
+                local_grad_stats,
+                num_host,
+                False,
+                predicate,
+                rerun_slot,
+            )
+        # The host state the capture left for the step, set again after every replay.
+        self.host_state = [
+            (opt, 'adam_grad_scale', opt.adam_grad_scale) for opt in optimizer.chained_optimizers
+        ]
+        if tail is not None:
+            self.host_state += [
+                (chunk, 'pending_grad_scaling', getattr(chunk, 'pending_grad_scaling', None))
+                for chunk in tail.model
+            ]
+        # The graph reads the launcher's table and buffers: they live as long as it does.
+        self.graph, self.key, self.local_grad_stats = graph, key, local_grad_stats
+        if predicate:
+            # From here the graph flags non-finite grads and the fused Adam reads its verdict.
+            self.predicate_active = True
+            for opt in optimizer.chained_optimizers:
+                if hasattr(opt, 'update_skip_flag'):
+                    opt.update_skip_flag = self.skip
+        graph.replay()
+        mark_quantile_bounds_validated()
+        return self.result
+
+    def __call__(self, cfg, optimizer, rerun_state_machine, deferred_tails):
+        """Run the step tail.
+
+        Returns:
+            ``(grad_norm, grad_norm_float)``: the grad norm as the device tensor
+            ``get_grad_norm`` returns and as the float its ``.item()`` gives (the same fp32
+            operations on the host), or, for a replay that decides the update on the device,
+            the ``_StepTailReadback`` that reads it after the step.
+        """
+        assert len(deferred_tails) <= 1, "one grad scaling per step"
+        # The previous step's scalars are read before its buffers are written again.
+        self.resolve_pending()
+        tail = deferred_tails[0] if deferred_tails else None
+        num_tokens = None if tail is None else tail.num_tokens
+        host_terms, rerun, train_time = _step_tail_host_terms(cfg, rerun_state_machine)
+        if self.out is None:
+            self.host_in = torch.zeros(self.MAX_SCALARS, dtype=torch.float64, pin_memory=True)
+            self.out = torch.zeros(self.MAX_SCALARS, dtype=torch.float64, pin_memory=True)
+            self.done = torch.cuda.Event()
+        assert len(host_terms) + 4 <= self.MAX_SCALARS
+        # The previous step's copies of these buffers finished before its host read.
+        self.host_in.numpy()[: len(host_terms)] = host_terms
+        rerun_slot = 0 if rerun else None
+        key = (
+            id(optimizer),
+            None if tail is None else tuple(map(id, tail.model)),
+            num_tokens is not None,
+            len(host_terms),
+        )
+        result = None
+        replayed = False
+        if self.graph is not None and key == self.key:
+            if self.tokens is not None:
+                self.tokens.copy_(num_tokens)
+            self.graph.replay()
+            assert not optimizer.prepare_grads(), "no grad scaler: the grads are never non-finite"
+            assert self._grads_cast_in_shares(optimizer), "the update plan changed under the graph"
+            for obj, name, value in self.host_state:
+                setattr(obj, name, value)
+            result = self.result
+            replayed = True
+        elif (
+            cfg.train.step_tail_cuda_graph
+            and self.graph is None
+            and self.calls == self.WARMUP_CALLS
+        ):
+            result = self._try_capture(cfg, optimizer, tail, len(host_terms), key, rerun_slot)
+        if result is None:
+            # Eager; once the graph decides on the device, so does this step.
+            result = self._device(
+                optimizer,
+                tail,
+                num_tokens,
+                None if self.predicate_active else optimizer.local_grad_stats,
+                len(host_terms),
+                True,
+                self.predicate_active,
+                rerun_slot,
+            )
+        grad_norm, count, has_zeros, predicate = result
+        self.calls += 1
+        self.done.record()
+        deferred = replayed and predicate
+        readback = _StepTailReadback(
+            self,
+            count,
+            has_zeros,
+            num_tokens is not None,
+            rerun,
+            (train_time,) if cfg.train.exit_duration_in_mins else None,
+            predicate,
+            deferred,
+        )
+        if deferred:
+            # Every rank goes on without a rerun; a requested one fails the readback, and the
+            # device predicate already withheld the update.
+            if rerun:
+                rerun_state_machine.set_reduced_rerun_request(False)
+            # count_zeros hands it on; the count is read with the grad norm.
+            optimizer.set_reduced_num_zeros(readback)
+            self.pending = readback
+            return grad_norm, readback
+        grad_norm_float, num_zeros, any_rerun = readback.resolve()
+        if rerun:
+            rerun_state_machine.set_reduced_rerun_request(any_rerun)
+        optimizer.set_reduced_num_zeros(num_zeros)
+        return grad_norm, grad_norm_float
+
+
+_STEP_TAIL_RUNNER = _StepTail()
+"""Per process: the step tail train_step runs where ``_step_tail_supported``."""
+
+
 def train_step(
     forward_step_func,
     data_iterator,
@@ -3156,7 +3616,16 @@ def train_step(
                                      (iteration + 1) % checkpoint.save_wgrads_interval == 0)
     save_dgrads_in_this_iteration = (checkpoint.save_dgrads_interval is not None and
                                      (iteration + 1) % checkpoint.save_dgrads_interval == 0)
+    # The step's tail and its scalars in one all-reduce (_StepTail); the host grad norm then.
+    step_tail = _step_tail_supported(cfg, optimizer)
+    grads_prepared = False
+    grad_norm = grad_norm_float = None
     while rerun_state_machine.should_run_forward_backward(rerun_data_iterator):
+        if grads_prepared:
+            # The forward-backward reruns: the prepared step is not taken.
+            optimizer.discard_prepared_grads()
+            grads_prepared = False
+
         # Set grad to zero.
         for model_chunk in model:
             model_chunk.zero_grad_buffer()
@@ -3207,8 +3676,19 @@ def train_step(
             forward_pre_hook_enabled = len(model[0].remove_forward_pre_hook_handles) > 0
             full_cg_captured = FullCudaGraphWrapper.cuda_graph.get("training") is not None
             if forward_pre_hook_enabled or full_cg_captured:
+                if full_cg_captured:
+                    # A replayed graph runs no param-gather hook that could issue deferred
+                    # param updates: complete them before staging.
+                    for optim_instance in mxfp8_overlap_optimizers:
+                        optim_instance.flush_deferred_param_updates()
                 for optim_instance in mxfp8_overlap_optimizers:
                     optim_instance._copy_main_params_to_param_buffer()
+                # The previous step's deferred param updates run on a side stream; each bucket
+                # group's param all-gather waits on its update.
+                issue_deferred_param_updates(mxfp8_overlap_optimizers)
+            else:
+                for optim_instance in mxfp8_overlap_optimizers:
+                    optim_instance.flush_deferred_param_updates()
 
         if getattr(config, "sequence_packing_scheduler", None) is not None:
             if not has_wrapped_data_iterator:
@@ -3264,7 +3744,14 @@ def train_step(
             if isinstance(model[0], FullyShardedDataParallelV2)
             else nullcontext()
         )
-        with grad_context, tensor_metric_context, _fb_cm, gradient_finalization_context:
+        step_tail_cm = defer_step_tail() if step_tail else nullcontext([])
+        with (
+            grad_context,
+            tensor_metric_context,
+            _fb_cm,
+            gradient_finalization_context,
+            step_tail_cm as deferred_tails,
+        ):
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
                 data_iterator=forward_backward_data_iterator,
@@ -3297,6 +3784,12 @@ def train_step(
         for model_chunk in model:
             model_chunk.force_all_reduce = False
 
+        if step_tail:
+            grad_norm, grad_norm_float = _STEP_TAIL_RUNNER(
+                cfg, optimizer, rerun_state_machine, deferred_tails
+            )
+            grads_prepared = True
+
     def _save_state_dict(attr_name, label):
         # Collect state_dict of the given attribute for each parameter.
         state_dict = defaultdict(dict)
@@ -3317,6 +3810,8 @@ def train_step(
 
     should_checkpoint, should_exit, exit_code = rerun_state_machine.should_checkpoint_and_exit()
     if should_exit:
+        if grads_prepared:
+            optimizer.discard_prepared_grads()
         return {}, True, should_checkpoint, should_exit, exit_code, None, None, 0, None, scheduled_num_microbatches
 
     # Empty unused memory.
@@ -3344,6 +3839,20 @@ def train_step(
             pg_collection=metric_pg_collection,
         )
 
+    # The params norm of the previous iteration, whose deferred updates this forward applied.
+    compute_params_norm = _deferred_params_norm.pop('compute', None)
+    if compute_params_norm is not None:
+        for optim_instance in getattr(optimizer, 'chained_optimizers', [optimizer]):
+            if isinstance(optim_instance, DistributedOptimizer):
+                optim_instance.flush_deferred_param_updates()
+        squared_norm = compute_params_norm()
+        _deferred_params_norm['squared'] = torch.empty(
+            squared_norm.shape, dtype=squared_norm.dtype, pin_memory=True
+        )
+        _deferred_params_norm['squared'].copy_(squared_norm, non_blocking=True)
+        _deferred_params_norm['copied'] = torch.cuda.Event()
+        _deferred_params_norm['copied'].record()
+
     # Update parameters.
 
     timers('optimizer', log_level=1).start(barrier=config.barrier_with_L1_time)
@@ -3352,7 +3861,12 @@ def train_step(
         if _otel_sg_enabled('optimizer') and _otel_step_tracer is not None else nullcontext()
     )
     with _opt_cm as _opt_span:
-        update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        if grads_prepared:
+            update_successful, grad_norm, num_zeros_in_grad = (
+                optimizer.step_with_prepared_grads(False, grad_norm)
+            )
+        else:
+            update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         if _opt_span is not None:
             _otel_set_attrs(_opt_span, {
                 "megatron.update_successful": bool(update_successful),
@@ -3381,18 +3895,32 @@ def train_step(
     # tokens (replicate dp_cp would report a 1/gtp_remat subsample -> per-step noisy). Display-only.
     dp_cp_group = getattr(pg_collection, 'dp_cp_gtp_remat', None) or pg_collection.dp_cp
     is_last_stage = is_pp_last_stage(pg_collection.pp)
-    # when freezing sub-models we may have a mixture of successful and unsucessful ranks,
-    # so we must gather across mp ranks
-    if cfg.train.check_optimizer_step_success:
-        update_successful = logical_and_across_model_parallel_group(update_successful, group=mp_group)
-    # grad_norm and num_zeros_in_grad will be None on ranks without trainable params,
-    # so we must gather across mp ranks
-    if not cfg.train.skip_sync_grad_norm_across_mp:
-        grad_norm = reduce_max_stat_across_model_parallel_group(grad_norm, group=mp_group)
-    if cfg.optimizer.log_num_zeros_in_grad:
-        num_zeros_in_grad = reduce_max_stat_across_model_parallel_group(
-            num_zeros_in_grad, group=mp_group
-        )
+    if step_tail:
+        # Every rank took these from the step's one all-reduce, and its update cannot fail
+        # (_step_tail_supported): the model-parallel MIN and MAX below would return them as they
+        # are, the stats as fp32.
+        assert update_successful
+        grad_norm = grad_norm_float
+        if isinstance(grad_norm_float, _StepTailReadback):
+            # Read with the grad norm after the step (_resolve_step_tail_readback).
+            num_zeros_in_grad = None
+        elif cfg.optimizer.log_num_zeros_in_grad:
+            num_zeros_in_grad = float(np.float32(num_zeros_in_grad))
+    else:
+        # when freezing sub-models we may have a mixture of successful and unsucessful ranks,
+        # so we must gather across mp ranks
+        if cfg.train.check_optimizer_step_success:
+            update_successful = logical_and_across_model_parallel_group(
+                update_successful, group=mp_group
+            )
+        # grad_norm and num_zeros_in_grad will be None on ranks without trainable params,
+        # so we must gather across mp ranks
+        if not cfg.train.skip_sync_grad_norm_across_mp:
+            grad_norm = reduce_max_stat_across_model_parallel_group(grad_norm, group=mp_group)
+        if cfg.optimizer.log_num_zeros_in_grad:
+            num_zeros_in_grad = reduce_max_stat_across_model_parallel_group(
+                num_zeros_in_grad, group=mp_group
+            )
 
     # Vision momentum.
     if cfg.train.vision_pretraining_type == "dino":
@@ -3475,6 +4003,55 @@ def _get_indexer_logging_layer_counts(model_config) -> tuple[int, int | None]:
     return tracker_layers, 0 if transformer_cfg.csa_dense_mode else indexer_layers
 
 
+def _zero_loss_sum() -> torch.Tensor:
+    """A fresh loss sum for training_log, filled on the device (no host copy, no sync)."""
+    return torch.zeros(1, dtype=torch.float, device='cuda')
+
+
+class _DeferredLogLine:
+    """training_log's stdout line, completed once its loss sums reach the host.
+
+    ``defer`` stacks the line's loss sums into one device tensor and starts one non-blocking
+    copy of it to pinned memory, instead of one ``.item()`` (a stream sync) per key; the
+    previous deferred line is printed first. ``flush`` waits for that copy and hands the host
+    values to the line's ``emit``. The values are those ``.item()`` would return; with
+    ``--defer-loss-log-reads`` only the moment the line prints moves, to the next log point.
+    """
+
+    def __init__(self):
+        self.pending = None
+
+    def defer(self, loss_sums: list, emit: Callable[[list], None]) -> None:
+        """Print the pending line, then start the read of ``loss_sums`` (one-element tensors)
+        and hold ``emit`` for the next ``flush``."""
+        self.flush()
+        host = copied = None
+        if loss_sums:
+            assert all(t.numel() == 1 for t in loss_sums), "a logged loss sum is one scalar"
+            # cat promotes exactly (bf16/fp32 -> fp32), and fp64 holds any of them exactly:
+            # the host floats equal what ``.item()`` returns.
+            stacked = torch.cat([t.detach().reshape(1) for t in loss_sums]).to(torch.float64)
+            host = torch.empty(len(loss_sums), dtype=torch.float64, pin_memory=True)
+            host.copy_(stacked, non_blocking=True)
+            copied = torch.cuda.Event()
+            copied.record()
+        self.pending = (host, copied, emit)
+
+    def flush(self) -> None:
+        """Print the pending line, if any."""
+        if self.pending is None:
+            return
+        host, copied, emit = self.pending
+        self.pending = None
+        if copied is not None:
+            copied.synchronize()
+        emit([] if host is None else host.tolist())
+
+
+_DEFERRED_LOG_LINE = _DeferredLogLine()
+"""Per process: the training_log line whose loss sums are still being read."""
+
+
 def training_log(
     loss_dict,
     total_loss_dict,
@@ -3530,10 +4107,10 @@ def training_log(
     got_nan = False
     for key in loss_dict:
         if not skipped_iter:
-            total_loss_dict[key] = (
-                total_loss_dict.get(key, torch.tensor([0.0], dtype=torch.float, device='cuda'))
-                + loss_dict[key]
-            )
+            # A missing sum starts from a device fill, not a host tensor copied in (a sync).
+            if key not in total_loss_dict:
+                total_loss_dict[key] = _zero_loss_sum()
+            total_loss_dict[key] = total_loss_dict[key] + loss_dict[key]
         else:
             value = loss_dict[key].float().sum().item()
             is_nan = value == float('inf') or value == -float('inf') or value != value
@@ -3847,35 +4424,30 @@ def training_log(
             log_string += f' learning rate: {learning_rate:.6E} |'
         log_string += f' global batch size: {batch_size:5d} |'
 
-        # OTel: snapshot the accumulator state BEFORE it is torn down. The loop directly
-        # below zeroes each loss tensor when should_reset, and the should_reset block
-        # further down zeroes advanced/skipped/nan_iters -- so anything read after that
-        # point sees 0.0 loss and 0 skipped iterations on EVERY export, which is exactly
-        # what the metrics emission (further below, where the other emission inputs like
-        # `throughput` are in scope) used to do. Take the values here and emit them there.
-        # The .item() is a device sync, so it stays inside the telemetry guard and is not
-        # paid at all when telemetry is off -- the same guard the emission itself uses.
+        # OTel: snapshot the accumulator state BEFORE it is torn down. The loss sums are
+        # zeroed just below when should_reset, and the should_reset block further down zeroes
+        # advanced/skipped/nan_iters -- so anything read after that point sees 0.0 loss and 0
+        # skipped iterations on EVERY export. The losses reach the emission through the
+        # deferred line (its averages); the skipped count is taken here.
         _otel_telemetry_log = get_telemetry()
-        _otel_loss_snapshot = None
         _otel_skipped_iters_snapshot = 0
         if _otel_telemetry_log is not None and _otel_telemetry_log.is_exporting:
-            _meta_keys = (advanced_iters_key, skipped_iters_key, nan_iters_key)
-            _loss_keys = [k for k in total_loss_dict if k not in _meta_keys]
-            if _loss_keys:
-                _otel_loss_snapshot = total_loss_dict[_loss_keys[0]].item() / float(
-                    max(1, total_loss_dict.get(advanced_iters_key, 1))
-                )
             _otel_skipped_iters_snapshot = int(total_loss_dict.get(skipped_iters_key, 0))
 
-        for key in total_loss_dict:
-            if key not in [advanced_iters_key, skipped_iters_key, nan_iters_key]:
-                avg = total_loss_dict[key].item() / float(
-                    max(1, total_loss_dict[advanced_iters_key])
-                )
-                if avg >= 0.0:
-                    log_string += ' {}: {:.6E} |'.format(key, avg)
-                if should_reset:
-                    total_loss_dict[key] = torch.tensor([0.0], dtype=torch.float, device='cuda')
+        # The loss sums leave the device in one non-blocking copy (_DeferredLogLine); the
+        # line that prints them is completed below, or at the next log point with
+        # --defer-loss-log-reads.
+        loss_keys = [
+            key
+            for key in total_loss_dict
+            if key not in [advanced_iters_key, skipped_iters_key, nan_iters_key]
+        ]
+        loss_sums = [total_loss_dict[key] for key in loss_keys]
+        loss_divisor = float(max(1, total_loss_dict[advanced_iters_key]))
+        if should_reset:
+            for key in loss_keys:
+                total_loss_dict[key] = _zero_loss_sum()
+        loss_string_at = len(log_string)
         if cfg.model.transformer.num_moe_experts is not None and moe_log_string:
             log_string += moe_log_string
         log_string += f' loss scale: {loss_scale:.1f} |'
@@ -3915,30 +4487,47 @@ def training_log(
         callback_manager.callback_context.throughput = throughput if cfg.logger.log_throughput else None
         callback_manager.trigger("on_log")
         log_string += "".join(log_fragments)
-        print_rank_last(log_string)
+        head, tail = log_string[:loss_string_at], log_string[loss_string_at:]
 
-        # OTel: emit training metrics at log interval (export rank only). Loss and
-        # skipped-iteration counts come from the snapshot taken above, before the
-        # accumulators were reset; everything else is still live at this point.
+        # OTel: emit training metrics at log interval (export rank only), with the line. The
+        # skipped-iteration count comes from the snapshot taken above, before the accumulators
+        # were reset; everything else is taken now.
+        otel_metrics = None
         if _otel_telemetry_log is not None and _otel_telemetry_log.is_exporting:
-            from megatron.core.telemetry.training_metrics import record_training_metrics
-            _avg_loss = _otel_loss_snapshot
-            _tokens_per_sec = (
-                batch_size * get_training_data_sequence_length(cfg) / elapsed_time_per_iteration
-                if elapsed_time_per_iteration > 0 else None
-            )
-            _mem_gb = torch.cuda.max_memory_allocated() / (1024 ** 3) if torch.cuda.is_available() else None
-            record_training_metrics(
+            otel_metrics = dict(
                 meter=_otel_telemetry_log.meter,
                 step_duration_ms=elapsed_time_per_iteration * 1000.0,
-                loss=_avg_loss,
                 throughput_tflops=throughput if cfg.logger.log_throughput else None,
                 grad_norm=grad_norm,
                 learning_rate=learning_rate,
                 skipped_iters=_otel_skipped_iters_snapshot,
-                tokens_per_sec=_tokens_per_sec,
-                memory_allocated_gb=_mem_gb,
+                tokens_per_sec=(
+                    batch_size * get_training_data_sequence_length(cfg) / elapsed_time_per_iteration
+                    if elapsed_time_per_iteration > 0 else None
+                ),
+                memory_allocated_gb=(
+                    torch.cuda.max_memory_allocated() / (1024 ** 3)
+                    if torch.cuda.is_available() else None
+                ),
             )
+
+        def emit(sums):
+            """Print the line with the loss averages; the OTel metrics go with it."""
+            averages = [total / loss_divisor for total in sums]
+            losses = ''.join(
+                ' {}: {:.6E} |'.format(key, avg)
+                for key, avg in zip(loss_keys, averages)
+                if avg >= 0.0
+            )
+            print_rank_last(head + losses + tail)
+            if otel_metrics is not None:
+                from megatron.core.telemetry.training_metrics import record_training_metrics
+
+                record_training_metrics(loss=averages[0] if averages else None, **otel_metrics)
+
+        _DEFERRED_LOG_LINE.defer(loss_sums, emit)
+        if not cfg.logger.defer_loss_log_reads:
+            _DEFERRED_LOG_LINE.flush()
 
         reported_memory_in_this_iteration = False
         if report_memory_flag:
@@ -3973,6 +4562,21 @@ def training_log(
         timers.log(timers_to_log, normalizer=cfg.logger.log_interval, reset=should_reset)
 
     return report_memory_flag
+
+
+# --log-params-norm with deferred param updates (DistributedOptimizer): 'compute' is set at the
+# log point of an iteration whose updates are deferred and run by the next train_step after its
+# forward; that step leaves the squared norm in pinned memory under 'squared' for the next log
+# point, with the event that completes its device-to-host copy under 'copied'.
+_deferred_params_norm = {}
+
+
+def _optimizer_defers_param_updates(optimizer) -> bool:
+    """Whether the last optimizer step left param updates for the next forward."""
+    return any(
+        getattr(optim_instance, '_pending_param_updates', None)
+        for optim_instance in getattr(optimizer, 'chained_optimizers', [optimizer])
+    )
 
 
 def _should_compute_params_norm(args, iteration, is_first_iteration):
@@ -4440,16 +5044,22 @@ def checkpoint_and_decide_exit(
 
     # Exit based on duration.
     if cfg.train.exit_duration_in_mins:
-        train_time = (time.time() - _TRAIN_START_TIME) / 60.0
-        done_cuda = torch.tensor(
-            [train_time > cfg.train.exit_duration_in_mins], dtype=torch.int, device='cuda'
-        )
-        # MAX all-reduce so every rank makes the SAME exit decision despite each
-        # reading its own wall-clock (a determinism guarantee, not a sync point).
-        # ~0.1ms and left unspanned: the GPU is already drained by here, and the
-        # real post-checkpoint wait is the cross-rank save skew at timers.log.
-        torch.distributed.all_reduce(done_cuda, op=torch.distributed.ReduceOp.MAX)
-        done = done_cuda.item()
+        _STEP_TAIL_RUNNER.resolve_pending()
+        reduced = _STEP_TAIL.pop('exit', None)
+        if reduced is not None:
+            # Decided on every rank's clock by the training step's one all-reduce.
+            done, train_time = reduced
+        else:
+            train_time = (time.time() - _TRAIN_START_TIME) / 60.0
+            done_cuda = torch.tensor(
+                [train_time > cfg.train.exit_duration_in_mins], dtype=torch.int, device='cuda'
+            )
+            # MAX all-reduce so every rank makes the SAME exit decision despite each
+            # reading its own wall-clock (a determinism guarantee, not a sync point).
+            # ~0.1ms and left unspanned: the GPU is already drained by here, and the
+            # real post-checkpoint wait is the cross-rank save skew at timers.log.
+            torch.distributed.all_reduce(done_cuda, op=torch.distributed.ReduceOp.MAX)
+            done = done_cuda.item()
         if done:
             if cfg.checkpoint.save and not saved_checkpoint:
                 save_checkpoint_and_time(
@@ -5077,6 +5687,11 @@ def train(
                         _step_span, {'megatron.skipped': bool(skipped_iter)}
                     )
 
+            if callback_manager.has_callbacks("on_train_step_end"):
+                # Callbacks see the step tail's scalars, read now if train_step left them.
+                grad_norm, num_zeros_in_grad = _resolve_step_tail_readback(
+                    cfg, grad_norm, num_zeros_in_grad
+                )
             callback_manager.callback_context.loss_dict = loss_dict
             callback_manager.callback_context.grad_norm = grad_norm
             callback_manager.callback_context.skipped_iter = bool(skipped_iter)
@@ -5242,11 +5857,31 @@ def train(
                 # (~1.5s cold on the first iteration, ~10ms steady). Kept as a real
                 # cost span (it stalls the critical path), unlike passive monitors.
                 with _otel_managed_span('step', 'megatron.train.params_norm', is_goodput_span=True):
-                    params_norm = calc_params_l2_norm(model, pg_collection=pg_collection)
+                    if _optimizer_defers_param_updates(optimizer):
+                        # This iteration's updates run in the next forward: its norm is taken
+                        # there and printed at the next log point; print the previous one now.
+                        squared_norm = _deferred_params_norm.pop('squared', None)
+                        if squared_norm is not None:
+                            _deferred_params_norm.pop('copied').synchronize()
+                        params_norm = (
+                            None if squared_norm is None else squared_norm.item() ** 0.5
+                        )
+                        _deferred_params_norm['compute'] = functools.partial(
+                            calc_params_l2_norm,
+                            model,
+                            pg_collection=pg_collection,
+                            return_squared_tensor=True,
+                        )
+                    else:
+                        params_norm = calc_params_l2_norm(model, pg_collection=pg_collection)
             if optimizer is not None:
                 learning_rate = get_canonical_lr_for_logging(optimizer.param_groups)
             else:
                 learning_rate = None
+            # The step tail's scalars, where train_step left their read for after the step.
+            grad_norm, num_zeros_in_grad = _resolve_step_tail_readback(
+                cfg, grad_norm, num_zeros_in_grad
+            )
             # Per-iteration logging (throughput calc, tensorboard/wandb writes) --
             # uninstrumented per-iteration overhead outside the train_step span.
             with _otel_managed_span('step', 'megatron.train.log', is_goodput_span=True):
@@ -5353,6 +5988,9 @@ def train(
         )
         if should_exit:
             break
+
+    # The last log point's line, which no later log point prints.
+    _DEFERRED_LOG_LINE.flush()
 
     # Early-exit paths (exit-duration / exit-interval / signal handler) sys.exit()
     # below before the normal-path logging, so record the train-loop finish time here.

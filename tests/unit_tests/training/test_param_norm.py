@@ -69,6 +69,63 @@ def _fill_parameters_with_ones(model: GPTModel) -> None:
             param.fill_(1.0)
 
 
+@pytest.mark.parametrize("group_size", (2, 4))
+def test_param_norm_excludes_nonzero_gtp_padding_across_ranks(group_size):
+    """Changing padding/shard count must not change the logical parameter norm."""
+    logical = torch.arange(1, 11, dtype=torch.float32).reshape(5, 2)
+    padded = torch.full((4 * group_size, 2), 100.0, dtype=torch.bfloat16)
+    padded[:5] = logical
+    squared_norm = 0.0
+    for rank in range(group_size):
+        param = padded[4 * rank : 4 * (rank + 1)].clone()
+        param.pad_length = 4 * group_size - 5
+        param.group = SimpleNamespace(size=lambda: group_size, rank=lambda: rank)
+        # A whole FP32 master or converted compute copy need not retain metadata.
+        data = param.float()
+        original_data = data.clone()
+        unpadded = common_utils._get_unpadded_param_data(param, data)
+        if rank >= 2:
+            assert unpadded is None  # Padding can occupy entire trailing ranks.
+        else:
+            assert unpadded.numel() == (8 if rank == 0 else 2)
+            assert unpadded.data_ptr() == data.data_ptr()
+            squared_norm += unpadded.square().sum().item()
+        torch.testing.assert_close(data, original_data)
+        torch.testing.assert_close(param.float(), original_data)
+
+    assert squared_norm == logical.square().sum().item()
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "padding", "expected"),
+    ((0, 2, 0, [3.0, 4.0]), (1, 4, 2, [4.0]), (2, 8, 6, []), (8, 8, 0, [])),
+    ids=("no-padding-in-fragment", "crosses-padding", "all-padding", "empty"),
+)
+def test_param_norm_uses_optimizer_fragment_padding(start, end, padding, expected):
+    param = torch.tensor([[3.0, 4.0], [100.0, 100.0], [100.0, 100.0], [100.0, 100.0]])
+    param.pad_length = 3
+    param.group = SimpleNamespace(size=lambda: 2, rank=lambda: 1)
+    data = param.flatten()[start:end].clone()
+    # DistributedOptimizer stamps each fragment, including explicit zero padding.
+    data.gtp_pad_zeros = padding
+    original_data = data.clone()
+
+    unpadded = common_utils._get_unpadded_param_data(param, data)
+
+    if expected:
+        torch.testing.assert_close(unpadded.flatten(), torch.tensor(expected))
+        assert unpadded.data_ptr() == data.data_ptr()
+    else:
+        assert unpadded is None
+    torch.testing.assert_close(data, original_data)
+
+
+def test_param_norm_preserves_unpadded_data_and_skips_absent_owner():
+    param = torch.tensor([[3.0, 4.0]])
+    assert common_utils._get_unpadded_param_data(param, param) is param
+    assert common_utils._get_unpadded_param_data(param, None) is None
+
+
 def test_mimo_param_norm_skips_frozen_pp1_module(monkeypatch):
     class _ProcessGroup:
         def size(self):

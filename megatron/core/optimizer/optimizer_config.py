@@ -451,6 +451,37 @@ class OptimizerConfig:
     optimizer_cuda_graph: bool = False
     """If true, enables CUDA graph for optimizer step."""
 
+    fold_per_token_grad_scale: bool = False
+    """If true, with per-token loss normalization and only distributed optimizers, defer the
+    1/num_tokens gradient scaling from finalize_model_grads into the optimizer step: the grad
+    norm is multiplied by it and the clip pass (or one scale pass without clipping) applies it
+    to the fp32 main grads, which saves a full pass over the grad buffers. Model grads then stay
+    unscaled until the optimizer step, so anything that reads them in between sees unscaled
+    values. Not applied with DSA indexer gradient clipping or a full-iteration CUDA graph."""
+
+    use_cute_dsl_multi_tensor: bool = False
+    """If true, run the fp32 multi-tensor Adam and L2-norm calls as one persistent CuTe DSL
+    launch per tensor list instead of Transformer Engine's chunked launches. Needs an SM100+
+    GPU and ``nvidia-cutlass-dsl``; falls back to Transformer Engine otherwise."""
+
+    overlap_param_update_with_forward: bool = False
+    """If true, the distributed optimizer defers each DDP bucket group's Adam update, grad-buffer
+    zeroing and param-buffer staging to a side stream during the next forward pass, where that
+    group's param all-gather waits on it, instead of running them at the end of the step. The
+    bucket groups of the first forward blocks are still updated at the step end. Requires
+    ``use_cute_dsl_multi_tensor``, the distributed optimizer with Adam in AdamW mode,
+    ``overlap_param_gather``, ``reuse_grad_buf_for_mxfp8_param_ag``, bf16 without a loss scale,
+    bf16 grads, and no precision-aware optimizer, optimizer CUDA graph, ``embedding_min_norm``,
+    Megatron FSDP, full-iteration CUDA graph or separately clipped MTP heads (checked at
+    startup). Where it still cannot apply (the CuTe DSL kernels do not load, the wrapped
+    optimizer is not Transformer Engine's FP32 FusedAdam), it warns and the step runs as usual.
+    Each group's update is one fused Adam launch per param group that reads its bf16 grads in
+    place, applies the clip coefficient in registers, writes the bf16 param-buffer staging and
+    leaves the params-norm partials --log-params-norm reads; the clip norm reads the bf16 grads
+    in place, so no fp32 grad copy, clip-scaling pass, staging copy or params-norm pass remains.
+    Results can differ from the serial step in the last bit: on bf16 grads the Adam terms
+    contract into FMAs differently, and the clip norm sums in another fp32 order."""
+
     def validate(self) -> None:
         """Check optimizer-local settings without modifying the config."""
 
@@ -596,6 +627,34 @@ class OptimizerConfig:
             assert (
                 self.overlap_param_gather
             ), 'Must use --overlap-param-gather-with-optimizer-step with --overlap-param-gather'
+
+        if self.overlap_param_update_with_forward:
+            # The deferred updates are the distributed optimizer's FP32 AdamW, issued where
+            # train_step stages the reused MXFP8 param buffers of overlapped param gathers,
+            # with the grad scale handed over instead of a loss scaler.
+            unmet = [
+                requirement
+                for requirement, met in (
+                    ("--use-cute-dsl-multi-tensor", self.use_cute_dsl_multi_tensor),
+                    ("--optimizer adam", self.optimizer == 'adam'),
+                    ("decoupled weight decay (AdamW)", self.decoupled_weight_decay),
+                    (
+                        "--use-distributed-optimizer (not the layer-wise one)",
+                        self.use_distributed_optimizer
+                        and not self.use_layer_wise_distributed_optimizer,
+                    ),
+                    ("--overlap-param-gather", self.overlap_param_gather),
+                    ("--reuse-grad-buf-for-mxfp8-param-ag", self.reuse_grad_buf_for_mxfp8_param_ag),
+                    ("--bf16", self.bf16),
+                    ("no --loss-scale", self.loss_scale is None),
+                    ("no --use-precision-aware-optimizer", not self.use_precision_aware_optimizer),
+                    ("no --optimizer-cuda-graph", not self.optimizer_cuda_graph),
+                    ("no --embedding-min-norm", self.embedding_min_norm is None),
+                )
+                if not met
+            ]
+            if unmet:
+                raise ValueError("--overlap-param-update-with-forward requires " + ", ".join(unmet))
 
     def validate_run(
         self,

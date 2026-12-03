@@ -1,7 +1,8 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import logging
 import math
-from typing import List, Optional, Tuple, Union
+from typing import Callable, List, Optional, Tuple, Union
 
 import torch
 
@@ -72,6 +73,9 @@ else:
     ) = (None, None, None, None, None, None, None, None, False, None, None)
     fused_topk_with_score_function_supports_qb = False
     fused_topk_with_aux_loss_scores = None
+
+
+logger = logging.getLogger(__name__)
 
 
 def switch_load_balancing_loss_func(
@@ -1473,6 +1477,44 @@ def get_updated_expert_bias(
             expert_bias + update_direction.to(dtype=expert_bias.dtype) * expert_bias_update_rate
         )
         return updated_expert_bias
+
+
+_QUANTILE_UPDATE_KERNELS: list = []
+"""The CuTe DSL quantile-update kernel module once loaded, or None once it failed to load."""
+
+
+def prepare_quantile_update(
+    expert_biases: List[torch.Tensor], bin_bounds: List[torch.Tensor], num_bins: int, topk: int
+) -> Optional[Callable[[torch.Tensor], None]]:
+    """Build one launch that updates these routers' expert biases and bin bounds in place.
+
+    The launch takes the routers' stacked int32 ``[routers, experts, num_bins]`` histogram and
+    applies the terms of ``get_updated_expert_bias_with_quantile`` to every router at once.
+
+    Args:
+        expert_biases: Each router's fp32 ``[experts]`` bias.
+        bin_bounds: Each router's fp32 ``[2]`` histogram bounds.
+        num_bins: Histogram bins per expert.
+        topk: Experts each token is routed to.
+
+    Returns:
+        The launch, or None on a GPU older than SM100, without ``nvidia-cutlass-dsl``, or for
+        tensors the kernel does not cover.
+    """
+    if not _QUANTILE_UPDATE_KERNELS:
+        kernels = None
+        if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+            try:
+                from megatron.core.transformer.moe import cute_dsl_quantile_bias_kernels as kernels
+            except ImportError as e:
+                logger.warning(
+                    "--moe-router-quantile-update-cute-dsl: CuTe DSL kernels unavailable (%s)", e
+                )
+        _QUANTILE_UPDATE_KERNELS.append(kernels)
+    kernels = _QUANTILE_UPDATE_KERNELS[0]
+    if kernels is None:
+        return None
+    return kernels.prepare_quantile_update(expert_biases, bin_bounds, num_bins, topk)
 
 
 def get_updated_expert_bias_with_quantile(

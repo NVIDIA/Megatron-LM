@@ -1096,6 +1096,15 @@ class TransformerConfig(ModelParallelConfig):
     moe_router_qb_num_bins: int = 1000
     """Number of persistent uniform histogram bins per expert for global-batch QB."""
 
+    moe_router_quantile_update_cute_dsl: bool = False
+    """If true, the global-batch quantile-balancing routers keep their histograms as views of one
+    stacked buffer and update every router's expert bias and bin bounds in place with one CuTe
+    DSL launch, instead of stacking, updating with ``get_updated_expert_bias_with_quantile`` and
+    copying back per router. The per-expert mean of the bias sums in index order, so results can
+    differ from the torch chain in the last bit. Requires global-batch quantile balancing
+    (checked at startup); without an SM100+ GPU and ``nvidia-cutlass-dsl`` it warns and the torch
+    chain runs."""
+
     moe_router_force_load_balancing: bool = False
     """[Experimental] Force load balancing with random logits for MoE router, supports naive topk 
     and group-limited topk. This is an experimental feature and only for benchmark."""
@@ -3196,6 +3205,15 @@ class TransformerConfig(ModelParallelConfig):
                     )
                 if self.moe_router_qb_num_bins <= 1:
                     raise ValueError("moe_router_qb_num_bins must be greater than one.")
+        if self.moe_router_quantile_update_cute_dsl and not (
+            self.moe_router_load_balancing_type == "quantile_balancing"
+            and self.moe_router_quantile_balancing_estimation_scope == "global_batch"
+        ):
+            raise ValueError(
+                "--moe-router-quantile-update-cute-dsl requires --moe-router-load-balancing-type "
+                "quantile_balancing with --moe-router-quantile-balancing-estimation-scope "
+                "global_batch"
+            )
 
         if self.moe_expert_capacity_factor is not None:
             if self.moe_expert_capacity_factor < 0:

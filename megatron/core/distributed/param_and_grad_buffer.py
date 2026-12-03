@@ -46,6 +46,23 @@ from .reduce_scatter_with_fp32_accumulation import reduce_scatter_with_fp32_accu
 
 logger = logging.getLogger(__name__)
 
+# Issues the param all-gathers that wait on a deferred param update (start_param_sync).
+_PARAM_GATHER_STREAM = None
+
+
+def _param_gather_stream() -> torch.cuda.Stream:
+    """The stream that issues param all-gathers waiting on a deferred param update."""
+    global _PARAM_GATHER_STREAM
+    if _PARAM_GATHER_STREAM is None:
+        _PARAM_GATHER_STREAM = torch.cuda.Stream()
+    return _PARAM_GATHER_STREAM
+
+
+# Overlapped param all-gathers requested so far, each bucket group counted once
+# (first_param_sync_rank).
+_PARAM_SYNC_REQUESTS = 0
+
+
 try:
     if is_torch_min_version("1.13.0"):
         dist_all_gather_func = torch.distributed.all_gather_into_tensor
@@ -140,6 +157,11 @@ class _ParamAndGradBucket:
             global_start, global_end, _ = param_index_map[param]
             self.param_to_index[param] = (global_start - offset, global_end - offset)
         self.params_with_extra_main_grads = params_with_extra_main_grads
+        # The separate FP32 .main_grad tensors of those params (the buffer's extra_main_grads).
+        self.extra_main_grads = [param.main_grad for param in params_with_extra_main_grads]
+        # Set while the distributed optimizer's update of this bucket is deferred into the next
+        # forward: reset() then leaves the bucket's grads for that update to read and zero.
+        self.param_update_pending = False
 
         # Layer-wise optimizer attributes for async param gather.
         self.layerwise_params_list = None
@@ -271,6 +293,8 @@ class _ParamAndGradBucketGroup:
         # collective, so the predecessor's intermediate all-to-all buffer is freed before the new
         # one is allocated.
         self.previous_grad_reduce_bucket_group = None
+        # Called before the group's grad sync reads its grads (the DDP's deferred grad adds).
+        self.before_grad_sync = None
 
         if self.ddp_config.num_distributed_optimizer_instances > 1:
             self.inter_distributed_optimizer_instance_group = None
@@ -316,6 +340,16 @@ class _ParamAndGradBucketGroup:
         # Other metadata to keep track of collectives.
         self.param_gather_handle = None
         self.param_gather_dispatched = False
+        # CUDA event recorded once the distributed optimizer's deferred update has staged this
+        # group's params; the next param all-gather waits on it.
+        self.param_update_event = None
+        # The queue of deferred param updates that has yet to issue this group's update
+        # (DistributedOptimizer); the group's param all-gather issues it first.
+        self.param_update_queue = None
+        # Position of this group among the bucket groups in the order the forward first requests
+        # their overlapped param all-gathers (pre-hook or next-group dispatch); None until then.
+        # The distributed optimizer issues its deferred updates in this order.
+        self.first_param_sync_rank = None
         self.grad_reduce_handle = None
         # Per-iteration flag: True once finish_grad_sync has run this step. Lets a successor
         # bucket group early-drain its predecessor without the end-of-step finalize loop
@@ -452,6 +486,32 @@ class _ParamAndGradBucketGroup:
         """
         assert self.ddp_config.param_sync_via_bucket_group
 
+        if (
+            self.first_param_sync_rank is None
+            and self.ddp_config.overlap_param_gather
+            and not force_sync
+        ):
+            global _PARAM_SYNC_REQUESTS
+            self.first_param_sync_rank = _PARAM_SYNC_REQUESTS
+            _PARAM_SYNC_REQUESTS += 1
+
+        # The optimizer updates and stages this group's params on a side stream
+        # (DistributedOptimizer's deferred update, issued here, at its deadline); gather only
+        # after that. An overlapped
+        # gather is issued from a stream that waits on the update, so compute waits only in
+        # finish_param_sync, on the gather itself.
+        if self.param_update_queue is not None:
+            self.param_update_queue.issue_for(self)
+        gather_stream = None
+        if self.param_update_event is not None:
+            if force_sync or not self.ddp_config.use_distributed_optimizer:
+                torch.cuda.current_stream().wait_event(self.param_update_event)
+            else:
+                gather_stream = _param_gather_stream()
+                gather_stream.wait_stream(torch.cuda.current_stream())
+                gather_stream.wait_event(self.param_update_event)
+            self.param_update_event = None
+
         if force_sync:
             if self.param_gather_handle is not None:
                 self.param_gather_handle.wait()
@@ -563,9 +623,15 @@ class _ParamAndGradBucketGroup:
             # Standard distributed optimizer path: use _coalescing_manager.
             # all_gather_into_tensor writes directly into a contiguous output buffer and
             # does not need a copy-back step, so coalescing works correctly.
-            with _coalescing_manager(
-                self.intra_distributed_optimizer_instance_group, async_ops=async_op
-            ) as cm:
+            stream_context = (
+                torch.cuda.stream(gather_stream) if gather_stream is not None else nullcontext()
+            )
+            with (
+                stream_context,
+                _coalescing_manager(
+                    self.intra_distributed_optimizer_instance_group, async_ops=async_op
+                ) as cm,
+            ):
                 for idx, bucket in enumerate(self.buckets):
                     if self.cached_param_buffer_shard_list[idx] is None:
                         self.cached_param_buffer_shard_list[idx] = shard_buffer(
@@ -668,6 +734,8 @@ class _ParamAndGradBucketGroup:
         communication call. When ddp_config.overlap_grad_reduce is set to False, makes
         synchronous call.
         """
+        if self.before_grad_sync is not None:
+            self.before_grad_sync()
         if self.is_first_batch and self.grad_reduce_handle is not None:
             # Make this start_grad_sync call a no-op if in first batch and collective has
             # already been dispatched.
@@ -1743,10 +1811,27 @@ class _ParamAndGradBuffer:
     def reset(self):
         """
         Zero out the underlying grad_buffer.
+
+        Buckets with a pending deferred optimizer update keep their grads: that update reads
+        and then zeros them.
         """
-        self.grad_data.zero_()
-        for grad in self.extra_main_grads:
-            grad.zero_()
+        pending = [bucket for bucket in self.buckets if bucket.param_update_pending]
+        if not pending:
+            self.grad_data.zero_()
+            for grad in self.extra_main_grads:
+                grad.zero_()
+            return
+        start = 0
+        for bucket in sorted(pending, key=lambda b: b.offset):
+            if bucket.offset > start:
+                self.grad_data[start : bucket.offset].zero_()
+            start = bucket.offset + bucket.grad_data.numel()
+        if start < self.grad_data.numel():
+            self.grad_data[start:].zero_()
+        for bucket in self.buckets:
+            if not bucket.param_update_pending:
+                for grad in bucket.extra_main_grads:
+                    grad.zero_()
 
     def get_nccl_mem_pools(self) -> set["torch.cuda.MemPool"]:
         """Return this buffer's distinct live NCCL memory pools."""

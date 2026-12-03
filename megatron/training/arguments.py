@@ -2778,6 +2778,19 @@ def _add_training_args(parser):
                        help='Offload optimizer state to CPU')
     group.add_argument('--optimizer-cuda-graph', action='store_true',
                        help='Enable CUDA graph for optimizer step')
+    group.add_argument('--fold-per-token-grad-scale', action='store_true',
+                       help='With --calculate-per-token-loss and the distributed optimizer, '
+                       'apply the 1/num_tokens grad scaling in the optimizer clip pass '
+                       'instead of a separate pass over the grad buffers.')
+    group.add_argument('--use-cute-dsl-multi-tensor', action='store_true',
+                       help='Run fp32 multi-tensor Adam and L2 norm as one persistent CuTe DSL '
+                       'launch per tensor list (SM100+, needs nvidia-cutlass-dsl; falls back '
+                       'to Transformer Engine otherwise).')
+    group.add_argument('--overlap-param-update-with-forward', action='store_true',
+                       help='With --use-cute-dsl-multi-tensor, --overlap-param-gather and '
+                       '--reuse-grad-buf-for-mxfp8-param-ag, run each bucket group\'s Adam '
+                       'update on a side stream during the next forward, ahead of its param '
+                       'all-gather, instead of at the end of the step.')
     group.add_argument('--optimizer-offload-fraction', type=float, default=1.0,
                           help='Ratio of optimizer state to offload to CPU')
     group.add_argument('--use-torch-optimizer-for-cpu-offload', action='store_true',
@@ -2914,6 +2927,10 @@ def _add_mixed_precision_args(parser):
                        'general_gemm is used. By default, logits use the output-layer input dtype.')
     group.add_argument('--reuse-grad-buf-for-mxfp8-param-ag', action='store_true',
                        help='If True, reuse the grad buffer for MXFP8 parameter all-gather.')
+    group.add_argument('--use-cute-dsl-multi-tensor-cast', action='store_true',
+                       help='Run the MXFP8 param re-quantize of each bucket, the 1-D params\' '
+                       'grad adds and the router expert-bias updates as one CuTe DSL launch per '
+                       'tensor list (SM100+, needs nvidia-cutlass-dsl; bitwise identical).')
     group.add_argument('--mamba-training-ssm-states-dtype', type=str,
                        choices=['fp32', 'bf16'], default=None,
                        help='Dtype of the materialized inter-chunk SSM states in Mamba training')
