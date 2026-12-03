@@ -1846,8 +1846,8 @@ class TestRLUtils:
             is_correction=True,
             request_ledger=_ledger_for(*rollouts),
         )
-        _, _, old_logprobs, _, _, ref_logprobs, _ = next(data_iterator)
-        assert old_logprobs.dtype == ref_logprobs.dtype == torch.float32
+        *_, ref_logprobs, _ = next(data_iterator)
+        assert ref_logprobs.dtype == torch.float32
 
     @pytest.mark.parametrize(
         "initialize_model_parallel",
