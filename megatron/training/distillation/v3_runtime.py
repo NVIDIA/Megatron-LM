@@ -65,9 +65,9 @@ def validate_options(args: Any) -> None:
         raise ValueError("Shuffling requires --logits-load-inputs")
     if not (saving or loading):
         return
-    if args.sequence_packing_scheduler or args.hybrid_context_parallel or args.use_varlen_dataset:
+    if args.sequence_packing_scheduler or args.dynamic_context_parallel or args.use_varlen_dataset:
         raise ValueError(
-            "Offline KD v3 does not yet support runtime packing, variable-length datasets, or hybrid CP"
+            "Offline KD v3 does not yet support runtime packing, variable-length datasets, or dynamic CP"
         )
     if args.mtp_num_layers:
         raise ValueError("Offline KD v3 does not yet support MTP")

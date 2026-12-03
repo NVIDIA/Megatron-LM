@@ -1418,6 +1418,9 @@ def runtime_environment(monkeypatch):
         logits_load_replay_end=None,
         seq_length=8,
         context_parallel_size=1,
+        sequence_packing_scheduler=None,
+        dynamic_context_parallel=False,
+        use_varlen_dataset=False,
         consumed_train_samples=0,
         sft=False,
         dataloader_inter_document_masking=False,
@@ -1519,7 +1522,6 @@ def dump_args(args):
     args.logits_load_shuffle_shards = None
     args.logits_save_inputs = True
     args.logits_save_dir = "/dump"
-    args.sequence_packing_scheduler = args.hybrid_context_parallel = args.use_varlen_dataset = False
     args.mtp_num_layers = None
     return args
 
@@ -1537,6 +1539,7 @@ def dump_args(args):
         ({"moe_input_jitter_eps": 0.01}, "--moe-input-jitter-eps"),
         ({"moe_expert_capacity_factor": 1.0}, "--moe-expert-capacity-factor"),
         ({"moe_token_dropping": True}, "--moe-token-dropping"),
+        ({"dynamic_context_parallel": True}, "dynamic CP"),
     ],
 )
 def test_dump_validation_rejects_unsafe_options(runtime_environment, change, message):
@@ -1549,6 +1552,16 @@ def test_dump_validation_rejects_unsafe_options(runtime_environment, change, mes
         setattr(args, key, value)
     with pytest.raises(ValueError, match=message):
         runtime.validate_options(args)
+
+
+def test_mixed_cp_layouts_are_accepted(runtime_environment):
+    """Targets follow the linear (boundary) layout, so layouts may differ under CP."""
+    args, runtime, _ = runtime_environment
+    dump_args(args)
+    args.exit_interval = args.override_ckpt_iteration = 4
+    args.context_parallel_size = 2
+    args.linear_cp_layout, args.attention_cp_layout = "zigzag", "contiguous"
+    runtime.validate_options(args)
 
 
 corpus = importlib.import_module(f"{_namespace}.corpus_runtime")
@@ -2085,7 +2098,6 @@ def test_student_trains_on_a_corpus_blend_and_resumes_only_on_the_same_plan(
         None,
     )
     args.logits_load_corpus_blend = str(config)
-    args.sequence_packing_scheduler = args.hybrid_context_parallel = args.use_varlen_dataset = False
     args.mtp_num_layers, args.dataloader_type, args.train_iters = None, "single", 5
     runtime.validate_options(args)
     assert args.logits_load_inputs and args.logits_load_dir == str(tmp_path)
@@ -3350,7 +3362,6 @@ def test_msc_opt_in_and_worker_enable_are_preserved(runtime_environment, monkeyp
 def test_v3_rejects_legacy_ignore_errors(runtime_environment):
     args, runtime, _ = runtime_environment
     args.logits_load_dir = "/test/dump"
-    args.sequence_packing_scheduler = args.hybrid_context_parallel = args.use_varlen_dataset = False
     args.mtp_num_layers = None
     args.logits_load_ignore_errors = True
     with pytest.raises(ValueError, match="ignore-errors"):
