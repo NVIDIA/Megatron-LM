@@ -12,13 +12,15 @@ import torch
 from megatron.core.models.hybrid import MTPSplit, PipelineSplit
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.utils import create_layer_config
+from megatron.core.models.multimodal.llava_model import LLaVAModel
 from megatron.core.ssm.gated_delta_net.kda import KimiDeltaAttention
+from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import Float16Module, MegatronModule
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.training import checkpointing
-from megatron.training.models.hybrid import HybridModelConfig
+from megatron.training.models import HybridModelConfig, LLaVAModelConfig
 from megatron.training.training import (
     _hybrid_config_list_moe_logging_metadata,
     _hybrid_model_chunks_for_runtime_metrics,
@@ -173,6 +175,35 @@ def _mock_pipeline(monkeypatch):
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
     monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "gloo")
     return pp_group
+
+
+@pytest.mark.parametrize("add_decoder,local_flops", [(True, 86_016), (False, 0)])
+def test_llava_hybrid_decoder_flops(monkeypatch, add_decoder, local_flops):
+    config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=2)
+    model_config = LLaVAModelConfig(transformer=config, seq_length=128, hybrid_layer_pattern="-")
+    pp_group = _mock_pipeline(monkeypatch)
+
+    def add_peer_flops(value, *, group):
+        assert group is pp_group
+        value.add_(1000)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", add_peer_flops)
+    decoder = None
+    if add_decoder:
+        mlp = _bare(MLP, config, _fc1_dims=(16, 64), _fc2_dims=(64, 16))
+        decoder = _model(config, [mlp], post_process=False, pp_group=pp_group)
+    wrapper = _bare(
+        LLaVAModel,
+        config,
+        language_model=decoder,
+        add_decoder=add_decoder,
+        pg_collection=SimpleNamespace(pp=pp_group),
+    )
+    chunks = _hybrid_model_chunks_for_runtime_metrics([wrapper], model_config)
+    flops = num_floating_point_operations(
+        model_config, batch_size=1, sequence_length=7, hybrid_models=chunks
+    )
+    assert flops == local_flops + 1000
 
 
 def test_missing_hybrid_chunk_requires_an_estimator_only_for_hybrid_runs():

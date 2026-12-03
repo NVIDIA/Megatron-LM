@@ -171,7 +171,7 @@ from megatron.training.logging.packed_sequence_stats import (
     consume_packed_sequence_stats_in_iteration,
     update_packed_sequence_stats,
 )
-from megatron.training.models import HybridModelConfig, ModelConfig, T5ModelConfig
+from megatron.training.models import HybridModelConfig, LLaVAModelConfig, ModelConfig, T5ModelConfig
 from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
 
 # Local.
@@ -821,7 +821,7 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
     return total_real_tokens / dedup, seqlen_squared_sum / dedup
 
 
-def _hybrid_model_flops(hybrid_models, **kwargs):
+def _hybrid_model_flops(hybrid_models, pp_group, **kwargs):
     """Combine local chunk estimates across PP, without counting TP/DP replicas."""
     error = None
     try:
@@ -834,7 +834,6 @@ def _hybrid_model_flops(hybrid_models, **kwargs):
         # Every PP rank must enter the collective even if a local layer cannot estimate.
         error = exc
         flops = float("nan")
-    pp_group = hybrid_models[0].pg_collection.pp
     if pp_group is not None and torch.distributed.get_world_size(pp_group) > 1:
         device = (
             torch.cuda.current_device()
@@ -885,8 +884,7 @@ def num_floating_point_operations(
             than ``batch_size * llm_seq_length`` whenever the dataloader added
             CP-alignment padding or end-of-sequence padding, so neither kind of
             padding shows up in the reported FLOPs.
-        hybrid_models: All local, unwrapped chunks of a HybridModel. Required for
-            both pattern-based and config-list HybridModels.
+        hybrid_models: All local, unwrapped model chunks for a hybrid language backbone.
     """
     llm_seq_length = sequence_length
     if isinstance(model_config, T5ModelConfig) and model_config.decoder_seq_length is not None:
@@ -901,8 +899,15 @@ def num_floating_point_operations(
         total_real_tokens_in_batch = batch_size * llm_seq_length
 
     if hybrid_models:
+        pp_group = hybrid_models[0].pg_collection.pp
+        if isinstance(model_config, LLaVAModelConfig) and not isinstance(
+            hybrid_models[0], HybridModel
+        ):
+            # Encoder-only chunks contribute zero language FLOPs but still join the PP reduction.
+            hybrid_models = (chunk.language_model for chunk in hybrid_models if chunk.add_decoder)
         return _hybrid_model_flops(
             hybrid_models,
+            pp_group,
             total_real_tokens_in_batch=total_real_tokens_in_batch,
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
         )
@@ -3418,10 +3423,12 @@ def _hybrid_config_list_moe_logging_metadata(model):
 
 
 def _hybrid_model_chunks_for_runtime_metrics(model, model_config):
-    """Return the local chunks when training a HybridModel."""
+    """Return the local chunks when training a hybrid language backbone."""
     if model:
         chunks = unwrap_model(model)
-        if isinstance(chunks[0], HybridModel):
+        if isinstance(chunks[0], HybridModel) or (
+            isinstance(model_config, LLaVAModelConfig) and is_hybrid_model(model_config)
+        ):
             return chunks
     if isinstance(model_config, HybridModelConfig):
         raise ValueError("Hybrid training requires constructed HybridModel chunks to estimate FLOPs.")
