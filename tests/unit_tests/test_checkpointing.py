@@ -12,6 +12,7 @@ import torch
 import torch.distributed.checkpoint
 import yaml
 
+from megatron.core.dist_checkpointing import load_common_state_dict, load_tensors_metadata
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.models.gpt import GPTModel
@@ -1835,6 +1836,98 @@ def test_save_follows_the_section_not_the_namespace(
         # Neither the namespace nor the registered section was written.
         assert args.ckpt_format == "torch_dist" and args.no_save_optim is True
         assert run_config.checkpoint == before
+
+
+@pytest.mark.parametrize("ckpt_format", ["torch", "torch_dist"])
+def test_save_checkpoint_skips_rng_collection_when_no_save_rng(
+    init_model_parallel, create_args, tmp_path_dist_ckpt, run_config, ckpt_format
+):
+    """When ``save_rng`` is disabled, ``save_checkpoint`` skips ``get_rng_state`` (and therefore
+    ``torch.cuda.get_rng_state``), allowing CPU-only checkpoint saves to succeed."""
+    if ckpt_format == "torch_dist" and not is_torch_min_version("2.4.0"):
+        pytest.skip("torch_dist checkpoint format requires torch >= 2.4.0")
+
+    args = create_args
+    args.use_distributed_optimizer = False
+    args.no_save_optim = True
+    args.no_save_rng = True
+    args.ckpt_format = ckpt_format
+    args.use_dist_ckpt = ckpt_format != "torch"
+    args.ckpt_assume_constant_structure = False
+    args.ckpt_load_validate_sharding_integrity = True
+    args.save_tokenizer_assets = False
+    config = TransformerConfig(num_layers=1, kv_channels=1)
+    model = MockModel(config)
+
+    with TempNamedDir(
+        tmp_path_dist_ckpt / f"test_save_no_rng_{ckpt_format}", sync=True
+    ) as save_dir:
+        args.save = str(save_dir)
+        set_args(args)
+        checkpoint = sync_checkpoint_config(args)
+        assert checkpoint.save_rng is False
+
+        with (
+            mock.patch(
+                "megatron.training.checkpointing.get_rng_state", wraps=checkpointing.get_rng_state
+            ) as rng_collector,
+            mock.patch(
+                "torch.cuda.get_rng_state",
+                side_effect=AssertionError("Torch not compiled with CUDA enabled"),
+            ),
+        ):
+            save_checkpoint(7, [model], None, None, 0)
+
+        rng_collector.assert_not_called()
+        assert (save_dir / "latest_checkpointed_iteration.txt").read_text().strip() == "7"
+        if ckpt_format == "torch":
+            ckpt_file = save_dir / "iter_0000007" / "mp_rank_00" / "model_optim_rng.pt"
+            assert os.path.exists(ckpt_file)
+            state = torch.load(ckpt_file, weights_only=False)
+            assert state["iteration"] == 7
+            assert "rng_state" not in state
+            for name, value in model.state_dict().items():
+                assert torch.equal(state["model"][name], value)
+        else:
+            ckpt_dir = save_dir / "iter_0000007"
+            state = load_common_state_dict(str(ckpt_dir))
+            assert state["iteration"] == 7
+            assert "rng_state" not in state
+            for name, value in model.state_dict().items():
+                assert torch.equal(state["model"][name], value)
+            assert not any("rng_state" in k for k in load_tensors_metadata(str(ckpt_dir)))
+
+
+def test_save_checkpoint_collects_rng_when_save_rng_enabled(
+    init_model_parallel, create_args, tmp_path_dist_ckpt, run_config
+):
+    """When ``save_rng`` is enabled, ``save_checkpoint`` collects and persists RNG state."""
+    args = create_args
+    args.use_distributed_optimizer = False
+    args.no_save_optim = True
+    args.no_save_rng = False
+    args.ckpt_format = "torch"
+    args.use_dist_ckpt = False
+    args.save_tokenizer_assets = False
+    config = TransformerConfig(num_layers=1, kv_channels=1)
+    model = MockModel(config)
+    sentinel_rng = [{"sentinel": 42}]
+
+    with TempNamedDir(tmp_path_dist_ckpt / "test_save_with_rng", sync=True) as save_dir:
+        args.save = str(save_dir)
+        set_args(args)
+        checkpoint = sync_checkpoint_config(args)
+        assert checkpoint.save_rng is True
+
+        with mock.patch(
+            "megatron.training.checkpointing.get_rng_state", return_value=sentinel_rng
+        ) as rng_collector:
+            save_checkpoint(7, [model], None, None, 0)
+
+        rng_collector.assert_called_once()
+        ckpt_file = save_dir / "iter_0000007" / "mp_rank_00" / "model_optim_rng.pt"
+        state = torch.load(ckpt_file, weights_only=False)
+        assert state["rng_state"] == sentinel_rng
 
 
 @pytest.mark.parametrize("section_says_rng", [True, False, None])
