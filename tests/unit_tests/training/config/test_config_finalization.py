@@ -18,6 +18,7 @@ from megatron.training.config import (
     InferenceSetupConfig,
     RLConfig,
 )
+from megatron.training.config.comm_overlap import CommOverlapConfig
 from megatron.training.config.dataset_config import DataConfig
 from megatron.training.config.mixed_precision import MixedPrecisionConfig, bf16_mixed
 from megatron.training.datasets.sft_dataset import MockSFTDataset, SFTDatasetConfig
@@ -103,6 +104,115 @@ def test_mixed_precision_finalization_applies_overrides_before_derivation(run_co
     resolved = copy.deepcopy(cfg.to_dict())
     cfg.finalize()
     assert cfg.to_dict() == resolved
+
+
+@pytest.mark.parametrize("with_mixed_precision", [False, True])
+@pytest.mark.parametrize("effective_grad_reduce", [False, True], ids=["invalid", "valid"])
+def test_comm_overlap_validation_uses_private_effective_configs(
+    run_config, monkeypatch, with_mixed_precision, effective_grad_reduce
+):
+    monkeypatch.setattr("megatron.training.config.container.safe_get_world_size", lambda: 2)
+    cfg = run_config
+    cfg.optimizer.use_distributed_optimizer = True
+    cfg.ddp.overlap_grad_reduce = not effective_grad_reduce
+    cfg.model.transformer.batch_p2p_comm = True
+    cfg.comm_overlap = CommOverlapConfig(
+        tp_comm_overlap=True,  # TP=1 disables this on the private overlap config.
+        data_parallel_size=99,  # The container must derive DP from the launch layout.
+        overlap_param_gather=True,
+        overlap_grad_reduce=effective_grad_reduce,
+    )
+    if with_mixed_precision:
+        cfg.mixed_precision = "bf16_mixed"
+    before = copy.deepcopy(cfg.to_dict())
+    overlap_before = copy.deepcopy(vars(cfg.comm_overlap))
+
+    for _ in range(2):
+        if effective_grad_reduce:
+            cfg.validate()
+        else:
+            with pytest.raises(AssertionError, match="overlap-grad-reduce"):
+                cfg.validate()
+        assert cfg.to_dict() == before
+        # Serialization omits the dynamically captured user overrides.
+        assert vars(cfg.comm_overlap) == overlap_before
+        assert not cfg._finalized
+
+
+@pytest.mark.parametrize("dp_size", [1, 4])
+def test_comm_overlap_finalization_applies_layout_defaults(run_config, monkeypatch, dp_size):
+    # PP=2, VP=2 exercises model overlap and DP-dependent optimizer alignment.
+    monkeypatch.setattr(
+        "megatron.training.config.container.safe_get_world_size", lambda: 2 * dp_size
+    )
+    cfg = run_config
+    cfg.train.micro_batch_size = 1
+    transformer = cfg.model.transformer
+    transformer.num_layers = 4
+    transformer.pipeline_model_parallel_size = 2
+    transformer.virtual_pipeline_model_parallel_size = 2
+    transformer.overlap_p2p_comm = False
+    transformer.batch_p2p_comm = True
+    cfg.optimizer.use_distributed_optimizer = True
+    cfg.comm_overlap = CommOverlapConfig(tp_comm_overlap=False, data_parallel_size=99)
+
+    cfg.finalize()
+
+    assert cfg.comm_overlap.data_parallel_size == dp_size
+    assert transformer.overlap_p2p_comm is True
+    assert transformer.batch_p2p_comm is False
+    assert cfg.ddp.align_param_gather is (dp_size > 1)
+    assert cfg.optimizer.overlap_param_gather is (dp_size > 1)
+    assert cfg.ddp.overlap_param_gather is (dp_size > 1)
+    assert cfg.ddp.overlap_grad_reduce is (dp_size > 1)
+    assert cfg.ddp.bucket_size == (128 * 1024 * 1024 if dp_size > 1 else None)
+    assert cfg._finalized
+
+    resolved = copy.deepcopy(cfg.to_dict())
+    overlap_resolved = copy.deepcopy(vars(cfg.comm_overlap))
+    cfg.finalize()
+    assert cfg.to_dict() == resolved
+    assert vars(cfg.comm_overlap) == overlap_resolved
+
+
+@pytest.mark.parametrize("operation", ["validate", "finalize"])
+@pytest.mark.parametrize("with_mixed_precision", [False, True])
+def test_container_applies_precision_before_expert_overlap_checks(
+    run_config, monkeypatch, operation, with_mixed_precision
+):
+    monkeypatch.setattr("megatron.training.config.container.safe_get_world_size", lambda: 2)
+    monkeypatch.setattr(
+        "megatron.training.config.comm_overlap.is_torch_min_version", lambda _: True
+    )
+    cfg = run_config
+    cfg.train.micro_batch_size = 1
+    transformer = cfg.model.transformer
+    transformer.expert_model_parallel_size = 2
+    transformer.num_moe_experts = 2
+    transformer.moe_token_dispatcher_type = "alltoall"
+    cfg.comm_overlap = CommOverlapConfig(
+        tp_comm_overlap=False, overlap_moe_expert_parallel_comm=True
+    )
+    if with_mixed_precision:
+        cfg.mixed_precision = "bf16_mixed"
+    before = copy.deepcopy(cfg.to_dict())
+    overlap_before = copy.deepcopy(vars(cfg.comm_overlap))
+
+    if with_mixed_precision:
+        getattr(cfg, operation)()
+    else:
+        with pytest.raises(AssertionError, match="bf16 or fp16"):
+            getattr(cfg, operation)()
+
+    if with_mixed_precision and operation == "finalize":
+        assert transformer.bf16 is True
+        assert transformer.overlap_moe_expert_parallel_comm is True
+        assert cfg.optimizer.bf16 is True
+        assert cfg._finalized
+    else:
+        assert cfg.to_dict() == before
+        assert vars(cfg.comm_overlap) == overlap_before
+        assert not cfg._finalized
 
 
 @pytest.mark.parametrize("packed", [False, True])

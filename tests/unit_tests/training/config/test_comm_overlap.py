@@ -1,0 +1,856 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+
+"""Communication-overlap policy and propagation, without container lifecycle integration."""
+
+import copy
+import os
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+import megatron.training.config.comm_overlap as comm_overlap_module
+from megatron.core.distributed import DistributedDataParallelConfig
+from megatron.core.optimizer import OptimizerConfig
+from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.enums import CudaGraphModule
+from megatron.training.config.comm_overlap import (
+    CommOverlapConfig,
+    TransformerLayerTPOverlapCfg,
+    _CommOverlapConfig,
+    userbuffers_bf16_h100_h8192_tp4_mbs1_seqlen8192,
+)
+from megatron.training.models import GPTModelConfig, HybridModelConfig
+
+
+@pytest.fixture(autouse=True)
+def supported_overlap_dependencies(monkeypatch):
+    # Test policy independently of installed TE/Torch versions. Individual tests
+    # override these defaults when checking unavailable capabilities.
+    monkeypatch.setattr(comm_overlap_module, "HAVE_TE", True)
+    monkeypatch.setattr(comm_overlap_module, "is_te_min_version", lambda version: True)
+    monkeypatch.setattr(comm_overlap_module, "is_torch_min_version", lambda version: True)
+
+
+def _create_model_config(model_type, **kwargs):
+    transformer = TransformerConfig(num_layers=8, hidden_size=128, num_attention_heads=4)
+    # Apply requested states after construction so Core's constructor validation
+    # does not intercept cases intended for CommOverlapConfig's own checks.
+    for name, value in kwargs.items():
+        if not hasattr(transformer, name):
+            raise ValueError(f"Unknown transformer setting: {name}")
+        setattr(transformer, name, value)
+    if transformer.pipeline_model_parallel_size > 1:
+        transformer.pipeline_dtype = torch.float32
+    return model_type(transformer=transformer, vocab_size=1024)
+
+
+def create_gpt_config(**kwargs):
+    return _create_model_config(GPTModelConfig, **kwargs)
+
+
+def create_hybrid_config(**kwargs):
+    return _create_model_config(HybridModelConfig, **kwargs)
+
+
+class TestCommOverlapConfig:
+    def test_finalize(self):
+        cfg = CommOverlapConfig(
+            tp_comm_overlap=True,
+            tp_comm_overlap_cfg=userbuffers_bf16_h100_h8192_tp4_mbs1_seqlen8192,
+            tp_comm_bootstrap_backend="nccl",
+            data_parallel_size=2,
+        )
+        cfg.finalize()
+
+        assert cfg.tp_comm_overlap is True
+        assert cfg.user_comm_overlap_cfg.tp_comm_overlap is True
+        assert isinstance(
+            cfg.user_comm_overlap_cfg.tp_comm_overlap_cfg, TransformerLayerTPOverlapCfg
+        )
+
+    def test_get_model_comm_overlap_cfgs_with_tp_disabled(self):
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=False, data_parallel_size=1)
+        comm_cfg.finalize()
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+        )
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        result = comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+        assert result.tp_comm_overlap is False
+        assert result.overlap_p2p_comm is False
+        assert result.batch_p2p_comm is False
+
+    @patch("megatron.training.config.comm_overlap.HAVE_TE", False)
+    def test_get_model_comm_overlap_cfgs_no_te(self):
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=True, data_parallel_size=1)
+        comm_cfg.finalize()
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=4,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=True,
+            num_attention_heads=16,  # Must be divisible by TP size
+        )
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        with patch("megatron.training.config.comm_overlap.logger.warning") as mock_warning:
+            result = comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+            assert result.tp_comm_overlap is False
+            mock_warning.assert_called_with(
+                "Disabling tensor parallel communication overlap due to TE not detected."
+            )
+
+    def test_get_model_comm_overlap_cfgs_tp_size_too_small(self):
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=True, data_parallel_size=1)
+        comm_cfg.finalize()
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,  # Cannot use sequence_parallel with TP size 1
+        )
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        with patch("megatron.training.config.comm_overlap.logger.warning") as mock_warning:
+            result = comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+            assert result.tp_comm_overlap is False
+            mock_warning.assert_called_with(
+                "Disabling tensor parallel communication overlap due to TP size < 2."
+            )
+
+    def test_get_model_comm_overlap_cfgs_no_sequence_parallel(self):
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=True, data_parallel_size=1)
+        comm_cfg.finalize()
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=4,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+            num_attention_heads=16,  # Must be divisible by TP size
+        )
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+        with patch("megatron.training.config.comm_overlap.logger.warning") as mock_warning:
+            result = comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+            assert result.tp_comm_overlap is False
+            mock_warning.assert_called_with(
+                "Disabling tensor parallel communication overlap due to sequence_parallel=False."
+            )
+
+    def test_get_model_comm_overlap_cfgs_pp_with_vp(self):
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=False, data_parallel_size=1)
+        comm_cfg.finalize()
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=4,
+            virtual_pipeline_model_parallel_size=2,
+            sequence_parallel=False,
+        )
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+        result = comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+        assert result.overlap_p2p_comm is True
+        assert result.batch_p2p_comm is False
+
+    def test_get_model_comm_overlap_cfgs_pp_without_vp(self):
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=False, data_parallel_size=1)
+        comm_cfg.finalize()
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=4,
+            virtual_pipeline_model_parallel_size=1,
+            sequence_parallel=False,
+        )
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+        result = comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+        assert result.overlap_p2p_comm is False
+        assert result.batch_p2p_comm is True
+
+    def test_get_optimizer_overlap_cfgs_dp_enabled(self):
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=False, data_parallel_size=4)
+        comm_cfg.finalize()
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+        )
+
+        result = comm_cfg._get_optimizer_overlap_cfgs(model_cfg)
+        assert result.bucket_size == 128 * 1024 * 1024
+        assert result.overlap_grad_reduce is True
+        assert result.overlap_param_gather is True
+        assert result.overlap_param_gather_with_optimizer_step is False
+        assert result.align_param_gather is False
+
+    def test_get_optimizer_overlap_cfgs_dp_disabled(self):
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=False, data_parallel_size=1)
+        comm_cfg.finalize()
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+        )
+
+        result = comm_cfg._get_optimizer_overlap_cfgs(model_cfg)
+        assert result.bucket_size is None
+        assert result.overlap_grad_reduce is False
+        assert result.overlap_param_gather is False
+
+    def test_get_optimizer_overlap_cfgs_with_pp_vp(self):
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=False, data_parallel_size=4)
+        comm_cfg.finalize()
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=4,
+            virtual_pipeline_model_parallel_size=2,
+            sequence_parallel=False,
+        )
+
+        result = comm_cfg._get_optimizer_overlap_cfgs(model_cfg)
+        assert result.align_param_gather is True
+
+    def test_apply_cfgs(self):
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=False, data_parallel_size=1)
+        comm_cfg.finalize()
+
+        src_cfg = _CommOverlapConfig(
+            tp_comm_overlap=True, overlap_p2p_comm=True, batch_p2p_comm=False, bucket_size=1024
+        )
+
+        dest_cfg = SimpleNamespace(
+            tp_comm_overlap=False, overlap_p2p_comm=False, batch_p2p_comm=True, bucket_size=0
+        )
+
+        comm_cfg._apply_cfgs(src_cfg, dest_cfg)
+
+        assert dest_cfg.tp_comm_overlap is True
+        assert dest_cfg.overlap_p2p_comm is True
+        assert dest_cfg.batch_p2p_comm is False
+        assert dest_cfg.bucket_size == 1024
+        assert not hasattr(dest_cfg, "overlap_grad_reduce")
+
+    def test_override_user_cfgs(self):
+        user_cfg = _CommOverlapConfig(tp_comm_overlap=True, overlap_p2p_comm=True, bucket_size=2048)
+
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=False, data_parallel_size=1)
+        comm_cfg.finalize()
+        comm_cfg.user_comm_overlap_cfg = user_cfg
+
+        default_cfg = _CommOverlapConfig(
+            tp_comm_overlap=False, overlap_p2p_comm=False, batch_p2p_comm=True, bucket_size=1024
+        )
+
+        result = comm_cfg._override_user_cfgs(default_cfg)
+
+        assert result.tp_comm_overlap is True  # Overridden by user
+        assert result.overlap_p2p_comm is True  # Overridden by user
+        assert result.batch_p2p_comm is True  # Not overridden (user didn't specify)
+        assert result.bucket_size == 2048  # Overridden by user
+
+    @patch("megatron.training.config.comm_overlap.HAVE_TE", True)
+    def test_setup_method_complete(self):
+        tp_overlap_cfg = userbuffers_bf16_h100_h8192_tp4_mbs1_seqlen8192
+        comm_cfg = CommOverlapConfig(
+            tp_comm_overlap=True,
+            tp_comm_overlap_cfg=tp_overlap_cfg,
+            tp_comm_bootstrap_backend="nccl",
+            overlap_p2p_comm=True,
+            data_parallel_size=4,
+        )
+        comm_cfg.finalize()
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=4,
+            pipeline_model_parallel_size=1,
+            context_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=True,
+            num_attention_heads=16,  # Must be divisible by TP size
+        )
+
+        optimizer_cfg = OptimizerConfig()
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=True)
+
+        with patch("torch.cuda.get_device_capability", return_value=(9, 0)):
+            with patch.dict(os.environ, {}, clear=True):
+                comm_cfg.setup(model_cfg, optimizer_cfg, ddp_cfg)
+
+        # Check model config was updated
+        assert model_cfg.tp_comm_overlap is True
+        assert isinstance(model_cfg.tp_comm_overlap_cfg, dict)
+        assert model_cfg.tp_comm_bootstrap_backend == "nccl"
+
+        assert optimizer_cfg.overlap_param_gather is True
+        assert model_cfg.transformer.tp_comm_overlap is True
+
+        # Check DDP config was updated
+        assert ddp_cfg.overlap_grad_reduce is True
+        assert ddp_cfg.bucket_size == 128 * 1024 * 1024
+
+    def test_setup_with_hybrid_config(self):
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=False, data_parallel_size=2)
+        comm_cfg.finalize()
+
+        model_cfg = create_hybrid_config(
+            tensor_model_parallel_size=2,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=True,
+            num_attention_heads=16,  # Must be divisible by TP size
+        )
+
+        optimizer_cfg = OptimizerConfig()
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=True)
+
+        with patch("torch.cuda.get_device_capability", return_value=(8, 0)):
+            with patch.dict(os.environ, {}, clear=True):
+                comm_cfg.setup(model_cfg, optimizer_cfg, ddp_cfg)
+
+        # Check configs were updated appropriately
+        assert model_cfg.tp_comm_overlap is False
+
+        assert optimizer_cfg.overlap_param_gather is True
+        assert ddp_cfg.overlap_param_gather is True
+        assert ddp_cfg.overlap_grad_reduce is True
+
+    def test_setup_without_distributed_optimizer(self):
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=False, data_parallel_size=4)
+        comm_cfg.finalize()
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+        )
+
+        optimizer_cfg = OptimizerConfig()
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        # Store original values
+        original_optimizer = copy.deepcopy(optimizer_cfg)
+        original_ddp = copy.deepcopy(ddp_cfg)
+
+        with patch("torch.cuda.get_device_capability", return_value=(8, 0)):
+            comm_cfg.setup(model_cfg, optimizer_cfg, ddp_cfg)
+
+        # Check that optimizer config was NOT updated
+        assert optimizer_cfg == original_optimizer
+        assert ddp_cfg == original_ddp
+
+    def test_user_override_pp_overlap(self):
+        comm_cfg = CommOverlapConfig(
+            tp_comm_overlap=False,
+            overlap_p2p_comm=False,  # User explicitly sets to False
+            batch_p2p_comm=False,  # User explicitly sets to False
+            data_parallel_size=1,
+        )
+        comm_cfg.finalize()
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=4,
+            virtual_pipeline_model_parallel_size=2,
+            sequence_parallel=False,
+        )
+
+        result = comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+        # Even though PP > 1 and VP > 1, user override should take precedence
+        assert result.overlap_p2p_comm is False
+        assert result.batch_p2p_comm is False
+
+    def test_tp_overlap_config_conversion_to_dict(self):
+        tp_overlap_cfg = userbuffers_bf16_h100_h8192_tp4_mbs1_seqlen8192
+        comm_cfg = CommOverlapConfig(
+            tp_comm_overlap=True, tp_comm_overlap_cfg=tp_overlap_cfg, data_parallel_size=1
+        )
+        comm_cfg.finalize()
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=4,
+            pipeline_model_parallel_size=1,
+            sequence_parallel=True,
+            num_attention_heads=16,
+        )
+
+        optimizer_cfg = OptimizerConfig()
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        with patch("torch.cuda.get_device_capability", return_value=(9, 0)):
+            with patch("megatron.training.config.comm_overlap.HAVE_TE", True):
+                comm_cfg.setup(model_cfg, optimizer_cfg, ddp_cfg)
+
+        # Check that tp_comm_overlap_cfg was converted to dict
+        assert isinstance(model_cfg.tp_comm_overlap_cfg, dict)
+        assert "qkv_dgrad" in model_cfg.tp_comm_overlap_cfg
+        assert "proj_fprop" in model_cfg.tp_comm_overlap_cfg
+
+        # Check that None values were filtered out (TE expectation)
+        for key, value in model_cfg.tp_comm_overlap_cfg.items():
+            assert (
+                value is not None
+            ), f"Found None value for key '{key}' - should have been filtered out"
+
+    @patch("megatron.training.config.comm_overlap.HAVE_TE", True)
+    def test_tp_overlap_with_no_config_provided(self):
+        """Test that TP overlap handles the case when no tp_comm_overlap_cfg is provided."""
+        # Create CommOverlapConfig with tp_comm_overlap=True but no tp_comm_overlap_cfg
+        comm_cfg = CommOverlapConfig(tp_comm_overlap=True, data_parallel_size=1)
+        comm_cfg.finalize()
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=4,
+            pipeline_model_parallel_size=1,
+            sequence_parallel=True,
+            num_attention_heads=16,
+        )
+
+        optimizer_cfg = OptimizerConfig()
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        with patch("torch.cuda.get_device_capability", return_value=(9, 0)):
+            with patch("megatron.training.config.comm_overlap.logger.warning") as mock_warning:
+                comm_cfg.setup(model_cfg, optimizer_cfg, ddp_cfg)
+
+                # Check that warning was logged for missing tp_comm_overlap_cfg
+                mock_warning.assert_called_with(
+                    "Tensor parallel overlap: No overlap config provided. "
+                    "Initializing TP comm overlap with the default config."
+                )
+
+        # Check that model config was updated correctly
+        assert model_cfg.tp_comm_overlap is True
+        assert model_cfg.tp_comm_overlap_cfg is None
+        assert model_cfg.tp_comm_bootstrap_backend == "nccl"
+
+    def test_tp_overlap_config_filters_none_values(self):
+        """Test that None values are filtered from tp_comm_overlap_cfg dict."""
+        tp_cfg = copy.deepcopy(userbuffers_bf16_h100_h8192_tp4_mbs1_seqlen8192)
+        tp_cfg.qkv_wgrad = None
+        tp_cfg.fc1_wgrad = None
+        comm_cfg = CommOverlapConfig(
+            tp_comm_overlap=True, tp_comm_overlap_cfg=tp_cfg, data_parallel_size=1
+        )
+        comm_cfg.finalize()
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=4,
+            pipeline_model_parallel_size=1,
+            sequence_parallel=True,
+            num_attention_heads=16,
+        )
+
+        optimizer_cfg = OptimizerConfig()
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        with patch("torch.cuda.get_device_capability", return_value=(9, 0)):
+            comm_cfg.setup(model_cfg, optimizer_cfg, ddp_cfg)
+
+        # Check that config was converted to dict and None values filtered
+        assert isinstance(model_cfg.tp_comm_overlap_cfg, dict)
+        expected_keys = {"qkv_dgrad", "proj_fprop"}
+        filtered_keys = {"qkv_wgrad", "fc1_wgrad"}
+
+        # Check that valid keys are present
+        for key in expected_keys:
+            assert key in model_cfg.tp_comm_overlap_cfg
+            assert model_cfg.tp_comm_overlap_cfg[key] is not None
+
+        # Check that None value keys are filtered out
+        for key in filtered_keys:
+            assert key not in model_cfg.tp_comm_overlap_cfg
+
+    @pytest.mark.parametrize("mtp_num_layers", [None, 0, 1])
+    def test_moe_ep_overlap_config_validation(self, mtp_num_layers):
+        comm_cfg = CommOverlapConfig(
+            tp_comm_overlap=False, data_parallel_size=1, overlap_moe_expert_parallel_comm=True
+        )
+        comm_cfg.finalize()
+
+        # Minimal valid config to pass MOE EP overlap assertions
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+            expert_model_parallel_size=2,
+            num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
+            bf16=True,
+            fp16=False,
+            recompute_granularity=None,
+            recompute_method=None,
+            recompute_num_layers=None,
+            moe_shared_expert_overlap=False,
+            mtp_num_layers=mtp_num_layers,
+            add_bias_linear=False,
+        )
+
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        with patch("megatron.training.config.comm_overlap.is_torch_min_version", return_value=True):
+            result = comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+
+        assert result.overlap_moe_expert_parallel_comm is True
+
+    def test_moe_ep_overlap_rejects_multiple_mtp_layers(self):
+        comm_cfg = CommOverlapConfig(
+            tp_comm_overlap=False, data_parallel_size=1, overlap_moe_expert_parallel_comm=True
+        )
+        comm_cfg.finalize()
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+            expert_model_parallel_size=2,
+            num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
+            bf16=True,
+            fp16=False,
+            recompute_granularity=None,
+            recompute_method=None,
+            recompute_num_layers=None,
+            moe_shared_expert_overlap=False,
+            mtp_num_layers=2,
+            add_bias_linear=False,
+        )
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        with (
+            patch("megatron.training.config.comm_overlap.is_torch_min_version", return_value=True),
+            pytest.raises(AssertionError, match="at most one layer"),
+        ):
+            comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+
+    def test_moe_ep_overlap_rejects_moe_in_recompute_modules(self):
+        comm_cfg = CommOverlapConfig(
+            tp_comm_overlap=False, data_parallel_size=1, overlap_moe_expert_parallel_comm=True
+        )
+        comm_cfg.finalize()
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+            expert_model_parallel_size=2,
+            num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
+            bf16=True,
+            fp16=False,
+            recompute_granularity="selective",
+            recompute_method=None,
+            recompute_num_layers=None,
+            recompute_modules=["moe"],
+            moe_shared_expert_overlap=False,
+            mtp_num_layers=None,
+            add_bias_linear=False,
+        )
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        with (
+            patch("megatron.training.config.comm_overlap.is_torch_min_version", return_value=True),
+            pytest.raises(AssertionError, match="moe in recompute_modules"),
+        ):
+            comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+
+    def test_delay_wgrad_config_validation(self):
+        """delay_wgrad_compute passes when TE and EP overlap conditions are met."""
+        comm_cfg = CommOverlapConfig(
+            tp_comm_overlap=False,
+            data_parallel_size=1,
+            delay_wgrad_compute=True,
+            overlap_moe_expert_parallel_comm=True,
+        )
+        comm_cfg.finalize()
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+            expert_model_parallel_size=2,
+            num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
+            bf16=True,
+            add_bias_linear=False,
+        )
+
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        with patch("megatron.training.config.comm_overlap.is_te_min_version", return_value=True):
+            result = comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+            assert result.delay_wgrad_compute is True
+
+    def test_delay_wgrad_config_validation_with_overlap_grad_reduce(self):
+        """delay_wgrad_compute passes when TE and EP overlap conditions are met."""
+        comm_cfg = CommOverlapConfig(
+            tp_comm_overlap=False,
+            data_parallel_size=1,
+            delay_wgrad_compute=True,
+            overlap_moe_expert_parallel_comm=True,
+        )
+        comm_cfg.finalize()
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+            expert_model_parallel_size=2,
+            num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
+            bf16=True,
+            add_bias_linear=False,
+            gradient_accumulation_fusion=True,
+        )
+
+        ddp_cfg = DistributedDataParallelConfig(
+            use_distributed_optimizer=True, overlap_grad_reduce=True
+        )
+
+        with patch("megatron.training.config.comm_overlap.is_te_min_version", return_value=True):
+            result = comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+            assert result.delay_wgrad_compute is True
+
+    def test_delay_wgrad_requires_ep_overlap(self):
+        """delay_wgrad_compute requires EP overlap to be enabled."""
+        comm_cfg = CommOverlapConfig(
+            tp_comm_overlap=False,
+            data_parallel_size=1,
+            delay_wgrad_compute=True,
+            overlap_moe_expert_parallel_comm=False,
+        )
+        comm_cfg.finalize()
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+            expert_model_parallel_size=2,
+            num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
+            bf16=True,
+            add_bias_linear=False,
+        )
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        with patch("megatron.training.config.comm_overlap.is_te_min_version", return_value=True):
+            with pytest.raises(
+                AssertionError, match="overlap_moe_expert_parallel_comm is required"
+            ):
+                comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+
+    def test_delay_wgrad_cuda_graph_attn_requires_grad_accum_fusion(self):
+        """CUDA graph attn scope with delay_wgrad_compute requires gradient_accumulation_fusion."""
+        comm_cfg = CommOverlapConfig(
+            tp_comm_overlap=False,
+            data_parallel_size=1,
+            delay_wgrad_compute=True,
+            overlap_moe_expert_parallel_comm=True,
+        )
+        comm_cfg.finalize()
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+            expert_model_parallel_size=2,
+            num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
+            bf16=True,
+            add_bias_linear=False,
+            add_qkv_bias=False,
+            gradient_accumulation_fusion=False,
+        )
+        model_cfg.transformer.cuda_graph_modules = [CudaGraphModule.attn]
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        with (
+            patch("megatron.training.config.comm_overlap.is_torch_min_version", return_value=True),
+            patch("megatron.training.config.comm_overlap.is_te_min_version", return_value=True),
+            pytest.raises(AssertionError, match="gradient_accumulation_fusion"),
+        ):
+            comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+
+    def test_delay_wgrad_cuda_graph_attn_rejects_attention_bias(self):
+        """CUDA graph attn scope with delay_wgrad_compute rejects attention bias."""
+        comm_cfg = CommOverlapConfig(
+            tp_comm_overlap=False,
+            data_parallel_size=1,
+            delay_wgrad_compute=True,
+            overlap_moe_expert_parallel_comm=True,
+        )
+        comm_cfg.finalize()
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+            expert_model_parallel_size=2,
+            num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
+            bf16=True,
+            add_bias_linear=True,
+            add_qkv_bias=False,
+            gradient_accumulation_fusion=True,
+        )
+        model_cfg.transformer.cuda_graph_modules = [CudaGraphModule.attn]
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        with (
+            patch("megatron.training.config.comm_overlap.is_torch_min_version", return_value=True),
+            patch("megatron.training.config.comm_overlap.is_te_min_version", return_value=True),
+            pytest.raises(AssertionError, match="attention bias"),
+        ):
+            comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+
+    def test_delay_wgrad_cuda_graph_attn_validation_passes_with_supported_settings(self):
+        """CUDA graph attn scope should pass delay_wgrad validation when all constraints are met."""
+        comm_cfg = CommOverlapConfig(
+            tp_comm_overlap=False,
+            data_parallel_size=1,
+            delay_wgrad_compute=True,
+            overlap_moe_expert_parallel_comm=True,
+        )
+        comm_cfg.finalize()
+
+        model_cfg = create_gpt_config(
+            tensor_model_parallel_size=1,
+            pipeline_model_parallel_size=1,
+            virtual_pipeline_model_parallel_size=None,
+            sequence_parallel=False,
+            expert_model_parallel_size=2,
+            num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
+            bf16=True,
+            add_bias_linear=False,
+            add_qkv_bias=False,
+            gradient_accumulation_fusion=True,
+        )
+        model_cfg.transformer.cuda_graph_modules = [CudaGraphModule.attn]
+        ddp_cfg = DistributedDataParallelConfig(use_distributed_optimizer=False)
+
+        with (
+            patch("megatron.training.config.comm_overlap.is_torch_min_version", return_value=True),
+            patch("megatron.training.config.comm_overlap.is_te_min_version", return_value=True),
+        ):
+            result = comm_cfg._get_model_comm_overlap_cfgs(model_cfg, ddp_cfg)
+            assert result.delay_wgrad_compute is True
+
+
+@pytest.mark.parametrize("name,layerwise", [("dist_muon", False), ("muon", True)])
+@pytest.mark.parametrize("overlap", [False, True])
+def test_layerwise_overlap_configuration(name, layerwise, overlap):
+    provider = create_gpt_config(num_layers=2, hidden_size=128, num_attention_heads=4)
+    optimizer = OptimizerConfig(optimizer=name, use_layer_wise_distributed_optimizer=layerwise)
+    ddp = DistributedDataParallelConfig(
+        use_distributed_optimizer=False, overlap_param_gather=not overlap
+    )
+    comm = CommOverlapConfig(
+        tp_comm_overlap=False,
+        data_parallel_size=2,
+        overlap_param_gather=overlap,
+        overlap_grad_reduce=overlap,
+    )
+    comm.finalize()
+    comm.setup(provider, optimizer, ddp)
+    assert ddp.overlap_param_gather is overlap
+    assert optimizer.overlap_param_gather is overlap
+    assert ddp.overlap_grad_reduce is overlap
+
+
+@pytest.mark.parametrize(
+    "name,source",
+    [
+        (name, source)
+        for name in ("muon", "dist_muon", "adaptive_muon", "soap", "lion", "adam", "sgd")
+        for source in ("optimizer", "ddp", "layerwise")
+        if source != "layerwise" or name not in ("adam", "sgd")
+    ],
+)
+@pytest.mark.parametrize("dp_size", [1, 8])
+@pytest.mark.parametrize("ddp_bucket", [None, 40000000])
+@pytest.mark.parametrize("bucket_override", [None, 16000000])
+def test_overlap_bucket_policy(name, source, dp_size, ddp_bucket, bucket_override):
+    """LayerWise retains Core/DDP buckets; ordinary DistOpt applies its overlap preset."""
+    ordinary = name in ("adam", "sgd")
+    optimizer = OptimizerConfig(
+        optimizer=name,
+        use_distributed_optimizer=source == "optimizer",
+        use_layer_wise_distributed_optimizer=source == "layerwise",
+    )
+    ddp = DistributedDataParallelConfig(
+        use_distributed_optimizer=source == "ddp", bucket_size=ddp_bucket
+    )
+    overlap = CommOverlapConfig(
+        tp_comm_overlap=False, data_parallel_size=dp_size, bucket_size=bucket_override
+    )
+    overlap.finalize()
+    model = create_gpt_config(num_layers=2, hidden_size=128, num_attention_heads=4)
+    overlap.setup(model, optimizer, ddp)
+    expected = (128 * 1024 * 1024 if dp_size > 1 else None) if ordinary else ddp_bucket
+    assert ddp.bucket_size == (bucket_override if bucket_override is not None else expected)
+
+
+@pytest.mark.parametrize("name", ["muon", "dist_muon"])
+@pytest.mark.parametrize("overlap_grad_reduce", [False, True])
+def test_layerwise_explicit_gradient_overlap_is_honored(name, overlap_grad_reduce):
+    optimizer = OptimizerConfig(optimizer=name, use_layer_wise_distributed_optimizer=True)
+    ddp = DistributedDataParallelConfig(overlap_grad_reduce=not overlap_grad_reduce)
+    overlap = CommOverlapConfig(
+        tp_comm_overlap=False, data_parallel_size=8, overlap_grad_reduce=overlap_grad_reduce
+    )
+    overlap.finalize()
+    overlap.setup(
+        create_gpt_config(num_layers=2, hidden_size=128, num_attention_heads=4), optimizer, ddp
+    )
+    assert ddp.overlap_grad_reduce is overlap_grad_reduce
+
+
+@pytest.mark.parametrize(
+    "name,source",
+    [
+        (name, source)
+        for name in ("muon", "dist_muon", "adaptive_muon", "soap", "lion", "adam", "sgd")
+        for source in ("optimizer", "ddp", "layerwise")
+        if source != "layerwise" or name not in ("adam", "sgd")
+    ],
+)
+@pytest.mark.parametrize("dp_size,cp_size", [(1, 1), (1, 2), (8, 1)])
+@pytest.mark.parametrize("ddp_overlap", [False, True])
+@pytest.mark.parametrize("overlap_override", [None, False, True])
+def test_gradient_overlap_preserves_layerwise_defaults(
+    name, source, dp_size, cp_size, ddp_overlap, overlap_override
+):
+    """DP1 can still reduce across CP ranks; unset LayerWise options retain DDP settings."""
+    optimizer = OptimizerConfig(
+        optimizer=name,
+        use_distributed_optimizer=source == "optimizer",
+        use_layer_wise_distributed_optimizer=source == "layerwise",
+    )
+    ddp = DistributedDataParallelConfig(
+        use_distributed_optimizer=source == "ddp", overlap_grad_reduce=ddp_overlap
+    )
+    overlap = CommOverlapConfig(
+        tp_comm_overlap=False, data_parallel_size=dp_size, overlap_grad_reduce=overlap_override
+    )
+    overlap.finalize()
+    model = create_gpt_config(
+        num_layers=2, hidden_size=128, num_attention_heads=4, context_parallel_size=cp_size
+    )
+    overlap.setup(model, optimizer, ddp)
+    expected = dp_size > 1 if name in ("adam", "sgd") else ddp_overlap
+    assert ddp.overlap_grad_reduce is (expected if overlap_override is None else overlap_override)
