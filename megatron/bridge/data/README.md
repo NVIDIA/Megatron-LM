@@ -5,10 +5,22 @@ collation, packing, and sampling utilities into Megatron-LM. It includes text SF
 preference/DPO data, HF multimodal data, Energon, and MIMO data utilities. GPT
 pretraining and FIM reuse Megatron Core's existing datasets.
 
-This is a preparatory port: existing MLM dataset selection is unchanged. Native
-recipe integration, training-loop dataloader setup, and automatic loader-state
-checkpoint/resume integration are follow-up work. The loader-state config fields
-are retained from Bridge, but are not yet consumed by MLM checkpointing.
+Dataset settings live in `cfg.data.dataset`; loader settings live in MLM's native
+`cfg.data.dataloader`. Bridge has no dataloader config subclass. SFT source,
+preprocessing and packing settings remain here. Worker counts, prefetching,
+worker start methods and sampler selection are owned by MLM. Packing/sampler
+compatibility is checked by `DataConfig.validate()` without changing the config.
+
+`megatron.training.recipes.sft._sft_common()` supplies an editable, argument-free
+SQuAD SFT template. Model-specific recipes must set the model and tokenizer.
+The native dataset provider can dispatch these builders, and the native loader
+supports the global-batch sampler, dataset collation, and subsequent microbatch
+splitting. Existing indexed GPT/FIM/SFT/Varlen selection is unchanged.
+
+This remains a preparatory port, not end-to-end model recipe validation. Model-specific
+forward steps (VLM/MIMO/DPO), distributed packing integration and automatic external
+loader-state checkpoint/resume integration remain follow-up work. Unused loader-state
+path fields are not copied into the native loader config.
 
 For direct use, construct a builder with its dataset config and call
 `builder.build(DatasetBuildContext(...))`. Model-specific processors, collators,
@@ -18,6 +30,8 @@ task encoders, and recipes are not included. Supply a runtime collator through
 `EnergonDatasetBuilder(..., collate_fn=...)` with `HFEnergonTaskEncoderConfig`.
 Custom Energon task-encoder configs can instead implement `build_task_encoder`.
 There are no built-in model collator registrations in this port.
+Energon builders receive the native loader config and the run's microbatch size
+through `DatasetBuildContext` rather than storing them in the dataset config.
 
 The HF pipelines require `datasets`, `transformers`, and Pillow. Packed Parquet
 data requires PyArrow; Energon pipelines require `megatron-energon`. These are

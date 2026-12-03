@@ -37,13 +37,7 @@ class MegatronMIMODatasetProvider(DatasetProvider):
         ...         return my_collate_fn
     """
 
-    # Override the DataloaderConfig default (None → "single") so MegatronMIMO
-    # providers get a concrete sampler that honors train_state.consumed_train_samples
-    # on checkpoint resume. "batch" is excluded because it requires global_batch_size
-    # plumbing that MegatronMIMO data loading does not set up.
-    dataloader_type: Optional[Literal["single", "cyclic", "external"]] = "single"
-    """Dataloader type: 'single' (default, sequential + resume-aware),
-    'cyclic' (shuffled across epochs, also resume-aware), or 'external' (pass-through)."""
+    allowed_dataloader_types = ("single", "cyclic", "external")
 
     @abstractmethod
     def build_datasets(

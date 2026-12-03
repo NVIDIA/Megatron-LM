@@ -25,8 +25,8 @@ from typing import Any, ClassVar, Literal
 from transformers import AutoProcessor
 
 from megatron.bridge.data.base import (
-    DataloaderConfig,
     DatasetBuildContext,
+    DatasetConfig,
     validate_declarative_mapping,
 )
 from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
@@ -127,17 +127,17 @@ class HFEnergonTaskEncoderConfig(EnergonTaskEncoderConfig):
 
 
 @dataclass(kw_only=True)
-class EnergonDatasetConfig(DataloaderConfig):
+class EnergonDatasetConfig(DatasetConfig):
     """Serializable configuration for an Energon-backed multimodal dataset."""
 
     path: str | None = None
+    trust_remote_code: bool | None = None
+    """Trust policy for this dataset\'s Hugging Face processor."""
     seq_length: int
-    micro_batch_size: int
     task_encoder: EnergonTaskEncoderConfig
-    dataloader_type: Literal["external"] | None = "external"
     do_validation: bool = True
     do_test: bool = False
-    num_val_workers: int | None = None
+    allowed_dataloader_types = ("external",)
     shuffle_buffer_size: int = 100
     max_samples_per_sequence: int | None = None
     packing_buffer_size: int | None = None
@@ -154,12 +154,6 @@ class EnergonDatasetConfig(DataloaderConfig):
             raise ValueError("EnergonDatasetConfig.path must be set to a non-empty dataset path.")
         if self.seq_length <= 0:
             raise ValueError("seq_length must be greater than 0.")
-        if self.micro_batch_size <= 0:
-            raise ValueError("micro_batch_size must be greater than 0.")
-        if self.num_workers < 0:
-            raise ValueError("num_workers must be greater than or equal to 0.")
-        if self.num_val_workers is not None and self.num_val_workers < 0:
-            raise ValueError("num_val_workers must be greater than or equal to 0 when set.")
         if self.shuffle_buffer_size <= 0:
             raise ValueError("shuffle_buffer_size must be greater than 0.")
         if self.max_samples_per_sequence is not None and self.max_samples_per_sequence <= 0:
@@ -211,10 +205,13 @@ class EnergonDatasetConfig(DataloaderConfig):
         self.task_encoder.validate()
 
     def finalize(self) -> None:
-        """Finalize dataloader fields and validate the resolved encoder settings."""
-        super().finalize()
+        """Validate the resolved encoder settings."""
         self.validate()
         self.task_encoder.validate_dataset(self)
+
+    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
+        """Build external loaders using the run's separate loader settings."""
+        return EnergonDatasetBuilder(self).build(context)
 
 
 def build_energon_task_encoder(
@@ -294,6 +291,10 @@ class EnergonDatasetBuilder:
         from megatron.bridge.data.energon.base_energon_datamodule import EnergonMultiModalDataModule
 
         assert self.config.path is not None
+        if context.dataloader is None:
+            raise ValueError("Energon needs the native dataloader config in DatasetBuildContext.")
+        if context.micro_batch_size is None or context.micro_batch_size <= 0:
+            raise ValueError("Energon needs the run micro_batch_size in DatasetBuildContext.")
         build_train = context.train_samples > 0
         build_validation = self.config.do_validation and context.valid_samples > 0
         task_encoder = (
@@ -307,10 +308,10 @@ class EnergonDatasetBuilder:
             seq_length=self.config.seq_length,
             task_encoder=task_encoder,
             validation_task_encoder=task_encoder,
-            micro_batch_size=self.config.micro_batch_size,
-            num_workers=self.config.num_workers,
-            num_val_workers=self.config.num_val_workers,
-            pin_memory=self.config.pin_memory,
+            micro_batch_size=context.micro_batch_size,
+            num_workers=context.dataloader.num_workers,
+            num_val_workers=context.dataloader.num_val_workers,
+            pin_memory=context.dataloader.pin_memory,
             shuffle_buffer_size=self.config.shuffle_buffer_size,
             max_samples_per_sequence=self.config.max_samples_per_sequence,
             packing_buffer_size=self.config.packing_buffer_size,
@@ -327,6 +328,8 @@ def energon_train_valid_test_datasets_provider(
     dataset_config: EnergonDatasetConfig,
     tokenizer: Any | None = None,
     pg_collection: Any | None = None,
+    dataloader_config: Any = None,
+    micro_batch_size: int | None = None,
 ) -> tuple[Any | None, Any | None, None]:
     """Build Energon iterators through the canonical runtime builder."""
     context = DatasetBuildContext(
@@ -335,5 +338,7 @@ def energon_train_valid_test_datasets_provider(
         test_samples=train_val_test_num_samples[2],
         tokenizer=tokenizer,
         pg_collection=pg_collection,
+        dataloader=dataloader_config,
+        micro_batch_size=micro_batch_size,
     )
     return EnergonDatasetBuilder(dataset_config).build(context)

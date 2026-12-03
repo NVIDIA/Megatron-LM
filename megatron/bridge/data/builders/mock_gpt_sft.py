@@ -39,7 +39,7 @@ from typing import Any, Literal
 import numpy as np
 import torch
 
-from megatron.bridge.data.base import DataloaderConfig, DatasetBuildContext
+from megatron.bridge.data.base import DatasetBuildContext, DatasetConfig
 from megatron.bridge.data.packing.algorithms import first_fit_decreasing
 from megatron.bridge.data.packing.config import PackedSequenceSpecs
 from megatron.bridge.data.packing.global_batch import (
@@ -55,7 +55,7 @@ OFFLINE_PACKING_CHUNK_SIZE = 4 * LENGTH_BLOCK_SIZE
 
 
 @dataclass(kw_only=True)
-class MockGPTSFTDatasetConfig(DataloaderConfig):
+class MockGPTSFTDatasetConfig(DatasetConfig):
     """Synthetic variable-length text SFT samples for global-batch packing.
 
     Args:
@@ -86,7 +86,6 @@ class MockGPTSFTDatasetConfig(DataloaderConfig):
     enable_global_batch_packing: bool = True
     global_batch_packing_pad_to_multiple_of: int = 1
     fold_alignment_padding: bool = False
-    dataloader_type: Literal["single", "cyclic"] | None = "single"
     enable_offline_packing: bool = False
     offline_packing_specs: PackedSequenceSpecs | None = None
 
@@ -116,14 +115,13 @@ class MockGPTSFTDatasetConfig(DataloaderConfig):
             )
         if self.global_batch_packing_pad_to_multiple_of < 1:
             raise ValueError("global_batch_packing_pad_to_multiple_of must be at least 1.")
-        if self.dataloader_type not in ("single", "cyclic"):
-            raise ValueError("Global-batch packing needs dataloader_type 'single' or 'cyclic'.")
         if self.enable_offline_packing != (self.offline_packing_specs is not None):
             raise ValueError(
                 "Set offline_packing_specs exactly when enable_offline_packing is True."
             )
         specs = self.offline_packing_specs
         if specs is not None:
+            specs.validate()
             if specs.packed_sequence_size < self.seq_length:
                 raise ValueError(
                     "offline_packing_specs.packed_sequence_size must be at least seq_length."
@@ -134,8 +132,7 @@ class MockGPTSFTDatasetConfig(DataloaderConfig):
                 )
 
     def finalize(self) -> None:
-        """Finalize dataloader settings and validate this config."""
-        super().finalize()
+        """Validate the dataset after recipe overrides."""
         self.validate()
 
 

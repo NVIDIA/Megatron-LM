@@ -21,6 +21,15 @@ from typing import Any, Iterator
 import torch
 
 
+def iter_microbatches(batches: Iterator, micro_batch_size: int) -> Iterator:
+    """Yield fixed-size microbatches after collating a whole rank-local global batch."""
+    for batch in batches:
+        rows = batch["tokens"].shape[0]
+        if rows == 0 or rows % micro_batch_size:
+            raise ValueError("The collated batch must contain complete microbatches.")
+        yield from split_batch_into_microbatches(batch, rows // micro_batch_size)
+
+
 def split_batch_into_microbatches(
     batch: dict[str, Any], num_microbatches: int, enforce_divisible: bool = True
 ) -> list[dict[str, Any]]:

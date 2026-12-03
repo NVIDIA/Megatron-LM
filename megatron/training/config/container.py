@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import copy
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from dataclasses import fields as dataclass_fields
@@ -58,6 +59,7 @@ from megatron.training.config.utils import (
     serialize_value,
 )
 from megatron.training.config.yaml_utils import safe_yaml_representers
+from megatron.training.datasets.base import DatasetConfig
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import (
@@ -768,6 +770,13 @@ class PretrainConfigContainer(ConfigContainerBase):
         ``finalize()``.
         """
         transformer = getattr(self.model, "transformer", None)
+        if self.data.dataloader.dataloader_type == "batch":
+            if self.train.rampup_batch_size or self.train.step_batch_size_schedule:
+                raise ValueError("The batch sampler requires a constant global batch size.")
+            if self.validation.full_validation:
+                raise ValueError(
+                    "Full validation requires the single loader, not the batch sampler."
+                )
         if transformer is not None:
             loader_type = self.data.dataloader.dataloader_type
             if getattr(transformer, "dynamic_context_parallel", False) and loader_type not in (
@@ -800,6 +809,26 @@ class PretrainConfigContainer(ConfigContainerBase):
         if dataset is None:
             return
         execution_bound = self.model.transformer.max_seq_length_per_sample
+        if isinstance(dataset, DatasetConfig):
+            width = dataset.sequence_length
+            if execution_bound is not None and execution_bound < width:
+                raise ValueError("The model execution width must cover the dataset output width.")
+            if (
+                getattr(self.model, "position_embedding_type", "learned_absolute") == "learned_absolute"
+                and self.model.seq_length < width
+            ):
+                raise ValueError("Learned position capacity must cover the dataset output width.")
+            if (
+                self.data.yields_unpacked_samples()
+                and transformer.sequence_packing_scheduler is None
+            ):
+                raise ValueError("Unpacked samples require a model sequence_packing_scheduler.")
+            cp = transformer.context_parallel_size
+            tp = transformer.tensor_model_parallel_size if transformer.sequence_parallel else 1
+            alignment = math.lcm(2 * cp if cp > 1 else 1, cp * tp)
+            if not self.data.yields_unpacked_samples() and width % alignment:
+                raise ValueError("The dataset output width must satisfy CP/SP padding alignment.")
+            return
         if isinstance(dataset, SFTDatasetConfig) and dataset.packed_sequence_length not in (
             None,
             execution_bound,
@@ -973,7 +1002,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         dataset = self.data.dataset
         transformer = self.model.transformer
         data_parallel_size = None
-        if dataset is not None:
+        if dataset is not None and not isinstance(dataset, DatasetConfig):
             # The world size is known here: data_parallel_size gets the agreement check the other
             # fields got at validation, before anything is written.
             data_parallel_size = self.get_data_parallel_size()
@@ -1143,7 +1172,23 @@ class PretrainConfigContainer(ConfigContainerBase):
                 iteration for iteration in skipped if iteration not in self.train.iterations_to_skip
             ]
         self.scheduler.finalize_scheduler_config(self.optimizer.weight_decay)
-        if dataset is not None:
+        if isinstance(dataset, DatasetConfig):
+            if transformer.max_seq_length_per_sample is None:
+                transformer.max_seq_length_per_sample = dataset.sequence_length
+            # Match Bridge's per-document padding for CP and sequence parallelism.
+            cp = transformer.context_parallel_size
+            tp = transformer.tensor_model_parallel_size if transformer.sequence_parallel else 1
+            pool = self.get_data_parallel_size() if transformer.dynamic_context_parallel else 1
+            alignment = math.lcm(2 * cp * pool if cp * pool > 1 else 1, cp * pool * tp)
+            for name in (
+                "in_batch_packing_pad_to_multiple_of", "global_batch_packing_pad_to_multiple_of"
+            ):
+                if hasattr(dataset, name):
+                    setattr(dataset, name, math.lcm(getattr(dataset, name), alignment))
+            specs = getattr(dataset, "offline_packing_specs", None)
+            if specs is not None:
+                specs.pad_seq_to_mult = math.lcm(specs.pad_seq_to_mult or 1, alignment)
+        elif dataset is not None:
             # Fields other sections own (CONTAINER_WRITTEN_FIELDS): the validation flags
             # from the validation config, the layout from the required model config.
             if transformer.max_seq_length_per_sample is None:

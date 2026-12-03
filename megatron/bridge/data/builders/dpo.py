@@ -27,7 +27,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from megatron.bridge.data.base import DataloaderConfig, DatasetBuildContext
+from megatron.bridge.data.base import DatasetBuildContext, DatasetConfig
 from megatron.bridge.data.conversation_processing import get_processor_tokenizer
 from megatron.bridge.data.datasets.preference import load_ref_logprobs
 from megatron.bridge.data.datasets.preference_pair import PreferencePairDataset
@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(kw_only=True)
-class DPODatasetConfig(DataloaderConfig):
+class DPODatasetConfig(DatasetConfig):
     """Preference dataset plus its offline-scored ref-logprob artifact.
 
     ``source`` is an ``HFDatasetSourceConfig``: a Hub dataset, or local or ``msc://`` files
@@ -82,8 +82,8 @@ class DPODatasetConfig(DataloaderConfig):
     """Extra chat-template kwargs for every row, e.g. ``{"truncate_history_thinking": false}`` so multi-turn
     trajectories keep the reasoning of turns before the last user message (Nemotron 3 / Qwen3 strip it)."""
     num_pairs: int = 0
-    dataloader_type: Literal["batch"] | None = "batch"
-    """Pinned: the batch sampler's cyclic wrap provides epochs beyond one dataset pass."""
+    allowed_dataloader_types = ("batch",)
+    is_sft = False
     pad_seq_length_to_mult: int = 1
     """Round each batch's padded row length up to this multiple. Sequence parallelism needs
     TP | seq_len; ``ConfigContainer.validate`` derives it from the model config, the scorer
@@ -100,21 +100,13 @@ class DPODatasetConfig(DataloaderConfig):
         return source
 
     def validate(self) -> None:
-        """Resolve and validate the sources; pin the dataloader type."""
-        if self.dataloader_type != "batch":
-            raise ValueError(
-                f"DPO supports only dataloader_type='batch'; got {self.dataloader_type!r}."
-            )
+        """Check source selection and artifact requirements without changing settings."""
         if self.seq_length <= 0:
             raise ValueError("seq_length must be greater than 0.")
 
-        source = self.resolve_source(self.source, field="source")
-        validation_source = None
-
+        self.resolve_source(self.source, field="source")
         if self.validation_source is not None:
-            validation_source = self.resolve_source(
-                self.validation_source, field="validation_source"
-            )
+            self.resolve_source(self.validation_source, field="validation_source")
             if not self.validation_ref_artifact:
                 raise ValueError(
                     "validation_ref_artifact must be set with a validation split: validation needs its own "
@@ -125,12 +117,14 @@ class DPODatasetConfig(DataloaderConfig):
                 "validation_ref_artifact is set but no validation split is: set validation_source."
             )
 
-        self.source, self.validation_source = source, validation_source
-
     def finalize(self) -> None:
-        """Finalize dataloader settings and validate. ``ref_artifact`` may be local or msc://."""
-        super().finalize()
+        """Validate dataset settings. ``ref_artifact`` may be local or msc://."""
         self.validate()
+        self.source = self.resolve_source(self.source, field="source")
+        if self.validation_source is not None:
+            self.validation_source = self.resolve_source(
+                self.validation_source, field="validation_source"
+            )
 
     @property
     def has_validation_split(self) -> bool:
@@ -155,7 +149,7 @@ class DPODatasetConfig(DataloaderConfig):
         The offline scorer calls this too: both jobs must see the same rows in the same
         order for ``pair_id`` to line up between the artifact and training.
         """
-        self.validate()
+        self.finalize()
         if split == "validation":
             if self.validation_source is None:
                 raise ValueError("No validation split is configured: set validation_source.")

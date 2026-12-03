@@ -39,7 +39,7 @@ class PackedSequenceSpecs:
     """Pad cumulative sequence boundaries for full-iteration, whole-layer, or attention-scoped CUDA graphs."""
     pad_seq_to_mult: int | None = 1
 
-    def __post_init__(self) -> None:
+    def validate(self) -> None:
         """Validate alignment settings and any explicitly supplied artifacts."""
         if self.packed_train_data_path is not None:
             self._validate_packed_path("packed_train_data_path", self.packed_train_data_path)
@@ -75,7 +75,6 @@ class PackedSequenceSpecs:
                 path_obj = Path(path_str)
             if not path_obj.exists():
                 raise FileNotFoundError(f"{attr_name} file does not exist: {path_str}")
-            setattr(self, attr_name, path_obj)
             return
 
         if is_packed_parquet_spec(path_str):
@@ -86,7 +85,6 @@ class PackedSequenceSpecs:
                 raise FileNotFoundError(
                     f"{attr_name} could not be resolved: {path_str}. Error: {error}"
                 ) from error
-            setattr(self, attr_name, path_str)
             return
 
         raise ValueError(

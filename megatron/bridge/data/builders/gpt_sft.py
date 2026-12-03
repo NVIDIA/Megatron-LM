@@ -29,7 +29,7 @@ from typing import Any, Literal, Optional, Union
 
 import torch
 
-from megatron.bridge.data.base import DataloaderConfig, validate_declarative_mapping
+from megatron.bridge.data.base import DatasetConfig, validate_declarative_mapping
 from megatron.bridge.data.datasets.gpt_sft import (
     GPTSFTBlendDataset,
     GPTSFTChatDataset,
@@ -230,7 +230,7 @@ def _packing_fingerprint(
 
 
 @dataclass(kw_only=True)
-class GPTSFTDatasetConfig(DataloaderConfig):
+class GPTSFTDatasetConfig(DatasetConfig):
     """Serializable configuration for text-only ``GPTSFTDataset`` construction.
 
     Exactly one source is required: ``dataset_root`` selects existing local
@@ -273,7 +273,6 @@ class GPTSFTDatasetConfig(DataloaderConfig):
     dataset_kwargs: dict[str, Any] | None = None
     do_validation: bool = True
     do_test: bool = True
-    dataloader_type: Literal["single", "cyclic", "batch", "external"] | None = "batch"
 
     @property
     def yields_unpacked_samples(self) -> bool:
@@ -282,6 +281,8 @@ class GPTSFTDatasetConfig(DataloaderConfig):
 
     def validate(self) -> None:
         """Validate source selection and text-only SFT settings."""
+        if self.offline_packing_specs is not None:
+            self.offline_packing_specs.validate()
         has_local_source = self.dataset_root is not None
         has_blend_source = self.per_split_data_source_manifest_path is not None
         has_hf_source = self.hf_dataset is not None
@@ -361,10 +362,6 @@ class GPTSFTDatasetConfig(DataloaderConfig):
             )
         if self.in_batch_packing_pad_to_multiple_of <= 0:
             raise ValueError("in_batch_packing_pad_to_multiple_of must be greater than 0.")
-        if self.enable_in_batch_packing and self.dataloader_type == "batch":
-            raise ValueError(
-                "GPT-SFT in-batch packing does not support dataloader_type='batch'; use 'single' or 'cyclic'."
-            )
         if self.enable_global_batch_packing and self.enable_in_batch_packing:
             raise ValueError(
                 "enable_global_batch_packing and enable_in_batch_packing are mutually exclusive."
@@ -379,10 +376,6 @@ class GPTSFTDatasetConfig(DataloaderConfig):
             )
         if self.global_batch_packing_pad_to_multiple_of <= 0:
             raise ValueError("global_batch_packing_pad_to_multiple_of must be greater than 0.")
-        if self.enable_global_batch_packing and self.dataloader_type not in ("single", "cyclic"):
-            raise ValueError(
-                "GPT-SFT global-batch packing does not support dataloader_type='batch'; use 'single' or 'cyclic'."
-            )
         if self.enable_offline_packing and self.offline_packing_specs is None:
             raise ValueError("offline_packing_specs must be set when enable_offline_packing=True.")
         if self.offline_packing_specs is not None and not self.enable_offline_packing:
@@ -437,8 +430,7 @@ class GPTSFTDatasetConfig(DataloaderConfig):
             )
 
     def finalize(self) -> None:
-        """Finalize dataloader settings and validate this config."""
-        super().finalize()
+        """Validate the dataset after recipe overrides."""
         self.validate()
 
 

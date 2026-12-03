@@ -2,7 +2,6 @@
 
 """Dataloaders."""
 
-
 import os
 import random
 import sys
@@ -14,6 +13,8 @@ from torch.utils.data import Dataset
 
 from megatron.core import mpu
 from megatron.core.datasets.utils import Split
+from megatron.training.datasets.base import DatasetConfig
+from megatron.training.datasets.batch_sampler import MegatronPretrainingBatchSampler
 from megatron.training.dist_signal_handler import DistributedSignalHandler
 from megatron.training.global_vars import get_run_config
 
@@ -58,10 +59,10 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     # registered unfinalized by tests and direct callers).
     dataloader_type = dataloader_cfg.dataloader_type or 'single'
 
-    if hasattr(dataset, 'split'):
-        split = dataset.split
-    elif hasattr(dataset, 'index_split'):
+    if hasattr(dataset, 'index_split'):
         split = dataset.index_split
+    elif hasattr(dataset, 'split'):
+        split = dataset.split
     else:
         split = None
 
@@ -72,13 +73,16 @@ def build_pretraining_data_loader(dataset, consumed_samples):
 
     # Use eval-specific batch sizes for validation/test splits
     is_eval = split in (Split.valid, Split.test)
-    micro_batch_size = cfg.validation.eval_micro_batch_size if is_eval else cfg.train.micro_batch_size
+    micro_batch_size = (
+        cfg.validation.eval_micro_batch_size if is_eval else cfg.train.micro_batch_size
+    )
 
     if split == Split.valid and cfg.validation.full_validation:
         batch_sampler = MegatronFullValidationSampler(
             total_samples=len(dataset),
             data_parallel_rank=mpu.get_data_parallel_rank(),
-            data_parallel_size=mpu.get_data_parallel_world_size())
+            data_parallel_size=mpu.get_data_parallel_world_size(),
+        )
     elif dataloader_type == 'single':
         # Packing schedulers consume one microbatch at a time and form
         # global/DCP batches themselves.
@@ -87,7 +91,24 @@ def build_pretraining_data_loader(dataset, consumed_samples):
             consumed_samples=consumed_samples,
             micro_batch_size=micro_batch_size,
             data_parallel_rank=mpu.get_data_parallel_rank(),
-            data_parallel_size=mpu.get_data_parallel_world_size())
+            data_parallel_size=mpu.get_data_parallel_world_size(),
+            drop_last=dataloader_cfg.drop_last,
+        )
+    elif dataloader_type == 'batch':
+        batch_sampler = MegatronPretrainingBatchSampler(
+            total_samples=len(dataset),
+            consumed_samples=consumed_samples,
+            micro_batch_size=micro_batch_size,
+            global_batch_size=(
+                cfg.validation.eval_global_batch_size if is_eval else cfg.train.global_batch_size
+            ),
+            data_parallel_rank=mpu.get_data_parallel_rank(),
+            data_parallel_size=mpu.get_data_parallel_world_size(),
+            drop_last=dataloader_cfg.drop_last,
+            pad_samples_to_global_batch_size=not dataloader_cfg.drop_last,
+            seed=getattr(cfg.data.dataset, "seed", cfg.rng.seed),
+            shuffle=not is_eval,
+        )
     elif dataloader_type == 'cyclic':
         batch_sampler = MegatronPretrainingRandomSampler(
             dataset,
@@ -106,7 +127,9 @@ def build_pretraining_data_loader(dataset, consumed_samples):
             _worker_init_fn,
             exit_signal_handler=cfg.train.exit_signal_handler,
             exit_signal=cfg.train.exit_signal,
-        ) if dataloader_cfg.num_workers > 0 else None
+        )
+        if dataloader_cfg.num_workers > 0
+        else None
     )
     # Identity collate for the datasets that emit one variable-length dict per sample for an
     # upstream packing scheduler (the varlen family without SBHD validation: the section's
@@ -120,7 +143,14 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     ):
         extra_kwargs = {"collate_fn": _identity_collate}
     else:
-        extra_kwargs = {}
+        extra_kwargs = {"collate_fn": getattr(dataset, "collate_fn", None)}
+        if isinstance(cfg.data.dataset, DatasetConfig):
+            extra_kwargs["collate_fn"] = partial(cfg.data.dataset.collate_batch, dataset)
+    if dataloader_cfg.num_workers > 0:
+        if dataloader_cfg.prefetch_factor is not None:
+            extra_kwargs["prefetch_factor"] = dataloader_cfg.prefetch_factor
+        if dataloader_cfg.multiprocessing_context is not None:
+            extra_kwargs["multiprocessing_context"] = dataloader_cfg.multiprocessing_context
     # Own generator: otherwise _BaseDataLoaderIter draws _base_seed from the default CPU generator
     # on ITERATOR creation, after load_checkpoint has restored it. initial_seed() reads the seed
     # without consuming a draw.
@@ -131,11 +161,14 @@ def build_pretraining_data_loader(dataset, consumed_samples):
         batch_sampler=batch_sampler,
         num_workers=dataloader_cfg.num_workers,
         pin_memory=dataloader_cfg.pin_memory,
-        persistent_workers=dataloader_cfg.persistent_workers if dataloader_cfg.num_workers > 0 else False,
+        persistent_workers=(
+            dataloader_cfg.persistent_workers if dataloader_cfg.num_workers > 0 else False
+        ),
         worker_init_fn=maybe_worker_init_fn,
         generator=loader_generator,
         **extra_kwargs,
     )
+
 
 class MegatronPretrainingSampler:
     """
@@ -192,6 +225,15 @@ class MegatronPretrainingSampler:
         return start_idx, end_idx
 
     def __iter__(self):
+        remaining = self.total_samples - self.consumed_samples
+        if (
+            not self.drop_last
+            and self.micro_batch_times_data_parallel_size > self.micro_batch_size
+            and remaining % self.micro_batch_times_data_parallel_size
+        ):
+            raise ValueError(
+                "drop_last=False requires complete distributed batches with the single sampler."
+            )
         batch = []
         # Last batch will be dropped if drop_last is not set False
         for idx in range(self.consumed_samples, self.total_samples):
@@ -205,6 +247,7 @@ class MegatronPretrainingSampler:
         if len(batch) > 0 and not self.drop_last:
             start_idx, end_idx = self.get_start_end_idx()
             yield batch[start_idx:end_idx]
+
 
 class MegatronFullValidationSampler:
     """Sampler for full validation that handles small datasets gracefully.
@@ -224,8 +267,9 @@ class MegatronFullValidationSampler:
         # Sanity checks
         assert self.total_samples > 0, f'no sample to consume: {self.total_samples}'
         assert data_parallel_size > 0
-        assert self.data_parallel_rank < data_parallel_size, \
-            f'data_parallel_rank should be smaller than data size: {self.data_parallel_rank}, {data_parallel_size}'
+        assert (
+            self.data_parallel_rank < data_parallel_size
+        ), f'data_parallel_rank should be smaller than data size: {self.data_parallel_rank}, {data_parallel_size}'
 
     def __len__(self):
         """Returns the number of batches this rank will yield."""

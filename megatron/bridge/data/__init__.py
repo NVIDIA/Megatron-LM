@@ -3,7 +3,7 @@
 # Source license: Apache-2.0.
 """Public data configuration and builder APIs."""
 
-from megatron.bridge.data.base import DataloaderConfig, DatasetBuildContext, DatasetProvider
+from megatron.bridge.data.base import DatasetBuildContext, DatasetProvider
 from megatron.bridge.data.builders import (
     ChatSFTPreprocessingConfig,
     DirectHFSFTDatasetBuilder,
@@ -29,7 +29,6 @@ from megatron.bridge.data.builders import (
 )
 
 __all__ = [
-    "DataloaderConfig",
     "DatasetBuildContext",
     "DatasetProvider",
     "ChatSFTPreprocessingConfig",

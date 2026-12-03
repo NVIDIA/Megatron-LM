@@ -96,6 +96,33 @@ def build_gpt_datasets(
         data_config = get_run_config().data
     if built_on_rank is None:
         built_on_rank = is_dataset_built_on_rank
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.training.datasets.base import DatasetBuildContext, DatasetConfig
+
+    if isinstance(data_config.dataset, DatasetConfig):
+        if data_config._tokenizer is None:
+            raise RuntimeError("Bind the run tokenizer before building SFT datasets.")
+        # Source materialization contains collectives: every rank must enter the builder.
+        context = DatasetBuildContext(
+            *train_val_test_num_samples,
+            tokenizer=data_config._tokenizer,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            dataloader=data_config.dataloader,
+            micro_batch_size=(
+                get_run_config().train.micro_batch_size
+                if data_config.dataloader.dataloader_type == "external"
+                else None
+            ),
+        )
+        datasets = data_config.dataset.build_datasets(context)
+        if not built_on_rank(vp_stage=vp_stage, is_packed_sequence=data_config.has_cu_seqlens()):
+            return None, None, None
+        from megatron.core.datasets.utils import Split
+
+        for dataset, split in zip(datasets, (Split.train, Split.valid, Split.test)):
+            if dataset is not None and data_config.dataloader.dataloader_type != "external":
+                dataset.index_split = split
+        return datasets
     dataset_type, config, is_packed_sequence = data_config.builder_inputs()
 
     print_rank_0("> building train, validation, and test datasets for GPT ...")

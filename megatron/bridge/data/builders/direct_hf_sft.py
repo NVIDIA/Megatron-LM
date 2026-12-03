@@ -19,7 +19,7 @@
 import importlib
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Literal
 
@@ -27,8 +27,8 @@ import torch
 from transformers import AutoProcessor, AutoTokenizer
 
 from megatron.bridge.data.base import (
-    DataloaderConfig,
     DatasetBuildContext,
+    DatasetConfig,
     validate_declarative_mapping,
 )
 from megatron.bridge.data.collators.sft import (
@@ -72,7 +72,7 @@ _DEEPSEEK_V4_ASSISTANT_TOKEN_ID = 128804
 
 
 @dataclass(kw_only=True)
-class DirectHFSFTDatasetConfig(DataloaderConfig):
+class DirectHFSFTDatasetConfig(DatasetConfig):
     """Serializable configuration for direct Hugging Face SFT datasets.
 
     Chat preprocessing is the compatibility default for multimodal and
@@ -93,6 +93,8 @@ class DirectHFSFTDatasetConfig(DataloaderConfig):
     different class for that model type.
     """
 
+    trust_remote_code: bool | None = None
+    """Trust policy for this dataset\'s Hugging Face processor."""
     seq_length: int
     source: HFDatasetSourceConfig | list[HFDatasetSourceConfig]
     source_weights: list[float] | None = None
@@ -106,7 +108,6 @@ class DirectHFSFTDatasetConfig(DataloaderConfig):
     do_validation: bool = True
     do_test: bool = True
     skip_getting_attention_mask_from_dataset: bool = True
-    dataloader_type: Literal["single", "cyclic", "batch", "external"] | None = "cyclic"
     enable_in_batch_packing: bool = False
     defer_in_batch_packing_to_step: bool = False
     pad_to_max_length: bool = False
@@ -127,30 +128,12 @@ class DirectHFSFTDatasetConfig(DataloaderConfig):
             raise ValueError("seq_length must be greater than 0.")
         validate_sft_preprocessing_config(self.preprocessing)
         self._validate_sources()
-        if self.validation_source is not None:
-            self.validation_source = as_hf_dataset_source(self.validation_source)
-        if self.test_source is not None:
-            self.test_source = as_hf_dataset_source(self.test_source)
         if self.do_validation and self.validation_source is not None:
-            self._inherit_source_adapter_kwargs(self.validation_source)
-            self.validation_source.validate()
+            self._resolved_split_source(self.validation_source).validate()
         if self.do_test and self.test_source is not None:
-            self._inherit_source_adapter_kwargs(self.test_source)
-            self.test_source.validate()
+            self._resolved_split_source(self.test_source).validate()
         if self.hf_processor_path is not None and not self.hf_processor_path.strip():
             raise ValueError("hf_processor_path must be a non-empty string when set.")
-        if self.megatron_mimo_scalable_dp:
-            if self.dataloader_type not in ("single", "cyclic"):
-                raise ValueError(
-                    "megatron_mimo_scalable_dp requires dataloader_type 'single' or 'cyclic' "
-                    f"(got {self.dataloader_type!r}); other samplers have no cross-module-consistent "
-                    "shard assignment."
-                )
-            if not self.drop_last:
-                raise ValueError(
-                    "megatron_mimo_scalable_dp requires drop_last=True; a partial final micro-batch "
-                    "gives modules unequal shares and misaligns the modality routing."
-                )
         if self.megatron_mimo_intra_microbatch_reorder:
             if not self.megatron_mimo_scalable_dp:
                 raise ValueError(
@@ -198,7 +181,8 @@ class DirectHFSFTDatasetConfig(DataloaderConfig):
     @property
     def training_sources(self) -> list[HFDatasetSourceConfig]:
         """The sources the training rows are drawn from, blended or not."""
-        return list(self.source) if isinstance(self.source, list) else [self.source]
+        sources = self.source if isinstance(self.source, list) else [self.source]
+        return [as_hf_dataset_source(source) for source in sources]
 
     @property
     def split_source(self) -> HFDatasetSourceConfig | None:
@@ -208,13 +192,6 @@ class DirectHFSFTDatasetConfig(DataloaderConfig):
 
     def _validate_sources(self) -> None:
         """Validate the training sources and any blend weights."""
-        # Any override re-serializes this config through OmegaConf, which returns
-        # dataclasses as plain mappings even when the override targeted another field.
-        if isinstance(self.source, list):
-            self.source = [as_hf_dataset_source(entry) for entry in self.source]
-        else:
-            self.source = as_hf_dataset_source(self.source)
-
         sources = self.training_sources
         if isinstance(self.source, list) or self.source_weights is not None:
             resolve_blend_weights(sources, self.source_weights)
@@ -236,25 +213,32 @@ class DirectHFSFTDatasetConfig(DataloaderConfig):
                         f"A blended source has no single split to derive from; set {name} or disable that split."
                     )
 
-    def _inherit_source_adapter_kwargs(self, split_source: HFDatasetSourceConfig) -> None:
-        """Fill unset adapter arguments on another split of the training source."""
+    def _resolved_split_source(self, split_source: HFDatasetSourceConfig) -> HFDatasetSourceConfig:
+        """Resolve inherited adapter arguments without changing either source."""
+        split_source = as_hf_dataset_source(split_source)
         source = self.split_source
         if (
             source is None
             or split_source.dataset_name != source.dataset_name
             or not source.adapter_kwargs
         ):
-            return
+            return split_source
         split_adapter_kwargs = dict(split_source.adapter_kwargs or {})
         for key, value in source.adapter_kwargs.items():
             if split_adapter_kwargs.get(key) is None:
                 split_adapter_kwargs[key] = value
-        split_source.adapter_kwargs = split_adapter_kwargs
+        return replace(split_source, adapter_kwargs=split_adapter_kwargs)
 
     def finalize(self) -> None:
-        """Finalize dataloader settings and validate this config."""
-        super().finalize()
+        """Commit source normalization and inherited split-adapter settings."""
         self.validate()
+        self.source = (
+            self.training_sources if isinstance(self.source, list) else self.training_sources[0]
+        )
+        if self.validation_source is not None:
+            self.validation_source = self._resolved_split_source(self.validation_source)
+        if self.test_source is not None:
+            self.test_source = self._resolved_split_source(self.test_source)
 
 
 def normalize_direct_hf_sft_processor(processor: Any) -> Any:
@@ -453,7 +437,7 @@ class DirectHFSFTDatasetBuilder:
     def __init__(
         self, config: DirectHFSFTDatasetConfig, *, collate_impl: CollateFunction | None = None
     ) -> None:
-        config.validate()
+        config.finalize()
         self.config = config
         self._collate_impl = collate_impl
 

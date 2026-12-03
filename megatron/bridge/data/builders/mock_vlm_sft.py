@@ -24,7 +24,7 @@ import numpy
 from PIL import Image
 from transformers import AutoProcessor
 
-from megatron.bridge.data.base import DataloaderConfig, DatasetBuildContext
+from megatron.bridge.data.base import DatasetBuildContext, DatasetConfig
 from megatron.bridge.data.datasets.direct_sft import DirectSFTDataset
 from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
 
@@ -42,9 +42,11 @@ _MOCK_RESPONSE_VOCABULARY = (
 
 
 @dataclass(kw_only=True)
-class MockVLMSFTDatasetConfig(DataloaderConfig):
+class MockVLMSFTDatasetConfig(DatasetConfig):
     """Serializable settings for synthetic conversation-style VLM data."""
 
+    trust_remote_code: bool | None = None
+    """Trust policy for this dataset\'s Hugging Face processor."""
     seq_length: int
     hf_processor_path: str
     prompt: str = "Describe this image."
@@ -53,7 +55,6 @@ class MockVLMSFTDatasetConfig(DataloaderConfig):
     num_images: int = 1
     num_base_examples: int = 1000
     skip_getting_attention_mask_from_dataset: bool = True
-    dataloader_type: Literal["single", "cyclic"] | None = "single"
     enable_in_batch_packing: bool = False
     defer_in_batch_packing_to_step: bool = False
     pad_to_max_length: bool = False
@@ -80,8 +81,7 @@ class MockVLMSFTDatasetConfig(DataloaderConfig):
             raise ValueError("in_batch_packing_pad_to_multiple_of must be greater than 0.")
 
     def finalize(self) -> None:
-        """Finalize dataloader settings and validate this config."""
-        super().finalize()
+        """Validate the dataset after recipe overrides."""
         self.validate()
 
 

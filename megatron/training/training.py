@@ -6001,7 +6001,7 @@ def build_train_valid_test_data_iterators(
 
     # Build iterators.
     dl_type = cfg.data.dataloader.dataloader_type or 'single'  # unset selects single
-    assert dl_type in ['single', 'cyclic', 'external']
+    assert dl_type in ['single', 'cyclic', 'batch', 'external']
 
     def _get_iterator(dataloader_type, dataloader):
         """Return dataset iterator."""
@@ -6009,6 +6009,14 @@ def build_train_valid_test_data_iterators(
             return RerunDataIterator(iter(dataloader))
         elif dataloader_type == "cyclic":
             return RerunDataIterator(iter(cyclic_iter(dataloader)))
+        elif dataloader_type == "batch":
+            from megatron.training.datasets.batch_utils import iter_microbatches
+
+            return RerunDataIterator(
+                iter_microbatches(
+                    iter(cyclic_iter(dataloader)), dataloader.batch_sampler.micro_batch_size
+                )
+            )
         elif dataloader_type == "external":
             # External dataloader is passed through. User is expected to define how to iterate.
             if isinstance(dataloader, list):

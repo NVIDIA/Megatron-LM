@@ -16,81 +16,84 @@
 
 """Shared dataset configuration and runtime build contracts."""
 
-from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from abc import abstractmethod
 from pathlib import Path
 from typing import Any
 
-from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.tokenizers.base_tokenizer import MegatronTokenizerBase as MegatronTokenizer
-from megatron.training.config.dataset_config import DataloaderConfig as MLMDataloaderConfig
+from megatron.training.datasets.base import DatasetBuildContext
+from megatron.training.datasets.base import DatasetConfig as NativeDatasetConfig
 
 
-@dataclass(kw_only=True)
-class DataloaderConfig(MLMDataloaderConfig):
-    """Native dataloader settings extended for the ported dataset builders."""
+class DatasetConfig(NativeDatasetConfig):
+    """Shared dataset capabilities for Bridge's SFT builders; no loader settings."""
 
-    prefetch_factor: int | None = None
-    """Number of batches each dataloader worker loads in advance. ``None`` keeps PyTorch's default
-    (2). Ignored when ``num_workers`` is 0."""
+    is_sft = True
 
-    multiprocessing_context: str | None = None
-    """Start method for dataloader worker processes (``"fork"``, ``"spawn"`` or ``"forkserver"``).
-    ``None`` keeps PyTorch's default (the platform default, ``fork`` on Linux). Ignored when ``num_workers``
-    is 0. ``spawn`` needs a picklable dataset and collate function."""
+    def validate(self) -> None:
+        """Check the common length bound without changing settings."""
+        if self.sequence_length <= 0:
+            raise ValueError("sequence_length must be positive.")
 
-    trust_remote_code: bool | None = None
-    """Whether remote code is trusted for a configured Hugging Face path."""
+    @property
+    def sequence_length(self) -> int:
+        """Output row width, including offline packing when selected."""
+        specs = getattr(self, "offline_packing_specs", None)
+        return specs.packed_sequence_size if specs is not None else self.seq_length
 
-    dataloader_save: str | None = None
-    """Directory to save dataloader stream-position state into during checkpointing (currently only
-    Energon's ``SavableDataLoader``), so a resumed run continues over the same data instead of
-    restarting from an arbitrary position. When ``None`` (the default) and the dataloader supports
-    state saving, it is colocated under an ``energon`` subdirectory of ``checkpoint.save``. Has no
-    effect for dataloaders that do not support state saving."""
+    @property
+    def allowed_dataloader_types(self) -> tuple[str, ...]:
+        """Online packing and MIMO routing consume microbatches, not global batches."""
+        if (
+            getattr(self, "enable_in_batch_packing", False)
+            or getattr(self, "enable_global_batch_packing", False)
+            or getattr(self, "megatron_mimo_scalable_dp", False)
+        ):
+            return ("single", "cyclic")
+        return ("single", "cyclic", "batch")
 
-    dataloader_load: str | None = None
-    """Directory to restore dataloader stream-position state from on resume. When ``None`` (the
-    default), it is resolved to the ``energon`` subdirectory of whichever checkpoint is actually
-    loaded -- ``checkpoint.save`` for a non-persistent or local checkpoint, ``checkpoint.load`` for a
-    persistent one, or the parent of a directly specified iteration directory. If that directory does
-    not exist (e.g. a checkpoint saved before this feature) the dataloader starts fresh; if it exists
-    but the current rank's state file is missing, resume fails loudly rather than silently changing
-    the data order."""
+    @property
+    def requires_drop_last(self) -> bool:
+        """MIMO routing needs equal-sized shards on every rank."""
+        return getattr(self, "megatron_mimo_scalable_dp", False)
 
-    def finalize(self) -> None:
-        """Finalize dataloader field constraints."""
-        if self.num_workers == 0 and self.persistent_workers:
-            self.persistent_workers = False
+    @property
+    def has_cu_seqlens(self) -> bool:
+        """Packed datasets emit document boundaries."""
+        return (
+            getattr(self, "enable_offline_packing", False)
+            or getattr(self, "enable_in_batch_packing", False)
+        ) and not self.yields_unpacked_samples
+
+    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
+        """Dispatch to the existing dataset-specific builder."""
+        from megatron.bridge.data.utils import get_dataset_provider
+
+        provider = get_dataset_provider(self)
+        return provider(
+            [context.train_samples, context.valid_samples, context.test_samples],
+            self,
+            tokenizer=context.tokenizer,
+            pg_collection=context.pg_collection,
+        )
+
+    def collate_batch(self, dataset: Any, samples: list) -> Any:
+        """Keep Bridge metadata and expose the native GPT batch names and mask dtype."""
+        batch = dataset.collate_fn(samples)
+        if batch.get("loss_mask") is not None:
+            batch["loss_mask"] = batch["loss_mask"].float()
+        if batch.get("cu_seqlens_q") is not None:
+            batch["cu_seqlens"] = batch["cu_seqlens_q"]
+            batch["cu_seqlens_padded"] = batch.get("cu_seqlens_q_padded")
+            batch["max_seqlen"] = batch["max_seqlen_q"].reshape(-1)
+        return batch
 
 
-@dataclass(frozen=True)
-class DatasetBuildContext:
-    """Runtime metadata supplied to dataset builders by training setup."""
-
-    train_samples: int
-    valid_samples: int
-    test_samples: int
-    tokenizer: MegatronTokenizer | None = None
-    pg_collection: ProcessGroupCollection | None = None
-
-
-@dataclass
-class DatasetProvider(DataloaderConfig, ABC):
-    """Deprecated custom dataset-provider compatibility contract."""
+class DatasetProvider(DatasetConfig):
+    """Deprecated custom-provider name; implement build_datasets directly."""
 
     @abstractmethod
-    def build_datasets(
-        self, context: DatasetBuildContext
-    ) -> tuple[Any | None, Any | None, Any | None]:
-        """Build train, validation, and test datasets.
-
-        Args:
-            context: Runtime sample counts, tokenizer, and process groups.
-
-        Returns:
-            Train, validation, and test datasets. Optional splits may be ``None``.
-        """
+    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
+        """Build datasets using explicit runtime inputs."""
         raise NotImplementedError
 
 

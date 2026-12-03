@@ -88,9 +88,6 @@ class MockMegatronMIMOProvider(MegatronMIMODatasetProvider):
     random_seed: int = 0
     trust_remote_code: bool = False
 
-    # DataloaderConfig fields
-    dataloader_type: Optional[Literal["single", "cyclic", "external"]] = "single"
-
     # Cached processors and tokenizer
     _processors: Optional[Dict[str, Any]] = field(default=None, repr=False)
     _tokenizer: Optional[Any] = field(default=None, repr=False)

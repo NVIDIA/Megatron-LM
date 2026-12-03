@@ -10,6 +10,7 @@ from megatron.bridge.data.builders.mock_vlm_sft import (
     MockVLMSFTDatasetBuilder,
     MockVLMSFTDatasetConfig,
 )
+from megatron.training.config import DataloaderConfig
 
 
 def _collate(examples, processor, *, sequence_length, **kwargs):
@@ -60,14 +61,12 @@ def test_energon_builder_accepts_explicit_collator_without_model_registration(mo
     config = EnergonDatasetConfig(
         path="local-dataset",
         seq_length=16,
-        micro_batch_size=1,
-        num_workers=0,
         task_encoder=HFEnergonTaskEncoderConfig(
             hf_processor_path="local-processor", trust_remote_code=False
         ),
     )
     train, valid, test = EnergonDatasetBuilder(config, collate_fn=_collate).build(
-        DatasetBuildContext(1, 0, 0)
+        DatasetBuildContext(1, 0, 0, dataloader=DataloaderConfig(num_workers=0), micro_batch_size=1)
     )
     assert (valid, test) == (None, None)
     assert train["input_ids"].tolist() == [[0, 1, 2, 3]]

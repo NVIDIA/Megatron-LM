@@ -483,7 +483,7 @@ def test_finalize_commits_the_class_and_dataset_build_needs_the_tokenizer(tokeni
 
 def test_dataloader_config_validation():
     with pytest.raises(ValueError, match="dataloader_type"):
-        DataloaderConfig(dataloader_type="batch").validate()
+        DataloaderConfig(dataloader_type="unknown").validate()
     with pytest.raises(ValueError, match="num_workers"):
         DataloaderConfig(num_workers=-1).validate()
     loader = DataloaderConfig(num_workers=2)
