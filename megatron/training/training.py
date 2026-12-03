@@ -1340,12 +1340,12 @@ def _finalize_async_saves_at_exit(terminate: bool) -> None:
     """Blocking-finalize async saves through the checkpoint manager.
 
     ``initialize_megatron`` starts Megatron's native persistent checkpoint worker regardless of
-    which manager is selected. The default manager closes it in ``finalize_async_saves``; a custom
-    manager owns an independent backend and never touches it, so close the trainer-started native
-    worker here. This is a no-op when the native queue was never created.
+    which manager is selected. After the selected manager finalizes, close any native queue the
+    trainer still owns. This is a no-op if the manager already closed it (the closed queue
+    reference is cleared) or if the queue was never created.
     """
     get_checkpoint_manager().finalize_async_saves(blocking=True, terminate=terminate)
-    if terminate and get_run_config().checkpoint.custom_manager_class is not None:
+    if terminate:
         from megatron.training.async_utils import maybe_finalize_async_save
 
         maybe_finalize_async_save(blocking=True, terminate=True)
@@ -2755,14 +2755,11 @@ def setup_model_and_optimizer(
             train_state.iteration, model, None, None, train_state.num_floating_point_operations_so_far
         )
         # This save bypasses the checkpoint manager, so the manager's finalizer never sees the
-        # native async queue. Drain it here so the checkpoint metadata is published. With the
-        # default manager the queue is shared with later saves and closed by the manager at exit;
-        # with a custom manager nothing else will close it, so close it here.
+        # native async queue. Drain it here so the checkpoint metadata is published. The
+        # queue may be shared with later saves, so drain it without closing; it is closed at exit.
         from megatron.training.async_utils import maybe_finalize_async_save
 
-        maybe_finalize_async_save(
-            blocking=True, terminate=cfg.checkpoint.custom_manager_class is not None
-        )
+        maybe_finalize_async_save(blocking=True, terminate=False)
         torch.distributed.barrier()
         del dense_model_for_upcycling
         # CPU offload keeps separate optimizer copies of FP32 parameters as well.
