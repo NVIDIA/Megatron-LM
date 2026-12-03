@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import math
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -28,7 +29,7 @@ from megatron.core.transformer.residual_recompute import (
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.typed_torch import apply_module
-from megatron.core.utils import nvtx_decorator
+from megatron.core.utils import ensure_params_ready, nvtx_decorator
 
 _MHC_SINKHORN_EPS = 1e-6
 _MHC_COMPUTE_H_EPS = 1e-6
@@ -59,7 +60,17 @@ def _resolve_mhc_checkpoint(
 def build_mhc_recompute_layer_plan(
     num_layers: int, mhc_recompute_layer_num: Optional[int], use_mhc_recompute: bool
 ) -> Tuple[list[Optional[CheckpointWithoutOutputManager]], list[bool]]:
-    """Build per-layer mHC recompute managers and recompute-block end markers."""
+    """Deprecated adapter returning per-layer managers and block-end markers.
+
+    Use ``build_residual_stream_recompute_plan`` when recompute is enabled. It returns
+    one context per layer instead of two lists and does not take an enabled flag.
+    """
+    warnings.warn(
+        "build_mhc_recompute_layer_plan is deprecated and will be removed in a future release. "
+        "Use build_residual_stream_recompute_plan when recompute is enabled instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     if not use_mhc_recompute or num_layers == 0:
         return [None] * num_layers, [False] * num_layers
 
@@ -72,7 +83,13 @@ def finalize_mhc_recompute_layer(
     hidden_states: Tensor,
     is_last_in_recompute_block: bool,
 ) -> None:
-    """Finalize mHC recompute state when the current recompute block ends."""
+    """Deprecated adapter; use ``ResidualStreamRecomputeContext.finalize`` instead."""
+    warnings.warn(
+        "finalize_mhc_recompute_layer is deprecated and will be removed in a future release. "
+        "Use ResidualStreamRecomputeContext.finalize(hidden_states) instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     finalize_recompute_block(mhc_manager, hidden_states, is_last_in_recompute_block)
 
 
@@ -414,6 +431,9 @@ class HyperConnectionModule(MegatronModule):
             h_res: [s, b, n, n] - residual mixing matrix (doubly stochastic)
         """
         s, b, _ = x.shape
+        # mapping_proj's forward never runs, since its weight is read directly, so its forward
+        # pre-hook cannot wait for an overlapped parameter gather; wait here instead.
+        ensure_params_ready((self.mapping_proj.weight,))
 
         if self._proj_rms_compute_h_op is not None:
             # Fused path: proj_rms + compute_h in one kernel launch sequence

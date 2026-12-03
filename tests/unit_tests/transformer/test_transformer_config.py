@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from contextlib import nullcontext
+from dataclasses import dataclass, field
 
 import pytest
 import torch
@@ -107,8 +108,8 @@ def test_pinned_offload_buffer_config(size_gib, offload, error):
         assert config.fine_grained_offloading_buffer_size_gib == size_gib
 
 
-def _make_overlap_config(mtp_num_layers: int | None) -> TransformerConfig:
-    return TransformerConfig(
+def _make_overlap_config(mtp_num_layers: int | None, **overrides) -> TransformerConfig:
+    kwargs = dict(
         num_layers=1,
         hidden_size=128,
         num_attention_heads=4,
@@ -119,19 +120,75 @@ def _make_overlap_config(mtp_num_layers: int | None) -> TransformerConfig:
         bf16=True,
         mtp_num_layers=mtp_num_layers,
     )
+    kwargs.update(overrides)
+    return TransformerConfig(**kwargs)
 
 
-@pytest.mark.parametrize("mtp_num_layers", [None, 0, 1])
+_FULL_RECOMPUTE_OVERRIDES = dict(
+    recompute_granularity="full",
+    recompute_method="uniform",
+    recompute_num_layers=1,
+    attention_dropout=0.0,
+    hidden_dropout=0.0,
+)
+
+
+@pytest.mark.parametrize("mtp_num_layers", [None, 0, 1, 2, 3])
 def test_ep_a2a_overlap_accepts_supported_mtp_layer_counts(mtp_num_layers: int | None):
     config = _make_overlap_config(mtp_num_layers)
 
     assert config.mtp_num_layers == mtp_num_layers
 
 
-@pytest.mark.parametrize("mtp_num_layers", [-1, 2])
-def test_ep_a2a_overlap_rejects_unsupported_mtp_layer_counts(mtp_num_layers: int):
-    with pytest.raises(AssertionError, match="MTP supports at most one layer"):
-        _make_overlap_config(mtp_num_layers)
+def test_ep_a2a_overlap_rejects_negative_mtp_layer_count():
+    with pytest.raises(AssertionError, match="mtp_num_layers must be non-negative"):
+        _make_overlap_config(-1)
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"mtp_use_repeated_layer": True}, "mtp_use_repeated_layer with mtp_num_layers > 1"),
+        ({"mtp_hsm": True}, "mtp_hsm is not yet supported"),
+        ({"enable_mhc_connections": True}, "enable_mhc_connections with mtp_num_layers > 1"),
+        (_FULL_RECOMPUTE_OVERRIDES, "full recompute with mtp_num_layers > 1"),
+    ],
+)
+def test_ep_a2a_overlap_rejects_unsupported_multi_mtp_features(overrides: dict, match: str):
+    with pytest.raises(AssertionError, match=match):
+        _make_overlap_config(2, **overrides)
+
+
+@pytest.mark.parametrize("overrides", [{"mtp_use_repeated_layer": True}, _FULL_RECOMPUTE_OVERRIDES])
+def test_ep_a2a_overlap_keeps_single_mtp_layer_features(overrides: dict):
+    config = _make_overlap_config(1, **overrides)
+
+    assert config.mtp_num_layers == 1
+
+
+def test_ep_overlap_unpaired_layer_post_process_requires_ep_overlap():
+    with pytest.raises(AssertionError, match="overlap_moe_expert_parallel_comm must be enabled"):
+        _make_overlap_config(
+            None,
+            overlap_moe_expert_parallel_comm=False,
+            ep_overlap_unpaired_layer_post_process=True,
+        )
+
+
+def test_ep_overlap_unpaired_layer_post_process_accepts_eager_ep_overlap():
+    config = _make_overlap_config(None, ep_overlap_unpaired_layer_post_process=True)
+
+    assert config.ep_overlap_unpaired_layer_post_process
+
+
+def test_ep_overlap_unpaired_layer_post_process_rejects_te_cuda_graphs():
+    # TE partial CUDA graphs capture the layers in the paired 1F1B order; the flag reorders
+    # the unpaired layers, so a graph replay could reuse an input buffer still in use.
+    assert _make_overlap_config(None, cuda_graph_impl="transformer_engine")
+    with pytest.raises(AssertionError, match="not supported with cuda_graph_impl"):
+        _make_overlap_config(
+            None, cuda_graph_impl="transformer_engine", ep_overlap_unpaired_layer_post_process=True
+        )
 
 
 def test_batch_invariant_backend_rejects_unknown_value_at_construction():
@@ -278,6 +335,49 @@ def test_from_config_creates_independent_target_config_without_reinitializing():
 
     layer_config.dynamic_value["items"].append("changed")
     assert config.dynamic_value == {"items": []}
+
+
+def test_from_config_initializes_subclass_defaults_and_preserves_existing_values():
+    @dataclass
+    class LayerConfig(TransformerConfig):
+        scale: float = 1.5
+        annotations: list = field(default_factory=list)
+        values: list = field(default_factory=list)
+
+        def __post_init__(self):
+            raise AssertionError("from_config must not reinitialize the target config")
+
+    config = TransformerConfig(num_layers=1, hidden_size=128, num_attention_heads=4)
+    config.values = [3]
+    config.values_alias = config.values
+
+    first = LayerConfig.from_config(config)
+    second = LayerConfig.from_config(config)
+
+    assert first.scale == 1.5
+    assert first.annotations == []
+    assert first.annotations is not second.annotations
+    assert first.values == [3]
+    assert first.values is first.values_alias
+    assert first.values is not config.values
+    assert first.ffn_hidden_size == config.ffn_hidden_size
+
+    first.values = [4]
+    copied = LayerConfig.from_config(first)
+    assert copied.values == [4]
+    assert copied.values is not first.values
+    assert copied.values_alias == [3]
+
+
+def test_from_config_rejects_missing_required_subclass_fields():
+    @dataclass(kw_only=True)
+    class LayerConfig(TransformerConfig):
+        required_value: int
+
+    config = TransformerConfig(num_layers=1, hidden_size=128, num_attention_heads=4)
+
+    with pytest.raises(TypeError, match="requires a value for 'required_value'"):
+        LayerConfig.from_config(config)
 
 
 def _make_softcap_config(attn_logit_softcapping) -> TransformerConfig:
@@ -554,6 +654,73 @@ def test_mxfp8_wire_dtypes_require_op_fuser_grouped_gemm(overrides):
         _make_mxfp8_wire_config(**overrides)
 
 
+@pytest.mark.parametrize(
+    "wire_dtypes",
+    [
+        dict(moe_dispatch_fwd_dtype='nvfp4', moe_combine_bwd_dtype='nvfp4'),
+        dict(moe_dispatch_fwd_dtype='nvfp4', moe_combine_bwd_dtype='bf16'),
+        dict(moe_dispatch_fwd_dtype='bf16', moe_combine_bwd_dtype='nvfp4'),
+    ],
+)
+def test_nvfp4_wire_dtypes_accept_fp4_config(wire_dtypes):
+    config = _make_mxfp8_wire_config(fp4="e2m1", **wire_dtypes)
+
+    assert config.moe_dispatch_fwd_dtype == wire_dtypes['moe_dispatch_fwd_dtype']
+    assert config.moe_combine_bwd_dtype == wire_dtypes['moe_combine_bwd_dtype']
+
+
+@pytest.mark.parametrize("compute", [dict(), dict(fp8="e4m3", fp8_recipe="mxfp8")])
+def test_nvfp4_wire_dtypes_require_fp4(compute):
+    with pytest.raises(ValueError, match="'nvfp4' require fp4"):
+        _make_mxfp8_wire_config(
+            moe_dispatch_fwd_dtype='nvfp4', moe_combine_bwd_dtype='bf16', **compute
+        )
+
+
+def test_nvfp4_wire_dtypes_require_op_fuser():
+    with pytest.raises(ValueError, match="require BOTH"):
+        _make_mxfp8_wire_config(
+            fp4="e2m1",
+            moe_dispatch_fwd_dtype='nvfp4',
+            moe_combine_bwd_dtype='nvfp4',
+            use_transformer_engine_op_fuser=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "wire_dtypes",
+    [
+        dict(moe_dispatch_fwd_dtype='nvfp4', moe_combine_bwd_dtype='bf16'),
+        dict(moe_dispatch_fwd_dtype='bf16', moe_combine_bwd_dtype='nvfp4'),
+    ],
+)
+def test_nvfp4_wire_dtypes_reject_first_last_layers_bf16(wire_dtypes):
+    # Layers kept in BF16 run their experts outside the FP4 context, but the dispatcher uses
+    # one global wire recipe, so they would still get NVFP4 payloads; reject the combination.
+    with pytest.raises(ValueError, match="cannot be combined with first_last_layers_bf16"):
+        _make_mxfp8_wire_config(fp4="e2m1", first_last_layers_bf16=True, **wire_dtypes)
+
+    config = _make_mxfp8_wire_config(fp4="e2m1", first_last_layers_bf16=False, **wire_dtypes)
+    assert not config.first_last_layers_bf16
+
+
+@pytest.mark.parametrize(
+    "a2a_dtype, recipe_name",
+    [('bf16', None), ('mxfp8', 'MXFP8BlockScaling'), ('nvfp4', 'NVFP4BlockScaling')],
+)
+def test_get_fp8_recipe_for_a2a(a2a_dtype, recipe_name):
+    te_recipe = pytest.importorskip("transformer_engine.common.recipe")
+    from megatron.core.fp8_utils import get_fp8_recipe_for_a2a
+
+    recipe = get_fp8_recipe_for_a2a(a2a_dtype)
+    if recipe_name is None:
+        assert recipe is None
+    else:
+        assert isinstance(recipe, getattr(te_recipe, recipe_name))
+    with pytest.raises(ValueError, match="Unsupported a2a wire dtype"):
+        get_fp8_recipe_for_a2a('fp16')
+
+
 requires_te_2_9 = pytest.mark.skipif(
     not is_te_min_version("2.9.0"), reason="sequence packing requires Transformer Engine >= 2.9.0"
 )
@@ -638,6 +805,52 @@ def test_sequence_packing_rejects_unknown_scheduler():
 def test_sequence_packing_requires_max_seqlen_per_dp_cp_rank():
     with pytest.raises(ValueError, match="max_seqlen_per_dp_cp_rank"):
         _make_packing_config(max_seqlen_per_dp_cp_rank=None)
+
+
+_PADDED_ROUTING_MOE_KWARGS = dict(
+    num_layers=2,
+    hidden_size=128,
+    num_attention_heads=8,
+    num_moe_experts=8,
+    moe_router_dtype="fp32",
+    fp4="e2m1",
+    moe_token_dispatcher_type="alltoall",
+)
+
+# The canonical flag and its deprecated alias must be validated identically.
+_PADDING_FLAGS = ["moe_router_padding_for_quantization", "moe_router_padding_for_fp8"]
+
+
+def test_moe_router_padding_for_fp8_enables_padding_for_quantization():
+    with pytest.warns(UserWarning, match="moe-router-padding-for-fp8"):
+        config = TransformerConfig(**_PADDED_ROUTING_MOE_KWARGS, moe_router_padding_for_fp8=True)
+
+    assert config.moe_router_padding_for_quantization
+
+
+@pytest.mark.parametrize("padding_flag", _PADDING_FLAGS)
+def test_padded_routing_rejects_moe_preprocess_cuda_graph(padding_flag: str):
+    with pytest.raises(AssertionError, match="moe_preprocess cuda graph is not supported"):
+        TransformerConfig(
+            **_PADDED_ROUTING_MOE_KWARGS,
+            cuda_graph_impl="local",
+            cuda_graph_modules=["moe_router", "moe_preprocess"],
+            **{padding_flag: True},
+        )
+
+
+@pytest.mark.parametrize("padding_flag", _PADDING_FLAGS)
+def test_inference_optimized_moe_rejects_padded_routing(padding_flag: str):
+    with pytest.raises(ValueError, match="do not support padded routing map"):
+        TransformerConfig(
+            **_PADDED_ROUTING_MOE_KWARGS,
+            transformer_impl="inference_optimized",
+            gated_linear_unit=False,
+            normalization="RMSNorm",
+            add_bias_linear=False,
+            moe_router_score_function="sigmoid",
+            **{padding_flag: True},
+        )
 
 
 class TestTransformerConfig:
