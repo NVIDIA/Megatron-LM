@@ -106,18 +106,23 @@ def test_disagg_refit_reads_migrated_rl_config(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "skip_train, rollout_only, optimizer",
+    "skip_train, rollout_only, optimizer, skip_logprobs, mode",
     [
-        (False, False, "optimizer"),
-        (False, True, "optimizer"),
-        (False, True, None),  # --rl-rollout-only --no-load-optim still builds the GRPO state
-        (True, False, None),
+        (False, False, "optimizer", False, ("train", "built", "run")),
+        (False, True, "optimizer", False, ("rollout-only", "built", "run")),
+        # --rl-skip-optimizer still builds the GRPO state.
+        (False, True, None, False, ("rollout-only", "not built", "run")),
+        # --rl-skip-trainer-logprobs keeps no reference weights.
+        (False, True, "optimizer", True, ("rollout-only", "built", "not run")),
+        (True, False, None, False, ("eval-only (--skip-train)", "not built", "not run")),
     ],
 )
-def test_setup_callback(monkeypatch, skip_train, rollout_only, optimizer):
-    """on_data_init_start keeps the loop's model and optimizer, builds the inference model, and
-    loads the reference weights and reinitializes the GRPO calculator unless --skip-train makes
-    the run eval-only."""
+def test_setup_callback(
+    monkeypatch, caplog, skip_train, rollout_only, optimizer, skip_logprobs, mode
+):
+    """on_data_init_start keeps the loop's model and optimizer, builds the inference model, logs
+    the run mode, and loads the reference weights and reinitializes the GRPO calculator unless
+    --skip-train makes the run eval-only."""
     calls = []
     args = SimpleNamespace()
     run_config = SimpleNamespace(validation=SimpleNamespace(skip_train=skip_train))
@@ -140,7 +145,9 @@ def test_setup_callback(monkeypatch, skip_train, rollout_only, optimizer):
         "reinitialize_grpo_microbatch_calculator",
         lambda *a: calls.append(("mb", a)),
     )
-    cfg = RLConfig(rl_rollout_only=rollout_only)
+    monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
+    caplog.set_level("INFO", logger=training_setup.__name__)
+    cfg = RLConfig(rl_rollout_only=rollout_only, rl_skip_trainer_logprobs=skip_logprobs)
     callback = training_setup.RLSetupCallback(cfg, model_provider="provider", model_type="type")
 
     callback.on_data_init_start(
@@ -148,16 +155,18 @@ def test_setup_callback(monkeypatch, skip_train, rollout_only, optimizer):
     )
 
     loop_runs = not skip_train
+    loads_reference = loop_runs and not skip_logprobs
     expected = [("inference", (cfg, args, "config(chunk)", "provider", "type"))]
+    if loads_reference:
+        expected.append(("ref", (["chunk"], {"ckpt": 1}, args), {"rollout_only": rollout_only}))
     if loop_runs:
-        expected += [
-            ("ref", (["chunk"], {"ckpt": 1}, args), {"rollout_only": rollout_only}),
-            ("mb", (args, 4)),
-        ]
+        expected.append(("mb", (args, 4)))
     assert calls == expected
     assert (callback.model, callback.optimizer) == (["chunk"], optimizer)
     assert callback.inference_model == "inference_model"
-    assert callback.ref_state_dict == ({"w": 1} if loop_runs else None)
+    assert callback.ref_state_dict == ({"w": 1} if loads_reference else None)
+    line = "RL run mode: {}; optimizer: {}; trainer log-prob passes: {}.".format(*mode)
+    assert [r.getMessage() for r in caplog.records if r.name == training_setup.__name__] == [line]
 
 
 @pytest.mark.parametrize(
@@ -169,7 +178,7 @@ def test_next_rollout_iterator_forwards_the_grpo_schedule(
 ):
     """The data hook rebuilds rollouts through get_grpo_data_iterator with the section's knobs,
     the current iterator as the buffer and grad disabled; the CUDA cache is released only when
-    the run has no optimizer (--rl-rollout-only --no-load-optim)."""
+    the run has no optimizer (--rl-rollout-only --rl-skip-optimizer)."""
     seen = {}
 
     def grpo_iterator(model, inference_model, opt, iteration, ref, **kwargs):
@@ -942,7 +951,7 @@ class TestRLUtils:
         toggle_cuda_graphs = self._make_toggle_cuda_graphs_mock()
         monkeypatch.setattr(rl_utils, "toggle_cuda_graphs", toggle_cuda_graphs)
 
-        # --rl-rollout-only --no-load-optim runs the loop with no optimizer: no param sync.
+        # --rl-rollout-only --rl-skip-optimizer runs the loop with no optimizer: no param sync.
         optimizer = MagicMock() if has_optimizer else None
         training_refs = cached_embedding_refs()
         with rl_utils.megatron_rl_inference_mode(
@@ -1579,7 +1588,7 @@ class TestRLUtils:
             batch, expected = (torch.tensor(0),), len(seq_indices)
         else:
             mask = torch.zeros(3, SEQ + 1, device="cuda")  # forward_step drops its first column
-            batch, expected = (tokens, values, values, mask, tokens, values, values), 3
+            batch, expected = (tokens, values, mask, tokens, values, values, values), 3
 
         _, loss_fn = train_rl.forward_step(iter([batch]), MagicMock())
         report = loss_fn(values)[2]
@@ -1596,9 +1605,11 @@ class TestRLUtils:
         ],
         indirect=["initialize_model_parallel"],
     )
-    def test_prepare_data_for_update(self, initialize_model_parallel):
+    @pytest.mark.parametrize("skip_logprobs", [False, True])
+    def test_prepare_data_for_update(self, monkeypatch, initialize_model_parallel, skip_logprobs):
         """Logprobs path runs; single-turn EOD guard holds; multi-turn rollouts collapse to one
-        row each, padded to a DP*microbatch multiple to size the microbatch calculator."""
+        row each, padded to a DP*microbatch multiple to size the microbatch calculator. Under
+        --rl-skip-trainer-logprobs no pass runs and the batch carries no log-probs."""
         world_size, dp, tp, pp = initialize_model_parallel
         # Here I assume that we will be consuming all data in one step.
         group_size = 2
@@ -1611,10 +1622,13 @@ class TestRLUtils:
             global_batch_size=dp * 2,
             grpo_prompts_per_step=dp,
             grpo_group_size=group_size,
+            rl_skip_trainer_logprobs=skip_logprobs,
         )
 
         model = MockModel()
         tokenizer = MockTokenizer()
+        passes = MagicMock(wraps=rl_utils.compute_logprobs_batch)
+        monkeypatch.setattr(rl_utils, "compute_logprobs_batch", passes)
 
         # A single-turn rollout whose only turn is short and lacks eod must be rejected:
         # a single-turn completion has no tool-call boundary to justify stopping early.
@@ -1692,7 +1706,7 @@ class TestRLUtils:
 
         rollouts = [[r1(), r2()] for _ in range(dp)]
         request_ledger = _ledger_for(*(r for g in rollouts for r in g))
-        data_iter, _, _ = rl_utils.prepare_data_for_update(
+        data_iter, group_stats, _ = rl_utils.prepare_data_for_update(
             [model],
             {},
             rollouts,
@@ -1702,7 +1716,12 @@ class TestRLUtils:
             request_ledger=request_ledger,
         )
 
-        _, _, old_logprobs, _, _, _, _ = next(data_iter)
+        assert passes.called is not skip_logprobs
+        if skip_logprobs:
+            # No log-prob columns and none of the statistics the old-policy pass fills in.
+            assert len(next(data_iter)) == 4 and group_stats.mean_inf_prob is None
+            return
+        _, _, _, _, old_logprobs, _, _ = next(data_iter)
         # All logits are ones in the MockModel.
         # All probabilities should be uniform.
         torch.testing.assert_close(old_logprobs.exp(), torch.ones_like(old_logprobs) / VOCAB)
