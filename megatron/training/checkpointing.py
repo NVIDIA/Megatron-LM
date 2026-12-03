@@ -2027,8 +2027,10 @@ def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
         if 'optimizer' in state_dict:
             state_dict['optimizer'] = optimizer_state_dict
 
+    # V2 uses native packed SwiGLU DTensors without v1 bucket slice metadata.
     if (
-        config.gated_linear_unit
+        model.ddp_config.megatron_fsdp_version != 2
+        and config.gated_linear_unit
         and config.activation_func is torch.nn.functional.silu
     ):
         apply(handle_swiglu_in_state_dict)
