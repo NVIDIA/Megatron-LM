@@ -4033,8 +4033,9 @@ def _fsdp_rng_state_load_template(
         return rng_state
     if key not in counts:
         key = next(iter(counts))
-    # Entries only supply tensor shapes/dtypes; every rank's state has the same structure.
-    return {key: [local_list[0] for _ in range(counts[key])]}
+    # Entries only supply tensor shapes/dtypes, but DCP loads in place: each slot needs its own
+    # dict and tensor storage or later entries overwrite earlier ones.
+    return {key: [copy.deepcopy(local_list[0]) for _ in range(counts[key])]}
 
 
 def _dcp_rng_state_load_template(
@@ -4054,7 +4055,8 @@ def _dcp_rng_state_load_template(
                 count = max(count, int(index) + 1)
     if count == 0:
         return rng_state
-    return [rng_state[0] for _ in range(count)]
+    # DCP loads in place: each slot needs independent storage.
+    return [copy.deepcopy(rng_state[0]) for _ in range(count)]
 
 
 def _checkpoint_has_per_dp_rng_states(run_config: Optional[dict[str, Any]], default: bool = False) -> bool:

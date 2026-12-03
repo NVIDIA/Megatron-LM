@@ -5,6 +5,8 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
+import torch.distributed.checkpoint as dcp
 
 from megatron.training import checkpointing
 
@@ -165,6 +167,49 @@ def test_dcp_template_follows_the_stored_list_length(saved_entries, local_entrie
 def test_dcp_template_is_unchanged_without_stored_rng_keys():
     local = _states(2)
     assert checkpointing._dcp_rng_state_load_template(local, {}) is local
+
+
+def _rng_entry(marker):
+    return {"random_rng_state": [marker], "torch_rng_state": torch.full((4,), marker)}
+
+
+def _stored_metadata(tmp_path):
+    return dcp.FileSystemReader(str(tmp_path)).read_metadata().state_dict_metadata
+
+
+@pytest.mark.parametrize(
+    ("saved_entries", "local_entries", "dp_cp_rank", "dp_rank"),
+    [
+        (4, 1, 2, 0),  # saved per-rank, current shared; non-final rank
+        (2, 4, 3, 1),  # legacy DP-only list with DP x CP=4; DP rank 1
+        (4, 4, 2, 0),  # same policy
+        (1, 4, 3, 1),  # singleton
+    ],
+)
+@pytest.mark.parametrize("fmt", ["dcp", "fsdp"])
+def test_template_roundtrip_restores_each_saved_entry(
+    tmp_path, fmt, saved_entries, local_entries, dp_cp_rank, dp_rank
+):
+    saved = [_rng_entry(i) for i in range(saved_entries)]
+    local = [_rng_entry(-1) for _ in range(local_entries)]
+    if fmt == "dcp":
+        wrap, make = (lambda x: x), checkpointing._dcp_rng_state_load_template
+    else:
+        wrap = lambda x: {"(0, 0)": x}
+        make = checkpointing._fsdp_rng_state_load_template
+    dcp.save({"rng_state": wrap(saved)}, checkpoint_id=str(tmp_path), no_dist=True)
+    template = make(wrap(local), _stored_metadata(tmp_path))
+    target = {"rng_state": template}
+    dcp.load(target, checkpoint_id=str(tmp_path), no_dist=True)
+    loaded = target["rng_state"]
+    loaded = loaded["(0, 0)"] if fmt == "fsdp" else loaded
+    assert [e["random_rng_state"] for e in loaded] == [[i] for i in range(saved_entries)]
+    selected = checkpointing._select_rng_state(
+        loaded, True, _group(dp_cp_rank, 4), _group(dp_rank, 2)
+    )
+    expected = 0 if saved_entries == 1 else (dp_cp_rank if saved_entries == 4 else dp_rank)
+    assert selected["random_rng_state"] == [expected]
+    assert torch.equal(selected["torch_rng_state"], torch.full((4,), expected))
 
 
 def test_single_stored_entry_is_used_on_a_nonzero_dp_rank():
