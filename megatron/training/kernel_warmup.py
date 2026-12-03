@@ -169,8 +169,10 @@ def _warmup_residual(
 
     # Evaluation calls the inference variant, which no training step ever runs. Compile it
     # here: under cuda_graph_impl="full_iteration" the first evaluation step is captured, and
-    # compiling inside a capture fails.
-    with torch.no_grad():
+    # compiling inside a capture fails. Match the guards of that call: the layers enable grad
+    # around bias-dropout-add even under evaluation's no_grad(), so the activations are detached
+    # while a bias is still a parameter.
+    with torch.enable_grad():
         for _ in range(2):
             x = torch.zeros(
                 (sequence, eval_micro_batch_size or micro_batch_size, config.hidden_size),
@@ -180,7 +182,7 @@ def _warmup_residual(
             residual = torch.zeros_like(
                 x, dtype=torch.float32 if config.fp32_residual_connection else x.dtype
             )
-            bias = torch.zeros_like(x[0, 0]) if config.add_bias_linear else None
+            bias = torch.nn.Parameter(torch.zeros_like(x[0, 0])) if config.add_bias_linear else None
             output = bias_dropout_add_fused_inference((x, bias), residual, config.hidden_dropout)
             del output, residual, bias, x
 
