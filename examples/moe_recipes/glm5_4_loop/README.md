@@ -18,18 +18,21 @@ microbatch size 1, a trained indexer, seven multi-token prediction (MTP) depths,
 mock packed data and forced expert load balancing. DP rows use PP1. The CP column
 shows the configured group size and the size used by each document. The linked
 W&B runs record the individual optimizer updates. Rates use the timing windows shown.
+Loop trunk replay counts are ordered prelude / first core / second core / coda.
+MTP replay counts show how many of the seven draft bodies and draft TV projections
+run again during backward.
 
-| Context | Model | Layout | GB300 GPUs | GBS | CP config / document | EP | Updates | s/step | Valid tok/s/GPU | Effective TFLOP/s/GPU | W&B |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 4K | GLM-5.2 | PP4 | 256 | 2,048 | 64 / 1 | 64 | 13–32 | 12.428 | 2,555 | **890.08** | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm52-origin-256-4k-trained-469854) |
-| 4K | Loop | PP7/VPP4 | 224 | 2,048 | 16 / 1 | 32 | 13–32 | 31.811 | 1,141 | **516.12** | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/pp7-4k-ep32-dp2-g2048-muon-r1-470806) |
-| 4K | Loop | DP | 256 | 2,048 | 16 / 1 | 64 | 13–32 | 29.199 | 1,087 | **492.00** | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/dp16-4k-256g-ep64-g2048-muon-l32-r1-470813) |
-| 128K | GLM-5.2 | PP4 | 256 | 64 | 64 / 32 | 64 | 13–32 | 14.449 | 2,197 | **830.10** | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm52-origin-256-128k-trained-469854) |
-| 128K | Loop | PP7/VPP4 | 224 | 64 | 16 / 16 | 32 | 5–12 | 32.598 | 1,113 | **542.99** | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/pp7-shifted-128k-ep32-dp2-g64-nsys-u13-r1-479849) |
-| 128K | Loop | DP | 256 | 64 | 16 / 16 | 64 | 9–16 | 24.520 | 1,295 | **631.64** | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/gf-128k-g1-tail26-time-497932) |
-| 1M | GLM-5.2 | PP4/VPP2 | 256 | 8 | 64 / 64 | 64 | 13–32 | 23.282 | 1,363 | **625.08** | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm52-origin-256-1m-trained-469854) |
-| 1M | Loop | PP7/VPP4 | 224 | 8 | 32 / 32 | 32 | 13–32 | 48.618 | 746 | **424.35** | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/pp7-1m-224-cp32-ep32-g8-tv-live-470808) |
-| 1M | Loop | DP | 256 | 8 | 64 / 64 | 64 | 9–16 | 31.068 | 1,022 | **581.05** | [run](https://forge.coreweave.com/wandb/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/gf-1m-g1-head3-time-j500782-500782) |
+| Context | Model | Layout | GB300 GPUs | GBS | CP config / document | EP | Updates | s/step | Valid tok/s/GPU | Effective TFLOP/s/GPU | Trunk replay | MTP replay (body / projection) | W&B |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|
+| 4K | GLM-5.2 | PP4 | 256 | 2,048 | 64 / 1 | 64 | 13–32 | 12.428 | 2,555 | **890.08** | LayerNorm only | 0 / 0 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm52-origin-256-4k-trained-469854) |
+| 4K | Loop | PP7/VPP4 | 224 | 2,048 | 16 / 1 | 32 | 13–32 | 31.811 | 1,141 | **516.12** | 26/28/0/24 + LayerNorm | 0 / 0 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/pp7-4k-ep32-dp2-g2048-muon-r1-470806) |
+| 4K | Loop | DP | 256 | 2,048 | 16 / 1 | 64 | 13–32 | 29.199 | 1,087 | **492.00** | 26/28/28/24 | 7 / 7 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/dp16-4k-256g-ep64-g2048-muon-l32-r1-470813) |
+| 128K | GLM-5.2 | PP4 | 256 | 64 | 64 / 32 | 64 | 13–32 | 14.449 | 2,197 | **830.10** | LayerNorm only | 0 / 0 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm52-origin-256-128k-trained-469854) |
+| 128K | Loop | PP7/VPP4 | 224 | 64 | 16 / 16 | 32 | 5–12 | 32.598 | 1,113 | **542.99** | 26/28/28/24 | 7 / 7 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/pp7-shifted-128k-ep32-dp2-g64-nsys-u13-r1-479849) |
+| 128K | Loop | DP | 256 | 64 | 16 / 16 | 64 | 9–16 | 24.520 | 1,295 | **631.64** | 26/28/2/24 | 0 / 0 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/gf-128k-g1-tail26-time-497932) |
+| 1M | GLM-5.2 | PP4/VPP2 | 256 | 8 | 64 / 64 | 64 | 13–32 | 23.282 | 1,363 | **625.08** | 78/78 blocks | 7 / 0 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/glm52-origin-256-1m-trained-469854) |
+| 1M | Loop | PP7/VPP4 | 224 | 8 | 32 / 32 | 32 | 13–32 | 48.618 | 746 | **424.35** | 26/28/28/24 | 7 / 0 | [run](https://wandb.ai/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/pp7-1m-224-cp32-ep32-g8-tv-live-470808) |
+| 1M | Loop | DP | 256 | 8 | 64 / 64 | 64 | 9–16 | 31.068 | 1,022 | **581.05** | 26/28/28/24 | 4 / 7 | [run](https://forge.coreweave.com/wandb/megatron-core-moe-dev/jingqiny-glm54-loop-gb300/runs/gf-1m-g1-head3-time-j500782-500782) |
 
 At 4K, Loop PP7 processes 1,141 valid tokens/s/GPU and Loop DP processes 1,087.
 Across the full allocation, DP finishes the same batch sooner (29.199 vs 31.811 s).
