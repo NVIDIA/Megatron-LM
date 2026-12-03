@@ -41,6 +41,7 @@ from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
 from megatron.bridge.utils.common import extract_expert_number_from_param
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.transformer.utils import is_layer_window_attention
 
 
 @MegatronModelBridge.register_bridge(
@@ -102,6 +103,20 @@ class GPTOSSBridge(MegatronModelBridge):
             yarn_mscale=None,
             yarn_mscale_all_dim=None,
         )
+        layer_types = getattr(hf_config, "layer_types", None)
+        if layer_types is not None:
+            supported = {"sliding_attention": 1, "full_attention": 0}
+            try:
+                pattern = [supported[layer_type] for layer_type in layer_types]
+            except KeyError as error:
+                raise ValueError(
+                    f"Unsupported GPT-OSS attention layer type: {error.args[0]}"
+                ) from error
+            if len(pattern) != hf_config.num_hidden_layers:
+                raise ValueError("GPT-OSS layer_types must have one entry per decoder layer")
+            # Keep the native period used by the released GPT-OSS models.
+            if pattern != [int(i % 2 == 0) for i in range(hf_config.num_hidden_layers)]:
+                config_kwargs["window_attn_skip_freq"] = pattern
         return config_kwargs
 
     @classmethod
@@ -109,9 +124,21 @@ class GPTOSSBridge(MegatronModelBridge):
         """Convert a Megatron GPT-OSS model config to a Hugging Face GPT-OSS config dict."""
         hf_config = super().megatron_to_hf_config(model_config)
         hf_config["attention_bias"] = True
-        sliding_window = mcore_to_hf_window_size(model_config.window_size)
+        window_size = model_config.window_size
+        sliding_window = mcore_to_hf_window_size(window_size)
         if sliding_window is not None and sliding_window > 0:
             hf_config["sliding_window"] = sliding_window
+        else:
+            # MCore uses a negative left extent for an unbounded causal window.
+            window_size = None
+        hf_config["layer_types"] = [
+            (
+                "sliding_attention"
+                if is_layer_window_attention(window_size, model_config.window_attn_skip_freq, layer)
+                else "full_attention"
+            )
+            for layer in range(1, model_config.num_layers + 1)
+        ]
         return hf_config
 
     def maybe_modify_loaded_hf_weight(
