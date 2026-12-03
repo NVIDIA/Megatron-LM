@@ -255,6 +255,21 @@ def test_producer_requires_the_main_branch(tmp_path: Path, source_ref: str) -> N
     assert (result.returncode == 0) == (source_ref == "refs/heads/main")
 
 
+def test_publisher_retries_the_saved_cache_verification_once() -> None:
+    """A lagging first lookup retries the same key; only the final lookup fails the job."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/publish-testmon-cache.yml").read_text())
+    save, verify, wait, retry = workflow["jobs"]["publish"]["steps"][-4:]
+    assert save["uses"].startswith("actions/cache/save@")
+    assert verify["uses"] == retry["uses"] == save["uses"].replace("/save@", "/restore@")
+    assert verify["env"] == retry["env"] == save["env"]
+    assert verify["with"] == retry["with"]
+    assert verify["with"] == {**save["with"], "lookup-only": True, "fail-on-cache-miss": True}
+    assert verify["continue-on-error"] is True
+    assert "continue-on-error" not in retry
+    assert wait["if"] == retry["if"] == f"steps.{verify['id']}.outcome == 'failure'"
+    assert re.fullmatch(r"sleep [1-9][0-9]*", wait["run"])
+
+
 @pytest.fixture
 def pr_files_environment(tmp_path: Path, shell_environment: dict[str, str]) -> dict[str, str]:
     gh = tmp_path / "bin/gh"
