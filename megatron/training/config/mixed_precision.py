@@ -90,8 +90,8 @@ class MixedPrecisionConfig:
     def setup(
         self,
         model_config: "GPTModelConfig | HybridModelConfig",
-        optimizer_config: OptimizerConfig | None = None,
-        ddp_config: DistributedDataParallelConfig | None = None,
+        optimizer_config: "OptimizerConfig | None" = None,
+        ddp_config: "DistributedDataParallelConfig | None" = None,
     ) -> None:
         """Apply mixed precision configs to model, optimizer, and DDP configs.
 
