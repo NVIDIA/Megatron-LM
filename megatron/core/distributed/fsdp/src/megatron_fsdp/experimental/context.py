@@ -22,7 +22,9 @@ from weakref import WeakKeyDictionary
 import torch
 from torch import nn
 
-from .execution_order import ExecutionOrder
+from .execution_order import ExecutionEvent, ExecutionOrder
+from .phase import Phase
+from .runtime_policy import PrefetchOrder, RuntimePolicy
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -213,6 +215,37 @@ class FsdpContext:
         """Current stream on this context's device."""
         return torch.cuda.current_stream(self.allgather_stream.device)
 
+    @contextmanager
+    def finalize_gradients(
+        self, mode: GradientFinalizationMode = GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+    ) -> Iterator[None]:
+        """Scope outer reduction and completion-wait behavior for backward calls.
+
+        Use SKIP_OUTER while accumulating gradients across backward calls. For the last
+        backward before the optimizer step, use REDUCE_OUTER_AND_WAIT for automatic
+        completion, or REDUCE_OUTER and call finish_grad_sync() after all backward work,
+        including backward_dw(). Inner reduction and weight cleanup run in every mode.
+
+        Outside a scope, backward uses the mode selected at context construction.
+        Wrap both forward and backward. The scope itself does not launch reductions
+        or wait on entry or exit.
+
+        Nested scopes are allowed. Disallowing nesting could make mode selection
+        clearer, but requires substantial changes to pipeline-parallel synchronization
+        scopes and is deferred to a separate PR.
+
+        Args:
+            mode: Outer reduction and completion-wait behavior within the scope.
+        """
+        self.ensure_finalized()
+        previous_mode = self._gradient_finalization_mode
+        self._gradient_finalization_mode = mode
+
+        try:
+            yield
+        finally:
+            self._gradient_finalization_mode = previous_mode
+
     def validate_grad_sync(self) -> None:
         """Require a caller-owned wait or a pending autograd completion callback."""
         if (
@@ -234,11 +267,38 @@ class FsdpContext:
         and before reading or modifying gradients. This enqueues a stream dependency;
         it does not block the CPU or wait for reductions that have not yet been launched.
         """
-        self.current_stream().wait_stream(self.reduce_scatter_stream)
+        # TODO(wujingyue): Support SKIP_OUTER even on the last microbatch by launching pending
+        # outer reductions here before waiting, instead of requiring backward to launch them.
+
+        # A backward prefetch may gather a frozen module that never runs backward.
+        # Restore bindings and clear its gather state so the next iteration
+        # materializes fresh weights. All backward work, including delayed wgrad,
+        # must be complete here.
+        for module in self._module_names:
+            module.reshard()
+        self.current_stream().wait_stream(self.inner_reduction_stream)
+        if self.outer_reduction_stream is not self.inner_reduction_stream:
+            self.current_stream().wait_stream(self.outer_reduction_stream)
+
+    def pre_backward(self) -> None:
+        """Fork the reduce-scatter stream into any active CUDA-graph capture.
+
+        A stream joins a capture only via a wait_stream edge; without it, the first
+        allocation on the reduce-scatter stream is illegal during capture. The DP-outer
+        reduction stream needs no fork: it joins via its wait on the reduce-scatter stream.
+        """
+        self.inner_reduction_stream.wait_stream(self.current_stream())
 
     def post_backward(self) -> None:
-        """Order current-stream consumers after this backward's gradient reductions."""
-        self.finish_grad_sync()
+        """Finish backward cleanup and synchronize gradients when finalization is enabled."""
+        self._run_delayed_post_backward_callbacks()
+        self._recording_execution_order = False
+        # Standalone training can call optimizer.step() immediately after backward.
+        # Wait for reductions on the last microbatch; earlier microbatches keep
+        # overlapping reduction with compute. MCore calls finish_grad_sync() itself
+        # after its schedule completes, including delayed weight gradients.
+        if self._gradient_finalization_mode is GradientFinalizationMode.REDUCE_OUTER_AND_WAIT:
+            self.finish_grad_sync()
         self._post_backward_hook_registered = False
 
     def _run_delayed_post_backward_callbacks(self) -> None:

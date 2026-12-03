@@ -41,6 +41,7 @@ from .parameter_group import (
 )
 from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout
+from .runtime_policy import PrefetchOrder
 from .schedule_policy import SchedulePolicy
 
 
@@ -283,11 +284,10 @@ class FsdpModule:
         if self.is_root():
             context.allgather_stream.wait_stream(context.current_stream())
 
-        # A checkpointed region recomputes all of its modules before the first of them starts
-        # its backward, so main_grad is set only in each module's pre_backward().
-        self._unshard(
-            prefetch="forward" if not is_recomputing else "none", prepare_fused_grad_buffers=False
-        )
+        if context.is_recording_execution_order:
+            # The first iteration is training. Include recomputation so replay
+            # prefetches its forward weight planes.
+            context.execution_order.append(ExecutionEvent(cast(nn.Module, self), Phase.FORWARD))
 
         def should_prefetch() -> bool:
             """Whether this call can prefetch using the established training trace."""
@@ -336,9 +336,7 @@ class FsdpModule:
                 case Phase.FORWARD:
                     prefetch_size = self._schedule_policy.forward_prefetch_size
                 case Phase.BACKWARD:
-                    self._prefetch_parameter_groups(
-                        context.execution_order, self._schedule_policy.backward_prefetch_size
-                    )
+                    prefetch_size = self._schedule_policy.backward_prefetch_size
                 case _:
                     raise ValueError(
                         f"Prefetching requires a FORWARD or BACKWARD phase, got {phase!r}."
@@ -350,13 +348,7 @@ class FsdpModule:
                     "FSDP module calls diverged from the expected execution order "
                     f"at position {order.position}: expected {order.peek()}, got {event}."
                 )
-                if prepare_fused_grad_buffers:
-                    # Queue the next module's reduce-scatter input before this module's
-                    # reduce-scatter, so it can be freed right after its own. Only the next
-                    # module, whatever the prefetch budget, keeps two buffers alive at most.
-                    next_module = context.backward_order.next_item()
-                    if next_module is not None:
-                        cast(FsdpModule, next_module)._allocate_fused_grad_buffers()
+            self._prefetch_parameter_groups(order, prefetch_size)
 
     def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
         """Prefetch successors of the current event and advance once."""
@@ -525,10 +517,9 @@ class FsdpModule:
                 if group.requires_inner_reduction:
                     self._reduce_inner_gradients(group)
                 else:
-                    with torch.cuda.stream(reduce_scatter_stream):
-                        partial_grad = group.allocate_partial_grad_buffer()
+                    self._accumulate_local_gradients(group)
 
-                if not context.is_last_microbatch:
+                if context.gradient_finalization_mode is GradientFinalizationMode.SKIP_OUTER:
                     continue
                 # Finalize the DP-outer reduction. When overlap is enabled its stream is
                 # distinct, so it overlaps the following group's DP-inner reduce; the

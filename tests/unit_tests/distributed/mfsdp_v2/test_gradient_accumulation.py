@@ -121,7 +121,7 @@ def test_fused_wgrad_buffer_follows_grad_comm_dtype(
         main_grads_dtype=main_grads_dtype,
         grad_comm_dtype=grad_comm_dtype,
     )
-    with fully_shard_context(device=device):
+    with fully_shard_context(FsdpContext(device=device)):
         fully_shard(
             model, mesh=mesh, placements=_default_placements(), mixed_precision_policy=policy
         )

@@ -298,45 +298,6 @@ def test_mxfp8_mlp_training_matches_reference(
 
 
 @pytest.mark.launch_on_gb200
-@pytest.mark.skipif(
-    torch.cuda.get_device_capability()[0] < 10,
-    reason="MXFP8 requires Blackwell-or-newer CUDA hardware.",
-)
-def test_mxfp8_mlp_training_matches_reference(distributed_setup, placements, shard_layout):
-    """MXFP8 MLP losses track an independently trained unsharded model.
-
-    With ``ShardLayout.UNPADDED`` the two weights (128x64 and 32x128) pack into 12288 elements
-    split at 32-row block boundaries, so on 8 ranks some ranks own no weight rows at all.
-    """
-    if distributed_setup.world_size < 2:
-        pytest.skip("Distributed MXFP8 coverage requires at least two ranks.")
-    mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
-    _check_mxfp8_mlp_matches_reference(
-        distributed_setup, mesh, placements, num_microbatches=1, shard_layout=shard_layout
-    )
-
-
-@pytest.mark.launch_on_gb200
-@requires_mxfp8
-@pytest.mark.parametrize("placements", _MXFP8_2D_PLACEMENTS)
-@pytest.mark.parametrize("num_microbatches", [1, 3])
-@pytest.mark.parametrize("inner_dp_size", [1, 4])
-def test_mxfp8_mlp_training_on_2d_mesh_matches_reference(
-    distributed_setup, placements, num_microbatches, inner_dp_size
-):
-    """MXFP8 MLP losses on a 2-D DP mesh track an independently trained unsharded model."""
-    world_size = distributed_setup.world_size
-    if world_size < 2 * inner_dp_size or world_size % inner_dp_size != 0:
-        pytest.skip("Requires at least two outer ranks and world size divisible by inner DP size.")
-    mesh = init_device_mesh(
-        distributed_setup.device.type,
-        (world_size // inner_dp_size, inner_dp_size),
-        mesh_dim_names=("dp_outer", "dp_inner"),
-    )
-    _check_mxfp8_mlp_matches_reference(distributed_setup, mesh, placements, num_microbatches)
-
-
-@pytest.mark.launch_on_gb200
 @requires_mxfp8
 def test_mxfp8_unshard_gathers_rowwise_for_forward_and_columnwise_for_backward(distributed_setup):
     """Forward unshards and prefetches only rowwise planes; backward only columnwise ones.

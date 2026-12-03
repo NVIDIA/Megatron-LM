@@ -377,7 +377,7 @@ class FsdpParameterGroup:
         self.main_grad = None
         self.partial_grad = None
         self.pre_optimizer_main_grad = None
-        self._main_grad_is_stale = False
+        self._optimizer_grad_view_installed = False
         grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
         self.grad_comm_dtype = mixed_precision_policy.grad_comm_dtype or grad_dtype
         if not self.requires_grad:
@@ -715,22 +715,33 @@ class FsdpParameterGroup:
             if fsdp_parameter.unsharded.grad is None:
                 raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
 
-        has_sharded_grads = self._has_sharded_grads()
-        self._clear_stale_main_grad()
+        stale = self._main_grad_is_stale()
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             grad = fsdp_parameter.unsharded.grad
             destination = self.main_grad.get_tensor_view(index)
-            if has_sharded_grads:
+            if not stale:
                 # Scale and accumulate in one pass, rounding once in the accumulation dtype,
                 # independently of grad_comm_dtype.
                 destination.add_(grad, alpha=self.grad_scale)
-            else:
+            elif self.grad_scale == 1:
                 destination.copy_(grad)
-                if self.grad_scale != 1:
-                    destination.mul_(self.grad_scale)
-        self._install_sharded_grads(self.main_grad)
+            else:
+                # A Python float scale leaves a BF16 product in BF16 even with an FP32
+                # destination. Promote the input so scaling uses the wider precision.
+                scale_dtype = torch.promote_types(grad.dtype, destination.dtype)
+                torch.mul(grad.to(scale_dtype), self.grad_scale, out=destination)
+        if stale:
+            self._install_sharded_grads(self.main_grad)
 
-    def _has_sharded_grads(self) -> bool:
+    def _main_grad_is_stale(self) -> bool:
+        """Whether the next contribution must overwrite main_grad before accumulation."""
+        # Final reduction left .grad pointing at the optimizer's view of main_grad.
+        # In ZeRO-1/HFSDP that view can cover only part of the buffer. For example,
+        # zero_grad(False) might leave main_grad as [0, 0, old, old]. Overwrite it
+        # with the first contribution so the old values do not enter the new sum.
+        if self._optimizer_grad_view_installed:
+            return True
+
         has_any_grad = False
         has_any_missing_grad = False
         for fsdp_parameter in self.fsdp_parameters:
@@ -775,7 +786,8 @@ class FsdpParameterGroup:
             else:
                 self.main_grad.local_buffer.copy_(reduced_grad.local_buffer)
 
-        self._install_sharded_grads(self.main_grad)
+        if stale:
+            self._install_sharded_grads(self.main_grad)
         self.partial_grad = None
 
     def reduce_outer_gradients(self) -> None:

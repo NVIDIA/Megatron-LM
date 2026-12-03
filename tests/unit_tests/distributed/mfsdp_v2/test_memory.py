@@ -19,6 +19,7 @@ from torch.distributed.tensor import Partial, Replicate, Shard
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
+    GradientFinalizationMode,
     Placements,
     PrefetchOrder,
     RuntimePolicy,
@@ -464,9 +465,12 @@ def test_fused_wgrad_releases_buffers(distributed_setup, caller_managed_grad_syn
         te.LayerNormLinear(16, 32, bias=True, device=device, fuse_wgrad_accumulation=True),
         te.Linear(32, 16, bias=True, device=device, fuse_wgrad_accumulation=True),
     )
-    with fully_shard_context(
-        device=device, caller_managed_grad_sync=caller_managed_grad_sync
-    ) as context:
+    mode = (
+        GradientFinalizationMode.REDUCE_OUTER
+        if caller_managed_grad_sync
+        else GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+    )
+    with fully_shard_context(FsdpContext(device=device)) as context:
         for layer in model:
             fully_shard(layer, mesh=mesh, placements=_default_placements())
     optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
@@ -476,7 +480,8 @@ def test_fused_wgrad_releases_buffers(distributed_setup, caller_managed_grad_syn
     allocated = []
     for _ in range(3):
         optimizer.zero_grad(set_to_none=True)
-        model(x).square().mean().backward()
+        with context.finalize_gradients(mode=mode):
+            model(x).square().mean().backward()
         if caller_managed_grad_sync:
             context.finish_grad_sync()
         optimizer.step()

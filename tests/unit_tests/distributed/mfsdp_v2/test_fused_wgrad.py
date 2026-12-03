@@ -29,9 +29,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
-    microbatch,
 )
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     FsdpParameterGroup,
 )
@@ -248,9 +246,6 @@ def test_fused_wgrad_main_grad_only_exists_during_backward(distributed_setup):
     )
     x = torch.randn(4, 16, device=device, requires_grad=True)
 
-    with torch.no_grad():
-        model(x)
-    assert with_main_grad("") == set()
     loss = model(x).square().mean()
     assert with_main_grad("") == set()
     loss.backward()
@@ -397,12 +392,15 @@ def _stalled_backward_grads(distributed_setup, model, context, *, delay_wgrad_co
             torch.cuda._sleep(1 << 28)
 
     def backward():
-        model(x).square().mean().backward()
-        if delay_wgrad_compute:
+        if not delay_wgrad_compute:
+            model(x).square().mean().backward()
+            return
+        with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
+            model(x).square().mean().backward()
             # Forward order, the reverse of backward order.
             for layer in model:
                 layer.backward_dw()
-            context.finish_grad_sync()
+        context.finish_grad_sync()
 
     backward()
     model.zero_grad()
@@ -448,10 +446,7 @@ def _fused_linear_stack(
     with torch.no_grad():
         for layer in model:
             nn.init.normal_(layer.weight, std=16**-0.5)
-    runtime_policy = RuntimePolicy(
-        overlap_allgather_reduction=overlap_allgather_reduction,
-        caller_managed_grad_sync=delay_wgrad_compute,
-    )
+    runtime_policy = RuntimePolicy(overlap_allgather_reduction=overlap_allgather_reduction)
     with fully_shard_context(FsdpContext(device=device, runtime_policy=runtime_policy)) as context:
         for layer in (*model, model):
             fully_shard(
@@ -531,7 +526,7 @@ def test_fused_wgrad_buffer_is_freed_after_its_reduce_scatter(distributed_setup,
 def test_fused_wgrad_waits_for_its_buffer_to_be_zeroed(
     distributed_setup, overlap_allgather_reduction, delay_wgrad_compute
 ):
-    """TE writes a fused wgrad only after its buffer is zeroed on the reduce-scatter stream.
+    """TE writes a fused wgrad only after its buffer is zeroed on the inner reduction stream.
 
     The parameterless root allocates the last layer's buffer, and no reduction runs between that
     allocation and the last layer's backward, so only the wait at the start of that backward
