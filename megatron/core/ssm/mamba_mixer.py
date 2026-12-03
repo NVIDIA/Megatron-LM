@@ -309,6 +309,28 @@ class MambaMixerSubmodules:
     interface; None picks the one for ``config.mamba_kernel_backend``."""
 
 
+def _mamba_mixer_flops(
+    config: TransformerConfig, tokens: float, *, hidden: int, inner: int, heads: int
+) -> float:
+    """Estimate projection and scan FLOPs using the existing SSD approximation."""
+    return (
+        2
+        * tokens
+        * hidden
+        * (2 * inner + 2 * config.mamba_num_groups * config.mamba_state_dim + heads)
+        + 7 * tokens * inner * config.mamba_state_dim  # Approximate scan cost.
+        + 2 * tokens * inner * hidden
+    )
+
+
+def mamba_mixer_flops(config: TransformerConfig, tokens: float) -> float:
+    """Estimate a standard Mamba mixer from its configured dimensions."""
+    hidden = config.hidden_size
+    head_dim = config.mamba_head_dim
+    heads = config.mamba_num_heads or (2 * hidden // head_dim)
+    return _mamba_mixer_flops(config, tokens, hidden=hidden, inner=heads * head_dim, heads=heads)
+
+
 class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLayer):
     """
     Args:
@@ -341,27 +363,22 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             parallel.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate forward projection and scan FLOPs using the existing SSD approximation."""
-        tokens = total_real_tokens_in_batch
-        hidden = config.hidden_size
-        inner = 2 * hidden
-        heads = config.mamba_num_heads or inner // config.mamba_head_dim
-        return (
-            2
-            * tokens
-            * hidden
-            * (2 * inner + 2 * config.mamba_num_groups * config.mamba_state_dim + heads)
-            + 7 * tokens * inner * config.mamba_state_dim  # Approximate scan cost.
-            + 2 * tokens * inner * hidden
+        """Estimate projection and scan FLOPs using the existing SSD approximation."""
+        forward = _mamba_mixer_flops(
+            self.config,
+            total_real_tokens_in_batch,
+            hidden=self.d_model,
+            inner=self.d_inner,
+            heads=self.nheads,
         )
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
