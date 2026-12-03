@@ -260,6 +260,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "standalone replay is in test_fused_activations. The DSv4 module tests cover static-spec "
         "construction and optional latent norms around the registered TE / RoPE / CSA kernels.",
     ),
+    KernelEntry(
+        name="beam_output_gate_and_router_gemm",
+        sources=("megatron/bridge/models/beam/modeling_beam/model.py",),
+        tests=(K + "test_beam_kernels.py",),
+        kind="torch.compile",
+        notes="Beam's apply_output_gate (jit_fuser) gates the attention output with "
+        "sigmoid(gate + per-head bias) in FP32; the bias gradient reduces over tokens and head width. "
+        "Its router GEMM runs in Torch for an FP32/FP64 router dtype and through TE's general_gemm "
+        "otherwise. test_beam_kernels.py replays both with input, weight and bias gradients.",
+    ),
     # ---------------------------------------------------------------- Megatron Triton fusions
     KernelEntry(
         name="fused_pad_routing_map",
