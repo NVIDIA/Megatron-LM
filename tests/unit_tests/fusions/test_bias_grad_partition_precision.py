@@ -207,9 +207,7 @@ def _run_fused_bias(op, x, bias, enabled):
     "op", ["bda", "bda_fp32_residual", "gelu", "swiglu", "geglu", "weighted_quick_geglu"]
 )
 @pytest.mark.parametrize("wrapper", ["ddp", "no_shard", "optim_grads_params"])
-def test_fused_bias_wrapper_accumulation(op, wrapper):
-    if not dist.is_initialized():
-        pytest.skip("Requires the distributed test runner")
+def test_fused_bias_wrapper_accumulation(op, wrapper, initialized_distributed):
     if wrapper != "ddp":
         from megatron.core.distributed.fsdp.mcore_adapter_v1 import FullyShardedDataParallelV1
         from megatron.core.utils import is_te_min_version
@@ -294,18 +292,21 @@ def test_fused_bias_wrapper_accumulation(op, wrapper):
         parallel_state.destroy_model_parallel()
 
 
+@pytest.mark.usefixtures("single_threaded_autograd")
 @pytest.mark.parametrize("strategy", ["no_shard", "optim_grads_params"])
 @pytest.mark.parametrize(
-    "fused_gradient", [float("nan"), float("inf"), 2.0], ids=["nan", "inf", "finite"]
+    ("fused_gradient", "report_nan"),
+    [
+        pytest.param(float("nan"), True, id="nan"),
+        pytest.param(float("inf"), True, id="inf"),
+        pytest.param(2.0, True, id="finite-check-enabled"),
+        pytest.param(2.0, False, id="finite-check-disabled"),
+    ],
 )
-def test_mfsdp_checks_fused_bias_buffer(strategy, fused_gradient):
+def test_mfsdp_checks_fused_bias_buffer(
+    strategy, fused_gradient, report_nan, initialized_distributed
+):
     from megatron.core.distributed.fsdp.mcore_adapter_v1 import FullyShardedDataParallelV1
-    from megatron.core.utils import is_te_min_version
-
-    if not dist.is_initialized():
-        pytest.skip("Requires the distributed test runner")
-    if not is_te_min_version("2.10"):
-        pytest.skip("Megatron FSDP v1 fused accumulation requires Transformer Engine >= 2.10")
 
     class BiasOnly(torch.nn.Module):
         def __init__(self):
@@ -324,7 +325,8 @@ def test_mfsdp_checks_fused_bias_buffer(strategy, fused_gradient):
             num_attention_heads=1,
             bf16=True,
             calculate_per_token_loss=True,
-            gradient_accumulation_fusion=True,
+            # BiasOnly opts its BDA into fused accumulation independently of TE wgrad.
+            gradient_accumulation_fusion=False,
         )
         wrapped = FullyShardedDataParallelV1(
             config,
@@ -338,24 +340,29 @@ def test_mfsdp_checks_fused_bias_buffer(strategy, fused_gradient):
             model,
             fsdp_unit_modules=[BiasOnly],
         )
-        wrapped.module.report_nan_in_param_grad = True
+        wrapped.module.report_nan_in_param_grad = report_nan
+        model.bias.bias_grad_added_to_main_grad = True
         wrapped.zero_grad_buffer()
+        assert not model.bias.bias_grad_added_to_main_grad
         wrapped.module.is_last_microbatch = True
         x = torch.zeros((2, 3, 8), device="cuda", dtype=torch.bfloat16)
         fused, ordinary = wrapped(x)
-        grads = (torch.full_like(fused, fused_gradient), torch.ones_like(ordinary))
+        fused_dy = torch.full_like(fused, fused_gradient)
+        grads = (fused_dy, torch.ones_like(ordinary))
 
         if fused_gradient != 2.0:
             with pytest.raises(ValueError, match="Detected NaN or Inf"):
                 torch.autograd.backward((fused, ordinary), grads)
             return
 
+        # The fused reduction must preserve this increment before merging the ordinary .grad.
+        fused_dy[0, 0] = 1 / 256
         torch.autograd.backward((fused, ordinary), grads)
         wrapped.finish_grad_sync()
         grad = model.bias.grad
         if hasattr(grad, "to_local"):
             grad = grad.to_local()
-        expected = 18.0 * dist.get_world_size()
+        expected = (16.0 + 1 / 256) * dist.get_world_size()
         count = 0 if grad is None else grad.numel()
         mismatches = 0 if grad is None else (grad != expected).count_nonzero().item()
         summary = torch.tensor([count, mismatches], device=x.device)

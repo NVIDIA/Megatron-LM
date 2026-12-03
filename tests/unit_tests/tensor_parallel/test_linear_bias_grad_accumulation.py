@@ -95,6 +95,7 @@ def test_fp32_bias_accumulation(split):
     torch.testing.assert_close(bias.main_grad.double(), expected, rtol=0, atol=0)
 
 
+@pytest.mark.usefixtures("single_threaded_autograd")
 @pytest.mark.parametrize("reason", ["no_buffer", "no_protocol", "bf16_buffer", "fusion_off"])
 def test_bias_ordinary_autograd_fallback(reason):
     x, dy, weight, bias = _inputs()
@@ -121,15 +122,22 @@ def test_bias_ordinary_autograd_fallback(reason):
         assert torch.count_nonzero(bias.main_grad) == 0
 
 
-def test_bias_accumulation_with_deferred_weight_gradient():
+@pytest.mark.usefixtures("single_threaded_autograd")
+@pytest.mark.parametrize("with_bias", [False, True], ids=["biasless", "biased"])
+def test_bias_accumulation_with_deferred_weight_gradient(with_bias):
     x, dy, weight, bias = _inputs()
-    bias.main_grad = torch.zeros_like(bias, dtype=torch.float32)
-    bias.grad_added_to_main_grad = False
+    x.requires_grad_()
+    if with_bias:
+        bias.main_grad = torch.zeros_like(bias, dtype=torch.float32)
+        bias.grad_added_to_main_grad = False
     deferred = []
-    _linear(x, weight, bias, deferred=deferred).backward(dy)
+    _linear(x, weight, bias if with_bias else None, deferred=deferred).backward(dy)
     assert len(deferred) == 1
+    torch.testing.assert_close(deferred[0], dy, rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, dy @ weight.detach(), rtol=0, atol=0)
     assert torch.count_nonzero(weight.main_grad) == 0
-    torch.testing.assert_close(bias.main_grad.double(), dy.double().sum((0, 1)), rtol=0, atol=0)
+    if with_bias:
+        torch.testing.assert_close(bias.main_grad.double(), dy.double().sum((0, 1)), rtol=0, atol=0)
 
 
 def test_bias_accumulation_with_rank_one_gradient():
@@ -209,9 +217,7 @@ def test_fsdp_bias_buffer_is_acquired_in_backward_and_reacquired():
 @pytest.mark.parametrize("overlap", [False, True])
 @pytest.mark.parametrize("zero_out_wgrad", [False, True])
 @pytest.mark.parametrize("bias_use", ["once", "ordinary", "fused"])
-def test_ddp_bias_accumulation(overlap, zero_out_wgrad, bias_use):
-    if not dist.is_initialized():
-        pytest.skip("Run with torchrun and the distributed test fixture")
+def test_ddp_bias_accumulation(overlap, zero_out_wgrad, bias_use, initialized_distributed):
     parallel_state.initialize_model_parallel()
     try:
         config = TransformerConfig(
@@ -249,14 +255,12 @@ def test_ddp_bias_accumulation(overlap, zero_out_wgrad, bias_use):
 
 @pytest.mark.parametrize("strategy", ["no_shard", "optim_grads_params"])
 @pytest.mark.parametrize("bias_use", ["once", "ordinary", "fused"])
-def test_megatron_fsdp_bias_accumulation(strategy, bias_use):
+def test_megatron_fsdp_bias_accumulation(strategy, bias_use, initialized_distributed):
     from megatron.core.distributed.fsdp.mcore_adapter_v1 import FullyShardedDataParallelV1
     from megatron.core.utils import is_te_min_version
 
     if not is_te_min_version("2.10"):
         pytest.skip("Megatron FSDP v1 fused accumulation requires Transformer Engine >= 2.10")
-    if not dist.is_initialized():
-        pytest.skip("Run under the distributed test runner")
     parallel_state.initialize_model_parallel()
     try:
         config = TransformerConfig(
