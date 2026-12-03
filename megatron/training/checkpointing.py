@@ -3388,12 +3388,23 @@ def load_checkpoint(
         if tp_group is None and pp_group is None:
             tp_group = mpu.get_tensor_model_parallel_group()
             pp_group = mpu.get_pipeline_model_parallel_group()
+        try:
+            dcp_state_dict_metadata = FileSystemReader(
+                get_load_checkpoint_path(load_dir, checkpoint)
+            ).read_metadata().state_dict_metadata
+        except FileNotFoundError:
+            dcp_state_dict_metadata = {}
         sharded_state_dict = {
             'model': model_sd,
             'args': None,
             'iteration': 1,
-            'rng_state': get_rng_state(
-                load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
+            # Size the template by the saved list length, not the active save policy;
+            # _select_rng_state picks the entry afterwards.
+            'rng_state': _dcp_rng_state_load_template(
+                get_rng_state(
+                    load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
+                ),
+                dcp_state_dict_metadata,
             ),
             'checkpoint_version': None,
             'num_floating_point_operations_so_far': 0,
@@ -4024,6 +4035,26 @@ def _fsdp_rng_state_load_template(
         key = next(iter(counts))
     # Entries only supply tensor shapes/dtypes; every rank's state has the same structure.
     return {key: [local_list[0] for _ in range(counts[key])]}
+
+
+def _dcp_rng_state_load_template(
+    rng_state: list[dict[str, Any]], state_dict_metadata: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Resize the torch_dcp RNG load template to the list length stored in the checkpoint.
+
+    DCP flattens the list into ``rng_state.<i>.<name>`` keys, so requesting more entries than
+    were saved fails. Without stored RNG keys the template is returned unchanged.
+    """
+    prefix = 'rng_state.'
+    count = 0
+    for name in state_dict_metadata:
+        if name.startswith(prefix):
+            index = name[len(prefix) :].partition('.')[0]
+            if index.isdigit():
+                count = max(count, int(index) + 1)
+    if count == 0:
+        return rng_state
+    return [rng_state[0] for _ in range(count)]
 
 
 def _checkpoint_has_per_dp_rng_states(run_config: Optional[dict[str, Any]], default: bool = False) -> bool:

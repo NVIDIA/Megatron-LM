@@ -154,6 +154,19 @@ def test_fsdp_template_is_unchanged_without_stored_rng_keys():
     assert checkpointing._fsdp_rng_state_load_template(local, {}) is local
 
 
+@pytest.mark.parametrize(("saved_entries", "local_entries"), [(1, 2), (2, 1), (4, 4)])
+def test_dcp_template_follows_the_stored_list_length(saved_entries, local_entries):
+    local = [{"random_rng_state": i} for i in range(local_entries)]
+    names = {f"rng_state.{i}.random_rng_state": None for i in range(saved_entries)}
+    template = checkpointing._dcp_rng_state_load_template(local, names)
+    assert len(template) == saved_entries
+
+
+def test_dcp_template_is_unchanged_without_stored_rng_keys():
+    local = _states(2)
+    assert checkpointing._dcp_rng_state_load_template(local, {}) is local
+
+
 def test_single_stored_entry_is_used_on_a_nonzero_dp_rank():
     # saved with per-rank states off, resumed with them on: DP rank 1 must not index past the list.
     states = _states(1)
