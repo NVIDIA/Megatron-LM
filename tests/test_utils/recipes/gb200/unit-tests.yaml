@@ -38,6 +38,7 @@ spec:
     rm -f "${{HOME}}/.netrc"
     unset RO_API_TOKEN
     set -euo pipefail
+    trap 'echo "Command failed with exit code $?: $BASH_COMMAND" >&2' ERR
     ls
 
     TAG={tag}
@@ -125,6 +126,36 @@ products:
   # Only the files that carry launch_on_gb200 are launched. tag: [latest] only: legacy refs lack
   # the directory.
   - test_case: [tests/unit_tests/shared_prefix/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  # Split SSM, MoE and transformer tests out of the catch-all, which hit the 60-min job limit.
+  # Attention variants: keep inference_mode DSA tests out of the NVFP4 recompute-parity process.
+  - test_case: [tests/unit_tests/ssm/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  - test_case: [tests/unit_tests/transformer/moe/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  - test_case: [tests/unit_tests/transformer/experimental_attention_variant/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  - test_case: [tests/unit_tests/transformer/**/*.py]
     products:
       - environment: [dev]
         tag: [latest]
