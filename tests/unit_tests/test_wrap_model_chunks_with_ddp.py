@@ -74,7 +74,7 @@ class TestExplicitPgCollection:
 
 
 class _TinyMegatronModel(MegatronModule):
-    def __init__(self, config):
+    def __init__(self, config) -> None:
         super().__init__(config=config)
         self.fc1 = nn.Linear(16, 8)
 
