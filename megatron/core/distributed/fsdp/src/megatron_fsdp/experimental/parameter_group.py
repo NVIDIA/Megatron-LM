@@ -622,7 +622,7 @@ class FsdpParameterGroup:
             for axis, placement in enumerate(self.main_grad.placements)
         )
 
-    def allocate_partial_grad_buffer(self, *, dtype: torch.dtype | None = None) -> DBuffer:
+    def allocate_partial_grad_buffer(self) -> DBuffer:
         """Allocate the unreduced reduce-scatter input buffer."""
         assert self.main_grad is not None
         with self._symmetric_memory_context():
@@ -630,24 +630,17 @@ class FsdpParameterGroup:
                 mesh=self.mesh,
                 placements=[Partial("avg")] * self.mesh.ndim,
                 layout=self.main_weight.layout,
-                dtype=self.grad_comm_dtype if dtype is None else dtype,
+                dtype=self.grad_comm_dtype,
                 device=self.main_grad.device,
             )
 
-    def copy_gradients_to_partial_buffer(
-        self, partial_grad: DBuffer, *, accumulate: bool = False
-    ) -> None:
+    def copy_gradients_to_partial_buffer(self, partial_grad: DBuffer) -> None:
         """Pack full local gradients on compute into the reduce-scatter input buffer."""
         for fsdp_parameter in self.fsdp_parameters:
             if fsdp_parameter.unsharded.grad is None:
                 raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            grad = fsdp_parameter.unsharded.grad
-            destination = partial_grad.get_tensor_view(index)
-            if accumulate:
-                destination.add_(grad)
-            else:
-                destination.copy_(grad)
+            partial_grad.get_tensor_view(index).copy_(fsdp_parameter.unsharded.grad)
             fsdp_parameter.unsharded.grad = None
 
     def accumulate_local_gradients(self) -> None:

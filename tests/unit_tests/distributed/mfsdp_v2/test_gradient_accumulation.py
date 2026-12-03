@@ -8,7 +8,6 @@ training must still track an unsharded baseline in either reduction dtype.
 """
 
 from contextlib import nullcontext
-from copy import deepcopy
 
 import pytest
 import torch
@@ -52,19 +51,6 @@ class TinyModel(nn.Module):
         return self.fc2(torch.relu(self.fc1(x)))
 
 
-class MixedLayer(nn.Module):
-    """Two dtype groups in one owner, both computing in FP32."""
-
-    def __init__(self, device) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.eye(8, device=device) / 2)
-        self.bias = nn.Parameter(torch.zeros(8, device=device, dtype=torch.bfloat16))
-
-    def forward(self, x):
-        """Round the compute bias to BF16 while retaining an FP32 master in the reference."""
-        return nn.functional.linear(x, self.weight, self.bias.to(torch.bfloat16).float())
-
-
 def _default_placements() -> Placements:
     return Placements(dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)])
 
@@ -101,8 +87,8 @@ def test_partial_grad_buffer_follows_grad_comm_dtype(
     allocated_dtypes: list[torch.dtype] = []
     original = FsdpParameterGroup.allocate_partial_grad_buffer
 
-    def spy(self: FsdpParameterGroup, *, dtype=None):
-        buffer = original(self, dtype=dtype)
+    def spy(self: FsdpParameterGroup):
+        buffer = original(self)
         allocated_dtypes.append(buffer.dtype)
         return buffer
 
@@ -163,8 +149,8 @@ def test_mxfp8_partial_grad_buffer_follows_grad_comm_dtype(
     allocated_dtypes: list[torch.dtype] = []
     original = FsdpParameterGroup.allocate_partial_grad_buffer
 
-    def spy(self: FsdpParameterGroup, *, dtype=None):
-        buffer = original(self, dtype=dtype)
+    def spy(self: FsdpParameterGroup):
+        buffer = original(self)
         allocated_dtypes.append(buffer.dtype)
         return buffer
 
@@ -255,146 +241,6 @@ def test_grad_comm_dtype_losses_match_baseline(distributed_setup, grad_comm_dtyp
     torch.testing.assert_close(
         torch.stack(sharded_losses), torch.stack(baseline_losses), rtol=0, atol=atol
     )
-
-
-@pytest.mark.parametrize(
-    ("window_size", "prefetch_depth", "autograd_completes_execution"),
-    [(4, 0, False), (1, 2, True), (2, 2, False), (2, 2, True)],
-)
-def test_gradient_window_matches_reference(
-    distributed_setup, monkeypatch, window_size, prefetch_depth, autograd_completes_execution
-):
-    """Verify window boundaries, gradients, and SGD updates across full-step replay."""
-    device = distributed_setup.device
-    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
-    model = nn.Sequential(*(MixedLayer(device) for _ in range(3)))
-    reference = deepcopy(model).float()
-    with fully_shard_context(
-        FsdpContext(
-            device=device,
-            runtime_policy=RuntimePolicy(
-                autograd_completes_execution=autograd_completes_execution,
-                rs_window_size=window_size,
-                rs_prefetch_window=prefetch_depth,
-            ),
-            gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
-        )
-    ) as context:
-        for layer in model:
-            fully_shard(
-                layer,
-                mesh=mesh,
-                placements=_default_placements(),
-                mixed_precision_policy=MixedPrecisionPolicy(
-                    main_params_dtype=torch.float32,
-                    main_grads_dtype=torch.float32,
-                    grad_comm_dtype=torch.float32,
-                ),
-            )
-        fully_shard(model, mesh=mesh, placements=_default_placements())
-
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-    fully_shard_optimizer(optimizer)
-    reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
-    torch.manual_seed(73 + distributed_setup.rank)
-    inputs = torch.randn(3, 4, 8, device=device)
-    reduce_gradients = FsdpParameterGroup.reduce_inner_gradients
-    allocate_partial_grad_buffer = FsdpParameterGroup.allocate_partial_grad_buffer
-    stream = torch.cuda.Stream(device)
-    reductions = 0
-    early_allocations = 0
-
-    def checked_allocate(group, **kwargs):
-        nonlocal early_allocations
-        assert torch.cuda.current_stream(device) == context.inner_reduction_stream
-        if all(parameter.unsharded.grad is None for parameter in group.fsdp_parameters):
-            early_allocations += 1
-        return allocate_partial_grad_buffer(group, **kwargs)
-
-    def delayed_reduce(group, partial_grad):
-        nonlocal reductions
-        assert torch.cuda.current_stream(device) == context.inner_reduction_stream
-        reductions += 1
-        torch.cuda._sleep(1_000_000)
-        return reduce_gradients(group, partial_grad)
-
-    monkeypatch.setattr(FsdpParameterGroup, "reduce_inner_gradients", delayed_reduce)
-    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", checked_allocate)
-
-    def train():
-        nonlocal reductions
-        optimizer.zero_grad(set_to_none=False)
-        losses = []
-        reductions = 0
-        groups = 6 if distributed_setup.world_size > 1 else 0
-        expected_reductions = {1: (groups,) * 3, 2: (0, groups, groups), 4: (0, 0, groups)}[
-            window_size
-        ]
-        for mb, x in enumerate(inputs):
-            allocations_before = early_allocations
-            mode = (
-                GradientFinalizationMode.REDUCE_OUTER
-                if mb == len(inputs) - 1
-                else GradientFinalizationMode.SKIP_OUTER
-            )
-            with context.finalize_gradients(mode=mode):
-                loss = model(x).square().mean() / len(inputs)
-                loss.backward()
-            if autograd_completes_execution and window_size == 2 and mb == 1:
-                # Every module reuses its existing buffer on the second microbatch.
-                assert early_allocations == allocations_before
-            assert reductions == expected_reductions[mb]
-            reductions = 0
-            losses.append(loss.detach())
-        if not autograd_completes_execution:
-            context.post_backward()
-        context.finish_grad_sync()
-        assert not context.rs_windows
-        optimizer.step()
-        return torch.stack(losses)
-
-    def check(actual_losses):
-        reference_optimizer.zero_grad(set_to_none=False)
-        expected_losses = []
-        for x in inputs:
-            loss = reference(x).square().mean() / len(inputs)
-            loss.backward()
-            expected_losses.append(loss.detach())
-        for parameter in reference.parameters():
-            dist.all_reduce(parameter.grad, op=dist.ReduceOp.AVG, group=mesh.get_group())
-        torch.testing.assert_close(
-            actual_losses, torch.stack(expected_losses), rtol=1e-5, atol=1e-6
-        )
-        reference_optimizer.step()
-        for actual, expected in zip(model.parameters(), reference.parameters(), strict=True):
-            torch.testing.assert_close(
-                actual.grad.full_tensor(), expected.grad, rtol=1e-5, atol=1e-6
-            )
-            torch.testing.assert_close(
-                actual.detach().full_tensor(), expected.detach(), rtol=1e-5, atol=1e-6
-            )
-
-    stream.wait_stream(torch.cuda.current_stream(device))
-    for _ in range(2):
-        with torch.cuda.stream(stream):
-            losses = train()
-        torch.cuda.current_stream(device).wait_stream(stream)
-        check(losses)
-        stream.wait_stream(torch.cuda.current_stream(device))
-    expect_prefetch = prefetch_depth > 0 and mesh.size() > 1
-    assert bool(early_allocations) == expect_prefetch
-    graph = torch.cuda.CUDAGraph()
-    early_allocations = 0
-    with torch.cuda.graph(graph, stream=stream):
-        losses = train()
-    assert bool(early_allocations) == expect_prefetch
-    for _ in range(3):
-        inputs.mul_(0.5)
-        stream.wait_stream(torch.cuda.current_stream(device))
-        with torch.cuda.stream(stream):
-            graph.replay()
-        torch.cuda.current_stream(device).wait_stream(stream)
-        check(losses)
 
 
 @pytest.mark.parametrize("sharding", ["replicated", "hsdp", "hfsdp"])

@@ -15,7 +15,6 @@
 """Weak, phase-tagged execution sequences with a sequential cursor."""
 
 from collections.abc import Iterable, Iterator
-from enum import Enum, auto
 from typing import NamedTuple
 from weakref import ref
 
@@ -24,23 +23,11 @@ from torch import nn
 from .phase import Phase
 
 
-class ExecutionEventKind(Enum):
-    """Weight or gradient actions in an execution order."""
-
-    UNSHARD = auto()
-    GRAD_PACK = auto()
-    REDUCE_SCATTER = auto()
-
-
 class ExecutionEvent(NamedTuple):
-    """A module action and its compute phase."""
+    """A module and its compute phase."""
 
     module: nn.Module
     phase: Phase
-    kind: ExecutionEventKind = ExecutionEventKind.UNSHARD
-    # For GRAD_PACK: None reuses an open input, True allocates in main_grad dtype,
-    # and False allocates in the gradient communication dtype.
-    grad_input_accumulate: bool | None = None
 
 
 class ExecutionOrder:
@@ -48,7 +35,7 @@ class ExecutionOrder:
 
     def __init__(self, items: Iterable[ExecutionEvent] = ()) -> None:
         """Create a weak sequence, preserving every repeated occurrence."""
-        self._items: list[tuple[ref[nn.Module], Phase, ExecutionEventKind, bool | None]] = []
+        self._items: list[tuple[ref[nn.Module], Phase]] = []
         self._position = 0
         for item in items:
             self.append(item)
@@ -60,23 +47,23 @@ class ExecutionOrder:
 
     def append(self, item: ExecutionEvent) -> None:
         """Append an event without consuming it."""
-        self._items.append((ref(item.module), item.phase, item.kind, item.grad_input_accumulate))
+        self._items.append((ref(item.module), item.phase))
 
     def __iter__(self) -> Iterator[ExecutionEvent]:
         """Iterate over live occurrences without retaining their modules."""
-        for module_ref, phase, kind, accumulate in self._items:
+        for module_ref, phase in self._items:
             module = module_ref()
             if module is not None:
-                yield ExecutionEvent(module, phase, kind, accumulate)
+                yield ExecutionEvent(module, phase)
 
     def peek(self, offset: int = 0) -> ExecutionEvent | None:
         """Read an event relative to the cursor without wrapping or advancing."""
         index = self._position + offset
         if not 0 <= index < len(self._items):
             return None
-        module_ref, phase, kind, accumulate = self._items[index]
+        module_ref, phase = self._items[index]
         module = module_ref()
-        return None if module is None else ExecutionEvent(module, phase, kind, accumulate)
+        return None if module is None else ExecutionEvent(module, phase)
 
     def successors(self) -> Iterator[ExecutionEvent]:
         """Look ahead from the current occurrence without wrapping or advancing."""
@@ -90,7 +77,3 @@ class ExecutionOrder:
         if not self._items:
             raise RuntimeError("Cannot advance an empty FSDP execution order.")
         self._position = (self._position + 1) % len(self._items)
-
-    def rewind(self) -> None:
-        """Reset the read cursor for the next execution."""
-        self._position = 0

@@ -2138,7 +2138,6 @@ def wrap_model_chunks_with_ddp(
                     autograd_completes_execution=False,
                     use_symmetric_memory=ddp_config.nccl_ub,
                     overlap_outer_communication=ddp_config.overlap_outer_communication,
-                    rs_window_size=ddp_config.fsdp_gradient_reduce_lookahead_window,
                     rs_prefetch_window=ddp_config.fsdp_max_inflight_gradient_reduce_groups,
                 )
             )
@@ -4650,9 +4649,7 @@ def train(
         config.no_sync_func = [model_chunk.no_sync for model_chunk in model]
         if len(model) == 1:
             config.no_sync_func = config.no_sync_func[0]
-        # The FSDP window flushes on the last backward of each chunk. An aligned
-        # start_grad_sync callback runs separately and is a no-op for FSDP v2.
-        if cfg.dist.align_grad_reduce and cfg.ddp.fsdp_gradient_reduce_lookahead_window == 1:
+        if cfg.dist.align_grad_reduce:
             config.grad_sync_func = [model_chunk.start_grad_sync for model_chunk in model]
             if len(model) == 1:
                 config.grad_sync_func = config.grad_sync_func[0]

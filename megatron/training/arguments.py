@@ -3022,13 +3022,6 @@ def _add_distributed_args(parser):
     group.add_argument('--megatron-fsdp-version', type=int, default=1, choices=[1, 2],
                        help='Megatron-FSDP implementation version. Defaults to 1.')
     group.add_argument(
-        "--fsdp-gradient-reduce-lookahead-window",
-        type=int,
-        default=1,
-        help="Maximum microbatch gradients to accumulate per parameter group before inner "
-        "reduce-scatter. The default of 1 reduces each microbatch separately.",
-    )
-    group.add_argument(
         "--fsdp-max-inflight-gradient-reduce-groups",
         type=int,
         default=0,
