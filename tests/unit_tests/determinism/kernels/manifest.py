@@ -518,7 +518,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "input and router-weight gradients with fused TopK routing, and compare to the unfused reference. "
         "Flex deepep/ncclep dense routing replays dense indices with compact probs gathered at them. "
         "moe_router_fused_aux_scores (TE fused_topk_with_aux_loss_scores: per-token warp math, "
-        "integer-atomic token counts) replays compact probs, indices, expert-bias counts and gradients.",
+        "integer-atomic token counts) replays compact probs, indices, expert-bias counts and gradients. "
+        "The token weights of a shared-prefix pack replay through the z-loss, the load-balancing "
+        "loss and the expert-bias counts.",
     ),
     KernelEntry(
         name="moe_token_dispatchers",

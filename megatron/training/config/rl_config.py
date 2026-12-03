@@ -132,6 +132,16 @@ class RLConfig:
     """Algorithm for distributing packed bins across ranks. fifo: first-in-first-out sequential
     distribution. round-robin: distribute bins cyclically across ranks for better load balancing."""
 
+    rl_sequence_packing_share_prefixes: bool = field(default=False, metadata=_BOOL_OPTIONAL)
+    """Store a prompt once per bin for the sequences that start with it. The first such sequence
+    is stored whole; the others keep their last prompt tokens (one more than the MTP depth) and
+    read the rest from it (PackedSeqParams.seq_prefix). With this option the MTP loss counts
+    generated tokens only; without it the MTP loss counts every token of a bin, so the two
+    settings train different MTP objectives. Requires rl_use_sequence_packing; not supported with
+    CUDA graphs in training, local CUDA graphs of the MoE router, dropout, batch-invariant mode,
+    the cuDNN Mamba backend, the cuDNN gated delta product backend (the default; set
+    gdp_backend to "fla") or global_aux_loss."""
+
     rl_training_cuda_graphs: bool = field(default=False, metadata=_BOOL_OPTIONAL)
     """If set, do not toggle CUDA graphs on/off between inference and training phases."""
 
@@ -318,6 +328,18 @@ class RLConfig:
                 "--rl-training-cuda-graphs keeps the per-layer CUDA graphs on in the trainer's "
                 "passes, and --recompute-granularity full recomputes whole layers around them. "
                 "Drop --rl-training-cuda-graphs, or use --recompute-granularity selective."
+            )
+
+        if self.rl_sequence_packing_share_prefixes and not self.rl_use_sequence_packing:
+            raise ValueError("--rl-sequence-packing-share-prefixes needs --rl-use-sequence-packing.")
+
+        # A graph replays the layout of the bin it was captured on.
+        if self.rl_sequence_packing_share_prefixes and (
+            self.rl_training_cuda_graphs or cuda_graph_impl == "full_iteration"
+        ):
+            raise ValueError(
+                "--rl-sequence-packing-share-prefixes does not support CUDA graphs in training "
+                "(--rl-training-cuda-graphs, --cuda-graph-impl full_iteration)."
             )
 
         if self.rl_use_sequence_packing and micro_batch_size != 1:
