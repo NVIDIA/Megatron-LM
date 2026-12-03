@@ -1,5 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import copy
 import inspect
 import os
 from contextlib import nullcontext
@@ -44,20 +45,54 @@ import logging
 
 logging.basicConfig(level=logging.INFO, force=True)
 
-def _gpt_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_collection=None):
-    # TODO(Peter): This is a hack to get around the fact that we are activation recomputation for training but not
-    # for inference with cuda graphs. Without out this the post checks in the transformer config will assert error.
-    if config is None:
-        recompute_granularity_from_args = None
-        if args.recompute_granularity is not None:
-            recompute_granularity_from_args = args.recompute_granularity
-            args.recompute_granularity = None
+def _transformer_config_from_args(args):
+    """Build an RL run's transformer config from its arguments.
 
+    RL configures local CUDA graphs for the inference engine and switches them off around the
+    trainer's passes, so a full activation recomputation, which recomputes whole layers, never
+    covers a captured graph. TransformerConfig holds one cuda_graph_impl for the whole run and
+    refuses that pair. Here it is checked the way it runs: once as the trainer's passes see it
+    (the recomputation, no graphs) and once as the engine sees it (the graphs, no recomputation).
+
+    With --rl-training-cuda-graphs the graphs stay on in the trainer's passes: the pair is left
+    to TransformerConfig, which refuses it (and to RLConfig.validate_run, which says why).
+    """
+    if (
+        args.recompute_granularity != "full"
+        or args.cuda_graph_impl != "local"
+        or args.rl_training_cuda_graphs
+    ):
+        return core_transformer_config_from_args(args)
+
+    # The trainer's passes. Built for TransformerConfig's checks of the recomputation only.
+    trainer_args = copy.copy(args)
+    trainer_args.cuda_graph_impl = "none"
+    trainer_args.inference_cuda_graph_scope = None
+    core_transformer_config_from_args(trainer_args)
+
+    # The engine's passes. This is the run's config; the recomputation is set on it afterwards.
+    recompute_granularity = args.recompute_granularity
+    args.recompute_granularity = None
+    try:
         config = core_transformer_config_from_args(args)
+    finally:
+        args.recompute_granularity = recompute_granularity
+    config.recompute_granularity = recompute_granularity
+    return config
 
-        if recompute_granularity_from_args is not None:
-            config.recompute_granularity = recompute_granularity_from_args
 
+def _model_config_from_args(args):
+    """Build an RL run's model config from its arguments (see _transformer_config_from_args)."""
+    if is_hybrid_model(args):
+        return hybrid_config_from_args(
+            args, config=_transformer_config_from_args(args), vocab_size_from_tokenizer=True
+        )
+    # A YAML run takes its transformer config from the YAML file, not from these arguments.
+    config = _transformer_config_from_args(args) if args.yaml_cfg is None else None
+    return gpt_config_from_args(args, config=config, vocab_size_from_tokenizer=True)
+
+
+def _gpt_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_collection=None):
     build_model_context = nullcontext
     build_model_context_args = {}
     if args.fp8_param_gather:
@@ -234,9 +269,9 @@ def forward_step(data_iterator, model: GPTModel, loss_only: bool = False):
         (
             tokens,
             advantages,
-            old_logprobs,
             loss_mask,
             position_ids,
+            old_logprobs,
             ref_logprobs,
             inference_logprobs,
         ) = batch_data
@@ -424,10 +459,7 @@ if __name__ == "__main__":
         "--reset-attention-mask is not supported in RL training: "
         "the forward pass masks via PackedSeqParams and never consumes a dense attention mask."
     )
-    if is_hybrid_model(args):
-        model_cfg = hybrid_config_from_args(args, vocab_size_from_tokenizer=True)
-    else:
-        model_cfg = gpt_config_from_args(args, vocab_size_from_tokenizer=True)
+    model_cfg = _model_config_from_args(args)
     full_config = pretrain_cfg_container_from_args(args, model_cfg)
     set_run_config(full_config)
     rl_cfg = full_config.rl

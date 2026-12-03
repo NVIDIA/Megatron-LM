@@ -91,6 +91,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.gated_delta_net import HAVE_FLA
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.cuda_graphs import delete_cuda_graphs
@@ -110,6 +111,30 @@ try:
     HAVE_TORCH_MEMORY_SAVER = True
 except ImportError:
     HAVE_TORCH_MEMORY_SAVER = False
+
+
+@pytest.mark.parametrize("coordinator", [None, "cooperative", "wedged"])
+def test_shutdown_reaps_the_spawned_coordinator(coordinator):
+    """shutdown() closes the spawned coordinator's pipe and joins it before reporting STOPPED,
+    terminating one that does not exit; a rank that spawned none has nothing to reap."""
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.requests, engine._in_custom_gc_mode = {}, False
+    engine.zmq_context = mock.Mock(closed=True)
+    stopped = asyncio.Event()
+    engine._state_events = {EngineState.STOPPED: stopped}
+    proc, pipe = mock.Mock(), mock.Mock()
+    proc.is_alive.return_value = coordinator == "wedged"
+    proc.join.side_effect = lambda *_: stopped.is_set() and pytest.fail("joined after STOPPED")
+    if coordinator is not None:
+        engine.inference_coordinator_process, engine._coordinator_pipe = proc, pipe
+
+    asyncio.run(engine.shutdown())
+
+    assert stopped.is_set()
+    assert pipe.close.call_count == (coordinator is not None)
+    joins = {None: [], "cooperative": [mock.call(10.0)], "wedged": [mock.call(10.0), mock.call()]}
+    assert proc.join.call_args_list == joins[coordinator]
+    assert proc.terminate.call_count == (coordinator == "wedged")
 
 
 class _ImageOnlyCapabilityWrapper:
@@ -1793,6 +1818,7 @@ class DynamicInferenceEngineTestBase:
                 post_process=parallel_state.is_pipeline_last_stage(),
                 mtp_block_spec=mtp_block_spec,
                 position_embedding_type=test_config.position_embedding_type,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         elif test_config.model_provider == "hybrid":
             is_gdn = test_config.ssm_mixer == "gdn"
@@ -1882,6 +1908,7 @@ class DynamicInferenceEngineTestBase:
                 hybrid_layer_pattern=mamba_pattern,
                 pre_process=parallel_state.is_pipeline_first_stage(),
                 post_process=parallel_state.is_pipeline_last_stage(),
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         else:
             raise ValueError(f"Invalid model provider {test_config.model_provider}")
