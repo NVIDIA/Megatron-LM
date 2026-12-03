@@ -336,7 +336,13 @@ def test_hybrid_state_dict_tracks_refreshed_master(
     )
     param.grad = torch.ones_like(param)
     optimizer.step()
+    previous_master = optimizer.param_to_inner_param[param]
     optimizer.load_state_dict(deepcopy(optimizer.state_dict()))
+    assert optimizer.param_to_inner_param[param] is previous_master
+    if previous_master is not param:
+        assert previous_master.grad is None
+    else:
+        assert param.grad is not None
 
     # A model-only reload can refresh the master's value before the next optimizer step.
     with torch.no_grad():
@@ -387,6 +393,34 @@ def test_hybrid_restore_preserves_lazy_adam_state(active: int | None) -> None:
         assert resumed.state[new]["step"].item() == (2 if i == active else 1)
         for key in ("exp_avg", "exp_avg_sq", "master_param"):
             assert torch.equal(optimizer.state[old][key], resumed.state[new][key])
+
+
+def test_hybrid_restore_rebuilds_masters_when_owners_change() -> None:
+    params = [
+        nn.Parameter(torch.tensor([n], device="cuda", dtype=torch.bfloat16)) for n in (1.0, 2.0)
+    ]
+    optimizer = HybridDeviceOptimizer(
+        params,
+        offload_fraction=0.5,
+        cpu_optimizer_cls=AdamW,
+        gpu_optimizer_cls=AdamW,
+        param_update_in_fp32=True,
+        overlap_cpu_optimizer_d2h_h2d=False,
+        lr=0.01,
+    )
+    for i, param in enumerate(params):
+        param.grad = torch.full_like(param, i + 1)
+    optimizer.step()
+    saved = deepcopy(optimizer.state_dict())
+
+    # Loading the same positional checkpoint into reordered parameters moves both
+    # owners. Neither master can reuse the previous device's storage.
+    optimizer.param_groups[0]["params"] = params[::-1]
+    optimizer.load_state_dict(saved)
+    for index, param in enumerate(params[::-1]):
+        master = optimizer.param_to_inner_param[param]
+        assert master.device.type == ("cpu" if index == 0 else "cuda")
+        assert torch.equal(master.cpu(), saved["state"][index]["master_param"].cpu())
 
 
 def test_load_state_dict_with_native_fp32_param():
