@@ -47,11 +47,11 @@ def allocator_reuses_marked_blocks_during_capture() -> bool:
 
     Read from the allocator's parsed configuration, which a memory snapshot reports. It reflects
     ``PYTORCH_CUDA_ALLOC_CONF`` and every later ``torch.cuda.memory._set_allocator_settings``,
-    including ones that leave this key out. Builds that do not report it fall back to the last
-    settings string, then to the environment; in both the last occurrence wins, as in the
-    allocator's own parser.
+    including ones that leave this key out. Builds that do not report it, and allocator backends
+    without snapshots such as ``cudaMallocAsync``, fall back to the last settings string, then
+    to the environment; in both the last occurrence wins, as in the allocator's own parser.
     """
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() and torch.cuda.get_allocator_backend() == "native":
         allocator_settings = torch.cuda.memory._snapshot().get("allocator_settings", {})
         effective = allocator_settings.get("graph_capture_record_stream_reuse")
         if effective is not None:
