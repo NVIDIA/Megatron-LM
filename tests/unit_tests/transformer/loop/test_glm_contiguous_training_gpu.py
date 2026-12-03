@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Two updates of native PP4, compared with a differentiable two-visit serial model."""
 import os
+from copy import deepcopy
 from contextlib import contextmanager
 from functools import partial
 
@@ -74,7 +75,12 @@ def train_updates(config, model, rows, stage, pp, reference=None):
                 for sublayer in model.decoder.loop_shared_core_layers:
                     for param in sublayer.parameters():
                         param.add_(0.0125)
-    snapshot = {"initial": {n: t.detach().cpu().clone() for n, t in model.state_dict().items()}, "updates": []}
+    snapshot = {"initial": {}, "updates": []}
+    if pp == 1:
+        snapshot["initial"] = {
+            key: value.detach().cpu().clone() if isinstance(value, torch.Tensor) else deepcopy(value)
+            for key, value in model.state_dict().items()
+        }
     config.finalize_model_grads_func = finalize_model_grads
     ddp = DistributedDataParallel(config, DistributedDataParallelConfig(grad_reduce_in_fp32=True), model)
     params = {n: p for n, p in model.named_parameters() if not getattr(p, "loop_core_replica", False)}

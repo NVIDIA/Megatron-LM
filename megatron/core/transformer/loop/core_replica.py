@@ -12,6 +12,11 @@ import torch.distributed as dist
 def _weight_storage(param):
     # TE's MXFP8 weights are compound tensors. Use the live row/column payload
     # and both scales, without dequantizing or reconstructing storage addresses.
+    if isinstance(param, torch.nn.Parameter) and not (
+        hasattr(param, 'split_into_quantized_tensors') or hasattr(param, 'get_metadata')
+    ):
+        # Some TE releases expose the storage subclass on Parameter.data.
+        param = param.data
     if hasattr(param, 'split_into_quantized_tensors'):
         from megatron.core.fp8_utils import get_grouped_tensor_members
 
