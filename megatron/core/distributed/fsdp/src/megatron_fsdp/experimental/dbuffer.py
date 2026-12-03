@@ -609,7 +609,23 @@ class DBuffer:
             )
         else:
             chunks = self._peer_chunks(self, placements, axis)
-            dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
+            sizes = [chunk.numel() for chunk in chunks]
+            width = max(sizes)
+            # Bound temporary padding for highly skewed packed layouts.
+            if not width or width * len(chunks) > 2 * sum(sizes):
+                dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
+            else:
+                packed = self.local_buffer.new_zeros(width * len(chunks))
+                destinations = []
+                sources = []
+                for peer, (chunk, size) in enumerate(zip(chunks, sizes, strict=True)):
+                    if size:
+                        destinations.append(packed.narrow(0, peer * width, size))
+                        sources.append(chunk)
+                torch._foreach_copy_(destinations, sources)
+                reduced = self.local_buffer.new_empty(width)
+                dist.reduce_scatter_tensor(reduced, packed, op=reduce_op, group=group)
+                out.local_buffer.copy_(reduced[: out.local_buffer.numel()])
 
         if self.is_symmetric_memory and partial_placement.reduce_op == "avg":
             out.local_buffer.div_(self.mesh.size(axis))
