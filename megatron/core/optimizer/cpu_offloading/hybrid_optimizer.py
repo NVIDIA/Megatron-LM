@@ -281,6 +281,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                 reuse = (
                     self.param_update_in_fp32
                     and prior is not None
+                    and prior.shape == orig_param.shape
+                    and prior.dtype == torch.float32
                     and self.state.get(param, {}).get("master_param") is not None
                     and prior.device == (torch.device("cpu") if cpu_copy else param.device)
                 )

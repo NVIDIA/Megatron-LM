@@ -423,6 +423,31 @@ def test_hybrid_restore_rebuilds_masters_when_owners_change() -> None:
         assert torch.equal(master.cpu(), saved["state"][index]["master_param"].cpu())
 
 
+@pytest.mark.parametrize("previous_size,previous_dtype", [(4, torch.bfloat16), (8, torch.float32)])
+def test_hybrid_restore_rebuilds_incompatible_master(
+    previous_size: int, previous_dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # All weights and states in this loader-only test are on CPU.
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    param = nn.Parameter(torch.zeros(previous_size, dtype=previous_dtype))
+    optimizer = HybridDeviceOptimizer(
+        [param],
+        cpu_optimizer_cls=AdamW,
+        gpu_optimizer_cls=AdamW,
+        param_update_in_fp32=True,
+        overlap_cpu_optimizer_d2h_h2d=False,
+    )
+    # A caller can change the shape or dtype without changing Parameter identity.
+    param.data = torch.ones(8, dtype=torch.bfloat16)
+    checkpoint = optimizer.state_dict()
+    checkpoint["state"][0] = {"master_param": torch.full((8,), 2.0)}
+    optimizer.load_state_dict(checkpoint)
+
+    master = optimizer.param_to_inner_param[param]
+    assert master.dtype == torch.float32
+    assert torch.equal(master, torch.full((8,), 2.0))
+
+
 def test_load_state_dict_with_native_fp32_param():
     """Round-trip state for a BF16 toy net with a parameter marked to stay in FP32."""
     model = Fp32MarkedToyNet().cuda()
