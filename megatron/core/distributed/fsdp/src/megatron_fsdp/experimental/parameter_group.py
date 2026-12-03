@@ -108,7 +108,8 @@ class FsdpParameterGroup:
     # view; the remaining model_weight slices must be all-gathered before compute.
     _model_weight_is_stale: bool
     main_grad: DBuffer | None
-    # Aliases main_grad for fused local accumulation. Inner reduction uses a temporary buffer.
+    # When allocated for inner reduction, partial_grad holds unscaled gradients.
+    # For fused local accumulation, it aliases main_grad.
     partial_grad: DBuffer | None
     # Optimizer-layout view into main_grad storage, avoiding a second allocation.
     # This is None exactly when main_grad is None.
@@ -658,18 +659,20 @@ class FsdpParameterGroup:
         """
         buffer = self.partial_grad
         assert buffer is not None
+        # Bindings stay until the group finishes accumulating gradients. If this layer
+        # runs backward again before then, TE can keep using the existing views.
+        if hasattr(self.fsdp_parameters[0].unsharded, "main_grad"):
+            return
         if buffer is self.main_grad:
-            # post_backward releases weights. The main_grad bindings live until the group
-            # finishes accumulating gradients. If another pre_backward finds them here,
-            # keep the buffer so TE can add the next contribution.
-            if hasattr(self.fsdp_parameters[0].unsharded, "main_grad"):
-                return
             if self._main_grad_is_stale():
                 # The step's first backward. Once .grad is installed, later ones accumulate.
                 buffer.local_buffer.zero_()
                 self._install_sharded_grads(buffer)
             elif self.grad_scale != 1:
-                # Completed backwards leave main_grad scaled; TE adds raw gradients.
+                # main_grad holds the scaled sum after each accumulation. Undo the scale
+                # before TE adds raw gradients, then rescale in accumulate_local_gradients().
+                # Scaling only on the last microbatch would require keeping main_grad
+                # unscaled across earlier SKIP_OUTER microbatches.
                 buffer.local_buffer.div_(self.grad_scale)
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.unsharded.main_grad = buffer.get_tensor_view(index)
@@ -687,10 +690,14 @@ class FsdpParameterGroup:
             if self.fuse_wgrad_accumulation:
                 del parameter.main_grad
                 if parameter.grad is not None:
+                    # Fusion is tracked per group. A TE linear weight can write to main_grad
+                    # while its bias still receives its gradient through autograd.
                     partial_grad.get_tensor_view(index).add_(parameter.grad)
-            elif parameter.grad is None:
-                raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
             else:
+                if parameter.grad is None:
+                    raise RuntimeError(
+                        f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}."
+                    )
                 partial_grad.get_tensor_view(index).copy_(parameter.grad)
             parameter.grad = None
 
