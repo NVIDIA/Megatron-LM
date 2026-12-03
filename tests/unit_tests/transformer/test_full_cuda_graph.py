@@ -395,6 +395,27 @@ def test_allocator_reuse_setting_falls_back_to_the_environment(
     assert full_cuda_graph.allocator_reuses_marked_blocks_during_capture() is expected
 
 
+@pytest.mark.parametrize("reuse", [False, True])
+def test_allocator_without_snapshots_does_not_block_the_capture(monkeypatch, caplog, reuse):
+    """cudaMallocAsync refuses to take a snapshot; the check must fall back, not raise."""
+
+    def unsupported_snapshot():
+        raise RuntimeError("Calling snapshot with backend:cudaMallocAsync is not meaningful")
+
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "cudaMallocAsync")
+    monkeypatch.setattr(torch.cuda.memory, "_snapshot", unsupported_snapshot)
+    settings = f"backend:cudaMallocAsync,graph_capture_record_stream_reuse:{reuse}"
+    monkeypatch.setattr(
+        torch._C, "_accelerator_getAllocatorSettings", lambda: settings, raising=False
+    )
+    monkeypatch.setattr(full_cuda_graph, "_warned_allocator_holds_marked_blocks", False)
+
+    assert full_cuda_graph.allocator_reuses_marked_blocks_during_capture() is reuse
+    with caplog.at_level("WARNING", logger=full_cuda_graph.logger.name):
+        full_cuda_graph._warn_once_if_allocator_holds_marked_blocks()
+    assert ("graph_capture_record_stream_reuse" in caplog.text) is not reuse
+
+
 def test_allocator_reuse_setting_survives_an_unrelated_allocator_update(monkeypatch, caplog):
     """The effective flag, not the last settings string: a later update without the key keeps it."""
     reported = torch.cuda.memory._snapshot()["allocator_settings"]
