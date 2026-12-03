@@ -1,6 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import os
-import sys
 from argparse import Namespace
 from contextlib import contextmanager
 from datetime import timedelta
@@ -15,6 +14,7 @@ from megatron.core.inference import utils as inference_utils
 from megatron.core.inference.utils import DeferredFullGC, InferenceMode
 from megatron.core.tensor_parallel import random as tp_random
 from megatron.core.transformer import cuda_graphs, multi_token_prediction
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import is_te_min_version
 from megatron.training.argument_utils import (
     gpt_config_from_args,
@@ -35,6 +35,15 @@ _NVTE_ATTN_ENV_VARS = (
     'NVTE_FLASH_ATTN_V3',
     'NVTE_FLASH_ATTN_V4',
 )
+
+
+def make_flops_test_layer(module_type, config, **children):
+    """Build a layer for FLOP accounting without allocating parameters or process groups."""
+    module = module_type.__new__(module_type)
+    MegatronModule.__init__(module, config)
+    for name, child in children.items():
+        setattr(module, name, child)
+    return module
 
 
 class TestModel(torch.nn.Module):
@@ -266,59 +275,6 @@ def is_nccl_ep_fp8_dispatch_available():
     return check_mxfp8_support()[0]
 
 
-def _reset_te_quantization_state():
-    """Drop Transformer Engine's global FP8/FP4 state before the process groups are destroyed.
-
-    TE keeps per-autocast amax buffers keyed by their reduction group across autocast regions. The
-    next autocast exit reduces them over those groups, which fails once the groups are destroyed.
-    """
-    try:
-        from transformer_engine.pytorch.quantization import FP8GlobalStateManager
-    except ImportError:
-        try:
-            from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
-        except ImportError:
-            return
-    if hasattr(FP8GlobalStateManager, "reset"):
-        FP8GlobalStateManager.reset()
-
-
-def _clear_dtensor_sharding_caches():
-    """Drop DTensor's cached sharding results before the process groups are destroyed.
-
-    DTensor caches sharding propagation results, keyed by specs that compare device meshes by
-    rank layout and dimension names, not by process group. A later test whose mesh has the same
-    layout then gets back an output that holds an earlier test's mesh, whose groups are
-    destroyed, and the group lookup by name fails.
-    """
-    try:
-        from torch.distributed.tensor import DTensor
-    except ImportError:
-        return
-    propagator = getattr(getattr(DTensor, "_op_dispatcher", None), "sharding_propagator", None)
-    for cache in (
-        getattr(propagator, "propagate_op_sharding", None),
-        getattr(propagator, "_propagate_tensor_meta_cached", None),
-    ):
-        if hasattr(cache, "cache_clear"):
-            cache.cache_clear()
-    clear_native = getattr(torch._C, "_clear_DTensor_sharding_propagator_cache", None)
-    if clear_native is not None:
-        clear_native()
-
-
-def _reset_hybrid_ep_buffer():
-    """Drop the HybridEP buffer before the process groups are destroyed.
-
-    fused_a2a keeps one module-level HybridEP buffer and builds it only when none exists, not when
-    the expert-parallel group changes. A later test would then reuse a buffer that holds a
-    destroyed group, and its metadata all-gather fails with "NCCL communicator was aborted".
-    """
-    fused_a2a = sys.modules.get("megatron.core.transformer.moe.fused_a2a")
-    if fused_a2a is not None:
-        fused_a2a.reset_hybrid_ep_buffer()
-
-
 class Utils:
 
     world_size = int(os.environ.get('WORLD_SIZE', '1'))
@@ -328,10 +284,6 @@ class Utils:
     rank = int(os.environ.get('RANK', os.environ.get('LOCAL_RANK', '0')))
     local_rank = int(os.environ.get('LOCAL_RANK', '0'))
     inited = False
-    # Groups of earlier model-parallel initializations in the current test. A test may keep using
-    # them after it initializes again (for example through a ProcessGroupCollection it built
-    # first), so they are destroyed only when the test ends (release_retired_process_groups).
-    retired_process_groups = []
     store = None
     # Default for initialize_model_parallel's create_gloo_process_groups. A package whose
     # tests never use Gloo groups can turn it off in its conftest.py: each group costs a
@@ -428,43 +380,12 @@ class Utils:
         except Exception:
             Utils.inited = False
             return
-        Utils.retire_process_groups()
         if Utils.destroy_nccl_process_groups:
             for group in ps._global_process_group_list or ():
                 if group is not None and torch.distributed.get_backend(group) == "nccl":
                     torch.distributed.destroy_process_group(group)
         ps.destroy_model_parallel()
         Utils.inited = False
-        torch.cuda.memory.empty_cache()
-
-    @staticmethod
-    def retire_process_groups():
-        """Remember the groups of the current initialization for release_retired_process_groups."""
-        Utils.retired_process_groups.extend(
-            g for g in ps._tracked_process_groups() if g not in Utils.retired_process_groups
-        )
-
-    @staticmethod
-    def release_retired_process_groups():
-        """Destroy the retired groups, which frees their NCCL communicators.
-
-        The suite runs many tests in one process. Groups that are only dropped keep their NCCL
-        buffers until the process exits, and on GB200 the suite then runs NCCL out of device
-        memory. Call this only when no code still uses the groups, i.e. after a test.
-        """
-        if not Utils.retired_process_groups or not torch.distributed.is_initialized():
-            Utils.retired_process_groups = []
-            return
-        groups, Utils.retired_process_groups = Utils.retired_process_groups, []
-        current = set(ps._tracked_process_groups())
-        # No collective here: destroy_model_parallel already synchronized and passed a world
-        # barrier before it retired these groups. A test that fails on only some ranks skips its
-        # teardown there, and a barrier here would then hang the ranks that did tear down.
-        torch.cuda.synchronize()
-        _reset_te_quantization_state()
-        _clear_dtensor_sharding_caches()
-        _reset_hybrid_ep_buffer()
-        ps._release_process_groups([g for g in groups if g not in current])
         torch.cuda.memory.empty_cache()
 
     @staticmethod
@@ -485,7 +406,6 @@ class Utils:
             # by peer", and the ranks fall out of step.
             torch.cuda.synchronize()
             torch.distributed.barrier()
-        Utils.retire_process_groups()
         ps.destroy_model_parallel()
         Utils.initialize_distributed()
         kwargs.setdefault("create_gloo_process_groups", Utils.create_gloo_process_groups)

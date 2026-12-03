@@ -1367,7 +1367,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             if len(steps) != 0:
                 assert len(steps) == 1, f"steps: {steps}"
                 step = torch.tensor(steps[0], dtype=torch.float32, device="cpu")
-                for v in self.optimizer.state.values():
+                for v in state_dict_state.values():
                     if "step" in v:
                         v["step"] = step.detach().clone()
 
@@ -3590,9 +3590,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             ):
                 if not bucket_group.buckets:
                     continue
-                if _bucket_is_managed_by_layer_wise_optimizer(
-                    bucket_group.buckets[0], default_for_untagged=False
-                ):
+                if _bucket_is_managed_by_layer_wise_optimizer(bucket_group.buckets[0]):
                     continue
                 model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=False)
 

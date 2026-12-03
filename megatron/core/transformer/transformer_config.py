@@ -1232,6 +1232,19 @@ class TransformerConfig(ModelParallelConfig):
     ``__post_init__``.
     """
 
+    moe_router_fused_aux_scores: bool = False
+    """Compute the top-k routing, the aux-loss scores and both token counts (aux loss and expert
+    bias) in one Transformer Engine kernel (``fused_topk_with_aux_loss_scores``) for the 'deepep'
+    / 'ncclep' flex dispatcher. Like the unfused router for these backends, it returns dense
+    [num_tokens, topk] indices with compact [num_tokens, topk] probabilities; with expert TP 1
+    the probabilities are float32, the dtype the dispatcher uses. Results are bitwise identical
+    to ``moe_router_fusion`` with ``moe_router_aux_loss_fusion``, which it requires. TE runs
+    DeepSeek-V3 routing (sigmoid scores, 256 experts, top-8, optionally 8 groups with group
+    top-4) as a single kernel in each direction and composes other router configurations from its
+    separate router kernels. Used for training steps without padding mask, token dropping or
+    router replay, and not with moe_router_pre_softmax (softmax scores); all other calls take the
+    unfused path."""
+
     moe_apply_probs_on_input: bool = False
     """Apply probs on input of experts instead of applying after activation and glu."""
 
@@ -2009,6 +2022,13 @@ class TransformerConfig(ModelParallelConfig):
         # downstream reads a plain bool.
         if self.moe_router_aux_loss_fusion is None:
             self.moe_router_aux_loss_fusion = self.moe_router_fusion
+        if self.moe_router_fused_aux_scores and not (
+            self.moe_router_fusion and self.moe_router_aux_loss_fusion
+        ):
+            raise ValueError(
+                "moe_router_fused_aux_scores requires moe_router_fusion and "
+                "moe_router_aux_loss_fusion."
+            )
 
         if self.wide_residual is not None:
             if self.enable_mhc_connections:
@@ -2063,6 +2083,15 @@ class TransformerConfig(ModelParallelConfig):
             self.experimental_attention_variant = normalize_experimental_attention_variant(
                 self.experimental_attention_variant
             )
+
+        # Likewise fold the deprecated moe_router_padding_for_fp8 alias into
+        # moe_router_padding_for_quantization before any check below reads it.
+        if self.moe_router_padding_for_fp8:
+            warnings.warn(
+                "--moe-router-padding-for-fp8 is deprecated. "
+                "Use --moe-router-padding-for-quantization instead."
+            )
+            self.moe_router_padding_for_quantization = True
 
         if self.dsa_kernel_backend is None:
             self.dsa_kernel_backend = (
@@ -4204,14 +4233,6 @@ class TransformerConfig(ModelParallelConfig):
                     f"but your version is {get_te_version()}."
                 )
 
-        if self.moe_router_padding_for_fp8:
-            # enable moe_router_padding_for_quantization
-            warnings.warn(
-                "--moe-router-padding-for-fp8 is going to be deprecated. "
-                "Use --moe-router-padding-for-quantization instead."
-            )
-            self.moe_router_padding_for_quantization = True
-
         if self.moe_router_padding_for_quantization:
             if self.fp8 is None and self.fp4 is None:
                 raise ValueError(
@@ -4528,7 +4549,7 @@ class TransformerConfig(ModelParallelConfig):
                         ), 'moe cuda graph is only supported with drop-padding MoE.'
                         if self.moe_token_dispatcher_type == 'alltoall' and (
                             self.moe_expert_capacity_factor is not None
-                            or self.moe_router_padding_for_fp8
+                            or self.moe_router_padding_for_quantization
                         ):
                             assert CudaGraphModule.moe_preprocess not in self.cuda_graph_modules, (
                                 'moe_preprocess cuda graph is not supported when there are '
@@ -4878,6 +4899,21 @@ class TransformerConfig(ModelParallelConfig):
             assert self.overlap_moe_expert_parallel_comm, (
                 'overlap_moe_expert_parallel_comm must be enabled when enabling '
                 'ep_overlap_early_attn_memory_release'
+            )
+
+        if self.ep_overlap_unpaired_layer_post_process:
+            assert self.overlap_moe_expert_parallel_comm, (
+                'overlap_moe_expert_parallel_comm must be enabled when enabling '
+                'ep_overlap_unpaired_layer_post_process'
+            )
+            # TE partial CUDA graphs capture the layers of a 1F1B step in the paired order
+            # (get_te_cuda_graph_overlap_moe_expert_parallel_comm_order). This flag runs the
+            # unpaired forward layers before the paired ones, so a replay could reuse a static
+            # input buffer that a pending backward still needs.
+            assert self.cuda_graph_impl != "transformer_engine", (
+                'ep_overlap_unpaired_layer_post_process is not supported with '
+                'cuda_graph_impl="transformer_engine" (TE partial CUDA graphs): the TE capture '
+                'order does not match the reordered layer schedule'
             )
 
         if self.context_parallel_size > 1 and self.cp_comm_type is not None:

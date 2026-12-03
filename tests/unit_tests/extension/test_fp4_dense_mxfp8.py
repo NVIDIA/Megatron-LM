@@ -30,6 +30,7 @@ from megatron.core.optimizer.distrib_optimizer import (
     DistributedOptimizer,
     _check_reuse_grad_buf_config,
 )
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.quant_config import MatchContext, RecipeConfig
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -259,6 +260,7 @@ class TestFp4DenseMxfp8Model:
             ),
             vocab_size=256,
             max_sequence_length=128,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         ).cuda()
 
     @staticmethod

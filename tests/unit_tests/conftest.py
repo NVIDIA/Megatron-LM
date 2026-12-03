@@ -286,10 +286,3 @@ def reset_process_state():
     yield
     reset_transient_process_state()
     restore_process_state(snapshot)
-
-
-@pytest.fixture(autouse=True)
-def release_retired_process_groups():
-    """Free the NCCL communicators of the model-parallel groups a test has torn down."""
-    yield
-    Utils.release_retired_process_groups()

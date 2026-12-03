@@ -143,12 +143,13 @@ async def _run_text_gen_server(
             2**14
         )  # Allow many concurrent streams for HTTP/2 clients.
 
-        # Held for this worker's lifetime; closing it would drop the listener.
         own_socket = _bind_reuseport_socket(server_port, bind_host)
         # Listen now so connections queue in the kernel from this point on;
         # hypercorn re-issues listen() on the fd when it starts accepting.
         own_socket.listen(config.backlog)
-        config.bind = [f"fd://{own_socket.fileno()}"]
+        # hypercorn owns the descriptor from here on and closes it when it stops;
+        # detaching leaves no second socket object to close the same number again.
+        config.bind = [f"fd://{own_socket.detach()}"]
         if ready_conn is not None:
             ready_conn.send(True)
             ready_conn.close()
@@ -163,11 +164,8 @@ async def _run_text_gen_server(
             )
             logger.info(f"Evaluation mode: {eval_mode}")
 
-        try:
-            # Quart is natively ASGI, so we can serve the app directly
-            await serve(app, config)
-        finally:
-            own_socket.close()
+        # Quart is natively ASGI, so we can serve the app directly
+        await serve(app, config)
 
     finally:
         # Gracefully shut down the client when the server stops
