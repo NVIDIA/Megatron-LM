@@ -13,6 +13,7 @@ experts' SiTU-GLU is Megatron Core's (``fused_bias_swiglu``).
 """
 
 import contextlib
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -27,6 +28,7 @@ from megatron.bridge.models.inkling.modeling_inkling2.attention import (
 from megatron.bridge.models.inkling.modeling_inkling2.context_parallel import (
     context_parallel_layout,
 )
+from megatron.bridge.models.inkling.modeling_inkling2.loop import Inkling2LoopController
 from megatron.bridge.models.inkling.modeling_inkling2.vision import Inkling2VisionAttention
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
@@ -305,3 +307,31 @@ def test_vision_attention_replay():
         )
     # Four projections with weights and biases, and the input.
     assert len(grads) == 9
+
+
+def test_loop_controller_replay():
+    """Compiled cross-pass controller norm and gated mixture at Inkling-2-Mini width."""
+    seeded()
+    hidden, rank = 2304, 64
+    config = SimpleNamespace(
+        hidden_size=hidden,
+        inkling2_loop_gate_rank=rank,
+        params_dtype=torch.bfloat16,
+        layernorm_epsilon=1e-6,
+        perform_initialization=True,
+        init_method=lambda p: torch.nn.init.normal_(p, mean=0.0, std=0.02),
+        inkling2_compile_ops=True,
+    )
+    controller = Inkling2LoopController(config)
+    dest = _randn(CONTENTION_TOKENS, 1, hidden, dtype=torch.float32)
+    message = _randn(CONTENTION_TOKENS, 1, hidden, dtype=torch.float32)
+
+    _, grads = assert_module_replays_bit_exact(
+        controller,
+        (dest, message),
+        grad_output=torch.randn(CONTENTION_TOKENS, 1, hidden, device="cuda"),
+        contention=True,
+        what="Inkling2LoopController compiled norm and mix",
+    )
+    # Two inputs (dest, message) and three parameters (down, gain, forget).
+    assert len(grads) == 5

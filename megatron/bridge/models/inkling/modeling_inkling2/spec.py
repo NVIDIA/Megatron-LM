@@ -13,6 +13,7 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c67c6336235e790d7cd3c5b48b58f8b57baf32/src/megatron/bridge/models/inkling/modeling_inkling2/spec.py
+# The looped-model changes are adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/9881ba7165616907b072dc0147fb81b9e4e9772d/src/megatron/bridge/models/inkling/modeling_inkling2/spec.py
 # Source license: Apache-2.0.
 
 """MCore Hybrid stack specification for Inkling2."""
@@ -22,9 +23,10 @@ from megatron.bridge.models.inkling.modeling_inkling2.layers import (
     Inkling2AttentionLayer,
     Inkling2MoELayer,
 )
+from megatron.bridge.models.inkling.modeling_inkling2.loop import Inkling2LoopStack
 from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec
-from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
+from megatron.core.models.hybrid.hybrid_block import HybridStackSubmodules
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules
 
@@ -39,13 +41,14 @@ def build_inkling2_hybrid_stack_spec(config) -> ModuleSpec:
         config: The Inkling2 transformer config.
 
     Returns:
-        A ``HybridStack`` spec whose attention and MoE layers form the decoder blocks.
+        An ``Inkling2LoopStack`` (a ``HybridStack``) spec whose attention and MoE layers form the decoder blocks.
     """
     moe = get_moe_module_spec(
         use_te=True, num_experts=config.num_moe_experts, moe_grouped_gemm=config.moe_grouped_gemm
     )
     return ModuleSpec(
-        module=HybridStack,
+        # Runs HybridStack's forward unless the config is looped (Inkling 2 Mini).
+        module=Inkling2LoopStack,
         submodules=HybridStackSubmodules(
             attention_layer=ModuleSpec(
                 module=Inkling2AttentionLayer,

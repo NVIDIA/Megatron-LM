@@ -1321,6 +1321,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "clip-scale gradients reduce over every token. The experts' SiTU-GLU is fused_bias_swiglu.",
     ),
     KernelEntry(
+        name="inkling2_loop_compiled_ops",
+        sources=("megatron/bridge/models/inkling/modeling_inkling2/loop.py",),
+        tests=(K + "test_inkling2_kernels.py",),
+        kind="torch.compile",
+        notes="With inkling2_compile_ops, Inkling2LoopController compiles its paired weightless "
+        "RMSNorm and gated FP32 mixture as full graphs via ops._compiled.",
+    ),
+    KernelEntry(
         name="inkling2_flex_attention",
         sources=("megatron/bridge/models/inkling/modeling_inkling2/attention.py",),
         tests=(K + "test_inkling2_kernels.py",),
