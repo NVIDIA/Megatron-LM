@@ -50,6 +50,20 @@ from megatron.training.models import GPTModelConfig, HybridModelConfig
 
 class TestMegatronMixedPrecisionConfig:
     @pytest.mark.parametrize("precision", ["fp8", "fp4"])
+    def test_setup_propagates_recipe_attributes(self, precision):
+        field_name = f"{precision}_recipe_attrs"
+        config = MixedPrecisionConfig(
+            **{field_name: {"override_linear_precision": (False, False, True)}}
+        )
+        model = _make_gpt_model_config_for_mp()
+
+        config.setup(model)
+
+        assert getattr(model.transformer, field_name) == {
+            "override_linear_precision": (False, False, True)
+        }
+
+    @pytest.mark.parametrize("precision", ["fp8", "fp4"])
     def test_param_alias(self, precision):
         param_name = f"{precision}_param"
         gather_name = f"{precision}_param_gather"

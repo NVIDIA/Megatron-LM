@@ -64,6 +64,7 @@ class MixedPrecisionConfig:
         "tensorwise"  # "tensorwise", "delayed", "mxfp8" (for Blackwell only), "blockwise" (for Hopper only)
     )
     fp8_quantizer_factory: str | None = None
+    fp8_recipe_attrs: dict[str, Any] | None = None
     first_last_layers_bf16: bool = False
     fp8_margin: int = 0
     fp8_amax_history_len: int = 1
@@ -76,6 +77,7 @@ class MixedPrecisionConfig:
     fp4: str | None = None
     fp4_recipe: str = "nvfp4"
     fp4_quantizer_factory: str | None = None
+    fp4_recipe_attrs: dict[str, Any] | None = None
     fp4_param_gather: bool = False
     # FP16 Loss scaling
     loss_scale: float | None = None
