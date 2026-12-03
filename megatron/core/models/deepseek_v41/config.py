@@ -65,6 +65,9 @@ class EngramConfig:
     buffer_budget_mb: int = 1024
     """MiB available for prefetched rows and pending row gradients, shared by local tables."""
 
+    communication_workspace_mb: int = 256
+    """MiB per shared symmetric transport workspace, charged to buffer_budget_mb."""
+
     def __post_init__(self):
         if self.parallel_size is not None and (
             type(self.parallel_size) is not int or self.parallel_size <= 0
@@ -74,6 +77,8 @@ class EngramConfig:
             raise ValueError('Engram prefetch and defer_grad_transfer must be booleans')
         if type(self.buffer_budget_mb) is not int or self.buffer_budget_mb <= 0:
             raise ValueError('Engram buffer_budget_mb must be a positive integer')
+        if type(self.communication_workspace_mb) is not int or self.communication_workspace_mb <= 0:
+            raise ValueError('Engram communication_workspace_mb must be a positive integer')
         if not math.isfinite(self.embedding_lr_multiplier) or self.embedding_lr_multiplier <= 0:
             raise ValueError("Engram embedding_lr_multiplier must be finite and positive")
         if self.communication_backend not in ("nccl", "hybridep", "symmetric", "static"):

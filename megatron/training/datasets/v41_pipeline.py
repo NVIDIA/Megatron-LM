@@ -55,7 +55,14 @@ def batch_shape(cp_batch, args):
 
 
 def prepare_v41_pipeline_inputs(
-    iterator, model, num_microbatches, *, args, get_batch, forward_only=False
+    iterator,
+    model,
+    num_microbatches,
+    *,
+    args,
+    get_batch,
+    forward_only=False,
+    hold_table_reads=False
 ):
     """Stage variable shapes before P2P; keep fixed SBHD batches lazy."""
     config = get_attr_wrapped_model(model, 'config')
@@ -88,8 +95,24 @@ def prepare_v41_pipeline_inputs(
     prepare_batch = None
     if prefetch:
         stage_inputs = get_attr_wrapped_model(model, 'stage_engram_inputs')
-        stage_inputs(batches)
+        # Interleaved schedules may republish parameters after preparation.
+        # Keep their per-lookup fences until publication has a read-lease contract.
+        hold = (
+            hold_table_reads
+            and vp_stage is None
+            and not getattr(args, 'use_megatron_fsdp', False)
+            and not getattr(args, 'use_torch_fsdp2', False)
+            and not getattr(args, 'use_custom_fsdp', False)
+        )
+        stage_inputs(batches, hold_table_reads=hold)
         prepare_batch = get_attr_wrapped_model(model, 'prefetch_engram_batch')
     return PipelineDataIterator(
         batches, PipelinePayloadPlan(tuple(incoming), tuple(outgoing)), prepare_batch=prepare_batch
     )
+
+
+def finish_v41_pipeline_inputs(iterator, model):
+    """Release staged table readers before training updates, also after evaluation."""
+    runtime = get_attr_wrapped_model(model, 'engram_runtime')
+    if runtime is not None:
+        runtime.finish_table_reads()

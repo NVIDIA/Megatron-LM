@@ -134,13 +134,16 @@ class DeepSeekV41ModelBuilder(HybridModelBuilder):
                     f'Engram: shards={shards.size()}, replicas={replicas.size()}, '
                     f'backend={options.communication_backend}, prefetch={options.prefetch}, '
                     f'defer_grad_transfer={options.defer_grad_transfer}, '
-                    f'buffer_budget_mb={options.buffer_budget_mb}',
+                    f'buffer_budget_mb={options.buffer_budget_mb}, '
+                    f'communication_workspace_mb={options.communication_workspace_mb}',
                     flush=True,
                 )
             self._engram_input_cache = {}
             self._engram_runtime = (
                 EngramRuntime(
-                    options.buffer_budget_mb, defer_grad_transfer=options.defer_grad_transfer
+                    options.buffer_budget_mb,
+                    defer_grad_transfer=options.defer_grad_transfer,
+                    communication_workspace_mb=options.communication_workspace_mb,
                 )
                 if options is not None
                 and (

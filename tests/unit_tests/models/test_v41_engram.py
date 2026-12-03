@@ -3,6 +3,7 @@
 """Hash, gate and real two-rank communication checks, runnable without CUDA fixtures."""
 
 import copy
+import os
 import tempfile
 from contextlib import nullcontext
 from datetime import timedelta
@@ -57,6 +58,292 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
 _IS_BLACKWELL = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+@pytest.mark.parametrize('bins', [1, 7, 128, 3072, 8193])
+@pytest.mark.parametrize('pattern', ['empty', 'skew', 'strided'])
+def test_engram_fixed_bincount(device, bins, pattern):
+    """Keep exact int64 counts for empty owners, hot bins and noncontiguous IDs."""
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA is required')
+    indices = torch.arange(4106, dtype=torch.int64) % bins
+    if pattern == 'empty':
+        indices = indices[:0]
+    elif pattern == 'skew':
+        indices[:4000] = bins - 1
+        indices[0] = 0
+    else:
+        indices = indices[::2]
+    expected = torch.bincount(indices, minlength=bins)
+    # Preserve strides across the host-to-device copy.
+    storage = torch.empty(indices.numel() * 2, device=device, dtype=torch.int64)
+    actual_indices = storage[::2]
+    actual_indices.copy_(indices)
+    actual = embedding_impl._engram_fixed_bincount(actual_indices, bins)
+    assert actual.dtype == torch.int64
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA is required')
+@pytest.mark.parametrize('bins', [7, 3072])
+def test_engram_fixed_bincount_cuda_graph(bins):
+    """Capture rejects implicit host reads; replay must reset the integer counts."""
+    indices = torch.arange(4097, dtype=torch.int64, device='cuda') % bins
+    was_deterministic = torch.are_deterministic_algorithms_enabled()
+    was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        warmup = torch.cuda.Stream()
+        warmup.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warmup):
+            embedding_impl._engram_fixed_bincount(indices, bins)
+        torch.cuda.current_stream().wait_stream(warmup)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            counts = embedding_impl._engram_fixed_bincount(indices, bins)
+        for values in (torch.arange(4097) % bins, torch.full((4097,), bins - 1)):
+            indices.copy_(values)
+            graph.replay()
+            expected = torch.bincount(values, minlength=bins)
+            torch.testing.assert_close(counts.cpu(), expected, rtol=0, atol=0)
+    finally:
+        torch.use_deterministic_algorithms(was_deterministic, warn_only=was_warn_only)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+@pytest.mark.parametrize('ep_size', [1, 4])
+@pytest.mark.parametrize('empty', [False, True])
+def test_engram_local_requests_fixed_counts(device, ep_size, empty):
+    """Uneven and empty shards retain stable request order and (owner, table) counts."""
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA is required')
+    module = SimpleNamespace(
+        ep_size=ep_size,
+        tables=[None] * 3,
+        table_row_base=torch.tensor([1, 0, 4], device=device),
+        table_row_remainder=torch.tensor([1, 3, 1], device=device),
+    )
+    table_ids = torch.tensor([0] * 4 + [1] * 4 + [2] * 6)
+    rows = torch.tensor([0, 4, 0, 2, 2, 0, 1, 2, 16, 0, 4, 8, 12, 16])
+    owners = torch.tensor([0, 3, 0, 1, 2, 0, 1, 2, 3, 0, 0, 1, 2, 3])
+    local_rows = torch.tensor([0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 4, 3, 3, 3])
+    if ep_size == 1:
+        owners = torch.zeros_like(owners)
+        local_rows = rows
+    if empty:
+        table_ids, rows, owners, local_rows = (
+            values[:0] for values in (table_ids, rows, owners, local_rows)
+        )
+    expected_order = torch.argsort(owners, stable=True)
+    expected_requests = torch.stack((table_ids, local_rows), dim=-1)[expected_order]
+    expected_counts = torch.bincount(owners * 3 + table_ids, minlength=ep_size * 3)
+    requests, order, counts = EPShardedMultiTableEmbedding._local_requests(
+        module, rows.to(device), table_ids.to(device)
+    )
+    for actual, expected in zip(
+        (requests, order, counts), (expected_requests, expected_order, expected_counts)
+    ):
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+@pytest.mark.parametrize('ep_size', [1, 4, 32])
+@pytest.mark.parametrize('pattern', ['empty', 'skew', 'strided'])
+@pytest.mark.parametrize('dtype', [torch.int32, torch.int64])
+@pytest.mark.parametrize('fixed_capacity', [False, True])
+def test_engram_unique_requests(device, ep_size, pattern, dtype, fixed_capacity):
+    """Deduplication preserves wire order and token mapping with empty/uneven shards."""
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA is required')
+    sizes = (5, 3, 17)
+    ids = (torch.arange(4101).reshape(-1, 3) % torch.tensor(sizes)).to(dtype)
+    if pattern == 'empty':
+        ids = ids[:0]
+    elif pattern == 'skew':
+        ids[:1300] = ids[0].clone()
+    storage = torch.empty((*ids.shape[:-1], 6), dtype=dtype, device=device)
+    actual_ids = storage[:, ::2]
+    actual_ids.copy_(ids)
+    module = SimpleNamespace(
+        ep_size=ep_size,
+        tables=[None] * len(sizes),
+        table_sizes=sizes,
+        table_row_base=torch.tensor([size // ep_size for size in sizes], device=device),
+        table_row_remainder=torch.tensor([size % ep_size for size in sizes], device=device),
+    )
+    module._local_requests = lambda rows, tables: EPShardedMultiTableEmbedding._local_requests(
+        module, rows, tables
+    )
+    # Enumerate partition ranges independently of the vectorized owner formula.
+    pairs = [(table, row) for token in ids.tolist() for table, row in enumerate(token)]
+    routes = []
+    for table, row in set(pairs):
+        start = 0
+        for owner in range(ep_size):
+            count = sizes[table] // ep_size + int(owner < sizes[table] % ep_size)
+            if start <= row < start + count:
+                routes.append((owner, table, row, row - start))
+                break
+            start += count
+    routes.sort()
+    expected_requests = torch.tensor(
+        [(table, local) for _, table, _, local in routes], dtype=torch.int64
+    ).reshape(-1, 2)
+    expected_counts = torch.zeros(ep_size * len(sizes), dtype=torch.int64)
+    positions = {}
+    for index, (owner, table, row, _) in enumerate(routes):
+        expected_counts[owner * len(sizes) + table] += 1
+        positions[table, row] = index
+    expected_mapping = torch.tensor([positions[pair] for pair in pairs], dtype=torch.int64)
+    for fused in (False, True):
+        inverse, requests, order, counts = EPShardedMultiTableEmbedding._unique_requests(
+            module, actual_ids, use_fused=fused, fixed_capacity=fixed_capacity
+        )
+        if fixed_capacity:
+            assert requests.shape == (actual_ids.numel(), 2)
+            assert order.shape == (actual_ids.numel(),)
+            unique_count = int(counts.cpu().sum())
+            requests, order = requests[:unique_count], order[:unique_count]
+        inverse_order = torch.empty_like(order)
+        inverse_order[order] = torch.arange(order.numel(), device=device)
+        for actual, expected in zip(
+            (requests, counts, inverse_order[inverse]),
+            (expected_requests, expected_counts, expected_mapping),
+        ):
+            torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        if fused and device == 'cuda' and ep_size > 1 and embedding_impl.HAVE_TRITON:
+            torch.testing.assert_close(order, torch.arange(order.numel(), device=device))
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+@pytest.mark.parametrize('size', [2**62, 2**62 + 1])
+@pytest.mark.parametrize('fixed_capacity', [False, True])
+def test_engram_unique_requests_int64_boundary(device, size, fixed_capacity):
+    """The largest valid key works; an overflowing owner prefix uses the native route."""
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA is required')
+    module = SimpleNamespace(
+        ep_size=2,
+        tables=[None],
+        table_sizes=(size,),
+        table_row_base=torch.tensor([size // 2], device=device),
+        table_row_remainder=torch.tensor([size % 2], device=device),
+    )
+    module._local_requests = lambda rows, tables: EPShardedMultiTableEmbedding._local_requests(
+        module, rows, tables
+    )
+    ids = torch.tensor([[size - 1], [0], [size // 2]], device=device)
+    reference = EPShardedMultiTableEmbedding._unique_requests(module, ids, use_fused=False)
+    actual = EPShardedMultiTableEmbedding._unique_requests(
+        module, ids, fixed_capacity=fixed_capacity
+    )
+    if fixed_capacity:
+        inverse, requests, order, counts = actual
+        assert requests.shape == (ids.numel(), 2)
+        unique_count = int(counts.cpu().sum())
+        actual = inverse, requests[:unique_count], order[:unique_count], counts
+    for result in (reference, actual):
+        inverse, requests, order, counts = result
+        inverse_order = torch.empty_like(order)
+        inverse_order[order] = torch.arange(order.numel(), device=device)
+        owners = torch.repeat_interleave(torch.arange(2, device=device), counts)
+        global_rows = (
+            requests[:, 1]
+            + owners * (size // 2)
+            + torch.minimum(owners, torch.tensor(size % 2, device=device))
+        )
+        torch.testing.assert_close(global_rows[inverse_order[inverse]], ids.flatten())
+    for index in (1, 3):
+        torch.testing.assert_close(actual[index], reference[index])
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+def test_engram_unique_requests_overflowing_table_keys(device):
+    """Distinct table/row tuples must stay distinct when their packed key overflows."""
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA is required')
+    sizes = (2**62 + 1, 2**62 + 3, 2**62 + 7)
+    module = SimpleNamespace(
+        ep_size=4,
+        tables=[None] * len(sizes),
+        table_sizes=sizes,
+        table_row_base=torch.tensor([size // 4 for size in sizes], device=device),
+        table_row_remainder=torch.tensor([size % 4 for size in sizes], device=device),
+    )
+    module._local_requests = lambda rows, tables: EPShardedMultiTableEmbedding._local_requests(
+        module, rows, tables
+    )
+    ids = torch.tensor(
+        [[0, sizes[1] - 1, 3], [sizes[0] - 1, 0, sizes[2] - 1], [0, sizes[1] - 1, 3]],
+        device=device,
+    )
+    for fused in (False, True):
+        inverse, requests, order, counts = EPShardedMultiTableEmbedding._unique_requests(
+            module, ids, use_fused=fused, fixed_capacity=True
+        )
+        unique_count = int(counts.cpu().sum())
+        requests, order = requests[:unique_count], order[:unique_count]
+        assert unique_count == 6
+        inverse_order = torch.empty_like(order)
+        inverse_order[order] = torch.arange(unique_count, device=device)
+        owners = torch.repeat_interleave(
+            torch.arange(4, device=device), counts.reshape(4, 3).sum(1)
+        )
+        tables = requests[:, 0]
+        global_rows = (
+            requests[:, 1]
+            + owners * module.table_row_base[tables]
+            + torch.minimum(owners, module.table_row_remainder[tables])
+        )
+        mapping = inverse_order[inverse]
+        torch.testing.assert_close(global_rows[mapping], ids.flatten(), rtol=0, atol=0)
+        torch.testing.assert_close(tables[mapping], torch.arange(3, device=device).repeat(3))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not embedding_impl.HAVE_TRITON,
+    reason='CUDA and Triton are required',
+)
+@pytest.mark.parametrize('overflow', [False, True])
+@pytest.mark.parametrize('ep_size', [1, 4, 32])
+def test_engram_fixed_unique_requests_no_host_sync_replay(ep_size, overflow):
+    """Every replay retains exact routes without unique/nonzero or scalar host reads."""
+    sizes = (2**62 + 1, 2**62 + 3, 2**62 + 7) if overflow else (5, 3, 17)
+    module = SimpleNamespace(
+        ep_size=ep_size,
+        tables=[None] * len(sizes),
+        table_sizes=sizes,
+        table_row_base=torch.tensor([size // ep_size for size in sizes], device='cuda'),
+        table_row_remainder=torch.tensor([size % ep_size for size in sizes], device='cuda'),
+    )
+    module._local_requests = lambda rows, tables: EPShardedMultiTableEmbedding._local_requests(
+        module, rows, tables
+    )
+    ids = torch.arange(4101).reshape(-1, 3) % torch.tensor(sizes)
+    ids[:1300] = torch.tensor([0, sizes[1] - 1, sizes[2] - 1])
+    ids = ids.cuda()
+
+    def run():
+        return EPShardedMultiTableEmbedding._unique_requests(module, ids, fixed_capacity=True)
+
+    # Compile and warm the static-shape sort before checking the hot path.
+    reference = run()
+    torch.cuda.synchronize()
+    sync_mode = torch.cuda.get_sync_debug_mode()
+    replays = []
+    try:
+        torch.cuda.set_sync_debug_mode('error')
+        for _ in range(3):
+            replays.append(run())
+    finally:
+        torch.cuda.set_sync_debug_mode(sync_mode)
+    unique_count = int(reference[3].cpu().sum())
+    for replay in replays:
+        for index, (actual, expected) in enumerate(zip(replay, reference)):
+            if index in (1, 2):
+                actual, expected = actual[:unique_count], expected[:unique_count]
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def _hasher():
@@ -1332,6 +1619,543 @@ def test_prefetch_duplicate_rows_and_deferred_gradients(defer, tables):
         runtime.consume(tickets[0])
 
 
+def test_prepared_routes_leave_payload_loading_bounded():
+    """Bulk metadata preparation must not allocate every microbatch's payload."""
+    model = EPShardedMultiTableEmbedding(_config(), (13, 7), 4, _config().init_method)
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    ids = [torch.tensor([[1, 2], [1, 2], [0, 3]]), torch.tensor([[0, 0]])]
+    tickets = runtime.prepare([(model, value) for value in ids])
+    assert runtime.used == 0 and not runtime.cached
+    assert all(ticket.payload is None for ticket in tickets)
+    references = [table.weight.detach().clone().requires_grad_() for table in model.tables]
+    for ticket, indices in zip(tickets, ids):
+        runtime.prefetch_ticket(ticket)
+        expected = torch.stack([weight[indices[:, j]] for j, weight in enumerate(references)], 1)
+        actual = runtime.consume(ticket)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        actual.sum().backward()
+        expected.sum().backward()
+    runtime.finish_deferred_gradients()
+    for table, expected in zip(model.tables, references):
+        torch.testing.assert_close(table.weight.grad, expected.grad, rtol=0, atol=0)
+    runtime.reset()
+    with pytest.raises(RuntimeError, match='earlier training step'):
+        runtime.prefetch_ticket(tickets[0])
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='Symmetric transport needs Blackwell')
+@pytest.mark.parametrize('defer', [False, True])
+def test_managed_table_reads_survive_flush_and_end_before_mutation(defer):
+    """Real managed tickets survive eviction/flush, but cannot read a retired version."""
+    Utils.initialize_distributed()
+    if dist.get_world_size() != 4:
+        pytest.skip('Requires four row shards across two LSA domains')
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    sizes, width = (17, 7), 256
+    config = _config()
+    model = EPShardedMultiTableEmbedding(
+        config,
+        sizes,
+        width,
+        config.init_method,
+        ep_group=dist.group.WORLD,
+        communication_backend='symmetric',
+    ).cuda()
+    full_weights = [
+        torch.arange(size)[:, None].float() * 11 + torch.arange(width) + table * 101
+        for table, size in enumerate(sizes)
+    ]
+    with torch.no_grad():
+        for table, full in zip(model.tables, full_weights):
+            table.weight.copy_(full[table.row_start : table.row_end])
+            if defer:
+                table.weight.main_grad = torch.zeros_like(table.weight)
+    positions = torch.tensor([0, 0, 1, 5, 9, 12])
+    all_ids = [
+        torch.stack(((positions + rank * 3) % sizes[0], (positions + rank) % sizes[1]), -1)
+        for rank in range(4)
+    ]
+    ids_cpu = all_ids[dist.get_rank()]
+    ids = ids_cpu.cuda()
+    expected = torch.stack([full[ids_cpu[:, i]] for i, full in enumerate(full_weights)], 1)
+    runtime = embedding_impl.EngramRuntime(4, defer_grad_transfer=defer)
+    runtime.attach(model)
+    checks, observed, errors = [], [], []
+
+    def rejected(operation):
+        try:
+            operation()
+        except RuntimeError as error:
+            return str(error)
+        return None
+
+    try:
+        tickets = runtime.prepare([(model, ids)] * 4, hold_table_reads=True)
+        transport = model.communication.device_transport
+        token = tickets[0].table_read_token
+        checks.append(
+            ('multi-domain transport', transport.has_gin and transport.comm.team_lsa.n_ranks == 2)
+        )
+        checks.append(('managed token', token is not None))
+        checks.append(('all tickets held', all(t.table_read_token is token for t in tickets)))
+
+        # Leave room for exactly one payload plus its transfer scratch. A
+        # required second ticket must evict optional lookahead through _reserve.
+        runtime.budget = runtime.used + tickets[0].payload_capacity + tickets[0].lookup_scratch
+        runtime.prefetch_ticket(tickets[0])
+        checks.append(('first payload loaded', tickets[0].payload is not None))
+        second_output = runtime.consume(tickets[1])
+        observed.append((second_output.detach(), expected))
+        checks.append(('first payload evicted', tickets[0].payload is None))
+        runtime.prefetch_ticket(tickets[0])
+        checks.append(('first payload reloaded', tickets[0].payload is not None))
+        first_output = runtime.consume(tickets[0])
+        observed.append((first_output.detach(), expected))
+        checks.append(('eviction did not release tables', transport.table_read_token is token))
+        runtime.budget = 4 * 1024**2
+
+        second_output.sum().backward()
+        checks.append(('deferred mode honored', bool(runtime.pending) == defer))
+        # This same operation is used by pressure-driven delivery. It must not
+        # retire the read scope while later tickets can still fetch these rows.
+        runtime.finish_deferred_gradients()
+        checks.append(('flush drained gradients', not runtime.pending))
+        checks.append(('flush kept read scope', transport.table_read_token is token))
+        runtime.prefetch_ticket(tickets[2])
+        checks.append(('lookup after flush', tickets[2].payload is not None))
+        first_output.sum().backward()
+        pending = list(runtime.pending)
+        checks.append(('final pending gradient exists', bool(pending) == defer))
+
+        runtime.finish_table_reads()
+        runtime.finish_table_reads()
+        checks.append(('final release ended scope', transport.table_read_token is None))
+        checks.append(
+            (
+                'read release preserved pending gradients',
+                len(runtime.pending) == len(pending)
+                and all(a is c and b is d for (a, b), (c, d) in zip(runtime.pending, pending)),
+            )
+        )
+        # Check both resident and unloaded tickets: a cached payload must not
+        # bypass the explicit scope validation just because it needs no lookup.
+        errors.append(rejected(lambda: runtime.consume(tickets[2])))
+        errors.append(rejected(lambda: runtime.prefetch_ticket(tickets[3])))
+        runtime.finish_deferred_gradients()
+        checks.append(('delivery after release', not runtime.pending))
+        gradients = [
+            (table.weight.main_grad if defer else table.weight.grad).detach().clone()
+            for table in model.tables
+        ]
+
+        runtime.reset()
+        runtime.reset()
+        checks.append(('reset is idempotent', runtime.used == runtime.resident))
+        # The next parameter values reuse the same storage. Forward-only work
+        # has no gradient producer to drive finalization, for either defer mode.
+        with torch.no_grad():
+            for table in model.tables:
+                table.weight.add_(1000)
+            forward_ticket = runtime.prepare([(model, ids)], hold_table_reads=True)[0]
+            output = runtime.consume(forward_ticket, needs_wgrad=False)
+            observed.append((output, expected + 1000))
+            checks.append(('forward-only has no pending gradients', not runtime.pending))
+            runtime.reset()
+            runtime.reset()
+            checks.append(('reset released active reads', transport.table_read_token is None))
+            close_ticket = runtime.prepare([(model, ids)], hold_table_reads=True)[0]
+            output = runtime.consume(close_ticket, needs_wgrad=False)
+            observed.append((output, expected + 1000))
+        runtime.close()
+        runtime.close()
+        checks.append(('close released active reads', transport.table_read_token is None))
+        checks.append(('close destroyed transport once', transport.comm is None))
+    finally:
+        runtime.close()
+    observed = [(actual.cpu(), reference) for actual, reference in observed]
+    gradients = [gradient.cpu() for gradient in gradients]
+    dist.barrier()
+    assert all(value for _, value in checks), checks
+    assert all(error is not None for error in errors), errors
+    for actual, reference in observed:
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    for index, (table, gradient) in enumerate(zip(model.tables, gradients)):
+        counts = torch.bincount(torch.cat(all_ids)[:, index], minlength=sizes[index]).float()
+        reference = (counts[table.row_start : table.row_end] * 2)[:, None].expand(-1, width)
+        torch.testing.assert_close(gradient, reference, rtol=0, atol=0)
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='Symmetric transport needs Blackwell')
+@pytest.mark.parametrize('hold_table_reads', [False, True])
+def test_prepared_payload_waits_only_for_published_table_reads(hold_table_reads):
+    """Managed prefetch overlaps later caller work; standalone lookups still join it."""
+    Utils.initialize_distributed()
+    if dist.get_world_size() != 4:
+        pytest.skip('Requires four row shards')
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    config = _config()
+    model = EPShardedMultiTableEmbedding(
+        config,
+        (17,),
+        256,
+        config.init_method,
+        ep_group=dist.group.WORLD,
+        communication_backend='symmetric',
+    ).cuda()
+    full = torch.arange(17)[:, None].float() * 11 + torch.arange(256)
+    table = model.tables[0]
+    with torch.no_grad():
+        table.weight.copy_(full[table.row_start : table.row_end])
+    ids_cpu = torch.tensor([[0], [0], [5], [16]])
+    ids = ids_cpu.cuda()
+    runtime = embedding_impl.EngramRuntime(8)
+    runtime.attach(model)
+    try:
+        first, second = runtime.prepare([(model, ids)] * 2, hold_table_reads=hold_table_reads)
+        runtime.prefetch_ticket(first)
+        # Compile and finish the same transport shape before checking overlap.
+        runtime.stream.synchronize()
+        caller_done = torch.cuda.Event()
+        torch.cuda._sleep(2_000_000_000)
+        caller_done.record()
+        runtime.prefetch_ticket(second)
+        prefetched = torch.cuda.Event()
+        prefetched.record(runtime.stream)
+        prefetched.synchronize()
+        assert caller_done.query() != hold_table_reads
+        output = runtime.consume(second, needs_wgrad=False)
+        torch.testing.assert_close(output.cpu(), full[ids_cpu], rtol=0, atol=0)
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize('budget, can_prefetch', [(80, True), (79, False)])
+def test_prefetch_delivers_pending_gradients_without_evicting_payloads(budget, can_prefetch):
+    """Queued gradients yield to a payload only when delivery makes enough room."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 4, _config().init_method)
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    runtime.budget = budget
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    ids = [torch.tensor([[1], [1], [3]]), torch.tensor([[5], [5], [7]])]
+    ids.append(torch.tensor([[9], [10], [11]]))
+    tickets = runtime.prepare([(model, value) for value in ids])
+    runtime.prefetch_ticket(tickets[0])
+    runtime.consume(tickets[0]).sum().backward()
+    runtime.prefetch_ticket(tickets[1])
+    nearer_payload = tickets[1].payload
+    # Two FP32 rows of width four: 32 bytes of gradients and 32 of payload.
+    assert runtime.used == 64 and len(runtime.pending) == 1
+
+    runtime.prefetch_ticket(tickets[2])
+    # Delivery frees 32 bytes; keeping both payloads needs exactly 32 + 48.
+    assert (tickets[2].payload is not None) == can_prefetch
+    assert tickets[1].payload is nearer_payload
+    assert len(runtime.pending) == (0 if can_prefetch else 1)
+    expected = torch.zeros_like(weight)
+    if can_prefetch:
+        expected[1], expected[3] = 2, 1
+    torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+
+    for ticket, indices in zip(tickets[1:], ids[1:]):
+        actual = runtime.consume(ticket)
+        torch.testing.assert_close(actual, weight[indices], rtol=0, atol=0)
+        actual.sum().backward()
+    runtime.finish_deferred_gradients()
+    expected[1], expected[3], expected[5], expected[7], expected[9:12] = 2, 1, 2, 1, 1
+    torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+    assert not runtime.cached and not runtime.pending
+    assert runtime.used == 0 and runtime.peak <= budget
+
+
+def _batched_route_counts_worker(rank, rendezvous):
+    dist.init_process_group('gloo', init_method=f'file://{rendezvous}', rank=rank, world_size=2)
+    try:
+        transport = embedding_impl._EngramAllToAll(dist.group.WORLD, 'nccl', 64, 32)
+        counts = [torch.tensor([2, 0]) * rank, torch.tensor([0, 3, 1, 0]) * (1 - rank)]
+        expected = [transport.exchange_counts(value, global_counts=True) for value in counts]
+        with patch.object(
+            dist, 'all_gather_into_tensor', wraps=dist.all_gather_into_tensor
+        ) as gather:
+            actual = transport.exchange_counts_batch(counts)
+        assert gather.call_count == 1
+        for result, reference in zip(actual, expected):
+            assert result[:3] == reference[:3]
+            for plan, expected_plan in zip(result[3], reference[3]):
+                assert plan.max_rows == expected_plan.max_rows
+                torch.testing.assert_close(
+                    plan.peer_counts, expected_plan.peer_counts, rtol=0, atol=0
+                )
+        model = EPShardedMultiTableEmbedding(
+            _config(), (13, 7), 4, _config().init_method, dist.group.WORLD
+        )
+        runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+        runtime.attach(model)
+        ids = [torch.tensor([[rank, 1], [rank, 1]]), torch.empty(0, 2, dtype=torch.long)]
+        with patch.object(
+            dist, 'all_gather_into_tensor', wraps=dist.all_gather_into_tensor
+        ) as gather:
+            tickets = runtime.prepare([(model, value) for value in ids])
+        assert gather.call_count == 1
+        for ticket, value in zip(tickets, ids):
+            expected = model(value)
+            actual = runtime.consume(ticket)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            actual.sum().backward()
+        runtime.finish_deferred_gradients()
+        runtime.close()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_batched_route_counts_preserve_skewed_and_empty_routes():
+    with tempfile.TemporaryDirectory() as directory:
+        mp.spawn(_batched_route_counts_worker, args=(directory + '/rendezvous',), nprocs=2)
+
+
+def _batched_window_changes_worker(rank, rendezvous):
+    dist.init_process_group('gloo', init_method=f'file://{rendezvous}', rank=rank, world_size=2)
+    try:
+        transport = embedding_impl._EngramAllToAll(dist.group.WORLD, 'nccl', 64, 32)
+        transport.backend = 'symmetric'
+        transport.device_transport = SimpleNamespace(
+            _table_changes=lambda entries: [rank == 1, False]
+        )
+        counts = [
+            torch.tensor([2, 1]) if rank == 0 else torch.tensor([0, 3]),
+            torch.zeros(4, dtype=torch.int64),
+        ]
+        storage = [(object(), [torch.empty(1)], []), (object(), [torch.empty(1)], [])]
+        with (
+            patch.object(
+                dist, 'all_gather_into_tensor', wraps=dist.all_gather_into_tensor
+            ) as gather,
+            patch.object(dist, 'all_reduce', side_effect=AssertionError('extra flag collective')),
+        ):
+            plans, changed = transport.exchange_counts_batch(counts, table_storage=storage)
+        assert gather.call_count == 1
+        assert changed == [True, False]
+        forward, reverse = plans[0][3]
+        expected = [[0, 2, 0, 2], [2, 1, 2, 0]] if rank == 0 else [[0, 0, 0, 1], [0, 3, 1, 3]]
+        torch.testing.assert_close(forward.device_splits, torch.tensor(expected))
+        torch.testing.assert_close(reverse.device_splits, torch.tensor(expected)[:, [2, 3, 0, 1]])
+        assert forward.device_cache is None and reverse.device_cache is None
+        forward.device_cache = object()
+        assert reverse.device_cache is None
+        for empty_plan in plans[1][3]:
+            assert empty_plan.max_rows == 0
+            torch.testing.assert_close(
+                empty_plan.device_splits, torch.zeros(2, 4, dtype=torch.int64)
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_batched_counts_include_remote_window_changes_and_device_splits():
+    """A storage change on one owner must invalidate every rank's matching window."""
+    with tempfile.TemporaryDirectory() as directory:
+        mp.spawn(_batched_window_changes_worker, args=(directory + '/rendezvous',), nprocs=2)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+def test_prepare_compacts_routes_after_one_count_readback(monkeypatch, device):
+    """Capacity-sized dedup outputs must not retain padded storage for the whole step."""
+    if device == 'cuda' and (not torch.cuda.is_available() or not embedding_impl.HAVE_TRITON):
+        pytest.skip('CUDA and Triton are required')
+    model = EPShardedMultiTableEmbedding(_config(), (7,), 4, _config().init_method).to(device)
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    ids = [
+        torch.tensor([[3], [1], [3], [0]] * 32, device=device),
+        torch.tensor([[6], [6], [2], [2]] * 32, device=device),
+    ]
+    count_batches = []
+    exchange = model.communication.exchange_counts_batch
+
+    def exchange_counts(values, **kwargs):
+        count_batches.append(len(values))
+        return exchange(values, **kwargs)
+
+    monkeypatch.setattr(model.communication, 'exchange_counts_batch', exchange_counts)
+    if device == 'cuda':
+
+        def reject_dynamic_unique(*args, **kwargs):
+            raise AssertionError('prepare must not read a dynamic unique length per lookup')
+
+        monkeypatch.setattr(torch, 'unique', reject_dynamic_unique)
+    try:
+        tickets = runtime.prepare([(model, value) for value in ids])
+        assert count_batches == [2]
+        for ticket, value, count in zip(tickets, ids, (3, 2)):
+            assert ticket.requests.shape == (count, 2)
+            assert ticket.requests.untyped_storage().nbytes() == count * 2 * 8
+            assert ticket.order.untyped_storage().nbytes() == count * 8
+            output = runtime.consume(ticket)
+            torch.testing.assert_close(output, model.tables[0].weight[value])
+            output.sum().backward()
+        runtime.finish_deferred_gradients()
+        expected = torch.tensor([32, 32, 64, 64, 0, 0, 64], device=device)
+        torch.testing.assert_close(
+            model.tables[0].weight.grad, expected[:, None].expand(-1, 4).float()
+        )
+    finally:
+        runtime.close()
+
+
+def test_prepare_tables_retains_the_storage_used_for_change_detection():
+    model = EPShardedMultiTableEmbedding(_config(), (7,), 4, _config().init_method)
+    transport = model.communication
+    transport.device_transport = SimpleNamespace(
+        _initialize=lambda device, workspace_bytes: None,
+        _register_tables_batch=lambda entries, *, changed: [entries[0][1][0]],
+    )
+    storage = [(model, *transport._table_storage(model))]
+    original = model.tables[0].weight
+    model.tables[0].weight = torch.nn.Parameter(torch.zeros_like(original))
+    prepared = transport.prepare_tables([model], storage=storage, changed=[True])
+    assert prepared[model][0][0] is original
+    assert prepared[model][2] is original
+
+
+def test_prepare_reserves_split_metadata_before_pending_gradient_flush(monkeypatch):
+    """New descriptor storage must not coexist with an already full delivery budget."""
+    model = EPShardedMultiTableEmbedding(_config(), (7,), 4, _config().init_method)
+    model.ep_size = 2
+    transport = model.communication
+    transport.backend, transport.size = 'symmetric', 2
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    workspace = runtime.resident
+    runtime.budget = workspace + 1024
+    runtime.used = workspace + 768
+    pending = SimpleNamespace(
+        module=model, gradient_capacity=768, gradient_scratch=256, owner_requests=None
+    )
+    runtime.pending = [(pending, torch.empty(0))]
+    events = []
+    submit = runtime.submit_deferred_gradients
+
+    def deliver():
+        assert events == []  # The new arena has not been allocated yet.
+        runtime.peak = max(runtime.peak, runtime.used + pending.gradient_scratch)
+        runtime.used -= pending.gradient_capacity
+        runtime.pending.clear()
+        events.append('delivered')
+
+    def prepare_counts(counts, *, table_storage):
+        assert events == ['delivered']
+        assert runtime.used == workspace + 512
+        events.append('allocated')
+        arena = torch.empty((2, 2, 4), dtype=torch.int64)
+        peers = torch.tensor([[1, 0], [0, 0]])
+        plans = tuple(
+            embedding_impl._EngramRowExchangePlan(1, peers, arena[direction])
+            for direction in range(2)
+        )
+        return [([1, 0], [1, 0], [1], plans)], [False]
+
+    # Exercise the CUDA metadata budget on CPU; the transport boundary above
+    # substitutes only allocation/communication, not the runtime reservation.
+    counts = SimpleNamespace(is_cuda=True, element_size=lambda: 8)
+    monkeypatch.setattr(
+        model,
+        '_local_requests',
+        lambda rows, tables: (torch.tensor([[0, 1]]), torch.tensor([0]), counts),
+    )
+    monkeypatch.setattr(runtime, 'submit_deferred_gradients', deliver)
+    monkeypatch.setattr(runtime, '_prepare_owner_routes', lambda tickets, headroom: None)
+    monkeypatch.setattr(transport, 'exchange_counts_batch', prepare_counts)
+    monkeypatch.setattr(transport, 'prepare_tables', lambda modules, **kwargs: {})
+    ticket = runtime.prepare([(model, torch.tensor([[1]]))])[0]
+    assert events == ['delivered', 'allocated']
+    assert ticket.metadata_capacity == 512
+    assert runtime.used == runtime.resident == workspace + 512
+    assert runtime.peak <= runtime.budget
+    monkeypatch.setattr(runtime, 'submit_deferred_gradients', submit)
+    runtime.reset()
+    assert runtime.used == runtime.resident == workspace
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA split storage')
+@pytest.mark.parametrize('rank', [0, 1, 2])
+def test_batched_gpu_split_descriptors_cover_multiple_table_counts(rank):
+    transport = embedding_impl._EngramAllToAll(None)
+    transport.size, transport.rank = 3, rank
+    gathered = torch.tensor(
+        [
+            [2, 0, 1, 1, 0, 0, 0, 2, 1, 0, 1],
+            [0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 0],
+            [3, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0],
+        ]
+    )
+    expected = [
+        [[[0, 2, 0, 2], [2, 0, 2, 0], [2, 1, 2, 3]], [[0, 1, 0, 1], [1, 0, 1, 0], [1, 3, 1, 2]]],
+        [[[0, 0, 0, 0], [0, 1, 0, 1], [1, 0, 1, 0]], [[0, 0, 0, 0], [0, 2, 0, 2], [2, 0, 2, 0]]],
+        [[[0, 3, 0, 1], [3, 0, 1, 0], [3, 0, 1, 0]], [[0, 2, 0, 3], [2, 0, 3, 0], [2, 0, 3, 0]]],
+    ]
+    producer = torch.cuda.Stream()
+    with torch.cuda.stream(producer):
+        device_counts = gathered.cuda()
+        actual = transport._device_row_splits(device_counts, [3, 6])
+        repeated = transport._device_row_splits(device_counts, [3, 6])
+    # Match the caller's required producer dependency before consuming a new plan.
+    torch.cuda.current_stream().wait_stream(producer)
+    actual.record_stream(torch.cuda.current_stream())
+    repeated.record_stream(torch.cuda.current_stream())
+    forward = torch.tensor(expected[rank])
+    torch.testing.assert_close(actual[:, 0].cpu(), forward)
+    torch.testing.assert_close(actual[:, 1].cpu(), forward[:, :, [2, 3, 0, 1]])
+    torch.testing.assert_close(actual, repeated, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA split storage')
+def test_prepared_gpu_split_metadata_is_reserved_until_reset():
+    model = EPShardedMultiTableEmbedding(_config(), (7,), 4, _config().init_method)
+    model.ep_size = 2
+    model.communication.backend = 'symmetric'
+    runtime = embedding_impl.EngramRuntime(1)
+    peers = torch.tensor([[1, 0], [0, 1]])
+    arena = torch.empty((2, 2, 2, 4), dtype=torch.int64, device='cuda')
+    tickets = []
+    for index in range(2):
+        plans = tuple(
+            embedding_impl._EngramRowExchangePlan(1, peers, arena[index, direction])
+            for direction in range(2)
+        )
+        tickets.append(
+            runtime._make_ticket(
+                model,
+                (1, 1),
+                torch.tensor([0]),
+                torch.tensor([[0, 1]]),
+                torch.tensor([0]),
+                [1, 0],
+                [1, 0],
+                [1],
+                plans,
+                None,
+            )
+        )
+    assert tickets[0].metadata_capacity >= arena.nbytes
+    assert tickets[1].metadata_capacity == 0
+    assert runtime.used == runtime.resident == tickets[0].metadata_capacity
+    runtime.finish_deferred_gradients()
+    assert runtime.used == tickets[0].metadata_capacity
+    runtime.reset()
+    assert runtime.used == runtime.resident == 0
+    assert all(
+        plan.device_splits is None and plan.device_cache is None
+        for ticket in tickets
+        for plan in ticket.plans
+    )
+
+
 def test_parameter_domains_have_stable_optimizer_groups(monkeypatch):
     from megatron.core.optimizer.optimizer import MegatronOptimizer
     from megatron.core.process_groups_config import get_parameter_parallel_domain
@@ -1359,6 +2183,1500 @@ def test_parameter_domains_have_stable_optimizer_groups(monkeypatch):
     assert [group['_tag'] for group in restored] == ['dense', 'engram']
 
 
+def test_gradient_storage_reuses_coalesced_ranges_with_completion_dependencies():
+    """Variable-size sources reuse physical bytes and retain every prior reader fence."""
+    storage = embedding_impl._EngramGradientStorage(2048, torch.device('cpu'))
+    first, second = storage.allocate(512), storage.allocate(1024)
+    assert first[0] == 0 and second[0] == 512
+    assert storage.allocate(1024) is None
+    producer = object()
+    first_ready = embedding_impl._EngramStreamEvent(object(), producer, 1)
+    second_ready = embedding_impl._EngramStreamEvent(object(), producer, 2)
+    storage.release(first[0], 512, first_ready)
+    storage.release(second[0], 1024, second_ready)
+    merged = storage.allocate(1536)
+    assert merged[0] == 0
+    assert merged[1].data_ptr() == first[1].data_ptr() == storage.buffer.data_ptr()
+    assert merged[2] == (second_ready,)
+    assert storage.buffer.untyped_storage().nbytes() == 2048
+    merged[1].fill_(7)
+    assert torch.equal(first[1], torch.full((512,), 7, dtype=torch.uint8))
+    assert storage.allocate(1024) is None
+
+
+def test_gradient_storage_unrelated_release_preserves_old_range_dependency():
+    """Retiring B must not make a writer of A wait for B's later reader."""
+    storage = embedding_impl._EngramGradientStorage(1536, torch.device('cpu'))
+    first, occupied, last = [storage.allocate(512) for _ in range(3)]
+    producer = object()
+    older = embedding_impl._EngramStreamEvent(object(), producer, 1)
+    newer = embedding_impl._EngramStreamEvent(object(), producer, 2)
+    storage.release(first[0], 512, older)
+    storage.release(last[0], 512, newer)
+    reused = storage.allocate(512)
+    assert reused[0] == first[0]
+    assert reused[2] == (older,)
+    assert storage.allocate(1024) is None  # The occupied middle must remain a gap.
+    assert storage.allocate(512)[2] == (newer,)
+
+
+def test_gradient_storage_partial_reuse_keeps_unconsumed_tail_dependency():
+    """A small reuse may not inherit the dependency of an adjacent unused tail."""
+    storage = embedding_impl._EngramGradientStorage(2048, torch.device('cpu'))
+    first, second = storage.allocate(1024), storage.allocate(1024)
+    producer = object()
+    older = embedding_impl._EngramStreamEvent(object(), producer, 1)
+    newer = embedding_impl._EngramStreamEvent(object(), producer, 2)
+    storage.release(first[0], 1024, older)
+    storage.release(second[0], 1024, newer)
+    assert storage.largest_free_range() == 2048
+    prefix = storage.allocate(512)
+    assert prefix[0] == 0 and prefix[2] == (older,)
+    spanning = storage.allocate(1024)
+    assert spanning[0] == 512 and spanning[2] == (newer,)
+    tail = storage.allocate(512)
+    assert tail[0] == 1536 and tail[2] == (newer,)
+    assert storage.allocate(512) is None
+    assert storage.largest_free_range() == 0
+
+
+def test_gradient_storage_spanning_ranges_keeps_independent_producers():
+    """Use the latest touched fence per producer, excluding the unallocated tail."""
+    storage = embedding_impl._EngramGradientStorage(2048, torch.device('cpu'))
+    allocations = [storage.allocate(512) for _ in range(4)]
+    first, second = object(), object()
+    events = [
+        embedding_impl._EngramStreamEvent(object(), producer, sequence)
+        for sequence, producer in enumerate((first, second, first, second), start=1)
+    ]
+    for allocation, event in zip(allocations, events):
+        storage.release(allocation[0], 512, event)
+    spanning = storage.allocate(1536)
+    assert spanning[0] == 0
+    assert set(spanning[2]) == {events[2], events[1]}
+    tail = storage.allocate(512)
+    assert tail[0] == 1536 and tail[2] == (events[3],)
+
+
+def test_gradient_storage_variable_reuse_matches_cell_ownership():
+    """Fragmented allocation preserves first-fit addresses and exact prior readers."""
+    storage = embedding_impl._EngramGradientStorage(32 * 512, torch.device('cpu'))
+    occupied, readers, live = [False] * 32, [None] * 32, []
+    producers = [object(), object()]
+    generator = torch.Generator().manual_seed(7123)
+    for sequence in range(1, 401):
+        if live and int(torch.randint(3, (), generator=generator)) == 0:
+            index = int(torch.randint(len(live), (), generator=generator))
+            start, count = live.pop(index)
+            event = embedding_impl._EngramStreamEvent(object(), producers[sequence % 2], sequence)
+            storage.release(start * 512, count * 512, event)
+            occupied[start : start + count] = [False] * count
+            readers[start : start + count] = [event] * count
+        else:
+            count = int(torch.randint(1, 8, (), generator=generator))
+            start = next((i for i in range(33 - count) if not any(occupied[i : i + count])), None)
+            allocation = storage.allocate(count * 512)
+            if start is None:
+                assert allocation is None
+                continue
+            assert allocation[0] == start * 512
+            expected = []
+            for producer in producers:
+                touched = [
+                    event
+                    for event in readers[start : start + count]
+                    if event is not None and event.stream is producer
+                ]
+                if touched:
+                    expected.append(max(touched, key=lambda event: event.sequence))
+            assert set(allocation[2]) == set(expected)
+            occupied[start : start + count] = [True] * count
+            live.append((start, count))
+        assert len(storage.free) <= 32
+        assert sum(end - start for start, end, _ in storage.free) == occupied.count(False) * 512
+
+
+@pytest.mark.parametrize('pool_state', ['absent', 'new', 'stable', 'resized'])
+def test_prepare_owner_routes_reuses_only_stable_pool_join(monkeypatch, pool_state):
+    """Keep publication/allocation joins; skip only the steady owner-route rejoin."""
+    model = EPShardedMultiTableEmbedding(_config(), (7,), 4, _config().init_method)
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    transport = model.communication
+    transport.backend, transport.size = 'symmetric', 2
+    monkeypatch.setattr(
+        transport,
+        'exchange_counts_batch',
+        lambda counts, **kwargs: ([([2], [2], [2], (None, None))], None),
+    )
+    monkeypatch.setattr(transport, 'prepare_tables', lambda *args, **kwargs: {})
+    contexts = []
+
+    def context(device, *, wait_for_current=True):
+        contexts.append(wait_for_current)
+        return nullcontext()
+
+    monkeypatch.setattr(runtime, '_stream_context', context)
+    monkeypatch.setattr(runtime, '_prepare_owner_routes', lambda *args: None)
+    if pool_state in ('stable', 'resized'):
+        runtime.gradient_pool = object()
+    if pool_state in ('new', 'resized'):
+        monkeypatch.setattr(
+            runtime,
+            '_prepare_gradient_pool',
+            lambda tickets: setattr(runtime, 'gradient_pool', object()),
+        )
+    runtime.prepare([(model, torch.tensor([[1], [2]]))])
+    assert contexts == [True, pool_state != 'stable']
+
+
+def test_runtime_finish_joins_once_per_consumer_until_new_work(monkeypatch):
+    """Lifecycle boundaries may share a join, but every consumer needs its own."""
+    runtime = embedding_impl.EngramRuntime(1)
+    runtime.stream = object()
+    first, second = object(), object()
+    current, joins = [first], []
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda *args: current[0])
+    monkeypatch.setattr(torch.cuda, 'stream', lambda stream: nullcontext())
+    monkeypatch.setattr(
+        runtime.dependencies, 'wait_stream', lambda dst, src: joins.append((dst, src))
+    )
+    runtime.finish_deferred_gradients()
+    runtime.reset()
+    runtime.finish_deferred_gradients()
+    assert joins == [(first, runtime.stream)]
+    current[0] = second
+    runtime.reset()
+    assert joins == [(first, runtime.stream), (second, runtime.stream)]
+    with runtime._stream_context(torch.device('cuda'), wait_for_current=False):
+        pass
+    runtime.finish_deferred_gradients()
+    runtime.reset()
+    assert joins[-1] == (second, runtime.stream) and len(joins) == 3
+    current[0] = first
+    runtime.finish_deferred_gradients()
+    assert joins[-1] == (first, runtime.stream) and len(joins) == 4
+
+
+def test_runtime_finish_rejoins_after_nested_context_tail(monkeypatch):
+    """A join inside a nested operation cannot cover the enclosing operation's tail."""
+    runtime = embedding_impl.EngramRuntime(1)
+    runtime.stream = object()
+    consumer, joins = object(), []
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda *args: consumer)
+    monkeypatch.setattr(torch.cuda, 'stream', lambda stream: nullcontext())
+    monkeypatch.setattr(
+        runtime.dependencies, 'wait_stream', lambda dst, src: joins.append((dst, src))
+    )
+    with runtime._stream_context(torch.device('cuda'), wait_for_current=False):
+        with runtime._stream_context(torch.device('cuda'), wait_for_current=False):
+            runtime.finish_deferred_gradients()
+        runtime.finish_deferred_gradients()
+    runtime.finish_deferred_gradients()
+    assert len(joins) == 3
+    runtime.reset()
+    assert len(joins) == 3
+
+
+def test_stream_dependencies_skip_only_ordered_producer_events(monkeypatch):
+    """A frontier covers older events on one stream, never later or independent work."""
+
+    class Stream:
+        def __init__(self, handle):
+            self.cuda_stream = handle
+            self.device = torch.device('cuda', 0)
+            self.events, self.streams = [], []
+
+        def wait_event(self, event):
+            self.events.append(event)
+
+        def wait_stream(self, stream):
+            self.streams.append(stream)
+
+    class Event:
+        def record(self, stream):
+            self.stream = stream
+
+    monkeypatch.setattr(torch.cuda, 'Event', Event)
+    dependencies = embedding_impl._EngramStreamDependencies()
+    first, second, consumer, other_consumer = [Stream(i) for i in range(4)]
+    older, newer = dependencies.record(first), dependencies.record(first)
+    independent = dependencies.record(second)
+    dependencies.wait(consumer, newer)
+    dependencies.wait(consumer, older)
+    dependencies.wait(consumer, newer)
+    assert consumer.events == [newer.event]
+    dependencies.wait(consumer, independent)
+    assert consumer.events == [newer.event, independent.event]
+    dependencies.wait(other_consumer, older)
+    assert other_consumer.events == [older.event]
+
+    before = dependencies.record(first)
+    dependencies.wait_stream(consumer, first)
+    dependencies.wait(consumer, before)
+    after = dependencies.record(first)
+    dependencies.wait(consumer, after)
+    assert consumer.streams == [first]
+    assert consumer.events == [newer.event, independent.event, after.event]
+    dependencies.wait(first, after)
+    assert not first.events
+
+    # Route reset does not destroy the arena. Its free ranges can still carry
+    # fences joined before reset, while newly recorded work must get a new wait.
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.dependencies = dependencies
+    runtime.gradient_pool = embedding_impl._EngramGradientStorage(
+        512, torch.device('cpu'), dependencies=dependencies
+    )
+    runtime.used = runtime.resident = 512
+    allocation = runtime.gradient_pool.allocate(512)
+    runtime.gradient_pool.release(allocation[0], 512, after)
+    runtime.reset()
+    reused = runtime.gradient_pool.allocate(512)
+    assert reused[1].data_ptr() == allocation[1].data_ptr()
+    for fence in reused[2]:
+        runtime.dependencies.wait(consumer, fence)
+    assert consumer.events == [newer.event, independent.event, after.event]
+    next_step = runtime.dependencies.record(first)
+    runtime.dependencies.wait(consumer, next_step)
+    assert consumer.events == [newer.event, independent.event, after.event, next_step.event]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA reusable gradient storage')
+def test_gradient_storage_reuse_protects_delayed_range_readers():
+    """Rewriting each range waits for its own real CUDA reader, across partial reuse."""
+    dependencies = embedding_impl._EngramStreamDependencies()
+    storage = embedding_impl._EngramGradientStorage(
+        2048, torch.device('cuda'), dependencies=dependencies
+    )
+    producer, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    observed = torch.empty_like(storage.buffer)
+    reader.wait_stream(torch.cuda.current_stream())
+    first, second = storage.allocate(1024), storage.allocate(1024)
+    with torch.cuda.stream(producer):
+        for event in (*first[2], *second[2]):
+            dependencies.wait(producer, event)
+        first[1].fill_(11)
+        second[1].fill_(22)
+        initialized = dependencies.record(producer)
+    with torch.cuda.stream(reader):
+        dependencies.wait(reader, initialized)
+        torch.cuda._sleep(2_000_000)
+        observed[:1024].copy_(first[1])
+        older = dependencies.record(reader)
+        torch.cuda._sleep(2_000_000)
+        observed[1024:].copy_(second[1])
+        newer = dependencies.record(reader)
+    storage.release(first[0], 1024, older)
+    storage.release(second[0], 1024, newer)
+    with torch.cuda.stream(producer):
+        for size, expected in ((512, older), (1024, newer), (512, newer)):
+            _, data, events = storage.allocate(size)
+            assert events == (expected,)
+            for event in events:
+                dependencies.wait(producer, event)
+            data.fill_(77)
+    torch.cuda.current_stream().wait_stream(reader)
+    torch.cuda.current_stream().wait_stream(producer)
+    torch.testing.assert_close(observed[:1024], torch.full_like(observed[:1024], 11))
+    torch.testing.assert_close(observed[1024:], torch.full_like(observed[1024:], 22))
+    torch.testing.assert_close(storage.buffer, torch.full_like(storage.buffer, 77))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA reusable gradient storage')
+def test_gradient_storage_reuses_ranges_without_host_waits_across_reset(monkeypatch):
+    """Real retained backward reuses bounded addresses and asynchronously hands off writes."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 256, _config().init_method).cuda()
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    ids = [
+        torch.tensor(value, device='cuda').reshape(-1, 1) for value in ([1, 1, 2, 3], [1, 4], [])
+    ]
+    ids[-1] = ids[-1].long()
+    tickets = runtime.prepare([(model, value) for value in ids])
+    outputs = [runtime.consume(ticket) for ticket in tickets]
+    arena_address = runtime.gradient_pool.buffer.data_ptr()
+    arena_capacity = runtime.gradient_pool.buffer.numel()
+    addresses, enqueue = [], runtime.enqueue
+
+    def record_source(ticket, gradient):
+        if gradient.numel():
+            addresses.append(gradient.data_ptr())
+            assert gradient.untyped_storage().data_ptr() == arena_address
+        enqueue(ticket, gradient)
+
+    def reject_host_wait(*args, **kwargs):
+        pytest.fail('Steady gradient delivery must only enqueue CUDA dependencies')
+
+    monkeypatch.setattr(runtime, 'enqueue', record_source)
+    try:
+        with monkeypatch.context() as no_wait:
+            no_wait.setattr(torch.cuda.Event, 'synchronize', reject_host_wait)
+            no_wait.setattr(torch.cuda.Stream, 'synchronize', reject_host_wait)
+            for _ in range(8):
+                for output in outputs:
+                    output.sum().backward(retain_graph=True)
+            runtime.finish_deferred_gradients()
+            repeated_grad = weight.main_grad.clone()
+            assert runtime.used == runtime.resident == arena_capacity
+            assert not runtime.pending and not runtime.inflight
+            runtime.reset()
+            assert runtime.gradient_pool.buffer.data_ptr() == arena_address
+            weight.main_grad.zero_()
+            # The next generation reuses the same allocation and completion
+            # dependencies; the prepare count-readback remains permitted.
+            ticket = runtime.prepare([(model, ids[0])])[0]
+            runtime.consume(ticket).sum().backward()
+            runtime.finish_deferred_gradients()
+        repeated_expected = torch.zeros_like(weight)
+        repeated_expected[1], repeated_expected[2:5] = 24, 8
+        torch.testing.assert_close(repeated_grad, repeated_expected, rtol=0, atol=0)
+        expected = torch.zeros_like(weight)
+        expected[1], expected[2:4] = 2, 1
+        torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+        assert len(set(addresses)) < len(addresses)
+        assert runtime.gradient_pool.buffer.numel() == arena_capacity
+        assert runtime.peak <= runtime.budget
+    finally:
+        runtime.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA reusable gradient storage')
+def test_gradient_storage_retires_inflight_before_flushing_pending():
+    """A reusable submitted range must not force an unrelated pending singleton out."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 256, _config().init_method).cuda()
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    ids = torch.tensor([[1], [3]], device='cuda')
+    try:
+        first, second = runtime.prepare([(model, ids), (model, ids)])
+        gradient = runtime._acquire_gradient(first, torch.float32, weight.device)
+        first_address = gradient.data_ptr()
+        gradient.fill_(1)
+        runtime.enqueue(first, gradient)
+        runtime.submit_deferred_gradients()
+        gradient = runtime._acquire_gradient(second, torch.float32, weight.device)
+        gradient.fill_(2)
+        runtime.enqueue(second, gradient)
+        assert len(runtime.pending) == len(runtime.inflight) == 1
+        pending = runtime.pending[0]
+
+        # There is no unused arena range. The first transfer already provides
+        # sufficient reusable storage, with its GPU completion fence retained.
+        reused = runtime._acquire_gradient(first, torch.float32, weight.device)
+        assert len(runtime.pending) == 1 and runtime.pending[0] is pending
+        assert not runtime.inflight
+        assert reused.data_ptr() == first_address
+        reused.fill_(3)
+        runtime.enqueue(first, reused)
+        runtime.finish_deferred_gradients()
+        expected = torch.zeros_like(weight)
+        expected[1], expected[3] = 6, 6
+        torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+    finally:
+        runtime.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA reusable gradient storage')
+def test_gradient_storage_empty_reuse_and_initial_producer_dependency(monkeypatch):
+    """Direct producers can use prepared storage before any payload consumer fence."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 256, _config().init_method).cuda()
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    caller, producer = torch.cuda.current_stream(), torch.cuda.Stream()
+    ids = torch.empty((0, 1), device='cuda', dtype=torch.int64)
+    try:
+        ticket = runtime.prepare([(model, ids)])[0]
+        producer.wait_stream(caller)
+        for _ in range(3):
+            with torch.cuda.stream(producer):
+                gradient = runtime._acquire_gradient(ticket, torch.float32, weight.device)
+                runtime.enqueue(ticket, gradient)
+            runtime.finish_deferred_gradients()
+        assert runtime.gradient_pool.buffer.numel() == 0
+        torch.testing.assert_close(weight.main_grad, torch.zeros_like(weight), rtol=0, atol=0)
+
+        # Grow explicitly while preparing nonempty storage, then use it directly
+        # on a producer that has not consumed a prefetched payload.
+        ticket = runtime.prepare([(model, torch.tensor([[1], [3]], device='cuda'))])[0]
+        producer.wait_stream(caller)
+        with torch.cuda.stream(producer):
+            gradient = runtime._acquire_gradient(ticket, torch.float32, weight.device)
+            gradient.fill_(3)
+            runtime.enqueue(ticket, gradient)
+        runtime.finish_deferred_gradients()
+        expected = torch.zeros_like(weight)
+        expected[1], expected[3] = 3, 3
+        torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+    finally:
+        runtime.close()
+
+
+def test_async_gradient_submission_retains_routes_and_repeated_backward():
+    """Submitting a write does not release its inputs or a still-used owner cache."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 4, _config().init_method)
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    ids = torch.tensor([[1], [1], [3]])
+    ticket = runtime.prefetch(model, ids)
+    ticket.owner_requests = ticket.requests.clone()
+    ticket.gradient_order = torch.tensor([0, 1])
+    ticket.route_capacity = 48
+    runtime.routes.append(ticket)
+    runtime.used += 48
+    output = runtime.consume(ticket)
+    output.sum().backward(retain_graph=True)
+    runtime.submit_deferred_gradients()
+    assert not runtime.pending and runtime.inflight
+    assert runtime.used == 80  # 32 bytes of gradients plus the 48-byte owner cache.
+    assert ticket.owner_requests is not None
+
+    output.sum().backward()
+    runtime.submit_deferred_gradients()
+    assert runtime.used == 112
+    assert ticket.owner_requests is not None
+    # There is no pending entry now, but finalization must join both submissions.
+    runtime.finish_deferred_gradients()
+    expected = torch.zeros_like(weight)
+    expected[1], expected[3] = 4, 2
+    torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+    assert not runtime.inflight and not runtime.routes and runtime.used == 0
+
+
+@pytest.mark.parametrize(
+    'budget,size,expected',
+    [
+        (192, 32, True),
+        (223, 32, True),
+        (224, 32, False),
+        (191, 32, False),
+        (192, 0, False),
+        (127, 32, False),
+        (240, 64, True),
+    ],
+)
+def test_async_gradient_watermark_keeps_merge_headroom(budget, size, expected):
+    """Submit before the next allocation would strand an otherwise feasible pair."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 4, _config().init_method)
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    model.tables[0].weight.main_grad = torch.zeros_like(model.tables[0].weight)
+    ids = torch.tensor([[1], [1], [3]])
+    for _ in range(2):
+        runtime.consume(runtime.prefetch(model, ids)).sum().backward()
+    # Two 32-byte sources remain live. Merging also needs two 32-byte gradients
+    # and two 32-byte ID arrays: 128 bytes, versus zero scratch for a singleton.
+    assert runtime.used == 64
+    runtime.budget = budget
+    assert runtime._should_submit_gradients(size) is expected
+    # This is only a CUDA early-submission policy; CPU reservations keep their
+    # existing pressure-only behavior, even when the lookahead watermark fires.
+    runtime._reserve(size)
+    assert len(runtime.pending) == 2 and not runtime.inflight
+    assert runtime.used == 64 + size and runtime.peak <= budget
+
+
+@pytest.mark.parametrize('grouping', ['same', 'different_module', 'different_wire'])
+def test_async_gradient_watermark_respects_merge_compatibility(grouping):
+    """A pair must share its table module and cached/fallback wire format."""
+    models = [
+        EPShardedMultiTableEmbedding(_config(), (19,), 4, _config().init_method) for _ in range(2)
+    ]
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    for model in models:
+        runtime.attach(model)
+        model.tables[0].weight.main_grad = torch.zeros_like(model.tables[0].weight)
+    ids = torch.tensor([[1], [1], [3]])
+    for index in range(2):
+        model = models[index if grouping == 'different_module' else 0]
+        runtime.consume(runtime.prefetch(model, ids)).sum().backward()
+    if grouping == 'different_wire':
+        ticket = runtime.pending[1][0]
+        ticket.owner_requests = ticket.requests.clone()
+    runtime.budget = 192
+    assert runtime._should_submit_gradients(32) is (grouping == 'same')
+    assert len(runtime.pending) == 2 and runtime.used == 64
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+@pytest.mark.parametrize('existing_inflight', [False, True])
+def test_async_gradient_watermark_catches_interleaved_pair(monkeypatch, device, existing_inflight):
+    """Enqueue merges interleaved modules without waiting or returning live credit."""
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA is required')
+    models = [
+        EPShardedMultiTableEmbedding(_config(), (19,), 256, _config().init_method).to(device)
+        for _ in range(3 if existing_inflight else 2)
+    ]
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    for model in models:
+        runtime.attach(model)
+        model.tables[0].weight.main_grad = torch.zeros_like(model.tables[0].weight)
+    ids = torch.tensor([[1], [1], [3]], device=device)
+    tickets = runtime.prepare([(models[i], ids) for i in (1, 0, 1, 0)])
+    outputs = [runtime.consume(ticket) for ticket in tickets]
+    batches, deliver = [], runtime._deliver_batch
+    retire = runtime._retire_gradient_batches
+
+    def record_batch(entries):
+        batches.append(len(entries))
+        if device == 'cuda':
+            assert all(runtime.gradient_events[id(entry)] is not None for entry in entries)
+        return deliver(entries)
+
+    def reject_retirement(*args, **kwargs):
+        pytest.fail('Enqueue submission must not wait to reclaim live buffers')
+
+    monkeypatch.setattr(runtime, '_deliver_batch', record_batch)
+    try:
+        if existing_inflight:
+            runtime.consume(runtime.prefetch(models[2], ids)).sum().backward()
+            runtime.submit_deferred_gradients()
+            assert batches == [1] and runtime.used == (runtime.resident or 2048)
+        # Three 2048-byte gradients and 4160 bytes of pair scratch fit exactly,
+        # even with an older source in flight. One more allocation would not.
+        runtime.budget = (
+            runtime.resident + 4160 + 2048 - 1
+            if device == 'cuda'
+            else 10304 + 2048 * existing_inflight
+        )
+        runtime.peak = runtime.used
+        monkeypatch.setattr(runtime, '_retire_gradient_batches', reject_retirement)
+        for output in outputs[:3]:
+            output.sum().backward()
+        assert runtime.used == (
+            runtime.resident if device == 'cuda' else 6144 + 2048 * existing_inflight
+        )
+        if device == 'cpu':
+            # CPU keeps pressure-only submission; exercise the same decision and
+            # delivery without pretending to validate CUDA stream ordering here.
+            assert len(runtime.pending) == 3
+            assert runtime._should_submit_gradients(2048)
+            runtime.submit_deferred_gradients()
+        expected_batches = ([1] if existing_inflight else []) + [2, 1]
+        assert batches == expected_batches
+        assert not runtime.pending
+        assert [len(batch.entries) for batch in runtime.inflight] == expected_batches
+        assert runtime.peak <= runtime.budget
+
+        # The next caller may need space: reclaim only the required FIFO prefix.
+        retired = []
+
+        def record_retirement(count=1):
+            retired.extend(len(batch.entries) for batch in runtime.inflight[:count])
+            return retire(count)
+
+        monkeypatch.setattr(runtime, '_retire_gradient_batches', record_retirement)
+        outputs[3].sum().backward()
+        assert retired == ([1] if existing_inflight else [] if device == 'cuda' else [2])
+        assert len(runtime.pending) == 1
+        runtime.finish_deferred_gradients()
+        assert batches == expected_batches + [1]
+        for model, contributions in zip(models, (2, 2, 1)):
+            expected = torch.zeros_like(model.tables[0].weight)
+            expected[1], expected[3] = 2 * contributions, contributions
+            torch.testing.assert_close(model.tables[0].weight.main_grad, expected, rtol=0, atol=0)
+        assert runtime.used == runtime.resident and runtime.peak <= runtime.budget
+        assert not runtime.pending and not runtime.inflight and not runtime.gradient_events
+    finally:
+        monkeypatch.setattr(runtime, '_retire_gradient_batches', retire)
+        runtime.close()
+
+
+def test_async_gradient_submission_preserves_allocation_headroom():
+    """Coalescing must not consume the space reserved for independent caller work."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 4, _config().init_method)
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    ids = torch.tensor([[1], [1], [3]])
+    for _ in range(4):
+        runtime.consume(runtime.prefetch(model, ids)).sum().backward()
+    runtime.budget = 384
+    runtime.submit_deferred_gradients(reserve_bytes=32)
+    count = len(runtime.inflight)
+    ticket = runtime.prefetch(model, ids)
+    assert ticket.payload is not None
+    assert len(runtime.inflight) == count and runtime.used == 160
+    runtime.consume(ticket)
+    runtime.finish_deferred_gradients()
+    expected = torch.zeros_like(weight)
+    expected[1], expected[3] = 8, 4
+    torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+    assert runtime.used == 0 and runtime.peak <= runtime.budget
+
+
+def test_async_gradient_pressure_reclaims_only_required_prefix():
+    """A new payload needs one completed batch, not the entire transport tail."""
+    models = [
+        EPShardedMultiTableEmbedding(_config(), (19,), 4, _config().init_method) for _ in range(2)
+    ]
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    ids = torch.tensor([[1], [1], [3]])
+    for model in models:
+        runtime.attach(model)
+        model.tables[0].weight.main_grad = torch.zeros_like(model.tables[0].weight)
+        runtime.consume(runtime.prefetch(model, ids)).sum().backward()
+    runtime.budget = 64
+    runtime.submit_deferred_gradients()
+    assert len(runtime.inflight) == 2 and runtime.used == 64
+    ticket = runtime.prefetch(models[0], ids)
+    assert ticket.payload is not None
+    assert len(runtime.inflight) == 1 and runtime.used == 64
+    runtime.consume(ticket)
+    runtime.finish_deferred_gradients()
+    for model in models:
+        weight = model.tables[0].weight
+        expected = torch.zeros_like(weight)
+        expected[1], expected[3] = 2, 1
+        torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+    assert not runtime.inflight and runtime.used == 0 and runtime.peak <= runtime.budget
+
+
+def test_prefetch_pressure_preserves_repeated_backward():
+    """Each backward contributes, including repeated use of the same ticket."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 4, _config().init_method)
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    ids = torch.tensor([[1], [1], [3]])
+    ticket = runtime.prefetch(model, ids)
+    output = runtime.consume(ticket)
+    runtime.budget = 2 * ticket.gradient_capacity
+    output.sum().backward(retain_graph=True)
+    output.sum().backward()
+    runtime.consume(runtime.prefetch(model, ids))
+    runtime.finish_deferred_gradients()
+    expected = torch.zeros_like(weight)
+    expected[1] = 4
+    expected[3] = 2
+    torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+    assert runtime.used == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA gradient watermark test')
+def test_deferred_gradient_watermark_preserves_pair_before_headroom_closes(monkeypatch):
+    """Submit a pair before independent backward consumes its merge workspace."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 256, _config().init_method).cuda()
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    ids = torch.tensor([[1], [1], [3]], device=weight.device)
+    deliver, batches = runtime._deliver_batch, []
+
+    def record_batch(entries):
+        batches.append(len(entries))
+        return deliver(entries)
+
+    monkeypatch.setattr(runtime, '_deliver_batch', record_batch)
+    try:
+        # Materialize/consume all forwards under the original large budget.
+        # Only gradient reservations can trigger the measured submission path.
+        tickets = [runtime.prefetch(model, ids) for _ in range(5)]
+        outputs = [runtime.consume(ticket) for ticket in tickets]
+        gradients = [torch.ones_like(output) for output in outputs]
+        assert model.ep_size == 1 and runtime.resident == runtime.used == 4096
+        assert all(ticket.gradient_capacity == 2048 for ticket in tickets)
+        assert all(ticket.gradient_scratch == 0 for ticket in tickets)
+        assert all(ticket.merge_scratch == 2080 for ticket in tickets)
+        for output, gradient in zip(outputs[:2], gradients[:2]):
+            output.backward(gradient)
+        assert not runtime.pending and len(runtime.inflight) == 1 and runtime.used == 4096
+        assert batches == [2]  # The full arena submits its feasible pair immediately.
+
+        # The two-slot arena stays charged at 4096 bytes. Its next reuse must
+        # submit the pair first, then wait on the released range on the device.
+        # Pair scratch fits, but one more source's lookahead does not.
+        runtime.budget = 10303
+        runtime.peak = runtime.used
+        output, gradient = outputs[2], gradients[2]
+        output.backward(gradient)
+        after_third = {
+            'batches': list(batches),
+            'used': runtime.used,
+            'pending': len(runtime.pending),
+            'inflight_entries': [len(batch.entries) for batch in runtime.inflight],
+            'inflight_scratch': [batch.scratch for batch in runtime.inflight],
+        }
+        for output, gradient in zip(outputs[3:], gradients[3:]):
+            output.backward(gradient)
+        runtime.finish_deferred_gradients()
+
+        expected = torch.zeros_like(weight)
+        expected[1], expected[3] = 10, 5  # Five backwards; duplicated row 1.
+        torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+        assert not runtime.pending and not runtime.inflight and runtime.used == runtime.resident
+        assert runtime.peak <= runtime.budget
+        assert batches == [2, 2, 1], f'Lost pair headroom: actual batches={batches}'
+        assert after_third == {
+            'batches': [2],
+            'used': 4096,  # The physical arena remains resident after range reuse.
+            'pending': 1,
+            'inflight_entries': [],
+            'inflight_scratch': [],
+        }
+    finally:
+        runtime.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA stream ordering test')
+def test_prefetch_backward_consumes_caller_gradient_before_return():
+    """Deferred delivery must not defer reads of a reusable caller gradient."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 256, _config().init_method).cuda()
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    ids = torch.tensor([[1], [1], [3]], device=weight.device)
+    try:
+        output = runtime.consume(runtime.prefetch(model, ids))
+        output.backward(torch.ones_like(output))
+        runtime.finish_deferred_gradients()
+        weight.main_grad.zero_()
+        output = runtime.consume(runtime.prefetch(model, ids))
+        gradient = torch.ones_like(output)
+        with torch.cuda.stream(runtime.stream):
+            torch.cuda._sleep(1_000_000_000)
+        output.backward(gradient)
+        gradient.zero_()
+        runtime.finish_deferred_gradients()
+        expected = torch.zeros_like(weight)
+        expected[1] = 2
+        expected[3] = 1
+        torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+    finally:
+        runtime.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA stream ordering test')
+@pytest.mark.parametrize('early_submit', [False, True])
+def test_deferred_gradient_submit_does_not_join_caller(early_submit):
+    """Independent caller work finishes while submitted owner writes are delayed."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 256, _config().init_method).cuda()
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    ids = torch.tensor([[1], [1], [3]], device=weight.device)
+    caller = torch.cuda.current_stream(weight.device)
+    try:
+        # Warm this exact delivery/reduction path before checking stream ordering.
+        output = runtime.consume(runtime.prefetch(model, ids))
+        output.backward(torch.ones_like(output))
+        runtime.finish_deferred_gradients()
+        torch.cuda.synchronize()
+
+        weight.main_grad.zero_()
+        independent = torch.zeros(4096, device=weight.device)
+        ticket = runtime.prefetch(model, ids)
+        output = runtime.consume(ticket)
+        if early_submit:
+            next_output = runtime.consume(runtime.prefetch(model, ids))
+            runtime.budget = 2 * ticket.gradient_capacity + ticket.gradient_scratch
+        output.backward(torch.ones_like(output))
+        assert runtime.pending
+        delayed, caller_done = torch.cuda.Event(), torch.cuda.Event()
+        with torch.cuda.stream(runtime.stream):
+            torch.cuda._sleep(2_000_000_000)
+            delayed.record()
+
+        if early_submit:
+            # Its reservation fits, but another equal reservation would not:
+            # submit the first gradient before reducing the second one.
+            next_output.backward(torch.ones_like(next_output))
+            assert len(runtime.pending) == 1
+        else:
+            runtime.submit_deferred_gradients()
+            assert not runtime.pending
+        assert len(runtime.inflight) == 1
+        assert runtime.used >= ticket.gradient_capacity
+        independent.add_(1)
+        caller_done.record(caller)
+        caller_done.synchronize()
+        assert not delayed.query(), 'submission joined the runtime stream'
+
+        runtime.finish_deferred_gradients()
+        expected = torch.zeros_like(weight)
+        expected[1], expected[3] = (4, 2) if early_submit else (2, 1)
+        torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+        torch.testing.assert_close(independent, torch.ones_like(independent), rtol=0, atol=0)
+        assert not runtime.pending and not runtime.inflight and runtime.used == runtime.resident
+    finally:
+        runtime.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA stream ordering test')
+def test_deferred_gradient_prefix_retirement_releases_source_storage():
+    """Retired input storage must not remain tied to the later transport tail."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 256, _config().init_method).cuda()
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    ids = torch.tensor([[1], [1], [3]], device=weight.device)
+    try:
+        output = runtime.consume(runtime.prefetch(model, ids))
+        output.backward(torch.ones_like(output))
+        runtime.finish_deferred_gradients()
+        torch.cuda.synchronize()
+        weight.main_grad.zero_()
+
+        first_output = runtime.consume(runtime.prefetch(model, ids))
+        first_output.backward(torch.ones_like(first_output), retain_graph=True)
+        address = runtime.pending[0][1].data_ptr()
+        runtime.submit_deferred_gradients()
+        output = runtime.consume(runtime.prefetch(model, ids))
+        output.backward(torch.ones_like(output))
+        delayed = torch.cuda.Event()
+        with torch.cuda.stream(runtime.stream):
+            torch.cuda._sleep(2_000_000_000)
+            delayed.record()
+        runtime.submit_deferred_gradients()
+
+        runtime._retire_gradient_batches()
+        assert len(runtime.inflight) == 1 and not delayed.query()
+        # The retired prefix is reusable without releasing the physical arena.
+        # It is independent of the later runtime tail and keeps its exact address.
+        first_output.backward(torch.ones_like(first_output))
+        assert runtime.pending[-1][1].data_ptr() == address
+        assert runtime.used == runtime.resident == runtime.gradient_pool.buffer.numel()
+        assert not delayed.query()
+        runtime.finish_deferred_gradients()
+        expected = torch.zeros_like(weight)
+        expected[1], expected[3] = 6, 3
+        torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+        assert not runtime.inflight and runtime.used == runtime.resident
+    finally:
+        runtime.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA stream ordering test')
+@pytest.mark.parametrize('use_main_grad', [False, True])
+def test_deferred_gradient_flush_waits_for_target_and_producers(monkeypatch, use_main_grad):
+    """Multiple delivery batches wait for late target writes and independent producers."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 256, _config().init_method).cuda()
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    weight = model.tables[0].weight
+    caller = torch.cuda.current_stream()
+    ids = torch.tensor([[1], [1], [3]], device=weight.device)
+    producers = [torch.cuda.Stream() for _ in range(4)]
+    try:
+        # Compile the reduction before using delayed writes to expose ordering bugs.
+        output = runtime.consume(runtime.prefetch(model, ids))
+        output.backward(torch.ones_like(output))
+        runtime.finish_deferred_gradients()
+        torch.cuda.synchronize()
+        weight.grad = None
+        if use_main_grad:
+            weight.main_grad = torch.full_like(weight, float('nan'))
+
+        # Keep one spare range so the pending-source watermark deliberately
+        # cannot submit before the late caller-side target initialization.
+        tickets = runtime.prepare([(model, ids + offset) for offset in range(5)])[:4]
+        outputs, gradients = [], []
+        for ticket, producer in zip(tickets, producers):
+            producer.wait_stream(caller)
+            with torch.cuda.stream(producer):
+                outputs.append(runtime.consume(ticket))
+                gradients.append(torch.ones_like(outputs[-1]))
+        for output, gradient, producer in zip(outputs, gradients, producers):
+            with torch.cuda.stream(producer):
+                torch.cuda._sleep(1_000_000_000)
+                output.backward(gradient)
+        assert any(not ticket.gradient_ready.query() for ticket in tickets)
+        if use_main_grad:
+            # This target write happens after enqueue and is not covered by any
+            # gradient_ready event. The flush must still wait for its caller.
+            torch.cuda._sleep(2_000_000_000)
+            weight.main_grad.zero_()
+
+        # Keep reservations above from submitting early, before the target is
+        # initialized. Now leave room for merging, but require multiple batches.
+        runtime.budget = 2 * sum(ticket.gradient_capacity for ticket in tickets)
+        deliver, batches = runtime._deliver_batch, []
+
+        def record_batch(entries):
+            batches.append(len(entries))
+            return deliver(entries)
+
+        monkeypatch.setattr(runtime, '_deliver_batch', record_batch)
+        runtime.submit_deferred_gradients()
+        runtime.finish_deferred_gradients()
+        assert len(batches) > 1 and sum(batches) == len(tickets)
+        expected = torch.zeros_like(weight)
+        expected[1:7] = torch.tensor([2.0, 2.0, 3.0, 3.0, 1.0, 1.0], device=weight.device)[:, None]
+        target = weight.main_grad if use_main_grad else weight.grad
+        torch.testing.assert_close(target, expected, rtol=0, atol=0)
+        assert runtime.used == runtime.resident and not runtime.pending and not runtime.inflight
+    finally:
+        runtime.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA stream ordering test')
+@pytest.mark.parametrize('target_change', ['none', 'rebind', 'invalidate'])
+def test_published_gradient_initialization_preserves_independent_submit(target_change):
+    """Published buffers skip caller work; replaced/invalidated targets retain late init."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 256, _config().init_method).cuda()
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    caller, producer = torch.cuda.current_stream(), torch.cuda.Stream()
+    ids = torch.tensor([[1], [3]], device='cuda')
+    try:
+        ticket = runtime.prepare([(model, ids)])[0]
+        # Compile the owner reduction before distinguishing dependencies from JIT time.
+        warmup = runtime._acquire_gradient(ticket, torch.float32, weight.device)
+        runtime.enqueue(ticket, warmup)
+        runtime.finish_deferred_gradients()
+        torch.cuda.synchronize()
+        runtime.mark_gradients_initialized([weight])
+        published_target = weight.main_grad
+        # Model staging can reset routes after DDP publishes initialization.
+        runtime.reset()
+        ticket = runtime.prepare([(model, ids)])[0]
+        for index in range(2):
+            if target_change == 'invalidate' and index == 1:
+                weight.main_grad.zero_()
+                runtime.mark_gradients_initialized([weight])
+            producer.wait_stream(caller)
+            with torch.cuda.stream(producer):
+                gradient = runtime._acquire_gradient(ticket, torch.float32, weight.device)
+                gradient.fill_(index + 1)
+                runtime.enqueue(ticket, gradient)
+            if target_change == 'rebind':
+                weight.main_grad = torch.full_like(weight, float('nan'))
+            elif target_change == 'invalidate' and index == 0:
+                runtime.invalidate_gradients([weight])
+            fallback = target_change == 'rebind' or (target_change == 'invalidate' and index == 0)
+            caller_done, delivered = torch.cuda.Event(), torch.cuda.Event()
+            torch.cuda._sleep(2_000_000_000)
+            if fallback:
+                weight.main_grad.zero_()
+            caller_done.record(caller)
+            runtime.submit_deferred_gradients()
+            delivered.record(runtime.stream)
+            delivered.synchronize()
+            assert caller_done.query() == fallback
+            runtime.finish_deferred_gradients()
+            expected = torch.zeros_like(weight)
+            value = (1, 2)[index] if target_change != 'none' else (1, 3)[index]
+            expected[1], expected[3] = value, value
+            torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+        if target_change == 'rebind':
+            torch.testing.assert_close(published_target, torch.zeros_like(weight), rtol=0, atol=0)
+    finally:
+        runtime.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA stream ordering test')
+def test_mixed_gradient_targets_join_each_initialization_stream():
+    """Caller fallback for a rebound table must not discard another table's publication."""
+    model = EPShardedMultiTableEmbedding(_config(), (19, 23), 256, _config().init_method).cuda()
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    first, second = [table.weight for table in model.tables]
+    for weight in (first, second):
+        weight.main_grad = torch.zeros_like(weight)
+    caller = torch.cuda.current_stream()
+    initializer, producer = torch.cuda.Stream(), torch.cuda.Stream()
+    ids = torch.tensor([[1, 2], [3, 4]], device='cuda')
+    try:
+        ticket = runtime.prepare([(model, ids)])[0]
+        gradient = runtime._acquire_gradient(ticket, torch.float32, first.device)
+        runtime.enqueue(ticket, gradient)
+        runtime.finish_deferred_gradients()
+        torch.cuda.synchronize()
+        runtime.mark_gradients_initialized([first, second])
+        first.main_grad.fill_(float('nan'))
+        second.main_grad = torch.full_like(second, float('nan'))
+        initialized = torch.cuda.Event()
+        initializer.wait_stream(caller)
+        with torch.cuda.stream(initializer):
+            torch.cuda._sleep(2_000_000_000)
+            first.main_grad.zero_()
+            runtime.mark_gradients_initialized([first])
+            initialized.record()
+        producer.wait_stream(caller)
+        with torch.cuda.stream(producer):
+            gradient = runtime._acquire_gradient(ticket, torch.float32, first.device)
+            gradient.fill_(7)
+            runtime.enqueue(ticket, gradient)
+        torch.cuda._sleep(1_000_000_000)
+        second.main_grad.zero_()
+        runtime.submit_deferred_gradients()
+        delivered = torch.cuda.Event()
+        delivered.record(runtime.stream)
+        delivered.synchronize()
+        assert initialized.query()
+        runtime.finish_deferred_gradients()
+        for weight, rows in ((first, [1, 3]), (second, [2, 4])):
+            expected = torch.zeros_like(weight)
+            expected[rows] = 7
+            torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+    finally:
+        runtime.close()
+
+
+def test_prefetch_budget_tracks_live_payloads_and_queued_gradients(monkeypatch):
+    """Four small payloads/gradients fit without reserving four transfer peaks."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 4, _config().init_method)
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    runtime.budget = 256
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    ids = torch.tensor([[1], [1], [3]])
+    tickets = [runtime.prefetch(model, ids + offset) for offset in range(4)]
+    # Each payload contains two distinct rows of four FP32 elements: 32 bytes.
+    assert all(ticket.payload is not None for ticket in tickets)
+    assert runtime.used == 128
+    outputs = [runtime.consume(ticket) for ticket in tickets]
+    assert runtime.used == 0
+    for output in outputs:
+        output.sum().backward()
+    assert len(runtime.pending) == 4
+    assert runtime.used == 128
+    deliver, batches = runtime._deliver_batch, []
+
+    def bounded_delivery(entries):
+        # On one shard, merging allocates exactly the concatenated gradients
+        # and request IDs. Derive this bound from real tensors, not ticket fees.
+        scratch = (
+            sum(
+                grad.numel() * grad.element_size() + ticket.requests.numel() * 8
+                for ticket, grad in entries
+            )
+            if len(entries) > 1
+            else 0
+        )
+        assert runtime.used + scratch <= runtime.budget
+        batches.append(len(entries))
+        return deliver(entries)
+
+    monkeypatch.setattr(runtime, '_deliver_batch', bounded_delivery)
+    runtime.finish_deferred_gradients()
+    assert batches == [2, 2]
+    expected = torch.zeros_like(weight)
+    expected[1:7] = torch.tensor([2.0, 2.0, 3.0, 3.0, 1.0, 1.0])[:, None]
+    torch.testing.assert_close(weight.main_grad, expected)
+    assert runtime.used == 0 and runtime.peak <= runtime.budget
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='Symmetric transport needs Blackwell')
+@pytest.mark.parametrize(
+    'fallback,merge_headroom',
+    [(None, False), (None, True), ('strided', False), ('float64', False), ('no_triton', False)],
+)
+def test_cached_gradient_budget_preserves_pending_tickets(monkeypatch, fallback, merge_headroom):
+    """Cached gradients share receive scratch; segmented merging needs no send copy."""
+    Utils.initialize_distributed()
+    if dist.get_world_size() != 4:
+        pytest.skip('Requires four row shards')
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    model = EPShardedMultiTableEmbedding(
+        _config(),
+        (4096, 4096),
+        256,
+        _config().init_method,
+        ep_group=dist.group.WORLD,
+        communication_backend='symmetric',
+    ).cuda()
+    runtime = embedding_impl.EngramRuntime(8, defer_grad_transfer=True)
+    runtime.attach(model)
+    for table in model.tables:
+        weight = table.weight
+        if fallback == 'strided':
+            weight.main_grad = torch.zeros((weight.shape[0], weight.shape[1] * 2), device='cuda')[
+                :, ::2
+            ]
+        else:
+            weight.main_grad = torch.zeros_like(
+                weight, dtype=torch.float64 if fallback == 'float64' else torch.float32
+            )
+    if fallback == 'no_triton':
+        monkeypatch.setattr(embedding_impl, 'HAVE_TRITON', False)
+    ids = (torch.arange(512, device='cuda') * 8)[:, None].expand(-1, 2)
+    try:
+        tickets = runtime.prepare([(model, ids), (model, ids)])
+        assert all(ticket.owner_requests is not None for ticket in tickets)
+        outputs = [runtime.consume(ticket) for ticket in tickets]
+        # Per rank: 1,024 unique rows x 256 FP32 values = 1 MiB per gradient.
+        # Leave room for two queued gradients and one received gradient, plus
+        # 64 KiB for transport metadata/allocator rounding. Two received
+        # gradients plus their sorting scratch cannot fit here.
+        tight_budget = runtime.used + max(ticket.gradient_scratch for ticket in tickets)
+        # Queue both cached gradients before constraining merge scratch. The
+        # automatic early-submission policy is covered by its ordering test.
+        runtime.budget = tight_budget + (
+            max(ticket.gradient_capacity for ticket in tickets) if fallback is None else 0
+        )
+        runtime.peak = runtime.used
+        monkeypatch.setattr(runtime, '_should_submit_gradients', lambda size: False)
+        deliver, batches = runtime._deliver_batch, []
+
+        def measured_delivery(entries):
+            batches.append(len(entries))
+            return deliver(entries)
+
+        monkeypatch.setattr(runtime, '_deliver_batch', measured_delivery)
+        for output in outputs:
+            output.sum().backward(retain_graph=True)
+        assert len(runtime.pending) == (2 if fallback is None else 1)
+        runtime.budget = tight_budget
+        if merge_headroom:
+            # 3.5 MiB fits the merged receive and metadata, while outgoing plus
+            # incoming gradient concatenations (2 MiB each) would not fit.
+            runtime.budget = runtime.used + 7 * 1024**2 // 2
+        runtime.finish_deferred_gradients()
+        assert batches == ([2] if merge_headroom else [1, 1])
+        assert not runtime.routes and runtime.used == runtime.resident
+        for table in model.tables:
+            expected = torch.zeros_like(table.weight.main_grad)
+            expected[::8] = 8  # Four ranks, two backward calls.
+            torch.testing.assert_close(table.weight.main_grad, expected, rtol=0, atol=0)
+        # A retained graph must use the larger packet path once routes are freed.
+        outputs[0].sum().backward()
+        runtime.finish_deferred_gradients()
+        for table in model.tables:
+            expected = torch.zeros_like(table.weight.main_grad)
+            expected[::8] = 12
+            torch.testing.assert_close(table.weight.main_grad, expected, rtol=0, atol=0)
+        assert runtime.used == runtime.resident and runtime.peak <= runtime.budget
+        if fallback is None:
+            # FIFO retirement releases this retained graph's cached owner route.
+            # Reusing its source range must reserve the larger fallback scratch
+            # and reclaim the other optional cache when that headroom is needed.
+            runtime.reset()
+            runtime.budget = 8 * 1024**2
+            for table in model.tables:
+                table.weight.main_grad.zero_()
+            tickets = runtime.prepare([(model, ids), (model, ids)])
+            outputs = [runtime.consume(ticket) for ticket in tickets]
+            outputs[0].sum().backward(retain_graph=True)
+            runtime.submit_deferred_gradients()
+            runtime._retire_gradient_batches()
+            assert tickets[0].owner_requests is None
+            assert tickets[1].owner_requests is not None
+            runtime.budget = runtime.resident + tickets[0].gradient_scratch
+            runtime.peak = runtime.used
+            outputs[0].sum().backward()
+            assert all(ticket.owner_requests is None for ticket in tickets)
+            runtime.finish_deferred_gradients()
+            for table in model.tables:
+                expected = torch.zeros_like(table.weight.main_grad)
+                expected[::8] = 8
+                torch.testing.assert_close(table.weight.main_grad, expected, rtol=0, atol=0)
+            assert runtime.used == runtime.resident and runtime.peak <= runtime.budget
+    finally:
+        runtime.close()
+
+
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='Symmetric transport needs Blackwell')
+@pytest.mark.parametrize('empty_sender', [False, True])
+def test_cached_gradient_enqueue_merges_interleaved_modules(monkeypatch, empty_sender):
+    """All shards submit the new cached pair, including a rank with no local rows."""
+    Utils.initialize_distributed()
+    if dist.get_world_size() != 4:
+        pytest.skip('Requires four row shards')
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    models = [
+        EPShardedMultiTableEmbedding(
+            _config(),
+            (4096, 4096),
+            256,
+            _config().init_method,
+            ep_group=dist.group.WORLD,
+            communication_backend='symmetric',
+        ).cuda()
+        for _ in range(2)
+    ]
+    runtime = embedding_impl.EngramRuntime(16, defer_grad_transfer=True)
+    for model in models:
+        runtime.attach(model)
+        for table in model.tables:
+            table.weight.main_grad = torch.zeros_like(table.weight)
+    ids = (torch.arange(512, device='cuda') * 8)[:, None].expand(-1, 2)
+    if empty_sender and dist.get_rank() == 0:
+        ids = ids[:0]
+    batches, deliver = [], runtime._deliver_batch
+    retire = runtime._retire_gradient_batches
+
+    def record_batch(entries):
+        batches.append(len(entries))
+        assert all(ticket.owner_requests is not None for ticket, _ in entries)
+        return deliver(entries)
+
+    def reject_retirement(*args, **kwargs):
+        pytest.fail('Enqueue submission must not reclaim an unfinished batch')
+
+    monkeypatch.setattr(runtime, '_deliver_batch', record_batch)
+    try:
+        tickets = runtime.prepare([(models[i], ids) for i in (1, 0, 1, 0)])
+        assert all(ticket.owner_requests is not None for ticket in tickets)
+        assert all(ticket.gradient_capacity == 1024**2 for ticket in tickets)
+        outputs = [runtime.consume(ticket) for ticket in tickets]
+        initial_used = runtime.used
+        # Active senders each send 1024 FP32 rows; each owner receives 256 per
+        # sender. Cached merging needs receive rows, sorting, and 64 KiB metadata.
+        owner_rows = 256 * (3 if empty_sender else 4)
+        single_scratch = owner_rows * 1024 + 64 * 1024
+        pair_scratch = 2 * owner_rows * (1024 + 128) + 64 * 1024
+        runtime.budget = initial_used + pair_scratch + 1024**2 - 1
+        runtime.peak = initial_used
+        monkeypatch.setattr(runtime, '_retire_gradient_batches', reject_retirement)
+        for output in outputs[:3]:
+            output.sum().backward()
+        assert batches == [2, 1]
+        assert runtime.used == initial_used
+        assert not runtime.pending
+        assert [len(batch.entries) for batch in runtime.inflight] == [2, 1]
+        monkeypatch.setattr(runtime, '_retire_gradient_batches', retire)
+        outputs[3].sum().backward()
+        runtime.finish_deferred_gradients()
+        assert batches == [2, 1, 1]
+        for model in models:
+            for table in model.tables:
+                expected = torch.zeros_like(table.weight.main_grad)
+                expected[::8] = 6 if empty_sender else 8
+                torch.testing.assert_close(table.weight.main_grad, expected, rtol=0, atol=0)
+        assert runtime.used == runtime.resident and runtime.peak <= runtime.budget
+        assert not runtime.pending and not runtime.inflight and not runtime.routes
+    finally:
+        monkeypatch.setattr(runtime, '_retire_gradient_batches', retire)
+        runtime.close()
+
+
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='Symmetric transport needs Blackwell')
+def test_cached_gradient_batch_avoids_dense_send_allocation():
+    """Merged delivery preserves duplicate reduction without a full outgoing copy."""
+    Utils.initialize_distributed()
+    if dist.get_world_size() != 4:
+        pytest.skip('Requires four row shards')
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    model = EPShardedMultiTableEmbedding(
+        _config(),
+        (4096, 4096),
+        256,
+        _config().init_method,
+        ep_group=dist.group.WORLD,
+        communication_backend='symmetric',
+    ).cuda()
+    runtime = embedding_impl.EngramRuntime(16, defer_grad_transfer=True)
+    runtime.attach(model)
+    for table in model.tables:
+        table.weight.main_grad = torch.zeros_like(table.weight, dtype=torch.float32)
+    ids = (torch.arange(512, device='cuda') * 8)[:, None].expand(-1, 2)
+    try:
+        tickets = runtime.prepare([(model, ids), (model, ids + 1), (model, ids)])
+        # The reference reads owner routes and uses the same transport on the
+        # caller stream. Join their asynchronous preparation first.
+        torch.cuda.current_stream().wait_stream(runtime.stream)
+        generator = torch.Generator(device='cuda').manual_seed(91 + dist.get_rank())
+        gradients = [
+            torch.randn((ticket.requests.shape[0], 256), device='cuda', generator=generator)
+            for ticket in tickets
+        ]
+        size = model.ep_size
+        send = [sum(ticket.send_splits[p] for ticket in tickets) for p in range(size)]
+        recv = [sum(ticket.recv_splits[p] for ticket in tickets) for p in range(size)]
+        send_parts = [
+            gradient.split(ticket.send_splits) for ticket, gradient in zip(tickets, gradients)
+        ]
+        recv_parts = [ticket.owner_requests.split(ticket.recv_splits) for ticket in tickets]
+        packed = torch.cat([part[p] for p in range(size) for part in send_parts])
+        requests = torch.cat([part[p] for p in range(size) for part in recv_parts])
+        counts = sum(ticket.plans[0].peer_counts for ticket in tickets)
+        plan = embedding_impl._EngramRowExchangePlan(int(counts.sum(1).max()), counts)
+        received = model.communication.exchange(packed, recv, send, plan)
+        table_counts = [
+            sum(ticket.table_counts[i] for ticket in tickets) for i in range(len(model.tables))
+        ]
+        runtime._apply_gradients(model, requests, received, table_counts, accumulate=True)
+        reference = [table.weight.main_grad.clone() for table in model.tables]
+        for table in model.tables:
+            table.weight.main_grad.zero_()
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        allocated = torch.cuda.memory_allocated()
+        runtime._deliver_batch(list(zip(tickets, gradients)))
+        torch.cuda.synchronize()
+        temporary = torch.cuda.max_memory_allocated() - allocated
+        # Receive FP32 rows, ID/order/sort temporaries and small split metadata.
+        # A second complete gradient allocation cannot fit this allowance.
+        assert temporary <= sum(recv) * (256 * 4 + 128) + 64 * 1024
+        for table, expected in zip(model.tables, reference):
+            torch.testing.assert_close(table.weight.main_grad, expected, rtol=0, atol=0)
+    finally:
+        runtime.close()
+
+
+def test_delivered_routes_release_budget_after_last_queued_backward(monkeypatch):
+    """A delivered ticket frees its cache without invalidating another queued use."""
+    model = EPShardedMultiTableEmbedding(_config(), (19,), 4, _config().init_method)
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+
+    def loopback(source, recv, send, plan):
+        assert recv == send == [source.shape[0]]
+        return source
+
+    monkeypatch.setattr(model.communication, 'exchange', loopback)
+    weight = model.tables[0].weight
+    weight.main_grad = torch.zeros_like(weight)
+    ids = torch.tensor([[1], [1], [3]])
+    tickets = [runtime.prefetch(model, ids + offset) for offset in range(3)]
+    # Install the owner-side cache on a single shard to isolate its lifetime
+    # from transport. Each cache holds two (table, row) IDs and a permutation.
+    for ticket in tickets:
+        ticket.owner_requests = ticket.requests.clone()
+        ticket.gradient_order = torch.tensor([0, 1])
+        ticket.route_capacity = 48
+        runtime.routes.append(ticket)
+        runtime.used += 48
+    outputs = [runtime.consume(ticket) for ticket in tickets]
+    runtime.budget = 400
+    for index in (0, 1, 0, 2):
+        outputs[index].sum().backward(retain_graph=True)
+    assert len(runtime.pending) == 4
+    deliver, batches = runtime._deliver_batch, []
+
+    def check_lifetime(entries):
+        if batches:
+            assert tickets[0].owner_requests is not None
+            assert tickets[1].owner_requests is not None
+            assert tickets[2].owner_requests is not None
+            # Submission is not completion: the first batch still owns its
+            # two gradients and cache until deterministic FIFO retirement.
+            assert runtime.used == 272
+        batches.append(len(entries))
+        return deliver(entries)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(runtime, '_deliver_batch', check_lifetime)
+        runtime.finish_deferred_gradients()
+    assert batches == [2, 2]
+    assert not runtime.routes and runtime.used == 0
+    assert all(ticket.gradient_order is None and ticket.route_capacity == 0 for ticket in tickets)
+    expected = torch.zeros_like(weight)
+    expected[1:6] = torch.tensor([4.0, 2.0, 4.0, 1.0, 1.0])[:, None]
+    torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+
+    # The retained graph remains usable after its optional cache is released.
+    outputs[0].sum().backward()
+    runtime.finish_deferred_gradients()
+    expected[1] += 2
+    expected[3] += 1
+    torch.testing.assert_close(weight.main_grad, expected, rtol=0, atol=0)
+    assert runtime.used == 0 and runtime.peak <= runtime.budget
+
+
+@pytest.mark.parametrize('width', [3, 4, 256])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+@pytest.mark.parametrize('row_count', [4, 1, 0])
+def test_symmetric_gradient_delivery_uses_packet_view(monkeypatch, width, dtype, row_count):
+    """Receive payloads need no dense copy, including odd-width FP32 packets."""
+    config = _config()
+    config.params_dtype = dtype
+    model = EPShardedMultiTableEmbedding(config, (7,), width, config.init_method)
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    rows = torch.tensor([3, 1, 3, 0][:row_count], dtype=torch.int64)
+    requests = torch.stack((torch.zeros_like(rows), rows), dim=1)
+    gradient = torch.arange(rows.numel() * width, dtype=dtype).reshape(-1, width) / 8
+    received = torch.cat((requests.view(torch.uint8), gradient.view(torch.uint8)), dim=1)
+
+    def exchange(packet, recv, send, plan):
+        torch.testing.assert_close(packet, received, rtol=0, atol=0)
+        return received
+
+    model.ep_size = 2
+    model.communication = SimpleNamespace(backend='symmetric', exchange=exchange)
+    ticket = SimpleNamespace(
+        module=model,
+        requests=requests,
+        owner_requests=None,
+        gradient_order=None,
+        send_splits=[rows.numel(), 0],
+        recv_splits=[rows.numel(), 0],
+        plans=(None, None),
+        table_counts=[rows.numel()],
+    )
+    accumulate = embedding_impl._accumulate_embedding_rows
+
+    def check_view(target, local_rows, local_grad, *, order=None):
+        if row_count:
+            assert (
+                local_grad.untyped_storage().data_ptr() == received.untyped_storage().data_ptr()
+            ), 'gradient payload was copied'
+        accumulate(target, local_rows, local_grad, order=order)
+
+    monkeypatch.setattr(embedding_impl, '_accumulate_embedding_rows', check_view)
+    runtime._deliver(ticket, gradient, accumulate=True)
+    expected = torch.zeros_like(model.tables[0].weight)
+    expected.index_add_(0, rows, gradient)
+    torch.testing.assert_close(model.tables[0].weight.grad, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('width', [3, 256])
+def test_symmetric_gradient_batch_packs_without_intermediate_buffers(monkeypatch, width):
+    """Merging peer-major rows allocates only the final outgoing packet."""
+    config = _config()
+    model = EPShardedMultiTableEmbedding(config, (7,), width, config.init_method)
+    runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
+    runtime.attach(model)
+    tickets = [
+        runtime.prefetch(model, torch.tensor(ids)[:, None]) for ids in ([0, 1, 3], [1, 2, 4])
+    ]
+    gradients = [torch.arange(3 * width).reshape(3, width).float() + i for i in (0, 1)]
+    for ticket, splits in zip(tickets, ([1, 2], [2, 1])):
+        ticket.send_splits = ticket.recv_splits = splits
+        counts = torch.tensor([splits, splits[::-1]])
+        ticket.plans = (embedding_impl._EngramRowExchangePlan(3, counts), None)
+    requests = torch.cat([t.requests for t in tickets])
+    gradient = torch.cat(gradients)
+    permutation = torch.tensor([0, 3, 4, 1, 2, 5])
+    expected_packet = torch.cat(
+        (requests[permutation].view(torch.uint8), gradient[permutation].view(torch.uint8)), dim=1
+    )
+    allocated, cat = {}, torch.cat
+
+    def track_cat(*args, **kwargs):
+        result = cat(*args, **kwargs)
+        storage = result.untyped_storage()
+        allocated[storage.data_ptr()] = storage.nbytes()
+        return result
+
+    def exchange(packet, recv, send, plan):
+        assert (
+            sum(allocated.values()) <= packet.numel()
+        ), 'gradient packing used intermediate buffers'
+        assert send == recv == [3, 3]
+        torch.testing.assert_close(packet, expected_packet, rtol=0, atol=0)
+        return packet.clone()
+
+    model.ep_size = 2
+    model.communication = SimpleNamespace(backend='symmetric', exchange=exchange)
+    monkeypatch.setattr(torch, 'cat', track_cat)
+    runtime._deliver_batch(list(zip(tickets, gradients)))
+    expected = torch.zeros_like(model.tables[0].weight)
+    expected.index_add_(0, requests[:, 1], gradient)
+    torch.testing.assert_close(model.tables[0].weight.grad, expected, rtol=0, atol=0)
+
+
 def test_prefetch_eviction_and_main_grad_accumulation():
     model = EPShardedMultiTableEmbedding(_config(), (19,), 4, _config().init_method)
     runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=True)
@@ -1367,7 +3685,7 @@ def test_prefetch_eviction_and_main_grad_accumulation():
     param.main_grad = torch.zeros_like(param)
     ids = torch.tensor([[1], [1], [3]])
     first = runtime.prefetch(model, ids)
-    runtime.budget = first.capacity
+    runtime.budget = 32  # Two distinct rows, four FP32 elements per row.
     second = runtime.prefetch(model, ids + 1)
     assert first.payload is not None and second.payload is None
     runtime.consume(first).sum().backward()
@@ -1385,6 +3703,171 @@ def test_prefetch_eviction_and_main_grad_accumulation():
         runtime.consume(stale)
 
 
+def _workspace_embedding(*, group=None, backend='symmetric'):
+    model = EPShardedMultiTableEmbedding(_config(), (13,), 4, _config().init_method)
+    # Attach reads transport metadata only; avoid loading GPU-only symmetric dependencies.
+    model.communication.backend = backend
+    model.communication.group = group
+    return model
+
+
+@pytest.mark.parametrize(
+    'budget_mb,workspace_mb', [(1024, 256), (2048, 256), (1024, 128), (1024, 512)]
+)
+def test_engram_workspace_is_independent_of_runtime_budget(budget_mb, workspace_mb):
+    """Changing the runtime allowance must not silently resize its transport workspace."""
+    options = EngramConfig(
+        [0],
+        [11],
+        2,
+        11,
+        1,
+        4,
+        0,
+        20,
+        buffer_budget_mb=budget_mb,
+        communication_workspace_mb=workspace_mb,
+    )
+    runtime = embedding_impl.EngramRuntime(
+        options.buffer_budget_mb, communication_workspace_mb=options.communication_workspace_mb
+    )
+    model = _workspace_embedding()
+    runtime.attach(model)
+    assert runtime.budget == budget_mb * 1024**2
+    assert model.communication.workspace_bytes == workspace_mb * 1024**2
+    assert runtime.used == runtime.resident == workspace_mb * 1024**2
+    runtime.reset()
+    assert runtime.used == runtime.resident == workspace_mb * 1024**2
+
+
+def test_engram_workspace_defaults_preserve_config_and_small_direct_call():
+    """The model default stays 1024/256 MiB; a direct 1 MiB runtime stays usable."""
+    options = EngramConfig([0], [11], 2, 11, 1, 4, 0, 20)
+    runtime = embedding_impl.EngramRuntime(
+        options.buffer_budget_mb, communication_workspace_mb=options.communication_workspace_mb
+    )
+    model = _workspace_embedding()
+    runtime.attach(model)
+    assert runtime.budget == 1024**3
+    assert model.communication.workspace_bytes == runtime.used == 256 * 1024**2
+
+    small_runtime = embedding_impl.EngramRuntime(1)
+    small_model = _workspace_embedding()
+    small_runtime.attach(small_model)
+    assert small_runtime.budget == 1024**2
+    assert small_model.communication.workspace_bytes == small_runtime.used == 256 * 1024
+
+
+@pytest.mark.parametrize('workspace_mb', [0, -1, True, False, 1.5, '256'])
+def test_engram_workspace_runtime_rejects_invalid_values(workspace_mb):
+    with pytest.raises(ValueError, match='communication_workspace_mb'):
+        embedding_impl.EngramRuntime(1024, communication_workspace_mb=workspace_mb)
+
+
+def test_engram_workspace_is_not_charged_for_nccl():
+    """A symmetric-only setting must not consume the NCCL runtime's row budget."""
+    runtime = embedding_impl.EngramRuntime(1, communication_workspace_mb=256)
+    model = _workspace_embedding(backend='nccl')
+    runtime.attach(model)
+    assert runtime.used == runtime.resident == 0
+
+
+def test_engram_workspace_shared_transport_is_charged_once():
+    """Local tables and virtual chunks sharing a transport share its budget charge."""
+    runtime = embedding_impl.EngramRuntime(1024, communication_workspace_mb=256)
+    group = object()
+    first, second = (_workspace_embedding(group=group) for _ in range(2))
+    runtime.attach(first)
+    runtime.attach(second)
+    runtime.attach(first)
+    assert first.communication is second.communication
+    assert first.runtime is second.runtime is runtime
+    assert len(runtime.communications) == 1
+    assert runtime.used == runtime.resident == 256 * 1024**2
+
+
+@pytest.mark.parametrize(
+    'workspace_mb,accepted_groups', [(256, 3), (400, 2), (512, 1), (1024, 0), (2048, 0)]
+)
+def test_engram_workspace_independent_groups_obey_total_budget(workspace_mb, accepted_groups):
+    """Reject the next distinct workspace before corrupting existing resident accounting."""
+    runtime = embedding_impl.EngramRuntime(1024, communication_workspace_mb=workspace_mb)
+    accepted = []
+    for _ in range(accepted_groups):
+        model = _workspace_embedding(group=object())
+        runtime.attach(model)
+        accepted.append(model)
+    expected_resident = accepted_groups * workspace_mb * 1024**2
+    assert runtime.used == runtime.resident == expected_resident
+    assert len({id(model.communication) for model in accepted}) == accepted_groups
+
+    rejected = _workspace_embedding(group=object())
+    with pytest.raises(ValueError, match='transport workspaces'):
+        runtime.attach(rejected)
+    assert runtime.used == runtime.resident == expected_resident
+    assert len(runtime.communications) == accepted_groups
+    assert getattr(rejected, 'runtime', None) is None
+    runtime.reset()
+    assert runtime.used == runtime.resident == expected_resident
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='Symmetric transport needs Blackwell')
+@pytest.mark.parametrize('budget_mb', [1024, 1536, 2048])
+@pytest.mark.parametrize('workspace_mb', [128, 256, 512])
+def test_symmetric_workspace_geometry_preserves_lookup_and_gradients(budget_mb, workspace_mb):
+    """Independent workspace sizes run real duplicate-row lookups and deferred writes."""
+    Utils.initialize_distributed()
+    if dist.get_world_size() != 4:
+        pytest.skip('Requires four row shards')
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    model = EPShardedMultiTableEmbedding(
+        _config(),
+        (17, 7),
+        256,
+        _config().init_method,
+        ep_group=dist.group.WORLD,
+        communication_backend='symmetric',
+    ).cuda()
+    runtime = embedding_impl.EngramRuntime(
+        budget_mb, communication_workspace_mb=workspace_mb, defer_grad_transfer=True
+    )
+    runtime.attach(model)
+    with torch.no_grad():
+        for index, table in enumerate(model.tables):
+            rows = torch.arange(table.row_start, table.row_end, device='cuda')
+            table.weight.copy_((rows + 100 * index + 1)[:, None].expand_as(table.weight))
+            table.weight.main_grad = torch.zeros_like(table.weight)
+    ids = torch.tensor([[0, 0], [16, 6], [0, 0], [7, 3]], device='cuda')
+    try:
+        tickets = runtime.prepare([(model, ids), (model, ids.flip(0))])
+        for ticket, addresses in zip(tickets, (ids, ids.flip(0))):
+            runtime.prefetch_ticket(ticket)
+            output = runtime.consume(ticket)
+            expected = addresses + torch.tensor([1, 101], device='cuda')
+            torch.testing.assert_close(
+                output, expected[..., None].expand_as(output).float(), rtol=0, atol=0
+            )
+            output.sum().backward()
+        runtime.finish_deferred_gradients()
+        for index, table in enumerate(model.tables):
+            counts = torch.bincount(ids[:, index], minlength=table.global_num_embeddings)
+            expected = (counts[table.row_start : table.row_end] * 8)[:, None]
+            torch.testing.assert_close(
+                table.weight.main_grad, expected.expand_as(table.weight).float(), rtol=0, atol=0
+            )
+        workspace_bytes = workspace_mb * 1024**2
+        buffer = model.communication.device_transport.buffer
+        assert model.communication.workspace_bytes == workspace_bytes
+        assert buffer.numel() * buffer.element_size() == workspace_bytes
+        assert runtime.resident - runtime.metadata_resident == workspace_bytes
+        assert runtime.used == runtime.resident
+        assert runtime.peak <= runtime.budget == budget_mb * 1024**2
+    finally:
+        runtime.close()
+
+
 @pytest.mark.parametrize(
     'field,value,backend',
     [
@@ -1393,6 +3876,13 @@ def test_prefetch_eviction_and_main_grad_accumulation():
         ('prefetch', 1, 'nccl'),
         ('defer_grad_transfer', 'true', 'nccl'),
         ('buffer_budget_mb', 0, 'nccl'),
+        ('communication_workspace_mb', 0, 'nccl'),
+        ('communication_workspace_mb', -1, 'nccl'),
+        ('communication_workspace_mb', True, 'nccl'),
+        ('communication_workspace_mb', False, 'nccl'),
+        ('communication_workspace_mb', 1.5, 'nccl'),
+        ('communication_workspace_mb', '256', 'nccl'),
+        ('communication_workspace_mb', None, 'nccl'),
         # The lookup runtime plans on the host; the static backend never uses it.
         ('prefetch', True, 'static'),
         ('defer_grad_transfer', True, 'static'),
@@ -1542,7 +4032,12 @@ def test_independent_engram_groups_lookup_gradients_and_optimizer_owners(use_lay
 @pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not _IS_BLACKWELL, reason='MXFP8 needs Blackwell')
 @pytest.mark.parametrize('communication_backend', ['nccl', 'hybridep', 'symmetric'])
-def test_prefetched_mxfp8_deferred_gradient_ddp(communication_backend):
+@pytest.mark.parametrize('microbatches', [1, 2])
+@pytest.mark.parametrize('buffer_pressure', [False, True])
+@pytest.mark.parametrize('bulk_prepare', [False, True])
+def test_prefetched_mxfp8_deferred_gradient_ddp(
+    communication_backend, microbatches, buffer_pressure, bulk_prepare
+):
     """Real FP8 storage, independent shards and DDP's external gradient readiness."""
     from megatron.core.process_groups_config import create_row_parallel_groups
 
@@ -1574,21 +4069,40 @@ def test_prefetched_mxfp8_deferred_gradient_ddp(communication_backend):
         assert ddp.buffers == [] and ddp.expert_parallel_buffers == []
         ddp.zero_grad_buffer()
         ids = torch.tensor([[[0], [0], [197], [dist.get_rank()]]], device='cuda')
-        ticket = runtime.prefetch(embedding, ids)
+        if bulk_prepare:
+            tickets = runtime.prepare([(embedding, ids) for _ in range(microbatches)])
+            for ticket in tickets:
+                runtime.prefetch_ticket(ticket)
+        else:
+            tickets = [runtime.prefetch(embedding, ids) for _ in range(microbatches)]
         consumer = torch.cuda.Stream()
         consumer.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(consumer):
-            activation = runtime.consume(ticket, 64)
-            activation.dequantize()[:2].sum().backward()
-        assert weight.grad is None and torch.count_nonzero(weight.main_grad) == 0
+            if buffer_pressure:
+                runtime.budget = runtime.resident + max(
+                    ticket.gradient_capacity + ticket.gradient_scratch for ticket in tickets
+                )
+                # Flush real gradients while a later ticket still owns a read
+                # of the published tables, including payload eviction/refetch.
+                for ticket in tickets:
+                    runtime.prefetch_ticket(ticket)
+                    runtime.consume(ticket, 64).dequantize()[:2].sum().backward()
+            else:
+                activations = [runtime.consume(ticket, 64) for ticket in tickets]
+                for activation in activations:
+                    activation.dequantize()[:2].sum().backward()
+        assert weight.grad is None
         ddp.start_grad_sync()
         for bucket in ddp.bucket_groups_by_domain['engram']:
             assert bucket.grad_reduce_handle is None
         ddp.finish_grad_sync()
+        assert not runtime.routes and not runtime.pending
+        assert runtime.used == runtime.resident
         full_grad = torch.zeros(198, 32, device='cuda')
         full_grad[0] += 2
         full_grad[197] += 1
         full_grad[:4] += 0.25
+        full_grad *= microbatches
         table = embedding.tables[0]
         torch.testing.assert_close(
             weight.main_grad[: table.local_num_embeddings],
@@ -1597,10 +4111,86 @@ def test_prefetched_mxfp8_deferred_gradient_ddp(communication_backend):
             atol=0,
         )
         assert torch.count_nonzero(weight.main_grad[table.local_num_embeddings :]) == 0
+        runtime.reset()
         assert runtime.used == runtime.resident
         runtime.close()
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_ddp_publishes_initialized_deferred_targets_and_invalidates_offload():
+    """Publish after every buffer reset/restore, and invalidate before storage release."""
+    events = []
+    parameters = [torch.nn.Parameter(torch.ones(2, 2)) for _ in range(3)]
+
+    class Producer:
+        def __init__(self, index):
+            self.index = index
+
+        def reset(self):
+            events.append(('reset', self.index))
+
+        def mark_gradients_initialized(self, params):
+            assert tuple(params) == (parameters[self.index],)
+            assert all(torch.count_nonzero(param.main_grad) == 0 for param in parameters[:2])
+            events.append(('publish', self.index))
+
+        def invalidate_gradients(self, params):
+            assert tuple(params) == (parameters[self.index],)
+            assert all(param.main_grad is not None for param in parameters[:2])
+            events.append(('invalidate', self.index))
+
+    class Buffer:
+        nccl_mem_pool = None
+        nccl_grad_pool_is_separate = False
+
+        def __init__(self, index):
+            self.index = index
+            parameters[index].main_grad = torch.ones_like(parameters[index])
+
+        def reset(self):
+            parameters[self.index].main_grad.zero_()
+            events.append(('zero', self.index))
+
+        def offload_to_cpu(self, *, move_params, move_grads):
+            assert not move_params and move_grads
+            parameters[self.index].main_grad = None
+            events.append(('offload', self.index))
+
+        def reload_from_cpu(self, *, move_params, move_grads):
+            assert not move_params and move_grads
+            parameters[self.index].main_grad = torch.zeros_like(parameters[self.index])
+            events.append(('restore', self.index))
+
+    ddp = object.__new__(DistributedDataParallel)
+    torch.nn.Module.__init__(ddp)
+    ddp.config = SimpleNamespace(cuda_graph_impl='none')
+    ddp.params_with_grad = parameters
+    ddp.deferred_grad_params = parameters[:2]
+    ddp.deferred_grad_producers = (Producer(0), Producer(1))
+    for parameter, producer in zip(parameters, ddp.deferred_grad_producers):
+        parameter.deferred_grad_producer = producer
+    ddp.buffers_by_domain = {'engram': [Buffer(0), Buffer(1)]}
+    ddp.bucket_groups_by_domain = {
+        'engram': [SimpleNamespace(reset=lambda: events.append(('bucket', 0)))]
+    }
+    ddp.zero_grad_buffer()
+    assert events == [
+        ('reset', 0),
+        ('reset', 1),
+        ('zero', 0),
+        ('zero', 1),
+        ('bucket', 0),
+        ('publish', 0),
+        ('publish', 1),
+    ]
+    assert not ddp._deferred_grads_finished
+    events.clear()
+    ddp.offload_grad_buffers(synchronize=False, empty_cache=False)
+    assert events == [('invalidate', 0), ('invalidate', 1), ('offload', 0), ('offload', 1)]
+    events.clear()
+    ddp.restore_grad_buffers(synchronize=False)
+    assert events == [('restore', 0), ('restore', 1), ('publish', 0), ('publish', 1)]
 
 
 def test_deferred_producer_finishes_before_ddp_reduction():
@@ -1636,15 +4226,45 @@ class _ReferenceDeviceTransport:
 
     def __init__(self, group):
         self.group = group
+        self.exchanges = []
+
+    def _initialize(self, device, workspace_bytes):
+        pass
+
+    def _table_changes(self, entries):
+        return [False] * len(entries)
+
+    def _register_tables_batch(self, entries, *, changed=None):
+        return [None] * len(entries)
 
     def exchange(self, source, recv, send, plan, workspace_bytes):
+        self.exchanges.append((source.dtype, source.shape[1]))
         output = source.new_empty((sum(recv), *source.shape[1:]))
         dist.all_to_all_single(output, source.contiguous(), recv, send, group=self.group)
         return output
 
-    def lookup(self, key, data, scales, requests, send, recv, plans, workspace_bytes):
+    def lookup(
+        self,
+        key,
+        data,
+        scales,
+        requests,
+        send,
+        recv,
+        plans,
+        workspace_bytes,
+        *,
+        registration=None,
+        owner_requests=None,
+        table_read_token=None,
+    ):
         assert not scales
-        received = self.exchange(requests, recv, send, plans[0], workspace_bytes)
+        assert table_read_token is None
+        received = (
+            self.exchange(requests, recv, send, plans[0], workspace_bytes)
+            if owner_requests is None
+            else owner_requests
+        )
         result = data[0].new_empty((sum(recv), data[0].shape[1]))
         for table, weight in enumerate(data):
             mask = received[:, 0] == table
@@ -1655,7 +4275,9 @@ class _ReferenceDeviceTransport:
         pass
 
 
-def _direct_request_runtime_worker(rank, path, defer):
+def _direct_request_runtime_worker(
+    rank, path, defer, bulk_prepare, cache_budget=4096, evict_routes=False
+):
     dist.init_process_group('gloo', init_method='file://' + path, rank=rank, world_size=4)
     try:
         with patch.object(
@@ -1677,34 +4299,129 @@ def _direct_request_runtime_worker(rank, path, defer):
                 table.weight.copy_(full[table.row_start : table.row_end])
         runtime = embedding_impl.EngramRuntime(1, defer_grad_transfer=defer)
         runtime.attach(model)
-        tickets, expected, gradients = [], [], []
+        runtime.budget = runtime.resident + cache_budget
+        tickets, expected, gradients, lookups = [], [], [], []
         full_grad = [torch.zeros_like(full) for full in reference]
         for step in range(3):
             # Rank 0 asks for no rows; the smaller table has two empty owners.
             rows = torch.arange(0 if rank == 0 else 11 + rank)
             ids = torch.stack(((rows + step) % 7, rows % 2), dim=-1)
-            ticket = runtime.prefetch(model, ids)
-            assert ticket.requests.shape[0] == sum(ticket.send_splits)
-            tickets.append(ticket)
+            if bulk_prepare:
+                lookups.append((model, ids))
+            else:
+                tickets.append(runtime.prefetch(model, ids))
             expected.append(torch.stack([full[ids[:, i]] for i, full in enumerate(reference)], 1))
             grad = torch.arange(ids.numel() * 4).reshape(*ids.shape, 4).float() / 31
             gradients.append(grad)
             for i in range(2):
                 full_grad[i].index_add_(0, ids[:, i], grad[:, i])
+        if bulk_prepare:
+            tickets = runtime.prepare(lookups)
+        transport = model.communication.device_transport
+        if bulk_prepare and cache_budget == 4096:
+            assert all(ticket.owner_requests is not None for ticket in tickets)
+            assert transport.exchanges == [(torch.int64, 2)]
+        if cache_budget == 1024:
+            assert all(ticket.owner_requests is None for ticket in tickets)
+        if evict_routes:
+            assert runtime.peak <= runtime.budget
+            runtime.budget = runtime.resident + 1024
+            runtime.peak = runtime.used
+        for ticket in tickets:
+            assert ticket.requests.shape[0] == sum(ticket.send_splits)
+        delivered = set()
         for step in (1, 0, 2):
             output = runtime.consume(tickets[step])
             torch.testing.assert_close(output, expected[step], rtol=0, atol=0)
+            output.backward(gradients[step], retain_graph=True)
+            if step == 1 and defer and bulk_prepare and cache_budget == 4096 and not evict_routes:
+                # Every rank must choose the same early delivery even though
+                # rank zero has no requests and some shards own no table rows.
+                budget, peak = runtime.budget, runtime.peak
+                runtime.budget = runtime.used + tickets[step].gradient_scratch
+                runtime.peak = runtime.used
+                runtime.prefetch_ticket(tickets[0])
+                assert tickets[0].payload is not None and not runtime.pending
+                assert runtime.peak <= runtime.budget
+                runtime.budget, runtime.peak = budget, max(peak, runtime.peak)
+            # Completed deliveries release their optional cache. Other tickets
+            # retain theirs; a repeated backward uses the original request IDs.
+            runtime.finish_deferred_gradients()
+            delivered.add(step)
+            assert tickets[step].owner_requests is None
+            assert tickets[step].gradient_order is None
+            assert tickets[step].route_capacity == 0
+            if bulk_prepare and cache_budget == 4096 and not evict_routes:
+                assert all(
+                    ticket.owner_requests is not None
+                    for i, ticket in enumerate(tickets)
+                    if i not in delivered
+                )
             output.backward(gradients[step])
         runtime.finish_deferred_gradients()
+        if bulk_prepare and cache_budget == 4096 and not evict_routes:
+            # First backwards use cached IDs; repeated backwards send packets.
+            assert transport.exchanges.count((torch.int64, 2)) == 1
+            assert sum(dtype == torch.uint8 for dtype, _ in transport.exchanges) == 3
+        assert runtime.peak <= runtime.budget
+        assert not runtime.routes
+        assert runtime.used == runtime.resident
+        runtime.reset()
+        assert runtime.used == runtime.resident
+        with pytest.raises(RuntimeError, match='earlier training step'):
+            output.backward(gradients[step])
         for table, full in zip(model.tables, full_grad):
             dist.all_reduce(full)
-            torch.testing.assert_close(table.weight.grad, full[table.row_start : table.row_end])
+            torch.testing.assert_close(table.weight.grad, 2 * full[table.row_start : table.row_end])
         runtime.close()
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize('defer', [False, True])
-def test_direct_request_runtime_gradient_packets(defer):
+@pytest.mark.parametrize(
+    'bulk_prepare,cache_budget,evict_routes',
+    [
+        (False, 4096, False),
+        (True, 4096, False),
+        (True, 1024, False),
+        (True, 1400, False),
+        (True, 4096, True),
+    ],
+)
+def test_direct_request_runtime_gradient_packets(defer, bulk_prepare, cache_budget, evict_routes):
     with tempfile.TemporaryDirectory() as directory:
-        mp.spawn(_direct_request_runtime_worker, args=(directory + '/rendezvous', defer), nprocs=4)
+        mp.spawn(
+            _direct_request_runtime_worker,
+            args=(directory + '/rendezvous', defer, bulk_prepare, cache_budget, evict_routes),
+            nprocs=4,
+        )
+
+
+@pytest.mark.parametrize(
+    'device',
+    [
+        'cpu',
+        pytest.param(
+            'cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+        ),
+    ],
+)
+def test_accumulate_embedding_rows_reuses_subset_order(device):
+    # Order selects one table's non-contiguous rows from a shared gradient buffer.
+    rows = torch.tensor([2, 0, 2, 1, 2, 0], device=device)
+    gradients = torch.arange(42, device=device).reshape(6, 7).float() / 13
+    order = torch.tensor([5, 0, 2, 4], device=device)
+    expected = torch.ones((4, 7), device=device)
+    expected[0] += gradients[5]
+    expected[2] += gradients[[0, 2, 4]].sum(0)
+    previous = None
+    for _ in range(3):
+        actual = torch.ones_like(expected)
+        embedding_impl._accumulate_embedding_rows(actual, rows, gradients, order=order)
+        torch.testing.assert_close(actual, expected)
+        if previous is not None:
+            assert torch.equal(actual.view(torch.uint8), previous.view(torch.uint8))
+        previous = actual
+    embedding_impl._accumulate_embedding_rows(actual, rows, gradients, order=order[:0])
+    assert torch.equal(actual, previous)

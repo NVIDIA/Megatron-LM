@@ -78,11 +78,40 @@ be enabled independently. The original lookup remains available when both are
 off with the NCCL or HybridEP backend; the static backend below requires both
 off. Prefetch stages token/THD metadata before
 the PP schedule, shares it across VPP chunks, deduplicates each batch's requests,
-and carries a ticket to the matching consumer. Lookup runs outside full
+and batches route counts and symmetric window validation for each local chunk's
+schedule. CUDA/Triton request preparation uses fixed-capacity sorting and compaction:
+unique lengths stay on the GPU until the existing batched count readback. Tickets
+then keep exact-sized request buffers, rather than padded backing allocations.
+The native fallback retains its dynamic deduplication. Prepared tickets retain
+the published table storage for that training step; payloads are still fetched by
+the bounded one-microbatch lookahead. Each
+new schedule checks for storage replacement on every shard after completing
+parameter publication. With the symmetric backend, preparation also exchanges
+request IDs in bounded batches and caches owner-side IDs and sorting indices.
+Forward and backward reuse these routes, so the first backward sends only gradients.
+Completed delivery releases each ticket's owner cache after its last queued or in-flight
+gradient, restoring budget for later prefetches and merged transfers. A subsequent backward through a
+retained graph uses the original requester IDs and sends ID-plus-gradient packets.
+Standalone lookup keeps its per-call validation.
+Tickets are carried to the matching consumer. Lookup runs outside full
 recomputation and partial CUDA graphs; projection and gating retain their normal
 recompute behavior. Deferred backward coalesces queued microbatches per table,
-delivers row gradients to their owners, then lets DDP reduce replicas. Only the
-static backend below can be captured, by full-iteration CUDA graphs.
+delivers row gradients to their owners, then lets DDP reduce replicas.
+CUDA reservations can submit these writes early when the current allocation fits
+but another equal allocation would exhaust the buffer budget. Submission does not
+join the caller to the transport stream. Deferred CUDA gradients use one resident
+byte arena shared by the local tables. FIFO retirement returns ranges to that arena;
+the next producer waits on their completion events on its GPU stream before reusing
+the same storage. The arena remains charged even when all ranges are free. Final
+gradient publication makes the DDP caller stream wait for owner writes without
+blocking the CPU. The arena survives schedule resets; growth for a larger schedule
+and resource destruction can still synchronize before releasing old storage.
+Initialize or zero table gradients before reservations can submit pending writes.
+Lookup and gradient delivery continue to share one transport stream; this permits
+overlap with independent model computation, not simultaneous lookup and gradient
+transport. Scheduling does not depend on rank-local event polling.
+
+Only the static backend below can be captured by full-iteration CUDA graphs.
 
 `communication_backend: "static"` keeps the exact lookup but plans nothing on the
 host, so `--cuda-graph-impl full_iteration` can capture it. Each hash column of a
@@ -114,12 +143,43 @@ requires `--cuda-graph-warmup-steps` of at least 1. The exchange carries about
 24 columns, 3.6x for 64 shards. Keep the shard group (EP, or `parallel_size`)
 within one NVLink domain.
 
-`buffer_budget_mb` bounds the runtime's reserved row-payload/gradient capacity,
-shared across local tables and VPP chunks. Pressure flushes pending gradients
-and evicts optional prefetch payloads, which can be fetched again. It does not
-bound model activations, saved request routes, transient tensor operations,
+`buffer_budget_mb` bounds cached owner routes and reserved row-payload/gradient capacity,
+shared across local tables and VPP chunks. For the symmetric backend it also includes
+`communication_workspace_mb` (default 256 MiB) per distinct shared transport.
+Configure the two independently: increasing the total budget does not resize the
+communication workspace. For example, `buffer_budget_mb: 1536` with
+`communication_workspace_mb: 256` adds 512 MiB for runtime buffers while keeping
+transport geometry unchanged. The workspace is charged once for tables sharing
+the same transport and must leave room in the total budget for runtime buffers.
+NCCL and HybridEP do not use this symmetric workspace setting.
+Pressure flushes pending gradients
+and evicts optional prefetch payloads, which can be fetched again. If necessary,
+owner-route caches are reclaimed and delivery falls back to ID-plus-gradient
+packets. The budget does not bound model activations, saved requester routes,
+transient tensor operations,
 DDP/optimizer storage or opaque NCCL/HybridEP allocations. A single lookup that
 cannot fit raises an error requesting a larger budget; rows are never dropped.
+Payloads and the persistent CUDA gradient arena are charged separately while resident;
+CPU and nondeferred paths retain per-gradient reservations.
+Prefetch skips optional loading when the remaining space cannot hold its payload
+and transfer scratch. Delivering pooled gradients does not release the resident
+arena's budget. CPU/nonpooled gradients can still be delivered early to make room.
+Already prefetched payloads are kept; a skipped load waits until consumption.
+Lookup/transfer scratch is shared rather than reserved for every live ticket;
+gradient admission leaves enough room for delivery, and coalesced exchanges are
+split when their concatenation and packet buffers would exceed the budget.
+Symmetric gradient delivery releases outgoing packets before decoding and reads
+received gradients through packet-backed views. Its scratch reservation covers
+the larger of the exchange and receive-regrouping peaks, including request IDs
+and row-order tensors.
+Cached routes use sorted indices to accumulate from the received gradient buffer,
+without copying it into table order. Eligible cached FP32 batches send directly
+from the original gradient tensors through small segment descriptors, avoiding
+a concatenated outgoing gradient buffer. Their reservation covers received rows,
+IDs and stable sorting scratch; fallback paths retain their larger bounds.
+Fallback coalesced symmetric gradients are written directly into the final
+outgoing packet.
+All decisions use group-wide row bounds, including empty or skewed shards.
 
 The experimental `communication_backend: "symmetric"` binds NCCL4Py + CuTe DSL.
 Within an NCCL LSA domain it reads registered table rows directly. Cross-domain
@@ -127,9 +187,18 @@ requests, packed FP8 bytes/scales and gradients use GIN. Two receive slots per
 sender bound staging memory; GPU completion signals protect slot reuse, without
 per-chunk host launches or collectives. The existing Triton activation repack is
 reused; sorted duplicate gradients are accumulated by one Triton writer per row.
-Count planning and table-registration metadata still use host collectives per
-lookup. Registration is reused while parameter storage is unchanged,
-and collectively refreshed if an optimizer/DDP operation replaces an allocation.
+Standalone count planning uses a collective per lookup; prepared schedules batch
+the counts and registration change flags. Full object metadata is exchanged only
+when any rank's storage signature changes. Registration is reused while storage
+is unchanged and collectively refreshed after an optimizer/DDP allocation change.
+Prepared schedules exchange storage-change flags alongside route counts, using
+the same collective and host readback. A batched GPU kernel builds forward and
+reverse split descriptors, retained with their CuTe views until schedule reset.
+Standalone and merged routes upload descriptors asynchronously and reuse them
+for the route lifetime. Descriptor storage is included in the runtime budget.
+Lookup derives peers from split intervals without materializing a peer vector.
+Aligned 1024-byte rows use 128-bit vector copies with 32 words per thread;
+other row widths and unaligned views retain the scalar copy path.
 
 This requires `nccl4py >= 0.6.0`, CuTe DSL, and matching NCCL headers/runtime/device
 bitcode. Prefer CuTe DSL 4.8.1: its
@@ -142,17 +211,50 @@ NCCL4Py 0.6.0 and NCCL 2.32.3.
 If setting `NCCL_HOME`, it must identify that same NCCL installation with
 `lib/libnccl_device.bc`.
 Cross-domain operation requires full-peer GIN connectivity; LSA-only groups do
-not require GIN. Table allocations must be registerable CUDA VMM memory, e.g.
+not require GIN. Table windows are registered on an LSA subcommunicator; only
+the bounded communication workspace needs global GIN registration. This avoids
+imposing network-specific memory-registration requirements on entire tables.
+Table allocations must be registerable CUDA VMM memory, e.g.
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`; tables are never shadow-copied.
 PyTorch storage starts need not be 4-KiB aligned. Window registration queries the
 underlying CUDA mapping, registers from its base, and records each table's full
 offset from that window so LSA reads handle different suballocations on peers.
 The borrowed window buffer retains the original storage;
 allocation queries and registration are cached until storage changes.
+
+With prefetch and standard DDP, `pretrain_hybrid.py` publishes tables once per
+forward/backward schedule and releases all readers before parameter updates,
+including after forward-only execution. This covers noninterleaved PP; VPP and
+FSDP retain per-lookup fences because they can republish parameters mid-schedule.
+Gradient buffer-pressure flushes do not release table readers. Standalone calls
+retain per-lookup fences by default; library callers opting into
+`EngramRuntime.prepare(..., hold_table_reads=True)` must call
+`finish_table_reads()` after all readers and before any parameter mutation.
+No new training argument is required.
+
+Prepared payloads in a held table-read scope reuse the preparation stream
+dependency instead of joining the caller before every lookup. Deferred gradients
+reuse event dependencies already established on each consumer stream, and arena
+pressure reclaims already-submitted ranges before flushing pending gradients.
+DDP publishes `main_grad` initialization after buffer zeroing or restoration and
+invalidates it before offload; these per-parameter publications survive route
+resets and shared-runtime VPP staging. Standalone callers without an initialization
+publication retain the caller-stream wait, including late target zeroing.
+Arena reuse waits only for readers of the allocated bytes; adjacent free ranges
+remain allocatable together even when their completion events differ. Repeated
+finish/reset calls reuse the caller's join until the runtime queues more work.
+The runtime stream is owned by `EngramRuntime`; external work must not be queued
+directly on it. Steady preparation reuses its publication dependency when the
+gradient arena is unchanged; first allocation and resizing retain their joins.
+
 Workspace is included in `buffer_budget_mb`; NCCL's internal allocations are not.
-Transfers split each peer's rows across up to 32 independent stripes, using
-separate credits and slots within the same workspace budget. Small budgets use
-fewer stripes. Barrier and exchange executables are cached explicitly so steady
+Transfers split each peer's rows into independent stripes, using separate credits
+and slots within the same workspace budget. CPU proxy GIN uses up to 32 CTAs,
+prioritizing concurrent peers over stripes per peer: 32 or more shards use 32
+peer channels with one stripe, while smaller groups use up to eight stripes.
+LSA-only groups and other GIN types use up to four peer channels and 32 stripes.
+Small budgets use fewer stripes without growing the workspace.
+Barrier and exchange executables are cached explicitly so steady
 state calls avoid CuTe auto-JIT argument processing; row counts and row widths
 remain dynamic. These changes require no training arguments.
 Use `EngramRuntime.close()` before destroying the row groups when explicitly
@@ -169,6 +271,36 @@ FP8 row lookup, gradient transfer and repeated-row accumulation. Its runtime
 mode includes deduplication, FP8 activation repacking, autograd and deferred
 gradient delivery for two embedding modules. It excludes Engram projections,
 DDP and the optimizer, so its results are not training iteration times.
+Runtime mode uses one physical table per module, one-microbatch lookahead and
+both forwards before backward. Dense upstream gradients follow the row-reduction
+kernel path used by projection backward; a summed scalar would supply zero
+strides and measure the dynamic torch fallback instead.
+JSON also reports prefetch/consume payload loads, prefetch/early/pressure/final gradient
+exchanges, merge sizes, count collectives, table barriers and registration
+checks/metadata gathers, plus prepared and remaining owner-route counts and bytes.
+It also counts gradient submissions, pressure/final retirement calls and peak
+in-flight batches/gradient capacity. Retirement of pooled CUDA gradients only
+releases logical ranges; their physical storage stays resident. Retirement host
+time therefore measures bookkeeping rather than GPU completion, and is not a
+measurement of the GPU critical path.
+Runtime mode batches metadata preparation for the complete schedule; use
+`--incremental-metadata` to compare per-lookup preparation with the same payload
+lookahead and budget.
+Memory fields take the maximum across ranks; `device_used_gib` is sampled at
+the end of the measurement, not a continuously sampled device-memory peak.
+For a runtime-budget comparison, keep `--workspace-mb=256` fixed and compare
+`--buffer-budget-mb=1024` with `--buffer-budget-mb=2048`. Without that optional
+override, the runtime budget is four times `--workspace-mb`; changing both at
+once also changes transport capacity.
+Use the same per-rank CPU/NUMA binding as training for timing comparisons.
+For message-granularity sweeps, set `--stripes` to `32`, `8`, `4`, and `1` in separate runs
+with the same `--workspace-mb` and `--channels`. Both benchmark modes default to
+the production topology choice; `--channels` and `--stripes` explicitly override
+it. Small workspaces may reduce the stripe cap further. Training selects the
+geometry automatically without a new argument.
+Transport mode also measures request, FP8 payload and gradient exchanges against
+NCCL, with byte-exact checks. Request/payload timings include a remote-only
+variant matching lookup's LSA bypass; NCCL timings include all peers.
 
 Run inside the training container, with registerable CUDA allocations:
 
@@ -186,11 +318,11 @@ Defaults are 4096 tokens, 24 tables, 256 columns and 125024 rows **per shard**.
 The per-GPU table working set stays fixed when changing world size; smaller jobs
 therefore have fewer global rows. Runtime mode also accepts `nccl` and `hybridep`
 for comparisons. JSON contains warm steady-state samples, the maximum rank's
-wall/submission/CUDA times, rank-0 memory statistics, and the transport's actual
-LSA/GIN topology. Transport mode records cold initialization and lookup separately
-and checks returned bytes against exact references before timing. Use nodes from
-different NVLink domains to qualify GIN; node count alone does not establish the
-communication path.
+wall/submission/CUDA times, memory statistics reduced across all ranks, and the
+transport's actual LSA/GIN topology. Transport mode records cold initialization
+and lookup separately and checks returned bytes against exact references before
+timing. Use nodes from different NVLink domains to qualify GIN; node count alone
+does not establish the communication path.
 
 For PP/VPP, insert `|` at explicit stage/chunk boundaries. The builder creates
 one typed pipeline control group per replica and reuses it for virtual chunks.

@@ -103,7 +103,10 @@ def _config(**overrides):
 @pytest.mark.internal
 @pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not _IS_BLACKWELL, reason='NCCL device transport needs Blackwell')
-def test_engram_device_exchange_replays():
+@pytest.mark.parametrize('channels,stripes', [(None, None), (4, 8), (32, 1)])
+@pytest.mark.parametrize('width', [1024, 1040])
+@pytest.mark.parametrize('segmented', [False, True])
+def test_engram_device_exchange_replays(channels, stripes, width, segmented):
     """Striped transfers reuse both slots under competing stream work, byte for byte."""
     pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
     from megatron.core.ops.engram import EngramDeviceTransport
@@ -114,30 +117,161 @@ def test_engram_device_exchange_replays():
     if size < 2:
         pytest.skip('Needs at least two row shards')
     transport = EngramDeviceTransport(group)
+    if channels is not None:
+        transport.channels = min(channels, size)
+    transport.max_stripes = stripes
     counts = torch.tensor([[153 + (src + dst) % 7 for dst in range(size)] for src in range(size)])
     send, recv = counts[rank].tolist(), counts[:, rank].tolist()
+    # Bounded slots force several rounds for 1040-byte packets, including when
+    # the topology selects the peer/stripe geometry automatically.
+    channel_bound = min(channels or 32, size)
+    workspace = (4096 * 2 * (size + channel_bound) + size * 32) * (stripes or 8)
+    source = torch.randint(256, (sum(send), width), device='cuda', dtype=torch.uint8)
+    sources, input_splits, packed = (source,), send, source
+    if segmented:
+        sources = (source, source.roll(1, dims=0))
+        input_splits = [send, send]
+        parts = [values.split(send) for values in sources]
+        packed = torch.cat([part[peer] for peer in range(size) for part in parts])
+        counts = counts * len(sources)
+        send, recv = counts[rank].tolist(), counts[:, rank].tolist()
     plan = SimpleNamespace(peer_counts=counts, max_rows=int(counts.sum(1).max()))
-    # Eight stripes with 4 KiB slots force several rounds for 1040-byte packets.
-    workspace = (4096 * 2 * (size + transport.channels) + size * 32) * 8
-    source = torch.randint(256, (sum(send), 1040), device='cuda', dtype=torch.uint8)
-    expected = source.new_empty((sum(recv), 1040))
-    torch.distributed.all_to_all_single(expected, source, recv, send, group=group)
+    expected = source.new_empty((sum(recv), width))
+    torch.distributed.all_to_all_single(expected, packed, recv, send, group=group)
 
-    def exchange(values):
-        return transport.exchange(values, recv, send, plan, workspace)
+    def exchange(*values):
+        return transport.exchange(
+            values if segmented else values[0], recv, input_splits, plan, workspace
+        )
 
     try:
-        assert bytes_equal(exchange(source), expected)
-        assert transport.stripes == 8
+        assert bytes_equal(exchange(*sources), expected)
+        if stripes is not None:
+            assert transport.stripes == stripes
         assert_replays_bit_exact(
             exchange,
-            (source,),
+            sources,
             backward=False,
             contention=True,
             what='Engram striped LSA/GIN row exchange',
         )
     finally:
         transport.close()
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason='NCCL device transport needs Blackwell')
+@pytest.mark.parametrize('fp8_bytes', [False, True])
+def test_engram_owner_gather_lookup_replays(fp8_bytes):
+    """Replay direct local reads and fused owner-to-slot gathers with stable windows."""
+    pytest.importorskip('nccl.core.device.cute', exc_type=ImportError)
+    from nccl.core.interop import torch as nccl_torch
+
+    from megatron.core.ops.engram import EngramDeviceTransport
+
+    Utils.initialize_distributed()
+    group = torch.distributed.group.WORLD
+    rank, size = torch.distributed.get_rank(group), torch.distributed.get_world_size(group)
+    if size < 2:
+        pytest.skip('Needs at least two row shards; multiple nodes exercise GIN')
+    transport = EngramDeviceTransport(group)
+    transport.channels = transport.max_stripes = 1
+    workspace = 4096 * 2 * (size + 1) + size * 32
+    dtype, width, table_rows = torch.uint8 if fp8_bytes else torch.bfloat16, 256, 17
+    data, scales = [], []
+    for table in range(2):
+        storage = nccl_torch.empty((table_rows + rank + 1, width), dtype=dtype, device='cuda')
+        values = storage[rank + 1 :]
+        values.copy_(
+            (
+                torch.arange(values.numel(), device='cuda').reshape(values.shape)
+                + rank * 17
+                + table * 31
+            ).to(dtype)
+        )
+        data.append(values)
+        if fp8_bytes:
+            storage = nccl_torch.empty(
+                (table_rows + 1, 8 + rank * 4), dtype=torch.uint8, device='cuda'
+            )
+            storage.fill_(rank + table + 120)
+            scales.append(storage[1:])
+    # Rank zero requests nothing but still serves owners on other ranks. Every
+    # nonempty peer interval exceeds two 4-KiB slots for either payload format.
+    counts = torch.tensor([[53 + (src + dst) % 7 for dst in range(size)] for src in range(size)])
+    counts[0].zero_()
+    send, recv = counts[rank].tolist(), counts[:, rank].tolist()
+    plans = (
+        SimpleNamespace(peer_counts=counts, max_rows=int(counts.sum(1).max())),
+        SimpleNamespace(peer_counts=counts.T.contiguous(), max_rows=int(counts.sum(0).max())),
+    )
+    index = torch.arange(sum(send), device='cuda')
+    requests = torch.stack((index % 2, index % 7), dim=1)
+    key = object()
+    try:
+        transport._initialize(requests.device, workspace)
+        registration = transport._register_tables_batch([(key, data, scales)])[0]
+
+        def lookup(ids):
+            # The replay helper clones ids; registered tables deliberately stay
+            # outside its inputs so their windows and storage remain valid.
+            return transport.lookup(
+                key, data, scales, ids, send, recv, plans, workspace, registration=registration
+            )
+
+        expected_rows = []
+        row_index = 0
+        for peer, count in enumerate(send):
+            for _ in range(count):
+                table, row = row_index % 2, row_index % 7
+                values = (torch.arange(width) + row * width + peer * 17 + table * 31).to(dtype)
+                parts = [values.view(torch.uint8)]
+                if fp8_bytes:
+                    parts.append(torch.full((8,), peer + table + 120, dtype=torch.uint8))
+                expected_rows.append(torch.cat(parts))
+                row_index += 1
+        reference = (
+            torch.stack(expected_rows)
+            if expected_rows
+            else torch.empty(
+                (0, width * dtype.itemsize + (8 if fp8_bytes else 0)), dtype=torch.uint8
+            )
+        )
+        assert bytes_equal(lookup(requests).cpu(), reference)
+        assert_replays_bit_exact(
+            lookup,
+            (requests,),
+            backward=False,
+            contention=True,
+            what='Engram prepared BF16/FP8 owner gather into LSA/GIN send slots',
+        )
+    finally:
+        transport.close()
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+def test_engram_unique_owner_routes_replay():
+    """Fused owner keys and decoded requests replay under side-stream contention."""
+    pytest.importorskip('triton')
+    sizes, peers = (3, 17, 257), 8
+    module = SimpleNamespace(
+        ep_size=peers,
+        tables=[None] * len(sizes),
+        table_sizes=sizes,
+        table_row_base=torch.tensor([size // peers for size in sizes], device='cuda'),
+        table_row_remainder=torch.tensor([size % peers for size in sizes], device='cuda'),
+    )
+    ids = torch.arange(4101, device='cuda').reshape(-1, 3) % torch.tensor(sizes, device='cuda')
+    ids[:1000] = 0
+    assert_replays_bit_exact(
+        lambda values: EPShardedMultiTableEmbedding._unique_requests(module, values),
+        (ids,),
+        backward=False,
+        contention=True,
+        what='Engram deduplicated owner-local requests and token mapping',
+    )
 
 
 @pytest.mark.internal

@@ -398,12 +398,27 @@ def _prepare_pipeline_inputs(iterator, model, num_microbatches, *, forward_only=
     from megatron.training.datasets.v41_pipeline import prepare_v41_pipeline_inputs
 
     return prepare_v41_pipeline_inputs(
-        iterator, model, num_microbatches, args=args, get_batch=get_batch,
+        iterator,
+        model,
+        num_microbatches,
+        args=args,
+        get_batch=get_batch,
         forward_only=forward_only,
+        hold_table_reads=True,
     )
 
 
+def _finish_pipeline_inputs(iterator, model):
+    """End model-owned input lifetimes after the complete pipeline schedule."""
+    if getattr(get_args(), 'dsv4_version', 'v4') != 'v4.1':
+        return
+    from megatron.training.datasets.v41_pipeline import finish_v41_pipeline_inputs
+
+    finish_v41_pipeline_inputs(iterator, model)
+
+
 forward_step.prepare_pipeline_inputs = _prepare_pipeline_inputs
+forward_step.finish_pipeline_inputs = _finish_pipeline_inputs
 
 
 def is_dataset_built_on_rank(vp_stage=None, is_packed_sequence=False):
@@ -560,8 +575,8 @@ if __name__ == "__main__":
     # so its mere presence is a compatible fallback signal for an agent that predates NVRX_CYCLE.
     _NVRX_CYCLE_START = _env_float('NVRX_CYCLE_START_TIME')
     _IS_NVRX_RESTART = (
-        (_NVRX_CYCLE not in ('', '0') and _NVRX_CYCLE.isdigit()) or _NVRX_CYCLE_START is not None
-    )
+        _NVRX_CYCLE not in ('', '0') and _NVRX_CYCLE.isdigit()
+    ) or _NVRX_CYCLE_START is not None
     if _NVRX_LAUNCH_TIME is not None:
         _LAUNCH_SCRIPT_PRESRUN_TIME = None
         if _IS_NVRX_RESTART:

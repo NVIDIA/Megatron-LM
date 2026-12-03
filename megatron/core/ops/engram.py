@@ -90,10 +90,108 @@ def _signal_lsa(window: nc.Window, peer, index, flags_offset):
 
 
 @cute.jit
-def _copy_words(src, dst, count):
+def _copy_words_scalar(src, dst, count):
     tid, _, _ = cute.arch.thread_idx()
-    for index in range(tid, count, 128):
-        dst[index] = src[index]
+    # Issue independent loads before their stores so one CTA can keep more
+    # memory requests in flight. Scalar accesses also support unaligned byte
+    # payloads; every lane in the final batch is predicated independently.
+    values = cute.make_rmem_tensor(cute.make_layout(8), src.element_type)
+    values.fill(0)
+    for start in range(tid, count, 128 * 8):
+        for offset in cutlass.range_constexpr(8):
+            index = start + offset * 128
+            if index < count:
+                values[offset] = src[index]
+        for offset in cutlass.range_constexpr(8):
+            index = start + offset * 128
+            if index < count:
+                dst[index] = values[offset]
+
+
+@cute.jit
+def _copy_words_vector(src, dst, count):
+    # Full tiles have no per-vector bounds branch or loop-carried tail values.
+    tid, _, _ = cute.arch.thread_idx()
+    vectors = 8
+    tile_words = 128 * 4 * vectors
+    full_words = count // tile_words * tile_words
+    atom = cute.make_copy_atom(
+        cute.nvgpu.CopyUniversalOp(), src.element_type, num_bits_per_copy=128
+    )
+    values = cute.make_rmem_tensor(cute.make_layout((4, vectors)), src.element_type)
+    for base in range(0, full_words, tile_words):
+        for offset in cutlass.range_constexpr(vectors):
+            index = base + tid * 4 + offset * 128 * 4
+            pointer = cute.make_ptr(
+                src.element_type,
+                (src.iterator + index).toint(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            cute.copy(atom, cute.make_tensor(pointer, cute.make_layout(4)), values[None, offset])
+        for offset in cutlass.range_constexpr(vectors):
+            index = base + tid * 4 + offset * 128 * 4
+            pointer = cute.make_ptr(
+                dst.element_type,
+                (dst.iterator + index).toint(),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            cute.copy(atom, values[None, offset], cute.make_tensor(pointer, cute.make_layout(4)))
+    tail = cute.make_rmem_tensor(cute.make_layout(4), src.element_type)
+    for index in range(full_words + tid * 4, count, 128 * 4):
+        source_pointer = cute.make_ptr(
+            src.element_type,
+            (src.iterator + index).toint(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        )
+        destination_pointer = cute.make_ptr(
+            dst.element_type,
+            (dst.iterator + index).toint(),
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        )
+        cute.copy(atom, cute.make_tensor(source_pointer, cute.make_layout(4)), tail)
+        cute.copy(atom, tail, cute.make_tensor(destination_pointer, cute.make_layout(4)))
+
+
+@cute.jit
+def _copy_words(src, dst, count, row_words):
+    if cutlass.const_expr(src.element_type.width == 32):
+        aligned = ((src.iterator.toint() & 15) == 0) & ((dst.iterator.toint() & 15) == 0)
+        if (row_words == 256) & aligned & ((count % 4) == 0):
+            _copy_words_vector(src, dst, count)
+        else:
+            _copy_words_scalar(src, dst, count)
+    else:
+        _copy_words_scalar(src, dst, count)
+
+
+@cute.jit
+def _copy_source(
+    source, destination, segments, peer, begin, rows, row_words, segment_count: cutlass.Constexpr
+):
+    """Copy a virtual peer-major range straight from its original allocations."""
+    if cutlass.const_expr(segment_count > 0):
+        for segment in range(segment_count):
+            address = segments[peer, segment, 0]
+            start = segments[peer, segment, 1]
+            stop = start + segments[peer, segment, 2]
+            left, right = max(begin, start), min(begin + rows, stop)
+            if left < right:
+                count = (right - left) * row_words
+                src = cute.make_tensor(
+                    cute.make_ptr(source.element_type, address) + (left - start) * row_words,
+                    cute.make_layout(count),
+                )
+                dst = cute.make_tensor(
+                    destination.iterator + (left - begin) * row_words, cute.make_layout(count)
+                )
+                _copy_words(src, dst, count, row_words)
+    else:
+        src = cute.make_tensor(source.iterator + begin * row_words, source.layout)
+        _copy_words(src, destination, rows * row_words, row_words)
 
 
 @cute.kernel
@@ -103,10 +201,12 @@ def _exchange_kernel(
     source: cute.Tensor,
     destination: cute.Tensor,
     splits: cute.Tensor,
+    segments: cute.Tensor,
     sequence: cute.Tensor,
     slot_bytes: cutlass.Int64,
     flags_offset: cutlass.Int64,
     row_words: cutlass.Int64,
+    segment_count: cutlass.Constexpr,
     channels: cutlass.Constexpr,
     stripes: cutlass.Constexpr,
     has_gin: cutlass.Constexpr,
@@ -151,10 +251,15 @@ def _exchange_kernel(
         send_count = send_count * (stripe + 1) // stripes - send_start
         recv_count = recv_count * (stripe + 1) // stripes - recv_start
         if offset == 0:
-            _copy_words(
-                cute.make_tensor(source.iterator + send_begin * row_words, source.layout),
+            _copy_source(
+                source,
                 cute.make_tensor(destination.iterator + recv_begin * row_words, destination.layout),
-                send_count * row_words,
+                segments,
+                send_peer,
+                send_begin,
+                send_count,
+                row_words,
+                segment_count,
             )
         else:
             send_chunks = (send_count + capacity - 1) // capacity
@@ -173,10 +278,6 @@ def _exchange_kernel(
                     elif cutlass.const_expr(has_gin):
                         gin.wait_signal(coop, signal=ack, least=expected_ack)
                     count = min(capacity, send_count - chunk * capacity) * row_words
-                    src = cute.make_tensor(
-                        source.iterator + (send_begin + chunk * capacity) * row_words,
-                        cute.make_layout(count),
-                    )
                     recv_offset = (
                         2 * channels * stripes + 2 * (team.rank * stripes + stripe) + slot
                     ) * slot_bytes
@@ -188,7 +289,16 @@ def _exchange_kernel(
                             ),
                             cute.make_layout(count),
                         )
-                        _copy_words(src, dst, count)
+                        _copy_source(
+                            source,
+                            dst,
+                            segments,
+                            send_peer,
+                            send_begin + chunk * capacity,
+                            count // row_words,
+                            row_words,
+                            segment_count,
+                        )
                         _signal_lsa(window, send_lsa, ready, flags_offset)
                     elif cutlass.const_expr(has_gin):
                         staging = window.tensor(
@@ -196,7 +306,16 @@ def _exchange_kernel(
                             cute.make_layout(count),
                             offset=(2 * (channel * stripes + stripe) + slot) * slot_bytes,
                         )
-                        _copy_words(src, staging, count)
+                        _copy_source(
+                            source,
+                            staging,
+                            segments,
+                            send_peer,
+                            send_begin + chunk * capacity,
+                            count // row_words,
+                            row_words,
+                            segment_count,
+                        )
                         cute.arch.sync_threads()
                         dst = window.tensor(
                             source.element_type, cute.make_layout(count), offset=recv_offset
@@ -239,7 +358,7 @@ def _exchange_kernel(
                         destination.iterator + (recv_begin + received_chunk * capacity) * row_words,
                         cute.make_layout(count),
                     )
-                    _copy_words(src, dst, count)
+                    _copy_words(src, dst, count, row_words)
                     cute.arch.sync_threads()
                     ack = (team.rank * stripes + stripe) * 4 + 2 + recv_slot
                     if recv_local:
@@ -269,10 +388,12 @@ def _exchange(
     source: cute.Tensor,
     destination: cute.Tensor,
     splits: cute.Tensor,
+    segments: cute.Tensor,
     sequence: cute.Tensor,
     slot_bytes: cutlass.Int64,
     flags_offset: cutlass.Int64,
     row_words: cutlass.Int64,
+    segment_count: cutlass.Constexpr,
     channels: cutlass.Constexpr,
     stripes: cutlass.Constexpr,
     has_gin: cutlass.Constexpr,
@@ -285,10 +406,12 @@ def _exchange(
         source,
         destination,
         splits,
+        segments,
         sequence,
         slot_bytes,
         flags_offset,
         row_words,
+        segment_count,
         channels,
         stripes,
         has_gin,
@@ -301,7 +424,18 @@ def _table_barrier_kernel(comm: nc.DevComm, has_gin: cutlass.Constexpr):
     coop = nc.cta()
     if cutlass.const_expr(has_gin):
         gin = comm.gin(nc.GinBackendMask.ALL, 0)
-        barrier = nc.barrier.world_hybrid(coop, gin, comm, 0)
+        # Pair the rail handle with its rail team: NCCL4Py 0.6.0's world_hybrid
+        # uses the world team and can write past the reserved rail signals.
+        # This explicit LSA + rail session is for the NONE fence below.
+        barrier = nc.barrier.hybrid_session(
+            coop,
+            comm.team_lsa,
+            comm.team_rail,
+            gin,
+            comm.hybrid_lsa_barrier,
+            comm.hybrid_rail_gin_barrier,
+            0,
+        )
         barrier.sync(coop, nc.MemoryOrder.ACQ_REL, nc.GinFenceLevel.NONE)
         barrier.destroy()
     else:
@@ -322,7 +456,7 @@ def _lookup_kernel(
     scale_windows: tuple,
     metadata: cute.Tensor,
     requests: cute.Tensor,
-    peers: cute.Tensor,
+    splits: cute.Tensor,
     output: cute.Tensor,
     rows: cutlass.Int64,
     data_words: cutlass.Constexpr,
@@ -338,7 +472,17 @@ def _lookup_kernel(
     row = block * 4 + tid // 32
     lane = tid % 32
     if row < rows:
-        peer = peers[row]
+        # Find the first peer whose send interval ends after this row. Using
+        # interval ends handles leading, interior and trailing zero-count peers.
+        first, last = cutlass.Int32(0), team.nRanks
+        while first < last:
+            middle = (first + last) // 2
+            end = splits[middle, 0] + splits[middle, 1]
+            if row >= end:
+                first = middle + 1
+            else:
+                last = middle
+        peer = first
         lsa_peer = peer - lsa_start
         is_local = (lsa_peer >= 0) & (lsa_peer < lsa.nRanks)
         valid = is_local
@@ -384,7 +528,7 @@ def _lookup(
     scale_windows: tuple,
     metadata: cute.Tensor,
     requests: cute.Tensor,
-    peers: cute.Tensor,
+    splits: cute.Tensor,
     output: cute.Tensor,
     rows: cutlass.Int64,
     data_words: cutlass.Constexpr,
@@ -398,7 +542,7 @@ def _lookup(
         scale_windows,
         metadata,
         requests,
-        peers,
+        splits,
         output,
         rows,
         data_words,
@@ -425,23 +569,30 @@ class EngramDeviceTransport:
         # Megatron uses None for a local, unsharded table, not WORLD.
         self.rank = torch.distributed.get_rank(group) if group is not None else 0
         self.size = torch.distributed.get_world_size(group) if group is not None else 1
-        self.channels = min(4, self.size)
+        # Select peer concurrency and the stripe cap from the initialized
+        # communicator. Benchmarks can override either before initialization.
+        self.channels = None
+        self.max_stripes = None
         self.comm = None
+        self.table_comm = None
         self.device_view = None
         self.tables = {}
         self.lookup_kernels = {}
         self.exchange_kernels = {}
-        self.barrier_kernel = None
+        self.lookup_arguments = {}
+        self.barrier_kernels = {}
+        self.table_read_token = None
+        self.table_read_keys = set()
 
     def _initialize(self, device, workspace_bytes):
         if self.comm is not None:
             if device != self.buffer.device:
                 raise ValueError("An Engram transport cannot span multiple local CUDA devices")
             return
-        # Up to 128 CTAs with the default four peer channels. Keep at least 4 KiB
-        # per slot, reducing stripes for small budgets without allocating more memory.
-        stripe_bytes = self.size * 32 + 2 * (self.size + self.channels) * 4096
-        self.stripes = 1 << min(5, max(0, (workspace_bytes // stripe_bytes).bit_length() - 1))
+        if self.max_stripes is not None and self.max_stripes not in (1, 2, 4, 8, 16, 32):
+            raise ValueError("Engram max_stripes must be None or a power of two between 1 and 32")
+        if self.channels is not None and not 1 <= self.channels <= self.size:
+            raise ValueError("Engram channels must be between 1 and the row-shard group size")
         unique_id = [nccl.get_unique_id() if self.rank == 0 else None]
         if self.size > 1:
             torch.distributed.broadcast_object_list(
@@ -459,6 +610,33 @@ class EngramDeviceTransport:
             self.has_gin = self.comm.team_lsa.n_ranks != self.size
             if self.has_gin and self.comm.gin_type == nccl.NcclGinType.NONE:
                 raise RuntimeError("Engram shards cross LSA domains, but NCCL has no GIN transport")
+            proxy_gin = self.has_gin and self.comm.gin_type == nccl.NcclGinType.PROXY
+            if self.channels is None:
+                self.channels = min(32 if proxy_gin else 4, self.size)
+            max_stripes = self.max_stripes
+            if max_stripes is None:
+                # Spend CPU proxy GIN's 32-CTA budget on independent peers first:
+                # more stripes per peer multiply messages and serialize peer waits.
+                # LSA-only groups and other GIN types retain their stripe cap.
+                max_stripes = (
+                    min(8, 1 << max(0, (32 // self.channels).bit_length() - 1)) if proxy_gin else 32
+                )
+            # Keep at least 4 KiB per slot without growing the workspace budget.
+            stripe_bytes = self.size * 32 + 2 * (self.size + self.channels) * 4096
+            self.stripes = min(
+                max_stripes, 1 << max(0, (workspace_bytes // stripe_bytes).bit_length() - 1)
+            )
+            # Tables are read only within their LSA domain. Cross-domain requests
+            # and payloads use the separately registered communication buffer.
+            # Registering tables on the global communicator also registers them
+            # with GIN, whose network backend may reject multi-segment VMM storage.
+            self.table_comm = (
+                self.comm.split(
+                    color=self.rank - self.comm.team_lsa.rank, key=self.comm.team_lsa.rank
+                )
+                if self.has_gin
+                else self.comm
+            )
             self.dev_comm = self.comm.create_dev_comm(
                 nccl.NCCLDevCommRequirements(
                     barrier_count=1 if self.has_gin else 0,
@@ -487,6 +665,7 @@ class EngramDeviceTransport:
             self.sequence = torch.zeros(
                 self.size * self.stripes * 4, dtype=torch.int64, device=device
             )
+            self.sequence_argument = from_dlpack(self.sequence)
             self.window = self.comm.register_window(self.buffer)
             if not self.window.is_valid:
                 raise RuntimeError("NCCL did not register the Engram workspace")
@@ -498,13 +677,70 @@ class EngramDeviceTransport:
     def _stream():
         return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
-    def barrier(self):
-        """Publish parameter updates or finish all remote reads before reuse."""
-        if self.barrier_kernel is None:
-            self.barrier_kernel = cute.compile(
-                _table_barrier, make_fake_dev_comm(), self.has_gin, make_fake_stream()
+    def barrier(self, *, local_only=False):
+        """Publish updates or finish reads within the selected communicator scope."""
+        use_gin = self.has_gin and not local_only
+        if use_gin not in self.barrier_kernels:
+            self.barrier_kernels[use_gin] = cute.compile(
+                _table_barrier, make_fake_dev_comm(), use_gin, make_fake_stream()
             )
-        self.barrier_kernel(self.device_view, self._stream())
+        self.barrier_kernels[use_gin](self.device_view, self._stream())
+
+    def begin_table_reads(self, keys):
+        """Publish registered, immutable tables until ``end_table_reads``.
+
+        All ranks must enter in the same table order, after local parameter
+        publication. Calls and lookups use one serialized stream. A schedule
+        may add tables (e.g. another VPP chunk); already published tables stay
+        immutable. The caller must end the scope before any parameter write.
+        """
+        keys = set(keys)
+        if not keys or not keys.issubset(self.tables):
+            raise RuntimeError("Engram read scopes require registered tables")
+        if not keys.issubset(self.table_read_keys):
+            self.barrier(local_only=True)
+            if self.table_read_token is None:
+                self.table_read_token = object()
+            self.table_read_keys.update(keys)
+        return self.table_read_token
+
+    def end_table_reads(self):
+        """Release all LSA readers before the caller can mutate table storage."""
+        if self.table_read_token is not None:
+            self.barrier(local_only=True)
+            self.table_read_token = None
+            self.table_read_keys.clear()
+
+    def _plan_splits(self, plan, send, recv, device):
+        """Retain immutable route descriptors and their CuTe view for a ticket.
+
+        Prepared schedules supply GPU descriptors directly. Standalone and
+        merged exchanges upload once; later uses may run on a different stream.
+        Only route metadata is cached, never payload addresses.
+        """
+        stream = torch.cuda.current_stream(device)
+        key = (tuple(send), tuple(recv), device)
+        cached = getattr(plan, 'device_cache', None)
+        if cached is None or cached[0] != key:
+            splits = getattr(plan, 'device_splits', None) if cached is None else None
+            if splits is None or splits.device != device:
+                counts = torch.tensor([send, recv], dtype=torch.int64)
+                starts = counts.cumsum(1) - counts
+                splits = torch.stack((starts[0], counts[0], starts[1], counts[1]), dim=1)
+                splits = splits.pin_memory().to(device, non_blocking=True)
+            if splits.shape != (self.size, 4) or splits.dtype != torch.int64:
+                raise ValueError(
+                    'Engram prepared splits must have shape [shards, 4] and int64 dtype'
+                )
+            ready = torch.cuda.Event()
+            ready.record(stream)
+            cached = (key, splits, from_dlpack(splits), ready, stream.cuda_stream)
+            if plan is not None:
+                plan.device_splits, plan.device_cache = splits, cached
+        elif cached[4] != stream.cuda_stream:
+            stream.wait_event(cached[3])
+        cached[1].record_stream(stream)
+        return cached[1], cached[2]
 
     @torch.no_grad()
     def exchange(
@@ -518,9 +754,39 @@ class EngramDeviceTransport:
         remote_only=False,
         output=None,
     ):
-        """Exchange opaque rows with bounded slots and no host chunk loop."""
+        """Exchange rows, or a tuple of row tensors with one split list per tensor.
+
+        Segments retain the same peer-major wire order as concatenating each
+        peer's slices. Only descriptors are uploaded; rows go directly from
+        their original allocations to the bounded slots.
+        """
+        segmented = isinstance(source, tuple)
+        sources = source if segmented else (source,)
+        if not sources:
+            raise ValueError('Engram segmented exchange requires at least one source')
+        source = sources[0]
         if not source.is_cuda or source.ndim < 2:
             raise ValueError("Engram symmetric requires CUDA row tensors")
+        segment_counts = None
+        if segmented:
+            if any(
+                value.device != source.device
+                or value.dtype != source.dtype
+                or value.shape[1:] != source.shape[1:]
+                or not value.is_contiguous()
+                for value in sources
+            ):
+                raise ValueError(
+                    'Engram segments must be contiguous rows with matching dtype/device'
+                )
+            segment_counts = torch.tensor(send_splits, dtype=torch.int64)
+            if (
+                segment_counts.shape != (len(sources), self.size)
+                or (segment_counts < 0).any()
+                or segment_counts.sum(1).tolist() != [value.shape[0] for value in sources]
+            ):
+                raise ValueError('Engram segment splits must cover each source tensor')
+            send_splits = segment_counts.sum(0).tolist()
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Engram communication must remain outside CUDA Graph capture")
         if (
@@ -529,7 +795,7 @@ class EngramDeviceTransport:
             or plan.peer_counts[:, self.rank].tolist() != recv_splits
         ):
             raise ValueError("Engram exchange plan does not match its peer splits")
-        if sum(send_splits) != source.shape[0]:
+        if sum(send_splits) != sum(value.shape[0] for value in sources):
             raise ValueError("Engram input splits must cover every input row")
         self._initialize(source.device, workspace_bytes)
         source = source.contiguous()
@@ -546,15 +812,48 @@ class EngramDeviceTransport:
             raise ValueError("Engram output must match the receive shape and dtype")
         if plan.max_rows == 0:
             return output
-        aligned = source.data_ptr() % 4 == output.data_ptr() % 4 == row_bytes % 4 == 0
+        # Empty views have a null data_ptr even with an unaligned storage offset.
+        # Reinterpreting their dtype still requires that offset to be aligned.
+        aligned = (
+            output.data_ptr() % 4 == row_bytes % 4 == 0
+            and all(
+                value.data_ptr() % 4 == 0
+                and (value.storage_offset() * value.element_size()) % 4 == 0
+                for value in sources
+            )
+            and (output.storage_offset() * output.element_size()) % 4 == 0
+        )
         word_dtype = torch.int32 if aligned else torch.uint8
-        word_bytes = torch.empty((), dtype=word_dtype).element_size()
-        counts = torch.tensor([send_splits, recv_splits], dtype=torch.int64)
-        starts = counts.cumsum(1) - counts
-        splits = torch.stack((starts[0], counts[0], starts[1], counts[1]), dim=1).to(source.device)
+        word_bytes = 4 if aligned else 1
+        splits, splits_argument = self._plan_splits(plan, send_splits, recv_splits, source.device)
+        segment_count = len(sources) if segmented else 0
+        segments_argument = splits_argument
+        if segmented:
+            counts = segment_counts.sum(0)
+            starts = counts.cumsum(0) - counts
+            local_starts = segment_counts.cumsum(1) - segment_counts
+            wire_starts = starts + segment_counts.cumsum(0) - segment_counts
+            addresses = torch.tensor([value.data_ptr() for value in sources], dtype=torch.int64)
+            descriptors = (
+                torch.stack(
+                    (addresses[:, None] + local_starts * row_bytes, wire_starts, segment_counts),
+                    dim=-1,
+                )
+                .transpose(0, 1)
+                .contiguous()
+            )
+            segments = descriptors.pin_memory().to(source.device, non_blocking=True)
+            segments_argument = from_dlpack(segments)
         # Keep the executable, bypassing auto-JIT argument processing on every
         # transfer. Row counts and widths are runtime arguments, not specializations.
-        signature = (word_dtype, self.channels, self.stripes, self.has_gin, remote_only)
+        signature = (
+            word_dtype,
+            segment_count,
+            self.channels,
+            self.stripes,
+            self.has_gin,
+            remote_only,
+        )
         if signature not in self.exchange_kernels:
             self.exchange_kernels[signature] = cute.compile(
                 _exchange,
@@ -567,10 +866,18 @@ class EngramDeviceTransport:
                     cutlass.Int32 if aligned else cutlass.Uint8, (cute.sym_int64(),), (1,)
                 ),
                 make_fake_tensor(cutlass.Int64, (self.size, 4), (4, 1)),
+                (
+                    make_fake_tensor(
+                        cutlass.Int64, (self.size, segment_count, 3), (segment_count * 3, 3, 1)
+                    )
+                    if segmented
+                    else make_fake_tensor(cutlass.Int64, (self.size, 4), (4, 1))
+                ),
                 make_fake_tensor(cutlass.Int64, (self.size * self.stripes * 4,), (1,)),
                 cutlass.Int64(0),
                 cutlass.Int64(0),
                 cutlass.Int64(0),
+                segment_count,
                 self.channels,
                 self.stripes,
                 self.has_gin,
@@ -582,8 +889,9 @@ class EngramDeviceTransport:
             self.window_view,
             _rows_tensor(source.view(word_dtype).reshape(-1)),
             _rows_tensor(output.view(word_dtype).reshape(-1)),
-            from_dlpack(splits),
-            from_dlpack(self.sequence),
+            splits_argument,
+            segments_argument,
+            self.sequence_argument,
             cutlass.Int64(self.slot_bytes),
             cutlass.Int64(self.flags_offset),
             cutlass.Int64(row_bytes // word_bytes),
@@ -620,8 +928,9 @@ class EngramDeviceTransport:
         # the table or taking ownership of the aligned address.
         return view, tensor.data_ptr() - allocation, stride
 
-    def _register_tables(self, key, data, scales):
-        signatures = tuple(
+    @staticmethod
+    def _table_signatures(data, scales):
+        return tuple(
             (
                 tensor.untyped_storage().data_ptr(),
                 tensor.untyped_storage().nbytes(),
@@ -630,8 +939,53 @@ class EngramDeviceTransport:
             )
             for tensor in (*data, *scales)
         )
+
+    def _table_changes(self, entries):
+        """Compare the published storage snapshot without device synchronization."""
+        signatures = [self._table_signatures(data, scales) for _, data, scales in entries]
+        return [
+            key not in self.tables or self.tables[key][0] != signature
+            for (key, _, _), signature in zip(entries, signatures)
+        ]
+
+    def _register_tables_batch(self, entries, *, changed=None):
+        """Register snapshots using global dirty flags, or validate standalone calls."""
+        if not entries:
+            return []
+        if changed is None:
+            changed = self._table_changes(entries)
+            if self.size > 1:
+                flags = torch.tensor(changed, dtype=torch.int32, device=entries[0][1][0].device)
+                torch.distributed.all_reduce(
+                    flags, op=torch.distributed.ReduceOp.MAX, group=self.group
+                )
+                changed = flags.cpu().tolist()
+        if len(changed) != len(entries):
+            raise ValueError('Engram table changes must match the prepared module list')
+        return [
+            self._register_tables(key, data, scales, any_changed=flag)
+            for (key, data, scales), flag in zip(entries, changed)
+        ]
+
+    def _register_tables(self, key, data, scales, *, any_changed=None):
+        signatures = self._table_signatures(data, scales)
         cached = self.tables.get(key)
         changed = cached is None or cached[0] != signatures
+        # Storage can change on just one owner. Check collectively with a scalar
+        # before exchanging Python descriptors; stable windows need neither
+        # allocation queries nor repeated serialization/host object collectives.
+        if any_changed is None:
+            any_changed = changed
+            if self.size > 1:
+                flag = torch.tensor(int(changed), dtype=torch.int32, device=data[0].device)
+                torch.distributed.all_reduce(
+                    flag, op=torch.distributed.ReduceOp.MAX, group=self.group
+                )
+                any_changed = bool(flag.item())
+        if any_changed and key in self.table_read_keys:
+            raise RuntimeError("End Engram table reads before replacing registered storage")
+        if not any_changed:
+            return cached[1], cached[3], cached[4]
         descriptors, error = [], None
         try:
             # Reuse allocation queries and borrowed buffers until storage changes.
@@ -662,7 +1016,7 @@ class EngramDeviceTransport:
             windows = []
             try:
                 for view, _, _ in descriptors:
-                    window = self.comm.register_window(view)
+                    window = self.table_comm.register_window(view)
                     if not window.is_valid:
                         raise RuntimeError("NCCL returned an invalid table window")
                     windows.append(window)
@@ -690,8 +1044,26 @@ class EngramDeviceTransport:
         return cached[1], cached[3], cached[4]
 
     @torch.no_grad()
-    def lookup(self, key, data, scales, requests, send, recv, plans, workspace_bytes):
-        """Read LSA rows directly and exchange only cross-domain requests/results."""
+    def lookup(
+        self,
+        key,
+        data,
+        scales,
+        requests,
+        send,
+        recv,
+        plans,
+        workspace_bytes,
+        *,
+        registration=None,
+        owner_requests=None,
+        table_read_token=None,
+    ):
+        """Read LSA rows; a managed immutable scope amortizes the table fences."""
+        if table_read_token is not None and (
+            table_read_token is not self.table_read_token or key not in self.table_read_keys
+        ):
+            raise RuntimeError("Engram table read scope has ended or does not contain this table")
         if not requests.is_cuda:
             raise ValueError("Engram symmetric requires CUDA tensors")
         if torch.cuda.is_current_stream_capturing():
@@ -699,28 +1071,35 @@ class EngramDeviceTransport:
         self._initialize(requests.device, workspace_bytes)
         if any(tensor.ndim != 2 or tensor.stride(1) != 1 for tensor in (*data, *scales)):
             raise ValueError("Engram direct lookup requires row-major table data and scales")
-        windows, metadata, aligned = self._register_tables(key, data, scales)
+        windows, metadata, aligned = (
+            self._register_tables(key, data, scales) if registration is None else registration
+        )
         data_bytes = data[0].shape[1] * data[0].element_size()
         scale_bytes = data[0].shape[1] // 32 if scales else 0
         row_bytes = data_bytes + scale_bytes
         dtype = torch.int32 if aligned and data_bytes % 4 == scale_bytes % 4 == 0 else torch.uint8
-        word_bytes = torch.empty((), dtype=dtype).element_size()
+        word_bytes = 4 if dtype == torch.int32 else 1
         output = torch.empty((sum(send), row_bytes), dtype=torch.uint8, device=requests.device)
-        data_windows = tuple(nc.Window(window) for window in windows[: len(data)])
-        scale_windows = tuple(nc.Window(window) for window in windows[len(data) :])
+        arguments = self.lookup_arguments.get(key)
+        if arguments is None or arguments[0] is not windows or arguments[1] is not metadata:
+            arguments = (
+                windows,
+                metadata,
+                tuple(nc.Window(window) for window in windows[: len(data)]),
+                tuple(nc.Window(window) for window in windows[len(data) :]),
+                from_dlpack(metadata),
+            )
+            self.lookup_arguments[key] = arguments
+        data_windows, scale_windows, metadata_argument = arguments[2:]
 
-        def gather(ids, splits, target, local_requests):
+        def gather(ids, send, recv, plan, target, local_requests):
             if not ids.shape[0]:
                 return
-            peers = torch.repeat_interleave(
-                torch.arange(self.size, device=ids.device),
-                torch.tensor(splits, dtype=torch.int64, device=ids.device),
-                output_size=ids.shape[0],
-            )
+            _, splits_argument = self._plan_splits(plan, send, recv, ids.device)
             tensor_args = (
-                from_dlpack(metadata),
+                metadata_argument,
                 _rows_tensor(ids),
-                _rows_tensor(peers),
+                splits_argument,
                 _rows_tensor(target.view(dtype).reshape(-1)),
                 cutlass.Int64(ids.shape[0]),
             )
@@ -737,7 +1116,7 @@ class EngramDeviceTransport:
                     tuple(make_fake_window() for _ in scale_windows),
                     make_fake_tensor(cutlass.Int64, metadata.shape, metadata.stride()),
                     make_fake_tensor(cutlass.Int64, (cute.sym_int64(),), (1,)),
-                    make_fake_tensor(cutlass.Int64, (cute.sym_int64(),), (1,)),
+                    make_fake_tensor(cutlass.Int64, (self.size, 4), (4, 1)),
                     make_fake_tensor(
                         cutlass.Int32 if word_bytes == 4 else cutlass.Uint8,
                         (cute.sym_int64(),),
@@ -753,20 +1132,26 @@ class EngramDeviceTransport:
                 self.device_view, data_windows, scale_windows, *tensor_args, self._stream()
             )
 
-        self.barrier()
-        gather(requests, send, output, True)
+        # Only LSA peers read table storage directly. Cross-domain requests are
+        # gathered by the owner into private payloads before being exchanged.
+        if table_read_token is None:
+            self.barrier(local_only=True)
+        gather(requests, send, recv, plans[0], output, True)
         if self.has_gin:
-            remote_ids = self.exchange(
-                requests, recv, send, plans[0], workspace_bytes, remote_only=True
+            remote_ids = (
+                self.exchange(requests, recv, send, plans[0], workspace_bytes, remote_only=True)
+                if owner_requests is None
+                else owner_requests
             )
             packed = output.new_empty((sum(recv), row_bytes))
-            gather(remote_ids, recv, packed, False)
+            gather(remote_ids, recv, send, plans[1], packed, False)
             self.exchange(
                 packed, send, recv, plans[1], workspace_bytes, remote_only=True, output=output
             )
-        # No optimizer may update/rebind this table until every remote reader has
-        # finished. This barrier is per lookup, not per peer or per chunk.
-        self.barrier()
+        # Finish all LSA readers before an optimizer can update the table. GIN
+        # transfers above use private payloads and retain their exchange fences.
+        if table_read_token is None:
+            self.barrier(local_only=True)
         return output
 
     def close(self):
@@ -774,13 +1159,20 @@ class EngramDeviceTransport:
         if self.comm is not None:
             if self.device_view is None:
                 # Initialization may fail before the device communicator exists.
+                if self.table_comm is not None and self.table_comm is not self.comm:
+                    self.table_comm.abort()
                 self.comm.abort()
             else:
+                self.end_table_reads()
                 self.barrier()
                 torch.cuda.current_stream().synchronize()
+                if self.table_comm is not self.comm:
+                    self.table_comm.destroy()
                 self.comm.destroy()
             self.tables.clear()
-            self.comm = None
+            self.lookup_arguments.clear()
+            self.comm = self.table_comm = None
             self.buffer = self.sequence = self.window = self.dev_comm = None
+            self.sequence_argument = None
             self.device_view = self.window_view = None
-            self.barrier_kernel = None
+            self.barrier_kernels.clear()

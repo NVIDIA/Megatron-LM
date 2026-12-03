@@ -75,6 +75,15 @@ def _prepare_pipeline_payload_plans(
     return data_iterators, plans
 
 
+def _finish_pipeline_inputs(forward_step_func, data_iterators, models):
+    # End input lifetimes after ALL local forwards/backwards, including every
+    # VPP chunk. This boundary also runs during forward-only schedules.
+    finish = getattr(forward_step_func, "finish_pipeline_inputs", None)
+    if finish is not None:
+        for iterator, model in zip(data_iterators, models):
+            finish(iterator, model)
+
+
 def get_forward_backward_func(
     pp_size: Optional[int] = None,
     vp_size: Optional[int] = None,
@@ -902,6 +911,8 @@ def forward_backward_no_pipelining(
         if not forward_only:
             backward_step(input_tensor, output_tensor, output_tensor_grad, config)
             del output_tensor
+
+    _finish_pipeline_inputs(forward_step_func, [data_iterator], [model])
 
     if config.finalize_model_grads_func is not None and not forward_only:
         # Finalize model grads (perform full grad all-reduce / reduce-scatter for
@@ -2028,7 +2039,9 @@ def forward_backward_pipelining_with_interleaving(
                 output_tensor = None
 
             backward_model_chunk_id = get_model_chunk_id(backward_k, forward=False)
-            if _is_vp_first_stage(vp_stage=backward_model_chunk_id) and is_pp_first_stage(pp_group):
+            if _is_vp_first_stage(vp_stage=backward_model_chunk_id) and is_pp_first_stage(
+                pp_group
+            ):
                 input_tensor_grad = None
 
             recv_prev, next_forward_model_chunk_id = recv_tensor_from_previous_stage(
@@ -2182,7 +2195,8 @@ def forward_backward_pipelining_with_interleaving(
                     recv_next=recv_next,
                     tensor_shape=tensor_shape,
                     **communication_chunk_ids(
-                        send_chunk_id=cur_model_chunk_id, recv_chunk_id=next_backward_model_chunk_id
+                        send_chunk_id=cur_model_chunk_id,
+                        recv_chunk_id=next_backward_model_chunk_id,
                     ),
                 )
 
@@ -2212,6 +2226,8 @@ def forward_backward_pipelining_with_interleaving(
     if typed_pipeline:
         # Retire the last asynchronous sends before final gradient collectives.
         p2p_communicator.finish()
+
+    _finish_pipeline_inputs(forward_step_func, data_iterator, model)
 
     if config.finalize_model_grads_func is not None and not forward_only:
 
@@ -2694,6 +2710,8 @@ def forward_backward_pipelining_without_interleaving(
 
     if payload_factory is not None:
         p2p_communicator.finish()
+
+    _finish_pipeline_inputs(forward_step_func, [data_iterator], [model])
 
     if config.finalize_model_grads_func is not None and not forward_only:
 

@@ -1121,7 +1121,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "bytes/scales, interleaved nonblocking chunks, hotspots, empty ranks, independent "
         "buffers and multiple live lookup plans through backward. CuTe/NCCL device "
         "transport replays striped LSA/GIN exchanges with bounded slot reuse under "
-        "side-stream contention. EngramHasher's dispatch between the fused hash "
+        "side-stream contention, plus prepared BF16/FP8 table lookups with repeated IDs, "
+        "empty requesters, offset table views and padded scale strides. Fused owner-first "
+        "deduplication preserves native request/count/token mapping and replays under "
+        "side-stream contention, including uneven and empty shards. "
+        "EngramHasher's dispatch between the fused hash "
         "(v41_engram_hash) and its PyTorch reference is compared bit for bit in "
         "test_v41_engram_hash.py.",
     ),

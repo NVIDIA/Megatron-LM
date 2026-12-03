@@ -840,6 +840,16 @@ class DistributedDataParallel(_BaseDataParallel):
             buffer.reset()
         for bucket_group in self.all_bucket_groups:
             bucket_group.reset()
+        # External gradient writers can join this initialization once instead
+        # of waiting for the caller stream at every deferred submission.
+        for producer in self.deferred_grad_producers:
+            publish = getattr(producer, 'mark_gradients_initialized', None)
+            if publish is not None:
+                publish(
+                    param
+                    for param in self.deferred_grad_params
+                    if param.deferred_grad_producer is producer
+                )
 
     def broadcast_params(self):
         """
@@ -904,6 +914,16 @@ class DistributedDataParallel(_BaseDataParallel):
             )
             raise
 
+        # Storage may later be restored at the same address. Invalidate its
+        # initialization publication explicitly before releasing it.
+        for producer in self.deferred_grad_producers:
+            invalidate = getattr(producer, 'invalidate_gradients', None)
+            if invalidate is not None:
+                invalidate(
+                    param
+                    for param in self.deferred_grad_params
+                    if param.deferred_grad_producer is producer
+                )
         for buffer in buffers:
             buffer.offload_to_cpu(move_params=False, move_grads=True)
 
@@ -929,6 +949,15 @@ class DistributedDataParallel(_BaseDataParallel):
                 buffer.reload_grad_buffer_into_nccl_pool()
             else:
                 buffer.reload_from_cpu(move_params=False, move_grads=True)
+
+        for producer in self.deferred_grad_producers:
+            publish = getattr(producer, 'mark_gradients_initialized', None)
+            if publish is not None:
+                publish(
+                    param
+                    for param in self.deferred_grad_params
+                    if param.deferred_grad_producer is producer
+                )
 
         if synchronize:
             torch.cuda.synchronize()

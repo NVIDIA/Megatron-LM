@@ -57,6 +57,7 @@ class DeepSeekV41Model(HybridModel):
         options = config.engram_config
         self.engram_runtime = engram_runtime
         self.engram_input_cache = engram_input_cache if engram_input_cache is not None else {}
+        self._engram_tickets = {}
         if options is not None and (
             options.prefetch
             or options.defer_grad_transfer
@@ -64,7 +65,9 @@ class DeepSeekV41Model(HybridModel):
         ):
             if self.engram_runtime is None:
                 self.engram_runtime = EngramRuntime(
-                    options.buffer_budget_mb, defer_grad_transfer=options.defer_grad_transfer
+                    options.buffer_budget_mb,
+                    defer_grad_transfer=options.defer_grad_transfer,
+                    communication_workspace_mb=options.communication_workspace_mb,
                 )
         local_memory = (
             []
@@ -99,11 +102,12 @@ class DeepSeekV41Model(HybridModel):
                     self.engram_runtime.attach(layer.engram.embed)
         self._incoming_payload = None
 
-    def stage_engram_inputs(self, batches):
+    def stage_engram_inputs(self, batches, *, hold_table_reads=False):
         """Make token/THD metadata available before PP activations; share it across VPP."""
         if self.vp_stage not in (None, 0):
             if len(self.engram_input_cache) != len(batches):
                 raise RuntimeError('Engram VPP lookahead must prepare chunk zero first')
+            self._prepare_engram_routes(hold_table_reads=hold_table_reads)
             return
         self.engram_input_cache.clear()
         if self.engram_runtime is not None:
@@ -178,29 +182,46 @@ class DeepSeekV41Model(HybridModel):
                     cp_group=self.pg_collection.cp,
                 )
             self.engram_input_cache[index] = (tokens, packed)
+        self._prepare_engram_routes(hold_table_reads=hold_table_reads)
+
+    def _prepare_engram_routes(self, *, hold_table_reads=False):
+        """Batch metadata for this chunk; payloads still follow the bounded lookahead."""
+        self._engram_tickets = {}
+        if self.engram_hash is None:
+            return
+        keys = []
+
+        def lookups():
+            for index, (tokens, packed) in self.engram_input_cache.items():
+                valid = sequence = None
+                if packed is not None:
+                    group = self.pg_collection.cp
+                    rank = group.rank() if group is not None else 0
+                    rows = (
+                        torch.arange(tokens.shape[1], device=tokens.device) + rank * tokens.shape[1]
+                    )
+                    sequence, _, valid = get_thd_token_metadata(
+                        packed.cu_seqlens_q, packed.cu_seqlens_q_padded, rows
+                    )
+                    sequence, valid = sequence.unsqueeze(0), valid.unsqueeze(0)
+                hashes = self.engram_hash(tokens, valid, sequence, cp_group=self.pg_collection.cp)
+                for layer in self.decoder.layers:
+                    engram = getattr(layer, 'engram', None)
+                    if engram is not None:
+                        keys.append((index, layer.layer_number - 1))
+                        yield engram.embed, hashes[:, :, engram.hash_index].unsqueeze(-1)
+
+        tickets = self.engram_runtime.prepare(lookups(), hold_table_reads=hold_table_reads)
+        for (index, layer), ticket in zip(keys, tickets):
+            self._engram_tickets.setdefault(index, {})[layer] = ticket
 
     def prefetch_engram_batch(self, index):
-        """Return model-local tickets; only tensors/metadata travel between PP stages."""
+        """Load model-local tickets; only tensors/metadata travel between PP stages."""
         if self.engram_hash is None:
             return {}
-        tokens, packed = self.engram_input_cache[index]
-        valid = sequence = None
-        if packed is not None:
-            group = self.pg_collection.cp
-            rank = group.rank() if group is not None else 0
-            rows = torch.arange(tokens.shape[1], device=tokens.device) + rank * tokens.shape[1]
-            sequence, _, valid = get_thd_token_metadata(
-                packed.cu_seqlens_q, packed.cu_seqlens_q_padded, rows
-            )
-            sequence, valid = sequence.unsqueeze(0), valid.unsqueeze(0)
-        hashes = self.engram_hash(tokens, valid, sequence, cp_group=self.pg_collection.cp)
-        tickets = {}
-        for layer in self.decoder.layers:
-            engram = getattr(layer, 'engram', None)
-            if engram is not None:
-                tickets[layer.layer_number - 1] = self.engram_runtime.prefetch(
-                    engram.embed, hashes[:, :, engram.hash_index].unsqueeze(-1)
-                )
+        tickets = self._engram_tickets.pop(index)
+        for ticket in tickets.values():
+            self.engram_runtime.prefetch_ticket(ticket)
         return {'engram_tickets': tickets}
 
     def sharded_state_dict(self, prefix='', sharded_offsets=(), metadata=None):
