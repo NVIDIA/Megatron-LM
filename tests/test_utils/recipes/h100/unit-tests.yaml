@@ -383,8 +383,7 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
-  # Process groups are not freed until the process exits, and the catch-all bucket failed to
-  # create new ones with this folder in it, so the folder runs in its own process.
+  # This folder runs in its own process, so that it adds no run time to the catch-all bucket.
   # tag: [latest] only: legacy refs lack the directory.
   - test_case: [tests/unit_tests/shared_prefix/**/*.py]
     products:
