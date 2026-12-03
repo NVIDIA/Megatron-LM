@@ -21,9 +21,12 @@ import torch
 import megatron.training.training as training_module
 from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec
 from megatron.core.transformer import TransformerConfig
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexer, DSAttention
+from megatron.core.transformer.experimental_attention_variant.dsa import (
+    dsa_attention_flops,
+    dsa_indexer_flops,
+)
 from megatron.core.transformer.transformer_config import MLATransformerConfig
-from megatron.training.models import GPTModelConfig, HybridModelConfig
+from megatron.training.models import GPTModelConfig, HybridModelConfig, T5ModelConfig
 from megatron.training.training import (
     consume_seqlen_stats_in_iteration,
     num_floating_point_operations,
@@ -86,6 +89,21 @@ def _make_hybrid_config(*, num_layers=4, hidden_size=512, num_attention_heads=8,
 
 class TestBSHDBackwardCompat:
     """For unpacked BSHD, the new optional arg must not change the result."""
+
+    @pytest.mark.parametrize("decoder_length,expected_length", [(None, 32), (16, 16)])
+    def test_t5_preserves_decoder_length_estimate(self, decoder_length, expected_length):
+        reference = _make_gpt_config()
+        model = T5ModelConfig(
+            transformer=reference.transformer,
+            seq_length=reference.seq_length,
+            vocab_size=reference.vocab_size,
+            encoder_num_layers=4,
+            encoder_seq_length=32,
+            decoder_seq_length=decoder_length,
+        )
+        assert num_floating_point_operations(model, 2, sequence_length=32) == (
+            num_floating_point_operations(reference, 2, sequence_length=expected_length)
+        )
 
     def test_default_matches_explicit_bshd(self):
         args = _make_gpt_config()
@@ -1092,7 +1110,7 @@ class TestDSAHelperEdgeCases:
         args, _ = _make_dsa_args(loss_coeff, sparse_loss)
         args.dsa_indexer_topk = topk
         assert (
-            DSAIndexer.estimate_flops(
+            dsa_indexer_flops(
                 args.transformer,
                 total_real_tokens_in_batch=256,
                 seqlen_squared_sum_in_batch=32768,
@@ -1109,6 +1127,8 @@ class TestDSAHelperEdgeCases:
 
         assert _dsa_sparse_core_scale(0, 0, 2048) == 1.0
         assert _dsa_sparse_core_scale(512, 512 * 4096, None) == 1.0
+        # Packed lengths 1 and 2 both fit inside a 128-key window.
+        assert _dsa_sparse_core_scale(3, 5, 128) == 1.0
 
     def test_hybrid_dsa_variant_attribute_ignored(self):
         """Hybrid DSA accounting keys off the 'D' symbols in the layer
@@ -1164,7 +1184,7 @@ class TestDSAFlopsHelpers:
             args, total_tokens, sum_sq, num_dsa_layers=1, num_indexer_layers=0
         )
         expected = (total_tokens * token_term + sum_sq * core_term) / 3
-        assert DSAttention.estimate_flops(
+        assert dsa_attention_flops(
             args.transformer,
             total_real_tokens_in_batch=total_tokens,
             seqlen_squared_sum_in_batch=sum_sq,
@@ -1380,7 +1400,7 @@ class TestDSAKPool:
         expected = 2 * length * (projections + 2 * 32 * compression) + 2 * length**2 * (
             4 * 32 * scoring
         )
-        flops = DSAIndexer.estimate_flops(
+        flops = dsa_indexer_flops(
             args.transformer,
             total_real_tokens_in_batch=2 * length,
             seqlen_squared_sum_in_batch=2 * length**2,
@@ -1414,7 +1434,7 @@ class TestDSAKPool:
         )
         compression = 2 * tokens * compression_scale * args.dsa_indexer_head_dim
         scoring = sum_sq * index_dim * scoring_scale
-        assert DSAIndexer.estimate_flops(
+        assert dsa_indexer_flops(
             args.transformer, total_real_tokens_in_batch=tokens, seqlen_squared_sum_in_batch=sum_sq
         ) == pytest.approx(projections + compression + scoring)
 
@@ -1486,7 +1506,7 @@ class TestDSAKPool:
         args, _ = _make_dsa_args()
         args.dsa_indexer_kpool = 4
         with pytest.raises(ValueError, match="indexer loss to be disabled"):
-            DSAIndexer.estimate_flops(
+            dsa_indexer_flops(
                 args.transformer,
                 total_real_tokens_in_batch=512,
                 seqlen_squared_sum_in_batch=131072,
@@ -1511,7 +1531,7 @@ class TestDSAKPool:
         args, _ = _make_dsa_args(dsa_indexer_loss_coeff=0)
         args.dsa_indexer_kpool = 4
         assert (
-            DSAIndexer.estimate_flops(
+            dsa_indexer_flops(
                 args.transformer, total_real_tokens_in_batch=0, seqlen_squared_sum_in_batch=0
             )
             == 0

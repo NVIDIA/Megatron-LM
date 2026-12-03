@@ -327,9 +327,10 @@ class HuggingFaceTokenizer(MegatronTokenizerTextAbstract):
             remove_special_tokens = not self.include_special_tokens
         tokens = self.ids_to_tokens(ids)
         if remove_special_tokens:
-            tokens_clean = [
-                t for t in tokens if t is not None and t not in self.tokenizer.all_special_tokens
-            ]
+            # We cache transformers.PreTrainedTokenizerBase.all_special_tokens because it's a
+            # property that rebuilds its list on every access.
+            special_tokens = set(self.tokenizer.all_special_tokens)
+            tokens_clean = [t for t in tokens if t is not None and t not in special_tokens]
         else:
             tokens_clean = [t for t in tokens if t is not None]
         text = self.tokens_to_text(tokens_clean)
@@ -531,6 +532,7 @@ if HAVE_TRANSFORMERS:
             supported = {
                 "add_special_tokens",
                 "split_special_tokens",
+                "sanitize_control_tokens",
                 "return_attention_mask",
                 "return_tensors",
                 "padding",
@@ -549,6 +551,7 @@ if HAVE_TRANSFORMERS:
                     )
                 )
                 or kwargs.keys() - supported
+                or kwargs.get("sanitize_control_tokens")
                 or kwargs.get("padding")
                 or kwargs.get("truncation")
                 or kwargs.get("max_length") is not None

@@ -86,10 +86,7 @@ from megatron.core.optimizer import (
     get_standard_config_overrides,
 )
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
-from megatron.core.optimizer.layer_wise_optimizer import (
-    LayerWiseDistributedOptimizer,
-    tag_params_for_buffer_routing,
-)
+from megatron.core.optimizer.layer_wise_optimizer import configure_ddp_for_layer_wise_optimizer
 from megatron.core.optimizer.optimizer import param_group_identifier_keys
 from megatron.core.optimizer.optimizer_cuda_graph import OptimizerCudaGraphWrapper
 from megatron.core.optimizer.qk_clip import clip_qk
@@ -98,7 +95,6 @@ from megatron.core.optimizer_param_scheduler import (
     get_canonical_lr_for_logging,
 )
 from megatron.core.parallel_state import (
-    create_all_gather_groups,
     destroy_global_memory_buffer,
     destroy_model_parallel,
     get_context_parallel_group,
@@ -161,6 +157,7 @@ from megatron.training.checkpointing import (
 from megatron.training.config import TrainingConfig, ValidationConfig
 from megatron.training.config.container import PretrainConfigContainer
 from megatron.training.datasets.data_samplers import build_pretraining_data_loader
+from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.initialize import (
     initialize_megatron,
     set_jit_fusion_options,
@@ -173,7 +170,7 @@ from megatron.training.logging.packed_sequence_stats import (
     consume_packed_sequence_stats_in_iteration,
     update_packed_sequence_stats,
 )
-from megatron.training.models import ModelConfig
+from megatron.training.models import ModelConfig, T5ModelConfig
 from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
 
 # Local.
@@ -222,7 +219,7 @@ _TensorMetricObserverCallback = Callable[..., None]
 try:
     from modelopt.torch.distill.plugins.megatron import get_tensor_shapes_adjust_fn_for_distillation
 
-    from megatron.post_training.utils import maybe_enable_modelopt
+    from megatron.post_training.utils import is_distillation_model
 
     has_nvidia_modelopt = True
 except ImportError:
@@ -827,16 +824,15 @@ def _dsv4_attention_flops(transformer_cfg, layer_counts, total_tokens, seqlen_sq
     """Aggregate the layer-owned DSv4 estimates with the training multiplier."""
     from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
     from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
-        DSv4HybridSelfAttention,
+        dsv4_attention_flops,
     )
 
     forward = 0
     for symbol, ratio in Symbols.DSV4_COMPRESS_RATIO_MAP.items():
         if layer_counts[symbol]:
-            config = copy.copy(transformer_cfg)
-            config.compress_ratio = ratio
-            forward += layer_counts[symbol] * DSv4HybridSelfAttention.estimate_flops(
-                config,
+            forward += layer_counts[symbol] * dsv4_attention_flops(
+                transformer_cfg,
+                compress_ratio=ratio,
                 total_real_tokens_in_batch=total_tokens,
                 seqlen_squared_sum_in_batch=seqlen_squared_sum,
             )
@@ -855,7 +851,8 @@ def num_floating_point_operations(
 
     Args:
         model_config: Model configuration containing the resolved TransformerConfig.
-        sequence_length: Actual data/decoder length, distinct from position capacity.
+        sequence_length: Actual input length, distinct from position capacity. T5 uses its
+            configured decoder length when present, preserving the existing FLOPs estimate.
         batch_size: Global batch size (samples per iteration). Only used to
             compute the default token counts for the BSHD path -- with THD
             both ``total_real_tokens_in_batch`` and ``seqlen_squared_sum_in_batch``
@@ -876,14 +873,17 @@ def num_floating_point_operations(
             CP-alignment padding or end-of-sequence padding, so neither kind of
             padding shows up in the reported FLOPs.
     """
-    from megatron.core.transformer.attention import SelfAttention
-    from megatron.core.transformer.mlp import MLP
-    from megatron.core.transformer.moe.moe_layer import MoELayer
-    from megatron.core.transformer.multi_latent_attention import MLASelfAttention
+    from megatron.core.transformer.attention import self_attention_flops
+    from megatron.core.transformer.mlp import mlp_flops
+    from megatron.core.transformer.moe.moe_layer import moe_flops
+    from megatron.core.transformer.multi_latent_attention import mla_attention_flops
     from megatron.training.vocab_utils import model_vocab_size
 
     transformer_cfg = model_config.transformer
     llm_seq_length = sequence_length
+    if isinstance(model_config, T5ModelConfig) and model_config.decoder_seq_length is not None:
+        # Preserve T5's decoder-based estimate without exposing it to pipeline sizing.
+        llm_seq_length = model_config.decoder_seq_length
     group_query_attention = transformer_cfg.num_query_groups != transformer_cfg.num_attention_heads
     swiglu = (
         transformer_cfg.gated_linear_unit
@@ -904,18 +904,25 @@ def num_floating_point_operations(
     if total_real_tokens_in_batch is None:
         total_real_tokens_in_batch = batch_size * llm_seq_length
 
-    def estimate(layer_type, config=None):
-        return layer_type.estimate_flops(
-            legacy_config if config is None else config,
-            total_real_tokens_in_batch=total_real_tokens_in_batch,
-            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+    batch_stats = dict(
+        total_real_tokens_in_batch=total_real_tokens_in_batch,
+        seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+    )
+
+    def linear_attention_flops():
+        from megatron.core.ssm.gated_delta_net.common import gdn_flops
+
+        return gdn_flops(
+            legacy_config,
+            total_real_tokens_in_batch,
+            use_gdn2=transformer_cfg.experimental_attention_variant == "gdn2",
         )
 
     def indexer_flops(
         num_layers, *, hybrid_layer_pattern=None, mtp_num_layers=0, mtp_use_repeated_layer=False
     ):
         from megatron.core.transformer.experimental_attention_variant.dsa import (
-            DSAIndexer,
+            dsa_indexer_flops,
             is_dsa_skip_topk_layer,
         )
 
@@ -963,11 +970,8 @@ def num_floating_point_operations(
                 num_indexers += parsed.mtp_num_depths * count_pattern(parsed.mtp_pattern)
 
         # The detached indexer has loss-dependent backward costs, unlike the layer's x3.
-        return num_indexers * DSAIndexer.estimate_flops(
-            transformer_cfg,
-            total_real_tokens_in_batch=total_real_tokens_in_batch,
-            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
-            include_backward=True,
+        return num_indexers * dsa_indexer_flops(
+            transformer_cfg, include_backward=True, **batch_stats
         )
 
     def hybrid_flops():
@@ -983,38 +987,42 @@ def num_floating_point_operations(
         attention_config.attention_output_gate = False
         forward = 0
         if counts[Symbols.ATTENTION]:
-            forward += counts[Symbols.ATTENTION] * estimate(SelfAttention, attention_config)
+            forward += counts[Symbols.ATTENTION] * self_attention_flops(
+                attention_config, **batch_stats
+            )
         if counts[Symbols.MLP]:
-            forward += counts[Symbols.MLP] * estimate(MLP)
+            forward += counts[Symbols.MLP] * mlp_flops(legacy_config, total_real_tokens_in_batch)
         if counts[Symbols.MOE]:
-            forward += counts[Symbols.MOE] * estimate(MoELayer)
+            forward += counts[Symbols.MOE] * moe_flops(legacy_config, total_real_tokens_in_batch)
         if counts[Symbols.MAMBA]:
-            from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
-            from megatron.core.ssm.mamba_mixer import MambaMixer
+            from megatron.core.ssm.gated_delta_product import (
+                GatedDeltaProductMixer,
+                gated_delta_product_flops,
+            )
+            from megatron.core.ssm.mamba_mixer import mamba_mixer_flops
 
             spec = getattr(model_config, "hybrid_stack_spec", None)
             layer = getattr(getattr(spec, "submodules", None), "mamba_layer", None)
             mixer = getattr(getattr(layer, "submodules", None), "mixer", None)
-            mixer_type = (
-                GatedDeltaProductMixer
+            mixer_flops = (
+                gated_delta_product_flops
                 if getattr(mixer, "module", None) is GatedDeltaProductMixer
-                else MambaMixer
+                else mamba_mixer_flops
             )
-            forward += counts[Symbols.MAMBA] * estimate(mixer_type)
+            forward += counts[Symbols.MAMBA] * mixer_flops(
+                legacy_config, total_real_tokens_in_batch
+            )
         if counts[Symbols.GDN]:
-            from megatron.core.ssm.gated_delta_net import GatedDeltaNet, GatedDeltaNet2
-
-            gdn_type = (
-                GatedDeltaNet2
-                if transformer_cfg.experimental_attention_variant == "gdn2"
-                else GatedDeltaNet
-            )
-            forward += counts[Symbols.GDN] * estimate(gdn_type)
+            forward += counts[Symbols.GDN] * linear_attention_flops()
         expanded = 0
         if counts[Symbols.DS_ATTENTION]:
-            from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
+            from megatron.core.transformer.experimental_attention_variant.dsa import (
+                dsa_attention_flops,
+            )
 
-            forward += counts[Symbols.DS_ATTENTION] * estimate(DSAttention)
+            forward += counts[Symbols.DS_ATTENTION] * dsa_attention_flops(
+                legacy_config, **batch_stats
+            )
             expanded += indexer_flops(
                 counts[Symbols.DS_ATTENTION], hybrid_layer_pattern=model_config.hybrid_layer_pattern
             )
@@ -1114,14 +1122,7 @@ def num_floating_point_operations(
                     "Invalid experimental_attention_variant: "
                     f"{transformer_cfg.experimental_attention_variant}"
                 )
-            from megatron.core.ssm.gated_delta_net import GatedDeltaNet, GatedDeltaNet2
-
-            linear_type = (
-                GatedDeltaNet2
-                if transformer_cfg.experimental_attention_variant == "gdn2"
-                else GatedDeltaNet
-            )
-            linear_flops = num_linear_attention_layers * estimate(linear_type)
+            linear_flops = num_linear_attention_layers * linear_attention_flops()
         else:
             linear_flops = 0
             num_standard_attention_layers = num_layers
@@ -1130,25 +1131,29 @@ def num_floating_point_operations(
             assert not group_query_attention
         expanded = 0
         if transformer_cfg.experimental_attention_variant == "dsa":
-            from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
+            from megatron.core.transformer.experimental_attention_variant.dsa import (
+                dsa_attention_flops,
+            )
 
-            attention_type = DSAttention
+            attention_flops = dsa_attention_flops
             expanded = indexer_flops(
                 num_layers,
                 mtp_num_layers=mtp_num_layers,
                 mtp_use_repeated_layer=transformer_cfg.mtp_use_repeated_layer,
             )
         else:
-            attention_type = (
-                MLASelfAttention if transformer_cfg.multi_latent_attention else SelfAttention
+            attention_flops = (
+                mla_attention_flops
+                if transformer_cfg.multi_latent_attention
+                else self_attention_flops
             )
         forward = linear_flops
         if num_dense_layers:
-            forward += num_dense_layers * estimate(MLP)
+            forward += num_dense_layers * mlp_flops(legacy_config, total_real_tokens_in_batch)
         if num_moe_layers:
-            forward += num_moe_layers * estimate(MoELayer)
+            forward += num_moe_layers * moe_flops(legacy_config, total_real_tokens_in_batch)
         if num_standard_attention_layers:
-            forward += num_standard_attention_layers * estimate(attention_type)
+            forward += num_standard_attention_layers * attention_flops(legacy_config, **batch_stats)
         # MTP norms/projections and output heads belong to the model, not individual layers.
         hidden_size = transformer_cfg.hidden_size
         forward += (
@@ -1441,7 +1446,7 @@ def pretrain(
     skip_random_seed = isinstance(pg_collection, MultiModuleProcessGroupCollection)
 
     # Initalize and get arguments, timers, and Tensorboard writer.
-    initialize_megatron(
+    initialized_pg_collection = initialize_megatron(
         training=True,
         build_tokenizer=build_tokenizer,
         get_embedding_ranks=get_embedding_ranks,
@@ -1482,9 +1487,10 @@ def pretrain(
     if cfg_container.logger.log_progress:
         append_to_progress_log(cfg_container.checkpoint.save, "Starting job")
 
+    sequence_length = cfg_container.model.transformer.max_seq_length_per_sample
     set_jit_fusion_options(
         cfg_container.model.transformer,
-        sequence_length=args.seq_length,
+        sequence_length=sequence_length,
         micro_batch_size=cfg_container.train.micro_batch_size,
         tp_size=cfg_container.model.transformer.tensor_model_parallel_size,
     )
@@ -1507,7 +1513,7 @@ def pretrain(
     warmup_training_kernels(
         cfg_container.model,
         warmup_tp_group,
-        seq_length=args.seq_length,
+        seq_length=sequence_length,
         micro_batch_size=cfg_container.train.micro_batch_size,
     )
     print_rank_0("Finished training-kernel warmup.")
@@ -1725,6 +1731,16 @@ def pretrain(
             args, train_valid_test_dataset_provider
         )
 
+    # Retain bootstrap groups for model setup without changing the schedule's
+    # caller-provided pg_collection/p2p_communicator pair.
+    model_pg_collection = pg_collection
+    if isinstance(initialized_pg_collection, ProcessGroupCollection):
+        if model_pg_collection is None:
+            model_pg_collection = initialized_pg_collection
+        elif cfg_container.dist.create_separate_param_all_gather_groups:
+            model_pg_collection.dp_cp_ag = initialized_pg_collection.dp_cp_ag
+            model_pg_collection.expt_dp_ag = initialized_pg_collection.expt_dp_ag
+
     # Model, optimizer, and learning rate.
     timers('model-and-optimizer-setup', log_level=0).start(barrier=True)
     with _otel_managed_span('model_init', 'megatron.startup.model_init', is_goodput_span=True):
@@ -1733,13 +1749,11 @@ def pretrain(
             model_provider_func=model_provider,
             checkpointing_context=checkpointing_context,
             cfg_container=cfg_container,
-            # TODO (@maanug): temporary until initialize.py builds a pgcollection as bridge does.
             pg_collection=(
-                pg_collection
-                if pg_collection is not None
+                model_pg_collection
+                if model_pg_collection is not None
                 else ProcessGroupCollection.use_mpu_process_groups()
             ),
-            run_train_loop_without_updates=run_train_loop_without_updates,
         )
     timers('model-and-optimizer-setup').stop()
     print_datetime('after model, optimizer, and learning rate ' 'scheduler are built')
@@ -1838,7 +1852,7 @@ def pretrain(
         train_state.do_train,
         train_state.do_valid,
         train_state.do_test,
-        args.dataloader_type,
+        cfg_container.data.dataloader.dataloader_type or 'single',
     )
 
     # Print setup timing.
@@ -2002,7 +2016,7 @@ def wrap_model_chunks_with_ddp(
     ddp_config,
     *,
     use_layer_wise_distributed_optimizer=False,
-    use_layer_wise_param_layout=True,
+    layer_wise_param_layout="padded",
     DP=DDP,
     pg_collection=None,
     bucket_sizes=None,
@@ -2013,18 +2027,16 @@ def wrap_model_chunks_with_ddp(
     Centralises the DDP-wrapping wiring shared between :func:`get_model` and
     unit tests.
 
-    For ``use_layer_wise_distributed_optimizer=True`` and ``use_layer_wise_param_layout=True``:
-    forces ``ddp_config.use_distributed_optimizer=True`` (mutated in place; needed
-    for reduce-scatter), and computes per-chunk shard-aligned layouts via
-    :meth:`LayerWiseDistributedOptimizer.compute_full_param_layout`. With
-    ``use_layer_wise_param_layout=False``, no layout is supplied and LayerWise falls back
-    to its legacy ``allgather_params`` sync path.
+    For standard DDP, :func:`configure_ddp_for_layer_wise_optimizer` decides the layout
+    (mutating ``ddp_config`` in place):
 
-    For non-layerwise with ``ddp_config.use_distributed_optimizer=True``:
-    computes per-chunk byte-level layouts via
-    :meth:`DistributedOptimizer.compute_full_param_layout`.
-
-    Otherwise: no layouts are computed.
+    - ``use_layer_wise_distributed_optimizer=True`` forces
+      ``ddp_config.use_distributed_optimizer=True`` and computes per-chunk layouts via
+      :meth:`LayerWiseDistributedOptimizer.compute_full_param_layout` for
+      ``layer_wise_param_layout``.
+    - Non-layerwise with ``ddp_config.use_distributed_optimizer=True`` computes per-chunk
+      byte-level layouts via :meth:`DistributedOptimizer.compute_full_param_layout`.
+    - Otherwise no layouts are computed.
 
     Layouts are only computed when ``DP is DDP`` (i.e. the standard
     ``DistributedDataParallel``); FSDP variants don't accept
@@ -2034,11 +2046,10 @@ def wrap_model_chunks_with_ddp(
         model_chunks: List of model chunks to wrap (un-DDP-wrapped).
         config: :class:`TransformerConfig`.
         ddp_config: :class:`DistributedDataParallelConfig`. Mutated in place when
-            ``use_layer_wise_distributed_optimizer=True`` and ``use_layer_wise_param_layout=True``.
+            ``use_layer_wise_distributed_optimizer=True``.
         use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
-        use_layer_wise_param_layout: When ``use_layer_wise_distributed_optimizer=True``,
-            controls whether to compute and supply a shard-aligned param layout
-            to DDP. ``False`` keeps LayerWise on its legacy sync path.
+        layer_wise_param_layout: See
+            ``OptimizerConfig.layer_wise_param_layout``.
         DP: The DDP class to construct (``DistributedDataParallel`` or an FSDP
             variant).
         pg_collection: Optional :class:`ProcessGroupCollection`. When provided,
@@ -2061,18 +2072,12 @@ def wrap_model_chunks_with_ddp(
     # Compute per-chunk layouts (DDP only).
     per_chunk_layouts = [None] * n
     if DP is DDP:
-        if use_layer_wise_distributed_optimizer and use_layer_wise_param_layout:
-            ddp_config.use_distributed_optimizer = True
-            compute_layout = LayerWiseDistributedOptimizer.compute_full_param_layout
-            # Tag params so DDP buffer grouping routes LayerWise-managed matrices
-            # (Muon's Newton-Schulz domain) to a shard-aligned buffer and routes
-            # everything else (embeddings, biases, layernorm) to a separate
-            # DistOpt-style buffer.
-            tag_params_for_buffer_routing(model_chunks)
-        elif not use_layer_wise_distributed_optimizer and ddp_config.use_distributed_optimizer:
-            compute_layout = DistributedOptimizer.compute_full_param_layout
-        else:
-            compute_layout = None
+        compute_layout = configure_ddp_for_layer_wise_optimizer(
+            model_chunks,
+            ddp_config,
+            use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
+            layer_wise_param_layout=layer_wise_param_layout,
+        )
         if compute_layout is not None:
             layout_pgs = (
                 pg_collection
@@ -2213,7 +2218,7 @@ def _add_model_freeze_pre_wrap_hook(model_config, *, freeze_all_layers, freeze_b
         model_config.pre_wrap_hooks.append(freeze_hook)
 
 
-def _forward_backward_grad_context(args):
+def _forward_backward_grad_context(train_config):
     """Grad context for a train step's forward/backward pass.
 
     Returns a tuple of (grad_context, forward_only).
@@ -2222,8 +2227,10 @@ def _forward_backward_grad_context(args):
     autograd graph. Otherwise returns a no-op context.
     forward_only is True when all layers are frozen, False otherwise.
     """
-    grad_context = torch.no_grad() if getattr(args, "freeze_all_layers", False) else nullcontext()
-    forward_only = getattr(args, "freeze_all_layers", False)
+    grad_context = (
+        torch.no_grad() if getattr(train_config, "freeze_all_layers", False) else nullcontext()
+    )
+    forward_only = getattr(train_config, "freeze_all_layers", False)
     return grad_context, forward_only
 
 
@@ -2237,23 +2244,9 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         config = cfg.model.transformer
     args.model_type = model_type
     if pg_collection is None:
+        if wrap_with_ddp and cfg.dist.create_separate_param_all_gather_groups:
+            raise RuntimeError("Attach the returned AG handles to pg_collection before get_model")
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-
-        if wrap_with_ddp and ddp_config.create_all_gather_group:
-            timeout = timedelta(minutes=cfg.dist.distributed_timeout_minutes) if cfg.dist.distributed_timeout_minutes else None
-            dp_cp_ag, expt_dp_ag = create_all_gather_groups(
-                for_expert_parallelism=(config.expert_model_parallel_size > 1),
-                timeout=timeout,
-            )
-            pg_collection.dp_cp_ag = dp_cp_ag
-            pg_collection.expt_dp_ag = expt_dp_ag
-
-            print_rank_0("> created all-gather process groups for AG/RS overlap")
-            if expt_dp_ag is not None:
-                print_rank_0(">   including expert parallelism AG group")
-
-    if has_nvidia_modelopt:
-        maybe_enable_modelopt(args, checkpoint=cfg.checkpoint)
 
     # Build model.
     def build_model():
@@ -2293,7 +2286,6 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
             model.model_type = model_type
         return model
 
-
     if config.init_model_with_meta_device:
         with torch.device('meta'):
             model = build_model()
@@ -2304,7 +2296,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         model = [model]
 
     # For rare operations like post-training logits saving
-    if args.freeze_all_layers:
+    if getattr(getattr(cfg, "train", None), "freeze_all_layers", False):
         _freeze_all_model_chunks(model)
     elif config.freeze_base_model_for_mtp:
         _freeze_base_model_for_mtp(model)
@@ -2398,8 +2390,8 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         ]
 
         current_stream = torch.cuda.current_stream()
-        if config.cuda_graph_impl == "full_iteration":
-            # DDP initialization must use the full-iteration capture stream so its retained
+        if config.cuda_graph_impl in ("full_iteration", "local"):
+            # DDP initialization must use the CUDA graph capture stream so its retained
             # AccumulateGrad nodes do not reference a different, non-capturing stream.
             ddp_stream = get_shared_capture_stream()
         elif config.cuda_graph_impl == "none":
@@ -2418,7 +2410,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
                 config,
                 ddp_config,
                 use_layer_wise_distributed_optimizer=cfg.optimizer.use_layer_wise_distributed_optimizer,
-                use_layer_wise_param_layout=cfg.optimizer.use_layer_wise_param_layout,
+                layer_wise_param_layout=cfg.optimizer.layer_wise_param_layout,
                 DP=DP,
                 pg_collection=pg_collection if ddp_config.use_megatron_fsdp else None,
                 bucket_sizes=per_chunk_bucket_sizes,
@@ -2488,7 +2480,6 @@ def setup_model_and_optimizer(
     *,
     cfg_container: PretrainConfigContainer | None = None,
     pg_collection: ProcessGroupCollection | MultiModuleProcessGroupCollection | None = None,
-    run_train_loop_without_updates: bool = False,
 ):
     """Setup model and optimizer."""
     # Temporary args/config duplication during the training-loop refactor:
@@ -2499,13 +2490,8 @@ def setup_model_and_optimizer(
     timers = get_timers()
     one_logger = get_one_logger()
 
-    build_optimizer = not cfg.validation.skip_train and not (
-        run_train_loop_without_updates and not cfg.checkpoint.load_optim
-    )
+    build_optimizer = cfg.builds_optimizer()
     wrap_with_ddp = build_optimizer
-
-    if has_nvidia_modelopt:
-        maybe_enable_modelopt(args, checkpoint=cfg.checkpoint)
 
     # A typed model config owns inputs without replacing an explicit application callback.
     use_model_builder = (
@@ -2520,16 +2506,39 @@ def setup_model_and_optimizer(
 
             model_config = cfg.model
             builder_cls = model_config.get_builder_cls()
-            builder = builder_cls(model_config)
 
             # Inject selective/all-layer freezing before wrapping so DDP/FSDP only allocates
             # gradient storage for parameters that remain trainable (matching get_model behavior).
             _add_model_freeze_pre_wrap_hook(
                 model_config,
-                freeze_all_layers=args.freeze_all_layers,
+                freeze_all_layers=cfg.train.freeze_all_layers,
                 freeze_base_model_for_mtp=cfg.model.transformer.freeze_base_model_for_mtp,
             )
 
+            # ModelOpt hooks surround the config's own hooks (including the freezes above):
+            # setup (state restore, QAD freeze, LSQ, TE-load) runs first, KD conversion last.
+            # They go on a copy, so cfg.model keeps only its own hooks across repeated builds.
+            # Only GPT/Hybrid configs have ModelOpt transformations.
+            transformations = getattr(model_config, "transformations", None)
+            if transformations is not None or cfg.distillation is not None:
+                from megatron.post_training.model_hooks import (
+                    distillation_hooks,
+                    modelopt_setup_hooks,
+                )
+
+                model_config = dataclasses.replace(
+                    model_config,
+                    pre_wrap_hooks=[
+                        *modelopt_setup_hooks(model_config, cfg.checkpoint),
+                        *model_config.pre_wrap_hooks,
+                        *distillation_hooks(model_config, cfg.distillation),
+                    ],
+                )
+
+            builder = builder_cls(model_config)
+            layout_kwargs = {}
+            if wrap_with_ddp and cfg.optimizer.use_layer_wise_distributed_optimizer:
+                layout_kwargs["layer_wise_param_layout"] = cfg.optimizer.layer_wise_param_layout
             return builder.build_distributed_models(
                 pg_collection=pg_collection,
                 ddp_config=cfg.ddp,
@@ -2539,7 +2548,7 @@ def setup_model_and_optimizer(
                 wrap_with_ddp=wrap_with_ddp,
                 data_parallel_random_init=cfg.rng.data_parallel_random_init,
                 use_layer_wise_distributed_optimizer=cfg.optimizer.use_layer_wise_distributed_optimizer,
-                use_layer_wise_param_layout=cfg.optimizer.use_layer_wise_param_layout,
+                **layout_kwargs,
             )
         else:
             assert model_provider_func is not None, "Must provide a model config via config_container or a model_provider_func."
@@ -2601,19 +2610,29 @@ def setup_model_and_optimizer(
             cuda_graph_impl=cfg.model.transformer.cuda_graph_impl,
         )
 
-    if args.logits_save_dir is not None and mpu.is_pipeline_last_stage():
+    offline_kd_cfg = cfg.offline_distillation
+    if (
+        offline_kd_cfg is not None
+        and offline_kd_cfg.teacher_save is not None
+        and mpu.is_pipeline_last_stage()
+    ):
         from megatron.training.distillation import LogitsSaverHooks
 
+        teacher_save_cfg = offline_kd_cfg.teacher_save
         logits_saver = LogitsSaverHooks(
-            save_dir=args.logits_save_dir,
-            k=args.logits_save_top_k,
-            p=args.logits_save_top_p,
-            min_k=args.logits_save_top_p_min_k,
-            save_dtype=args.logits_save_dtype,
+            save_dir=teacher_save_cfg.directory,
+            k=teacher_save_cfg.top_k,
+            p=teacher_save_cfg.top_p,
+            min_k=teacher_save_cfg.min_k,
+            save_dtype=teacher_save_cfg.dtype,
         )
         logits_saver.attach_hooks(unwrapped_model[-1])
 
-    if args.logits_load_dir is not None and mpu.is_pipeline_last_stage():
+    if (
+        offline_kd_cfg is not None
+        and offline_kd_cfg.student_load is not None
+        and mpu.is_pipeline_last_stage()
+    ):
         from megatron.training.distillation import StudentLogitsCapture
 
         student_logits_capture = StudentLogitsCapture()
@@ -2714,7 +2733,12 @@ def setup_model_and_optimizer(
         )
         torch.distributed.barrier()
         del dense_model_for_upcycling
-        if (cfg.model.transformer.fp16 or cfg.model.transformer.bf16) and optimizer is not None:
+        # CPU offload keeps separate optimizer copies of FP32 parameters as well.
+        if optimizer is not None and (
+            cfg.model.transformer.fp16
+            or cfg.model.transformer.bf16
+            or cfg.optimizer.optimizer_cpu_offload
+        ):
             optimizer.reload_model_params()
         print_rank_0(f'Upcycled checkpoint saved to {cfg.checkpoint.save}')
 
@@ -2784,13 +2808,17 @@ def setup_model_and_optimizer(
         process_group=setup_dp_group,
     )
 
-    # [ModelOpt]: Load the teacher checkpoint for ModelOpt distillation if applicable.
+    # [ModelOpt]: Load the teacher checkpoint for distillation if applicable.
     # Import locally to prevent circular import: megatron.post_training.checkpointing
     # imports `get_args` from megatron.training at module scope.
     if has_nvidia_modelopt:
         from megatron.post_training.checkpointing import load_kd_teacher_checkpoint
 
-        load_kd_teacher_checkpoint(model)
+        load_kd_teacher_checkpoint(
+            model,
+            getattr(cfg_container, "distillation", None),
+            student_checkpoint=getattr(cfg_container, "checkpoint", None),
+        )
 
     # Validate that the world size can accommodate the current batch size.
     # This catches the case where GPUs were scaled up mid-training but the
@@ -2850,9 +2878,12 @@ def setup_model_and_optimizer(
 def dummy_train_step(data_iterator):
     """Single dummy training step."""
     cfg = get_run_config()
-    args = get_args()
+    sequence_length = cfg.model.transformer.max_seq_length_per_sample
     tp_rank = mpu.get_tensor_model_parallel_rank()
-    has_cu_seqlens = getattr(args, 'sft', False) or getattr(args, 'dataloader_inter_document_masking', False)
+    # Data predicates and model parallelism describe the batch transfer.
+    has_cu_seqlens = cfg.data.has_cu_seqlens()
+    dataset = cfg.data.dataset
+    create_attention_mask = cfg.data.creates_attention_mask() if dataset is not None else None
     dynamic_cp = cfg.model.transformer.dynamic_context_parallel
 
     BATCH_KEYS = [
@@ -2871,17 +2902,32 @@ def dummy_train_step(data_iterator):
                 batch = next(data_iterator)
                 for key in BATCH_KEYS:
                     batch[key] = batch[key].cuda(non_blocking=True) if key in batch and batch[key] is not None else None
+            if dataset is None:
+                # Callback datasets have no mask config. Agree on the source batch's
+                # mask presence before entering optional TP collectives. This metadata
+                # exchange is only needed on the skipped-iteration path.
+                mask_present = torch.tensor(
+                    batch.get("attention_mask") is not None,
+                    dtype=torch.bool,
+                    device=torch.cuda.current_device(),
+                )
+                torch.distributed.broadcast(
+                    mask_present,
+                    src=mpu.get_tensor_model_parallel_src_rank(),
+                    group=mpu.get_tensor_model_parallel_group(),
+                )
+                create_attention_mask = mask_present.item()
             batch = get_batch_on_this_tp_rank(
                 batch,
                 broadcast_src_rank=mpu.get_tensor_model_parallel_src_rank(),
                 broadcast_group=mpu.get_tensor_model_parallel_group(),
                 has_cu_seqlens=has_cu_seqlens,
                 dynamic_cp=dynamic_cp,
-                create_attention_mask_in_dataloader=args.create_attention_mask_in_dataloader,
+                create_attention_mask_in_dataloader=create_attention_mask,
                 cp_size=cfg.model.transformer.context_parallel_size,
                 tp_rank=tp_rank,
                 micro_batch_size=cfg.train.micro_batch_size,
-                seq_length=args.seq_length,
+                seq_length=sequence_length,
                 mtp_on_this_rank=False,
                 pipeline_model_parallel_size=cfg.model.transformer.pipeline_model_parallel_size,
                 is_pipeline_first_stage=mpu.is_pipeline_first_stage(),
@@ -2983,6 +3029,66 @@ def _get_model_pg_collection(
     return pg_collection
 
 
+def _reduce_microbatch_losses(losses_reduced, *, is_sft, sft_loss_log_mode, group):
+    """Average the per-microbatch losses of a step for reporting.
+
+    ``is_sft`` is the data section's SFT family (``cfg.data.is_sft()``). For the
+    two-element (numerator, token count) values: SFT runs average over the trainable tokens of
+    the global batch (or, with ``--sft-loss-log-mode microbatch``, over the valid per-microbatch
+    means), the others take the ratio of the global sums; one-element values keep the legacy
+    per-microbatch mean. Reporting only; gradient normalization is elsewhere.
+    """
+    loss_reduced = {}
+    for key in losses_reduced[0].keys():
+        val = [x[key].view(-1) for x in losses_reduced]
+        if val[0].numel() == 2:
+            if is_sft and sft_loss_log_mode == 'microbatch':
+                # Some CP shards can legitimately contain no trainable tokens.
+                # Average only the valid per-microbatch losses.
+                val = torch.vstack(val)
+                numerators = val[:, 0]
+                denominators = val[:, 1]
+                valid = denominators > 0
+                if valid.any():
+                    local_sum = (numerators[valid] / denominators[valid]).sum()
+                    local_count = torch.tensor(
+                        float(valid.sum().item()),
+                        dtype=local_sum.dtype,
+                        device=local_sum.device,
+                    )
+                else:
+                    local_sum = torch.zeros_like(numerators[0])
+                    local_count = torch.zeros_like(denominators[0])
+
+                torch.distributed.all_reduce(local_sum, group=group)
+                torch.distributed.all_reduce(local_count, group=group)
+                loss_reduced[key] = torch.where(
+                    local_count > 0,
+                    local_sum / local_count.clamp(min=1),
+                    torch.zeros_like(local_sum),
+                )
+            elif is_sft:
+                # Average over the total number of tokens across the global batch.
+                val = torch.vstack(val).sum(dim=0)
+                torch.distributed.all_reduce(val, group=group)
+                loss_reduced[key] = torch.where(
+                    val[1] > 0,
+                    val[0] / val[1].clamp(min=1),
+                    torch.zeros_like(val[0]),
+                )
+            else:
+                val = torch.vstack(val).sum(dim=0)
+                torch.distributed.all_reduce(val, group=group)
+                loss_reduced[key] = val[0] / val[1]
+        elif val[0].numel() == 1:
+            # legacy behavior, we average over the number of microbatches
+            val = torch.cat(val).mean()
+            loss_reduced[key] = val
+        else:
+            raise ValueError(f"Invalid value shape: {val[0].shape} for key {key}")
+    return loss_reduced
+
+
 def train_step(
     forward_step_func,
     data_iterator,
@@ -3011,6 +3117,7 @@ def train_step(
     """
     args = get_args()
     cfg = get_run_config()
+    sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
 
     # OTel: set up per-step sub-span support.
@@ -3044,13 +3151,13 @@ def train_step(
             model_chunk.force_all_reduce = save_wgrads_in_this_iteration
         optimizer.zero_grad()
 
-        if has_nvidia_modelopt and getattr(args, "modelopt_enabled", False):
-            # Distillation shape-adjust reads parallel_state; only for modelopt-enabled runs.
+        if has_nvidia_modelopt and is_distillation_model(model):
+            # Pipeline-parallel distillation stacks student and teacher tensors.
             adjust_tensor_shapes_fn = get_tensor_shapes_adjust_fn_for_distillation(
                 model,
-                seq_length=args.seq_length,
+                seq_length=sequence_length,
                 micro_batch_size=cfg.train.micro_batch_size,
-                decoder_seq_length=args.decoder_seq_length,
+                decoder_seq_length=None,
             )
         else:
             adjust_tensor_shapes_fn = None
@@ -3121,7 +3228,7 @@ def train_step(
             enable_tokens_per_expert_logging(model, checkpoint.save)
         if save_dgrads_in_this_iteration:
             enable_dgrad_logging(model, checkpoint.save)
-        grad_context, forward_only = _forward_backward_grad_context(args)
+        grad_context, forward_only = _forward_backward_grad_context(cfg.train)
         _fb_cm = (
             span_cm("megatron.train.iteration.forward_backward", tracer=_otel_step_tracer, num_microbatches=scheduled_num_microbatches)
             if _otel_sg_enabled('forward_backward') and _otel_step_tracer is not None else nullcontext()
@@ -3150,9 +3257,8 @@ def train_step(
                 data_iterator=forward_backward_data_iterator,
                 model=model,
                 num_microbatches=scheduled_num_microbatches,
-                seq_length=args.seq_length,
+                seq_length=sequence_length,
                 micro_batch_size=cfg.train.micro_batch_size,
-                decoder_seq_length=args.decoder_seq_length,
                 forward_only=forward_only,
                 adjust_tensor_shapes_fn=adjust_tensor_shapes_fn,
                 force_all_reduce=save_wgrads_in_this_iteration,
@@ -3264,10 +3370,12 @@ def train_step(
     is_last_stage = is_pp_last_stage(pg_collection.pp)
     # when freezing sub-models we may have a mixture of successful and unsucessful ranks,
     # so we must gather across mp ranks
-    update_successful = logical_and_across_model_parallel_group(update_successful, group=mp_group)
+    if cfg.train.check_optimizer_step_success:
+        update_successful = logical_and_across_model_parallel_group(update_successful, group=mp_group)
     # grad_norm and num_zeros_in_grad will be None on ranks without trainable params,
     # so we must gather across mp ranks
-    grad_norm = reduce_max_stat_across_model_parallel_group(grad_norm, group=mp_group)
+    if not cfg.train.skip_sync_grad_norm_across_mp:
+        grad_norm = reduce_max_stat_across_model_parallel_group(grad_norm, group=mp_group)
     if cfg.optimizer.log_num_zeros_in_grad:
         num_zeros_in_grad = reduce_max_stat_across_model_parallel_group(
             num_zeros_in_grad, group=mp_group
@@ -3295,54 +3403,13 @@ def train_step(
     if is_last_stage and losses_reduced:
         # Average loss across microbatches.
         # Last stage may have no loss (e.g. MIMO encoder-grid ranks).
-        loss_reduced = {}
-        for key in losses_reduced[0].keys():
-            val = [x[key].view(-1) for x in losses_reduced]
-            if val[0].numel() == 2:
-                if args.sft and args.sft_loss_log_mode == 'microbatch':
-                    # Some CP shards can legitimately contain no trainable tokens.
-                    # Average only the valid per-microbatch losses.
-                    val = torch.vstack(val)
-                    numerators = val[:, 0]
-                    denominators = val[:, 1]
-                    valid = denominators > 0
-                    if valid.any():
-                        local_sum = (numerators[valid] / denominators[valid]).sum()
-                        local_count = torch.tensor(
-                            float(valid.sum().item()),
-                            dtype=local_sum.dtype,
-                            device=local_sum.device,
-                        )
-                    else:
-                        local_sum = torch.zeros_like(numerators[0])
-                        local_count = torch.zeros_like(denominators[0])
-
-                    torch.distributed.all_reduce(local_sum, group=dp_cp_group)
-                    torch.distributed.all_reduce(local_count, group=dp_cp_group)
-                    loss_reduced[key] = torch.where(
-                        local_count > 0,
-                        local_sum / local_count.clamp(min=1),
-                        torch.zeros_like(local_sum),
-                    )
-                elif args.sft:
-                    # Average over the total number of tokens across the global batch.
-                    val = torch.vstack(val).sum(dim=0)
-                    torch.distributed.all_reduce(val, group=dp_cp_group)
-                    loss_reduced[key] = torch.where(
-                        val[1] > 0,
-                        val[0] / val[1].clamp(min=1),
-                        torch.zeros_like(val[0]),
-                    )
-                else:
-                    val = torch.vstack(val).sum(dim=0)
-                    torch.distributed.all_reduce(val, group=dp_cp_group)
-                    loss_reduced[key] = val[0] / val[1]
-            elif val[0].numel() == 1:
-                # legacy behavior, we average over the number of microbatches
-                val = torch.cat(val).mean()
-                loss_reduced[key] = val
-            else:
-                raise ValueError(f"Invalid value shape: {val[0].shape} for key {key}")
+        loss_reduced = _reduce_microbatch_losses(
+            losses_reduced,
+            is_sft=cfg.data.is_sft(),
+            # Plain/legacy GPT dataset configs have no SFT reporting override.
+            sft_loss_log_mode=getattr(cfg.data.dataset, "sft_loss_log_mode", "token-weighted"),
+            group=dp_cp_group,
+        )
         return (
             loss_reduced,
             skipped_iter,
@@ -3419,11 +3486,9 @@ def training_log(
 ):
     """Log training information such as losses, timing, ...."""
     callback_manager = normalize_callbacks(callback_manager)
-    args = get_args()
     train_state = get_train_state()
-    # Temporary args/config duplication during the training-loop refactor:
-    # migrated settings use config; remaining settings still use legacy args.
     cfg = get_run_config()
+    sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
     writer = get_tensorboard_writer()
     wandb_writer = get_wandb_writer()
@@ -3504,7 +3569,7 @@ def training_log(
     )
 
     # Track app tag & app tag ID
-    one_logger_utils.track_app_tag(batch_size, safe_get_world_size(), args.seq_length)
+    one_logger_utils.track_app_tag(batch_size, safe_get_world_size(), sequence_length)
 
     total_iterations = total_loss_dict[advanced_iters_key] + total_loss_dict[skipped_iters_key]
     if packed_sequence_stats and wandb_writer:
@@ -3515,7 +3580,7 @@ def training_log(
     learning_rate: float | None = reduce_max_stat_across_model_parallel_group(
         learning_rate, group=_lr_mp_group
     )
-    if learning_rate is None and args.freeze_all_layers:
+    if learning_rate is None and cfg.train.freeze_all_layers:
         learning_rate = 0.0
     # Tensorboard values.
     if writer and (iteration % cfg.logger.tensorboard_log_interval == 0):
@@ -3590,11 +3655,16 @@ def training_log(
     if cfg.model.transformer.num_moe_experts is not None:
         moe_loss_scale = 1 / (num_microbatches or get_num_microbatches())
         track_names = []
-        if "aux_loss" in cfg.model.transformer.moe_router_load_balancing_type:
+        # A single load-balancing type is stored as a plain string; a substring test would
+        # then match "aux_loss" inside "seq_aux_loss" and "global_aux_loss".
+        load_balancing_types = cfg.model.transformer.moe_router_load_balancing_type
+        if isinstance(load_balancing_types, str):
+            load_balancing_types = [load_balancing_types]
+        if "aux_loss" in load_balancing_types:
             track_names.append("load_balancing_loss")
-        if "seq_aux_loss" in cfg.model.transformer.moe_router_load_balancing_type:
+        if "seq_aux_loss" in load_balancing_types:
             track_names.append("seq_load_balancing_loss")
-        if "global_aux_loss" in cfg.model.transformer.moe_router_load_balancing_type:
+        if "global_aux_loss" in load_balancing_types:
             track_names.append("global_load_balancing_loss")
         if cfg.model.transformer.moe_z_loss_coeff is not None:
             track_names.append("z_loss")
@@ -3711,7 +3781,7 @@ def training_log(
         throughput = num_floating_point_operations(
             cfg.model,
             batch_size,
-            sequence_length=args.decoder_seq_length if args.decoder_seq_length is not None else args.seq_length,
+            sequence_length=sequence_length,
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
             total_real_tokens_in_batch=total_real_tokens_in_batch,
         ) / (elapsed_time_per_iteration * 10**12 * llm_world_size)
@@ -3841,7 +3911,7 @@ def training_log(
             from megatron.core.telemetry.training_metrics import record_training_metrics
             _avg_loss = _otel_loss_snapshot
             _tokens_per_sec = (
-                batch_size * args.seq_length / elapsed_time_per_iteration
+                batch_size * get_training_data_sequence_length(cfg) / elapsed_time_per_iteration
                 if elapsed_time_per_iteration > 0 else None
             )
             _mem_gb = torch.cuda.max_memory_allocated() / (1024 ** 3) if torch.cuda.is_available() else None
@@ -3863,7 +3933,7 @@ def training_log(
             if torch.distributed.get_rank() == 0:
                 num_microbatches = get_num_microbatches()
                 report_theoretical_memory(
-                    cfg, sequence_length=args.seq_length, micro_batch_size=cfg.train.micro_batch_size,
+                    cfg, sequence_length=sequence_length, micro_batch_size=cfg.train.micro_batch_size,
                     data_parallel_size=cfg.get_data_parallel_size(), world_size=safe_get_world_size(),
                     num_microbatches=num_microbatches, verbose=True,
                 )
@@ -3937,8 +4007,8 @@ def _consume_embedding_min_norm_metrics(optimizer) -> Dict[str, float]:
 
 
 def compute_throughputs_and_append_to_progress_log(iteration, num_floating_point_operations_so_far):
-    args = get_args()
     cfg = get_run_config()
+    sequence_length = get_training_data_sequence_length(cfg)
     checkpoint = cfg.checkpoint
     train_state = get_train_state()
     if checkpoint.save is None:
@@ -3962,7 +4032,7 @@ def compute_throughputs_and_append_to_progress_log(iteration, num_floating_point
         num_floating_point_operations_so_far - start_num_floating_point_operations
     ) / (elapsed_time * 10**12 * llm_world_size)
 
-    tokens_so_far = train_state.consumed_train_samples * args.seq_length
+    tokens_so_far = train_state.consumed_train_samples * sequence_length
     saved_ckpt_prefix = 'Saving async checkpoint' if checkpoint.async_save else 'Saved checkpoint'
     append_to_progress_log(
         checkpoint.save,
@@ -4464,6 +4534,7 @@ def train(
     # Temporary args/config duplication during the training-loop refactor:
     # migrated settings use config; remaining settings still use legacy args.
     cfg = get_run_config()
+    sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
     train_state = get_train_state()
 
@@ -4548,7 +4619,7 @@ def train(
         iteration=iteration,
         consumed_train_samples=train_state.consumed_train_samples,
         train_samples=cfg.train.train_samples,
-        seq_length=args.seq_length,
+        seq_length=get_training_data_sequence_length(cfg),
         train_iters=cfg.train.train_iters,
         save=cfg.checkpoint.save,
         async_save=cfg.checkpoint.async_save,
@@ -4691,7 +4762,7 @@ def train(
             'num_floating_point_operations_so_far': train_state.num_floating_point_operations_so_far,
             'consumed_train_samples': train_state.consumed_train_samples,
             'world_size': cfg.get_model_world_size(),
-            'seq_length': args.seq_length,
+            'seq_length': get_training_data_sequence_length(cfg),
         }
 
     # Cache into one-logger for callback.
@@ -4758,7 +4829,7 @@ def train(
         cuda_graph_helper = TECudaGraphHelper(
             model=model,
             config=config,
-            seq_length=args.seq_length,
+            seq_length=sequence_length,
             micro_batch_size=cfg.train.micro_batch_size,
             optimizers=[optimizer],
         )
@@ -5104,7 +5175,7 @@ def train(
         num_floating_point_operations_in_batch = num_floating_point_operations(
             cfg.model,
             batch_size,
-            sequence_length=args.decoder_seq_length if args.decoder_seq_length is not None else args.seq_length,
+            sequence_length=sequence_length,
             seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
             total_real_tokens_in_batch=total_real_tokens_in_batch,
         )
@@ -5248,7 +5319,10 @@ def train(
         # uncaught exception there would otherwise stall silently (both future
         # logits and regular checkpoint saves for that rank) rather than
         # surfacing until a much later blocking checkpoint finalize hangs.
-        if args.logits_save_dir is not None:
+        if (
+            cfg.offline_distillation is not None
+            and cfg.offline_distillation.teacher_save is not None
+        ):
             from megatron.training.distillation import check_logits_saver_failure
 
             check_logits_saver_failure()
@@ -5373,6 +5447,7 @@ def evaluate(
     callback_manager = normalize_callbacks(callback_manager)
     args = get_args()
     cfg = get_run_config()
+    sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
     train_state = get_train_state()
 
@@ -5432,13 +5507,13 @@ def evaluate(
             forward_backward_func,
         )
 
-    if has_nvidia_modelopt and getattr(args, "modelopt_enabled", False):
+    if has_nvidia_modelopt and is_distillation_model(model):
         # [ModelOpt]: Pipeline-parallel Distillation stacks student and teacher tensors
         adjust_tensor_shapes_fn = get_tensor_shapes_adjust_fn_for_distillation(
             model,
-            seq_length=args.seq_length,
+            seq_length=sequence_length,
             micro_batch_size=eval_micro_batch_size,
-            decoder_seq_length=args.decoder_seq_length,
+            decoder_seq_length=None,
         )
     else:
         adjust_tensor_shapes_fn = None
@@ -5488,9 +5563,8 @@ def evaluate(
                     data_iterator=packed_data_iterator,
                     model=model,
                     num_microbatches=scheduled_eval_num_microbatches,
-                    seq_length=args.seq_length,
+                    seq_length=sequence_length,
                     micro_batch_size=eval_micro_batch_size,
-                    decoder_seq_length=args.decoder_seq_length,
                     forward_only=True,
                     adjust_tensor_shapes_fn=adjust_tensor_shapes_fn,
                     pg_collection=pg_collection,
@@ -5549,9 +5623,8 @@ def evaluate(
                 data_iterator=data_iterator,
                 model=model,
                 num_microbatches=eval_num_microbatches,
-                seq_length=args.seq_length,
+                seq_length=sequence_length,
                 micro_batch_size=eval_micro_batch_size,
-                decoder_seq_length=args.decoder_seq_length,
                 forward_only=True,
                 collect_non_loss_data=True,
                 pg_collection=pg_collection,
@@ -5918,7 +5991,7 @@ def build_train_valid_test_data_iterators(
     )
 
     # Build iterators.
-    dl_type = args.dataloader_type
+    dl_type = cfg.data.dataloader.dataloader_type or 'single'  # unset selects single
     assert dl_type in ['single', 'cyclic', 'external']
 
     def _get_iterator(dataloader_type, dataloader):

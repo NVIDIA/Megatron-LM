@@ -26,7 +26,9 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.experimental_attention_variant import dsa_layer_specs
 from megatron.core.transformer.experimental_attention_variant.dsa import fused_qk_topk_naive
 from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
     DSGQACoreAttention,
@@ -53,7 +55,79 @@ from megatron.core.transformer.experimental_attention_variant.dsa_min_memory imp
     dsa_min_memory_gqa,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, make_flops_test_layer
+
+
+@pytest.mark.parametrize(
+    "backend, width, topk, warmup, mode, sparse_loss, include_backward, expected",
+    [
+        ("min-memory-torch", 2, 2, False, "eval", True, False, 4160),
+        ("min-memory-triton", 2, 4, False, "eval", True, False, 4480),
+        ("min-memory-torch", 4, 2, False, "eval", True, False, 4800),
+        ("min-memory-torch", 2, 2, False, "train", True, True, 12048),
+        ("min-memory-torch", 2, 2, False, "train", False, True, 14016),
+        ("min-memory-torch", 2, 2, True, "eval", False, False, 4096),
+        ("min-memory-torch", 2, 2, True, "no_grad", False, False, 4096),
+        ("min-memory-torch", 2, 2, True, "no_grad", False, True, 15104),
+        ("min-memory-torch", 2, 2, True, "train", False, False, 5888),
+        ("min-memory-torch", 2, 2, True, "train", False, True, 15104),
+        ("reference", 2, 2, False, "eval", True, False, 5888),
+        ("reference", 2, 4, False, "eval", True, False, 5888),
+        ("reference", 2, 2, False, "train", True, True, 18176),
+    ],
+)
+def test_grouped_dsa_estimates_constructed_core(
+    backend, width, topk, warmup, mode, sparse_loss, include_backward, expected
+):
+    config = SimpleNamespace(
+        hidden_size=8,
+        num_attention_heads=2,
+        kv_channels=4,
+        num_query_groups=1,
+        attention_output_gate=False,
+        dsa_kernel_backend=backend,
+        dsa_fwd_use_dense_attn=warmup,
+        dsa_indexer_loss_coeff=1.0,
+        dsa_indexer_use_sparse_loss=sparse_loss,
+    )
+    indexer = make_flops_test_layer(
+        SimplifiedDSGQAIndexer, config, index_head_dim=width, index_topk=topk
+    )
+    core = make_flops_test_layer(DSGQACoreAttention, config, indexer=indexer, layer_number=1)
+    attention = make_flops_test_layer(DSGroupedSelfAttention, config, core_attention=core)
+    attention.train(mode != "eval")
+
+    # QKV/output cost 3072. For L=8, top-k=2 retains ~14 causal pairs, full
+    # causal attention uses ~32, and dense KL computes all 64 (1024 teacher FLOPs).
+    for ambient_grad_enabled in (False, True):
+        with torch.set_grad_enabled(ambient_grad_enabled):
+            assert (
+                attention.estimate_flops(
+                    total_real_tokens_in_batch=8,
+                    seqlen_squared_sum_in_batch=64,
+                    include_backward=include_backward,
+                    forward_grad_enabled=False if mode == "no_grad" else None,
+                )
+                == expected
+            )
+
+
+@pytest.mark.parametrize("layer_number, expected", [(1, 3520), (2, 4096)])
+def test_self_attention_estimates_each_layers_window(layer_number, expected):
+    config = SimpleNamespace(
+        hidden_size=8,
+        num_attention_heads=2,
+        kv_channels=4,
+        num_query_groups=1,
+        attention_output_gate=False,
+        window_size=(1, 0),
+        window_attn_skip_freq=2,
+    )
+    attention = make_flops_test_layer(SelfAttention, config, layer_number=layer_number)
+    assert (
+        attention.estimate_flops(total_real_tokens_in_batch=8, seqlen_squared_sum_in_batch=64)
+        == expected
+    )
 
 
 class _DummyTPGroup:
@@ -213,6 +287,40 @@ def test_dsa_stack_spec_preserves_dense_attention(derived, upstream):
     assert (
         core_attention.submodules.dense_core_attention
         is upstream_attention.submodules.core_attention
+    )
+
+
+@pytest.mark.parametrize("training_spec", ["dsa_stack_spec", "gdp_dsa_stack_spec"])
+@pytest.mark.parametrize("wide_residual", [False, True])
+def test_inference_optimized_resolves_dsa_inference_stack(training_spec, wide_residual):
+    """inference_optimized serving finds a DSA inference stack for each DSA training spec.
+
+    Without one, the lookup returns None and the server falls back to a stack with Mamba
+    mixers and plain attention, silently leaving the checkpoint's GDP and indexer weights
+    unloaded.
+    """
+    from megatron.training.argument_utils import _hybrid_inference_stack_spec
+
+    spec = _hybrid_inference_stack_spec(
+        [dsa_layer_specs.__name__, training_spec], wide_residual=wide_residual
+    )
+    assert spec is not None
+    expected = training_spec.removesuffix("_stack_spec") + "_inference_stack_spec"
+    if wide_residual:
+        expected = "wide_residual_" + expected
+    assert spec is getattr(dsa_layer_specs, expected)
+    layer_selections = [spec.submodules]
+    if wide_residual:
+        # MTP reuses the unwrapped layer selection; it must keep the indexer the checkpoint holds.
+        layer_selections.append(spec.submodules.mtp_stack_submodules)
+    for submodules in layer_selections:
+        self_attention = submodules.attention_layer.submodules.self_attention
+        assert self_attention.module is DSGroupedSelfAttention
+        assert self_attention.submodules.core_attention.module is DSGQACoreAttention
+    training_mixer = getattr(dsa_layer_specs, training_spec).submodules.mamba_layer
+    assert (
+        spec.submodules.mamba_layer.submodules.mixer.module
+        is training_mixer.submodules.mixer.module
     )
 
 

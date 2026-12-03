@@ -973,7 +973,7 @@ class DynamicInferenceRequest(InferenceRequest):
             )
 
         # An offloaded reply never carries the prompt tensors: the stager already holds
-        # the prompt ids in OffloadedRequestPayload.prompt_token_ids, and for long
+        # the prompt ids in OffloadedRequestPayload.prompt_tokens, and for long
         # conversations they dominate the reply size that offload exists to remove.
         # Otherwise they are opt-in via SamplingParams.return_prompt_tokens (and dropped
         # when sampling_params is None).
@@ -1500,8 +1500,9 @@ class OffloadedRequestPayload:
     keyed by the request uid (the OpenAI response id). The top-N scores and the
     per-step token counts also stay on the reply; they ride here for a resume.
 
-    ``prompt_token_ids`` is the prompt the model ran on. For a VLM request that is the
-    *expanded* sequence (one media token per projected embedding), which is what a
+    ``prompt_tokens`` is the prompt the model ran on, as the request's host tensor (shared
+    with the request, so read-only; a tensor, so left out of ``==``). For a VLM request that
+    is the *expanded* sequence (one media token per projected embedding), which is what a
     trainer needs. ``media_tensors`` is
     ``None`` for text-only requests; otherwise it holds host copies of what the vision
     encoder consumed (``imgs`` as packed patches ``[1, total_patches, C*P*P]`` on the
@@ -1509,7 +1510,7 @@ class OffloadedRequestPayload:
     trainer can project the same media the policy generated against.
     """
 
-    prompt_token_ids: Optional[list[int]]
+    prompt_tokens: torch.Tensor = field(compare=False)
     generated_token_ids: list[int]
     generated_log_probs: Optional[list[float]]
     prompt_log_probs: Optional[list[float]]
@@ -1547,7 +1548,7 @@ class OffloadedRequestPayload:
                 if tensor is not None
             }
         return cls(
-            prompt_token_ids=to_plain_list(request.prompt_tokens),
+            prompt_tokens=request.prompt_tokens,
             generated_token_ids=list(request.generated_tokens),
             generated_log_probs=to_plain_list(request.generated_log_probs),
             prompt_log_probs=to_plain_list(request.prompt_log_probs),
@@ -1825,7 +1826,7 @@ class RequestPromptPreparer(Protocol):
     media token it finds, so a prefix spliced in already-expanded form would be
     expanded a second time and fail the placeholder-count check. Consumers that
     store previous turns splice their exact tokens (``OffloadedRequestPayload.
-    prompt_token_ids`` plus ``generated_token_ids``) the same way for text and
+    prompt_tokens`` plus ``generated_token_ids``) the same way for text and
     multimodal requests. When ``PREFIX_MEDIA_COUNT_FIELD`` is present, they must also
     return the length of that exact prefix as ``PREFIX_EXPANDED_TOKEN_COUNT_FIELD`` so
     the engine expands only the tokens after it. A preparer that resumes a generation

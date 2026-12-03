@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, List, Literal, Optional, Sequence, Tuple, Unio
 
 import torch
 
+from megatron.core.enums import Fp8Recipe
+from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import get_attr_wrapped_model
@@ -573,6 +575,14 @@ class InferenceConfig:
     See `KVCacheManagementMode` for options.
     """
 
+    start_suspended: bool = False
+    """
+    Construct the engine in the `SUSPENDED` state instead of `RUNNING`, so it can be built
+    before its weights are in place. CUDA-graph capture waits for the first `resume()`.
+    The inference-state buffers are still allocated at construction and are then held or
+    released according to `kv_cache_management_mode`, as after a regular `suspend()`.
+    """
+
     # =================================
     # CUDA graph config
     # =================================
@@ -785,6 +795,15 @@ class InferenceConfig:
     kv_transport_backend: Literal["nixl", "nccl"] = "nixl"
     """Backend for disaggregated KV and recurrent-state transfers."""
 
+    disaggregation_role: Optional[Literal["prefill", "decode"]] = None
+    """This engine's side of a prefill/decode split, or None when not disaggregated.
+
+    Must be set before the context is built: a decode context drops
+    ``prefix_caching_mamba_gb``, so one config can serve both roles. Native disaggregation
+    sets it from ``disaggregation_shards``; callers that build their own context set it
+    directly.
+    """
+
     # =================================
     # Logging config
     # =================================
@@ -827,15 +846,13 @@ class InferenceConfig:
     """Mode used to schedule dynamic batching inference work. Defaults to async scheduling; use
     ``AsyncScheduleMode.LEGACY`` to disable it."""
 
-    gc_mode: Literal["default", "freeze", "freeze_overlap"] = "freeze_overlap"
+    gc_mode: Literal["default", "defer_full"] = "defer_full"
     """Python garbage collection policy while the engine serves requests.
 
-    `default` keeps CPython's automatic collection unchanged. `freeze` collects and then
-    freezes the heap after engine setup, and again when the engine first drains after a step,
-    so later collections skip long-lived engine state objects; `freeze_overlap` additionally
-    disables automatic collection once the first-drain freeze is done and triggers GC right after
-    each forward pass is submitted, overlapping GC with the queued GPU work. Defaults to
-    `freeze_overlap`.
+    `default` keeps CPython's automatic collection unchanged.
+    `defer_full` keeps its collections of young objects and defers its full collections
+    (which would walk every live object of the process including the in-flight request states)
+    until the engine is idle, suspended, or shut down. Defaults to `defer_full`.
     """
 
     logprobs_mode: Literal['raw_logprobs', 'processed_logprobs'] = 'raw_logprobs'
@@ -897,10 +914,39 @@ class InferenceConfig:
             )
         if model_config.params_dtype != torch.bfloat16:
             raise ValueError("inference_shortcut_moe_overlap requires BF16 model parameters")
-        if model_config.fp8 or model_config.fp4:
-            raise ValueError("Shortcut MoE overlap with FP8 or FP4 requires further testing")
-        if model_config.tensor_model_parallel_size != 1 or model_config.context_parallel_size != 1:
-            raise ValueError("inference_shortcut_moe_overlap requires TP=1 and CP=1")
+        if model_config.fp4:
+            raise ValueError("Shortcut MoE overlap with FP4 requires further testing")
+        if model_config.fp8 and (
+            model_config.fp8_recipe != Fp8Recipe.mxfp8
+            or model_config.inference_grouped_gemm_backend != InferenceGroupedGemmBackend.FLASHINFER
+        ):
+            raise ValueError(
+                "Shortcut MoE overlap with FP8 requires fp8_recipe='mxfp8' and "
+                "inference_grouped_gemm_backend='flashinfer'. Other backends are intended for "
+                "testing, not performance. Other FP8 recipes require further testing."
+            )
+        if model_config.fp8 and model_config.activation_func_tanh_clamp_scale is None:
+            raise ValueError(
+                "MXFP8 shortcut overlap requires activation_func_tanh_clamp_scale "
+                "for FlashInfer CUTLASS; the routed path is not yet validated."
+            )
+        if model_config.context_parallel_size != 1:
+            raise ValueError("inference_shortcut_moe_overlap requires CP=1")
+        # TP > 1 is safe because every TP-group collective stays on the main stream: see
+        # ShortcutMoEBlock._forward_inference_overlap. These checks keep it that way.
+        if model_config.tensor_model_parallel_size > 1 and not model_config.sequence_parallel:
+            raise ValueError("inference_shortcut_moe_overlap with TP>1 requires sequence_parallel")
+        if model_config.moe_shared_expert_overlap:
+            # Would run the shared expert's TP collectives on a third stream.
+            raise ValueError(
+                "inference_shortcut_moe_overlap requires moe_shared_expert_overlap=False"
+            )
+        if model_config.inference_fuse_tp_communication:
+            # Its fused reduce-scatter writes the residual (the pair input) in place on the
+            # main stream while the shortcut stream reads that input.
+            raise ValueError(
+                "inference_shortcut_moe_overlap requires inference_fuse_tp_communication=False"
+            )
         if model_config.inference_moe_token_dispatcher_type != "nvls":
             raise ValueError("inference_shortcut_moe_overlap requires the NVLS dispatcher")
         if model_config.inference_disable_triton_nvls_kernels:
@@ -910,11 +956,27 @@ class InferenceConfig:
                 "inference_shortcut_moe_overlap requires "
                 "fine_grained_activation_offloading=False"
             )
-        if model_config.batch_invariant_mode or model_config.gdp_cutedsl_kernel:
+        if model_config.batch_invariant_mode:
             raise ValueError(
-                "inference_shortcut_moe_overlap requires further testing with batch-invariant mode "
-                "or CuTeDSL GDP kernels"
+                "inference_shortcut_moe_overlap requires further testing with batch-invariant mode"
             )
+
+    def resolve_pg_collection(self) -> ProcessGroupCollection:
+        """Return the configured process groups, falling back to the MPU globals.
+
+        This is the compatibility boundary for inference: engines and wrappers call it and can then
+        assume a collection, instead of each re-deriving one from global state. Resolution is lazy
+        so it happens after ``initialize_model_parallel``, not at config construction.
+
+        The fallback is returned without being stored on the config. ``pg_collection`` stays
+        ``None`` unless the caller set it, because the inference context and controller read that
+        field and treat ``None`` as "no explicit collection". Storing the global groups would
+        change which branch they take depending on which component resolved first, and would pin
+        the groups of one parallel-state initialization onto a long-lived config.
+        """
+        if self.pg_collection is not None:
+            return self.pg_collection
+        return ProcessGroupCollection.use_mpu_process_groups()
 
     def __post_init__(self, verbose: bool):
         self._verbose = verbose
@@ -943,10 +1005,9 @@ class InferenceConfig:
                 "Supported modes: raw_logprobs, processed_logprobs."
             )
 
-        if self.gc_mode not in ("default", "freeze", "freeze_overlap"):
+        if self.gc_mode not in ("default", "defer_full"):
             raise ValueError(
-                f"Unsupported gc_mode {self.gc_mode!r}. "
-                "Supported modes: default, freeze, freeze_overlap."
+                f"Unsupported gc_mode {self.gc_mode!r}. Supported modes: default, defer_full."
             )
 
         # The speculative log-probs path does not yet apply processed-logprobs.
