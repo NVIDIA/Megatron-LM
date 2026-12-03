@@ -4900,6 +4900,21 @@ class TransformerConfig(ModelParallelConfig):
                 'ep_overlap_early_attn_memory_release'
             )
 
+        if self.ep_overlap_unpaired_layer_post_process:
+            assert self.overlap_moe_expert_parallel_comm, (
+                'overlap_moe_expert_parallel_comm must be enabled when enabling '
+                'ep_overlap_unpaired_layer_post_process'
+            )
+            # TE partial CUDA graphs capture the layers of a 1F1B step in the paired order
+            # (get_te_cuda_graph_overlap_moe_expert_parallel_comm_order). This flag runs the
+            # unpaired forward layers before the paired ones, so a replay could reuse a static
+            # input buffer that a pending backward still needs.
+            assert self.cuda_graph_impl != "transformer_engine", (
+                'ep_overlap_unpaired_layer_post_process is not supported with '
+                'cuda_graph_impl="transformer_engine" (TE partial CUDA graphs): the TE capture '
+                'order does not match the reordered layer schedule'
+            )
+
         if self.context_parallel_size > 1 and self.cp_comm_type is not None:
             if isinstance(self.cp_comm_type, list):
                 assert len(self.cp_comm_type) == self.num_layers, (
