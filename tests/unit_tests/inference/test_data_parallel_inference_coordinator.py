@@ -98,8 +98,7 @@ def test_disconnected_client_does_not_interrupt_reply_bookkeeping():
 
     coord = make_coordinator_direct()
     coord.known_clients = {b"client"}
-    coord.router_socket = unittest.mock.Mock()
-    coord.router_socket.send_multipart.side_effect = zmq.ZMQError(zmq.EHOSTUNREACH)
+    coord.send = unittest.mock.Mock(side_effect=zmq.ZMQError(zmq.EHOSTUNREACH))
     coord.request_id_to_client_id = {7: b"client"}
     coord.request_id_to_client_request_id = {7: 70}
     coord.client_request_to_request_id = {(b"client", 70): 7}
@@ -112,7 +111,7 @@ def test_disconnected_client_does_not_interrupt_reply_bookkeeping():
     assert not coord.known_clients
     assert not coord.request_id_to_client_id
     assert coord._pending_counts[0] == 0
-    coord.router_socket.send_multipart.side_effect = zmq.ZMQError(zmq.EINVAL)
+    coord.send.side_effect = zmq.ZMQError(zmq.EINVAL)
     with pytest.raises(zmq.ZMQError):
         coord._send_to_client([b"client", b"payload"])
 
@@ -131,9 +130,7 @@ def test_invalid_role_registration_replies_without_raising():
         coordinator, b"engine", [Headers.REGISTER_ROLE.value, "prefill", "nixl", []], []
     )
 
-    reply = msgpack.unpackb(
-        coordinator.router_socket.send_multipart.call_args.args[0][1], raw=False
-    )
+    reply = msgpack.unpackb(coordinator.send.call_args.args[0][1], raw=False)
     assert Headers(reply[0]) == Headers.REQUEST_ERROR
 
 
@@ -163,19 +160,20 @@ def test_native_disaggregation_rejects_multimodal_without_stopping_coordinator()
         ]
         for request_id, media in [(7, {"image": [b"image"]}), (8, None)]
     ]
-    coordinator.router_socket.recv_multipart.side_effect = [
-        *submissions,
-        [b"client", msgpack.packb([Headers.SHUTDOWN.value])],
-    ]
+    messages = [*submissions, [b"client", msgpack.packb([Headers.SHUTDOWN.value])]]
 
-    DataParallelInferenceCoordinator.start(coordinator)
+    # Only the SHUTDOWN asks the coordinator to stop.
+    assert [
+        bool(DataParallelInferenceCoordinator._handle_message(coordinator, message))
+        for message in messages
+    ] == [False, False, True]
 
     coordinator.disaggregated_runtime.route_submit.assert_called_once_with(
         0, msgpack.packb([1]), {}, [], msgpack.packb(None)
     )
     assert coordinator.next_request_id == 1
     assert coordinator.client_request_to_request_id == {(b"client", 8): 0}
-    destination, payload = coordinator.router_socket.send_multipart.call_args.args[0]
+    destination, payload = coordinator.send.call_args.args[0]
     assert destination == b"client"
     assert msgpack.unpackb(payload, raw=False) == [
         Headers.REQUEST_ERROR.value,
@@ -250,7 +248,7 @@ def test_kv_handoff_round_trip_keeps_prompt_in_its_own_frame(native_disaggregati
     coordinator = _StubCoordinator()
     if native_disaggregation:
         coordinator.disaggregated_runtime = object()
-        coordinator.router_socket = unittest.mock.Mock()
+        coordinator.send = unittest.mock.Mock()
     handler = HANDLERS[Headers.SUBMIT_REQUEST_WITH_KV]
     assert handler(coordinator, b"client-0", metadata, frames[1:]) is None
 
@@ -262,8 +260,8 @@ def test_kv_handoff_round_trip_keeps_prompt_in_its_own_frame(native_disaggregati
         assert not coordinator.client_request_to_request_id
         assert not coordinator.request_id_to_rank
         assert coordinator._pending_counts[0] == 0
-        coordinator.router_socket.send_multipart.assert_called_once()
-        destination, error_frame = coordinator.router_socket.send_multipart.call_args.args[0]
+        coordinator.send.assert_called_once()
+        destination, error_frame = coordinator.send.call_args.args[0]
         header, rejected_id, reason, source_safe = msgpack.unpackb(error_frame, raw=False)
         assert destination == b"client-0"
         assert header == Headers.REQUEST_ERROR.value and rejected_id == request_id
@@ -359,6 +357,48 @@ def test_coordinator_initial_state_decides_whether_resume_is_honored(
         parent.close()
 
 
+@pytest.mark.skipif(not HAVE_ZMQ, reason="requires pyzmq")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deterministic_mode", [False, True])
+async def test_coordinator_waits_for_the_expected_ranks(deterministic_mode):
+    """The ranks that register as the coordinator starts are indexed in sorted order, and
+    in deterministic mode they are also kept in that order."""
+    parent, child = multiprocessing.Pipe()
+    coordinator = DataParallelInferenceCoordinator(
+        child,
+        data_parallel_size=2,
+        tokenizer=DummyTokenizer(),
+        max_requests=1,
+        deterministic_mode=deterministic_mode,
+        hostname="127.0.0.1",
+    )
+    context = zmq.Context()
+    ranks = []
+    try:
+        address = parent.recv()
+        assert not coordinator.identities_of_data_parallel_ranks
+        for identity in (b"rank-b", b"rank-a"):
+            ranks.append(context.socket(zmq.DEALER))
+            ranks[-1].setsockopt(zmq.IDENTITY, identity)
+            ranks[-1].connect(address)
+            ranks[-1].send(b"")
+        await asyncio.wait_for(coordinator.wait_for_data_parallel_ranks(), timeout=5.0)
+
+        identities = list(coordinator.identities_of_data_parallel_ranks)
+        assert sorted(identities) == [b"rank-a", b"rank-b"]
+        if deterministic_mode:
+            assert identities == [b"rank-a", b"rank-b"]
+        assert coordinator.identity_to_rank_index == {b"rank-a": 0, b"rank-b": 1}
+        assert coordinator._identities_list == [b"rank-a", b"rank-b"]
+        assert coordinator._pending_counts.tolist() == [0, 0]
+    finally:
+        for rank in ranks:
+            rank.close(linger=0)
+        context.term()
+        coordinator.stop()
+        parent.close()
+
+
 class DummyTokenizer:
     """Dummy tokenizer."""
 
@@ -438,12 +478,12 @@ class DummyEngine(DynamicInferenceEngine):
         self._state_events = {k: asyncio.Event() for k in self._STATE_EVENTS}
         self._state_events[EngineState.RUNNING].set()
         self._pending_signals = deque()
+        self._cond = asyncio.Condition()
         self.resume_request_ids = None
         self.use_coordinator = False
 
         self.tp_ep_world_size = 1
         self.ep_world_size = 1
-        self.ep_consensus_interval = 1  # TODO: add tests for interval > 1 (e.g. verify pausing is delayed by at most N steps)
 
         self.step_start_event = unittest.mock.MagicMock()
         self.step_end_event = unittest.mock.MagicMock()
@@ -452,7 +492,6 @@ class DummyEngine(DynamicInferenceEngine):
         self.zmq_context = zmq.Context()
         total_world_size = torch.distributed.get_world_size()
         self.world_zmq_communicator = AsyncZMQCommunicator(self.zmq_context, process_group=None)
-        self.use_synchronous_zmq_collectives = False
 
     async def run_engine_with_coordinator(self, *, loop=None):
         """Override to bypass @trace_async_exceptions for testability.
@@ -518,7 +557,7 @@ class DummyEngine(DynamicInferenceEngine):
                 to_remove.append(request_id)
                 # Send signal to coordinator, framed the way a real engine does.
                 if self.is_mp_coordinator:
-                    self.socket_for_receiving_requests.send_multipart(
+                    self.coordinator_client.send_to_coordinator(
                         _engine_reply_frames([finished_request.serialize()])
                     )
 
@@ -559,6 +598,9 @@ async def cleanup_engine(engine, client=None, timeout=30.0):
             await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
         except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
             # Graceful stop failed — fall back to forcible cleanup.
+            coordinator_client = getattr(engine, 'coordinator_client', None)
+            if coordinator_client is not None:
+                coordinator_client.shutdown()
             for attr in ('expert_parallel_zmq_communicator', 'world_zmq_communicator'):
                 comm = getattr(engine, attr, None)
                 if comm is not None:
@@ -707,6 +749,15 @@ def assert_state(eng, expected):
     ), f"STOPPED.is_set()={eng._state_events[EngineState.STOPPED].is_set()} for state={expected}"
 
 
+async def start_client(dp_addr, **kwargs):
+    """Start a client and wait out its handshake: the class's coordinator registers engines
+    as they connect and fails a request that reaches it before any has."""
+    client = InferenceClient(dp_addr, **kwargs)
+    client.start()
+    await client.wait_until_connected(10.0)
+    return client
+
+
 class TestCoordinator:
     """Test class for Data Parallel Inference Coordinator."""
 
@@ -749,8 +800,7 @@ class TestCoordinator:
         try:
             if rank == 0:
                 await asyncio.sleep(0)
-                client = InferenceClient(dp_addr)
-                client.start()
+                client = await start_client(dp_addr)
 
                 futures = [
                     client.add_request(prompt=prompt, sampling_params=params)
@@ -789,8 +839,7 @@ class TestCoordinator:
         try:
             if torch.distributed.get_rank() == 0:
                 await asyncio.sleep(0)
-                client = InferenceClient(dp_addr, deserialize=deserialize)
-                client.start()
+                client = await start_client(dp_addr, deserialize=deserialize)
                 futures = [
                     client.add_request(prompt=prompt, sampling_params=params)
                     for prompt, params in requests
@@ -839,8 +888,7 @@ class TestCoordinator:
             await asyncio.wait_for(test_case_communicator.all_reduce_max(1), timeout=30.0)
 
             if rank == 0:
-                client = InferenceClient(dp_addr)
-                client.start()
+                client = await start_client(dp_addr)
 
                 await asyncio.wait_for(engine.wait_until(EngineState.RUNNING), timeout=5.0)
                 assert_state(engine, EngineState.RUNNING)
@@ -1002,8 +1050,7 @@ class TestCoordinator:
             await asyncio.wait_for(test_case_communicator.all_reduce_max(1), timeout=30.0)
 
             if rank == 0:
-                client = InferenceClient(dp_addr)
-                client.start()
+                client = await start_client(dp_addr)
                 assert_state(engine, EngineState.SUSPENDED)
 
                 # The coordinator drops PAUSE while suspended, so this returns only because the
@@ -1038,7 +1085,7 @@ class TestCoordinator:
             if process is not None:
                 if dp_addr is not None:
                     shutdown_client = InferenceClient(dp_addr)
-                    shutdown_client.start(connect_timeout_seconds=10)
+                    shutdown_client.start()
                     shutdown_client.shutdown_coordinator()
                     process.join(timeout=10)
                     shutdown_client.stop()
@@ -1072,8 +1119,7 @@ class TestCoordinator:
         client = None
         try:
             if torch.distributed.get_rank() == 0:
-                client = InferenceClient(dp_addr)
-                client.start()
+                client = await start_client(dp_addr)
 
                 start_time = time.time()
                 for _ in range(num_iterations):
@@ -1172,20 +1218,18 @@ class TestRoutingPolicies:
             if header == Headers.RELEASE_KV
             else [header.value, coord.instance_id, "old"]
         )
-        coord.router_socket = unittest.mock.MagicMock(
-            send_multipart=unittest.mock.MagicMock(side_effect=zmq.ZMQError(zmq.EHOSTUNREACH))
-        )
+        coord.send = unittest.mock.MagicMock(side_effect=zmq.ZMQError(zmq.EHOSTUNREACH))
         HANDLERS[header](coord, b"client", metadata, [])
         # Only delivery to the source was attempted; no successful ACK to the client.
-        assert coord.router_socket.send_multipart.call_count == 1
-        assert coord.router_socket.send_multipart.call_args.args[0][0] == b"rank-0"
+        assert coord.send.call_count == 1
+        assert coord.send.call_args.args[0][0] == b"rank-0"
         assert coord.handoff_ownership.source_engine(7) == b"rank-0"
         assert coord.handoff_ownership.claim(7, "other") is HandoffClaimStatus.REJECTED
 
         coord._handle_rank_registration(b"rank-0")
-        coord.router_socket.send_multipart.reset_mock(side_effect=True)
+        coord.send.reset_mock(side_effect=True)
         HANDLERS[header](coord, b"client", metadata, [])
-        release, ack = coord.router_socket.send_multipart.call_args_list
+        release, ack = coord.send.call_args_list
         assert release.args[0][0] == b"rank-0"
         assert msgpack.unpackb(release.args[0][1]) == [Headers.RELEASE_KV.value, 7]
         assert ack.args[0][0] == b"client"
@@ -1303,12 +1347,12 @@ class TestRoutingPolicies:
         coord.request_id_to_client_request_id = {11: 7}
         coord.client_request_to_request_id = {(b"client-A", 7): 11}
         coord.request_id_to_rank = {}
-        coord.router_socket = unittest.mock.MagicMock()
+        coord.send = unittest.mock.MagicMock()
 
         # A sender that never registered is a protocol violation.
         with pytest.raises(AssertionError, match="never-connected"):
             handle_engine_reply(coord, b"impostor", *reply(11))
-        assert coord.router_socket.send_multipart.call_count == 0
+        assert coord.send.call_count == 0
         assert 11 in coord.request_id_to_client_id
 
         # Removal happens on failed *sends*, so the removed engine's in-flight
@@ -1318,7 +1362,7 @@ class TestRoutingPolicies:
             handle_engine_reply(coord, b"rank-0", *reply(11))
         assert "removed engine" in caplog.text
         assert coord.tokenizer.detokenize_calls == [[10, 11, 12]]
-        assert coord.router_socket.send_multipart.call_args[0][0][0] == b"client-A"
+        assert coord.send.call_args[0][0][0] == b"client-A"
         assert 11 not in coord.request_id_to_client_id
 
         # A duplicated or delayed completion cannot be routed after the first
@@ -1326,11 +1370,11 @@ class TestRoutingPolicies:
         with caplog.at_level(logging.WARNING):
             handle_engine_reply(coord, b"rank-0", *reply(11))
         assert "duplicate or late ENGINE_REPLY" in caplog.text
-        assert coord.router_socket.send_multipart.call_count == 1
+        assert coord.send.call_count == 1
 
     def test_unsafe_terminal_error_keeps_routing_until_safety_ack(self):
         coord = _make_routing_coordinator(num_ranks=1)
-        coord.router_socket = unittest.mock.MagicMock()
+        coord.send = unittest.mock.MagicMock()
         coord.request_id_to_client_id = {11: b"client-A"}
         coord.request_id_to_client_request_id = {11: 7}
         coord.client_request_to_request_id = {(b"client-A", 7): 11}
@@ -1359,7 +1403,7 @@ class TestRoutingPolicies:
 
     def test_late_partial_reply_is_ignored(self, caplog):
         coord = _make_routing_coordinator(num_ranks=1)
-        coord.router_socket = unittest.mock.MagicMock()
+        coord.send = unittest.mock.MagicMock()
         coord.request_id_to_client_id = {}
         coord.request_id_to_client_request_id = {}
 
@@ -1372,7 +1416,7 @@ class TestRoutingPolicies:
             )
 
         assert "late ENGINE_REPLY_PARTIAL" in caplog.text
-        coord.router_socket.send_multipart.assert_not_called()
+        coord.send.assert_not_called()
 
 
 def test_engine_reply_defaults_to_detokenizing():

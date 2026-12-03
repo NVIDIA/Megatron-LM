@@ -71,6 +71,8 @@ class Transport(IntEnum):
 
     TP_BROADCAST = 80
     KV_HANDOFF_COMPLETE = 81  # Internal MP-wide decode admission decision.
+    EP_PAUSE_STEP = 82  # Internal MP-wide step count the tp_ep group pauses at.
+    EP_PEER_STEP = 83  # Internal MP-wide read of the step an EP peer signaled.
 
 
 # All header categories. To add a new class of headers, define a new IntEnum in

@@ -171,7 +171,7 @@ class DummyEngine(DynamicInferenceEngine):
                 finished_requests.append(finished_request)
                 to_remove.append(request_id)
                 if self.is_mp_coordinator:
-                    self.socket_for_receiving_requests.send_multipart(
+                    self.coordinator_client.send_to_coordinator(
                         _engine_reply_frames([finished_request.serialize()])
                     )
 
@@ -321,7 +321,7 @@ class TestSubmitDoesNotDecodePrompt:
         coordinator.client_request_to_request_id = {}
         coordinator.request_id_to_rank = {}
         coordinator.schedule_records = None
-        coordinator.router_socket = MagicMock()
+        coordinator.send = MagicMock()
 
         metadata = [Headers.SUBMIT_REQUEST.value, 7, {"temperature": 1.0}, media_meta]
         bodies = [
@@ -331,7 +331,7 @@ class TestSubmitDoesNotDecodePrompt:
             self.UNDECODABLE_OFFLOAD,
         ]
         handle_submit_request(coordinator, b"client-A", metadata, bodies)
-        return coordinator.router_socket.send_multipart.call_args.args[0]
+        return coordinator.send.call_args.args[0]
 
     def test_load_balanced_forwards_prompt_verbatim(self):
         """LOAD_BALANCED ignores hashes, so the prompt is never decoded."""
@@ -398,7 +398,7 @@ class TestSubmitDoesNotDecodePrompt:
         coordinator.client_request_to_request_id = {}
         coordinator.request_id_to_rank = {}
         coordinator.schedule_records = None
-        coordinator.router_socket = MagicMock()
+        coordinator.send = MagicMock()
         coordinator.compute_request_hashes = MagicMock(return_value=[5])
 
         metadata = [
@@ -1242,7 +1242,7 @@ class TestMalformedSubmissionsAreDropped:
         coordinator.client_request_to_request_id = {}
         coordinator.request_id_to_rank = {}
         coordinator.schedule_records = None
-        coordinator.router_socket = MagicMock()
+        coordinator.send = MagicMock()
         return coordinator
 
     def test_submission_missing_the_hash_frame_is_dropped(self):
@@ -1250,7 +1250,7 @@ class TestMalformedSubmissionsAreDropped:
         coordinator = self._coordinator()
         metadata = [Headers.SUBMIT_REQUEST.value, 7, {"temperature": 1.0}, None]
         handle_submit_request(coordinator, b"client-A", metadata, [b"\xc0"])
-        coordinator.router_socket.send_multipart.assert_not_called()
+        coordinator.send.assert_not_called()
         assert coordinator.next_request_id == 0
 
     def test_submission_missing_the_media_frame_is_dropped(self):
@@ -1258,7 +1258,7 @@ class TestMalformedSubmissionsAreDropped:
         coordinator = self._coordinator()
         metadata = [Headers.SUBMIT_REQUEST.value, 7, {"temperature": 1.0}, None]
         handle_submit_request(coordinator, b"client-A", metadata, [b"\xc0", b"\xc0"])
-        coordinator.router_socket.send_multipart.assert_not_called()
+        coordinator.send.assert_not_called()
         assert coordinator.next_request_id == 0
 
     def test_submission_missing_the_offload_frame_is_dropped(self):
@@ -1266,7 +1266,7 @@ class TestMalformedSubmissionsAreDropped:
         coordinator = self._coordinator()
         metadata = [Headers.SUBMIT_REQUEST.value, 7, {"temperature": 1.0}, None]
         handle_submit_request(coordinator, b"client-A", metadata, [b"\xc0", b"\xc0", b"\xc0"])
-        coordinator.router_socket.send_multipart.assert_not_called()
+        coordinator.send.assert_not_called()
         assert coordinator.next_request_id == 0
 
     def test_submission_with_short_metadata_is_dropped(self):
@@ -1274,7 +1274,7 @@ class TestMalformedSubmissionsAreDropped:
         coordinator = self._coordinator()
         metadata = [Headers.SUBMIT_REQUEST.value, 7, {"temperature": 1.0}]
         handle_submit_request(coordinator, b"client-A", metadata, [b"\xc0"] * 4)
-        coordinator.router_socket.send_multipart.assert_not_called()
+        coordinator.send.assert_not_called()
         assert coordinator.next_request_id == 0
 
     def test_submission_with_offload_params_in_metadata_is_dropped(self):
@@ -1282,7 +1282,7 @@ class TestMalformedSubmissionsAreDropped:
         coordinator = self._coordinator()
         metadata = [Headers.SUBMIT_REQUEST.value, 7, {"temperature": 1.0}, None, {"k": "v"}]
         handle_submit_request(coordinator, b"client-A", metadata, [b"\xc0"] * 4)
-        coordinator.router_socket.send_multipart.assert_not_called()
+        coordinator.send.assert_not_called()
         assert coordinator.next_request_id == 0
 
 
@@ -1298,7 +1298,7 @@ class TestEngineReplyDetokenization:
         coordinator.identities_of_data_parallel_ranks = deque([b"rank_0"])
         coordinator._pending_counts = np.zeros(1, dtype=np.int32)
         coordinator.identity_to_rank_index = {b"rank_0": 0}
-        coordinator.router_socket = MagicMock()
+        coordinator.send = MagicMock()
         coordinator.tokenizer.detokenize = MagicMock(wraps=coordinator.tokenizer.detokenize)
         return coordinator
 
@@ -1316,5 +1316,5 @@ class TestEngineReplyDetokenization:
         body = msgpack.packb({"request_id": 5}, use_bin_type=True)
         handle_engine_reply(coordinator, b"rank_0", metadata, [body])
         coordinator.tokenizer.detokenize.assert_not_called()
-        sent = coordinator.router_socket.send_multipart.call_args.args[0]
+        sent = coordinator.send.call_args.args[0]
         assert body in sent, "an un-detokenized body must be forwarded verbatim"

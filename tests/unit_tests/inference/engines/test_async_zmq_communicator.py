@@ -1,10 +1,15 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import asyncio
 import struct
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import zmq
 
+from megatron.core.inference import async_zmq_endpoint
+from megatron.core.inference.engines import async_zmq_communicator
 from megatron.core.inference.engines.async_zmq_communicator import AsyncZMQCommunicator
 
 pytestmark = pytest.mark.asyncio
@@ -20,13 +25,14 @@ def _make_comm(rank=0, world_size=1):
     comm.rank = rank
     comm.world_size = world_size
     comm.is_leader = rank == 0
-    comm.gather_sock = MagicMock(name="gather_sock")
-    comm.bcast_sock = MagicMock(name="bcast_sock")
+    comm._gather = MagicMock(name="gather")
+    comm._bcast = MagicMock(name="bcast")
+    comm._subscribers_ready = True
     return comm
 
 
 # (rank, world_size, local_vals, peer_payloads, expected_result, expected_broadcast)
-# `peer_payloads` is what gather_sock.recv (leader) or bcast_sock.recv (follower) returns;
+# `peer_payloads` is what the gather socket (leader) or the broadcast socket (follower) returns;
 # the leader case feeds its own row + N-1 follower payloads then broadcasts the max,
 # the follower case sends its own payload and reads back the broadcast.
 @pytest.mark.parametrize(
@@ -62,60 +68,68 @@ async def test_sync_all_reduce_max(
     """
     comm = _make_comm(rank=rank, world_size=world_size)
     if rank == 0 and world_size > 1:
-        comm.gather_sock.recv.side_effect = peer_payloads
+        comm._gather.socket.recv.side_effect = peer_payloads
     elif rank > 0:
-        comm.bcast_sock.recv.return_value = peer_payloads
+        comm._bcast.socket.recv.return_value = peer_payloads
 
     result = comm.sync_all_reduce_max(*local_vals)
     assert result == expected_result
 
     if expected_broadcast is not None:
-        assert comm.bcast_sock.send.call_args.args[0] == expected_broadcast
+        assert comm._bcast.socket.send.call_args.args[0] == expected_broadcast
     elif world_size == 1:
         # No socket I/O on single-rank.
-        comm.gather_sock.send.assert_not_called()
-        comm.bcast_sock.send.assert_not_called()
+        comm._gather.socket.send.assert_not_called()
+        comm._bcast.socket.send.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "rank,world_size,with_again",
-    [
-        # Leader async path: handles zmq.Again before the real payload.
-        (0, 2, True),
-        # Follower async path: also tolerates zmq.Again before the broadcast.
-        (1, 2, True),
-        # Async path without retries also works.
-        (0, 2, False),
-    ],
-)
-async def test_all_reduce_max_async_handles_zmq_again_retries(rank, world_size, with_again):
-    """The async variant must tolerate `zmq.Again` from non-blocking recvs by
-    awaiting and retrying. This is the only behaviour that distinguishes it
-    from `sync_all_reduce_max`."""
-    import zmq
+async def test_all_reduce_max_awaits_peers_over_real_sockets(monkeypatch):
+    """The awaitable variant waits on socket readiness: constructing a communicator does
+    not wait for its peers, a round stays pending until every rank has reported, and
+    every rank then gets the element-wise max."""
+    broadcasts, taken = [], {}
 
-    comm = _make_comm(rank=rank, world_size=world_size)
-    real_payload = struct.pack("!1i", 9)
+    def broadcast_object_list(objects, group_src, group):
+        """The leader's broadcasts reach each follower in the order they were made."""
+        if group.rank == group_src:
+            broadcasts.append(list(objects))
+        else:
+            objects[:] = broadcasts[taken.setdefault(group.rank, 0)]
+            taken[group.rank] += 1
 
-    if with_again:
-        calls = [zmq.Again(), real_payload]
+    monkeypatch.setattr(async_zmq_endpoint.dist, "broadcast_object_list", broadcast_object_list)
+    monkeypatch.setattr(
+        async_zmq_communicator,
+        "dist",
+        SimpleNamespace(get_rank=lambda group: group.rank, get_world_size=lambda group: group.size),
+    )
+    context = zmq.Context()
+    # The leader is built before any follower exists.
+    comms = [
+        AsyncZMQCommunicator(context, SimpleNamespace(rank=rank, size=3), hostname="127.0.0.1")
+        for rank in range(3)
+    ]
 
-        def fake_recv(*args, **kwargs):
-            v = calls.pop(0)
-            if isinstance(v, BaseException):
-                raise v
-            return v
+    try:
+        leader_round = asyncio.ensure_future(comms[0].all_reduce_max(3, 6))
+        await asyncio.sleep(0.05)
+        assert not leader_round.done()
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                leader_round, comms[1].all_reduce_max(4, 8), comms[2].all_reduce_max(5, 7)
+            ),
+            timeout=10.0,
+        )
+        assert results == [(5, 8)] * 3
 
-    else:
-
-        def fake_recv(*args, **kwargs):
-            return real_payload
-
-    target_sock = comm.gather_sock if rank == 0 else comm.bcast_sock
-    target_sock.recv.side_effect = fake_recv
-
-    result = await comm.all_reduce_max(7, async_op=True)
-    assert result == 9
+        # A single value comes back as a scalar on every rank.
+        rounds = [comm.all_reduce_max(value) for comm, value in zip(comms, (1, 9, 2))]
+        assert await asyncio.wait_for(asyncio.gather(*rounds), timeout=10.0) == [9, 9, 9]
+    finally:
+        # An open socket would block the context's termination, here and at exit.
+        for comm in comms:
+            comm.close()
+        context.term()
 
 
 @pytest.mark.parametrize("method_name", ["all_reduce_max", "sync_all_reduce_max"])

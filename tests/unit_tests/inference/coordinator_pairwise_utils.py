@@ -58,13 +58,14 @@ def scenario(label):
 
 
 class CoordinatorThread:
-    """Run the unmodified blocking coordinator in its own socket-owning thread."""
+    """Run the unmodified coordinator on its own event loop in a socket-owning thread."""
 
     def __init__(self, dp_size, tokenizer, *, setup=None, **options):
         self.events = []
         self.errors = []
         self.addresses = queue.Queue()
         self.ready = threading.Event()
+        self.monitor_disabled = threading.Event()
         self.coordinator = None
         self.thread = threading.Thread(
             target=self._run, args=(dp_size, tokenizer, setup, options), daemon=True
@@ -84,7 +85,7 @@ class CoordinatorThread:
                 **options,
             )
             self.coordinator = coordinator
-            coordinator.router_socket.setsockopt(zmq.LINGER, 0)
+            coordinator.socket.setsockopt(zmq.LINGER, 0)
             if setup is not None:
                 setup(coordinator)
             for header, handler in list(coordinator._handlers.items()):
@@ -105,13 +106,19 @@ class CoordinatorThread:
                     return result
 
                 coordinator._handlers[header] = observe
-            self.ready.set()
-            coordinator.start()
+
+            async def serve():
+                await coordinator.wait_for_data_parallel_ranks()
+                self.ready.set()
+                await coordinator.run()
+
+            asyncio.run(serve())
         except BaseException as error:
             self.errors.append(error)
         finally:
             if self.coordinator is not None:
-                self.coordinator.router_socket.disable_monitor()
+                self.coordinator.socket.disable_monitor()
+                self.monitor_disabled.set()
                 self.coordinator.stop()
 
     def assert_requests_retired(self):
@@ -192,7 +199,7 @@ class RoutedModel:
             assert len(self.service.coordinator.identities_of_data_parallel_ranks) == self.dp_size
             for _ in range(self.dp_size):
                 client = InferenceClient(self.address)
-                client.start(connect_timeout_seconds=30)
+                client.start()
                 self.clients.append(client)
         await self.barrier()
 
@@ -291,7 +298,7 @@ class RoutedModel:
             assert not self.service.errors, self.service.errors
             for client in self.clients:
                 client.stop()
-            await asyncio.gather(*(c.listener_task for c in self.clients), return_exceptions=True)
+            await asyncio.gather(*(c.listener for c in self.clients), return_exceptions=True)
         self.sync.close()
         self.sync_context.term()
 

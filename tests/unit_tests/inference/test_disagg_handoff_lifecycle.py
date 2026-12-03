@@ -46,6 +46,7 @@ from megatron.core.inference.engines.dynamic_engine import (
     EngineState,
     RequestEntry,
 )
+from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
     DynamicInferenceRequestRecord,
@@ -626,7 +627,7 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
     prefill.local_metadata_ledger_enabled = True
     prefill.local_metadata_ledger = {}
     prefill.payload_stager = mock.Mock()
-    prefill.socket_for_receiving_requests = mock.Mock()
+    prefill.coordinator_client = mock.Mock()
     prefill.finished_request_count = 0
     prefill.context = mock.Mock()
     source = DynamicInferenceRequest(
@@ -663,9 +664,7 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
     prefill._send_requests_to_coordinator([completed])
     assert prefill.local_metadata_ledger == {}
     prefill.payload_stager.stage.assert_not_called()
-    wire = msgpack.unpackb(
-        prefill.socket_for_receiving_requests.send_multipart.call_args.args[0][1]
-    )
+    wire = msgpack.unpackb(prefill.coordinator_client.send_to_coordinator.call_args.args[0][1])
     kv_meta = wire["disaggregated_params"]["kv_meta"]
 
     decode = _HandoffHarness(handoff_loop)
@@ -710,7 +709,7 @@ def test_handoff_records_rl_metadata_only_on_final_decode(
     sink.local_metadata_ledger = {}
     sink.payload_stager = mock.Mock()
     sink.payload_stager.stage.return_value = RequestPayloadStageResult()
-    sink.socket_for_receiving_requests = mock.Mock()
+    sink.coordinator_client = mock.Mock()
     sink._staging_tasks = set()
     request.status = Status.COMPLETED
 
@@ -1397,7 +1396,7 @@ def test_immediate_handoff_completion_resolves_request_future(handoff_loop, use_
     engine.is_mp_coordinator = use_coordinator
     engine.local_metadata_ledger_enabled = False
     engine.payload_stager = None
-    engine.socket_for_receiving_requests = mock.Mock()
+    engine.coordinator_client = mock.Mock()
     engine._partial_emit_lengths = {7: 1}
     engine.context = mock.Mock()
     tokenizer = SimpleNamespace(eod=None, detokenize=mock.Mock(return_value="answer"))
@@ -1414,7 +1413,7 @@ def test_immediate_handoff_completion_resolves_request_future(handoff_loop, use_
     assert engine.finished_request_count == 1
     assert 7 not in engine.requests
     # No step follows this completion, so the coordinator reply leaves now.
-    assert engine.socket_for_receiving_requests.send_multipart.call_count == int(use_coordinator)
+    assert engine.coordinator_client.send_to_coordinator.call_count == int(use_coordinator)
     assert (7 not in engine._partial_emit_lengths) == use_coordinator
 
 
@@ -2100,16 +2099,15 @@ def test_hybrid_handoff_uses_mirrored_slots_without_request_collectives():
 class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
     """Prefill engine shell that drives the real coordinator loop on scripted work."""
 
-    def __init__(self, *, ep_world_size, peer_work, iterations, dummy_forward) -> None:
+    def __init__(self, *, iterations, dummy_forward) -> None:
         self._initialize_disaggregation_state()
         self._kv_transfer_role = "prefill"
         self.state = EngineState.RUNNING
         self.rank = 0
-        self.tp_ep_world_size = ep_world_size
-        self.ep_consensus_interval = 20
-        self._ep_consensus_loop_counter = 0
-        self._last_ep_consensus = (0, False)
-        self.use_synchronous_zmq_collectives = False
+        self.tp_ep_world_size = 1
+        # No message ever arrives: an idle iteration waits out the handoff poll period.
+        self.coordinator_client = SimpleNamespace(readable=asyncio.Event().wait, ep_channel=None)
+        self._cond = asyncio.Condition()
         self.waiting_request_ids = deque([7])
         self.context = SimpleNamespace(
             step_count=0, prefix_cache_lru_clock=0, get_active_request_count=lambda: 0
@@ -2118,19 +2116,9 @@ class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
         self.step_start_event = mock.Mock()
         self.step_end_event = mock.Mock()
         self.step_calls = 0
-        self.all_reduce_inputs = []
-        self._peer_work = peer_work
         self._iterations_left = iterations
-        if ep_world_size > 1:
-            self.expert_parallel_zmq_communicator = SimpleNamespace(
-                all_reduce_max=self._all_reduce_max
-            )
 
-    async def _all_reduce_max(self, local_work, consensus, async_op):
-        self.all_reduce_inputs.append(local_work)
-        return max(local_work, self._peer_work), consensus
-
-    def schedule_requests(self):
+    async def schedule_requests(self):
         self._iterations_left -= 1
         if self._iterations_left < 0:
             self.state = EngineState.STOPPING
@@ -2153,7 +2141,7 @@ def _run_coordinator_loop(engine, loop):
 
 
 def test_idle_prefill_without_expert_parallelism_skips_dummy_forward(handoff_loop):
-    """A drained EP=1 engine must not act on a cached EP consensus.
+    """A drained EP=1 engine never dummy-forwards: it has no EP peer to join.
 
     Pending handoffs may hold every request-owned recurrent-state slot, and EP=1 reserves no
     dummy slot, so a dummy forward here fails to allocate a slot and kills the engine.
@@ -2163,28 +2151,72 @@ def test_idle_prefill_without_expert_parallelism_skips_dummy_forward(handoff_loo
             "No free recurrent-state slots for 1 expert-parallel dummy request(s)"
         )
     )
-    engine = _CoordinatorLoopPrefillEngine(
-        ep_world_size=1, peer_work=0, iterations=4, dummy_forward=dummy_forward
-    )
+    engine = _CoordinatorLoopPrefillEngine(iterations=4, dummy_forward=dummy_forward)
 
     _run_coordinator_loop(engine, handoff_loop)
 
     assert engine.step_calls == 1
     dummy_forward.assert_not_called()
     assert engine.context.step_count == 0
-    assert engine._last_ep_consensus == (0, False)
 
 
-def test_idle_expert_parallel_rank_keeps_amortized_consensus_dummy_forward(handoff_loop):
-    """EP>1 ranks still reuse consensus within the interval and join busy peers."""
-    dummy_forward = mock.Mock()
-    engine = _CoordinatorLoopPrefillEngine(
-        ep_world_size=2, peer_work=1, iterations=4, dummy_forward=dummy_forward
+def test_control_signals_of_one_batch_are_taken_without_another_message():
+    """An idle engine waits on its condition until a message arrives. Control signals that
+    arrive together are then taken one per iteration with nothing else arriving: the loop
+    waits only after an iteration that found nothing to do, and a PAUSE that changes nothing
+    does not hold up the signal behind it. The garbage the engine deferred is collected at each
+    pause, and nowhere else."""
+    signals = (
+        Headers.PAUSE,
+        Headers.PAUSE,
+        Headers.SUSPEND,
+        Headers.RESUME,
+        Headers.UNPAUSE,
+        Headers.PAUSE,
+        Headers.STOP,
+    )
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.is_mp_coordinator = True
+    engine.rank = 0
+    engine.tp_ep_world_size = 1
+    engine.context = SimpleNamespace(
+        step_count=0, prefix_cache_lru_clock=0, get_active_request_count=lambda: 0
+    )
+    engine.waiting_request_ids = deque()
+    engine.state = EngineState.RUNNING
+    engine._state_events = {state: asyncio.Event() for state in EngineState}
+    engine._pending_signals = deque()
+    engine._cond = asyncio.Condition()
+    engine._drain_handoff_completion_notifications = mock.Mock(return_value=[])
+    engine._poll_pending_kv_imports = mock.Mock(return_value=0)
+    engine._poll_pending_kv_pushes = mock.Mock(return_value=0)
+    engine._collect_failed_requests = mock.Mock(return_value=[])
+    engine._collect_gc_while_idle = mock.Mock()
+    engine.suspend, engine.resume = mock.Mock(), mock.Mock()
+    engine.shutdown = mock.AsyncMock()
+    arrivals = [[[msgpack.packb([signal.value])] for signal in signals]]
+    batches = []
+
+    async def readable():
+        # The signals arrive once the engine waits; nothing follows them.
+        if not arrivals:
+            await asyncio.Event().wait()
+        batches.append(arrivals.pop())
+
+    async def exchange_batch(local_messages=(), *, prepare=None):
+        return list(local_messages) + (batches.pop() if batches else [])
+
+    engine.coordinator_client = SimpleNamespace(
+        readable=readable, exchange_batch=exchange_batch, ep_channel=None
     )
 
-    _run_coordinator_loop(engine, handoff_loop)
+    async def run():
+        coordinator_loop = DynamicInferenceEngine.run_engine_with_coordinator.__wrapped__
+        await asyncio.wait_for(coordinator_loop(engine, loop=asyncio.get_running_loop()), 30)
 
-    assert engine.all_reduce_inputs == [1]
-    assert engine.step_calls == 1
-    assert dummy_forward.call_count == 3
-    assert engine.context.step_count == 3
+    asyncio.run(run())
+    assert engine.state == EngineState.STOPPING and not engine._pending_signals
+    assert (engine.suspend.call_count, engine.resume.call_count) == (1, 1)
+    assert engine._collect_gc_while_idle.call_count == 2
+    # The engine waited once, before the signals, and not again between them.
+    assert not arrivals and not batches

@@ -79,14 +79,14 @@ def handle_register_role(coordinator, sender_identity, metadata, bodies):
         logging.warning(
             "Coordinator: rejecting role registration from %r: %s", sender_identity, error
         )
-        coordinator.router_socket.send_multipart(
+        coordinator.send(
             [
                 sender_identity,
                 msgpack.packb([Headers.REQUEST_ERROR.value, str(error)], use_bin_type=True),
             ]
         )
         return
-    coordinator.router_socket.send_multipart(
+    coordinator.send(
         [sender_identity, msgpack.packb([Headers.REGISTER_ROLE_ACK.value], use_bin_type=True)]
     )
 

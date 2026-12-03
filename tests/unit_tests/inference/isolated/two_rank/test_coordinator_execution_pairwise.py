@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from megatron.core.inference.config import CudaGraphSizingDistribution
+from megatron.core.inference.engines.dynamic_engine import EngineState
 from megatron.core.transformer.cuda_graphs import _CudagraphReplayNode
 from tests.unit_tests.inference.coordinator_pairwise_utils import (
     greedy_params,
@@ -77,9 +78,8 @@ async def test_routed_prefill_graph_selection(monkeypatch, all_prefills, distrib
     await schedule.test_routed_chunk_partition_beside_decode(monkeypatch)
 
 
-# The engine reads the consensus interval and the synchronous flag live, so all four
-# (interval, synchronous) scenarios share one EP2 setup.
-IDLE_PROGRESS_SCENARIOS = [(20, False), (20, True), (3, False), (3, True)]
+# Both EP options are gone, so one scenario is left.
+IDLE_PROGRESS_SCENARIOS = ["idle-peer"]
 
 
 async def test_routed_idle_expert_progress(monkeypatch):
@@ -93,11 +93,11 @@ async def test_routed_idle_expert_progress(monkeypatch):
         inference_moe_token_dispatcher_type="nccl",
     ) as h:
         assert h.dp_size == 2 and h.engine.pg_collection.ep.size() == 2
-        runtime, spans, cadence = Counter(), {False: set(), True: set()}, []
+        runtime, spans, pause_states = Counter(), {False: set(), True: set()}, []
         model = h.engine.controller.inference_wrapped_model.model
         for module in model.modules():
             features._instrument_nccl_dispatch_runtime(module, runtime)
-        forward, consensus = model.forward, h.engine._ep_establish_consensus
+        forward = model.forward
 
         def observed(*args, **kwargs):
             real, before = bool(features._active_target_ids(h)), runtime["nccl-token-dispatches"]
@@ -107,23 +107,25 @@ async def test_routed_idle_expert_progress(monkeypatch):
                 spans[real].update(range(before, runtime["nccl-token-dispatches"]))
             return result
 
-        async def observed_consensus(work, *args, **kwargs):
-            if work and h.engine._last_ep_consensus[0]:
-                cadence.append(h.engine._ep_consensus_loop_counter)
-            return await consensus(work, *args, **kwargs)
-
         monkeypatch.setattr(model, "forward", observed)
-        monkeypatch.setattr(h.engine, "_ep_establish_consensus", observed_consensus)
-        # The direct run steps the engine itself, without the loop's consensus.
+        # The direct run steps the engine itself, outside the coordinator loop.
         direct = await h.direct([4, 5, 6], params)
         await h.start()
-        for index, (interval, synchronous) in enumerate(IDLE_PROGRESS_SCENARIOS):
-            with scenario(f"interval={interval}, synchronous={synchronous}"):
+        channel = h.engine.coordinator_client.ep_channel
+        post = channel.post
+
+        def observed_post(kind, *args):
+            if kind == channel.PAUSE:
+                pause_states.append(h.engine.state)
+            return post(kind, *args)
+
+        monkeypatch.setattr(channel, "post", observed_post)
+        for index, label in enumerate(IDLE_PROGRESS_SCENARIOS):
+            with scenario(label):
                 await h.pause()
-                h.engine.ep_consensus_interval = interval
-                h.engine.use_synchronous_zmq_collectives = synchronous
                 runtime.clear()
-                spans, cadence = {False: set(), True: set()}, []
+                spans = {False: set(), True: set()}
+                pause_states.clear()
                 [result], owners, local_ids = await h.run_paused_batch([(0, [4, 5, 6], params)])
                 await h.pause()
                 # Each scenario sends one request, so client and server IDs both equal index.
@@ -133,7 +135,7 @@ async def test_routed_idle_expert_progress(monkeypatch):
                 scores = torch.tensor([r["generated_log_probs"] for r in (direct, result)])
                 assert scores.shape == (2, 32) and torch.isfinite(scores).all()
                 records = [None] * h.dp_size
-                torch.distributed.all_gather_object(records, (spans, runtime, cadence))
+                torch.distributed.all_gather_object(records, (spans, runtime, pause_states))
                 owner = next(
                     i for i in range(h.dp_size) if owners[index] == f"mp-coord-{i}".encode()
                 )
@@ -146,6 +148,8 @@ async def test_routed_idle_expert_progress(monkeypatch):
                         == stats["nccl-dispatch-inflight"]
                         == 0
                     )
-                calls = records[owner][2]
-                assert calls and all(c % interval == 0 for c in calls)
+                for _, _, states in records:
+                    # A rank posts to the pause's reduction only while pausing; running
+                    # ranks step on the work signal.
+                    assert states and all(state == EngineState.PAUSING for state in states)
                 h.assert_retired()

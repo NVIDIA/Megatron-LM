@@ -524,7 +524,7 @@ if __name__ == "__main__":
 
         # Match training's NVTX gating (training.py only flips this when both
         # --profile and --nvtx-ranges are set). Otherwise the engine-side
-        # nvtx_range_push labels (bookkeeping, Decode, _ep_establish_consensus,
+        # nvtx_range_push labels (bookkeeping, Decode, drain_zmq_socket,
         # etc.) are no-ops and the inter-step gap is unattributable in nsys.
         # Temporary args/config duplication during the training-loop refactor:
         # migrated settings use config; remaining settings still use legacy args.

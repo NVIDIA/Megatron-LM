@@ -53,6 +53,7 @@ from megatron.core.inference.engines.dynamic import coordinator as dynamic_engin
 from megatron.core.inference.engines.dynamic import multimodal as dynamic_engine_multimodal
 from megatron.core.inference.engines.dynamic import requests as dynamic_engine_requests
 from megatron.core.inference.engines.dynamic_engine import EngineState, RequestEntry
+from megatron.core.inference.engines.engine_coordinator_client import unpack_tp_broadcast
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import (
     PREFIX_EOS_TOKEN_ID_FIELD,
@@ -819,11 +820,24 @@ def test_vision_cache_accounts_for_retained_cuda_storage_once():
     assert engine._vision_cache_entry_nbytes(entry) == backing.untyped_storage().nbytes()
 
 
-def test_schedule_requests_skips_cached_media_payload_and_preprocessing():
+def _fake_coordinator_client(pending_messages=()):
+    """A leader-side EngineCoordinatorClient with its MP channel and DEALER mocked out:
+    the DEALER hands out `pending_messages` at the first drain."""
+    from megatron.core.inference.engines.engine_coordinator_client import EngineCoordinatorClient
+
+    client = EngineCoordinatorClient.__new__(EngineCoordinatorClient)
+    client.is_mp_coordinator = True
+    client._mp_channel = mock.Mock()
+    client._coord = mock.Mock()
+    client._coord.drain.side_effect = [list(pending_messages)]
+    return client
+
+
+@pytest.mark.asyncio
+async def test_schedule_requests_skips_cached_media_payload_and_preprocessing():
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine.is_mp_coordinator = True
     engine._drain_handoff_completion_notifications = mock.Mock(return_value=[])
-    engine.model_parallel_publisher_socket = mock.Mock()
     engine._pending_signals = deque()
     engine._poll_pending_kv_imports = mock.Mock(return_value=0)
     engine._poll_pending_kv_pushes = mock.Mock(return_value=0)
@@ -855,16 +869,12 @@ def test_schedule_requests_skips_cached_media_payload_and_preprocessing():
         b"not-a-msgpack-payload",
         msgpack.packb(None, use_bin_type=True),
     ]
-    engine.socket_for_receiving_requests = mock.Mock()
-    engine.socket_for_receiving_requests.recv_multipart.side_effect = [
-        message,
-        dynamic_engine_coordinator.zmq.Again,
-    ]
+    engine.coordinator_client = _fake_coordinator_client([message])
 
     with mock.patch.object(
         dynamic_engine_coordinator, "resolve_multimodal_data_for_engine"
     ) as resolve_multimodal_data:
-        assert engine.schedule_requests() == 1
+        assert await engine.schedule_requests() == 1
 
     resolve_multimodal_data.assert_not_called()
     engine.add_request.assert_called_once()
@@ -2235,21 +2245,20 @@ async def test_completion_merges_after_final_scores_and_reuses_failed_result():
         dynamic_engine_coordinator.msgpack.packb(None, use_bin_type=True),
     ]
     engine.add_request = lambda *_, **__: engine._handle_failed_request(42)
-    socket = engine.socket_for_receiving_requests = mock.Mock()
-    socket.recv_multipart.side_effect = [message, dynamic_engine_coordinator.zmq.Again]
-    engine.model_parallel_publisher_socket, engine._pending_signals = mock.Mock(), deque()
+    engine.coordinator_client = _fake_coordinator_client([message])
+    engine._pending_signals = deque()
     engine.local_metadata_ledger_enabled = False
     engine._drain_handoff_completion_notifications = mock.Mock(return_value=[])
 
     with mock.patch.object(failed_record, "merge", wraps=failed_record.merge) as merge:
-        assert engine.schedule_requests() == 1
+        assert await engine.schedule_requests() == 1
 
     failed_result = failed_future.result()
     collect = engine._collect_failed_requests
     assert merge.call_count == 1
     assert (engine.requests, engine.failed_request_ids, collect()) == ({}, [], [])
     assert (failed_result.status, failed_result.generated_text) == (Status.FAILED, None)
-    assert socket.send_multipart.call_count == 1
+    assert engine.coordinator_client._coord.send.call_count == 1
 
 
 def test_recompute_suspend_resume_readds_prefix_cached_request_with_fresh_hashes():
@@ -3248,14 +3257,14 @@ def test_streaming_partials_are_sent():
         ),
     )
     engine.requests = {7: types.SimpleNamespace(record=[request])}
-    engine.socket_for_receiving_requests = mock.Mock()
+    engine.coordinator_client = mock.Mock()
 
     engine._try_send_streaming_partials()
 
     # Partials go out as [metadata, body] frames: the metadata names the request
     # ids so the coordinator can route without decoding the bodies.
-    engine.socket_for_receiving_requests.send_multipart.assert_called_once()
-    frames = engine.socket_for_receiving_requests.send_multipart.call_args.args[0]
+    engine.coordinator_client.send_to_coordinator.assert_called_once()
+    frames = engine.coordinator_client.send_to_coordinator.call_args.args[0]
     assert msgpack.unpackb(frames[0], raw=False) == [Headers.ENGINE_REPLY_PARTIAL.value, [7]]
     assert msgpack.unpackb(frames[1], raw=False)["new_tokens"] == [11, 12, 13]
     assert engine._partial_emit_lengths == {7: 3}
@@ -3307,7 +3316,7 @@ def _reply_request(uid, status, log_probs, *, streaming=False, return_prompt_tok
 def _sent_replies(engine):
     """Decode every ENGINE_REPLY the engine sent, in send order."""
     replies = []
-    for call in engine.socket_for_receiving_requests.send_multipart.call_args_list:
+    for call in engine.coordinator_client.send_to_coordinator.call_args_list:
         frames = call.args[0]
         header, _ = msgpack.unpackb(frames[0], raw=False)
         assert header == Headers.ENGINE_REPLY.value
@@ -3321,7 +3330,7 @@ def _reply_engine(stager):
     engine.local_metadata_ledger = {}
     engine.payload_stager = stager
     engine._staging_tasks = set()
-    engine.socket_for_receiving_requests = mock.Mock()
+    engine.coordinator_client = mock.Mock()
     return engine
 
 
@@ -3527,7 +3536,8 @@ def _submit_request_message(request_id, sampling_params, prompt, offload_params)
 
 
 @pytest.mark.parametrize("offload_params", [None, {"destination": "payload-store"}])
-def test_schedule_kv_handoff_preserves_optional_offload_metadata(offload_params):
+@pytest.mark.asyncio
+async def test_schedule_kv_handoff_preserves_optional_offload_metadata(offload_params):
     params = SamplingParams(num_tokens_to_generate=2)
     kv_meta = {"resume_tokens": [99]}
     message = [
@@ -3541,17 +3551,13 @@ def test_schedule_kv_handoff_preserves_optional_offload_metadata(offload_params)
     engine.rank, engine.use_coordinator, engine.is_mp_coordinator = 1, True, True
     engine.requests, engine.failed_request_ids = {}, []
     engine.add_request_with_kv_handoff = mock.Mock()
-    engine.socket_for_receiving_requests = mock.Mock()
-    engine.socket_for_receiving_requests.recv_multipart.side_effect = [
-        message,
-        dynamic_engine_coordinator.zmq.Again,
-    ]
-    engine.model_parallel_publisher_socket, engine._pending_signals = mock.Mock(), deque()
+    engine.coordinator_client = _fake_coordinator_client([message])
+    engine._pending_signals = deque()
     engine.local_metadata_ledger_enabled = False
     engine._drain_handoff_completion_notifications = mock.Mock(return_value=[])
     engine._collect_failed_requests = mock.Mock(return_value=[])
 
-    assert engine.schedule_requests() == 1
+    assert await engine.schedule_requests() == 1
     engine.add_request_with_kv_handoff.assert_called_once_with(
         42, [3, 4], params, kv_meta, [7], offload_params=offload_params
     )
@@ -4034,7 +4040,8 @@ def test_engine_fails_request_when_prepared_prompt_is_not_serializable(bad_resul
         ),
     ],
 )
-def test_schedule_requests_drops_malformed_submit_request(malformed, caplog):
+@pytest.mark.asyncio
+async def test_schedule_requests_drops_malformed_submit_request(malformed, caplog):
     """A malformed SUBMIT_REQUEST is dropped, and the next request in the batch still admits.
 
     schedule_requests runs the same broadcast list on every MP rank, so raising
@@ -4049,15 +4056,14 @@ def test_schedule_requests_drops_malformed_submit_request(malformed, caplog):
     engine.requests, engine.failed_request_ids = {}, []
     engine.add_request = mock.Mock()
     engine._fail_submission = mock.Mock()
-    socket = engine.socket_for_receiving_requests = mock.Mock()
-    socket.recv_multipart.side_effect = [malformed, good, dynamic_engine_coordinator.zmq.Again]
-    engine.model_parallel_publisher_socket, engine._pending_signals = mock.Mock(), deque()
+    engine.coordinator_client = _fake_coordinator_client([malformed, good])
+    engine._pending_signals = deque()
     engine.local_metadata_ledger_enabled = False
     engine._drain_handoff_completion_notifications = mock.Mock(return_value=[])
     engine._collect_failed_requests = mock.Mock(return_value=[])
 
     with caplog.at_level(logging.WARNING, logger=dynamic_engine_coordinator.logger.name):
-        assert engine.schedule_requests() == 2
+        assert await engine.schedule_requests() == 2
 
     assert "dropping malformed SUBMIT_REQUEST" in caplog.text
     engine._fail_submission.assert_not_called()
@@ -4066,8 +4072,8 @@ def test_schedule_requests_drops_malformed_submit_request(malformed, caplog):
     assert args[0] == 42 and args[1] == [3, 4]
     assert kwargs == {"offload_params": {"ng_capture": {"r": "0"}}}
     # Both messages, dropped or not, were still broadcast to the other MP ranks.
-    broadcast = engine.model_parallel_publisher_socket.send_multipart.call_args.args[0]
-    assert msgpack.unpackb(broadcast[1], raw=False) == [len(malformed), len(good)]
+    broadcast = engine.coordinator_client._mp_channel.send.call_args.args[0]
+    assert unpack_tp_broadcast(broadcast) == [malformed, good]
 
 
 def test_handle_failed_request_releases_vlm_request_data():
@@ -4098,25 +4104,25 @@ def test_streaming_partials_buffer_until_token_interval():
         ),
     )
     engine.requests = {7: types.SimpleNamespace(record=[request])}
-    engine.socket_for_receiving_requests = mock.Mock()
+    engine.coordinator_client = mock.Mock()
 
     engine._try_send_streaming_partials()
 
-    engine.socket_for_receiving_requests.send_multipart.assert_not_called()
+    engine.coordinator_client.send_to_coordinator.assert_not_called()
     assert engine._partial_emit_lengths == {}
 
     request.generated_tokens.append(13)
     engine._try_send_streaming_partials()
 
-    engine.socket_for_receiving_requests.send_multipart.assert_called_once()
+    engine.coordinator_client.send_to_coordinator.assert_called_once()
     assert engine._partial_emit_lengths == {7: 3}
 
 
 def _collect_streamed_partials(engine, streamed):
     """Run `_try_send_streaming_partials` and accumulate its frames per request id."""
-    engine.socket_for_receiving_requests.send_multipart.reset_mock()
+    engine.coordinator_client.send_to_coordinator.reset_mock()
     engine._try_send_streaming_partials()
-    for call in engine.socket_for_receiving_requests.send_multipart.call_args_list:
+    for call in engine.coordinator_client.send_to_coordinator.call_args_list:
         for frame in call.args[0][1:]:
             partial = msgpack.unpackb(frame, raw=False)
             out = streamed.setdefault(
@@ -4140,7 +4146,7 @@ def test_streaming_partials_continue_across_checkpoint(streaming_interval, stop_
     """
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine._partial_emit_lengths = {}
-    engine.socket_for_receiving_requests = mock.Mock()
+    engine.coordinator_client = mock.Mock()
 
     request = DynamicInferenceRequest(
         request_id=7,
@@ -4902,7 +4908,7 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         # Mirror the coordinator branch of `async_bookkeep`: drop finished
         # requests' offsets, then stream deltas for the remaining requests.
         engine._partial_emit_lengths = {}
-        engine.socket_for_receiving_requests = mock.Mock()
+        engine.coordinator_client = mock.Mock()
         streamed = {}
         segments_seen = {}
         finished_requests = []
@@ -5169,7 +5175,7 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
     async def test_run_engine(self):
         """
         Test asynchronously adding and waiting for requests while the engine is
-        running continuously.
+        running continuously. The requests arrive while the engine waits with nothing to run.
         """
         # Have to wrap inference mode in-line because async functions are not supported
         with torch.inference_mode():
@@ -5178,6 +5184,8 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
             env = self._build_test_env(test_config)
 
             engine_task = asyncio.create_task(env.engine.run_engine())
+            # One turn of the event loop takes the engine to its wait.
+            await asyncio.sleep(0)
 
             request_completion_futures: Dict[int, asyncio.Future[DynamicInferenceRequest]] = {}
 
@@ -7149,7 +7157,7 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         # inline ledger indexing in the reply block (socket mocked out).
         engine.use_coordinator = True
         engine.is_mp_coordinator = True
-        engine.socket_for_receiving_requests = mock.MagicMock()
+        engine.coordinator_client = mock.MagicMock()
 
         def run_request(request_id):
             prompt_tokens = torch.full(
@@ -7208,7 +7216,7 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         engine = env.engine
         engine.use_coordinator = True
         engine.is_mp_coordinator = True
-        engine.socket_for_receiving_requests = mock.MagicMock()
+        engine.coordinator_client = mock.MagicMock()
         engine.payload_stager = _RecordingStager()
 
         engine._add_request(
@@ -7243,8 +7251,8 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
         assert len(payload.generated_log_probs) == len(payload.generated_token_ids)
 
         # The reply drops the staged payload and marks the takeover; token ids stay.
-        engine.socket_for_receiving_requests.send_multipart.assert_called_once()
-        frames = engine.socket_for_receiving_requests.send_multipart.call_args.args[0]
+        engine.coordinator_client.send_to_coordinator.assert_called_once()
+        frames = engine.coordinator_client.send_to_coordinator.call_args.args[0]
         header, _ = msgpack.unpackb(frames[0], raw=False)
         wire = msgpack.unpackb(frames[1], raw=False)
         assert header == Headers.ENGINE_REPLY.value
@@ -9763,7 +9771,7 @@ class TestDynamicInferenceEngine(DynamicInferenceEngineTestBase):
             call id, then the coordinator path: rank 0 prepares every frame and every rank admits.
             """
             engine.use_coordinator = engine.is_mp_coordinator = True
-            engine.socket_for_receiving_requests = mock.MagicMock()
+            engine.coordinator_client = mock.MagicMock()
             engine.payload_stager = _RecordingStager()
             engine.local_metadata_ledger_enabled = True
             engine._generation_epoch = epoch
