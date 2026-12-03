@@ -14,6 +14,9 @@
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/53c20f81cb575f19af34ff0ae1749fb13b07999b/src/megatron/bridge/utils/cuda_graph.py
 # Source license: Apache-2.0.
+# The _member_names and has_cuda_graph_module helpers are adapted from:
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/6c0946590e375b3ee207ca26352d768fd7479e14/src/megatron/bridge/utils/cuda_graph.py
+# Source license for these additions: Apache-2.0.
 
 from typing import Any
 
