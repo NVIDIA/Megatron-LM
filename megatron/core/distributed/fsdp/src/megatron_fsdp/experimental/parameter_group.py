@@ -663,10 +663,13 @@ class FsdpParameterGroup:
                 # Scale and accumulate in one pass, rounding once in the accumulation dtype,
                 # independently of grad_comm_dtype.
                 destination.add_(grad, alpha=self.grad_scale)
-            else:
+            elif self.grad_scale == 1:
                 destination.copy_(grad)
-                if self.grad_scale != 1:
-                    destination.mul_(self.grad_scale)
+            else:
+                # A Python float scale leaves a BF16 product in BF16 even with an FP32
+                # destination. Promote the input so scaling uses the wider precision.
+                scale_dtype = torch.promote_types(grad.dtype, destination.dtype)
+                torch.mul(grad.to(scale_dtype), self.grad_scale, out=destination)
         if stale:
             self._install_sharded_grads(self.main_grad)
 

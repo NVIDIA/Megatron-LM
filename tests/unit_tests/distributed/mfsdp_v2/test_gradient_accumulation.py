@@ -375,3 +375,35 @@ def test_local_accumulation_scaling_matches_reference(distributed_setup, grad_co
 
     actual = model.weight.grad.to_local().reshape(8, 4096)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("set_to_none", [False, True])
+def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_none):
+    setup = distributed_setup
+    if setup.world_size < 2:
+        pytest.skip("Requires a distinct optimizer view after outer reduction.")
+    mesh = init_device_mesh(setup.device.type, (setup.world_size, 1))
+    model = nn.Linear(1, 8, bias=False, device=setup.device, dtype=torch.bfloat16)
+    context = FsdpContext(device=setup.device)
+    with fully_shard_context(context):
+        fully_shard(
+            model,
+            mesh,
+            Placements(
+                [0, 1], [Replicate(), Shard(0)], [Partial("avg"), Shard(0)], [Replicate(), Shard(0)]
+            ),
+            mixed_precision_policy=MixedPrecisionPolicy(main_grads_dtype=torch.float16),
+            grad_scale=0.5,
+        )
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    x = torch.ones(1, 1, device=setup.device, dtype=torch.bfloat16)
+    model(x).float().sum().backward()
+    optimizer.zero_grad(set_to_none=set_to_none)
+
+    # 99840 overflows FP16. Its scaled value and the following sum are representable.
+    for value, expected in [(99840, 49920), (64, 49952)]:
+        with context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
+            model(x.fill_(value)).float().sum().backward()
+        context.finish_grad_sync()
+        actual = model.weight.grad.to_local()
+        torch.testing.assert_close(actual, torch.full_like(actual, expected), rtol=0, atol=0)
