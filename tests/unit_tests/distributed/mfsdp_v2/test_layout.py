@@ -2,7 +2,6 @@
 
 """Unit tests for Megatron-FSDP global layout metadata."""
 
-import gc
 import weakref
 
 import pytest
@@ -205,7 +204,6 @@ def test_rank_range_lookup_does_not_keep_layout_or_mesh_alive(distributed_setup)
     layout_ref = weakref.ref(layout)
     mesh_ref = weakref.ref(mesh)
     del layout, mesh
-    gc.collect()
     assert layout_ref() is None
     assert mesh_ref() is None
 
