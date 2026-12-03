@@ -298,6 +298,22 @@ class MockModel(LanguageModule):
         pass
 
 
+class StatefulMockModel(MockModel):
+    state_dict = torch.nn.Module.state_dict
+    load_state_dict = torch.nn.Module.load_state_dict
+
+    def __init__(self, weight, offset):
+        torch.nn.Module.__init__(self)  # MockModel skips it; parameters and buffers need it.
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.tensor(weight))
+        self.register_buffer("offset", torch.tensor(offset))
+
+    def __call__(self, *args, **kwargs):
+        logits = super().__call__(*args, **kwargs)
+        logits[..., 0] += self.weight + self.offset
+        return logits
+
+
 class MockTokenizer:
     def __init__(self):
         self.pad = 42
@@ -1793,6 +1809,56 @@ class TestRLUtils:
             request_ledger=request_ledger,
         )
         assert get_num_microbatches() == expected_microbatches
+
+    @pytest.mark.parametrize(
+        "initialize_model_parallel",
+        [pytest.param((1, 1), id="tp1-pp1")],
+        indirect=["initialize_model_parallel"],
+    )
+    def test_prepare_data_for_update_restores_policy_weights(self, initialize_model_parallel):
+        """The reference logprobs come from the reference weights; the policy's parameter, buffer
+        and output are then restored exactly, from a snapshot kept on the weights' device."""
+        _, dp, _, _ = initialize_model_parallel
+        self.create_test_args(
+            micro_batch_size=2,
+            seq_length=4,
+            global_batch_size=dp * 2,
+            grpo_prompts_per_step=dp,
+            grpo_group_size=2,
+        )
+        tokenizer = MockTokenizer()
+        # Token 0's logit exceeds the others by weight + offset: 0 under the policy (uniform
+        # probabilities), log(VOCAB + 1) under the reference (the others at half of uniform).
+        policy = {"weight": 1.0, "offset": -1.0}
+        model = StatefulMockModel(**policy).cuda()
+        ref_state_dict = {"weight": torch.tensor(0.0), "offset": torch.tensor(math.log(VOCAB + 1))}
+        tokens = torch.zeros(BATCH, SEQ, dtype=torch.long, device="cuda")
+        policy_output = model(tokens, None, None)
+        model.load_state_dict = MagicMock(wraps=model.load_state_dict)
+
+        def rollout():
+            return make_token_rollout(
+                [[1, 2, 3, tokenizer.eod]], [[-0.1, -0.2, -0.3]], [[False, True, True, True]]
+            )
+
+        rollouts = [[rollout(), rollout()] for _ in range(dp)]
+        data_iter, _, _ = rl_utils.prepare_data_for_update(
+            [model],
+            ref_state_dict,
+            rollouts,
+            tokenizer,
+            sequence_packing=False,
+            is_correction=False,
+            request_ledger=_ledger_for(*(r for g in rollouts for r in g)),
+        )
+
+        _, _, _, _, _, ref_logprobs, _ = next(data_iter)
+        torch.testing.assert_close(ref_logprobs.exp(), torch.ones_like(ref_logprobs) / (2 * VOCAB))
+        assert {k: v.item() for k, v in model.state_dict().items()} == policy
+        assert torch.equal(model(tokens, None, None), policy_output)
+        # The restoring load is the last one, and the only place the snapshot is visible.
+        snapshot = model.load_state_dict.call_args.args[0]
+        assert {v.device for v in snapshot.values()} == {model.weight.device}
 
     def test_prepare_trajectories(self):
         """Every row kind becomes one padded training row in a single batch: a single-turn
