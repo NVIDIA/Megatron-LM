@@ -129,6 +129,7 @@ def _case(depth, packed, device, cp_group, layout="zigzag", early_backward=False
         mtp_num_layers=depth,
         mtp_detach_heads=False,
         mtp_loss_scaling_factor=0.3,
+        soft_mtp_weight=0.0,
         calculate_per_token_loss=True,
         cross_entropy_loss_fusion=False,
         attention_cp_layout=layout,
