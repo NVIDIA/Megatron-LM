@@ -1050,6 +1050,8 @@ class TestMoEModules:
 
         if backend == "cutemok":
             pytest.importorskip("cudnn.moe_ep.cutemok")
+            if not package.cutemok_available():
+                pytest.skip("CuTe MoK cannot run here")
         else:
             functional = pytest.importorskip("mok.functional")
             # Deprecated "mok" runs the standalone package only where CuTe MoK is not available.

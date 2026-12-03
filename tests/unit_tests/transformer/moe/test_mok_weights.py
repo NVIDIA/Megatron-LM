@@ -116,15 +116,37 @@ def test_deprecated_mok_runs_as_cutemok_when_available(monkeypatch, available):
         assert package.resolve_mok_backend("cutemok") == "cutemok"
 
 
-def test_cutemok_cannot_run_without_its_cute_dsl(monkeypatch):
+@pytest.mark.parametrize(
+    "torch_version,cuda_version,has_dsl,available",
+    [
+        ("2.8.0", "13.0", True, False),
+        ("2.9.0", None, True, False),
+        ("2.9.0", "12.8", True, False),
+        ("2.9.0", "13.0", False, False),
+        ("2.9.0", "13.0", True, True),
+        ("2.12.0a0+nv", "13.1", True, True),
+    ],
+)
+def test_cutemok_requires_compatible_dependencies(
+    monkeypatch, torch_version, cuda_version, has_dsl, available
+):
     gate = pytest.importorskip("cudnn.moe_ep._cutemok.cutedsl._version_gate")
+    from megatron.core import utils
     from megatron.core.transformer.moe.megakernel.mok import package
 
-    def missing():
-        raise gate.CuteDslRequirementError("CuTe DSL is not installed")
+    def require_dsl():
+        if not has_dsl:
+            raise gate.CuteDslRequirementError("CuTe DSL is not installed")
 
-    monkeypatch.setattr(gate, "require_cutedsl", missing)
-    assert not package.cutemok_available.__wrapped__()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+    monkeypatch.setattr(utils, "_torch_version", utils.PkgVersion(torch_version))
+    monkeypatch.setattr(torch.version, "cuda", cuda_version)
+    monkeypatch.setattr(gate, "require_cutedsl", require_dsl)
+    monkeypatch.setattr(package, "cutemok_available", package.cutemok_available.__wrapped__)
+    assert package.cutemok_available() is available
+    with pytest.warns(FutureWarning, match='"mok" is deprecated'):
+        assert package.resolve_mok_backend("mok") == ("cutemok" if available else "mok")
 
 
 @pytest.mark.parametrize("capability", [(9, 0), (10, 7)])

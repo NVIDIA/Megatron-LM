@@ -20,6 +20,8 @@ from types import ModuleType
 
 import torch
 
+from megatron.core.utils import is_torch_min_version
+
 _CUTEMOK_GPUS = ((10, 0), (10, 3))  # CuTe MoK runs on SM100 and SM103 GPUs only.
 
 
@@ -54,8 +56,10 @@ def clear_mok_caches() -> None:
 
 @functools.lru_cache(maxsize=None)
 def cutemok_available() -> bool:
-    """Whether cuDNN frontend's CuTe MoK can run here: on its GPUs and with its CuTe DSL."""
+    """Whether the GPU, PyTorch build and CuTe DSL meet CuTe MoK's requirements."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in _CUTEMOK_GPUS:
+        return False
+    if not is_torch_min_version("2.9.0") or not (torch.version.cuda or "").startswith("13."):
         return False
     try:
         cutemok_api()
