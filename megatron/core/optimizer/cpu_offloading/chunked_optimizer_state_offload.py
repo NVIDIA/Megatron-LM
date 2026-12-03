@@ -145,6 +145,7 @@ class _PinnedStateSlabs:
         return best_slots
 
     def allocate(self, tensor, state_key):
+        """Return a pinned state slot with the shape and dtype of the supplied tensor."""
         numel = tensor.numel()
         key = (state_key, tensor.dtype, numel)
         opened = self._open.get(key)

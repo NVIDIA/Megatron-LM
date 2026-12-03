@@ -3547,9 +3547,16 @@ class TransformerConfig(ModelParallelConfig):
                     "and a positive indexer loss coefficient"
                 )
             if self.cuda_graph_impl != "none":
-                raise ValueError("DSA checkpoint score CPU transfers require cuda_graph_impl='none'")
-        if self.loop_checkpoint_input_memory == "pageable" and not self.loop_offload_checkpoint_inputs:
-            raise ValueError("pageable loop checkpoint inputs require loop_offload_checkpoint_inputs")
+                raise ValueError(
+                    "DSA checkpoint score CPU transfers require cuda_graph_impl='none'"
+                )
+        if (
+            self.loop_checkpoint_input_memory == "pageable"
+            and not self.loop_offload_checkpoint_inputs
+        ):
+            raise ValueError(
+                "pageable loop checkpoint inputs require loop_offload_checkpoint_inputs"
+            )
         if self.loop_offload_checkpoint_inputs:
             from megatron.core.transformer.loop.guards import fixed_glm_loop
 
@@ -3599,10 +3606,14 @@ class TransformerConfig(ModelParallelConfig):
             ]
             if rsbf_only:
                 raise ValueError(f"{', '.join(rsbf_only)} require loop_schedule='rsbf'")
-        if any(value is not None for value in (
-            self.loop_standard_recompute_blocks, self.mtp_recompute_block_depths,
-            self.mtp_recompute_tv_depths,
-        )):
+        if any(
+            value is not None
+            for value in (
+                self.loop_standard_recompute_blocks,
+                self.mtp_recompute_block_depths,
+                self.mtp_recompute_tv_depths,
+            )
+        ):
             from megatron.core.transformer.loop.recompute_plan import selected_depths, visit_spans
 
             if not standard_glm or self.loop_iterations != 2:
@@ -3619,10 +3630,14 @@ class TransformerConfig(ModelParallelConfig):
             if self.mtp_recompute_tv_depths is not None:
                 if self.mtp_loss_type != "e2e_tv":
                     raise ValueError("Explicit TV depth checkpoints need e2e_tv")
-                if self.mtp_offload_tv_teacher and len(selected_depths(
-                    self.mtp_recompute_tv_depths, self.mtp_num_layers
-                )) != self.mtp_num_layers:
-                    raise ValueError("Offloading the shared TV teacher requires all draft heads checkpointed")
+                if (
+                    self.mtp_offload_tv_teacher
+                    and len(selected_depths(self.mtp_recompute_tv_depths, self.mtp_num_layers))
+                    != self.mtp_num_layers
+                ):
+                    raise ValueError(
+                        "Offloading the shared TV teacher requires all draft heads checkpointed"
+                    )
 
         if self.loop_recompute_ring_gates and not standard_glm and not (
             self.loop_schedule == "ring"

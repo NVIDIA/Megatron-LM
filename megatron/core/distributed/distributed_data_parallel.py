@@ -680,7 +680,11 @@ class DistributedDataParallel(_BaseDataParallel):
                 bucket_group.is_last_microbatch = True
 
     def _start_bucket_group_param_sync(
-        self, bucket_group: '_ParamAndGradBucketGroup', force_sync: bool, *, host_masters_ready: bool = False
+        self,
+        bucket_group: '_ParamAndGradBucketGroup',
+        force_sync: bool,
+        *,
+        host_masters_ready: bool = False,
     ) -> None:
         """Dispatch one bucket group's param all-gather + run the FP8 / MXFP8 / FP4
         post-all-gather work the synchronous path needs.

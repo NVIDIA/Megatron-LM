@@ -972,7 +972,9 @@ class LoopRingSchedule:
 
             communicator = ShiftedHeadsCommunicator(pp_group, ring_config, num_microbatches)
         else:
-            communicator_type = RingOnlineCommunicator if online_exit is not None else P2PCommunicator
+            communicator_type = (
+                RingOnlineCommunicator if online_exit is not None else P2PCommunicator
+            )
             communicator = communicator_type(pp_group=pp_group, config=ring_config)
 
         # No cache survives an abandoned schedule invocation. Checkpoint replays capture

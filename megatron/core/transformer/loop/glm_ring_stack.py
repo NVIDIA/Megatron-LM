@@ -23,6 +23,7 @@ from megatron.core.utils import make_viewless_tensor
 
 def _publish_gate_input(value, bank, key):
     """Retain the full pass input on its owning PP rank while a distinct tensor is sent."""
+
     entry = RingInjection(bank, key, value)
     outgoing = ring_injection_source(value, entry)
     # In forward-only mode the entry holds value itself. The scheduler may replace

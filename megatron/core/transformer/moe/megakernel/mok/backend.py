@@ -177,7 +177,8 @@ class MoKMegakernel(MegakernelBackend):
         """
         owners = {
             id(param): (module, name)
-            for tree in (routed, shared) if tree is not None
+            for tree in (routed, shared)
+            if tree is not None
             for module in tree.modules()
             for name, param in module.named_parameters(recurse=False)
         }
@@ -320,10 +321,18 @@ class MoKMegakernel(MegakernelBackend):
             # A bucket may be rebound between any two uses, even within one
             # microbatch. Do not retain any pointer table or payload past the call.
             return (
-                self._routed_weight_view(self.routed_fc1_parameters,
-                    rows=2 * self.intermediate_size, columns=self.hidden_size, cached_view=None),
-                self._routed_weight_view(self.routed_fc2_parameters,
-                    rows=self.hidden_size, columns=self.intermediate_size, cached_view=None),
+                self._routed_weight_view(
+                    self.routed_fc1_parameters,
+                    rows=2 * self.intermediate_size,
+                    columns=self.hidden_size,
+                    cached_view=None,
+                ),
+                self._routed_weight_view(
+                    self.routed_fc2_parameters,
+                    rows=self.hidden_size,
+                    columns=self.intermediate_size,
+                    cached_view=None,
+                ),
             )
         needs_weight_view_update = self._routed_weight_view_cache is None or (
             self.use_mxfp8_weights and self.is_first_microbatch

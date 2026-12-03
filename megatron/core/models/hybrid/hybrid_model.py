@@ -885,7 +885,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         if getattr(self.config, "loop_ring_shifted_heads", False) and (
             in_inference_mode or inference_context is not None or not compute_mtp_loss
         ):
-            raise ValueError("The shifted ring requires a training or evaluation forward with MTP enabled")
+            raise ValueError(
+                "The shifted ring requires a training or evaluation forward with MTP enabled"
+            )
         if self._has_custom_layers and (inference_context is not None or in_inference_mode):
             raise ValueError("Custom hybrid layers do not support inference contexts yet.")
 
@@ -898,8 +900,13 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         received_mtp = None
         if getattr(self.config, "loop_ring_shifted_heads", False) and self.call_post_process:
             received_mtp = self._receive_mtp_heads(
-                input_ids=input_ids, position_ids=position_ids, labels=labels, loss_mask=loss_mask,
-                mtp_input_mask=mtp_input_mask, packed_seq_params=packed_seq_params, cp_batch=cp_batch,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                labels=labels,
+                loss_mask=loss_mask,
+                mtp_input_mask=mtp_input_mask,
+                packed_seq_params=packed_seq_params,
+                cp_batch=cp_batch,
             )
 
         decoder_input, decoder_padding_mask, hash_input_ids = self.embed(
@@ -1025,7 +1032,15 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             )
 
     def _receive_mtp_heads(
-        self, *, input_ids, position_ids, labels, loss_mask, mtp_input_mask, packed_seq_params, cp_batch
+        self,
+        *,
+        input_ids,
+        position_ids,
+        labels,
+        loss_mask,
+        mtp_input_mask,
+        packed_seq_params,
+        cp_batch,
     ):
         """Unpack the MTP edge. Only the normalized trunk enters the empty loss-stage decoder."""
         packet = self.decoder.input_tensor
@@ -1042,11 +1057,17 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             # Main CE consumes boundary-layout labels. TV and draft CE retain the
             # original packet and use the same attention-layout rows as the producer.
             trunk = convert_cp_layout(
-                trunk, attention, boundary, cp_group, self.config.sequence_parallel,
+                trunk,
+                attention,
+                boundary,
+                cp_group,
+                self.config.sequence_parallel,
                 self.tp_group,
                 resolve_tp_cp_group(
-                    self.pg_collection.tp_cp, packed_seq_params,
-                    sequence_parallel=self.config.sequence_parallel, tp_group=self.tp_group,
+                    self.pg_collection.tp_cp,
+                    packed_seq_params,
+                    sequence_parallel=self.config.sequence_parallel,
+                    tp_group=self.tp_group,
                 ),
                 cp_batch.thd_plan,
             )
@@ -1058,9 +1079,15 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             packed_seq_params = cp_batch.get_packed_seq_params(attention)
         self.decoder.set_input_tensor(trunk)
         return packet, MultiTokenPredictionInputs(
-            hidden_states=trunk, input_ids=input_ids, position_ids=position_ids,
-            labels=labels, loss_mask=loss_mask, mtp_input_mask=mtp_input_mask,
-            packed_seq_params=packed_seq_params, decoder_input=None, mhc_multistream=None,
+            hidden_states=trunk,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            labels=labels,
+            loss_mask=loss_mask,
+            mtp_input_mask=mtp_input_mask,
+            packed_seq_params=packed_seq_params,
+            decoder_input=None,
+            mhc_multistream=None,
         )
 
     def embed(
@@ -1387,7 +1414,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                     self.embedding, "add_position_embedding", True
                 )
                 fields = []
-                if mtp_inputs.input_ids is not None and (mtp_forward_ran or mtp_inputs.labels is None):
+                if mtp_inputs.input_ids is not None and (
+                    mtp_forward_ran or mtp_inputs.labels is None
+                ):
                     fields.append(MTPSequenceRollField("input_ids", mtp_inputs.input_ids, -1, 0, 0))
                 if roll_position_ids and mtp_inputs.position_ids is not None:
                     fields.append(

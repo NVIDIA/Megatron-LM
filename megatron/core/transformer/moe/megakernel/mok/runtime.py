@@ -197,7 +197,12 @@ class _MoKAutograd(torch.autograd.Function):
         else:
             ctx.routed_weight_views = native_views
             ctx.save_for_backward(
-                x, router_weights, shared_output_gate_weight, *routed_parameters, shared_fc1, shared_fc2,
+                x,
+                router_weights,
+                shared_output_gate_weight,
+                *routed_parameters,
+                shared_fc1,
+                shared_fc2,
                 *call_tensors,
             )
         return output

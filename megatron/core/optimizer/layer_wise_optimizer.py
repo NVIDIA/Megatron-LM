@@ -1540,7 +1540,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                             bucket_group, force_sync=force_sync, host_masters_ready=True
                         )
                     else:
-                        model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=force_sync)
+                        model_chunk._start_bucket_group_param_sync(
+                            bucket_group, force_sync=force_sync
+                        )
                     if pin:
                         bucket_group.param_gather_pinned_before_master_offload = True
 

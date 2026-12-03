@@ -220,7 +220,12 @@ def _checkpointed_step(
         )
 
     layer_args = (
-        leaves["query"], leaves["key"], inputs["x"], inputs["qr"], leaves["up_v_weight"], None
+        leaves["query"],
+        leaves["key"],
+        inputs["x"],
+        inputs["qr"],
+        leaves["up_v_weight"],
+        None,
     )
     if inspect_forward is None:
         wrapped = _checkpoint_function(layer, packed_seq_params, None, attention.config)
@@ -235,7 +240,9 @@ def _checkpointed_step(
             return scope(owner, replay=False), scope(owner, replay=True)
 
         output = checkpoint(layer, *layer_args, use_reentrant=False, context_fn=contexts)
-        carrier = dsa_module.get_dsa_index_sharing_payload(packed_seq_params, None, attention.config)
+        carrier = dsa_module.get_dsa_index_sharing_payload(
+            packed_seq_params, None, attention.config
+        )
         inspect_forward(carrier)
     generator = torch.Generator(device="cuda")
     generator.manual_seed(grad_output_seed)

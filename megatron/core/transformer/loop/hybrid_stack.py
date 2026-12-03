@@ -592,12 +592,14 @@ class LoopHybridStack(HybridStack):
         squared_lengths = tokens * sequence
         with loop_range(label):
             self._record_standard_visit(
-                0, 0,
+                0,
+                0,
                 roles.core_start,
                 tokens,
                 squared_lengths,
                 sequence,
-                recompute=self.config.loop_recompute_edges or _local_glm_full_recompute(self.config),
+                recompute=self.config.loop_recompute_edges
+                or _local_glm_full_recompute(self.config),
             )
             embedding = self._run_edge(hidden_states, 0, roles.core_start, ctx, label + "/prelude")
             if self._diagnostics_active():
@@ -642,7 +644,8 @@ class LoopHybridStack(HybridStack):
         else:
             state = self._mor(embedding, ctx, label)
         self._record_standard_visit(
-            self.config.loop_iterations + 1, roles.core_end,
+            self.config.loop_iterations + 1,
+            roles.core_end,
             len(self.layers),
             tokens,
             squared_lengths,
@@ -1152,20 +1155,29 @@ class LoopHybridStack(HybridStack):
             return
         for first, last, replay in self._standard_recompute_spans[visit]:
             self._record_range(first, last, *args, recompute=replay, **kwargs)
-        self._add_work(extra, backward=kwargs.get("backward", True),
-                       recompute=self.config.loop_recompute_ring_gates)
+        self._add_work(
+            extra,
+            backward=kwargs.get("backward", True),
+            recompute=self.config.loop_recompute_ring_gates,
+        )
 
     def _run_standard_visit(self, x, ctx, label, visit, cross_loop_pass=None):
         """Re-enter the same visit and its original index holder on each selected replay."""
-        stride = (self.config.loop_recompute_block_stride or 2)
+        stride = self.config.loop_recompute_block_stride or 2
         if _local_glm_full_recompute(self.config):
             stride = _local_glm_visit_stride(self.config, visit)
         with cross_loop_pass.activate() if cross_loop_pass is not None else nullcontext():
             for first, last, replay in self._standard_recompute_spans[visit]:
                 if replay and torch.is_grad_enabled():
                     x = self._checkpointed_blocks(
-                        x, None, first, last, ctx, label,
-                        cross_loop_pass=cross_loop_pass, block_stride=stride,
+                        x,
+                        None,
+                        first,
+                        last,
+                        ctx,
+                        label,
+                        cross_loop_pass=cross_loop_pass,
+                        block_stride=stride,
                     )
                 else:
                     x = self._run_range(x, first, last, ctx, label)
@@ -1574,7 +1586,8 @@ class LoopHybridStack(HybridStack):
         sequence, batch = embedding.shape[:2]
         full = _local_glm_full_recompute(self.config)
         separate_gate = fixed_glm_standard(self.config) and (
-            self._standard_recompute_spans is not None or full
+            self._standard_recompute_spans is not None
+            or full
             or getattr(self.config, "loop_recompute_ring_gates", False)
         )
         online = getattr(self.config, "loop_exit_criterion", None) == "online"
@@ -1624,7 +1637,8 @@ class LoopHybridStack(HybridStack):
                 continue
             pass_scope = CrossLoopPass(step, saved_attention) if reuse_attention else None
             self._record_standard_visit(
-                step + 1, core_start,
+                step + 1,
+                core_start,
                 core_end,
                 tokens,
                 tokens * sequence,
@@ -1691,9 +1705,13 @@ class LoopHybridStack(HybridStack):
                 if self._standard_recompute_spans is not None:
                     round_label = f"{label}/loop={step + 1}"
                     with loop_range(round_label):
-                        updated = self._run_standard_visit(state, round_ctx, round_label, step + 1, pass_scope)
+                        updated = self._run_standard_visit(
+                            state, round_ctx, round_label, step + 1, pass_scope
+                        )
                     if self._diagnostics_active():
-                        self._note_state_rms(f"loop state rms r{step + 1}", updated, round_ctx.padding_mask)
+                        self._note_state_rms(
+                            f"loop state rms r{step + 1}", updated, round_ctx.padding_mask
+                        )
                 elif (
                     full or (self.config.loop_recompute and self.config.loop_recompute_block_stride)
                 ) and torch.is_grad_enabled():

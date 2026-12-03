@@ -634,10 +634,15 @@ class _ParamAndGradBucketGroup:
                             main_param = getattr(param, "main_param", None)
                             if host_masters_ready and main_param is not None and main_param.is_cpu:
                                 if not main_param.is_pinned() or async_op:
-                                    raise RuntimeError("Host master gathering requires synchronous pinned CPU input.")
+                                    raise RuntimeError(
+                                        "Host master gathering requires synchronous "
+                                        "pinned CPU input."
+                                    )
                                 # The update window waited for D2H. Keep the identical GPU
                                 # FP32-to-BF16 cast, staging at most one owner tensor.
-                                device_master = main_param.detach().to(destination.device, non_blocking=True)
+                                device_master = main_param.detach().to(
+                                    destination.device, non_blocking=True
+                                )
                                 destination.copy_(device_master.view(-1))
                                 del device_master
                             elif main_param is not None and main_param.device == destination.device:

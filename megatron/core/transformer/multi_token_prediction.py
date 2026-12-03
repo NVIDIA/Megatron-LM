@@ -43,7 +43,6 @@ from megatron.core.tensor_parallel.inference_layers import (
     inference_all_gather_from_tensor_model_parallel_region,
     is_inference_column_parallel_linear,
 )
-from megatron.core.transformer.loop.recompute_plan import replay_mtp_depth
 from megatron.core.transformer.attention_residual import AttentionResidual
 from megatron.core.transformer.enums import AttnMaskType, LayerType
 from megatron.core.transformer.experimental_attention_variant.dsa_masking import (
@@ -51,6 +50,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_masking import
     indexer_loss_padding_mask_in_scope,
 )
 from megatron.core.transformer.hyper_connection import learned_output_contract
+from megatron.core.transformer.loop.recompute_plan import replay_mtp_depth
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.mtp_sequence_roll import (  # for backward compatibility; pylint: disable=unused-import
     ContiguousPackedCPRollContext,
@@ -1050,7 +1050,9 @@ def mtp_on_this_rank(
             if pp_size is None:
                 pp_size = parallel_state.get_pipeline_model_parallel_world_size()
             mtp_stage = pp_size - (2 if shifted_heads else 1)
-            mtp_on_this_rank = pp_rank == mtp_stage or (include_loss_stage and pp_rank == pp_size - 1)
+            mtp_on_this_rank = pp_rank == mtp_stage or (
+                include_loss_stage and pp_rank == pp_size - 1
+            )
             if mtp_on_this_rank and not ignore_virtual and vp_size not in (None, 1):
                 assert (
                     vp_stage is not None
@@ -1196,9 +1198,11 @@ class _OffloadedTVTeacher:
         self.device = logits.device
 
     def offload(self):
+        """Move the frozen teacher logits to host memory after the draft forward passes."""
         self.logits = self.logits.cpu()
 
     def get(self) -> Tensor:
+        """Return the teacher logits on their original device for a draft comparison."""
         if self.logits.device != self.device:
             self.logits = self.logits.to(self.device)
         return self.logits
@@ -1362,7 +1366,8 @@ def _process_mtp_e2e_tv_loss(
             hidden_chunk = draft_hidden[start : start + chunk_size]
             width = hidden_chunk.size(0)
             distance = compare(
-                recompute, hidden_chunk,
+                recompute,
+                hidden_chunk,
                 target,
                 row_indices,
                 valid_rows,
@@ -2825,9 +2830,11 @@ class MultiTokenPredictionLayer(MegatronModule):
             # draft checkpoint must not update them again during the optimizer's backward.
             replay = depth_forward_ran and checkpoint_options.get("use_reentrant") is False
             depth_forward_ran = True
-            with (forward_replay() if replay else nullcontext()), (
-                mtp_repeated_depth_scope(layer_number, repeated_depth)
-            ), bind_sharing_carrier():
+            with (
+                forward_replay() if replay else nullcontext(),
+                mtp_repeated_depth_scope(layer_number, repeated_depth),
+                bind_sharing_carrier(),
+            ):
                 try:
                     return layer_forward(
                         hidden_states,

@@ -1555,11 +1555,19 @@ def _fsdp_ddp_config(**fields):
     ],
 )
 def test_fixed_glm_mok_zero3_gate(model_change, ddp_change, expected, monkeypatch):
-    config = _violating(_native_dsa_config(), moe_megakernel_backend="mok", bf16=True,
-                        fp8="e4m3", fp8_recipe="mxfp8", expert_tensor_parallel_size=1)
-    ddp = _fsdp_ddp_config(data_parallel_sharding_strategy="optim_grads_params",
-                           expert_data_parallel_sharding_strategy="optim_grads_params",
-                           fp8_param_gather=True)
+    config = _violating(
+        _native_dsa_config(),
+        moe_megakernel_backend="mok",
+        bf16=True,
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        expert_tensor_parallel_size=1,
+    )
+    ddp = _fsdp_ddp_config(
+        data_parallel_sharding_strategy="optim_grads_params",
+        expert_data_parallel_sharding_strategy="optim_grads_params",
+        fp8_param_gather=True,
+    )
     config = _violating(config, **model_change)
     ddp = _violating(ddp, **ddp_change)
     assert guards.fixed_glm_mok_zero3(config, ddp) == expected
@@ -1567,9 +1575,12 @@ def test_fixed_glm_mok_zero3_gate(model_change, ddp_change, expected, monkeypatc
         from megatron.training.config.container import PretrainConfigContainer
 
         monkeypatch.setenv("CUDA_DEVICE_MAX_CONNECTIONS", "8")
-        container = SimpleNamespace(ddp=ddp, model=SimpleNamespace(transformer=config),
+        container = SimpleNamespace(
+            ddp=ddp,
+            model=SimpleNamespace(transformer=config),
             optimizer=SimpleNamespace(optimizer="adam", reuse_grad_buf_for_mxfp8_param_ag=False),
-            train=SimpleNamespace(check_weight_hash_across_dp_replicas_interval=None))
+            train=SimpleNamespace(check_weight_hash_across_dp_replicas_interval=None),
+        )
         if expected:
             PretrainConfigContainer._validate_ddp_config(container)
         else:

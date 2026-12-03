@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Static receive shapes for the MTP-block to output-head edge of an interleaved ring."""
 
 from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
