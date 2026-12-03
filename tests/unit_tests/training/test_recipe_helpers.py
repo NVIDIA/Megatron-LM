@@ -128,6 +128,41 @@ def test_recipe_scheduler_reaches_warmup_peak_and_decay_floor(mode):
     assert optimizer.param_groups[0]["weight_decay"] == pytest.approx(0.17)
 
 
+@pytest.mark.parametrize(
+    "decay_iters,anneal_iters,expected_decay_steps,expected_anneal_steps",
+    [
+        pytest.param(None, None, 40000, 40000, id="implicit-training-horizon"),
+        pytest.param(8000, None, 32000, 32000, id="explicit-decay-horizon"),
+        pytest.param(None, 1000, 40000, 4000, id="explicit-annealing-duration"),
+    ],
+)
+def test_wsd_recipe_builds_scheduler_and_reaches_min_lr(
+    decay_iters, anneal_iters, expected_decay_steps, expected_anneal_steps, monkeypatch
+):
+    from megatron.training import training
+
+    cfg = make_recipe()
+    cfg.optimizer, cfg.scheduler = distributed_fused_adam_with_cosine_annealing(
+        lr_decay_style="WSD", lr_decay_iters=decay_iters
+    )
+    if anneal_iters is not None:
+        cfg.scheduler.lr_wsd_decay_iters = anneal_iters
+    # Set the training horizon after creating the recipe; resolve it only at finalization.
+    cfg.train.train_iters = 10000
+    cfg.train.global_batch_size = 4
+    cfg.finalize()
+    monkeypatch.setattr(training, "get_run_config", lambda: cfg)
+    monkeypatch.setattr(training, "get_args", lambda: SimpleNamespace())
+    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=cfg.optimizer.lr)
+    scheduler = training.get_optimizer_param_scheduler(optimizer)
+    assert scheduler.lr_decay_steps == expected_decay_steps
+    assert scheduler.wsd_decay_steps == expected_anneal_steps
+    scheduler.step(8000)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(cfg.optimizer.lr)
+    scheduler.step(expected_decay_steps - 8000)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(cfg.optimizer.min_lr)
+
+
 @pytest.mark.parametrize("source", ["inline", "file", "per-split"])
 def test_recipe_and_cli_share_data_path_parsing(source, tmp_path):
     kwargs = {}
