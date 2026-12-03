@@ -1765,6 +1765,9 @@ def pretrain(
     callback_manager.callback_context.scheduler = opt_param_scheduler
     callback_manager.trigger("on_data_init_start")
 
+    # Dataloader state is restored with the same groups it is saved with (see save_checkpoint).
+    dataloader_state_groups = _dataloader_state_groups(model)
+
     # Data stuff. Dataset index / dataloader construction (GPTDataset/BlendedDataset
     # index building or loading from the cache) can be a multi-second chunk of
     # startup on its own -- the 'data_loading' span group exists exactly for this.
@@ -1794,6 +1797,7 @@ def pretrain(
                     iterators = build_train_valid_test_data_iterators(
                         vp_stage_train_valid_test_dataset_provider,
                         build_train_dataloader=build_train,
+                        **dataloader_state_groups,
                     )
                     train_data_iterator.append(iterators[0])
                     valid_data_iterator.append(iterators[1])
@@ -1801,7 +1805,9 @@ def pretrain(
             else:
                 train_data_iterator, valid_data_iterator, test_data_iterator = (
                     build_train_valid_test_data_iterators(
-                        train_valid_test_dataset_provider, build_train_dataloader=build_train
+                        train_valid_test_dataset_provider,
+                        build_train_dataloader=build_train,
+                        **dataloader_state_groups,
                     )
                 )
             if not build_train:
@@ -5978,10 +5984,33 @@ def broadcast_data_flags(*, do_train, do_valid, do_test):
     train_state.do_test = train_state.do_test or flags[2].item()
 
 
+def _dataloader_state_groups(model):
+    """Groups that index dataloader state, from the local model's process-group collection.
+
+    Mirrors the groups `save_checkpoint` is given: pp, and the data-distribution group (dp x
+    gtp_remat) the loader shards on. Empty for stock runs, which fall back to the MPU groups.
+    """
+    pg_collection = getattr(unwrap_model(model)[0], "pg_collection", None)
+    if pg_collection is None:
+        return {}
+    return {
+        "pp_group": getattr(pg_collection, "pp", None),
+        "dp_group": getattr(pg_collection, "dp_gtp_remat", None),
+    }
+
+
 def build_train_valid_test_data_iterators(
-    build_train_valid_test_datasets_provider, *, build_train_dataloader=True
+    build_train_valid_test_datasets_provider,
+    *,
+    build_train_dataloader=True,
+    pp_group=None,
+    dp_group=None,
 ):
-    """Build pretraining data iterators."""
+    """Build pretraining data iterators.
+
+    `pp_group` and `dp_group` (dp x gtp_remat) locate the dataloader state to restore; pass the
+    ones used on save. Unset falls back to the MPU groups.
+    """
 
     cfg = get_run_config()
     args = get_args()
@@ -6030,6 +6059,8 @@ def build_train_valid_test_data_iterators(
             train_data_iterator,
             train_state.iteration,
             dataloader_state_path,
+            pp_group=pp_group,
+            dp_group=dp_group,
             strict=dataloader_cfg.strict_dataloader_state_load,
         )
 

@@ -489,6 +489,29 @@ class TestTraining:
         train_iter, _, _ = build_train_valid_test_data_iterators(self._stateful_provider)
         assert next(train_iter) == 101
 
+    def test_build_iterators_restores_with_the_groups_given(self, run_config, tmp_path):
+        """The pp and data-distribution groups used on save are the ones used to restore."""
+        run_config.data.dataloader.dataloader_type = 'external'
+        self._configure_dataloader_resume(run_config, tmp_path, iteration=5)
+        pp_group, dp_group = object(), object()
+        with patch.object(training, "maybe_load_dataloader_state") as restore:
+            build_train_valid_test_data_iterators(
+                self._stateful_provider, pp_group=pp_group, dp_group=dp_group
+            )
+        restore.assert_called_once()
+        assert restore.call_args.args[1] == 5
+        assert restore.call_args.kwargs["pp_group"] is pp_group
+        assert restore.call_args.kwargs["dp_group"] is dp_group
+
+    def test_dataloader_state_groups_follow_the_save_groups(self):
+        """Restore groups come from the model's collection: pp, and dp x gtp_remat (not dp)."""
+        pgc = SimpleNamespace(pp=object(), dp=object(), dp_gtp_remat=object())
+        assert training._dataloader_state_groups([SimpleNamespace(pg_collection=pgc)]) == {
+            "pp_group": pgc.pp,
+            "dp_group": pgc.dp_gtp_remat,
+        }
+        assert training._dataloader_state_groups([torch.nn.Linear(1, 1)]) == {}
+
     def test_build_iterators_wrong_iteration_does_not_restore(self, run_config, tmp_path):
         """State saved for another iteration is not picked up (iteration is forwarded)."""
         run_config.data.dataloader.dataloader_type = 'external'
