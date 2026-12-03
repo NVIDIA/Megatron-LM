@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Register the supported DeepSeek-V3, EXAONE 4.5, GPT-OSS, Llama, Nemotron and Qwen conversion families."""
+"""Register the supported conversion families."""
 
 from megatron.bridge.models.conversion.auto_bridge import AutoBridge
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
