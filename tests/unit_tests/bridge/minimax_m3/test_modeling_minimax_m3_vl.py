@@ -34,6 +34,20 @@ from tests.unit_tests.test_utilities import Utils
 _MODEL_MODULE = "megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl.model"
 
 
+class _Group:
+    """Process-group stand-in with a size and this rank's index."""
+
+    def __init__(self, size: int, rank: int = 0) -> None:
+        self._size = size
+        self._rank = rank
+
+    def size(self) -> int:
+        return self._size
+
+    def rank(self) -> int:
+        return self._rank
+
+
 def test_package_keeps_the_public_names_of_the_modeling_module():
     from megatron.bridge.models.minimax_m3 import modeling_minimax_m3_vl
 
@@ -373,7 +387,9 @@ def test_wrapper_exposes_decoder_and_forwards_inference_arguments(monkeypatch):
     model = MiniMaxM3VLModel.__new__(MiniMaxM3VLModel)
     torch.nn.Module.__init__(model)
     model.pre_process = False
-    model.config = SimpleNamespace(sequence_parallel=False, _pg_collection=None)
+    model.config = SimpleNamespace(sequence_parallel=False)
+    # With context parallelism the model returns the loss mask's slice for its rank.
+    model.pg_collection = SimpleNamespace(tp=_Group(1), cp=_Group(2))
     model.language_model = LanguageModel()
 
     monkeypatch.setattr(
@@ -524,3 +540,253 @@ def test_wrapper_forward_prefers_builder_process_groups(monkeypatch, sequence_pa
 
     assert captured["pg_collection"] is builder_groups
     assert captured.get("scatter_group") == ("builder-tp" if sequence_parallel else None)
+
+
+_HIDDEN = 3
+_LABEL_OFFSET = 1000
+
+
+class _RecordingLanguageModel(torch.nn.Module):
+    """Embeds each token ID as a constant vector and records the language-model call."""
+
+    def __init__(self, forward=None):
+        super().__init__()
+        self.calls = []
+        self._forward = forward
+
+    def embedding(self, input_ids, position_ids=None):
+        # [batch, sequence] -> [sequence, batch, hidden]
+        return (
+            input_ids.float()
+            .unsqueeze(-1)
+            .expand(*input_ids.shape, _HIDDEN)
+            .transpose(0, 1)
+            .contiguous()
+        )
+
+    def forward(self, **kwargs):
+        self.calls.append(kwargs)
+        return torch.zeros(1) if self._forward is None else self._forward(**kwargs)
+
+
+def _embedding_stage(*, cp=1, cp_rank=0, sequence_parallel=False, language_model=None):
+    """The wrapper on the pipeline stage that embeds tokens, as its builder passes its groups."""
+    model = MiniMaxM3VLModel.__new__(MiniMaxM3VLModel)
+    torch.nn.Module.__init__(model)
+    model.pre_process = True
+    model.config = SimpleNamespace(
+        sequence_parallel=sequence_parallel, image_token_id=7, video_token_id=8
+    )
+    model.pg_collection = SimpleNamespace(tp=_Group(1), cp=_Group(cp, cp_rank))
+    model.language_model = language_model or _RecordingLanguageModel()
+    return model
+
+
+def _route_group_queries_to_stand_ins(monkeypatch):
+    """Answer torch.distributed's size and rank queries for ``_Group`` stand-ins."""
+    get_world_size, get_rank = torch.distributed.get_world_size, torch.distributed.get_rank
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_world_size",
+        lambda group=None: group.size() if isinstance(group, _Group) else get_world_size(group),
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "get_rank",
+        lambda group=None: group.rank() if isinstance(group, _Group) else get_rank(group),
+    )
+
+
+def test_gpt_training_step_call_reaches_the_language_model():
+    """``pretrain_gpt.py`` passes tokens, positions and mask positionally, then the padding mask."""
+    model = _embedding_stage()
+    tokens = torch.tensor([[11, 12, 13, 0]])
+    position_ids = torch.arange(4).unsqueeze(0)
+    attention_mask = torch.ones(1, 1, 4, 4, dtype=torch.bool)
+    labels = tokens + _LABEL_OFFSET
+    loss_mask = (tokens != 0).float()
+    padding_mask = tokens == 0
+
+    # The call in pretrain_gpt.py's forward_step.
+    output_tensor = model(
+        tokens,
+        position_ids,
+        attention_mask,
+        labels=labels,
+        loss_mask=loss_mask,
+        packed_seq_params=None,
+        padding_mask=padding_mask,
+    )
+
+    # Without context parallelism the step's loss function gets a tensor.
+    assert isinstance(output_tensor, torch.Tensor)
+    call = model.language_model.calls[0]
+    assert call["input_ids"] is tokens
+    assert call["position_ids"] is position_ids
+    assert call["attention_mask"] is attention_mask
+    assert call["padding_mask"] is padding_mask
+    assert call["labels"] is labels
+    assert call["loss_mask"] is loss_mask
+    torch.testing.assert_close(call["decoder_input"][:, 0, 0], tokens[0].float())
+
+
+def test_token_ids_reach_gpt_preprocessing_in_static_batching_with_local_cuda_graphs(monkeypatch):
+    """GPT preprocessing reads the token IDs' batch size in static batching with local graphs."""
+    from megatron.core.inference.utils import InferenceMode
+    from megatron.core.models.gpt.gpt_model import GPTModel
+
+    monkeypatch.setattr(InferenceMode, "_is_active", True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    gpt = SimpleNamespace(
+        pre_process=True,
+        position_embedding_type="none",
+        config=SimpleNamespace(
+            cuda_graph_impl="local",
+            flash_decode=False,
+            multi_latent_attention=False,
+            sequence_parallel=False,
+        ),
+    )
+    inference_context = SimpleNamespace(
+        is_static_batching=lambda: True, is_dynamic_batching=lambda: False, sequence_len_offset=3
+    )
+
+    def preprocess(*, input_ids, position_ids, decoder_input, inference_context, **_):
+        preprocessed = GPTModel._preprocess(
+            gpt,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            decoder_input=decoder_input,
+            inference_context=inference_context,
+        )
+        return preprocessed[4]  # sequence_len_offset
+
+    model = _embedding_stage(language_model=_RecordingLanguageModel(forward=preprocess))
+    tokens = torch.tensor([[11, 12], [21, 22]])
+    position_ids = torch.arange(2).expand(2, -1)
+
+    # The inference wrapper's call: tokens, positions and mask positionally.
+    sequence_len_offset = model(tokens, position_ids, None, inference_context=inference_context)
+
+    torch.testing.assert_close(sequence_len_offset, torch.tensor([3, 3], dtype=torch.int32))
+
+
+def test_padding_mask_follows_the_embeddings_into_sequence_parallel_regions(monkeypatch):
+    """The model scatters the padding mask itself: GPTModel does so only for its own embedding."""
+    scattered = []
+
+    def first_half_of_sequence(tensor, group):
+        scattered.append(group)
+        return tensor[: tensor.shape[0] // 2]
+
+    monkeypatch.setattr(
+        f"{_MODEL_MODULE}.scatter_to_sequence_parallel_region", first_half_of_sequence
+    )
+    model = _embedding_stage(sequence_parallel=True)
+    tokens = torch.tensor([[11, 12, 0, 0], [21, 22, 23, 24]])
+    padding_mask = tokens == 0
+
+    model(tokens, torch.arange(4).expand(2, -1), None, padding_mask=padding_mask)
+
+    call = model.language_model.calls[0]
+    assert scattered == [model.pg_collection.tp, model.pg_collection.tp]
+    torch.testing.assert_close(call["decoder_input"][:, :, 0], tokens[:, :2].t().float())
+    torch.testing.assert_close(call["padding_mask"], padding_mask[:, :2])
+
+
+@pytest.mark.parametrize(("cp_rank", "expected"), [(0, [0, 1, 6, 7]), (1, [2, 3, 4, 5])])
+def test_cp2_split_keeps_token_ids_and_padding_mask_with_their_tokens(
+    cp_rank, expected, monkeypatch
+):
+    """A padded CP2 batch splits into two-token chunks, chunk ``r`` and ``3 - r`` per rank."""
+    _route_group_queries_to_stand_ins(monkeypatch)
+    model = _embedding_stage(cp=2, cp_rank=cp_rank)
+    tokens = torch.tensor([[11, 12, 13, 14, 15, 16, 0, 0]])
+    labels = tokens + _LABEL_OFFSET
+    loss_mask = (tokens != 0).float()
+    padding_mask = tokens == 0
+    position_ids = torch.arange(8).unsqueeze(0)
+
+    _, cp_loss_mask = model(
+        tokens, position_ids, None, labels=labels, loss_mask=loss_mask, padding_mask=padding_mask
+    )
+
+    index = torch.tensor(expected)
+    call = model.language_model.calls[0]
+    torch.testing.assert_close(call["input_ids"], tokens[:, index])
+    torch.testing.assert_close(call["padding_mask"], padding_mask[:, index])
+    torch.testing.assert_close(call["decoder_input"][:, 0, 0], tokens[0, index].float())
+    torch.testing.assert_close(call["labels"], labels[:, index])
+    torch.testing.assert_close(call["position_ids"], position_ids[:, index])
+    torch.testing.assert_close(cp_loss_mask, loss_mask[:, index])
+
+
+def _thd_partitioned_indices(cu_seqlens, total_tokens, cp_size, cp_rank):
+    """CPU stand-in for Transformer Engine's ``thd_get_partitioned_indices`` CUDA kernel.
+
+    Each sequence splits into ``2 * cp_size`` equal chunks, and rank ``r`` keeps chunks ``r`` and
+    ``2 * cp_size - 1 - r``.
+    """
+    bounds = cu_seqlens.tolist()
+    pieces = []
+    for start, end in zip(bounds[:-1], bounds[1:]):
+        chunk = (end - start) // (2 * cp_size)
+        for index in (cp_rank, 2 * cp_size - 1 - cp_rank):
+            pieces.append(torch.arange(start + index * chunk, start + (index + 1) * chunk))
+    return torch.cat(pieces)
+
+
+@pytest.mark.parametrize(
+    ("cp_rank", "expected"), [(0, [0, 1, 6, 7, 8, 9, 14, 15]), (1, [2, 3, 4, 5, 10, 11, 12, 13])]
+)
+def test_packed_cp2_documents_split_through_core_partitioning(cp_rank, expected, monkeypatch):
+    """A packed CP2 stream is split per document by Megatron-Core's THD partitioning.
+
+    Only Transformer Engine's CUDA index kernel and the process-group queries are replaced.
+    """
+    from megatron.core import utils as core_utils
+    from megatron.core.packed_seq_params import PackedSeqParams
+
+    monkeypatch.setattr(
+        core_utils, "tex", SimpleNamespace(thd_get_partitioned_indices=_thd_partitioned_indices)
+    )
+    _route_group_queries_to_stand_ins(monkeypatch)
+    model = _embedding_stage(cp=2, cp_rank=cp_rank)
+    # Two eight-token documents; each splits into four two-token chunks for CP2.
+    tokens = torch.arange(11, 27).unsqueeze(0)
+    labels = tokens + _LABEL_OFFSET
+    loss_mask = (tokens % 3 != 0).float()
+    padding_mask = torch.zeros_like(tokens, dtype=torch.bool)
+    position_ids = (torch.arange(16) % 8).unsqueeze(0)
+    cu_seqlens = torch.tensor([0, 8, 16], dtype=torch.int32)
+    packed_seq_params = PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_kv=cu_seqlens,
+        cu_seqlens_q_padded=cu_seqlens,
+        cu_seqlens_kv_padded=cu_seqlens,
+        max_seqlen_q=8,
+        max_seqlen_kv=8,
+    )
+
+    _, cp_loss_mask = model(
+        tokens,
+        position_ids,
+        None,
+        labels=labels,
+        loss_mask=loss_mask,
+        packed_seq_params=packed_seq_params,
+        padding_mask=padding_mask,
+    )
+
+    index = torch.tensor(expected)
+    call = model.language_model.calls[0]
+    torch.testing.assert_close(call["input_ids"], tokens[:, index])
+    torch.testing.assert_close(call["decoder_input"][:, 0, 0], tokens[0, index].float())
+    torch.testing.assert_close(call["labels"], labels[:, index])
+    torch.testing.assert_close(call["loss_mask"], loss_mask[:, index])
+    torch.testing.assert_close(call["padding_mask"], padding_mask[:, index])
+    torch.testing.assert_close(cp_loss_mask, loss_mask[:, index])
+    # Positions restart at each document start.
+    torch.testing.assert_close(call["position_ids"], position_ids[:, index])
+    assert call["packed_seq_params"] is packed_seq_params

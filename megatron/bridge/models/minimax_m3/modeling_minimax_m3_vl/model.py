@@ -36,9 +36,11 @@ from megatron.bridge.utils.common import (
     hook_hf_module_setattr_for_tp_grad_sync,
     slice_batch_for_context_parallel,
 )
+from megatron.bridge.utils.packed_seq import get_packed_seq_cp_partition_indices
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.utils import get_batch_on_this_cp_rank
 
 if TYPE_CHECKING:
     from megatron.core.models.gpt import GPTModel
@@ -51,6 +53,44 @@ def _config_value(config: Any, name: str, default: Any = None) -> Any:
     if isinstance(config, dict):
         return config.get(name, default)
     return getattr(config, name, default)
+
+
+def _slice_token_tensors_for_context_parallel(
+    input_ids: torch.Tensor | None,
+    padding_mask: torch.Tensor | None,
+    *,
+    packed_seq_params: PackedSeqParams | None,
+    pg_collection: ProcessGroupCollection,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Keep this context-parallel rank's tokens of the ``[batch, sequence]`` token tensors.
+
+    Partitions as ``slice_batch_for_context_parallel`` does for the embeddings, labels, loss mask
+    and positions: per document for packed (THD) batches, per sequence otherwise.
+    """
+    if input_ids is None and padding_mask is None:
+        return input_ids, padding_mask
+    cp_group = pg_collection.cp
+    cp_size = cp_group.size()
+    if cp_size <= 1:
+        return input_ids, padding_mask
+    if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
+        reference = input_ids if input_ids is not None else padding_mask
+        index = get_packed_seq_cp_partition_indices(
+            packed_seq_params,
+            total_tokens=reference.size(1),
+            cp_size=cp_size,
+            cp_rank=cp_group.rank(),
+            device=reference.device,
+            cp_group=cp_group,
+        )
+        return (
+            None if input_ids is None else input_ids.index_select(1, index),
+            None if padding_mask is None else padding_mask.index_select(1, index),
+        )
+    batch = get_batch_on_this_cp_rank(
+        {"input_ids": input_ids, "padding_mask": padding_mask}, dynamic_cp=False, cp_group=cp_group
+    )
+    return batch["input_ids"], batch["padding_mask"]
 
 
 # TODO: Replace the local vision implementation from
@@ -544,8 +584,8 @@ class MiniMaxM3VLModel(MegatronModule):
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
-        attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         pixel_values: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
@@ -560,8 +600,19 @@ class MiniMaxM3VLModel(MegatronModule):
         *,
         inference_params: BaseInferenceContext | None = None,
         loss_mask: torch.Tensor | None = None,
+        padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Run the multimodal forward path and return a CP-local mask when supplied."""
+        """Run the multimodal forward path.
+
+        The first three arguments are in ``GPTModel.forward``'s order, in which Megatron-LM's GPT
+        training step and inference wrapper pass them. ``padding_mask`` (``[batch, sequence]``,
+        ``True`` at padding tokens) reaches the MoE routers, as in ``GPTModel.forward``.
+
+        Returns:
+            The language model's output. With context parallelism and a ``loss_mask``, also the
+            loss mask's slice for this context-parallel rank, as the Qwen3-VL and Nemotron Super
+            VL models return it.
+        """
         # The Transformers processor emits this metadata, but MiniMax-M3's text
         # backbone uses standard 1D RoPE and does not consume token-type IDs.
         del mm_token_type_ids
@@ -617,12 +668,30 @@ class MiniMaxM3VLModel(MegatronModule):
                 pg_collection=pg_collection,
             )
         )
-        if self.config.sequence_parallel and inputs_embeds is not None:
+        input_ids, padding_mask = _slice_token_tensors_for_context_parallel(
+            input_ids,
+            padding_mask,
+            packed_seq_params=packed_seq_params,
+            pg_collection=pg_collection,
+        )
+        if self.config.sequence_parallel:
             tp_group = pg_collection.tp if pg_collection is not None else None
-            inputs_embeds = scatter_to_sequence_parallel_region(inputs_embeds, group=tp_group)
+            if inputs_embeds is not None:
+                inputs_embeds = scatter_to_sequence_parallel_region(inputs_embeds, group=tp_group)
+            # GPTModel scatters the padding mask only when it embeds the tokens itself.
+            if padding_mask is not None:
+                padding_mask = (
+                    scatter_to_sequence_parallel_region(
+                        padding_mask.transpose(0, 1).contiguous(), group=tp_group
+                    )
+                    .transpose(0, 1)
+                    .contiguous()
+                )
 
+        # The merged embeddings replace the token embedding. GPTModel still reads the token IDs,
+        # e.g. for their batch size in static batching with local CUDA graphs.
         output = self.language_model(
-            input_ids=None,
+            input_ids=input_ids,
             position_ids=position_ids,
             attention_mask=attention_mask,
             decoder_input=inputs_embeds,
@@ -633,10 +702,11 @@ class MiniMaxM3VLModel(MegatronModule):
             packed_seq_params=packed_seq_params,
             extra_block_kwargs=extra_block_kwargs,
             inference_params=inference_params,
+            padding_mask=padding_mask,
         )
-        # Without a loss mask the output is a tensor, as GPT training steps expect. A caller that
-        # passes the mask into the model gets back its CP-local slice.
-        if loss_mask is not None:
+        # Only a caller whose loss mask this model split for context parallelism needs the slice
+        # back. Without the split the output is a tensor, as GPT training steps expect.
+        if loss_mask is not None and pg_collection is not None and pg_collection.cp.size() > 1:
             return output, loss_mask
         return output
 
