@@ -386,6 +386,8 @@ def _ddp_wrap(
                         autograd_completes_execution=False,
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
+                        rs_window_size=ddp_config.fsdp_gradient_reduce_lookahead_window,
+                        rs_prefetch_window=ddp_config.fsdp_max_inflight_gradient_reduce_groups,
                     )
                 )
             )

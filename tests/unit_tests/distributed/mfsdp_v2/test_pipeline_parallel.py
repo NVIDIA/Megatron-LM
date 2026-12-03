@@ -27,6 +27,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.execution_order import (
     ExecutionEvent,
+    ExecutionEventKind,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.fully_shard import (
     current_fully_shard_context,
@@ -63,13 +64,17 @@ def _mfsdp_v2_ddp_config() -> DistributedDataParallelConfig:
         use_megatron_fsdp=True,
         megatron_fsdp_version=2,
         data_parallel_sharding_strategy="optim_grads_params",
+        fsdp_gradient_reduce_lookahead_window=2,
+        fsdp_max_inflight_gradient_reduce_groups=2,
     )
 
 
-@pytest.fixture
-def process_group_collection(distributed_setup):
+@pytest.fixture(params=[1, 2], ids=["pp1", "pp2"])
+def process_group_collection(distributed_setup, request):
     """Reset model-parallel state before distributed_setup tears down the groups."""
-    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=2)
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=1, pipeline_model_parallel_size=request.param
+    )
     yield ProcessGroupCollection.use_mpu_process_groups()
     destroy_model_parallel()
 
@@ -87,7 +92,7 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
         bf16=True,
         params_dtype=torch.bfloat16,
         pipeline_dtype=torch.bfloat16,
-        pipeline_model_parallel_size=2,
+        pipeline_model_parallel_size=process_group_collection.pp.size(),
         virtual_pipeline_model_parallel_size=2,
     )
 
@@ -129,21 +134,44 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
         [ExecutionEvent(chunk.module, Phase.FORWARD) for chunk in wrapped_chunks]
         + [ExecutionEvent(chunk.module, Phase.BACKWARD) for chunk in reversed(wrapped_chunks)]
     ) * 2
+    # With two GPUs, PP1 exercises inner RS and PP2 exercises the singleton DP case.
+    expected_grad_events = []
+    if process_group_collection.dp.size() > 1:
+        expected_grad_events = [
+            ExecutionEvent(chunk.module, Phase.BACKWARD, ExecutionEventKind.GRAD_PACK, True)
+            for chunk in reversed(wrapped_chunks)
+        ]
+        for chunk in reversed(wrapped_chunks):
+            expected_grad_events.extend(
+                [
+                    ExecutionEvent(chunk.module, Phase.BACKWARD, ExecutionEventKind.GRAD_PACK),
+                    ExecutionEvent(chunk.module, Phase.BACKWARD, ExecutionEventKind.REDUCE_SCATTER),
+                ]
+            )
     with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
-        for _ in range(2):
+        for iteration in range(2):
             for chunk in wrapped_chunks:
                 chunk.zero_grad(set_to_none=True)
+            consumed = 0
             for microbatch in range(2):
                 with wrapped_chunks[0].no_sync() if microbatch == 0 else nullcontext():
                     outputs = [chunk(inputs) for chunk in wrapped_chunks]
                     for output in reversed(outputs):
                         output.float().sum().backward()
+                        if iteration and expected_grad_events:
+                            # The first microbatch packs; the second reuses the buffer and reduces.
+                            consumed += 1 if microbatch == 0 else 2
+                            assert context.gradient_order.position == consumed % len(
+                                expected_grad_events
+                            )
             # Exercise production schedule completion so a missing context.post_backward()
             # in finalize_model_grads cannot be hidden by calling it directly in the test.
             finalize_model_grads(wrapped_chunks, pg_collection=process_group_collection)
             assert not context.is_recording_execution_order
             assert list(context.execution_order) == expected
             assert context.execution_order.position == 0
+            assert list(context.gradient_order) == expected_grad_events
+            assert context.gradient_order.position == 0
             # Each of two microbatches contributes two to every weight gradient.
             for chunk in wrapped_chunks:
                 for parameter in chunk.parameters():

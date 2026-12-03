@@ -58,3 +58,12 @@ class RuntimePolicy:
     Pipeline schedulers disable this and call context.post_backward()
     explicitly after the complete schedule. Deferred cleanup still runs per backward.
     """
+
+    rs_window_size: int = 1
+    """Maximum microbatch contributions per inner RS for each parameter group."""
+
+    rs_prefetch_window: int = 0
+    """Maximum prepared RS inputs awaiting use on the reduction stream.
+
+    Zero disables lookahead. Record gradient pack order until context.post_backward().
+    """

@@ -29,8 +29,9 @@ from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
 
 from ..mixed_precision import MixedPrecisionPolicy
-from .context import FsdpContext, GradientFinalizationMode
+from .context import FsdpContext, GradientFinalizationMode, _OpenGradWindow
 from .countdown import Countdown
+from .dbuffer import DBuffer
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
@@ -460,7 +461,7 @@ class FsdpModule:
         torch.cuda.nvtx.range_pop()
 
     def post_accumulate_grad(self) -> None:
-        """Pack completed gradients and immediately launch their reductions."""
+        """Pack completed gradients and launch any reductions due on this backward."""
         self.context.validate_grad_sync()
         self._reduce_gradient_groups()
         if self._has_delayed_weight_gradients():
@@ -477,17 +478,35 @@ class FsdpModule:
         with self._nvtx_range("reduce_gradients"):
             context = self.context
             inner_reduction_stream = context.inner_reduction_stream
+            finalize = context.gradient_finalization_mode is not GradientFinalizationMode.SKIP_OUTER
+            window = context.rs_windows.get(self)
+            count = 1 if window is None else window.count + 1
+            defer = count < context.rs_window_size and not finalize
+            pending: list[DBuffer] = []
+            previous = iter(window.buffers if window is not None else ())
+            packed = False
+            if window is not None:
+                context.current_stream().wait_event(window.ready)
 
             for group in self._parameter_groups:
                 if not group.requires_grad:
                     continue
 
                 if group.requires_inner_reduction:
-                    self._reduce_inner_gradients(group)
+                    if context.rs_prefetch_window and not packed:
+                        context.observe_gradient_pack(
+                            cast(nn.Module, self), defer if window is None else None
+                        )
+                        packed = True
+                    partial_grad = self._reduce_inner_gradients(
+                        group, next(previous) if window is not None else None, defer=defer
+                    )
+                    if partial_grad is not None:
+                        pending.append(partial_grad)
                 else:
                     self._accumulate_local_gradients(group)
 
-                if context.gradient_finalization_mode is GradientFinalizationMode.SKIP_OUTER:
+                if not finalize:
                     continue
                 # Finalize the DP-outer reduction. When overlap is enabled its stream is
                 # distinct, so it overlaps the following group's DP-inner reduce; the
@@ -498,6 +517,15 @@ class FsdpModule:
                     context.outer_reduction_stream.wait_stream(inner_reduction_stream)
                 with torch.cuda.stream(context.outer_reduction_stream):
                     group.reduce_outer_gradients()
+
+            if packed and not defer:
+                context.record_gradient_reduction(cast(nn.Module, self))
+            if pending:
+                context.rs_windows[self] = _OpenGradWindow(
+                    tuple(pending), count, context.current_stream().record_event()
+                )
+            elif window is not None:
+                del context.rs_windows[self]
 
     def _accumulate_local_gradients(self, group: FsdpParameterGroup) -> None:
         """Accumulate on compute without waiting for other groups' inner reductions."""
@@ -510,21 +538,31 @@ class FsdpModule:
         # finish_grad_sync(), without making compute wait for earlier collectives.
         self.context.inner_reduction_stream.wait_stream(self.context.current_stream())
 
-    def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> None:
-        """Pack on compute and enqueue reduction on the inner reduction stream.
-
-        Allocate the packing buffer on the inner stream. On return, that stream
-        contains the queued reduction and accumulation into main_grad.
-        """
-        current_stream = self.context.current_stream()
-        inner_reduction_stream = self.context.inner_reduction_stream
-        with torch.cuda.stream(inner_reduction_stream):
-            partial_grad = group.allocate_partial_grad_buffer()
-        current_stream.wait_stream(inner_reduction_stream)
-        group.copy_gradients_to_partial_buffer(partial_grad)
+    def _reduce_inner_gradients(
+        self, group: FsdpParameterGroup, partial_grad: DBuffer | None = None, *, defer: bool = False
+    ) -> DBuffer | None:
+        """Pack on compute and keep the input only while its window is open."""
+        context = self.context
+        current_stream = context.current_stream()
+        inner_reduction_stream = context.inner_reduction_stream
+        accumulate = partial_grad is not None
+        if partial_grad is None:
+            assert group.main_grad is not None
+            dtype = group.main_grad.dtype if defer else group.grad_comm_dtype
+            if context.rs_prefetch_window:
+                partial_grad = context.take_prefetched_rs_input(group, dtype, current_stream)
+            if partial_grad is None:
+                with torch.cuda.stream(inner_reduction_stream):
+                    partial_grad = group.allocate_partial_grad_buffer(dtype=dtype)
+                current_stream.wait_stream(inner_reduction_stream)
+        group.copy_gradients_to_partial_buffer(partial_grad, accumulate=accumulate)
+        if defer:
+            return partial_grad
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
-            group.reduce_inner_gradients(partial_grad)
+            group.reduce_inner_gradients(partial_grad.cast(group.grad_comm_dtype))
+        # The allocating stream orders the last read before any reuse.
+        return None
 
     @property
     def parameter_groups(self) -> tuple[FsdpParameterGroup, ...]:

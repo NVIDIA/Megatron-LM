@@ -15,16 +15,23 @@
 """Shared runtime state for Megatron-FSDP modules."""
 
 import enum
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import TYPE_CHECKING, NamedTuple, cast
 from weakref import WeakKeyDictionary
 
 import torch
 from torch import nn
 
-from .execution_order import ExecutionEvent, ExecutionOrder
+from .execution_order import ExecutionEvent, ExecutionEventKind, ExecutionOrder
 from .phase import Phase
 from .runtime_policy import PrefetchOrder, RuntimePolicy
+
+if TYPE_CHECKING:
+    from .dbuffer import DBuffer
+    from .module import FsdpModule
+    from .parameter_group import FsdpParameterGroup
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -36,7 +43,7 @@ class GradientFinalizationMode(enum.Enum):
     | REDUCE_OUTER | Launch as gradients become ready | No |
     | REDUCE_OUTER_AND_WAIT (default) | Launch as gradients become ready | Yes |
 
-    Inner reduction or local accumulation runs in every mode. The automatic wait
+    Gradient accumulation runs in every mode. The automatic wait
     covers both inner and outer reductions. The default applies outside a
     ``finalize_gradients()`` scope.
     """
@@ -49,6 +56,14 @@ class GradientFinalizationMode(enum.Enum):
 
     REDUCE_OUTER_AND_WAIT = enum.auto()
     """Launch outer reduction and wait for all gradient reductions at autograd completion."""
+
+
+class _OpenGradWindow(NamedTuple):
+    """Live packed inputs and the last write for one module's inner reduction."""
+
+    buffers: tuple["DBuffer", ...]
+    count: int
+    ready: torch.cuda.Event
 
 
 class FsdpContext:
@@ -108,6 +123,19 @@ class FsdpContext:
         self._gradient_finalization_mode = gradient_finalization_mode
         self.autograd_completes_execution = runtime_policy.autograd_completes_execution
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
+        self.rs_window_size = runtime_policy.rs_window_size
+        self.rs_prefetch_window = runtime_policy.rs_prefetch_window
+        if self.rs_window_size < 1:
+            raise ValueError("The RS window size must be positive.")
+        if self.rs_prefetch_window < 0:
+            raise ValueError("The RS prefetch depth must be nonnegative.")
+        if self.use_symmetric_memory and (self.rs_window_size > 1 or self.rs_prefetch_window):
+            raise ValueError("RS windows and input prefetch require ordinary buffers.")
+        self.rs_windows: dict[FsdpModule, _OpenGradWindow] = {}
+        self.gradient_order = ExecutionOrder()
+        self._recording_gradient_order = self.rs_prefetch_window > 0
+        self._rs_requests: Iterator[tuple[FsdpParameterGroup, torch.dtype]] | None = None
+        self._rs_ready: deque[tuple[FsdpParameterGroup, DBuffer, torch.cuda.Event]] = deque()
         self.execution_order = ExecutionOrder()
         self.prefetch_order = runtime_policy.prefetch_order
         self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
@@ -275,6 +303,10 @@ class FsdpContext:
         # Restore bindings and clear its gather state so the next iteration
         # materializes fresh weights. All backward work, including delayed wgrad,
         # must be complete here.
+        if self.rs_windows:
+            raise RuntimeError(
+                "Finish the last backward of each FSDP module with outer reduction enabled."
+            )
         for module in self._module_names:
             module.reshard()
         self.current_stream().wait_stream(self.inner_reduction_stream)
@@ -289,6 +321,103 @@ class FsdpContext:
         reduction stream needs no fork: it joins via its wait on the reduce-scatter stream.
         """
         self.inner_reduction_stream.wait_stream(self.current_stream())
+        if (
+            self.rs_prefetch_window
+            and not self._recording_gradient_order
+            and self._rs_requests is None
+        ):
+            self._rs_requests = self._rs_input_requests()
+            self._prefetch_rs_inputs()
+
+    def observe_gradient_pack(self, module: nn.Module, accumulate: bool | None) -> None:
+        """Record or consume a module's gradient pack occurrence."""
+        if self._recording_gradient_order:
+            self.gradient_order.append(
+                ExecutionEvent(module, Phase.BACKWARD, ExecutionEventKind.GRAD_PACK, accumulate)
+            )
+            return
+        order = self.gradient_order
+        expected = order.peek()
+        if (
+            expected is None
+            or expected.module is not module
+            or (
+                not self.autograd_completes_execution
+                and expected.grad_input_accumulate != accumulate
+            )
+        ):
+            self._discard_rs_prefetch()
+            return
+        order.advance()
+        next_event = order.peek()
+        if next_event is not None and next_event.kind is ExecutionEventKind.REDUCE_SCATTER:
+            order.advance()
+
+    def record_gradient_reduction(self, module: nn.Module) -> None:
+        """Record that this pack submitted its inner reduction."""
+        if self._recording_gradient_order:
+            self.gradient_order.append(
+                ExecutionEvent(module, Phase.BACKWARD, ExecutionEventKind.REDUCE_SCATTER)
+            )
+
+    def _rs_input_requests(self) -> "Iterator[tuple[FsdpParameterGroup, torch.dtype]]":
+        accumulate_now = (
+            self.rs_window_size > 1
+            and self.gradient_finalization_mode is GradientFinalizationMode.SKIP_OUTER
+        )
+        for event in self.gradient_order:
+            if event.kind is not ExecutionEventKind.GRAD_PACK:
+                continue
+            module = cast("FsdpModule", event.module)
+            accumulate = event.grad_input_accumulate
+            if self.autograd_completes_execution:
+                # A standalone backward can open or flush a multi-backward window.
+                if module in self.rs_windows:
+                    continue
+                accumulate = accumulate_now
+            if accumulate is None:
+                continue
+            for group in module.parameter_groups:
+                if group.requires_grad and group.requires_inner_reduction:
+                    assert group.main_grad is not None
+                    yield group, group.main_grad.dtype if accumulate else group.grad_comm_dtype
+
+    def _prefetch_rs_inputs(self) -> None:
+        requests = self._rs_requests
+        if requests is None:
+            return
+        stream = self.inner_reduction_stream
+        with torch.cuda.stream(stream):
+            while len(self._rs_ready) < self.rs_prefetch_window:
+                request = next(requests, None)
+                if request is None:
+                    break
+                group, dtype = request
+                buffer = group.allocate_partial_grad_buffer(dtype=dtype)
+                self._rs_ready.append((group, buffer, stream.record_event()))
+
+    def take_prefetched_rs_input(
+        self, group: "FsdpParameterGroup", dtype: torch.dtype, compute: torch.cuda.Stream
+    ) -> "DBuffer | None":
+        """Wait for this group's input and refill before the caller submits its RS."""
+        if not self._rs_ready:
+            return None
+        expected, buffer, ready = self._rs_ready[0]
+        if expected is not group or buffer.dtype != dtype:
+            del buffer  # Drop the queue's last reference on the allocating stream.
+            self._discard_rs_prefetch()
+            return None
+        self._rs_ready.popleft()
+        compute.wait_event(ready)
+        self._prefetch_rs_inputs()
+        return buffer
+
+    def _discard_rs_prefetch(self) -> None:
+        # An exhausted iterator keeps demand allocation active until the next schedule.
+        self._rs_requests = iter(())
+        if self._rs_ready:
+            with torch.cuda.stream(self.inner_reduction_stream):
+                self._rs_ready.clear()
 
     def _finish_execution_order(self) -> None:
         """Finish recording or validate replay at the execution-window boundary."""
@@ -299,6 +428,11 @@ class FsdpContext:
     def post_backward(self) -> None:
         """Complete the execution order after all backwards in this schedule."""
         self._finish_execution_order()
+        if self.rs_prefetch_window:
+            self._recording_gradient_order = False
+            self._discard_rs_prefetch()
+            self._rs_requests = None
+            self.gradient_order.rewind()
 
     def post_microbatch(self) -> None:
         """Release deferred module weights after each microbatch backward."""
