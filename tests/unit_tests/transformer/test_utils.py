@@ -11,6 +11,7 @@ import torch
 from packaging.version import Version
 
 import megatron.core.transformer.utils as transformer_utils
+import megatron.core.utils as core_utils
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -80,12 +81,15 @@ def test_set_attention_backend_rejects_process_wide_conflicts(isolated_nvte_atte
 
 @contextmanager
 def _te_flash_attention_4_pairing(te_version="2.20.2+44f31bbe", fa4_version="4.0.0b37"):
-    """An SM100 GPU with the given Transformer Engine and installed flash-attn-4 versions."""
+    """An SM100 GPU with the given Transformer Engine and installed flash-attn-4 versions.
+
+    The flash-attn-4 version is set in get_fa_version's family-4 cache, which is what
+    is_fa_min_version(family=4) and get_fa_version(family=4) read."""
     with (
         patch("torch.cuda.is_available", return_value=True),
         patch("torch.cuda.get_device_capability", return_value=(10, 0)),
         patch.object(transformer_utils, "get_te_version", return_value=Version(te_version)),
-        patch.object(transformer_utils, "_installed_fa4_version", return_value=fa4_version),
+        patch.dict(core_utils._fa_versions, {4: Version(fa4_version) if fa4_version else None}),
     ):
         yield
 
