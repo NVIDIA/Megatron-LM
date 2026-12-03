@@ -139,7 +139,8 @@ class RLConfig:
     generated tokens only; without it the MTP loss counts every token of a bin, so the two
     settings train different MTP objectives. Requires rl_use_sequence_packing; not supported with
     CUDA graphs in training, local CUDA graphs of the MoE router, dropout, batch-invariant mode,
-    the cuDNN Mamba backend or global_aux_loss."""
+    the cuDNN Mamba backend, the cuDNN gated delta product backend (the default; set
+    gdp_backend to "fla") or global_aux_loss."""
 
     rl_training_cuda_graphs: bool = field(default=False, metadata=_BOOL_OPTIONAL)
     """If set, do not toggle CUDA graphs on/off between inference and training phases."""

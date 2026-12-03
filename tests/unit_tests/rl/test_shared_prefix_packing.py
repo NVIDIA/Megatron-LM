@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core.shared_prefix import get_shared_prefix_plan
+from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.multi_token_prediction import (
@@ -359,6 +360,7 @@ MODEL = dict(
     attention_dropout=0.0,
     batch_invariant_mode=False,
     mamba_kernel_backend="triton",
+    gdp_backend="cudnn",
     cuda_graph_impl="local",
     cuda_graph_modules=[],
     moe_router_load_balancing_type="aux_loss",
@@ -407,5 +409,25 @@ def test_share_prefixes_model_validation(monkeypatch, share_prefixes, skip_train
     callback = training_setup.RLSetupCallback(rl_config, model_provider=None, model_type=None)
     with nullcontext() if match is None else pytest.raises(ValueError, match=match):
         callback.on_data_init_start(
-            CallbackContext(model=["chunk"], optimizer=None, checkpointing_context={})
+            CallbackContext(model=[torch.nn.Identity()], optimizer=None, checkpointing_context={})
         )
+
+
+@pytest.mark.parametrize(
+    "backend, mixers, match",
+    [
+        ("cudnn", 1, "cuDNN gated delta product"),
+        ("fla", 1, None),
+        # cuDNN is the default backend of every config: a model without the mixer passes.
+        ("cudnn", 0, None),
+    ],
+)
+def test_share_prefixes_refuses_the_cudnn_gdp_backend(backend, mixers, match):
+    """The launch check reads the backend only for a model that holds a gated delta product
+    mixer, which refuses a bin with shared prefixes on the cuDNN backend."""
+    config = SimpleNamespace(**{**MODEL, "gdp_backend": backend})
+    # The check reads the class of a module only, so the mixer is not built.
+    mixer = GatedDeltaProductMixer.__new__(GatedDeltaProductMixer)
+    chunk = SimpleNamespace(modules=lambda: [torch.nn.Identity()] + [mixer] * mixers)
+    with nullcontext() if match is None else pytest.raises(ValueError, match=match):
+        training_setup.check_share_prefixes_model(config, [chunk])

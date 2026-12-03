@@ -15,6 +15,7 @@ from megatron.core.num_microbatches_calculator import (
     init_num_microbatches_calculator,
     update_num_microbatches,
 )
+from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.utils import get_model_config, log_single_rank
 from megatron.rl.inference.disagg import build_disagg_inference_model
@@ -189,10 +190,14 @@ def _global_aux_loss_coeff(config: Any) -> float:
     return next((coeff for name, coeff in zip(types, coeffs) if name == "global_aux_loss"), 0.0)
 
 
-def check_share_prefixes_model(config: Any) -> None:
-    """At launch, refuse the model settings that bins with shared prefixes do not support: their
-    first forward comes after the first rollouts."""
+def check_share_prefixes_model(config: Any, model: Any = ()) -> None:
+    """At launch, refuse the settings of the model chunks in ``model`` that bins with shared
+    prefixes do not support: their first forward comes after the first rollouts."""
     partial_moe_graphs = {CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess}
+    # cuDNN is the default backend, also in the config of a model without such a mixer.
+    cudnn_gdp = config.gdp_backend != "fla" and any(
+        isinstance(module, GatedDeltaProductMixer) for chunk in model for module in chunk.modules()
+    )
     unsupported = [
         reason
         for hit, reason in (
@@ -200,6 +205,7 @@ def check_share_prefixes_model(config: Any) -> None:
             (config.attention_dropout > 0, "attention dropout"),
             (config.batch_invariant_mode, "batch-invariant mode"),
             (config.mamba_kernel_backend == "cudnn", "the cuDNN Mamba backend"),
+            (cudnn_gdp, "the cuDNN gated delta product backend"),
             # An MoE layer built with these graphs calls its router without packed_seq_params.
             (
                 config.cuda_graph_impl == "local"
@@ -250,7 +256,7 @@ class RLSetupCallback(Callback):
         self.model = context.model
         self.optimizer = context.optimizer
         if self._rl_config.rl_sequence_packing_share_prefixes and not cfg.validation.skip_train:
-            check_share_prefixes_model(get_model_config(self.model[0]))
+            check_share_prefixes_model(get_model_config(self.model[0]), self.model)
         self.inference_model = build_rl_inference_model(
             self._rl_config,
             args,
