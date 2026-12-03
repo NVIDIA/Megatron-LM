@@ -29,7 +29,10 @@ from transformers import AutoConfig, PretrainedConfig
 from megatron.bridge.models import AutoBridge
 from megatron.bridge.models.nemotron_3 import super_vl_builder as super_vl_builder_module
 from megatron.bridge.models.nemotron_3.modeling_super_vl import patchify_dynamic_images
-from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import NemotronOmniBridge
+from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import (
+    NemotronOmniBridge,
+    _LegacyNemotronOmniBridge,
+)
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
 from tests.unit_tests.dist_checkpointing import TempNamedDir
@@ -100,6 +103,8 @@ _PROJECTOR_HIDDEN_SIZE = 96
 _FP32_SUFFIXES = ("mixer.gate.e_score_correction_bias",)
 # The release has no RADIO layer scales (they are the identity) and no RADIO summary indexes.
 _DROPPED_SUBSTRINGS = (".layer_scale1.", ".layer_scale2.", "radio_model.summary_idxs")
+# Megatron holds the Mamba A_log and D in FP32, as for Nemotron-H, and exports them in FP32.
+_MEGATRON_FP32_SUFFIXES = ("mixer.A_log", "mixer.D")
 
 
 class _NanoOmniConfig(PretrainedConfig):
@@ -114,14 +119,29 @@ class _NanoOmniConfig(PretrainedConfig):
         self.sound_config = PretrainedConfig(**sound_config) if sound_config is not None else None
 
 
+class _SuperOmniConfig(_NanoOmniConfig):
+    model_type = "NemotronH_Super_Omni_Reasoning_V3"
+
+
+class _NanoVLV2Config(_NanoOmniConfig):
+    """Nano Omni checkpoints exported before the V3 label carry the V2 label."""
+
+    model_type = "NemotronH_Nano_VL_V2"
+
+
+_CONFIG_CLASSES = (_NanoOmniConfig, _SuperOmniConfig, _NanoVLV2Config)
+
+
 @pytest.fixture
 def nano_omni_config_class():
-    """Register the release's config class name for the duration of a test."""
+    """Register the release's config class names for the duration of a test."""
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
-    AutoConfig.register(_NanoOmniConfig.model_type, _NanoOmniConfig, exist_ok=True)
+    for config_class in _CONFIG_CLASSES:
+        AutoConfig.register(config_class.model_type, config_class, exist_ok=True)
     yield
-    CONFIG_MAPPING._extra_content.pop(_NanoOmniConfig.model_type, None)
+    for config_class in _CONFIG_CLASSES:
+        CONFIG_MAPPING._extra_content.pop(config_class.model_type, None)
 
 
 @pytest.fixture
@@ -144,11 +164,11 @@ def tiny_radio(monkeypatch):
     )
 
 
-def _release_config() -> dict:
+def _release_config(label: str = "NemotronH_Nano_Omni_Reasoning_V3") -> dict:
     """The toy in the ``config.json`` schema of nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16."""
     return {
-        "architectures": ["NemotronH_Nano_Omni_Reasoning_V3"],
-        "model_type": "NemotronH_Nano_Omni_Reasoning_V3",
+        "architectures": [label],
+        "model_type": label,
         "llm_config": {
             **_TEXT,
             "architectures": ["NemotronHForCausalLM"],
@@ -223,13 +243,15 @@ def _saved_tensors(path) -> dict[str, torch.Tensor]:
     return tensors
 
 
-def _write_toy_checkpoint(path, *, release_dtypes: bool):
+def _write_toy_checkpoint(
+    path, *, release_dtypes: bool, label: str = "NemotronH_Nano_Omni_Reasoning_V3"
+):
     """Write a toy checkpoint on rank 0, wait for it on every rank, and return it.
 
     Transformers saves Nemotron Omni under the release's tensor names. The release also
     stores the RADIO input normalization and the mel feature extractor's buffers, which no
     model reads, and omits RADIO's identity layer scales. With ``release_dtypes`` the
-    tensors use the release's dtypes, else FP32.
+    tensors use the release's dtypes, else FP32. ``label`` is the config's architecture.
     """
     model = _hf_model()
     if torch.distributed.get_rank() == 0:
@@ -267,9 +289,20 @@ def _write_toy_checkpoint(path, *, release_dtypes: bool):
             file.unlink()
         save_file(tensors, path / "model.safetensors", metadata={"format": "pt"})
         # Keep the release's config schema rather than the one Transformers writes.
-        (path / "config.json").write_text(json.dumps(_release_config()))
+        (path / "config.json").write_text(json.dumps(_release_config(label)))
     torch.distributed.barrier()
     return model, _saved_tensors(path)
+
+
+def _assert_exported_exactly(exported: dict, expected: dict) -> None:
+    """Every source tensor comes back with its values and dtype, A_log and D in FP32."""
+    assert set(exported) == set(expected)
+    for tensor_name, tensor in exported.items():
+        reference = expected[tensor_name]
+        if tensor_name.endswith(_MEGATRON_FP32_SUFFIXES):
+            reference = reference.float()
+        assert tensor.dtype == reference.dtype, tensor_name
+        assert torch.equal(tensor, reference), tensor_name
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
@@ -277,7 +310,8 @@ def _write_toy_checkpoint(path, *, release_dtypes: bool):
 class TestNemotronOmniWeightRoundTrip:
     """A toy checkpoint with the release's tensor names and dtypes converts there and back exactly.
 
-    The model is built like the conversion CLI builds it, without the BF16 module wrapper.
+    The model is built like the conversion CLI builds it, without the BF16 module wrapper. The
+    Mamba A_log and D come back in FP32, the dtype Megatron holds them in, with the same values.
     """
 
     def teardown_method(self, method):
@@ -320,10 +354,34 @@ class TestNemotronOmniWeightRoundTrip:
 
         assert type(bridge._model_bridge) is NemotronOmniBridge
         assert model_config.has_sound is True
-        assert set(exported) == set(expected)
-        for tensor_name, tensor in exported.items():
-            assert tensor.dtype == expected[tensor_name].dtype, tensor_name
-            assert torch.equal(tensor, expected[tensor_name]), tensor_name
+        _assert_exported_exactly(exported, expected)
+
+    @pytest.mark.parametrize(
+        ("label", "bridge_class"),
+        [
+            ("NemotronH_Super_Omni_Reasoning_V3", NemotronOmniBridge),
+            ("NemotronH_Nano_VL_V2", _LegacyNemotronOmniBridge),
+        ],
+        ids=("super_omni", "nano_vl_v2"),
+    )
+    def test_other_registered_labels_round_trip_exactly(
+        self, tmp_path_dist_ckpt, label, bridge_class
+    ):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+        with TempNamedDir(tmp_path_dist_ckpt / f"nemotron_omni_round_trip_{label}") as hf_path:
+            _, expected = _write_toy_checkpoint(hf_path, release_dtypes=True, label=label)
+            bridge = AutoBridge.from_hf_pretrained(hf_path)
+            model_config = bridge.get_model_config()
+            models = bridge.get_model(
+                model_config, wrap_with_ddp=False, mixed_precision_wrapper=None
+            )
+            exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+            torch.distributed.barrier()
+
+        assert type(bridge._model_bridge) is bridge_class
+        assert model_config.has_sound is True
+        _assert_exported_exactly(exported, expected)
 
 
 def _image_inputs():
