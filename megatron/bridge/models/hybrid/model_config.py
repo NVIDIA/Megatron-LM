@@ -82,6 +82,13 @@ class BridgeHybridModelConfig(ModelConfigOverrideMixin, HybridModelConfig, Model
     mamba_chunk_size: int = DEFAULT_MAMBA_CHUNK_SIZE
     """Chunk size of the Mamba scan."""
 
+    rope_scaling: bool = False
+    """Apply llama3 rotary frequency scaling."""
+    rope_scaling_factor: float = 8.0
+    """Scale factor for llama3 RoPE when enabled."""
+    output_vocab_size: int | None = None
+    """Logical output width; None preserves the input width and existing padding behavior."""
+
     hf_model_text_only: bool = False
     """Whether the source HF checkpoint was projected to its language model."""
 

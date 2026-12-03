@@ -490,6 +490,9 @@ class SafeTensorsStateSource(StateSource):
               and/or the index file. Can also be a Hugging Face Hub model ID.
         key_prefix: Select this subtree and remove its prefix from exposed keys
             and exported weights. None preserves the original names.
+        key_prefix_map: Select several source subtrees and rename their prefixes.
+            Keys are source prefixes and values are exposed prefixes. Mutually
+            exclusive with ``key_prefix``; destinations may be empty.
         revision: Optional Hub revision used for both index and shard downloads.
         hub_kwargs: Optional Hugging Face download arguments. Explicit Hub
             options or prefix selection enable index-first, lazy shard downloads.
@@ -501,12 +504,31 @@ class SafeTensorsStateSource(StateSource):
         revision: str | None = None,
         *,
         key_prefix: str | None = None,
+        key_prefix_map: Mapping[str, str] | None = None,
         hub_kwargs: dict[str, object] | None = None,
     ) -> None:
         if key_prefix is not None and (not key_prefix or not key_prefix.endswith(".")):
             raise ValueError("key_prefix must be nonempty and end with '.'.")
+        if key_prefix is not None and key_prefix_map is not None:
+            raise ValueError("Use either key_prefix or key_prefix_map, not both.")
+        if key_prefix_map is not None:
+            if not key_prefix_map:
+                raise ValueError("key_prefix_map must select at least one subtree.")
+            for source, destination in key_prefix_map.items():
+                if (
+                    not source
+                    or not source.endswith(".")
+                    or (destination and not destination.endswith("."))
+                ):
+                    raise ValueError(
+                        "Source prefixes must end with '.', as must nonempty destination prefixes."
+                    )
+                if any(source != other and source.startswith(other) for other in key_prefix_map):
+                    raise ValueError("Source prefixes must not overlap.")
         self.model_name_or_path = path
         self.key_prefix = key_prefix
+        self.key_prefix_map = dict(key_prefix_map) if key_prefix_map is not None else None
+        self._source_keys: dict[str, str] = {}
         self.revision = revision
         self.hub_kwargs = dict(hub_kwargs or {})
         # Small tensors (block/weight scales) are cached per source instance and
@@ -523,7 +545,9 @@ class SafeTensorsStateSource(StateSource):
         self._small_numel = int(
             os.environ.get("MBRIDGE_STATE_SMALL_TENSOR_NUMEL", str(16 * 1024 * 1024))
         )
-        self._lazy_hub = key_prefix is not None or hub_kwargs is not None
+        self._lazy_hub = (
+            key_prefix is not None or key_prefix_map is not None or hub_kwargs is not None
+        )
         self._resolved_path_cache: Optional[Path] = None
         self._keys_cache: Optional[List[str]] = None
         self._key_to_filename_map_cache: Optional[Dict[str, str]] = None
@@ -580,6 +604,20 @@ class SafeTensorsStateSource(StateSource):
         )
 
     def _select_keys(self, key_map: Dict[str, str]) -> Dict[str, str]:
+        if self.key_prefix_map is not None:
+            selected = {}
+            for key, filename in key_map.items():
+                for source, destination in self.key_prefix_map.items():
+                    if key.startswith(source):
+                        exposed = destination + key.removeprefix(source)
+                        if exposed in selected:
+                            raise ValueError(f"Selected checkpoint keys collide at {exposed!r}.")
+                        selected[exposed] = filename
+                        self._source_keys[exposed] = key
+                        break
+            if not selected:
+                raise ValueError("Checkpoint contains no weights in the selected subtrees.")
+            return selected
         if self.key_prefix is None:
             return key_map
         selected = {
@@ -763,7 +801,7 @@ class SafeTensorsStateSource(StateSource):
 
         # A selected subtree is authoritative: do not fall back to unrelated
         # shards for absent keys, including when a selected shard is incomplete.
-        if self.key_prefix is not None:
+        if self.key_prefix is not None or self.key_prefix_map is not None:
             for key in keys_to_load:
                 if key not in key_to_filename_map:
                     raise KeyError(key)
@@ -787,7 +825,9 @@ class SafeTensorsStateSource(StateSource):
                         if True:  # the handle may be shared across calls; do not close it here
                             file_keys = self._get_handle_keys(file_path, f)
                             for key in keys_in_file:
-                                source_key = (self.key_prefix or "") + key
+                                source_key = self._source_keys.get(
+                                    key, (self.key_prefix or "") + key
+                                )
                                 if source_key in file_keys and key not in loaded_tensors:
                                     if (
                                         self._reuse_handles
@@ -815,7 +855,7 @@ class SafeTensorsStateSource(StateSource):
                             self._invalidate_handle(file_path)
                             time.sleep(1.0 * (attempt + 1))
 
-        if remaining_keys and self.key_prefix is None:
+        if remaining_keys and self.key_prefix is None and self.key_prefix_map is None:
             safetensor_files = file_glob(str(self.path / "*.safetensors"))
             if not safetensor_files and not key_to_filename_map and not loaded_tensors:
                 raise FileNotFoundError(

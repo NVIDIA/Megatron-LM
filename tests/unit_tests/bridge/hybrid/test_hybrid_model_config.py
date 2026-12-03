@@ -315,7 +315,54 @@ class TestBuilderStackSpec:
         assert resolved.submodules.mamba_layer.submodules.mixer.params["chunk_size"] == 256
         assert "chunk_size" not in hybrid_stack_spec.submodules.mamba_layer.submodules.mixer.params
 
-    @patch("megatron.training.models.hybrid.HybridModel")
+    @pytest.mark.parametrize("explicit_spec", [False, True])
+    @patch("megatron.bridge.models.hybrid.hybrid_builder.HybridModel")
+    def test_build_model_preserves_norm_backend(self, mock_model, explicit_spec) -> None:
+        from megatron.core.extensions.transformer_engine import TENorm
+        from megatron.core.ops.norm.liger_norm import LigerRMSNorm
+
+        config = _make_model_config(
+            transformer=dict(rmsnorm_impl="liger", normalization="RMSNorm"),
+            hybrid_stack_spec=hybrid_stack_spec if explicit_spec else None,
+        )
+        BridgeHybridModelBuilder(config).build_model(Mock(), pre_process=True, post_process=True)
+        resolved = mock_model.call_args.kwargs["hybrid_stack_spec"]
+        assert resolved.submodules.final_norm is LigerRMSNorm
+        assert resolved.submodules.moe_layer.submodules.pre_mlp_layernorm is LigerRMSNorm
+        assert hybrid_stack_spec.submodules.final_norm is TENorm
+
+    @pytest.mark.parametrize(
+        "tied,mtp,pattern", [(True, None, "*-"), (False, 1, "*-"), (False, None, "*-/*-")]
+    )
+    def test_separate_output_width_rejects_shared_head_requirements(
+        self, tied, mtp, pattern
+    ) -> None:
+        config = _make_model_config(
+            output_vocab_size=128,
+            share_embeddings_and_output_weights=tied,
+            transformer=dict(mtp_num_layers=mtp),
+            hybrid_layer_pattern=pattern,
+        )
+        with pytest.raises(ValueError, match="Tied embeddings|not supported with MTP"):
+            BridgeHybridModelBuilder(config).build_model(
+                Mock(), pre_process=True, post_process=True
+            )
+
+    @patch("megatron.bridge.models.hybrid.hybrid_builder.HybridModel")
+    def test_llama3_scaling_does_not_replace_yarn(self, mock_model) -> None:
+        from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
+            YarnRotaryEmbedding,
+        )
+
+        config = _make_model_config(position_embedding_type="yarn", rope_scaling=True)
+        original = Mock(spec=YarnRotaryEmbedding)
+        mock_model.return_value.rotary_pos_emb = original
+        model = BridgeHybridModelBuilder(config).build_model(
+            Mock(), pre_process=True, post_process=True
+        )
+        assert model.rotary_pos_emb is original
+
+    @patch("megatron.bridge.models.hybrid.hybrid_builder.HybridModel")
     def test_build_model_passes_the_resolved_spec_and_restores_the_config(self, mock_model) -> None:
         def config_factory(config):
             return hybrid_stack_spec
