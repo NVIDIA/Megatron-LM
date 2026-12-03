@@ -122,11 +122,19 @@ class _NanoOmniConfig(PretrainedConfig):
 class _SuperOmniConfig(_NanoOmniConfig):
     model_type = "NemotronH_Super_Omni_Reasoning_V3"
 
+    # Transformers turns a config subclass without its own __init__ into a dataclass whose
+    # generated __init__ skips the parent's, leaving the sub-configs as dicts.
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+
 
 class _NanoVLV2Config(_NanoOmniConfig):
     """Nano Omni checkpoints exported before the V3 label carry the V2 label."""
 
     model_type = "NemotronH_Nano_VL_V2"
+
+    def __init__(self, **kwargs):  # See _SuperOmniConfig.
+        super().__init__(**kwargs)
 
 
 _CONFIG_CLASSES = (_NanoOmniConfig, _SuperOmniConfig, _NanoVLV2Config)
