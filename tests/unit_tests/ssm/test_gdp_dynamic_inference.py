@@ -64,6 +64,7 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_specs import gated_delta_product_inference_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm import ssm_inference
 from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
 from megatron.core.ssm.ops.gdp.chunk import chunk_gated_delta_product_varlen
@@ -98,7 +99,7 @@ HAVE_GDP_DEPS = HAVE_FLA and HAVE_MAMBA_DEPS
 # training/prefill path (`causal_conv1d_fn(seq_idx=...)`, added in 1.4.0).
 _PACKING_OK, _PACKING_REASON = check_fla_sequence_packing_support()
 
-pytestmark = [pytest.mark.internal]
+pytestmark = [pytest.mark.internal, pytest.mark.launch_on_gb200]
 
 # Everything the model-level classes need; the kernel classes below want only a GPU.
 requires_gdp_model = [
@@ -170,6 +171,7 @@ def _make_config(tp: int = 1) -> TransformerConfig:
         mamba_num_groups=4,
         mamba_state_dim=16,
         gdp_num_householder=2,
+        gdp_backend="fla",  # Full-forward references use small heads and also run on H100.
         is_hybrid_model=True,  # needed for correct out_proj init
         tensor_model_parallel_size=tp,
         sequence_parallel=False,
@@ -186,6 +188,7 @@ def _build_model(tp: int = 1) -> HybridModel:
         vocab_size=_VOCAB_SIZE,
         max_sequence_length=_MAX_SEQ_LEN,
         hybrid_layer_pattern=_LAYER_PATTERN,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
     return model.cuda().eval()
 
@@ -1095,6 +1098,7 @@ class TestGDPDynamicInferenceEngine:
             hybrid_layer_pattern=_LAYER_PATTERN,
             pre_process=parallel_state.is_pipeline_first_stage(),
             post_process=parallel_state.is_pipeline_last_stage(),
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         ).cuda()
         for param in model.parameters():
             param.data = param.data.to(config.params_dtype)

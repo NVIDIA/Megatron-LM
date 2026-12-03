@@ -2,6 +2,7 @@
 
 """Tests for config construction before training runtime initialization."""
 
+import io
 import logging
 import runpy
 from argparse import ArgumentParser, Namespace
@@ -10,12 +11,13 @@ from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
 
 from megatron.core.distributed import TorchFullyShardedDataParallelConfig
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
 from megatron.core.transformer import TransformerConfig
 from megatron.training import arguments, global_vars, initialize
@@ -206,10 +208,25 @@ def test_tp_user_buffers_use_config_and_explicit_batch_shape(
     initialize_ub.assert_called_once_with(**expected)
 
 
-def test_distributed_initialization_prefers_config_to_args(monkeypatch, run_config):
+@pytest.mark.parametrize("dist_ag", [False, True])
+@pytest.mark.parametrize("ag_source", ["config", "cli"])
+@pytest.mark.parametrize(
+    "external_mapping,bind_to_numa_node",
+    [
+        pytest.param(None, True, id="None"),
+        pytest.param(False, True, id="False"),
+        pytest.param(True, True, id="True"),
+        pytest.param(None, False, id="no-numa-binding"),
+    ],
+)
+def test_distributed_initialization_prefers_config_to_args(
+    monkeypatch, run_config, dist_ag, ag_source, external_mapping, bind_to_numa_node
+):
     parser = ArgumentParser()
     arguments.add_megatron_arguments(parser)
-    args = parser.parse_args([])
+    # Explicit config wins over opposite CLI values; CLI-derived config reaches bootstrap.
+    cli_ag = dist_ag if ag_source == "cli" else not dist_ag
+    args = parser.parse_args(["--create-separate-param-all-gather-groups"] if cli_ag else [])
     args.rank, args.world_size = 0, 999
     # These topology values are normally resolved by validate_args.
     args.gtp_weight_remat_size = args.expert_gtp_weight_remat_size = 1
@@ -229,16 +246,30 @@ def test_distributed_initialization_prefers_config_to_args(monkeypatch, run_conf
         high_priority_stream_groups=["tp"],
         use_tp_pp_dp_mapping=True,
         nccl_communicator_config_path="owned.yaml",
+        create_separate_param_all_gather_groups=dist_ag,
     )
+    if ag_source == "cli":
+        run_config.dist.create_separate_param_all_gather_groups = _default_config_from_args(
+            DistributedInitConfig, args
+        ).create_separate_param_all_gather_groups
+    if external_mapping is not None:
+        run_config.dist.external_gpu_device_mapping = external_mapping
+    run_config.dist.bind_to_gpu_numa_node = bind_to_numa_node
     monkeypatch.setattr(initialize, "get_args", lambda: args)
     monkeypatch.setattr(initialize, "print_rank_0", Mock())
     monkeypatch.setattr(initialize.torch.cuda, "device_count", lambda: 2)
-    set_device = Mock()
+    device_calls = Mock()
+    set_device = device_calls.set_device
     monkeypatch.setattr(initialize.torch.cuda, "set_device", set_device)
+    monkeypatch.setattr(initialize, "_bind_to_device_numa_node", device_calls.bind)
     monkeypatch.setattr(initialize.torch.distributed, "is_initialized", lambda: False)
-    init_pg, init_mpu = Mock(), Mock()
+    pg_collection = ProcessGroupCollection()
+    pg_collection.dp_cp_ag = object() if dist_ag else None
+    pg_collection.expt_dp_ag = None
+    init_pg, init_mpu = Mock(), Mock(return_value=pg_collection)
     monkeypatch.setattr(initialize.torch.distributed, "init_process_group", init_pg)
-    monkeypatch.setattr(initialize.inprocess_restart, "maybe_force_nccl_backend_init", Mock())
+    force_init = Mock()
+    monkeypatch.setattr(initialize.inprocess_restart, "maybe_force_nccl_backend_init", force_init)
     monkeypatch.setattr(initialize.mpu, "model_parallel_is_initialized", lambda: False)
     monkeypatch.setattr(initialize.mpu, "initialize_model_parallel", init_mpu)
     for name in (
@@ -251,9 +282,15 @@ def test_distributed_initialization_prefers_config_to_args(monkeypatch, run_conf
         monkeypatch.delenv(name, raising=False)
     store = object()
 
-    initialize._initialize_distributed(None, None, store)
+    result = initialize._initialize_distributed(None, None, store)
+    assert result is pg_collection
 
-    set_device.assert_called_once_with(1)
+    expected_device = 0 if external_mapping else 1
+    set_device.assert_called_once_with(expected_device)
+    # The rank is bound to its GPU's NUMA node before the device is selected, unless turned off.
+    bind = [call.bind(expected_device, 0)] if bind_to_numa_node else []
+    assert device_calls.mock_calls == bind + [call.set_device(expected_device)]
+    force_init.assert_called_once_with(torch.device(f"cuda:{expected_device}"))
     init_pg.assert_called_once_with(
         backend="gloo", store=store, world_size=4, rank=0, timeout=timedelta(minutes=37)
     )
@@ -263,10 +300,221 @@ def test_distributed_initialization_prefers_config_to_args(monkeypatch, run_conf
     assert kwargs["order"] == "tp-cp-ep-pp-dp"
     assert kwargs["high_priority_stream_groups"] == ["tp"]
     assert kwargs["use_sharp"] is True
+    assert kwargs["create_separate_param_all_gather_groups"] is dist_ag
     assert kwargs["gtp_remat_num_sequence_shards"] == 1
     assert kwargs["sharp_enabled_group"] == "dp_replica"
     assert kwargs["create_gloo_process_groups"] is False
     assert vars(args) == original_args
+
+
+@pytest.mark.parametrize("case", ["bound", "lazy-callback", "no-numa-binding", "no-gpu"])
+def test_numa_binding_uses_active_device_of_initialized_group(monkeypatch, run_config, case):
+    parser = ArgumentParser()
+    arguments.add_megatron_arguments(parser)
+    args = parser.parse_args([])
+    args.rank = 0
+    run_config.dist.lazy_mpu_init = case == "lazy-callback"
+    run_config.dist.bind_to_gpu_numa_node = case != "no-numa-binding"
+    monkeypatch.setattr(run_config, "finalize", Mock())
+    monkeypatch.setattr(initialize, "get_args", lambda: args)
+    for name in ("initialize_runtime_services", "setup_logging", "set_default_log_ranks"):
+        monkeypatch.setattr(initialize, name, Mock())
+    monkeypatch.setattr(initialize.tuning, "install", Mock())
+    for name in ("set_tensor_model_parallel_world_size", "set_tensor_model_parallel_rank"):
+        monkeypatch.setattr(initialize.mpu, name, Mock())
+    # The group's owner selected device 1 for rank 3.
+    calls = Mock()
+    calls.current_device.return_value = 1
+    monkeypatch.setattr(initialize.torch.cuda, "device_count", lambda: 0 if case == "no-gpu" else 2)
+    monkeypatch.setattr(initialize.torch.cuda, "current_device", calls.current_device)
+    monkeypatch.setattr(initialize.torch.cuda, "set_device", calls.set_device)
+    monkeypatch.setattr(initialize, "_bind_to_device_numa_node", calls.bind)
+    monkeypatch.setattr(initialize.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(initialize.torch.distributed, "get_rank", lambda: 3)
+    monkeypatch.setattr(initialize.torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(initialize.torch.distributed, "init_process_group", calls.init_pg)
+
+    finish = initialize.initialize_megatron(
+        allow_no_cuda=True, skip_model_parallel_init=True, skip_random_seed=True
+    )
+    if case == "lazy-callback":
+        finish()
+
+    # Only the binding is added, on the active device: no device is selected, no group created.
+    bind = [call.current_device(), call.bind(1, 3)] if case in ("bound", "lazy-callback") else []
+    assert calls.mock_calls == bind
+
+
+@pytest.mark.parametrize(
+    "separate_ag,explicit_pipeline_groups",
+    [
+        pytest.param(False, False, id="default"),
+        pytest.param(True, False, id="default-ag"),
+        pytest.param(True, True, id="explicit-ag"),
+    ],
+)
+def test_pretrain_keeps_bootstrap_groups_out_of_default_pipeline_schedule(
+    monkeypatch, run_config, separate_ag, explicit_pipeline_groups
+):
+    from megatron.training import training
+
+    class TrainReached(Exception):
+        pass
+
+    # Exercise pretrain through the train/evaluation handoff without GPU work.
+    model_config = object()
+    initialized = ProcessGroupCollection()
+    initialized.dp_cp_ag = object() if separate_ag else None
+    initialized.expt_dp_ag = object() if separate_ag else None
+    supplied = ProcessGroupCollection() if explicit_pipeline_groups else None
+    communicator = SimpleNamespace(config=model_config) if supplied is not None else None
+    run_config.dist.create_separate_param_all_gather_groups = separate_ag
+    run_config.model.transformer.pipeline_model_parallel_size = 2
+    run_config.train.train_iters = 1
+    monkeypatch.setattr(run_config, "validate", Mock())
+    monkeypatch.setattr(run_config, "finalize", Mock())
+    monkeypatch.setattr(training, "_STARTUP_TIMESTAMPS", {"program_start": None})
+    monkeypatch.setattr(training, "_LEGACY_TRAIN_START_TIME", 0)
+    monkeypatch.setattr(training, "get_args", lambda: Namespace(train_full_dataset=False))
+    monkeypatch.setattr(
+        training,
+        "get_train_state",
+        lambda: SimpleNamespace(iteration=0, do_train=True, do_valid=False, do_test=False),
+    )
+    monkeypatch.setattr(training, "initialize_megatron", Mock(return_value=initialized))
+    monkeypatch.setattr(training.ft_integration, "setup", Mock())
+    monkeypatch.setattr(training, "one_logger_utils", Mock())
+    monkeypatch.setattr(training, "get_timers", Mock(return_value=Mock()))
+    monkeypatch.setattr(training, "get_one_logger", lambda: None)
+    monkeypatch.setattr(training, "get_wandb_writer", lambda: None)
+    monkeypatch.setattr(training, "_otel_telemetry_active", lambda: False)
+    monkeypatch.setattr(training, "_otel_managed_span", lambda *a, **k: nullcontext())
+    for name in (
+        "set_jit_fusion_options",
+        "warmup_training_kernels",
+        "_start_otel_job_spans",
+        "_end_otel_job_spans",
+        "_backdated_otel_span",
+        "set_startup_timestamps",
+        "print_rank_0",
+        "print_datetime",
+    ):
+        monkeypatch.setattr(training, name, Mock())
+    monkeypatch.setattr(training.mpu, "get_tensor_model_parallel_group", Mock())
+    monkeypatch.setattr(training.torch, "tensor", Mock(return_value=Mock(item=lambda: 0)))
+    monkeypatch.setattr(training.torch.distributed, "all_reduce", Mock())
+    monkeypatch.setattr(
+        training, "build_train_valid_test_data_iterators", Mock(return_value=(None, None, None))
+    )
+    setup_model = Mock(return_value=([Mock()], Mock(), Mock()))
+    monkeypatch.setattr(training, "setup_model_and_optimizer", setup_model)
+    monkeypatch.setattr(training, "get_model_config", lambda model: model_config)
+
+    def train(*args, pg_collection, p2p_communicator, run_eval, **kwargs):
+        model_groups = setup_model.call_args.kwargs["pg_collection"]
+        assert model_groups is (supplied if supplied is not None else initialized)
+        assert model_groups.dp_cp_ag is initialized.dp_cp_ag
+        assert model_groups.expt_dp_ag is initialized.expt_dp_ag
+        assert pg_collection is supplied
+        assert p2p_communicator is communicator
+        assert run_eval.keywords["pg_collection"] is supplied
+        assert run_eval.keywords["p2p_communicator"] is communicator
+        raise TrainReached
+
+    monkeypatch.setattr(training, "train", train)
+    with pytest.raises(TrainReached):
+        training.pretrain(
+            run_config, Mock(), None, Mock(), pg_collection=supplied, p2p_communicator=communicator
+        )
+
+
+@pytest.mark.parametrize(
+    "numa_node,rank_cpus,level,outcome",
+    [
+        pytest.param(
+            "1\n",
+            {0, 1, 2, 3, 8},
+            logging.INFO,
+            "bound 2 threads to CPUs 2-3,8-11 of NUMA node 1, kept 3 of 5 CPUs",
+            id="bound",
+        ),
+        # An even spread of 10 CPUs over the machine's 24 puts 2.5 on the node; 1 is under half.
+        pytest.param(
+            "1\n",
+            {0, 1, 4, 5, 6, 7, 8, 12, 13, 14},
+            logging.WARNING,
+            "CPU affinity unchanged (only 1 of 10 CPUs are on the GPU's NUMA node 1, "
+            "CPUs 2-3,8-11)",
+            id="few-cpus-on-the-node",
+        ),
+        pytest.param(
+            "1\n",
+            {20, 21},
+            logging.WARNING,
+            "CPU affinity unchanged (only 0 of 2 CPUs are on the GPU's NUMA node 1, "
+            "CPUs 2-3,8-11)",
+            id="no-cpus-on-the-node",
+        ),
+        pytest.param(
+            "-1\n",
+            {0, 1, 2, 3, 8},
+            logging.INFO,
+            "CPU affinity unchanged (the GPU reports no NUMA node)",
+            id="no-numa-node",
+        ),
+        pytest.param(
+            None,
+            {0, 1, 2, 3, 8},
+            logging.INFO,
+            "CPU affinity unchanged (FileNotFoundError: [Errno 2] No such file or directory: "
+            "'/sys/bus/pci/devices/0008:06:00.0/numa_node')",
+            id="unreadable",
+        ),
+    ],
+)
+def test_numa_binding_narrows_each_thread_and_never_raises(
+    monkeypatch, caplog, numa_node, rank_cpus, level, outcome
+):
+    files = {"/sys/devices/system/node/node1/cpulist": "2-3,8-11\n"}
+    if numa_node is not None:
+        files["/sys/bus/pci/devices/0008:06:00.0/numa_node"] = numa_node
+    # Thread 1 is the rank's main thread. Thread 3 has exited since it was listed; thread 4 was
+    # bound elsewhere by its launcher.
+    affinity = {1: rank_cpus, 2: {8, 9}, 4: {20}}
+    expected = dict(affinity)
+    if outcome.startswith("bound"):
+        # Each thread keeps the CPUs it already had on the node; none gains a CPU.
+        expected[1] = {2, 3, 8}
+
+    def read(path):
+        if path not in files:
+            raise FileNotFoundError(2, "No such file or directory", path)
+        return io.StringIO(files[path])
+
+    def affinity_of(thread):
+        thread = thread or 1  # 0 is the calling thread
+        if thread not in affinity:
+            raise ProcessLookupError(thread)
+        return affinity[thread]
+
+    properties = SimpleNamespace(pci_domain_id=8, pci_bus_id=6, pci_device_id=0)
+    monkeypatch.setattr(initialize.torch.cuda, "get_device_properties", lambda index: properties)
+    monkeypatch.setattr(initialize, "open", read, raising=False)
+    listdir = initialize.os.listdir
+    monkeypatch.setattr(
+        initialize.os,
+        "listdir",
+        lambda path: ["1", "2", "3", "4"] if path == "/proc/self/task" else listdir(path),
+    )
+    monkeypatch.setattr(initialize.os, "sysconf", lambda name: 24)
+    monkeypatch.setattr(initialize.os, "sched_getaffinity", affinity_of)
+    monkeypatch.setattr(initialize.os, "sched_setaffinity", affinity.__setitem__)
+
+    with caplog.at_level(logging.INFO, logger=initialize.logger.name):
+        initialize._bind_to_device_numa_node(1, 5)
+    assert affinity == expected
+    # Every outcome is one line; only a rank left off its GPU's node by its CPUs is a warning.
+    assert caplog.record_tuples == [(initialize.logger.name, level, f"rank 5, cuda:1: {outcome}")]
 
 
 @pytest.mark.parametrize("experimental", [False, True])
@@ -453,8 +701,9 @@ def test_vocabulary_resolves_after_config_construction(
 
 
 @pytest.mark.parametrize("use_bootstrap", [False, True])
+@pytest.mark.parametrize("dataset_length", [None, 16])
 def test_runtime_service_order_and_microbatch_inputs(
-    monkeypatch, isolated_globals, use_bootstrap, run_config
+    monkeypatch, isolated_globals, use_bootstrap, dataset_length, run_config
 ):
     args = _runtime_args()
     cfg = run_config
@@ -466,10 +715,25 @@ def test_runtime_service_order_and_microbatch_inputs(
     args.micro_batch_size = 99
     monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4),
+        transformer=TransformerConfig(
+            num_layers=2,
+            hidden_size=32,
+            num_attention_heads=4,
+            max_seq_length_per_sample=dataset_length or 32,
+        ),
         seq_length=32,
         vocab_size=128,
     )
+    if dataset_length is not None:
+        from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
+
+        cfg.data.dataset = GPTDatasetConfig(
+            random_seed=1234,
+            sequence_length=dataset_length,
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
+        )
     if not use_bootstrap:
         global_vars.set_args(args)
         global_vars.set_run_config(cfg)
@@ -537,13 +801,37 @@ def test_runtime_service_order_and_microbatch_inputs(
     ]
     microbatches.assert_called_once_with(
         rank=0,
+        rampup_batch_size=None,
         global_batch_size=8,
         micro_batch_size=2,
         data_parallel_size=2,
         decrease_batch_size_if_needed=False,
         step_batch_size_schedule=None,
-        seq_length=32,
+        seq_length=dataset_length or 32,
     )
+
+
+def test_vlm_length_resolution_includes_images_and_parallel_padding():
+    from pretrain_vlm import resolve_vlm_sequence_lengths
+
+    args = SimpleNamespace(
+        dataloader_seq_length=24,
+        seq_length=32,
+        img_h=28,
+        img_w=28,
+        patch_dim=14,
+        disable_vision_class_token=False,
+        context_parallel_size=2,
+        tensor_model_parallel_size=1,
+        sequence_parallel=False,
+        decoder_seq_length=None,
+        max_seq_length_per_sample=None,
+        max_position_embeddings=24,
+        position_embedding_type="rope",
+    )
+    # 24 text + 4 patches + one class token, padded to a multiple of 2 * CP.
+    assert resolve_vlm_sequence_lengths(args) == (24, 3)
+    assert args.max_seq_length_per_sample == args.max_position_embeddings == 32
 
 
 def test_custom_model_config_does_not_receive_vocabulary(monkeypatch, isolated_globals):
@@ -842,6 +1130,41 @@ def test_native_gtp_sequence_sharding_validates_cross_config_inputs(
         run_config.validate()
 
 
+@pytest.mark.parametrize(
+    "wrap_with_ddp, retained_collection", [(False, False), (True, False), (True, True)]
+)
+def test_get_model_requires_retained_ag_groups_only_for_wrapped_models(
+    monkeypatch, run_config, wrap_with_ddp, retained_collection
+):
+    from megatron.training import training
+
+    run_config.dist.create_separate_param_all_gather_groups = True
+    monkeypatch.setattr(training, "get_args", lambda: Namespace())
+    monkeypatch.setattr(training, "has_nvidia_modelopt", False)
+    groups = ProcessGroupCollection()
+    if retained_collection:
+        groups.dp_cp_ag = object()
+    monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", Mock(return_value=groups))
+
+    class ReachedModelProvider(Exception):
+        pass
+
+    provider = Mock(side_effect=ReachedModelProvider)
+    missing_training_groups = wrap_with_ddp and not retained_collection
+    error = RuntimeError if missing_training_groups else ReachedModelProvider
+    match = "Attach the returned AG handles" if missing_training_groups else None
+    with pytest.raises(error, match=match):
+        training.get_model(
+            provider,
+            wrap_with_ddp=wrap_with_ddp,
+            pg_collection=groups if retained_collection else None,
+        )
+    if missing_training_groups:
+        provider.assert_not_called()
+    else:
+        assert provider.call_args.kwargs["pg_collection"] is groups
+
+
 def test_callback_upcycling_uses_temporary_dense_config(monkeypatch, run_config):
     from megatron.training import training
 
@@ -900,6 +1223,27 @@ def test_callback_upcycling_uses_temporary_dense_config(monkeypatch, run_config)
     assert run_config.model.transformer.ffn_hidden_size == 64
 
 
+def test_sample_generator_provider_forwards_get_model_inputs(monkeypatch, run_config):
+    from examples.academic_paper_scripts.detxoify_lm import generate_samples_gpt as provider
+
+    args = Mock(transformer_impl="local")
+    args.spec = None
+    monkeypatch.setattr(provider, "get_args", lambda: args)
+    monkeypatch.setattr(provider, "get_gpt_layer_local_spec", Mock())
+    build = Mock()
+    monkeypatch.setattr(provider, "GPTModel", build)
+
+    config = run_config.model.transformer
+    groups = Mock()
+    provider.model_provider(
+        pre_process=False, post_process=True, config=config, pg_collection=groups, vp_stage=1
+    )
+
+    assert build.call_args.kwargs["config"] is config
+    assert build.call_args.kwargs["pg_collection"] is groups
+    assert build.call_args.kwargs["vp_stage"] == 1
+
+
 @pytest.mark.parametrize("family", ["bert", "t5"])
 @pytest.mark.parametrize("inference", [False, True])
 @pytest.mark.parametrize("binary_head", [False, True])
@@ -933,6 +1277,11 @@ def test_callbacks_construct_from_registered_model_config(
     monkeypatch.setattr(provider, "get_args", lambda: args)
     build = Mock()
     monkeypatch.setattr(provider, "BertModel" if family == "bert" else "T5Model", build)
+    # Both callbacks resolve the global process groups themselves and pass them on.
+    global_groups = Mock()
+    monkeypatch.setattr(
+        provider.ProcessGroupCollection, "use_mpu_process_groups", Mock(return_value=global_groups)
+    )
     for name in (
         "hidden_size",
         "num_layers",
@@ -955,6 +1304,7 @@ def test_callbacks_construct_from_registered_model_config(
     assert build.call_args.kwargs["vocab_size"] == 128
     assert build.call_args.kwargs["max_sequence_length"] == 64
     assert build.call_args.kwargs["share_embeddings_and_output_weights"] is True
+    assert build.call_args.kwargs["pg_collection"] is global_groups
     if family == "bert":
         assert build.call_args.kwargs["add_binary_head"] is binary_head
         assert build.call_args.kwargs["num_tokentypes"] == (2 if binary_head else 0)
@@ -971,12 +1321,13 @@ def test_callbacks_construct_from_registered_model_config(
         dataset_builder = Mock()
         dataset_builder.return_value.build.return_value = (None, None, None)
         monkeypatch.setattr(provider, "BlendedMegatronDatasetBuilder", dataset_builder)
-        provider.train_valid_test_datasets_provider([1, 1, 1])
+        provider.train_valid_test_datasets_provider([1, 1, 1], sequence_length=64)
         assert dataset_config.call_args.kwargs["classification_head"] is binary_head
     else:
         assert build.call_args.kwargs["encoder_config"].num_layers == 2
         assert build.call_args.kwargs["relative_attention_num_buckets"] == 32
         assert build.call_args.kwargs["relative_attention_max_distance"] == 128
+        assert build.call_args.kwargs["pg_collection"] is global_groups
 
 
 @pytest.mark.parametrize("fp8_recipe", ["delayed", "tensorwise"])
@@ -1011,9 +1362,7 @@ def test_model_precision_is_derived_centrally(monkeypatch, run_config, fp8_recip
 
 
 @pytest.mark.parametrize("missing_model", [False, True])
-@pytest.mark.parametrize(
-    "consumer", ["model", "dataset", "batch", "data_inputs", "mimo_data", "radio"]
-)
+@pytest.mark.parametrize("consumer", ["model", "dataset", "batch", "mimo_data", "radio"])
 def test_vlm_consumers_reject_incompatible_model_config(
     monkeypatch, run_config, consumer, missing_model
 ):
@@ -1027,10 +1376,9 @@ def test_vlm_consumers_reject_incompatible_model_config(
     args = Namespace()
     monkeypatch.setattr(pretrain_vlm, "get_args", lambda: args)
     calls = {
-        "model": lambda: pretrain_vlm.model_provider(),
-        "dataset": lambda: pretrain_vlm.train_valid_test_datasets_provider([]),
+        "model": lambda: pretrain_vlm.model_provider(mp_padding_needed=0),
+        "dataset": lambda: pretrain_vlm.train_valid_test_datasets_provider([], sequence_length=16),
         "batch": lambda: pretrain_vlm.get_batch(None),
-        "data_inputs": lambda: pretrain_vlm.set_vlm_sequence_lengths(args, run_config.model),
         "mimo_data": lambda: build_train_valid_test_data_loaders(args, None),
         "radio": lambda: radio_vision_encoder_spec(args, None, None),
     }
@@ -1050,6 +1398,7 @@ def test_vlm_consumers_reject_incompatible_model_config(
         (1, "sbhd", 32, 32, "local"),
     ],
 )
+@pytest.mark.parametrize("inference", [False, True])
 def test_llava_callback_consumes_its_model_config(
     monkeypatch,
     isolated_globals,
@@ -1059,6 +1408,7 @@ def test_llava_callback_consumes_its_model_config(
     decoder_length,
     expected_model_length,
     transformer_impl,
+    inference,
 ):
     import pretrain_vlm
     from megatron.core.fusions.fused_softmax import FusedScaleMaskSoftmax
@@ -1077,6 +1427,8 @@ def test_llava_callback_consumes_its_model_config(
     args.params_dtype = torch.float32
     args.ckpt_format = "torch"
     args.transformer_impl = transformer_impl
+    monkeypatch.setattr(pretrain_vlm, "get_num_image_embeddings", lambda *a, **kw: 4)
+    _, padding_needed = pretrain_vlm.resolve_vlm_sequence_lengths(args)
     cfg = run_config
     cfg.checkpoint.ckpt_format = "torch"
     cfg.model = model_config_from_args(args, model_config_cls=LLaVAModelConfig)
@@ -1086,6 +1438,14 @@ def test_llava_callback_consumes_its_model_config(
     cfg.model.drop_vision_class_token = True
     cfg.model.freeze_language_model = True
     cfg.model.freeze_vision_model = True
+    if inference:
+        cfg = inference_cfg_container_from_args(args, cfg.model)
+        monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", cfg)
+    else:
+        cfg.train.micro_batch_size = 2
+        args.micro_batch_size = (
+            999  # Training must use the config; inference keeps its CLI adapter.
+        )
     monkeypatch.setattr(pretrain_vlm, "get_args", lambda: args)
     monkeypatch.setattr(pretrain_vlm, "get_num_image_embeddings", lambda *a, **kw: 4)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
@@ -1094,11 +1454,17 @@ def test_llava_callback_consumes_its_model_config(
     monkeypatch.setattr(pretrain_vlm.parallel_state, "is_pipeline_last_stage", lambda: True)
     build = Mock()
     monkeypatch.setattr(pretrain_vlm, "LLaVAModel", build)
+    # The VLM callback resolves the global process groups itself and passes them on.
+    global_groups = Mock()
+    monkeypatch.setattr(
+        pretrain_vlm.ProcessGroupCollection,
+        "use_mpu_process_groups",
+        Mock(return_value=global_groups),
+    )
     args.rotary_base = 999
     args.use_rope_scaling = False
     args.padded_vocab_size = 999
 
-    pretrain_vlm.set_vlm_sequence_lengths(args, cfg.model)
     args.use_packed_sequence = qkv_format == "thd"
     for name in (
         "img_h",
@@ -1109,13 +1475,14 @@ def test_llava_callback_consumes_its_model_config(
         "freeze_ViT",
     ):
         delattr(args, name)
-    pretrain_vlm.model_provider()
+    pretrain_vlm.model_provider(mp_padding_needed=padding_needed)
 
     assert build.call_args.kwargs["language_vocab_size"] == 128
     assert build.call_args.kwargs["language_rotary_base"] == 12345
     assert build.call_args.kwargs["language_rope_scaling"] is True
     assert build.call_args.kwargs["language_transformer_config"].hidden_size == 32
     assert build.call_args.kwargs["vision_transformer_config"].num_layers == 1
+    assert build.call_args.kwargs["pg_collection"] is global_groups
     assert cfg.model.transformer.num_layers == 2
     assert build.call_args.kwargs["img_h"] == 32
     assert build.call_args.kwargs["img_w"] == 48
@@ -1214,15 +1581,15 @@ def test_mock_vlm_resolves_padding_before_startup(
         # The inference caller does not register the mock-training data-length flag.
         del args.dataloader_seq_length
         args.seq_length = 1792
-    model = model_config_from_args(args, model_config_cls=LLaVAModelConfig)
     if isinstance(expected, str):
         with pytest.raises(ValueError, match=expected):
-            pretrain_vlm.set_vlm_sequence_lengths(args, model)
+            pretrain_vlm.resolve_vlm_sequence_lengths(args)
         return
-    pretrain_vlm.set_vlm_sequence_lengths(args, model)
+    text_length, _ = pretrain_vlm.resolve_vlm_sequence_lengths(args)
+    model = model_config_from_args(args, model_config_cls=LLaVAModelConfig)
     assert model.transformer.tp_comm_overlap == overlap
-    assert args.dataloader_seq_length == 1792
-    assert args.decoder_seq_length == expected
+    assert text_length == 1792
+    assert model.transformer.max_seq_length_per_sample == expected
 
 
 @pytest.mark.parametrize("eval_batch_sizes", [None, (16, 4)])
@@ -1501,6 +1868,7 @@ def test_dataset_helpers_use_registered_model(
     arguments.add_megatron_arguments(parser)
     args = parser.parse_args([])
     args.seq_length = 32
+    args.sft = True
     args.data_parallel_size = 999
     args.sequence_packing_scheduler = None if sequence_packing_scheduler else "dp_balanced"
     transformer = TransformerConfig(
@@ -1536,6 +1904,13 @@ def test_dataset_helpers_use_registered_model(
 
     monkeypatch.setattr(entrypoint.mpu, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(entrypoint.mpu, "get_pipeline_model_parallel_rank", lambda: 1)
+    # The dataset predicate places MTP by the global pipeline group, not by the rank accessor.
+    monkeypatch.setattr(
+        entrypoint.mpu,
+        "get_pipeline_model_parallel_group",
+        lambda: SimpleNamespace(rank=lambda: 1, size=lambda: 3),
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(
         entrypoint.mpu, "get_virtual_pipeline_model_parallel_world_size", lambda: None
     )
@@ -1869,6 +2244,8 @@ def test_rl_entrypoint_leaves_runtime_setup_to_pretrain(
         batch_invariant_mode=False,
         perform_rl_step=True,
         no_load_optim=False,
+        # A YAML run: the entrypoint leaves the transformer config to gpt_config_from_args.
+        yaml_cfg="rl.yaml",
     )
     model = Mock()
     # The real RL callback derives its rollout interval from these batch values.
@@ -1906,7 +2283,7 @@ def test_rl_entrypoint_leaves_runtime_setup_to_pretrain(
         RLCheckpointCallback,
     ]
     assert kwargs["run_train_loop_without_updates"] is rollout_only
-    assert kwargs["suppress_microbatch_rampup_handling"] is False
+    assert kwargs["suppress_microbatch_rampup_handling"] is True
     assert callable(kwargs["next_train_iterator"]) and callable(kwargs["run_eval"])
     assert global_vars.get_run_config() is cfg
     assert global_vars._GLOBAL_TOKENIZER is None

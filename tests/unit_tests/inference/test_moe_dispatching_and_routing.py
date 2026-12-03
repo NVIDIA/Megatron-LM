@@ -178,6 +178,7 @@ class TestInferenceTopKRouter:
             .to(torch.bfloat16)
         )
 
+    @pytest.mark.single_rank
     def test_init_rejects_num_groups(self):
         """InferenceTopKRouter requires moe_router_num_groups=None."""
         with pytest.raises(AssertionError, match="moe_router_num_groups"):
@@ -208,6 +209,7 @@ class TestInferenceTopKRouter:
         )
         assert router is not None
 
+    @pytest.mark.single_rank
     def test_training_mode_forward_returns_sparse(self):
         """In training mode, forward delegates to parent and returns sparse tensors."""
         router = self._make_router()
@@ -645,7 +647,6 @@ class TestNVLSAllGatherVDispatcher:
         from megatron.core.models.gpt.moe_module_specs import get_inference_optimized_moe_spec
         from megatron.core.parallel_state import get_expert_model_parallel_group
         from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
-            HAVE_DEEPGEMM_BF16,
             set_batch_invariant_mode,
         )
         from megatron.core.transformer.moe.token_dispatcher_inference import (
@@ -656,8 +657,6 @@ class TestNVLSAllGatherVDispatcher:
             pytest.skip("NVLS RSV branch test requires expert-parallel world_size > 1.")
         if Utils.world_size & (Utils.world_size - 1):
             pytest.skip("NVLS Triton symmetric-memory barrier requires power-of-two EP size.")
-        if not HAVE_DEEPGEMM_BF16:
-            pytest.skip("Batch-invariant torch MoE path requires DeepGEMM bf16 grouped kernels.")
 
         torch.manual_seed(2027)
         torch.cuda.manual_seed(2027)
@@ -800,7 +799,6 @@ class TestNVLSAllGatherVDispatcher:
         from megatron.core.models.gpt.moe_module_specs import get_inference_optimized_moe_spec
         from megatron.core.parallel_state import get_expert_model_parallel_group
         from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
-            HAVE_DEEPGEMM_BF16,
             set_batch_invariant_mode,
         )
         from megatron.core.transformer.moe.token_dispatcher_inference import (
@@ -811,12 +809,6 @@ class TestNVLSAllGatherVDispatcher:
             pytest.skip("Training-to-inference MoE parity requires expert parallelism.")
         if Utils.world_size & (Utils.world_size - 1):
             pytest.skip("NVLS Triton symmetric-memory barrier requires power-of-two EP size.")
-        if (
-            inference_grouped_gemm_backend == "torch"
-            and not mxfp8_swiglu
-            and not HAVE_DEEPGEMM_BF16
-        ):
-            pytest.skip("Batch-invariant torch MoE path requires DeepGEMM bf16 grouped kernels.")
         if mxfp8_swiglu:
             from megatron.core.fp8_utils import get_fp8_context
             from megatron.core.inference.moe.fused_moe import HAVE_SCALED_GMM
@@ -1391,6 +1383,7 @@ class TestMaskRoutingPadding:
     def _real_token_count(self, count):
         return torch.tensor([count], dtype=torch.int32, device="cuda")
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize("n_rows, real_count", [(16, 10), (128, 1), (7, 7), (64, 0)])
     def test_masks_rows_past_real_count(self, n_rows, real_count):
         """Rows >= real_count become -1; rows < real_count are untouched (tp_rank=0)."""
@@ -1426,6 +1419,7 @@ class TestMaskRoutingPadding:
         torch.testing.assert_close(routing_map[:3], original[:3])
         assert torch.all(routing_map[3:] == -1)
 
+    @pytest.mark.single_rank
     def test_sp_rank_fully_masked(self):
         """An SP rank entirely beyond real_count is fully masked.
 
