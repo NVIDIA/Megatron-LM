@@ -1857,14 +1857,15 @@ def test_offload_resident_groups_preserve_forward_chunks(monkeypatch, fraction):
     try:
         groups = ProcessGroupCollection.use_mpu_process_groups()
         snapshots = []
-        transfers = []
-        original_offload = ChunkOffloadHandler.offload
+        copied_groups = []
+        original_bulk_offload = ChunkOffloadHandler.bulk_offload_group
 
-        def record_transfer(handler, *args, **kwargs):
-            transfers.append(handler.is_warmup)
-            return original_offload(handler, *args, **kwargs)
+        def record_copied_group(handler, group):
+            original_bulk_offload(handler, group)
+            if any(isinstance(state, tuple) for state in group._tensors.values()):
+                copied_groups.append((handler.is_warmup, group._name))
 
-        monkeypatch.setattr(ChunkOffloadHandler, "offload", record_transfer)
+        monkeypatch.setattr(ChunkOffloadHandler, "bulk_offload_group", record_copied_group)
         for enabled in (False, True):
             config = TransformerConfig(
                 num_layers=4,
@@ -1941,9 +1942,30 @@ def test_offload_resident_groups_preserve_forward_chunks(monkeypatch, fraction):
             snapshots.append(results)
             del optimizer, model
         torch.testing.assert_close(snapshots[1], snapshots[0], rtol=0, atol=0)
-        assert bool(transfers) == (fraction > 0)
-        assert (True in transfers) == (fraction > 0)
-        assert (False in transfers) == (fraction > 0)
+        chunks = PipelineOffloadManager.get_instance()._cached_chunks_forward
+        assert len(chunks) == 2
+        for chunk in chunks:
+            core_attn_groups = [
+                group for group in chunk.offload_groups if group._name == "core_attn"
+            ]
+            assert len(core_attn_groups) == 4
+            assert all(group.total_offload_bytes > 0 for group in core_attn_groups)
+
+        assert copied_groups.count((True, "core_attn")) == 2 * math.ceil(4 * fraction)
+
+        for chunk in chunks:
+            eligible = [
+                group
+                for group in chunk.offload_groups
+                if not group.is_offload_margin and group.total_offload_bytes > 0
+            ]
+            assert sum(group.offload for group in eligible) == len(eligible) - int(
+                len(eligible) * (1 - fraction)
+            )
+
+        if fraction == 0.0:
+            assert copied_groups == []
+        assert copied_groups.count((False, "core_attn")) == {0.0: 0, 0.5: 8, 1.0: 12}[fraction]
     finally:
         torch.cuda.synchronize()
         off_interface.reset_instance()
