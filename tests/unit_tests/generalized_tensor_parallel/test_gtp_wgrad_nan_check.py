@@ -33,6 +33,8 @@ if HAVE_GTP:
 
 @pytest.fixture(autouse=True)
 def rerun_disabled():
+    # An earlier test in the process may have left one (get_rerun_state_machine creates it).
+    destroy_rerun_state_machine()
     initialize_rerun_state_machine(mode=RerunMode.DISABLED)
     yield
     destroy_rerun_state_machine()
