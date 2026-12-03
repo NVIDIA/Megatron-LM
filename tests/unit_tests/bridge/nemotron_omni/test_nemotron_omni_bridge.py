@@ -521,6 +521,8 @@ def test_nemotron_omni_config_only_export_preserves_source_only_buffers(tmp_path
 @pytest.mark.parametrize("config_only", [False, True])
 def test_nemotron_omni_image_sft_export_recovers_video_weight(tmp_path, config_only):
     """Image-mode export must not leave HF to initialize the video projection."""
+    if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+        pytest.skip("save_generator writes only on rank 0 once torch.distributed is initialized.")
     name = "vision_model.radio_model.model.patch_generator.video_embedder.weight"
     source_weight = torch.arange(24, dtype=torch.float32).reshape(4, 6)
     source_dir = tmp_path / "source"
