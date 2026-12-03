@@ -53,13 +53,24 @@ def _tracker_state_bytes(state):
     return state.get_state() if isinstance(state, torch.Generator) else state
 
 
+def _allocate_prewarm_main_grads(module):
+    """Give the disposable mixer private FP32 buffers required by GTP backward."""
+    import torch
+
+    for parameter in module.parameters():
+        if parameter.requires_grad:
+            parameter.main_grad = torch.zeros(
+                parameter.shape, device=parameter.device, dtype=torch.float32
+            )
+
+
 def prewarm_gdp_kernels(models: list, sequence_length: int, micro_batch_size: int) -> bool:
     """Warm a separate native BF16 GDP mixer before starting data-loader workers.
 
     Original parameters, existing gradients, precision and all RNG streams are
     preserved. The temporary mixer uses the original process-group collection;
-    only its gradient-accumulation fusion is disabled because it has no optimizer
-    main-gradient buffers. Unsupported precision/parallelism raises explicitly.
+    its gradient-accumulation fusion is disabled and private temporary main-gradient
+    buffers support the GTP backward path without attaching an optimizer. Unsupported precision/parallelism raises explicitly.
     """
     import numpy as np
     import torch
@@ -130,6 +141,7 @@ def prewarm_gdp_kernels(models: list, sequence_length: int, micro_batch_size: in
                 pg_collection=template.pg_collection,
             ).cuda()
             temporary = Float16Module(temporary_config, temporary).module
+            _allocate_prewarm_main_grads(temporary)
             if any(
                 parameter.untyped_storage().data_ptr() in storage
                 for parameter in temporary.parameters()

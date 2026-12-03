@@ -149,6 +149,23 @@ class StartupMemoryTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 startup._clone_tracker_states({'unknown': object()})
 
+    def test_temporary_main_grads_are_private_fp32_buffers(self):
+        import torch
+
+        original = torch.nn.Linear(4, 3, dtype=torch.bfloat16)
+        temporary = torch.nn.Linear(4, 3, dtype=torch.bfloat16)
+        temporary.bias.requires_grad_(False)
+        before = temporary.weight.detach().clone()
+        startup._allocate_prewarm_main_grads(temporary)
+        self.assertEqual(temporary.weight.main_grad.shape, temporary.weight.shape)
+        self.assertEqual(temporary.weight.main_grad.dtype, torch.float32)
+        self.assertEqual(temporary.weight.main_grad.count_nonzero().item(), 0)
+        temporary.weight.main_grad.add_(1)
+        self.assertTrue(torch.equal(temporary.weight, before))
+        self.assertIsNone(temporary.weight.grad)
+        self.assertFalse(hasattr(temporary.bias, 'main_grad'))
+        self.assertTrue(all(not hasattr(p, 'main_grad') for p in original.parameters()))
+
     def test_prewarm_preserves_original_tensors_and_rng_on_gpu(self):
         self._check_gpu_prewarm(te_rng_tracker=False)
 
