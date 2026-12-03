@@ -509,22 +509,37 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         them back, and the step runs at a zero learning rate.
         """
         self.update_fp32_param_by_new_param()
-        # Groups without an "lr" key keep the sub-optimizer default, as before.
-        learning_rates = {}
-        for index, group in enumerate(self.param_groups):
-            if "lr" in group:
-                learning_rates[index] = group["lr"]
-                group["lr"] = 0.0
-            for param in group["params"]:
-                dummy_grad = torch.randn_like(param)
-                param.grad = dummy_grad
-                if hasattr(param, "decoupled_grad"):
-                    param.decoupled_grad = dummy_grad
+        outer_learning_rates = [
+            (index, group["lr"]) for index, group in enumerate(self.param_groups) if "lr" in group
+        ]
+        # Track sub-optimizer groups by index because step() replaces their dictionaries.
+        sub_learning_rates = [
+            (optimizer, index, group["lr"])
+            for optimizer in self.sub_optimizers
+            for index, group in enumerate(optimizer.param_groups)
+            if "lr" in group
+        ]
         try:
+            for index, prev_lr in outer_learning_rates:
+                self.param_groups[index]["lr"] = (
+                    torch.zeros_like(prev_lr) if isinstance(prev_lr, torch.Tensor) else 0.0
+                )
+            for optimizer, index, sub_lr in sub_learning_rates:
+                optimizer.param_groups[index]["lr"] = (
+                    torch.zeros_like(sub_lr) if isinstance(sub_lr, torch.Tensor) else 0.0
+                )
+            for group in self.param_groups:
+                for param in group["params"]:
+                    dummy_grad = torch.randn_like(param)
+                    param.grad = dummy_grad
+                    if hasattr(param, "decoupled_grad"):
+                        param.decoupled_grad = dummy_grad
             self.step()
         finally:
-            for index, learning_rate in learning_rates.items():
-                self.param_groups[index]["lr"] = learning_rate
+            for index, prev_lr in outer_learning_rates:
+                self.param_groups[index]["lr"] = prev_lr
+            for optimizer, index, sub_lr in sub_learning_rates:
+                optimizer.param_groups[index]["lr"] = sub_lr
             self.zero_grad()
 
     @property

@@ -274,28 +274,88 @@ def test_hybrid_dummy_step_preserves_parameters(dtype: torch.dtype) -> None:
 def test_hybrid_dummy_step_with_decoupled_grad(
     dtype: torch.dtype, param_update_in_fp32: bool
 ) -> None:
+    # Keep the weights small enough to see a default-rate update in BF16.
     parameters = [
-        nn.Parameter(torch.full((64,), value, device="cuda", dtype=dtype)) for value in (-0.5, 0.5)
+        nn.Parameter(torch.full((64,), 0.0625, device="cuda", dtype=dtype)) for _ in range(4)
     ]
     for parameter in parameters:
         parameter.decoupled_grad = None
+    learning_rate = torch.tensor(0.1)
     optimizer = HybridDeviceOptimizer(
-        parameters,
+        [{"params": parameters[:3]}, {"params": parameters[3:], "lr": learning_rate}],
         offload_fraction=0.5,
         cpu_optimizer_cls=AdamW,
         gpu_optimizer_cls=AdamW,
         param_update_in_fp32=param_update_in_fp32,
-        lr=0.1,
+        foreach=False,
     )
+    assert optimizer.cpu_optimizers and optimizer.gpu_optimizer is not None
     before = [parameter.detach().clone() for parameter in parameters]
 
     optimizer.dummy_step()
 
-    assert len(optimizer.state) == len(parameters)
+    assert set(optimizer.state) == set(parameters)
+    assert "lr" not in optimizer.param_groups[0]
+    assert optimizer.param_groups[1]["lr"] is learning_rate
+    assert optimizer.gpu_optimizer.param_groups[0]["lr"] == 1e-3
+    assert optimizer.gpu_optimizer.param_groups[1]["lr"] is learning_rate
+    for cpu_optimizer in optimizer.cpu_optimizers:
+        assert cpu_optimizer.param_groups[0]["lr"] == 1e-3
     for old, parameter in zip(before, parameters):
         assert bytes_equal(old, parameter)
         assert parameter.grad is None
         assert parameter.decoupled_grad is None
+
+    # Dominate the random gradient from the dummy step in AdamW's running averages.
+    for parameter in parameters:
+        parameter.grad = torch.full_like(parameter, 32.0)
+        parameter.decoupled_grad = parameter.grad
+    optimizer.step()
+
+    updates = []
+    for old, parameter in zip(before, parameters):
+        assert torch.isfinite(parameter).all()
+        assert torch.all(parameter < old)
+        updates.append(old - parameter.detach())
+    assert updates[-1].min() > torch.stack(updates[:-1]).max()
+
+
+def test_hybrid_dummy_step_preserves_sub_optimizer_tensor_lr_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parameters = [nn.Parameter(torch.ones(64, device="cuda")) for _ in range(2)]
+    optimizer = HybridDeviceOptimizer(
+        [{"params": parameters}],
+        offload_fraction=0.5,
+        cpu_optimizer_cls=AdamW,
+        gpu_optimizer_cls=AdamW,
+        overlap_cpu_optimizer_d2h_h2d=False,
+        foreach=False,
+    )
+    assert optimizer.cpu_optimizers and optimizer.gpu_optimizer is not None
+    gpu_optimizer = optimizer.gpu_optimizer
+    cpu_optimizer = optimizer.cpu_optimizers[0]
+    gpu_lr = torch.tensor(1e-3, device="cuda")
+    cpu_lr = torch.tensor(1e-3, device="cpu")
+    gpu_optimizer.param_groups[0]["lr"] = gpu_lr
+    cpu_optimizer.param_groups[0]["lr"] = cpu_lr
+
+    def fail_step(_closure):
+        for sub_optimizer, original_lr in ((gpu_optimizer, gpu_lr), (cpu_optimizer, cpu_lr)):
+            zero_lr = sub_optimizer.param_groups[0]["lr"]
+            assert isinstance(zero_lr, torch.Tensor)
+            assert zero_lr.device == original_lr.device
+            assert zero_lr.dtype == original_lr.dtype
+            assert zero_lr.item() == 0.0
+        raise RuntimeError("sentinel")
+
+    monkeypatch.setattr(gpu_optimizer, "step", fail_step)
+    with pytest.raises(RuntimeError, match="^sentinel$"):
+        optimizer.dummy_step()
+
+    assert "lr" not in optimizer.param_groups[0]
+    assert gpu_optimizer.param_groups[0]["lr"] is gpu_lr
+    assert cpu_optimizer.param_groups[0]["lr"] is cpu_lr
 
 
 def test_hybrid_zero_grad_with_decoupled_grad() -> None:
