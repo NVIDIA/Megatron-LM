@@ -38,6 +38,7 @@ from .._rank_utils import log_single_rank
 from ..fusions.fused_bias_geglu import quick_gelu
 from ..model_parallel_config import ModelParallelConfig
 from ..utils import (
+    _FUSED_DSA_KERNEL_BACKENDS,
     _validate_dsa_kernel_backend_dependencies,
     get_te_version,
     init_method_normal,
@@ -415,7 +416,8 @@ class TransformerConfig(ModelParallelConfig):
         Literal["none", "tilelang", "cudnn", "min-memory-triton", "min-memory-torch", "reference"]
         | None
     ) = None
-    """Which DSA implementation to run. This is the only backend selector.
+    """Which DSA implementation to run. ``dsa_indexer_kernel_backend`` can override it for the
+    indexer.
 
     When unset, DSv4 hybrid resolves to ``cudnn`` and every other attention variant to
     ``none``, which the DSA-over-GQA path then resolves again as described below.
@@ -439,6 +441,14 @@ class TransformerConfig(ModelParallelConfig):
     On the DSA-over-GQA path ``none`` resolves to ``min-memory-triton``, since "no fused
     kernels" has no meaning there. ``tilelang`` and ``cudnn`` are rejected rather than silently
     downgraded; see ``__post_init__``."""
+
+    dsa_indexer_kernel_backend: Literal["tilelang", "cudnn"] | None = None
+    """Fused backend of the DSA indexer (top-k and indexer loss) when it should differ from
+    ``dsa_kernel_backend``, which then keeps only the sparse attention. The indexer and attention
+    run as separate hooks, e.g. TileLang's fused indexer with cuDNN's sparse attention. This
+    pays off with index sharing (``dsa_indexer_topk_freq > 1``), where cuDNN's separate indexer
+    hook scores in PyTorch; without it, cuDNN's combined indexer+attention kernel is faster.
+    None uses ``dsa_kernel_backend``. Requires a fused ``dsa_kernel_backend``."""
 
     dsa_indexer_rope_interleaved: bool = False
     """Whether DSA indexer RoPE should use MLA-style interleaving."""
@@ -2068,6 +2078,14 @@ class TransformerConfig(ModelParallelConfig):
             self.dsa_kernel_backend = (
                 "cudnn" if self.experimental_attention_variant == "dsv4_hybrid" else "none"
             )
+        if (
+            self.dsa_indexer_kernel_backend is not None
+            and self.experimental_attention_variant != "dsa"
+        ):
+            raise ValueError(
+                "dsa_indexer_kernel_backend is only supported with "
+                "experimental_attention_variant='dsa'."
+            )
 
         if self.use_transformer_engine_op_fuser and self.moe_grouped_gemm:
             self.moe_use_grouped_tensor = True
@@ -2170,7 +2188,7 @@ class TransformerConfig(ModelParallelConfig):
             )
         if (
             self.dsa_indexer_weights_proj_output_dtype == "fp32"
-            and self.dsa_kernel_backend == "cudnn"
+            and (self.dsa_indexer_kernel_backend or self.dsa_kernel_backend) == "cudnn"
             and self.dsa_indexer_kpool <= 1
         ):
             raise ValueError(
@@ -2228,6 +2246,16 @@ class TransformerConfig(ModelParallelConfig):
             )
         elif self.experimental_attention_variant == "dsa":
             _validate_dsa_kernel_backend_dependencies(self.dsa_kernel_backend)
+            if self.dsa_indexer_kernel_backend is not None:
+                if (
+                    self.dsa_kernel_backend not in _FUSED_DSA_KERNEL_BACKENDS
+                    or self.dsa_indexer_kernel_backend not in _FUSED_DSA_KERNEL_BACKENDS
+                ):
+                    raise ValueError(
+                        "dsa_indexer_kernel_backend and dsa_kernel_backend must both be one of: "
+                        f"{', '.join(_FUSED_DSA_KERNEL_BACKENDS)}."
+                    )
+                _validate_dsa_kernel_backend_dependencies(self.dsa_indexer_kernel_backend)
             if self.add_bias_linear:
                 raise ValueError(
                     "DSA uses AbsorbedMLASelfAttention, which requires add_bias_linear=False. "
