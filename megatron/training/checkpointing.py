@@ -314,6 +314,7 @@ def check_checkpoint_args(
     args = get_args()
     use_dist_ckpt = (cfg.checkpoint.ckpt_format if ckpt_format is None else ckpt_format) != 'torch'
     skip_args = skip_args or set()
+    checkpoint_model = (checkpoint_config or {}).get('model') or {}
 
     def _compare(
         arg_name, old_arg_name=None, default=None, *, config_section=None, config_name=None
@@ -335,12 +336,21 @@ def check_checkpoint_args(
                 saved_config = (saved_config or {}).get(section) or {}
         else:
             saved_config = {}
-        if config_name in saved_config:
-            checkpoint_value = saved_config[config_name]
-        elif default is not None:
-            checkpoint_value = getattr(checkpoint_args, ckpt_arg_name, default)
-        else:
-            checkpoint_value = getattr(checkpoint_args, ckpt_arg_name)
+        checkpoint_value = saved_config.get(config_name, _MISSING_CONFIG_VALUE)
+        if checkpoint_value is _MISSING_CONFIG_VALUE and config_section == 'model.transformer':
+            # Older Bridge checkpoints store transformer fields directly under model.
+            checkpoint_value = _checkpoint_model_arg(checkpoint_model, config_name)
+        if checkpoint_value is _MISSING_CONFIG_VALUE:
+            if checkpoint_args is None and 'transformer' not in checkpoint_model:
+                # Legacy args-less conversion checkpoints were loaded without these checks.
+                # Compare available metadata, but do not invent values for missing fields.
+                return
+            if default is not None:
+                checkpoint_value = getattr(checkpoint_args, ckpt_arg_name, default)
+            elif checkpoint_args is None:
+                raise ValueError(f'Checkpoint is missing {config_section}.{config_name}')
+            else:
+                checkpoint_value = getattr(checkpoint_args, ckpt_arg_name)
         current_value = getattr(current_config, config_name)
         error_message = (
             '{} value from checkpoint ({}) is not equal to the input value ({}).'.format(

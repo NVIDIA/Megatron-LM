@@ -636,7 +636,11 @@ def test_check_checkpoint_args_rejects_wide_residual_mismatch(run_config):
 
 
 @pytest.mark.parametrize("model_cls", [GPTModelConfig, BertModelConfig, MimoBuildConfig])
-def test_checkpoint_model_checks_use_config_not_stale_args(run_config, model_cls):
+@pytest.mark.parametrize("flat_model", [False, True], ids=["native", "bridge"])
+@pytest.mark.parametrize("has_checkpoint_args", [False, True])
+def test_checkpoint_model_checks_use_config_not_stale_args(
+    run_config, model_cls, flat_model, has_checkpoint_args
+):
     kwargs = {"position_embedding_type": "rope"} if model_cls is GPTModelConfig else {}
     run_config.model = model_cls(
         transformer=TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4),
@@ -651,15 +655,33 @@ def test_checkpoint_model_checks_use_config_not_stale_args(run_config, model_cls
         add_position_embedding=True,
     )
     saved = run_config.to_dict()
-    stale = SimpleNamespace(num_layers=99, hidden_size=99, num_attention_heads=99)
+    if flat_model:
+        saved['model'].update(saved['model'].pop('transformer'))
+    saved_transformer = saved['model'] if flat_model else saved['model']['transformer']
+    stale = (
+        SimpleNamespace(num_layers=99, hidden_size=99, num_attention_heads=99)
+        if has_checkpoint_args
+        else None
+    )
     with (
         mock.patch('megatron.training.checkpointing.get_args', return_value=args),
         mock.patch('megatron.training.checkpointing.get_checkpoint_version', return_value=3.0),
     ):
         check_checkpoint_args(stale, checkpoint_config=saved)
-        saved['model']['transformer']['hidden_size'] = 64
+        saved_transformer['hidden_size'] = 64
         with pytest.raises(AssertionError, match='hidden_size value from checkpoint'):
             check_checkpoint_args(stale, checkpoint_config=saved)
+        saved_transformer['hidden_size'] = 32
+        del saved_transformer['num_layers']
+        if has_checkpoint_args:
+            with pytest.raises(AssertionError, match='num_layers value from checkpoint'):
+                check_checkpoint_args(stale, checkpoint_config=saved)
+        elif flat_model:
+            # Old args-less conversion checkpoints may only describe part of the model.
+            check_checkpoint_args(None, checkpoint_config=saved)
+        else:
+            with pytest.raises(ValueError, match='model.transformer.num_layers'):
+                check_checkpoint_args(None, checkpoint_config=saved)
 
 
 @pytest.mark.parametrize("saved_config", [False, True])
