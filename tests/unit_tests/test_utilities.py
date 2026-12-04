@@ -151,7 +151,7 @@ def snapshot_process_state():
     """Capture process-global settings a test may change; restoring puts back the values."""
     state = {
         # Set by every engine, cleared only by suspend(); breaks TestInferenceTopKRouter.
-        "inference_mode": (InferenceMode._is_active, InferenceMode._use_bounded_mxfp8_rows),
+        "inference_mode": InferenceMode._is_active,
         # Engines stop automatic full collections in the defer_full gc mode; only suspend() or
         # shutdown() undoes it, so a test that stops short leaves them off for every later test.
         "gc": DeferredFullGC.is_active(),
@@ -174,7 +174,7 @@ def snapshot_process_state():
 
 def restore_process_state(state):
     """Return every item captured by `snapshot_process_state` to its captured value."""
-    InferenceMode._is_active, InferenceMode._use_bounded_mxfp8_rows = state["inference_mode"]
+    InferenceMode._is_active = state["inference_mode"]
     if DeferredFullGC.is_active() and not state["gc"]:
         # The garbage whose collection was deferred is only reclaimed by a full collection,
         # which this runs rather than leave it for CPython's next one.

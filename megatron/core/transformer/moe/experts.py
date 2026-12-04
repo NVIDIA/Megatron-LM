@@ -102,6 +102,11 @@ except ImportError:
 
 from megatron.core.inference.moe import ActivationType as McoreActivationType
 from megatron.core.inference.moe import InferenceGroupedGemmBackend, mcore_fused_moe, vllm_fused_moe
+from megatron.core.inference.moe.trtllm_bf16 import (
+    build_trtllm_weights,
+    pack_routing,
+    trtllm_routed_moe_forward,
+)
 from megatron.core.inference.moe.flashinfer_mxfp8 import (
     FlashInferCutlassMXFP8Weight,
     FlashInferRoutedMXFP8Weight,
@@ -1477,11 +1482,15 @@ class InferenceGroupedMLP(TEGroupedMLP):
         self._nvfp4_recipe = config.inference_moe_nvfp4_recipe
         self._nvfp4_weights = None
 
-        if self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER:
+        # The TRT-LLM routed kernels come from FlashInfer too.
+        if self.inference_grouped_gemm_backend in (
+            InferenceGroupedGemmBackend.FLASHINFER,
+            InferenceGroupedGemmBackend.TRTLLM_BF16_ROUTED,
+        ):
             if not HAVE_FLASHINFER:
                 raise RuntimeError(
                     "flashinfer-python is required when inference_grouped_gemm_backend="
-                    "'flashinfer'."
+                    f"'{self.inference_grouped_gemm_backend.value}'."
                 )
             self._flashinfer_activation_type = self._resolve_flashinfer_activation_type()
 
@@ -1492,7 +1501,12 @@ class InferenceGroupedMLP(TEGroupedMLP):
         # violating FlashInfer's FP32 ABI. Keep this graph-stable tensor unregistered.
         self._flashinfer_clamp_limit = None
         self._nvls_dispatcher = config.inference_moe_token_dispatcher_type == 'nvls'
-        self._flashinfer_mxfp8_token_capacity = config.inference_flashinfer_mxfp8_token_capacity
+        # TRT-LLM copies of the expert weights, built with the concatenated ones.
+        self._trtllm_fc1_weight: Optional[torch.Tensor] = None
+        self._trtllm_fc2_weight: Optional[torch.Tensor] = None
+        self._trtllm_intermediate_size: Optional[int] = None
+        # True once the canonical expert weights are freed after the TRT-LLM conversion.
+        self._canonical_expert_weights_consumed = False
 
     @torch.inference_mode(False)
     def _build_flashinfer_clamp_limit(self, device: torch.device) -> None:
@@ -1821,6 +1835,22 @@ class InferenceGroupedMLP(TEGroupedMLP):
             self._build_concatenated_weights()
             if self._nvfp4_recipe is not None:
                 self._build_flashinfer_nvfp4_weights()
+        if self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.TRTLLM_BF16_ROUTED:
+            (self._trtllm_fc1_weight, self._trtllm_fc2_weight, self._trtllm_intermediate_size) = (
+                build_trtllm_weights(
+                    self._fc1_weight, self._fc2_weight, self.config.gated_linear_unit
+                )
+            )
+            logger.info(
+                "TRT-LLM routed MoE: converted %d local experts (%s, intermediate %d)",
+                self.num_local_experts,
+                "MXFP8" if self._uses_mxfp8_weights else "BF16",
+                self._trtllm_intermediate_size,
+            )
+            # Keeping both layouts doubles expert memory (129 GB more per GPU for Ultra at EP8)
+            # and nothing on this backend reads the canonical one, so free it layer by layer.
+            # The TE weight params are views into these buffers; empty them too.
+            self._free_canonical_expert_weights()
         self._concatenated_weights_built = True
 
     def _flashinfer_forward(self, hidden_states, routing_map, probs):
@@ -1864,8 +1894,6 @@ class InferenceGroupedMLP(TEGroupedMLP):
                     local_expert_offset=self.ep_group.rank() * self.num_local_experts,
                     activation_type=self._flashinfer_activation_type.value,
                     out=out,
-                    token_capacity=self._flashinfer_mxfp8_token_capacity,
-                    use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
                 )
             return output, None
         if self._nvfp4_weights is not None:
@@ -1878,8 +1906,6 @@ class InferenceGroupedMLP(TEGroupedMLP):
                 local_expert_offset=self.ep_group.rank() * self.num_local_experts,
                 activation_type=self._flashinfer_activation_type.value,
                 out=(NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None),
-                token_capacity=self._flashinfer_mxfp8_token_capacity,
-                use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
             )
             return output, None
         output = fused_moe.cutlass_fused_moe(
@@ -1903,6 +1929,58 @@ class InferenceGroupedMLP(TEGroupedMLP):
             # token_combine() copies it into the symmetric FP32 buffer.
             output=None,
         )[0]
+        return output, None
+
+    def _free_canonical_expert_weights(self):
+        """Release the canonical expert weights and the per-expert views that keep them alive.
+
+        BF16 experts are TE params viewing the stacked buffers; MXFP8 experts are MXFP8Tensors
+        (or params wrapping one) viewing the stacked data and scales.
+        """
+        for linear in (self.linear_fc1, self.linear_fc2):
+            for i in range(self.num_local_experts):
+                param = getattr(linear, f"weight{i}")
+                mxfp8 = param.data if isinstance(getattr(param, "data", None), MXFP8Tensor) else param
+                if isinstance(mxfp8, MXFP8Tensor):
+                    mxfp8.data = mxfp8.data.new_empty(0)
+                    mxfp8.scale = mxfp8.scale.new_empty(0)
+                else:
+                    param.data = torch.empty(0, dtype=param.dtype, device=param.device)
+        self._fc1_weight = None
+        self._fc2_weight = None
+        self._canonical_expert_weights_consumed = True
+
+    def _trtllm_routed_forward(self, hidden_states, probs, routing_map):
+        """FlashInfer TRT-LLM routed MoE (BF16 or MXFP8 experts) on the host-known bound of
+        gathered rows."""
+        assert self._activation_clamp_scale is None, (
+            "activation_func_tanh_clamp_scale is not supported by trtllm_bf16_routed."
+        )
+        assert routing_map is not None, "routing_map is required for trtllm_bf16_routed."
+        # NVLS: the host-known row bound the context sets each step (see
+        # DynamicInferenceContext._ep_moe_row_bound); rows past it are never touched. The NCCL
+        # dispatcher hands over exactly the gathered tokens.
+        rows = hidden_states.shape[0]
+        out = NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None
+        if out is not None:
+            rows = min(rows, InferenceAllGatherDispatcherBase._get_host_valid_tokens_estimate())
+        # The NVLS dispatcher gathers routing already packed (pack_routing before the AGV);
+        # the NCCL dispatcher hands over int64 ids + fp32 probs.
+        if routing_map.dtype != torch.int32:
+            routing_map = pack_routing(routing_map[:rows].contiguous(), probs[:rows].contiguous())
+        output = trtllm_routed_moe_forward(
+            hidden_states,
+            routing_map,
+            self._trtllm_fc1_weight,
+            self._trtllm_fc2_weight,
+            num_experts=self.num_local_experts * self.ep_group.size(),
+            local_expert_offset=self.ep_group.rank() * self.num_local_experts,
+            intermediate_size=self._trtllm_intermediate_size,
+            activation_type=self._flashinfer_activation_type.value,
+            rows=rows,
+            out=out,
+            valid_tokens=InferenceAllGatherDispatcherBase._valid_tokens(),
+        )
         return output, None
 
     def _batch_invariant_kwargs(self) -> Optional[EPInvariantCombineArgs]:
@@ -1981,6 +2059,11 @@ class InferenceGroupedMLP(TEGroupedMLP):
         """
 
         if not InferenceMode.is_active():
+            assert not self._canonical_expert_weights_consumed, (
+                "The trtllm_bf16_routed backend freed the canonical expert weights after "
+                "converting them to TRT-LLM's layout; this module can no longer run training "
+                "or refit."
+            )
             assert (
                 not self.config.fp8
                 or self.config.fp8_recipe != Fp8Recipe.mxfp8
@@ -1996,6 +2079,10 @@ class InferenceGroupedMLP(TEGroupedMLP):
             assert not self.training, "FlashInfer forward path is only used in inference mode."
             return self._flashinfer_forward(
                 permuted_local_hidden_states, routing_map, permuted_probs
+            )
+        elif self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.TRTLLM_BF16_ROUTED:
+            return self._trtllm_routed_forward(
+                permuted_local_hidden_states, permuted_probs, routing_map=routing_map
             )
         elif self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.TORCH:
             return self._mcore_fused_moe_forward(

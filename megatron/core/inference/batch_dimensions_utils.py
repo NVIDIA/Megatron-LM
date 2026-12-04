@@ -212,6 +212,50 @@ class InferenceBatchDimensions:
 
         return adjusted_batch_dim
 
+    @staticmethod
+    def sync_ep_moe_row_bound(
+        local_has_graph: bool,
+        local_eager_token_count: int,
+        ep_group: Optional[torch.distributed.ProcessGroup] = None,
+        ep_zmq_communicator=None,
+    ) -> Tuple[bool, int]:
+        """EP consensus for an MoE kernel that needs a host-side bound on the gathered rows.
+
+        One round trip reduces whether any EP rank has no CUDA graph for its step (then every
+        rank runs eager) and the SUM of the tokens each rank pads to if eager (then the bound).
+
+        Args:
+            local_has_graph: whether a CUDA graph fits this rank's step.
+            local_eager_token_count: tokens this rank pads to if the step runs eager.
+            ep_group: the expert-parallel process group.
+            ep_zmq_communicator: optional AsyncZMQCommunicator over the EP group; the reduction
+                then runs on the CPU, with no GPU kernel or host sync.
+
+        Returns:
+            (any EP rank without a graph, EP-wide sum of the eager token counts).
+        """
+        no_graph = int(not local_has_graph)
+        if get_pg_size(ep_group) <= 1:
+            return bool(no_graph), local_eager_token_count
+        if ep_zmq_communicator is not None:
+            (any_no_graph,), (eager_token_sum,) = ep_zmq_communicator.sync_all_reduce_max_and_sum(
+                (no_graph,), (local_eager_token_count,)
+            )
+        else:
+            device = torch.cuda.current_device()
+            sync_tensor = torch.tensor(
+                [no_graph, local_eager_token_count], dtype=torch.int64, device=device
+            )
+            max_tensor, sum_tensor = sync_tensor[:1].clone(), sync_tensor[1:].clone()
+            torch.distributed.all_reduce(
+                max_tensor, op=torch.distributed.ReduceOp.MAX, group=ep_group
+            )
+            torch.distributed.all_reduce(
+                sum_tensor, op=torch.distributed.ReduceOp.SUM, group=ep_group
+            )
+            any_no_graph, eager_token_sum = int(max_tensor.item()), int(sum_tensor.item())
+        return bool(any_no_graph), eager_token_sum
+
 
 def _batch_invariant_token_align(token_count: int) -> int:
     """Round a CUDA-graph bucket token count UP to a 64-multiple (min 64).

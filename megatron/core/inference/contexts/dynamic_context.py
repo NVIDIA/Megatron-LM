@@ -1046,13 +1046,20 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             and model_config.transformer_impl == "transformer_engine"
         )
 
-        # The FlashInfer MXFP8 token bound (inference_flashinfer_mxfp8_token_capacity) covers
-        # the tokens of all EP ranks, so it is safe only when every EP rank is decoding. The
-        # NVLS dispatcher it requires does not sync that across EP, so sync it per step.
-        self._sync_ep_decode_only = (
-            model_config.inference_flashinfer_mxfp8_token_capacity is not None
+        # The TRT-LLM routed MoE kernel's cost follows the rows it is handed, so under NVLS it
+        # gets a host-known bound on the rows the dispatcher gathers each step (see
+        # _match_graph_with_ep_moe_row_bound): the largest CUDA-graph token count on graphed
+        # steps, the EP-wide token sum on eager ones, and, on a PD decode pool, where every rank
+        # runs the graph sized by the EP-wide max token count, local rows x EP.
+        self._ep_moe_row_bound = (
+            self._nvls_dispatcher
+            and get_pg_size(self.expert_model_parallel_group) > 1
+            and InferenceGroupedGemmBackend.from_config(model_config.inference_grouped_gemm_backend)
+            == InferenceGroupedGemmBackend.TRTLLM_BF16_ROUTED
         )
-        self._ep_decode_only = False
+        # The dispatchers gather each rank's sequence-parallel share of the step's tokens.
+        self._moe_sp_size = tp_size
+        self._moe_ep_size = get_pg_size(self.expert_model_parallel_group)
 
         # We only allow non-decode cuda graphs for the nvls dispatcher
         force_disable_non_decode_cuda_graphs = (
@@ -1102,6 +1109,29 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             )
         )
 
+        if inference_config.disaggregation_role == "prefill":
+            # A PD prefill pool hands each request off after its first token, so it only ever
+            # runs prefill steps: keep the graphs without decode requests (P = max_requests,
+            # D = 0 at every token count, which also cover strict hybrid matching).
+            self.cuda_graph_batch_dimensions_list = [
+                dims for dims in self.cuda_graph_batch_dimensions_list if dims.decode_req_count == 0
+            ]
+        elif inference_config.disaggregation_role == "decode":
+            # A PD decode pool prefills only to recover evicted requests; those steps run eager.
+            self.cuda_graph_batch_dimensions_list = [
+                dims for dims in self.cuda_graph_batch_dimensions_list if dims.prefill_req_count == 0
+            ]
+
+        # MoE row bounds (see _match_graph_with_ep_moe_row_bound): the largest CUDA-graph token
+        # count, and the full dispatcher buffer, as gathered rows across EP.
+        max_graph_tokens = max(
+            (dims.token_count for dims in self.cuda_graph_batch_dimensions_list), default=0
+        )
+        self._moe_graph_rows_bound = max_graph_tokens // self._moe_sp_size * self._moe_ep_size
+        self._moe_full_rows_bound = (
+            self.round_up_tokens(self.max_tokens) // self._moe_sp_size * self._moe_ep_size
+        )
+
         # Allocate per-step dispatcher buffers upfront so update_metadata never
         # triggers an allocation inside a captured CUDA graph.
         #
@@ -1122,6 +1152,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 hidden_size=moe_hidden_size,
                 tp_ep_group=self.expert_tensor_and_model_parallel_group,
                 ep_invariant_combine=model_config.moe_ep_invariant_combine,
+                packed_routing=self._ep_moe_row_bound,
             )
 
         # Pre-allocate the vLLM fused-MoE intermediates so no allocation happens
@@ -2114,9 +2145,80 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             return self.padded_batch_dimensions.prefill_req_count == 0
         return self.num_prefill_requests == 0
 
-    def is_ep_decode_only(self) -> bool:
-        """Return whether every expert-parallel rank runs a decode-only step."""
-        return self._ep_decode_only and self.is_decode_only()
+    def _eager_padded_token_count(self) -> int:
+        """Tokens this step pads to if it runs eager (no CUDA graph).
+
+        Uses the local prefill count rather than is_decode_only(), which reads the previous
+        step's graph state until this step's graph is matched.
+        """
+        if self.num_prefill_requests == 0:
+            if self.num_speculative_tokens > 0:
+                padded_decode_req_count = min(
+                    self.max_requests, self.round_up_requests(self.num_decode_requests)
+                )
+                return padded_decode_req_count * (self.num_speculative_tokens + 1)
+            return min(
+                self.max_tokens, self.max_requests, self.round_up_tokens(self.active_token_count)
+            )
+        return min(self.max_tokens, self.round_up_tokens(self.active_token_count))
+
+    def _match_graph_with_ep_moe_row_bound(
+        self, batch_dimensions: InferenceBatchDimensions
+    ) -> Optional[InferenceBatchDimensions]:
+        """CUDA graph for this step, and the MoE row bound, under the TRT-LLM routed MoE.
+
+        The bound is the host's ceiling on the rows the NVLS dispatcher gathers; the kernel
+        processes that many rows, the dispatcher masks the rest of its routing buffer.
+
+        - PD decode pool: every EP rank runs the graph sized by the EP-wide max token count
+          (the same match the NCCL dispatcher uses), so local rows x EP is exact. When any
+          rank prefills (eviction recovery), every rank runs eager under the full buffer.
+        - Otherwise (aggregated, PD prefill pool): one EP consensus per step. If every rank
+          has a graph, each runs its own under the largest CUDA-graph token count x EP; if any
+          rank has none, every rank runs eager under the EP-wide sum of its token counts.
+
+        Returns:
+            The CUDA graph to run, or None to run eager.
+        """
+        decode_pool = self.config.disaggregation_role == "decode"
+        if self.is_creating_cuda_graphs:
+            # Capture is lockstep across EP: every rank records the same graph.
+            graph = CUDAGraphBatchDimensionBuilder.match_graph_config(
+                batch_dimensions,
+                self.cuda_graph_batch_dimensions_list,
+                strict=self.is_hybrid_model,
+                match_ep_token_counts=False,
+            )
+            rows_bound = None if decode_pool else self._moe_graph_rows_bound
+        elif decode_pool:
+            graph = CUDAGraphBatchDimensionBuilder.match_graph_config(
+                batch_dimensions,
+                self.cuda_graph_batch_dimensions_list,
+                strict=self.is_hybrid_model,
+                ep_group=self.expert_model_parallel_group,
+                match_ep_token_counts=True,
+                ep_zmq_communicator=self._ep_zmq_communicator,
+            )
+            rows_bound = None if graph is not None else self._moe_full_rows_bound
+        else:
+            local_graph = CUDAGraphBatchDimensionBuilder.match_graph_config(
+                batch_dimensions,
+                self.cuda_graph_batch_dimensions_list,
+                strict=self.is_hybrid_model,
+                match_ep_token_counts=False,
+            )
+            any_no_graph, eager_token_sum = InferenceBatchDimensions.sync_ep_moe_row_bound(
+                local_graph is not None,
+                self._eager_padded_token_count(),
+                ep_group=self.expert_model_parallel_group,
+                ep_zmq_communicator=self._ep_zmq_communicator,
+            )
+            if any_no_graph:
+                graph, rows_bound = None, eager_token_sum // self._moe_sp_size
+            else:
+                graph, rows_bound = local_graph, self._moe_graph_rows_bound
+        NVLSAllGatherVDispatcher.set_host_rows_bound(rows_bound)
+        return graph
 
     def using_cuda_graph_this_step(self) -> bool:
         """Returns True if cuda graphs are being used for this step."""
@@ -2990,28 +3092,17 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         self.batch_dimensions = batch_dimensions
 
-        best_graph = CUDAGraphBatchDimensionBuilder.match_graph_config(
-            batch_dimensions,
-            self.cuda_graph_batch_dimensions_list,
-            strict=self.is_hybrid_model,
-            ep_group=self.expert_model_parallel_group,
-            match_ep_token_counts=self._nccl_ep_dispatcher or self._training_ep_dispatcher,
-            ep_zmq_communicator=self._ep_zmq_communicator,
-        )
-        if self._sync_ep_decode_only:
-            self._ep_decode_only = (
-                InferenceBatchDimensions.adjust_batch_dims_for_expert_parallelism(
-                    batch_dimensions,
-                    ep_group=self.expert_model_parallel_group,
-                    ep_zmq_communicator=self._ep_zmq_communicator,
-                )
-                is not None
+        if self._ep_moe_row_bound:
+            best_graph = self._match_graph_with_ep_moe_row_bound(batch_dimensions)
+        else:
+            best_graph = CUDAGraphBatchDimensionBuilder.match_graph_config(
+                batch_dimensions,
+                self.cuda_graph_batch_dimensions_list,
+                strict=self.is_hybrid_model,
+                ep_group=self.expert_model_parallel_group,
+                match_ep_token_counts=self._nccl_ep_dispatcher or self._training_ep_dispatcher,
+                ep_zmq_communicator=self._ep_zmq_communicator,
             )
-            # Decode graphs may have been captured with the token bound, so a decode-only
-            # rank must not replay one while another EP rank is prefilling.
-            if not self._ep_decode_only and best_graph is not None:
-                if best_graph.prefill_req_count == 0:
-                    best_graph = None
         self._using_cuda_graph_this_step = best_graph is not None
 
         if construct_graph_dimensions is not None:
@@ -3020,24 +3111,16 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if self.using_cuda_graph_this_step():
             self.padded_batch_dimensions = best_graph
         else:
+            padded_token_count = self._eager_padded_token_count()
             if self.is_decode_only():
                 if self.num_speculative_tokens > 0:
                     padded_decode_req_count = min(
                         self.max_requests, self.round_up_requests(self.num_decode_requests)
                     )
-                    padded_token_count = padded_decode_req_count * (self.num_speculative_tokens + 1)
                 else:
-                    padded_token_count = min(
-                        self.max_tokens,
-                        self.max_requests,
-                        self.round_up_tokens(self.active_token_count),
-                    )
                     padded_decode_req_count = padded_token_count
                 padded_prefill_req_count = 0
             else:
-                padded_token_count = min(
-                    self.max_tokens, self.round_up_tokens(self.active_token_count)
-                )
                 target_padding_req_count = min(
                     self.max_requests,
                     self.round_up_requests(self.total_request_count - self.paused_request_count),
