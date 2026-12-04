@@ -8,7 +8,7 @@ import torch
 from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.ops.norm.liger_norm import LigerRMSNorm
-from megatron.core.transformer import ModuleSpec
+from megatron.core.transformer import MLATransformerConfig, ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
 from megatron.training.models.hybrid import (
@@ -191,6 +191,30 @@ class TestHybridModelConfigSetAttr:
     def test_proxied_write_does_not_shadow_on_self(self):
         self.config.hidden_size = 2048
         assert "hidden_size" not in self.config.__dict__
+
+    def test_rotary_fields_view_an_mla_transformer_config(self):
+        """MLA declares rotary_base / rotary_percent too: defaults keep its values, and the
+        outer names read and write them, also across serialization."""
+        mla = MLATransformerConfig(
+            num_layers=2,
+            hidden_size=12,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            q_lora_rank=32,
+            kv_lora_rank=32,
+            qk_head_dim=128,
+            v_head_dim=128,
+            qk_pos_emb_head_dim=64,
+            rotary_base=50000.0,
+            rotary_percent=0.5,
+        )
+        config = HybridModelConfig(transformer=mla, vocab_size=32000)
+        assert (config.rotary_base, config.rotary_percent) == (50000.0, 0.5)
+        restored = HybridModelConfig.from_dict(config.as_dict())
+        restored_mla = restored.transformer
+        assert (restored_mla.rotary_base, restored_mla.rotary_percent) == (50000.0, 0.5)
+        restored.rotary_base = 60000.0
+        assert restored_mla.rotary_base == 60000.0
 
 
 # class TestHybridModelConfigFinalize:

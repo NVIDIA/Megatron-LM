@@ -41,6 +41,22 @@ def _make_gpt_config(**kwargs):
     return GPTModelConfig(**defaults)
 
 
+def _make_mla_transformer(**kwargs):
+    defaults = dict(
+        num_layers=2,
+        hidden_size=12,
+        num_attention_heads=4,
+        use_cpu_initialization=True,
+        q_lora_rank=32,
+        kv_lora_rank=32,
+        qk_head_dim=128,
+        v_head_dim=128,
+        qk_pos_emb_head_dim=64,
+    )
+    defaults.update(kwargs)
+    return MLATransformerConfig(**defaults)
+
+
 def _make_dispatch_config(**transformer_kwargs):
     """Build a Mock config for ``default_layer_spec`` dispatch tests.
 
@@ -413,6 +429,32 @@ class TestGPTModelConfigSetAttr:
         GPTModelConfig(transformer=mla, vocab_size=32000, rotary_base=500000, rotary_percent=0.5)
         assert mla.rotary_base == 500000
         assert mla.rotary_percent == 0.5
+
+    def test_default_rotary_fields_keep_the_mla_values(self):
+        """Wrapping an MLA config must not reset its rotary settings to the outer defaults."""
+        mla = _make_mla_transformer(rotary_base=50000.0, rotary_percent=0.5)
+        config = GPTModelConfig(transformer=mla, vocab_size=32000)
+        assert (mla.rotary_base, mla.rotary_percent) == (50000.0, 0.5)
+        assert (config.rotary_base, config.rotary_percent) == (50000.0, 0.5)
+
+    def test_rotary_fields_view_the_mla_values(self):
+        mla = _make_mla_transformer(rotary_base=50000.0)
+        config = GPTModelConfig(transformer=mla, vocab_size=32000)
+        mla.rotary_base = 60000.0
+        assert config.rotary_base == 60000.0
+        config.rotary_base = 10000  # An explicit assignment of the default still reaches MLA.
+        assert mla.rotary_base == 10000
+
+    def test_round_trip_keeps_the_mla_rotary_values(self):
+        mla = _make_mla_transformer(rotary_base=50000.0, rotary_percent=0.5)
+        data = GPTModelConfig(transformer=mla, vocab_size=32000).as_dict()
+        assert (data["rotary_base"], data["rotary_percent"]) == (50000.0, 0.5)
+        restored = GPTModelConfig.from_dict(data).transformer
+        assert (restored.rotary_base, restored.rotary_percent) == (50000.0, 0.5)
+        # Configs saved before the outer fields viewed the MLA values recorded the outer defaults.
+        data["rotary_base"], data["rotary_percent"] = 10000, 1.0
+        restored = GPTModelConfig.from_dict(data).transformer
+        assert (restored.rotary_base, restored.rotary_percent) == (50000.0, 0.5)
 
 
 class TestGPTModelConfigFinalize:

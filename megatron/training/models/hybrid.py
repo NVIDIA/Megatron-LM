@@ -24,7 +24,13 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import Float16Module, MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.training.models.base import ModelBuilder, ModelConfig, compose_hooks
+from megatron.training.models.base import (
+    ModelBuilder,
+    ModelConfig,
+    TransformerSharedField,
+    compose_hooks,
+    is_transformer_shared_field,
+)
 from megatron.training.models.dist_utils import unimodal_build_distributed_models
 from megatron.training.models.transforms import ModelTransformConfig
 from megatron.training.vocab_utils import calculate_padded_vocab_size
@@ -68,8 +74,9 @@ class HybridModelConfig(ModelConfig):
     """
     # HybridModel with no attention has no need for position embeddings, so none is default
     position_embedding_type: Literal["learned_absolute", "rope", "none"] = "none"
-    rotary_percent: float = 1.0
-    rotary_base: int = 10000
+    # An MLA transformer config declares these too; then they are views of its values.
+    rotary_percent: float = TransformerSharedField(1.0)
+    rotary_base: int = TransformerSharedField(10000)
     seq_len_interpolation_factor: float | None = None
     make_vocab_size_divisible_by: int = 128
     hybrid_stack_spec: ModuleSpec | None = None
@@ -110,6 +117,10 @@ class HybridModelConfig(ModelConfig):
 
     @override
     def __setattr__(self, name: str, value: Any, /) -> None:
+        if is_transformer_shared_field(type(self), name):
+            # The field's descriptor keeps this value and the transformer config's in step.
+            super().__setattr__(name, value)
+            return
         # Use object.__getattribute__ to avoid triggering __getattr__ while
         # `transformer` may not yet exist (e.g. during dataclass __init__).
         try:
