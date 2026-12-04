@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import enum
+import functools
 import importlib
 import inspect
 import io
@@ -539,16 +540,52 @@ def _get_should_context_be_quantized_params(
         )
 
 
+def _is_te_graph_capture_without_weight_cache_flag(config) -> bool:
+    """Whether TE is capturing a chunk-wise CUDA graph (its warm-up passes included) that
+    nothing tells which microbatch it replays.
+
+    A replay runs none of the module's Python: the graph keeps whatever ``is_first_microbatch``
+    selected while it was captured. With a model-wide FP8 / FP4 recipe the capture turns on
+    TE's weight caching (``fp8_weight_caching`` in ``TECudaGraphHelper``): TE then ignores the
+    Python flag, records the weight quantization behind a GPU flag and sets that flag from
+    every replay. A model whose modules are quantized only through ``quant_recipe`` gets no such
+    flag. The ``False`` its earlier eager passes left behind would make the capture record a
+    read of the cached quantized weights and no quantization, so every replay would compute
+    with the weights the last eager first microbatch quantized, whatever the optimizer did
+    since.
+    """
+    # Per-layer Transformer Engine graphs (cuda_graph_impl="transformer_engine") take the same
+    # route to the same staleness; this keeps their behaviour as it is.
+    if getattr(config, 'cuda_graph_impl', 'none') != 'chunk_wise':
+        return False
+    # Lazy import: cuda_graphs imports this module at import time (through transformer_config
+    # and the megatron.core.tensor_parallel package), so a module-level import is circular.
+    from megatron.core.transformer.cuda_graphs import is_graph_capturing
+
+    if not is_graph_capturing():
+        return False
+    # TE 2.15 moved the flag onto quantization_state and had no getter for a few releases.
+    get_flag = getattr(FP8GlobalStateManager, 'get_skip_fp8_weight_update_tensor', None)
+    if get_flag is not None:
+        return get_flag() is None
+    return FP8GlobalStateManager.quantization_state.skip_fp8_weight_update_tensor is None
+
+
 def _resolve_is_first_microbatch(module) -> Optional[bool]:
     """The value to pass TE, or ``None`` meaning "no opinion, just accumulate".
 
     A ``True`` tells TE the gradient is fresh, so backward writes over ``main_grad`` instead of
     adding into it. Pass the flag on only when it can be trusted.
+
+    ``None`` also keeps TE from caching the quantized weights: it quantizes them in every
+    forward. A CUDA graph captured without TE's weight-cache flag needs exactly that, so that
+    each replay quantizes the weights the optimizer last wrote.
     """
     if (
         module.disable_parameter_transpose_cache
         or not is_first_microbatch_tracked(module.config)
         or getattr(module, 'is_repeated_layer', False)
+        or _is_te_graph_capture_without_weight_cache_flag(module.config)
     ):
         return None
     return module.is_first_microbatch
@@ -1711,7 +1748,10 @@ class TERMSNormDuplicatedLinear(te.pytorch.LayerNormLinear):
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Apply RMSNorm followed by the duplicated linear projection."""
         _is_first_microbatch = (
-            None if self.disable_parameter_transpose_cache else self.is_first_microbatch
+            None
+            if self.disable_parameter_transpose_cache
+            or _is_te_graph_capture_without_weight_cache_flag(self.config)
+            else self.is_first_microbatch
         )
         quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
         with quant_context:
@@ -2521,6 +2561,11 @@ class TEGatedDeltaNetAttention(torch.nn.Module):
 _te_dpa_supports_softcap = (
     "softcap" in inspect.signature(te.pytorch.DotProductAttention.__init__).parameters
 )
+_te_dpa_supports_no_load_balance = (
+    hasattr(getattr(te.pytorch, "CPLoadBalancingStrategy", None), "NO_LOAD_BALANCE")
+    and "load_balancing_strategy"
+    in inspect.signature(te.pytorch.DotProductAttention.set_context_parallel_group).parameters
+)
 
 
 class TEDotProductAttention(te.pytorch.DotProductAttention):
@@ -2729,6 +2774,11 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             # TE 2.9.0 introduces return_max_logit for qk-clip getting the max attention logits
             extra_kwargs["return_max_logit"] = True
             self.current_max_attn_logits = None
+            # A chunk-wise (whole-block) CUDA graph replay runs none of this module's Python:
+            # the statistic then has to live in a tensor the captured forward updates in place.
+            self._accumulate_max_attn_logits_in_place = (
+                getattr(config, "cuda_graph_impl", "none") == "chunk_wise"
+            )
 
         super().__init__(
             num_attention_heads=self.config.num_attention_heads,
@@ -2745,6 +2795,54 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             tp_group=pg_collection.tp,
             layer_number=layer_number,
             **extra_kwargs,
+        )
+
+        if self.config.attention_cp_layout == "contiguous":
+            self.fused_attention.register_forward_hook(
+                self._make_fused_cp_grad_contiguous, with_kwargs=True
+            )
+            cp_comm_type = cp_comm_type or self.cp_comm_type
+            cp_groups = self.cp_group if isinstance(self.cp_group, list) else [self.cp_group]
+            if any(get_pg_size(group) > 1 for group in cp_groups):
+                if cp_comm_type != "all_gather":
+                    raise ValueError("Contiguous attention CP requires cp_comm_type='all_gather'.")
+                if not _te_dpa_supports_no_load_balance:
+                    raise RuntimeError(
+                        "Contiguous attention CP requires a Transformer Engine build with "
+                        "CPLoadBalancingStrategy.NO_LOAD_BALANCE support."
+                    )
+                if self.attention_type != "self":
+                    raise ValueError("Contiguous attention CP only supports self-attention.")
+            self.set_context_parallel_group(
+                self.cp_group, self.cp_global_ranks, self.cp_stream, cp_comm_type
+            )
+
+    @staticmethod
+    def _make_fused_cp_grad_contiguous(_module, _inputs, kwargs, output):
+        """Work around TE's fused THD all-gather backward ignoring gradient strides."""
+        if (
+            kwargs.get("qkv_layout", "").startswith("t")
+            and kwargs.get("cp_comm_type") == "all_gather"
+            and get_pg_size(kwargs.get("cp_group")) > 1
+        ):
+            output = output[0] if isinstance(output, tuple) else output
+            if output.requires_grad:
+                output.register_hook(lambda grad: grad.contiguous())
+
+    def set_context_parallel_group(
+        self, cp_group, cp_global_ranks, cp_stream, cp_comm_type="p2p", load_balancing_strategy=None
+    ):
+        """Keep TE's partition strategy consistent when a caller rebinds the CP group."""
+        cp_groups = cp_group if isinstance(cp_group, list) else [cp_group]
+        if self.config.attention_cp_layout == "contiguous" and any(
+            get_pg_size(group) > 1 for group in cp_groups
+        ):
+            load_balancing_strategy = te.pytorch.CPLoadBalancingStrategy.NO_LOAD_BALANCE
+        kwargs = {}
+        if load_balancing_strategy is not None:
+            kwargs["load_balancing_strategy"] = load_balancing_strategy
+        super().set_context_parallel_group(
+            cp_group, cp_global_ranks, cp_stream, cp_comm_type, **kwargs
         )
 
     @contextmanager
@@ -2765,11 +2863,11 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             if runtime_cp_group.size() == 1:
                 # Dynamic CP metadata retains the singleton group, while TE
                 # must see CP disabled for this microbatch.
-                super().set_context_parallel_group(None, None, None, self.cp_comm_type)
+                self.set_context_parallel_group(None, None, None, self.cp_comm_type)
             else:
                 if TEDotProductAttention.cp_stream is None:
                     TEDotProductAttention.cp_stream = torch.cuda.Stream()
-                super().set_context_parallel_group(
+                self.set_context_parallel_group(
                     runtime_cp_group,
                     torch.distributed.get_process_group_ranks(runtime_cp_group),
                     TEDotProductAttention.cp_stream,
@@ -2778,14 +2876,41 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             yield
         finally:
             if original_cp_group is None or original_cp_group.size() == 1:
-                super().set_context_parallel_group(None, None, None, self.cp_comm_type)
+                self.set_context_parallel_group(None, None, None, self.cp_comm_type)
             else:
-                super().set_context_parallel_group(
+                self.set_context_parallel_group(
                     original_cp_group,
                     original_cp_global_ranks,
                     TEDotProductAttention.cp_stream,
                     self.cp_comm_type,
                 )
+
+    @property
+    def current_max_attn_logits(self):
+        """Largest attention logit per head since the last reset; ``None`` when there is none.
+
+        Eager forwards rebind this value, and the QK-clip consumers reset it by assigning
+        ``None``. A chunk-wise CUDA graph replay runs no Python, so with
+        ``cuda_graph_impl="chunk_wise"`` the forward keeps the statistic in one persistent
+        tensor that it updates in place (an operation every replay repeats); this property
+        then returns that tensor and a reset refills it with ``-inf``, which the consumers
+        treat like a value below every threshold.
+        """
+        accumulator = self.__dict__.get("_max_attn_logits_accumulator")
+        if accumulator is not None:
+            return accumulator
+        return self.__dict__.get("_current_max_attn_logits")
+
+    @current_max_attn_logits.setter
+    def current_max_attn_logits(self, value):
+        accumulator = self.__dict__.get("_max_attn_logits_accumulator")
+        if accumulator is None:
+            self.__dict__["_current_max_attn_logits"] = value
+        elif value is None:
+            accumulator.fill_(float("-inf"))
+        else:
+            # The graphs address the accumulator: keep the tensor, take the values.
+            accumulator.copy_(value)
 
     def forward(
         self,
@@ -2854,6 +2979,48 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 packed_seq_kwargs["cu_seqlens_kv"] = packed_seq_kwargs["cu_seqlens_kv_padded"]
         qkv_format = packed_seq_kwargs.get('qkv_format', self.qkv_format)
 
+        if self.config.attention_cp_layout == "contiguous" and get_pg_size(self.cp_group) > 1:
+            if attention_bias is not None:
+                raise ValueError("Contiguous attention CP does not support attention bias.")
+            if qkv_format == "sbhd":
+                if attn_mask_type != AttnMaskType.causal:
+                    raise ValueError(
+                        "Padded contiguous attention CP requires THD sequence metadata."
+                    )
+                # Adapt dense inputs to the THD format required by TE's no-load-balance CP.
+                from transformer_engine.pytorch.attention.dot_product_attention.utils import (
+                    get_full_cu_seqlens,
+                )
+
+                seq_length = query.size(0) * self.cp_group.size()
+                cu_seqlens = get_full_cu_seqlens(1, seq_length, query.device)
+                sample_params = PackedSeqParams(
+                    qkv_format="thd",
+                    cu_seqlens_q=cu_seqlens,
+                    cu_seqlens_kv=cu_seqlens,
+                    cu_seqlens_q_padded=cu_seqlens,
+                    cu_seqlens_kv_padded=cu_seqlens,
+                    max_seqlen_q=seq_length,
+                    max_seqlen_kv=seq_length,
+                    pad_between_seqs=False,
+                )
+                outputs = [
+                    self._forward(
+                        q.contiguous(),
+                        k.contiguous(),
+                        v.contiguous(),
+                        None,
+                        attn_mask_type,
+                        packed_seq_params=sample_params,
+                        num_splits=num_splits,
+                        bf16_backward=bf16_backward,
+                    )
+                    for q, k, v in zip(query.unbind(1), key.unbind(1), value.unbind(1))
+                ]
+                return outputs[0].unsqueeze(1) if len(outputs) == 1 else torch.stack(outputs, dim=1)
+            if qkv_format != "thd":
+                raise ValueError("Contiguous attention CP requires SBHD or THD input.")
+
         attention_bias_kwargs = {}
         if attention_bias is not None:
             assert is_te_min_version("1.2.0"), (
@@ -2905,7 +3072,15 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 batch_max_attention_logits = batch_max_attention_logits.detach()
 
                 # Update QK_Clip balancing eta
-                if self.current_max_attn_logits is None:
+                if self._accumulate_max_attn_logits_in_place:
+                    accumulator = self.__dict__.get("_max_attn_logits_accumulator")
+                    if accumulator is None:
+                        # Created by an eager pass: the warm-up steps, or the eager passes
+                        # make_graphed_callables() runs before it captures.
+                        accumulator = torch.full_like(batch_max_attention_logits, float("-inf"))
+                        self.__dict__["_max_attn_logits_accumulator"] = accumulator
+                    accumulator.copy_(torch.maximum(accumulator, batch_max_attention_logits))
+                elif self.current_max_attn_logits is None:
                     self.current_max_attn_logits = batch_max_attention_logits
                 else:
                     self.current_max_attn_logits = torch.max(
@@ -4339,6 +4514,9 @@ try:
     _TE_FUSED_PARALLEL_CE_RETURN_ARGMAX = (
         "return_argmax" in inspect.signature(parallel_cross_entropy).parameters
     )
+    _TE_FUSED_PARALLEL_CE_GRAD_QUANTIZER = (
+        "grad_quantizer" in inspect.signature(parallel_cross_entropy).parameters
+    )
     current_te_version = get_te_version()
 
     def te_parallel_cross_entropy(
@@ -4348,11 +4526,15 @@ try:
         is_cg_capturable: bool = False,
         overwrite_input: bool = True,
         return_argmax: bool = False,
+        grad_fp8_format: Optional[str] = None,
     ):
         """Wrapper function for TE's Cross Entropy Loss kernel
 
         With ``return_argmax``, returns ``(loss, argmax)``: the argmax of each row over the full
         vocabulary, found by the loss kernel, or None if this TE version cannot return it.
+
+        With ``grad_fp8_format`` ('e4m3' or 'e5m2'), backward returns the gradient of the logits
+        as an MXFP8 tensor in that format, for an MXFP8 LM head.
         """
         parallel_cross_entropy_kwargs = {
             "label_smoothing": 0.0,
@@ -4368,11 +4550,29 @@ try:
             parallel_cross_entropy_kwargs["is_cg_capturable"] = is_cg_capturable
             # According to TE CrossEntropyFunction, ignore_idx defaults to -100
             parallel_cross_entropy_kwargs["ignore_idx"] = -100
+        if grad_fp8_format is not None:
+            parallel_cross_entropy_kwargs["grad_quantizer"] = _mxfp8_grad_quantizer(grad_fp8_format)
         if return_argmax:
             if not _TE_FUSED_PARALLEL_CE_RETURN_ARGMAX:
                 return parallel_cross_entropy(logits, labels, **parallel_cross_entropy_kwargs), None
             parallel_cross_entropy_kwargs["return_argmax"] = True
         return parallel_cross_entropy(logits, labels, **parallel_cross_entropy_kwargs)
+
+    @functools.lru_cache(maxsize=None)
+    def _mxfp8_grad_quantizer(grad_fp8_format: str):
+        """MXFP8 quantizer (row-wise and column-wise) for the gradient of the logits."""
+        if not _TE_FUSED_PARALLEL_CE_GRAD_QUANTIZER:
+            raise RuntimeError(
+                "An MXFP8 cross entropy gradient (cross_entropy_mxfp8_grad) requires a "
+                "Transformer Engine whose parallel_cross_entropy accepts grad_quantizer."
+            )
+        import transformer_engine_torch as tex
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+        fp8_dtypes = {"e4m3": tex.DType.kFloat8E4M3, "e5m2": tex.DType.kFloat8E5M2}
+        if grad_fp8_format not in fp8_dtypes:
+            raise ValueError(f"grad_fp8_format must be 'e4m3' or 'e5m2', got {grad_fp8_format!r}")
+        return MXFP8Quantizer(fp8_dtypes[grad_fp8_format], rowwise=True, columnwise=True)
 
 except ImportError:
     te_parallel_cross_entropy = None  # type: ignore[assignment, misc]
@@ -4386,10 +4586,13 @@ def te_cross_entropy(
     cuda_graph_capturable: bool = False,
     overwrite_input: bool = True,
     return_argmax: bool = False,
+    grad_fp8_format: str | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
     """Adapt TE cross entropy to the backend target signature and required label stride.
 
     With ``return_argmax``, returns ``(loss, argmax)`` as ``te_parallel_cross_entropy`` does.
+    With ``grad_fp8_format``, backward returns an MXFP8 gradient of the logits, as
+    ``te_parallel_cross_entropy`` does.
     """
     if te_parallel_cross_entropy is None:
         raise RuntimeError("Trying to use a TE block when it's not present.")
@@ -4401,6 +4604,7 @@ def te_cross_entropy(
         cuda_graph_capturable,
         overwrite_input=overwrite_input,
         return_argmax=return_argmax,
+        grad_fp8_format=grad_fp8_format,
     )
 
 
