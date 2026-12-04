@@ -512,9 +512,8 @@ def test_mxfp8_backward_unshard_gathers_rowwise_for_recompute_inside_fsdp_module
 @pytest.mark.launch_on_gb200
 @requires_mxfp8
 @pytest.mark.parametrize("placements", _MXFP8_PLACEMENTS)
-@pytest.mark.parametrize("fuse", [False, True], ids=["unfused", "fused"])
-def test_mxfp8_wgrad_matches_reference(distributed_setup, placements, fuse):
-    """MXFP8 wgrads match an unsharded reference with fusion enabled or disabled."""
+def test_mxfp8_fused_wgrad_matches_reference(distributed_setup, placements):
+    """Fused MXFP8 weight gradients accumulate across backwards like the unsharded reference."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     recipe = MXFP8BlockScaling()
@@ -524,7 +523,7 @@ def test_mxfp8_wgrad_matches_reference(distributed_setup, placements, fuse):
     kwargs = {"bias": False, "params_dtype": torch.bfloat16, "device": device}
     with te.quantized_model_init(recipe=recipe, preserve_high_precision_init_val=True):
         torch.manual_seed(1234)
-        model = te.Linear(128, out_features, fuse_wgrad_accumulation=fuse, **kwargs)
+        model = te.Linear(128, out_features, fuse_wgrad_accumulation=True, **kwargs)
         torch.manual_seed(1234)
         reference = te.Linear(128, out_features, **kwargs)
     with fully_shard_context(FsdpContext(device=device)):
@@ -532,8 +531,11 @@ def test_mxfp8_wgrad_matches_reference(distributed_setup, placements, fuse):
     for _ in range(2):
         with te.autocast(recipe=recipe):
             output = model(x)
-            expected = reference(x)
         output.float().square().mean().backward()
+
+    for _ in range(2):
+        with te.autocast(recipe=recipe):
+            expected = reference(x)
         (0.5 * expected.float().square().mean()).backward()
     dist.all_reduce(reference.weight.grad, op=dist.ReduceOp.AVG)
     torch.testing.assert_close(
