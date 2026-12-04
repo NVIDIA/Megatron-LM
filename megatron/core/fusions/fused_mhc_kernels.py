@@ -17,7 +17,7 @@ Four fused operations:
 Determinism:
   The native, Triton, and cuTile backends are currently tagged ``unknown``.
   Numerical and gradient parity are covered, but bit-exact repeatability has
-  not been certified. The accelerated backends use timing-based autotuning.
+  not been certified. cuTile uses fixed launch configurations in deterministic mode.
 """
 
 import logging
@@ -32,9 +32,15 @@ import torch
 from torch import Tensor
 
 from megatron.core._rank_utils import log_single_rank, safe_get_rank
+from megatron.core.tuning.policy import use_deterministic_mode
 
 logger = logging.getLogger(__name__)
 LOG2E = math.log2(math.e)
+
+
+def _cutile_autotune_enabled(deterministic: bool) -> bool:
+    """Use timed configurations only when both the model and runtime permit them."""
+    return _CUTILE_EXPERIMENTAL_AVAILABLE and not (deterministic or use_deterministic_mode())
 
 
 def _env_flag(name: str) -> bool:
@@ -1070,6 +1076,7 @@ if _CUTILE_AVAILABLE:
         num_iterations: int,
         eps: float = 1e-6,
         out_dtype: Optional[torch.dtype] = None,
+        deterministic: bool = False,
     ) -> Tuple[Tensor, Tensor]:
         original_shape = input_logits.shape
         hc = original_shape[-1]
@@ -1083,9 +1090,10 @@ if _CUTILE_AVAILABLE:
         inp = input_logits.view(N_batch, hc, hc)
 
         cache_key = (N_batch, hc, num_iterations)
-        cached = _sinkhorn_fwd_best_cfg.get(cache_key)
+        autotune = _cutile_autotune_enabled(deterministic)
+        cached = _sinkhorn_fwd_best_cfg.get(cache_key) if autotune else None
 
-        if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached is not None or not autotune:
             ts = cached if cached is not None else math.gcd(N_batch, 128)
             ct.launch(
                 stream,
@@ -1118,7 +1126,11 @@ if _CUTILE_AVAILABLE:
         return out.view(original_shape), M_init.view(original_shape)
 
     def _cutile_sinkhorn_bwd(
-        grad_output: Tensor, M_init: Tensor, num_iterations: int, eps: float = 1e-6
+        grad_output: Tensor,
+        M_init: Tensor,
+        num_iterations: int,
+        eps: float = 1e-6,
+        deterministic: bool = False,
     ) -> Tensor:
         original_shape = grad_output.shape
         hc = original_shape[-1]
@@ -1131,7 +1143,8 @@ if _CUTILE_AVAILABLE:
         mi = M_init.view(N_batch, hc, hc)
 
         cache_key = (N_batch, hc, num_iterations)
-        cached = _sinkhorn_bwd_best_cfg.get(cache_key)
+        autotune = _cutile_autotune_enabled(deterministic)
+        cached = _sinkhorn_bwd_best_cfg.get(cache_key) if autotune else None
 
         def _alloc_and_launch(ts):
             ws_M = torch.empty(
@@ -1146,7 +1159,7 @@ if _CUTILE_AVAILABLE:
                 (go, mi, grad_input, ws_M, ws_rs, ws_cs, eps, hc, num_iterations, ts),
             )
 
-        if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached is not None or not autotune:
             ts = cached if cached is not None else math.gcd(N_batch, 128)
             _alloc_and_launch(ts)
         else:
@@ -1480,7 +1493,12 @@ if _CUTILE_AVAILABLE:
     _hpb_bwd_g_hp_hr_best_cfg: dict = {}
 
     def _cutile_h_post_bda_fwd(
-        h_res: Tensor, original_residual: Tensor, h_post: Tensor, x: Tensor, bias: Optional[Tensor]
+        h_res: Tensor,
+        original_residual: Tensor,
+        h_post: Tensor,
+        x: Tensor,
+        bias: Optional[Tensor],
+        deterministic: bool = False,
     ) -> Tensor:
         s, b, n, C = original_residual.shape
         sb = s * b
@@ -1492,7 +1510,8 @@ if _CUTILE_AVAILABLE:
         x_flat = x.view(sb, C)
 
         cache_key = (sb, n, C, bias is not None)
-        cached = _hpb_fwd_best_cfg.get(cache_key)
+        autotune = _cutile_autotune_enabled(deterministic)
+        cached = _hpb_fwd_best_cfg.get(cache_key) if autotune else None
         kernel = _ct_hpb_fwd_bias_kernel if bias is not None else _ct_hpb_fwd_kernel
 
         # Autotune disabled — causes cudaErrorLaunchFailure during training.
@@ -1516,6 +1535,7 @@ if _CUTILE_AVAILABLE:
         x: Tensor,
         bias: Optional[Tensor],
         g_res_out: Optional[Tensor] = None,
+        deterministic: bool = False,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]:
         """Backward of h_post_bda; accumulates g_res into ``g_res_out`` when given."""
         s, b, n, C = original_residual.shape
@@ -1537,9 +1557,10 @@ if _CUTILE_AVAILABLE:
 
         # --- Kernel A: g_x, g_orig (2D grid, no loop) ---
         cache_key_a = ('hpb_bwd_g_x_orig', sb, n, C)
-        cached_a = _hpb_bwd_g_x_orig_best_cfg.get(cache_key_a)
+        autotune = _cutile_autotune_enabled(deterministic)
+        cached_a = _hpb_bwd_g_x_orig_best_cfg.get(cache_key_a) if autotune else None
 
-        if cached_a is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached_a is not None or not autotune:
             if cached_a is not None:
                 ts, tc = cached_a
             else:
@@ -1595,12 +1616,12 @@ if _CUTILE_AVAILABLE:
 
         # --- Kernel B: g_hp, g_hr (1D grid, loops C-tiles) ---
         cache_key_b = ('hpb_bwd_g_hp_hr', sb, n, C, bias is not None)
-        cached_b = _hpb_bwd_g_hp_hr_best_cfg.get(cache_key_b)
+        cached_b = _hpb_bwd_g_hp_hr_best_cfg.get(cache_key_b) if autotune else None
         hp_hr_kernel = (
             _ct_hpb_bwd_g_hp_hr_bias_kernel if bias is not None else _ct_hpb_bwd_g_hp_hr_kernel
         )
 
-        if cached_b is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached_b is not None or not autotune:
             if cached_b is not None:
                 ts, tc = cached_b
             else:
@@ -1894,6 +1915,7 @@ if _CUTILE_AVAILABLE:
         split_k: int,
         out_dtype: torch.dtype,
         lp_dtype: Optional[torch.dtype] = None,
+        deterministic: bool = False,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
         """Launch reduce split-K + compute_h kernel.
 
@@ -1930,7 +1952,8 @@ if _CUTILE_AVAILABLE:
 
         default_tm = _default_reduce_compute_h_tile_m(M)
         cache_key = (M, N, K, n, split_k)
-        cached = _reduce_compute_h_best_cfg.get(cache_key)
+        autotune = _cutile_autotune_enabled(deterministic)
+        cached = _reduce_compute_h_best_cfg.get(cache_key) if autotune else None
 
         def _make_args(tm):
             return (
@@ -1960,7 +1983,7 @@ if _CUTILE_AVAILABLE:
                 int(store_lp),
             )
 
-        if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached is not None or not autotune:
             tm = cached if cached is not None else default_tm
             ct.launch(stream, (math.ceil(M / tm),), _ct_reduce_compute_h_kernel, _make_args(tm))
         else:
@@ -1995,6 +2018,7 @@ if _CUTILE_AVAILABLE:
         eps: float,
         compute_h_eps: float,
         lp_dtype: Optional[torch.dtype] = None,
+        deterministic: bool = False,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
         """Fused proj_rms + compute_h forward.
 
@@ -2022,9 +2046,10 @@ if _CUTILE_AVAILABLE:
         stream = torch.cuda.current_stream()
 
         cache_key = (M, N, K)
-        cached = _proj_rms_fwd_best_cfg.get(cache_key)
+        autotune = _cutile_autotune_enabled(deterministic)
+        cached = _proj_rms_fwd_best_cfg.get(cache_key) if autotune else None
 
-        if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached is not None or not autotune:
             if cached is not None:
                 tm, tn, tk, split_k = cached
             else:
@@ -2153,6 +2178,7 @@ if _CUTILE_AVAILABLE:
             split_k,
             torch.promote_types(x.dtype, weight.dtype),
             lp_dtype,
+            deterministic=deterministic,
         )
 
     # -- Fused compute_h + proj_rms backward kernels ----------------------------
@@ -2676,6 +2702,7 @@ if _CUTILE_AVAILABLE:
         eps: float,
         compute_h_eps: float,
         grad_x_out: Optional[Tensor] = None,
+        deterministic: bool = False,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Fused compute_h + proj_rms backward.
 
@@ -2785,9 +2812,10 @@ if _CUTILE_AVAILABLE:
                 return grad_weight_dst
 
             cache_key = ('grad_x_weight', M, N, K)
-            cached = _fused_grad_x_weight_best_cfg.get(cache_key)
+            autotune = _cutile_autotune_enabled(deterministic)
+            cached = _fused_grad_x_weight_best_cfg.get(cache_key) if autotune else None
 
-            if cached is None and _CUTILE_EXPERIMENTAL_AVAILABLE:
+            if cached is None and autotune:
                 from types import SimpleNamespace
 
                 configs = [
@@ -3133,20 +3161,26 @@ if _CUTILE_AVAILABLE:
             num_iterations: int,
             eps: float = 1e-6,
             out_dtype: Optional[torch.dtype] = None,
+            deterministic: bool = False,
         ):
             """Run cuTile Sinkhorn forward and save initial matrix for backward."""
-            output, M_init = _cutile_sinkhorn_fwd(input_logits, num_iterations, eps, out_dtype)
+            output, M_init = _cutile_sinkhorn_fwd(
+                input_logits, num_iterations, eps, out_dtype, deterministic=deterministic
+            )
             ctx.save_for_backward(M_init)
             ctx.num_iterations = num_iterations
             ctx.eps = eps
+            ctx.deterministic = deterministic
             return output
 
         @staticmethod
         def backward(ctx, grad_output):
             """Run cuTile Sinkhorn backward."""
             (M_init,) = ctx.saved_tensors
-            grad_input = _cutile_sinkhorn_bwd(grad_output, M_init, ctx.num_iterations, ctx.eps)
-            return grad_input, None, None, None
+            grad_input = _cutile_sinkhorn_bwd(
+                grad_output, M_init, ctx.num_iterations, ctx.eps, deterministic=ctx.deterministic
+            )
+            return grad_input, None, None, None, None
 
     class CutileHAggregate(torch.autograd.Function):
         """cuTile n-stream weighted aggregation."""
@@ -3181,6 +3215,7 @@ if _CUTILE_AVAILABLE:
             compute_h_eps: float = 1e-6,
             out_dtype: Optional[torch.dtype] = None,
             grad_sink=None,
+            deterministic: bool = False,
         ):
             """Run fused cuTile projection, RMS normalization, and compute_h forward.
 
@@ -3201,6 +3236,7 @@ if _CUTILE_AVAILABLE:
                     eps,
                     compute_h_eps,
                     lp_dtype=out_dtype,
+                    deterministic=deterministic,
                 )
             )
             ctx.save_for_backward(
@@ -3220,6 +3256,7 @@ if _CUTILE_AVAILABLE:
             ctx.eps = eps
             ctx.compute_h_eps = compute_h_eps
             ctx.grad_sink = grad_sink
+            ctx.deterministic = deterministic
             if h_pre_lp is not None:
                 # The backward kernel upcasts the incoming h_pre/h_post grads to
                 # fp32 on load, so low-precision grads need no cast node either.
@@ -3265,6 +3302,7 @@ if _CUTILE_AVAILABLE:
                     ctx.eps,
                     ctx.compute_h_eps,
                     grad_x_out=grad_x_out,
+                    deterministic=ctx.deterministic,
                 )
             )
             if use_sink:
@@ -3278,6 +3316,7 @@ if _CUTILE_AVAILABLE:
                 grad_apo,
                 grad_ar,
                 grad_bias,
+                None,
                 None,
                 None,
                 None,
@@ -3380,13 +3419,16 @@ class FusedHPostBDA(torch.autograd.Function):
         bias: Optional[Tensor],
         backend: MHCBackend,
         grad_sink=None,
+        deterministic: bool = False,
     ):
         """Run h_post_bda forward using the best available backend."""
         triton_fwd = _get_triton_h_post_bda_fwd(backend)
         if triton_fwd is not None:
             output = triton_fwd(h_res, original_residual, h_post, x, bias)
         elif _backend_uses_cutile(backend):
-            output = _cutile_h_post_bda_fwd(h_res, original_residual, h_post, x, bias)
+            output = _cutile_h_post_bda_fwd(
+                h_res, original_residual, h_post, x, bias, deterministic=deterministic
+            )
         else:
             output = native_h_post_bda(h_res, original_residual, h_post, x, bias)
         if bias is not None:
@@ -3397,6 +3439,7 @@ class FusedHPostBDA(torch.autograd.Function):
             ctx.has_bias = False
         ctx.backend = backend
         ctx.grad_sink = grad_sink
+        ctx.deterministic = deterministic
         return output
 
     @staticmethod
@@ -3415,6 +3458,8 @@ class FusedHPostBDA(torch.autograd.Function):
             # Only pass the accumulation target when there is one, so the call
             # without a sink stays exactly the pre-sink call.
             sink_kwargs = {} if g_res_out is None else {"g_res_out": g_res_out}
+            if triton_bwd is None:
+                sink_kwargs["deterministic"] = ctx.deterministic
             grads = accel_bwd(grad_output, h_res, orig_res, h_post, x, bias, **sink_kwargs)
             if use_sink:
                 ctx.grad_sink.publish(grads[1])
@@ -3422,7 +3467,7 @@ class FusedHPostBDA(torch.autograd.Function):
         else:
             # The torch fallback returns the residual gradient through autograd.
             grads = _torch_h_post_bda_bwd(grad_output, h_res, orig_res, h_post, x, bias)
-        return (*grads, None, None)
+        return (*grads, None, None, None)
 
 
 def fused_sinkhorn(
@@ -3432,6 +3477,7 @@ def fused_sinkhorn(
     *,
     backend: MHCBackend = "auto",
     out_dtype: Optional[torch.dtype] = None,
+    deterministic: bool = False,
 ) -> Tensor:
     """Project logits according to the configured backend policy.
 
@@ -3447,7 +3493,9 @@ def fused_sinkhorn(
     if triton_sinkhorn is not None:
         return triton_sinkhorn(input_logits, num_iterations, eps, out_dtype)
     if _backend_uses_cutile(backend):
-        return CutileSinkhornKnopp.apply(input_logits, num_iterations, eps, out_dtype)
+        return CutileSinkhornKnopp.apply(
+            input_logits, num_iterations, eps, out_dtype, deterministic
+        )
     output = native_sinkhorn(input_logits, num_iterations, eps)
     return output if out_dtype is None else output.to(out_dtype)
 
@@ -3491,6 +3539,7 @@ def fused_h_post_bda(
     *,
     backend: MHCBackend = "auto",
     grad_sink=None,
+    deterministic: bool = False,
 ) -> Tensor:
     """Compute H_res.T @ residual + H_post * (x + bias) using the backend policy.
 
@@ -3499,7 +3548,9 @@ def fused_h_post_bda(
     """
     _validate_mhc_backend(backend)
     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
-        return FusedHPostBDA.apply(h_res, original_residual, h_post, x, bias, backend, grad_sink)
+        return FusedHPostBDA.apply(
+            h_res, original_residual, h_post, x, bias, backend, grad_sink, deterministic
+        )
     return native_h_post_bda(h_res, original_residual, h_post, x, bias)
 
 
@@ -3517,6 +3568,7 @@ def fused_proj_rms_compute_h(
     backend: MHCBackend = "auto",
     out_dtype: Optional[torch.dtype] = None,
     grad_sink=None,
+    deterministic: bool = False,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
     """Compute projection, RMS norm, and H outputs using the backend policy.
 
@@ -3544,6 +3596,7 @@ def fused_proj_rms_compute_h(
             compute_h_eps,
             out_dtype,
             grad_sink,
+            deterministic,
         )
     h_pre, h_post, h_res, r = _torch_proj_rms_compute_h(
         x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps

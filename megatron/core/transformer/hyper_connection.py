@@ -521,11 +521,18 @@ class HyperConnectionModule(MegatronModule):
             backend = config.mhc_fused_backend
             log_fused_mhc_backend_once(backend)
             self._use_grad_sink = mhc_grad_sink_enabled()
-            self._sinkhorn_op = partial(fused_sinkhorn, backend=backend)
+            deterministic = getattr(config, "deterministic_mode", False)
+            self._sinkhorn_op = partial(
+                fused_sinkhorn, backend=backend, deterministic=deterministic
+            )
             self._h_aggregate_op = partial(fused_h_aggregate, backend=backend)
             self._h_aggregate_into_op = partial(fused_h_aggregate_into, backend=backend)
-            self._h_post_bda_op = partial(fused_h_post_bda, backend=backend)
-            self._proj_rms_compute_h_op = partial(fused_proj_rms_compute_h, backend=backend)
+            self._h_post_bda_op = partial(
+                fused_h_post_bda, backend=backend, deterministic=deterministic
+            )
+            self._proj_rms_compute_h_op = partial(
+                fused_proj_rms_compute_h, backend=backend, deterministic=deterministic
+            )
         else:
             self._sinkhorn_op = native_sinkhorn
             self._h_aggregate_op = native_h_aggregate
