@@ -49,7 +49,9 @@ import torch
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 
 from .tensor_parallel.gtp_parallel_layout import GTPParallelLayout
-from .utils import destroy_global_memory_buffer, get_global_memory_buffer, is_torch_min_version
+from .utils import destroy_global_memory_buffer as _destroy_global_memory_buffer
+from .utils import get_global_memory_buffer as _get_global_memory_buffer
+from .utils import is_torch_min_version
 
 if TYPE_CHECKING:
     from .process_groups_config import ProcessGroupCollection
@@ -74,9 +76,8 @@ _ACCESSOR_REMOVED_IN = "0.23"
 
 # Calls from Megatron Core itself do not warn: its compatibility fallbacks emit a
 # ProcessGroupFallbackWarning for the caller that omitted its process groups instead.
-# tools/check_process_group_usage.py ratchets its calls of the group, rank and size accessors, but
-# not of the stage predicates, the overrides, the virtual-pipeline state, get_all_ranks, the
-# dynamic context-parallel group maps or the memory-buffer aliases.
+# tools/check_process_group_usage.py ratchets its calls of every deprecated function, so a new
+# one fails the check.
 _megatron_core_dir = os.path.dirname(__file__) + os.sep
 
 # Call sites that have warned in this process, as (accessor, file name, line number).
@@ -2466,6 +2467,7 @@ def model_parallel_is_initialized():
     return True
 
 
+@_deprecated_accessor("pg_collection.mp")
 def get_model_parallel_group(check_initialized=True):
     """Get the model-parallel group the caller rank belongs to.
 
@@ -2478,6 +2480,7 @@ def get_model_parallel_group(check_initialized=True):
     return _MODEL_PARALLEL_GROUP
 
 
+@_deprecated_accessor("pg_collection.tp")
 def get_tensor_model_parallel_group(check_initialized=True):
     """Get the tensor-model-parallel group the caller rank belongs to.
 
@@ -2492,6 +2495,7 @@ def get_tensor_model_parallel_group(check_initialized=True):
     return _TENSOR_MODEL_PARALLEL_GROUP
 
 
+@_deprecated_accessor("pg_collection.gtp_remat")
 def get_gtp_weight_remat_group(check_initialized=True):
     """Get the parameter-sharding group the caller rank belongs to.
 
@@ -2506,6 +2510,7 @@ def get_gtp_weight_remat_group(check_initialized=True):
     return _GTP_WEIGHT_REMAT_GROUP
 
 
+@_deprecated_accessor("pg_collection.gtp_remat.size()")
 def get_gtp_weight_remat_world_size():
     """Return world size for the parameter-sharding group.
 
@@ -2520,6 +2525,7 @@ def get_gtp_weight_remat_world_size():
         return 0
 
 
+@_deprecated_accessor("pg_collection.gtp_remat.rank()")
 def get_gtp_weight_remat_rank():
     """Return caller's rank in the parameter-sharding group.
 
@@ -2534,6 +2540,7 @@ def get_gtp_weight_remat_rank():
         return 0
 
 
+@_deprecated_accessor("torch.distributed.get_process_group_ranks(pg_collection.gtp_remat)")
 def get_gtp_weight_remat_global_ranks(check_initialized=True):
     """Get all global ranks of the parameter-sharding group that the caller rank belongs to.
 
@@ -2549,6 +2556,7 @@ def get_gtp_weight_remat_global_ranks(check_initialized=True):
     return _GTP_WEIGHT_REMAT_GLOBAL_RANKS
 
 
+@_deprecated_accessor("pg_collection.pp")
 def get_pipeline_model_parallel_group(check_initialized=True):
     """Get the pipeline-model-parallel group the caller rank belongs to.
 
@@ -2563,6 +2571,11 @@ def get_pipeline_model_parallel_group(check_initialized=True):
     return _PIPELINE_MODEL_PARALLEL_GROUP
 
 
+@_deprecated_accessor(
+    "the data-parallel field of pg_collection that matches the arguments: dp_gtp_remat, dp "
+    "(with_gtp_remat=False), dp_cp_gtp_remat or dp_cp (with_context_parallel=True), or "
+    "intra_dp_cp (partial_data_parallel=True with with_gtp_remat=False)"
+)
 def get_data_parallel_group(
     with_context_parallel=False, with_gtp_remat=True, partial_data_parallel=False
 ):
@@ -2620,6 +2633,10 @@ def get_data_parallel_group(
     return group
 
 
+@_deprecated_accessor(
+    "a Gloo group that the caller passes, such as pg_collection.intra_dp_cp_gloo for the "
+    "partial data-parallel group"
+)
 def get_data_parallel_group_gloo(
     with_context_parallel=False, partial_data_parallel=False, check_initialized=True
 ):
@@ -2657,6 +2674,7 @@ def get_data_parallel_group_gloo(
         return _DATA_PARALLEL_GROUP_GLOO
 
 
+@_deprecated_accessor("pg_collection.cp")
 def get_context_parallel_group(check_initialized=True):
     """Get the context-parallel group the caller rank belongs to.
 
@@ -2669,6 +2687,7 @@ def get_context_parallel_group(check_initialized=True):
     return _CONTEXT_PARALLEL_GROUP
 
 
+@_deprecated_accessor("torch.distributed.get_process_group_ranks(pg_collection.cp)")
 def get_context_parallel_global_ranks(check_initialized=True):
     """Get all global ranks of the context-parallel group that the caller rank belongs to.
 
@@ -2684,6 +2703,7 @@ def get_context_parallel_global_ranks(check_initialized=True):
     return _CONTEXT_PARALLEL_GLOBAL_RANKS
 
 
+@_deprecated_accessor("pg_collection.hcp")
 def get_hierarchical_context_parallel_groups(check_initialized=True):
     """Get the inner ring of context parallel group the caller rank belongs to.
 
@@ -2696,6 +2716,7 @@ def get_hierarchical_context_parallel_groups(check_initialized=True):
     return _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS
 
 
+@_deprecated_accessor("pg_collection.dynamic_cp")
 def get_dynamic_data_context_parallel_group_map() -> Dict[int, torch.distributed.ProcessGroup]:
     """Snapshot local runtime CP groups keyed by CP size.
 
@@ -2709,6 +2730,7 @@ def get_dynamic_data_context_parallel_group_map() -> Dict[int, torch.distributed
     return dict(_DYNAMIC_DP_CP_GROUPS)
 
 
+@_deprecated_accessor("pg_collection.dynamic_tp_cp")
 def get_dynamic_tensor_data_context_parallel_group_map() -> (
     Dict[int, torch.distributed.ProcessGroup]
 ):
@@ -2728,6 +2750,7 @@ def get_dynamic_tensor_data_context_parallel_group_map() -> (
     return dict(_DYNAMIC_TENSOR_DATA_CONTEXT_PARALLEL_GROUPS)
 
 
+@_deprecated_accessor("pg_collection.dynamic_cp[group_size]")
 def get_dynamic_data_context_parallel_groups(
     check_initialized: bool = True, group_size: Optional[int] = None
 ) -> torch.distributed.ProcessGroup:
@@ -2748,6 +2771,7 @@ def get_dynamic_data_context_parallel_groups(
     return _DYNAMIC_DP_CP_GROUPS[group_size]
 
 
+@_deprecated_accessor("pg_collection.dynamic_tp_cp[group_size]")
 def get_dynamic_tensor_data_context_parallel_group(
     check_initialized: bool = True, group_size: Optional[int] = None
 ) -> torch.distributed.ProcessGroup:
@@ -2770,6 +2794,7 @@ def get_dynamic_tensor_data_context_parallel_group(
     return _DYNAMIC_TENSOR_DATA_CONTEXT_PARALLEL_GROUPS[group_size]
 
 
+@_deprecated_accessor("pg_collection.embd")
 def get_embedding_group(check_initialized=True):
     """Get the embedding group the caller rank belongs to.
 
@@ -2782,6 +2807,7 @@ def get_embedding_group(check_initialized=True):
     return _EMBEDDING_GROUP
 
 
+@_deprecated_accessor("pg_collection.pos_embd")
 def get_position_embedding_group(check_initialized=True):
     """Get the position embedding group the caller rank belongs to.
 
@@ -2794,6 +2820,11 @@ def get_position_embedding_group(check_initialized=True):
     return _POSITION_EMBEDDING_GROUP
 
 
+@_deprecated_accessor(
+    "megatron.core.process_groups_config.amax_reduction_group(pg_collection, tp_only_amax_red) "
+    "for with_context_parallel=True; otherwise pg_collection.tp for tp_only_amax_red=True, or a "
+    "TP x DP group that the caller passes"
+)
 def get_amax_reduction_group(with_context_parallel=False, tp_only_amax_red=False):
     """Get the FP8 amax reduction group the caller rank belongs to.
 
@@ -2826,6 +2857,9 @@ def get_amax_reduction_group(with_context_parallel=False, tp_only_amax_red=False
             return _TENSOR_MODEL_PARALLEL_GROUP
 
 
+@_deprecated_accessor(
+    "pg_collection.tp_dp_cp (with_context_parallel=True), or a group that the caller passes"
+)
 def get_tensor_and_data_parallel_group(check_initialized=True, with_context_parallel=False):
     """Get the tensor- and data-parallel group the caller rank belongs to.
 
@@ -2851,6 +2885,7 @@ def get_tensor_and_data_parallel_group(check_initialized=True, with_context_para
         return _TENSOR_AND_DATA_PARALLEL_GROUP
 
 
+@_deprecated_accessor("pg_collection.tp_cp")
 def get_tensor_and_context_parallel_group(check_initialized=True):
     """Get the tensor- and context-parallel group the caller rank belongs to.
 
@@ -2865,24 +2900,34 @@ def get_tensor_and_context_parallel_group(check_initialized=True):
     return _TENSOR_AND_CONTEXT_PARALLEL_GROUP
 
 
+@_deprecated_accessor(
+    "a ProcessGroupCollection whose groups have that rank and size, passed to the code that "
+    "needs them or registered with register_process_groups()"
+)
 def set_tensor_model_parallel_world_size(world_size):
     """Set the tensor-model-parallel size"""
     global _MPU_TENSOR_MODEL_PARALLEL_WORLD_SIZE
     _MPU_TENSOR_MODEL_PARALLEL_WORLD_SIZE = world_size
 
 
+@_deprecated_accessor(
+    "a ProcessGroupCollection whose groups have that rank and size, passed to the code that "
+    "needs them or registered with register_process_groups()"
+)
 def set_pipeline_model_parallel_world_size(world_size):
     """Set the pipeline-model-parallel size"""
     global _MPU_PIPELINE_MODEL_PARALLEL_WORLD_SIZE
     _MPU_PIPELINE_MODEL_PARALLEL_WORLD_SIZE = world_size
 
 
+@_deprecated_accessor("the virtual_pipeline_model_parallel_size of the model's configuration")
 def set_virtual_pipeline_model_parallel_world_size(world_size):
     """Set the pipeline-model-parallel size"""
     global _VIRTUAL_PIPELINE_MODEL_PARALLEL_WORLD_SIZE
     _VIRTUAL_PIPELINE_MODEL_PARALLEL_WORLD_SIZE = world_size
 
 
+@_deprecated_accessor("pg_collection.tp.size()")
 def get_tensor_model_parallel_world_size():
     """Return world size for the tensor-model-parallel group.
 
@@ -2896,6 +2941,7 @@ def get_tensor_model_parallel_world_size():
     return get_tensor_model_parallel_group().size()
 
 
+@_deprecated_accessor("pg_collection.pp.size()")
 def get_pipeline_model_parallel_world_size():
     """Return world size for the pipeline-model-parallel group.
 
@@ -2909,18 +2955,27 @@ def get_pipeline_model_parallel_world_size():
     return get_pipeline_model_parallel_group().size()
 
 
+@_deprecated_accessor(
+    "a ProcessGroupCollection whose groups have that rank and size, passed to the code that "
+    "needs them or registered with register_process_groups()"
+)
 def set_tensor_model_parallel_rank(rank):
     """Set tensor-model-parallel rank."""
     global _MPU_TENSOR_MODEL_PARALLEL_RANK
     _MPU_TENSOR_MODEL_PARALLEL_RANK = rank
 
 
+@_deprecated_accessor(
+    "a ProcessGroupCollection whose groups have that rank and size, passed to the code that "
+    "needs them or registered with register_process_groups()"
+)
 def set_pipeline_model_parallel_rank(rank):
     """Set pipeline-model-parallel rank."""
     global _MPU_PIPELINE_MODEL_PARALLEL_RANK
     _MPU_PIPELINE_MODEL_PARALLEL_RANK = rank
 
 
+@_deprecated_accessor("pg_collection.tp.rank()")
 def get_tensor_model_parallel_rank():
     """Return caller's rank for the tensor-model-parallel group.
 
@@ -2934,6 +2989,7 @@ def get_tensor_model_parallel_rank():
     return get_tensor_model_parallel_group().rank()
 
 
+@_deprecated_accessor("pg_collection.pp.rank()")
 def get_pipeline_model_parallel_rank():
     """Return caller's rank for the pipeline-model-parallel group.
 
@@ -2947,6 +3003,10 @@ def get_pipeline_model_parallel_rank():
     return get_pipeline_model_parallel_group().rank()
 
 
+@_deprecated_accessor(
+    "megatron.core.pipeline_parallel.utils.is_pp_first_stage(pg_collection.pp), and "
+    "is_vp_first_stage(vp_stage, vp_size) for a virtual pipeline stage"
+)
 def is_pipeline_first_stage(ignore_virtual=True, vp_stage=None):
     """Return True if in the first pipeline model-parallel stage, False otherwise."""
     if not ignore_virtual and get_virtual_pipeline_model_parallel_world_size() is not None:
@@ -2957,6 +3017,10 @@ def is_pipeline_first_stage(ignore_virtual=True, vp_stage=None):
     return get_pipeline_model_parallel_rank() == 0
 
 
+@_deprecated_accessor(
+    "megatron.core.pipeline_parallel.utils.is_pp_last_stage(pg_collection.pp), and "
+    "is_vp_last_stage(vp_stage, vp_size) for a virtual pipeline stage"
+)
 def is_pipeline_last_stage(ignore_virtual=True, vp_stage=None):
     """Return True if in the last pipeline-model-parallel stage, False otherwise."""
     if not ignore_virtual and get_virtual_pipeline_model_parallel_world_size() is not None:
@@ -2967,6 +3031,10 @@ def is_pipeline_last_stage(ignore_virtual=True, vp_stage=None):
     return get_pipeline_model_parallel_rank() == (get_pipeline_model_parallel_world_size() - 1)
 
 
+@_deprecated_accessor(
+    "membership in pg_collection.embd, with is_vp_first_stage and is_vp_last_stage from "
+    "megatron.core.pipeline_parallel.utils for a virtual pipeline stage"
+)
 def is_rank_in_embedding_group(ignore_virtual=True, vp_stage=None):
     """Return true if current rank is in embedding group, False otherwise."""
     rank = torch.distributed.get_rank()
@@ -2985,6 +3053,7 @@ def is_rank_in_embedding_group(ignore_virtual=True, vp_stage=None):
     return False
 
 
+@_deprecated_accessor("membership in pg_collection.pos_embd")
 def is_rank_in_position_embedding_group():
     """Return true if current rank is in position embedding group, False otherwise."""
     rank = torch.distributed.get_rank()
@@ -2992,29 +3061,28 @@ def is_rank_in_position_embedding_group():
     return _POSITION_EMBEDDING_GLOBAL_RANKS is not None and rank in _POSITION_EMBEDDING_GLOBAL_RANKS
 
 
+@_deprecated_accessor("the vp_stage of the model chunk, which the caller passes")
 def get_virtual_pipeline_model_parallel_rank():
     """Return the virtual pipeline-parallel rank."""
     global _VIRTUAL_PIPELINE_MODEL_PARALLEL_RANK
     return _VIRTUAL_PIPELINE_MODEL_PARALLEL_RANK
 
 
+@_deprecated_accessor("an explicit vp_stage argument of the functions that need the stage")
 def set_virtual_pipeline_model_parallel_rank(rank):
     """Set the virtual pipeline-parallel rank."""
-    warnings.warn(
-        "set_virtual_pipeline_model_parallel_rank in global scope is deprecated. "
-        "Pass vp_stage explicitly to is_pipeline_first_stage, is_pipeline_last_stage, etc.",
-        DeprecationWarning,
-    )
     global _VIRTUAL_PIPELINE_MODEL_PARALLEL_RANK
     _VIRTUAL_PIPELINE_MODEL_PARALLEL_RANK = rank
 
 
+@_deprecated_accessor("the virtual_pipeline_model_parallel_size of the model's configuration")
 def get_virtual_pipeline_model_parallel_world_size():
     """Return the virtual pipeline-parallel world size."""
     global _VIRTUAL_PIPELINE_MODEL_PARALLEL_WORLD_SIZE
     return _VIRTUAL_PIPELINE_MODEL_PARALLEL_WORLD_SIZE
 
 
+@_deprecated_accessor("torch.distributed.get_global_rank(pg_collection.tp, 0)")
 def get_tensor_model_parallel_src_rank():
     """Calculate the global rank corresponding to the first local rank
     in the tensor model parallel group.
@@ -3030,6 +3098,7 @@ def get_tensor_model_parallel_src_rank():
     return _TENSOR_MODEL_PARALLEL_GLOBAL_RANKS[0]
 
 
+@_deprecated_accessor("torch.distributed.get_global_rank(pg_collection.mp, 0)")
 def get_model_parallel_src_rank():
     """Calculate the global rank corresponding to the first local rank
     in the model parallel group.
@@ -3043,6 +3112,10 @@ def get_model_parallel_src_rank():
     return _MODEL_PARALLEL_GLOBAL_RANKS[0]
 
 
+@_deprecated_accessor(
+    "torch.distributed.get_global_rank(pg_collection.dp, 0), with pg_collection.dp_cp for "
+    "with_context_parallel=True"
+)
 def get_data_parallel_src_rank(with_context_parallel=False):
     """Calculate the global rank corresponding to the first local rank
     in the data parallel group.
@@ -3062,6 +3135,7 @@ def get_data_parallel_src_rank(with_context_parallel=False):
         return _DATA_PARALLEL_GLOBAL_RANKS[0]
 
 
+@_deprecated_accessor("megatron.core.pipeline_parallel.utils.get_pp_first_rank(pg_collection.pp)")
 def get_pipeline_model_parallel_first_rank():
     """Return the global rank of the first stage in the current rank's pipeline.
 
@@ -3074,6 +3148,7 @@ def get_pipeline_model_parallel_first_rank():
     return _PIPELINE_GLOBAL_RANKS[0]
 
 
+@_deprecated_accessor("megatron.core.pipeline_parallel.utils.get_pp_last_rank(pg_collection.pp)")
 def get_pipeline_model_parallel_last_rank():
     """Return the global rank of the last stage in the current rank's pipeline.
 
@@ -3087,6 +3162,12 @@ def get_pipeline_model_parallel_last_rank():
     return _PIPELINE_GLOBAL_RANKS[last_rank_local]
 
 
+@_deprecated_accessor(
+    "megatron.core.pipeline_parallel.utils.get_pp_next_rank(pg_collection.pp), which does not "
+    "wrap around: on the last stage it returns None instead of the first stage's rank. Code "
+    "that relies on the wrap-around takes the next rank from "
+    "torch.distributed.get_process_group_ranks(pg_collection.pp)"
+)
 def get_pipeline_model_parallel_next_rank():
     """Return the global rank that follows the caller in the pipeline.
 
@@ -3101,6 +3182,12 @@ def get_pipeline_model_parallel_next_rank():
     return _PIPELINE_GLOBAL_RANKS[(rank_in_pipeline + 1) % world_size]
 
 
+@_deprecated_accessor(
+    "megatron.core.pipeline_parallel.utils.get_pp_prev_rank(pg_collection.pp), which does not "
+    "wrap around: on the first stage it returns None instead of the last stage's rank. Code "
+    "that relies on the wrap-around takes the previous rank from "
+    "torch.distributed.get_process_group_ranks(pg_collection.pp)"
+)
 def get_pipeline_model_parallel_prev_rank():
     """Return the global rank that precedes the caller in the pipeline.
 
@@ -3115,6 +3202,12 @@ def get_pipeline_model_parallel_prev_rank():
     return _PIPELINE_GLOBAL_RANKS[(rank_in_pipeline - 1) % world_size]
 
 
+@_deprecated_accessor(
+    "the size() of the data-parallel field of pg_collection that matches the arguments: "
+    "dp_gtp_remat, dp (with_gtp_remat=False), dp_cp_gtp_remat or dp_cp "
+    "(with_context_parallel=True), or intra_dp_cp (partial_data_parallel=True with "
+    "with_gtp_remat=False)"
+)
 def get_data_parallel_world_size(
     with_context_parallel=False, with_gtp_remat=True, partial_data_parallel=False
 ):
@@ -3140,12 +3233,22 @@ def get_data_parallel_world_size(
         return 0
 
 
+@_deprecated_accessor(
+    "a ProcessGroupCollection whose groups have that rank and size, passed to the code that "
+    "needs them or registered with register_process_groups()"
+)
 def set_data_parallel_rank(rank):
     """Return world size for the data parallel group."""
     global _MPU_DATA_PARALLEL_RANK
     _MPU_DATA_PARALLEL_RANK = rank
 
 
+@_deprecated_accessor(
+    "the rank() of the data-parallel field of pg_collection that matches the arguments: "
+    "dp_gtp_remat, dp (with_gtp_remat=False), dp_cp_gtp_remat or dp_cp "
+    "(with_context_parallel=True), or intra_dp_cp (partial_data_parallel=True with "
+    "with_gtp_remat=False)"
+)
 def get_data_parallel_rank(
     with_context_parallel=False, with_gtp_remat=True, partial_data_parallel=False
 ):
@@ -3171,6 +3274,7 @@ def get_data_parallel_rank(
         return 0
 
 
+@_deprecated_accessor("pg_collection.cp.size()")
 def get_context_parallel_world_size():
     """Return world size for the context parallel group.
 
@@ -3184,6 +3288,7 @@ def get_context_parallel_world_size():
         return 0
 
 
+@_deprecated_accessor("pg_collection.cp.rank()")
 def get_context_parallel_rank():
     """Return caller's rank in the context-parallel group.
 
@@ -3197,6 +3302,7 @@ def get_context_parallel_rank():
         return 0
 
 
+@_deprecated_accessor("pg_collection.tp_cp.size()")
 def get_tensor_and_context_parallel_world_size():
     """Return world size for the tensor and context-parallel group.
 
@@ -3210,6 +3316,7 @@ def get_tensor_and_context_parallel_world_size():
         return 0
 
 
+@_deprecated_accessor("pg_collection.tp_cp.rank()")
 def get_tensor_and_context_parallel_rank():
     """Return caller's rank in the joint tensor-model-parallel and context-parallel group.
 
@@ -3224,6 +3331,7 @@ def get_tensor_and_context_parallel_rank():
 
 
 ### Expert-related parallel states functions
+@_deprecated_accessor("pg_collection.expt_gtp_remat")
 def get_expert_gtp_weight_remat_group(check_initialized=True):
     """Get the expert-parameter-sharding group the caller rank belongs to.
 
@@ -3238,6 +3346,7 @@ def get_expert_gtp_weight_remat_group(check_initialized=True):
     return _EXPERT_GTP_WEIGHT_REMAT_GROUP
 
 
+@_deprecated_accessor("pg_collection.expt_gtp_remat.size()")
 def get_expert_gtp_weight_remat_world_size():
     """Return world size for the expert-parameter-sharding group.
 
@@ -3252,6 +3361,7 @@ def get_expert_gtp_weight_remat_world_size():
         return 0
 
 
+@_deprecated_accessor("pg_collection.expt_gtp_remat.rank()")
 def get_expert_gtp_weight_remat_rank():
     """Return caller's rank in the expert-parameter-sharding group.
 
@@ -3266,6 +3376,7 @@ def get_expert_gtp_weight_remat_rank():
         return 0
 
 
+@_deprecated_accessor("torch.distributed.get_process_group_ranks(pg_collection.expt_gtp_remat)")
 def get_expert_gtp_weight_remat_global_ranks(check_initialized=True):
     """Get all global ranks of the expert-parameter-sharding group that the caller rank belongs to.
 
@@ -3281,6 +3392,7 @@ def get_expert_gtp_weight_remat_global_ranks(check_initialized=True):
     return _EXPERT_GTP_WEIGHT_REMAT_GLOBAL_RANKS
 
 
+@_deprecated_accessor("pg_collection.ep")
 def get_expert_model_parallel_group(check_initialized=True):
     """Get the expert-model-parallel group the caller rank belongs to.
 
@@ -3295,6 +3407,7 @@ def get_expert_model_parallel_group(check_initialized=True):
     return _EXPERT_MODEL_PARALLEL_GROUP
 
 
+@_deprecated_accessor("torch.distributed.get_global_rank(pg_collection.ep, 0)")
 def get_expert_model_parallel_src_rank():
     """Calculate the global rank corresponding to the first local rank
     in the expert model parallel group.
@@ -3310,6 +3423,7 @@ def get_expert_model_parallel_src_rank():
     return _EXPERT_MODEL_PARALLEL_RANKS[0]
 
 
+@_deprecated_accessor("pg_collection.ep.size()")
 def get_expert_model_parallel_world_size():
     """Return world size for the expert-model-parallel group.
 
@@ -3325,12 +3439,17 @@ def get_expert_model_parallel_world_size():
         return 0
 
 
+@_deprecated_accessor(
+    "a ProcessGroupCollection whose groups have that rank and size, passed to the code that "
+    "needs them or registered with register_process_groups()"
+)
 def set_expert_model_parallel_world_size(world_size):
     """Sets the expert-model-parallel world size."""
     global _MPU_EXPERT_MODEL_PARALLEL_WORLD_SIZE
     _MPU_EXPERT_MODEL_PARALLEL_WORLD_SIZE = world_size
 
 
+@_deprecated_accessor("pg_collection.ep.rank()")
 def get_expert_model_parallel_rank():
     """Return caller's rank in the expert-model-parallel group.
 
@@ -3346,12 +3465,17 @@ def get_expert_model_parallel_rank():
         return 0
 
 
+@_deprecated_accessor(
+    "a ProcessGroupCollection whose groups have that rank and size, passed to the code that "
+    "needs them or registered with register_process_groups()"
+)
 def set_expert_model_parallel_rank(rank):
     """Set expert-model-parallel rank."""
     global _MPU_EXPERT_MODEL_PARALLEL_RANK
     _MPU_EXPERT_MODEL_PARALLEL_RANK = rank
 
 
+@_deprecated_accessor("pg_collection.expt_tp")
 def get_expert_tensor_parallel_group(check_initialized=True):
     """Get the expert-tensor-parallel group the caller rank belongs to.
 
@@ -3366,6 +3490,7 @@ def get_expert_tensor_parallel_group(check_initialized=True):
     return _EXPERT_TENSOR_PARALLEL_GROUP
 
 
+@_deprecated_accessor("pg_collection.expt_tp.size()")
 def get_expert_tensor_parallel_world_size():
     """Return world size for the expert tensor parallel group.
 
@@ -3383,12 +3508,17 @@ def get_expert_tensor_parallel_world_size():
         return get_expert_tensor_parallel_group().size()
 
 
+@_deprecated_accessor(
+    "a ProcessGroupCollection whose groups have that rank and size, passed to the code that "
+    "needs them or registered with register_process_groups()"
+)
 def set_expert_tensor_parallel_world_size(world_size):
     "Set expert tensor model parallel size"
     global _MPU_EXPERT_TENSOR_PARALLEL_WORLD_SIZE
     _MPU_EXPERT_TENSOR_PARALLEL_WORLD_SIZE = world_size
 
 
+@_deprecated_accessor("pg_collection.expt_tp.rank()")
 def get_expert_tensor_parallel_rank():
     """Return my rank for the expert tensor parallel group.
 
@@ -3406,12 +3536,17 @@ def get_expert_tensor_parallel_rank():
         return get_expert_tensor_parallel_group().rank()
 
 
+@_deprecated_accessor(
+    "a ProcessGroupCollection whose groups have that rank and size, passed to the code that "
+    "needs them or registered with register_process_groups()"
+)
 def set_expert_tensor_parallel_rank(rank):
     "Set expert tensor model parallel rank"
     global _MPU_EXPERT_TENSOR_PARALLEL_RANK
     _MPU_EXPERT_TENSOR_PARALLEL_RANK = rank
 
 
+@_deprecated_accessor("pg_collection.tp_ep")
 def get_expert_tensor_and_model_parallel_group(check_initialized=True):
     """Get the expert-tensor and expert-model group the caller rank belongs to.
 
@@ -3426,6 +3561,7 @@ def get_expert_tensor_and_model_parallel_group(check_initialized=True):
     return _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP
 
 
+@_deprecated_accessor("pg_collection.tp_ep.size()")
 def get_expert_tensor_and_model_parallel_world_size():
     """Return world size for the expert model parallel group times expert tensor parallel group.
 
@@ -3440,6 +3576,7 @@ def get_expert_tensor_and_model_parallel_world_size():
         return 0
 
 
+@_deprecated_accessor("pg_collection.tp_ep.rank()")
 def get_expert_tensor_and_model_parallel_rank():
     """Return caller's rank in the joint tensor- and expert-model-parallel group.
 
@@ -3453,6 +3590,9 @@ def get_expert_tensor_and_model_parallel_rank():
         return 0
 
 
+@_deprecated_accessor(
+    "pg_collection.tp_ep_pp, or pg_collection.tp_ep_pp_with_egtp_remat (with_egtp_remat=True)"
+)
 def get_expert_tensor_model_pipeline_parallel_group(check_initialized=True, with_egtp_remat=False):
     """Get expert tensor-model-pipeline parallel group.
 
@@ -3482,6 +3622,11 @@ def get_expert_tensor_model_pipeline_parallel_group(check_initialized=True, with
     return _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP
 
 
+@_deprecated_accessor(
+    "the expert data-parallel field of pg_collection that matches the arguments: "
+    "expt_dp_gtp_remat, expt_dp (with_gtp_remat=False), or intra_expt_dp "
+    "(partial_expert_data_parallel=True with with_gtp_remat=False)"
+)
 def get_expert_data_parallel_group(
     check_initialized=True, with_gtp_remat=True, partial_expert_data_parallel=False
 ):
@@ -3519,6 +3664,10 @@ def get_expert_data_parallel_group(
     return group
 
 
+@_deprecated_accessor(
+    "a Gloo group that the caller passes, such as pg_collection.intra_expt_dp_gloo for the "
+    "partial expert data-parallel group"
+)
 def get_expert_data_parallel_group_gloo(partial_expert_data_parallel=False, check_initialized=True):
     """Get expert data parallel group-gloo.
 
@@ -3546,6 +3695,11 @@ def get_expert_data_parallel_group_gloo(partial_expert_data_parallel=False, chec
         return _EXPERT_DATA_PARALLEL_GROUP_GLOO
 
 
+@_deprecated_accessor(
+    "the rank() of the expert data-parallel field of pg_collection that matches the "
+    "arguments: expt_dp_gtp_remat, expt_dp (with_gtp_remat=False), or intra_expt_dp "
+    "(partial_expert_data_parallel=True with with_gtp_remat=False)"
+)
 def get_expert_data_parallel_rank(with_gtp_remat=True, partial_expert_data_parallel=False):
     """Return the caller's expert-data-parallel rank (default: EGTP_remat-inclusive).
 
@@ -3561,6 +3715,11 @@ def get_expert_data_parallel_rank(with_gtp_remat=True, partial_expert_data_paral
         return 0
 
 
+@_deprecated_accessor(
+    "the size() of the expert data-parallel field of pg_collection that matches the "
+    "arguments: expt_dp_gtp_remat, expt_dp (with_gtp_remat=False), or intra_expt_dp "
+    "(partial_expert_data_parallel=True with with_gtp_remat=False)"
+)
 def get_expert_data_parallel_world_size(with_gtp_remat=True, partial_expert_data_parallel=False):
     """Return the expert-data-parallel world size (default: EGTP_remat-inclusive).
 
@@ -3576,6 +3735,7 @@ def get_expert_data_parallel_world_size(with_gtp_remat=True, partial_expert_data
         return 0
 
 
+@_deprecated_accessor("pg_collection.intra_dist_opt")
 def get_intra_distributed_optimizer_instance_group(check_initialized=True):
     """Get the group of all GPUs in a distributed optimizer instance.
 
@@ -3590,6 +3750,9 @@ def get_intra_distributed_optimizer_instance_group(check_initialized=True):
     return _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
 
 
+@_deprecated_accessor(
+    "pg_collection.inter_dist_opt, or pg_collection.inter_expt_dist_opt (expert=True)"
+)
 def get_inter_distributed_optimizer_instance_group(check_initialized=True, expert=False):
     """Get the group spanning the different distributed optimizer instances, for the dense
     (default) or expert parameters. Both are the same group when their instance counts match.
@@ -3612,15 +3775,37 @@ def get_inter_distributed_optimizer_instance_group(check_initialized=True, exper
 ### End of expert-related functions region
 
 
+@_deprecated_accessor(
+    "megatron.core.utils.get_global_memory_buffer(), which creates the buffer on first use"
+)
 def _set_global_memory_buffer():
     """Create the process-wide GlobalMemoryBuffer if it does not exist yet.
 
     Calling this is optional: get_global_memory_buffer (from megatron.core.utils) creates the
     buffer on first use.
     """
-    get_global_memory_buffer()
+    _get_global_memory_buffer()
 
 
+@_deprecated_accessor("megatron.core.utils.get_global_memory_buffer()")
+def get_global_memory_buffer():
+    """Return the process-wide GlobalMemoryBuffer.
+
+    An alias of megatron.core.utils.get_global_memory_buffer, kept for compatibility.
+    """
+    return _get_global_memory_buffer()
+
+
+@_deprecated_accessor("megatron.core.utils.destroy_global_memory_buffer()")
+def destroy_global_memory_buffer():
+    """Drop the process-wide GlobalMemoryBuffer.
+
+    An alias of megatron.core.utils.destroy_global_memory_buffer, kept for compatibility.
+    """
+    _destroy_global_memory_buffer()
+
+
+@_deprecated_accessor("the rank() of each group of pg_collection")
 def get_all_ranks():
     """Get caller's rank in tensor-model-parallel, data-parallel, context-parallel,
     pipeline-model-parallel and expert-model-parallel groups."""
@@ -3826,7 +4011,7 @@ def destroy_model_parallel() -> None:
     global _MPU_PIPELINE_MODEL_PARALLEL_RANK
     _MPU_PIPELINE_MODEL_PARALLEL_RANK = None
 
-    destroy_global_memory_buffer()
+    _destroy_global_memory_buffer()
 
     global _DATA_PARALLEL_GROUP_GLOO
     _DATA_PARALLEL_GROUP_GLOO = None
