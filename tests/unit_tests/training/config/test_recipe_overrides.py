@@ -38,9 +38,16 @@ def test_invalid_typed_overrides_fail_before_assignment(run_config, override):
     assert (transformer.params_dtype, transformer.attention_backend) == original
 
 
-def test_llama_recipe_preserves_bridge_effective_weight_decay():
+def test_llama_recipe_preserves_bridge_effective_weight_decay(monkeypatch):
+    from transformers import LlamaConfig
+
     from megatron.bridge.recipes.llama import llama3_8b_pretrain_config
 
+    # Keep the scheduler test offline while exercising real Bridge config conversion.
+    monkeypatch.setattr(
+        "megatron.bridge.models.conversion.auto_bridge.safe_load_config_with_retry",
+        lambda *args, **kwargs: LlamaConfig(architectures=["LlamaForCausalLM"]),
+    )
     cfg = llama3_8b_pretrain_config()
     cfg.scheduler.finalize_scheduler_config(cfg.optimizer.weight_decay)
     assert cfg.optimizer.weight_decay == 0.033

@@ -6,52 +6,41 @@ The architecture and training settings follow Bridge's Llama 3 8B BF16 recipe
 (eea53e431a8b0b4e9c4f47a76784c6f3200c9a1f). No Bridge package is required.
 This recipe keeps Llama 3's 128256-token architecture vocabulary. Mock data and
 a NullTokenizer support from-scratch training without downloading weights.
+Constructing the recipe reads the gated Hugging Face model config, so access
+to meta-llama/Meta-Llama-3-8B (or its cached config) is required.
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 """
 
 import torch
-import torch.nn.functional as F
 
-from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge import AutoBridge
 from megatron.bridge.recipes.common import _pretrain_common
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.training.config import PretrainConfigContainer
-from megatron.training.models.gpt import GPTModelConfig
 
 
 def llama3_8b_pretrain_config() -> PretrainConfigContainer:
     """Return the Llama 3 8B mock pretraining recipe as native MLM configuration."""
-    transformer = TransformerConfig(
-        num_layers=32,
-        hidden_size=4096,
-        ffn_hidden_size=14336,
-        num_attention_heads=32,
-        num_query_groups=8,
-        normalization="RMSNorm",
-        layernorm_epsilon=1e-5,
-        activation_func=F.silu,
-        gated_linear_unit=True,
-        add_bias_linear=False,
-        attention_dropout=0.0,
-        hidden_dropout=0.0,
-        bf16=True,
-        params_dtype=torch.bfloat16,
-        tensor_model_parallel_size=2,
-        sequence_parallel=True,
-        max_seq_length_per_sample=8192,
-        cross_entropy_loss_fusion=True,
-        cross_entropy_fusion_impl="te",
-    )
     cfg = _pretrain_common()
-    cfg.model = GPTModelConfig(
-        transformer=transformer,
-        vocab_size=128256,
-        seq_length=8192,
-        position_embedding_type="rope",
-        rotary_base=500000,
-        share_embeddings_and_output_weights=False,
-    )
+    cfg.model = AutoBridge.from_hf_pretrained("meta-llama/Meta-Llama-3-8B").get_model_config()
+    transformer = cfg.model.transformer
+    transformer.bf16 = True
+    transformer.params_dtype = torch.bfloat16
+    transformer.tensor_model_parallel_size = 2
+    transformer.sequence_parallel = True
+    transformer.max_seq_length_per_sample = 8192
+    transformer.cross_entropy_loss_fusion = True
+    transformer.cross_entropy_fusion_impl = "te"
+    # Preserve this recipe's kernel and precision choices rather than Bridge defaults.
+    transformer.apply_rope_fusion = False
+    transformer.attention_softmax_in_fp32 = True
+    transformer.bias_activation_fusion = False
+    transformer.bias_dropout_fusion = False
+    transformer.deallocate_pipeline_outputs = False
+    transformer.gradient_accumulation_fusion = False
+    transformer.masked_softmax_fusion = False
+    transformer.persist_layer_norm = False
     cfg.train.train_iters = 1168251
     cfg.train.global_batch_size = 512
     cfg.train.micro_batch_size = 1
