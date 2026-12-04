@@ -4427,10 +4427,30 @@ class TransformerConfig(ModelParallelConfig):
                     "set mhc_recompute_attn_cuda_graph_split=True to capture only the input "
                     "layernorm and self-attention of each mHC attention sublayer."
                 )
-            if self.fine_grained_activation_offloading or self.cpu_offloading:
-                raise NotImplementedError(
-                    "mHC CUDA graphs do not yet support activation offloading."
-                )
+            if self.cpu_offloading:
+                raise NotImplementedError("mHC CUDA graphs do not yet support CPU offloading.")
+            if self.fine_grained_activation_offloading:
+                # The attention graph split captures only the input layernorm and
+                # self-attention, so the attention offload groups start and commit inside the
+                # graph; groups around the eager mHC aggregate and MLP are not supported.
+                graph_offload_modules = {"core_attn", "attn_proj", "qkv_linear"}
+                unsupported = set(self.offload_modules or []) - graph_offload_modules
+                if (
+                    self.cuda_graph_impl != "transformer_engine"
+                    or not self.mhc_recompute_attn_cuda_graph_split
+                    or unsupported
+                ):
+                    raise NotImplementedError(
+                        "mHC CUDA graphs support fine-grained activation offloading only with "
+                        "Transformer Engine graphs, mhc_recompute_attn_cuda_graph_split, and "
+                        f"offload_modules within {sorted(graph_offload_modules)}; got "
+                        f"{self.offload_modules}."
+                    )
+                if self.fine_grained_offloading_max_inflight_offloads is not None:
+                    raise NotImplementedError(
+                        "mHC attention graphs with activation offloading do not support "
+                        "fine_grained_offloading_max_inflight_offloads."
+                    )
             if self.overlap_moe_expert_parallel_comm:
                 raise NotImplementedError("mHC CUDA graphs do not yet support EP A2A overlap.")
             if (
