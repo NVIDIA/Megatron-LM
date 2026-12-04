@@ -186,3 +186,224 @@ def test_training_tiles_match_paged_rows():
     assert torch.equal(
         dsa_gqa_batch_invariant.canonical_from_support(support, positions, TOPK), canonical
     )
+
+
+def _bi_cp_config(**overrides):
+    from megatron.core.transformer.enums import AttnBackend
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    kwargs = dict(
+        num_layers=1,
+        hidden_size=256,
+        num_attention_heads=HEADS,
+        num_query_groups=1,
+        kv_channels=HEAD_DIM,
+        params_dtype=torch.bfloat16,
+        bf16=True,
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        attention_backend=AttnBackend.flash,
+        flash_attention_version=3,
+        experimental_attention_variant="dsa",
+        dsa_indexer_mode="simplified",
+        dsa_kernel_backend="min-memory-triton",
+        dsa_indexer_n_heads=1,
+        dsa_indexer_head_dim=INDEX_DIM,
+        dsa_indexer_topk=TOPK,
+        dsa_indexer_loss_coeff=0.1,
+        dsa_indexer_use_sparse_loss=True,
+        batch_invariant_mode=True,
+        context_parallel_size=1,
+        cp_comm_type="all_gather",
+    )
+    kwargs.update(overrides)
+    return TransformerConfig(**kwargs)
+
+
+def test_dsa_gqa_cp_config_validation():
+    _bi_cp_config(context_parallel_size=2, cp_comm_type="all_gather")
+    _bi_cp_config(context_parallel_size=4, cp_comm_type="allgather", batch_invariant_mode=False)
+    with pytest.raises(AssertionError, match="all_?gather"):
+        _bi_cp_config(context_parallel_size=2, cp_comm_type="p2p")
+    with pytest.raises(AssertionError, match="allgather"):
+        _bi_cp_config(context_parallel_size=2, cp_comm_type="p2p", batch_invariant_mode=False)
+    with pytest.raises(AssertionError, match="min-memory"):
+        _bi_cp_config(
+            context_parallel_size=2,
+            cp_comm_type="all_gather",
+            dsa_kernel_backend="reference",
+            batch_invariant_mode=False,
+        )
+
+
+def _build_core_attention(config, cp_comm_type="all_gather"):
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.transformer.enums import AttnMaskType
+    from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
+        DSGQAAttentionSubmodules,
+        DSGQACoreAttention,
+    )
+    from megatron.core.transformer.experimental_attention_variant.dsa_layer_specs import (
+        _get_dsa_gqa_indexer_spec,
+    )
+
+    pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
+    return DSGQACoreAttention(
+        config=config,
+        submodules=DSGQAAttentionSubmodules(indexer=_get_dsa_gqa_indexer_spec()),
+        layer_number=1,
+        attn_mask_type=AttnMaskType.causal,
+        attention_type="self",
+        cp_comm_type=cp_comm_type,
+        pg_collection=pg_collection,
+    ).cuda()
+
+
+def _zigzag_shard(tensor: torch.Tensor, cp_size: int, cp_rank: int) -> torch.Tensor:
+    chunk = tensor.size(0) // (2 * cp_size)
+    front = tensor[cp_rank * chunk : (cp_rank + 1) * chunk]
+    back = tensor[(2 * cp_size - cp_rank - 1) * chunk : (2 * cp_size - cp_rank) * chunk]
+    return torch.cat((front, back), dim=0).contiguous()
+
+
+def _zigzag_gather(local: torch.Tensor, cp_group) -> torch.Tensor:
+    from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
+        build_zigzag_allgather_cp_key_reorder,
+    )
+
+    cp_size = cp_group.size()
+    shards = [torch.empty_like(local) for _ in range(cp_size)]
+    torch.distributed.all_gather(shards, local.contiguous(), group=cp_group)
+    gathered = torch.cat(shards, dim=0)
+    reorder = build_zigzag_allgather_cp_key_reorder(local.size(0), cp_size, local.device)
+    return gathered.index_select(0, reorder)
+
+
+@pytest.mark.parametrize("cp_size", [2, 4])
+@pytest.mark.parametrize("sparse_loss", [True, False], ids=["sparse-loss", "dense-loss"])
+def test_dsa_gqa_all_gather_cp_matches_cp1(cp_size, sparse_loss):
+    """All-gather CP forward is bitwise equal to CP=1; backward gradients agree."""
+    from megatron.core import parallel_state
+    from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+        set_batch_invariant_mode,
+    )
+    from megatron.core.transformer.enums import AttnMaskType
+    from megatron.core.transformer.experimental_attention_variant.dsa import (
+        DSAIndexerLossLoggingHelper,
+    )
+    from tests.unit_tests.test_utilities import Utils
+
+    if Utils.world_size < cp_size:
+        pytest.skip(f"CP={cp_size} requires at least {cp_size} ranks, got {Utils.world_size}")
+
+    # CP=1 reference (initialize first so torch.cuda.set_device selects this rank's GPU).
+    Utils.initialize_model_parallel(context_parallel_size=1)
+    try:
+        seq_len, batch, hidden = 1024, 2, 256
+        torch.manual_seed(42)
+        q_full = torch.randn(seq_len, batch, HEADS, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+        k_full = torch.randn(seq_len, batch, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+        v_full = torch.randn(seq_len, batch, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+        h_full = torch.randn(seq_len, batch, hidden, device="cuda", dtype=torch.bfloat16)
+        grad_out_full = torch.randn(
+            seq_len, batch, HEADS * HEAD_DIM, device="cuda", dtype=torch.bfloat16
+        )
+
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+        torch.manual_seed(7)
+        cfg1 = _bi_cp_config(context_parallel_size=1, dsa_indexer_use_sparse_loss=sparse_loss)
+        core1 = _build_core_attention(cfg1)
+        state = {k: v.detach().clone() for k, v in core1.state_dict().items()}
+        with set_batch_invariant_mode(True):
+            with torch.no_grad():
+                ref_nograd = core1(
+                    q_full,
+                    k_full,
+                    v_full,
+                    None,
+                    hidden_states=h_full,
+                    use_indexer_rope=True,
+                    attn_mask_type=AttnMaskType.causal,
+                )
+            q1 = q_full.detach().clone().requires_grad_(True)
+            k1 = k_full.detach().clone().requires_grad_(True)
+            v1 = v_full.detach().clone().requires_grad_(True)
+            ref_out = core1(
+                q1,
+                k1,
+                v1,
+                None,
+                hidden_states=h_full,
+                use_indexer_rope=True,
+                attn_mask_type=AttnMaskType.causal,
+            )
+            ref_out.backward(grad_out_full)
+            ref_dq = q1.grad.detach().clone()
+            ref_dk = k1.grad.detach().clone()
+            ref_dv = v1.grad.detach().clone()
+            ref_dwq = core1.indexer.linear_q.weight.grad.detach().clone()
+            ref_dwk = core1.indexer.linear_k.weight.grad.detach().clone()
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+    finally:
+        Utils.destroy_model_parallel()
+
+    # CP=cp_size run.
+    Utils.initialize_model_parallel(context_parallel_size=cp_size)
+    try:
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+        cp_group = parallel_state.get_context_parallel_group()
+        cp_rank = cp_group.rank()
+        cfg = _bi_cp_config(context_parallel_size=cp_size, dsa_indexer_use_sparse_loss=sparse_loss)
+        core = _build_core_attention(cfg)
+        core.load_state_dict(state)
+
+        q_loc = _zigzag_shard(q_full, cp_size, cp_rank)
+        k_loc = _zigzag_shard(k_full, cp_size, cp_rank)
+        v_loc = _zigzag_shard(v_full, cp_size, cp_rank)
+        h_loc = _zigzag_shard(h_full, cp_size, cp_rank)
+        grad_out_loc = _zigzag_shard(grad_out_full, cp_size, cp_rank)
+
+        with set_batch_invariant_mode(True):
+            with torch.no_grad():
+                cp_nograd = core(
+                    q_loc,
+                    k_loc,
+                    v_loc,
+                    None,
+                    hidden_states=h_loc,
+                    use_indexer_rope=True,
+                    attn_mask_type=AttnMaskType.causal,
+                )
+            assert torch.equal(_zigzag_gather(cp_nograd, cp_group), ref_nograd)
+
+            qc = q_loc.detach().clone().requires_grad_(True)
+            kc = k_loc.detach().clone().requires_grad_(True)
+            vc = v_loc.detach().clone().requires_grad_(True)
+            cp_out = core(
+                qc,
+                kc,
+                vc,
+                None,
+                hidden_states=h_loc,
+                use_indexer_rope=True,
+                attn_mask_type=AttnMaskType.causal,
+            )
+            assert torch.equal(_zigzag_gather(cp_out, cp_group), ref_out)
+
+            cp_out.backward(grad_out_loc)
+            dq = _zigzag_gather(qc.grad, cp_group)
+            dk = _zigzag_gather(kc.grad, cp_group)
+            dv = _zigzag_gather(vc.grad, cp_group)
+            dwq = core.indexer.linear_q.weight.grad.detach().clone()
+            dwk = core.indexer.linear_k.weight.grad.detach().clone()
+            torch.distributed.all_reduce(dwq, op=torch.distributed.ReduceOp.AVG, group=cp_group)
+            torch.distributed.all_reduce(dwk, op=torch.distributed.ReduceOp.AVG, group=cp_group)
+
+        torch.testing.assert_close(dq, ref_dq, rtol=1e-2, atol=2e-2)
+        torch.testing.assert_close(dk, ref_dk, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(dv, ref_dv, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(dwq, ref_dwq, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(dwk, ref_dwk, rtol=2e-2, atol=2e-2)
+        DSAIndexerLossLoggingHelper.clean_loss_in_tracker()
+    finally:
+        Utils.destroy_model_parallel()

@@ -5532,12 +5532,14 @@ class TransformerConfig(ModelParallelConfig):
                     "with inference through a min-memory dsa_kernel_backend; got "
                     f"{self.dsa_kernel_backend!r}."
                 )
-                # DSA over MLA supports CP/SP (upstream gates CP on cp_comm_type=allgather
-                # below). The GQA path has no CP support yet; sequence parallelism is supported
-                # in both training (including min-memory backends) and dynamic-batching inference.
-                assert (
-                    self.context_parallel_size == 1
-                ), "Context parallelism is not supported by DSA over GQA."
+                # DSA over GQA supports all-gather CP through the min-memory backends
+                # (the cp_comm_type='allgather' check runs below); sequence parallelism is
+                # supported in both training (including min-memory backends) and dynamic-batching
+                # inference.
+                assert self.context_parallel_size == 1 or min_memory_dsa_backend, (
+                    "Context parallelism for DSA over GQA requires a min-memory "
+                    f"dsa_kernel_backend; got {self.dsa_kernel_backend!r}."
+                )
             assert not self.apply_rope_fusion, "RoPE fusion is not supported for DSAttention"
             if min_memory_dsa_backend:
                 if dense_dsa_warmup:
