@@ -83,8 +83,8 @@ def test_fused_wgrad_losses_match_unfused(distributed_setup, num_microbatches):
     device = distributed_setup.device
     world_size = distributed_setup.world_size
     mesh = init_device_mesh(device.type, (world_size,))
-    results = []
-    for fuse in (False, True):
+
+    def run_training(*, fuse):
         torch.manual_seed(1234)
         model = nn.Sequential(
             te.LayerNormLinear(16, 32, device=device, fuse_wgrad_accumulation=fuse),
@@ -93,16 +93,19 @@ def test_fused_wgrad_losses_match_unfused(distributed_setup, num_microbatches):
         with fully_shard_context(FsdpContext(device=device)) as context:
             for layer in model:
                 fully_shard(layer, mesh=mesh, placements=_placements(), grad_scale=0.5)
-        results.append(_train(model, context, distributed_setup, num_microbatches=num_microbatches))
-    torch.testing.assert_close(results[1], results[0], rtol=1e-5, atol=1e-5)
+        return _train(model, context, distributed_setup, num_microbatches=num_microbatches)
+
+    unfused_baseline = run_training(fuse=False)
+    fused_result = run_training(fuse=True)
+    torch.testing.assert_close(fused_result, unfused_baseline, rtol=1e-5, atol=1e-5)
 
 
 def test_mixed_fusion_in_one_unit_matches_unfused(distributed_setup):
     device = distributed_setup.device
     world_size = distributed_setup.world_size
     mesh = init_device_mesh(device.type, (world_size,))
-    results = []
-    for fuse in (False, True):
+
+    def run_training(*, fuse):
         torch.manual_seed(1234)
         model = nn.Sequential(
             te.LayerNormLinear(16, 32, device=device, fuse_wgrad_accumulation=fuse),
@@ -110,8 +113,11 @@ def test_mixed_fusion_in_one_unit_matches_unfused(distributed_setup):
         )
         with fully_shard_context(FsdpContext(device=device)) as context:
             fully_shard(model, mesh=mesh, placements=_placements(), grad_scale=0.5)
-        results.append(_train(model, context, distributed_setup, num_microbatches=3))
-    torch.testing.assert_close(results[1], results[0], rtol=1e-5, atol=1e-5)
+        return _train(model, context, distributed_setup, num_microbatches=3)
+
+    unfused_baseline = run_training(fuse=False)
+    fused_result = run_training(fuse=True)
+    torch.testing.assert_close(fused_result, unfused_baseline, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("use_reentrant", [False, True])
@@ -123,8 +129,8 @@ def test_checkpointed_fused_wgrad_matches_unfused(distributed_setup, use_reentra
     device = distributed_setup.device
     world_size = distributed_setup.world_size
     mesh = init_device_mesh(device.type, (world_size,))
-    results = []
-    for fuse in (False, True):
+
+    def run_training(*, fuse):
         torch.manual_seed(1234)
         model = CheckpointFirstLayer(
             te.LayerNormLinear(16, 32, device=device, fuse_wgrad_accumulation=fuse),
@@ -133,8 +139,11 @@ def test_checkpointed_fused_wgrad_matches_unfused(distributed_setup, use_reentra
         with fully_shard_context(FsdpContext(device=device)) as context:
             for layer in model:
                 fully_shard(layer, mesh=mesh, placements=_placements(), grad_scale=0.5)
-        results.append(_train(model, context, distributed_setup, num_microbatches=3))
-    torch.testing.assert_close(results[1], results[0], rtol=1e-5, atol=1e-5)
+        return _train(model, context, distributed_setup, num_microbatches=3)
+
+    unfused_baseline = run_training(fuse=False)
+    fused_result = run_training(fuse=True)
+    torch.testing.assert_close(fused_result, unfused_baseline, rtol=1e-5, atol=1e-5)
 
 
 def test_hsdp_fused_wgrad_matches_unfused(distributed_setup):
@@ -143,8 +152,8 @@ def test_hsdp_fused_wgrad_matches_unfused(distributed_setup):
     if world_size < 4 or world_size % 2 != 0:
         pytest.skip("HSDP requires an even number of at least 4 ranks for a 2-D DP mesh.")
     mesh = init_device_mesh(device.type, (2, world_size // 2))
-    results = []
-    for fuse in (False, True):
+
+    def run_training(*, fuse):
         torch.manual_seed(1234)
         model = nn.Sequential(
             te.LayerNormLinear(16, 32, device=device, fuse_wgrad_accumulation=fuse),
@@ -153,8 +162,11 @@ def test_hsdp_fused_wgrad_matches_unfused(distributed_setup):
         with fully_shard_context(FsdpContext(device=device)) as context:
             for layer in model:
                 fully_shard(layer, mesh=mesh, placements=_hsdp_placements(), grad_scale=0.5)
-        results.append(_train(model, context, distributed_setup, num_microbatches=3))
-    torch.testing.assert_close(results[1], results[0], rtol=1e-5, atol=1e-5)
+        return _train(model, context, distributed_setup, num_microbatches=3)
+
+    unfused_baseline = run_training(fuse=False)
+    fused_result = run_training(fuse=True)
+    torch.testing.assert_close(fused_result, unfused_baseline, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("num_microbatches", [1, 3])
@@ -162,8 +174,8 @@ def test_fused_wgrad_without_inner_reduction_matches_unfused(distributed_setup, 
     device = distributed_setup.device
     world_size = distributed_setup.world_size
     mesh = init_device_mesh(device.type, (world_size, 1))
-    results = []
-    for fuse in (False, True):
+
+    def run_training(*, fuse):
         torch.manual_seed(1234)
         model = nn.Sequential(
             te.LayerNormLinear(16, 32, device=device, fuse_wgrad_accumulation=fuse),
@@ -172,8 +184,11 @@ def test_fused_wgrad_without_inner_reduction_matches_unfused(distributed_setup, 
         with fully_shard_context(FsdpContext(device=device)) as context:
             for layer in model:
                 fully_shard(layer, mesh=mesh, placements=_hsdp_placements(), grad_scale=0.5)
-        results.append(_train(model, context, distributed_setup, num_microbatches=num_microbatches))
-    torch.testing.assert_close(results[1], results[0], rtol=1e-5, atol=1e-5)
+        return _train(model, context, distributed_setup, num_microbatches=num_microbatches)
+
+    unfused_baseline = run_training(fuse=False)
+    fused_result = run_training(fuse=True)
+    torch.testing.assert_close(fused_result, unfused_baseline, rtol=1e-5, atol=1e-5)
 
 
 def _train(model, context, distributed_setup, num_microbatches):
@@ -213,8 +228,8 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placement):
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     x = torch.randn(4, 16, device=device, dtype=torch.bfloat16, requires_grad=True)
-    grads = []
-    for fuse in (False, True):
+
+    def compute_grad(*, fuse):
         torch.manual_seed(1234)
         layer = te.Linear(
             16,
@@ -233,8 +248,11 @@ def test_fused_wgrad_with_delayed_weight_gradient(distributed_setup, placement):
             layer(x).float().square().mean().backward()
             layer.backward_dw()
         context.finish_grad_sync()
-        grads.append(layer.weight.grad.full_tensor())
-    torch.testing.assert_close(grads[1], grads[0])
+        return layer.weight.grad.full_tensor()
+
+    unfused_grad = compute_grad(fuse=False)
+    fused_grad = compute_grad(fuse=True)
+    torch.testing.assert_close(fused_grad, unfused_grad)
 
 
 def test_fused_wgrad_without_inner_reduction_writes_into_main_grad(distributed_setup, monkeypatch):
@@ -266,8 +284,8 @@ def test_fused_wgrad_accumulates_across_uses_and_backward_calls(distributed_setu
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     x = torch.randn(4, 16, device=device)
-    grads = []
-    for fuse in (False, True):
+
+    def compute_grad(*, fuse):
         torch.manual_seed(1234)
         layer = te.Linear(16, 16, bias=False, device=device, fuse_wgrad_accumulation=fuse)
         # Unit-scale weights keep both uses' contributions well above assert_close's atol.
@@ -282,8 +300,11 @@ def test_fused_wgrad_accumulates_across_uses_and_backward_calls(distributed_setu
         layer(layer(x)).square().sum().backward()
         second = layer.weight.grad.to_local()
         torch.testing.assert_close(second, 2 * first)
-        grads.append(second)
-    torch.testing.assert_close(grads[1], grads[0])
+        return second
+
+    unfused_grad = compute_grad(fuse=False)
+    fused_grad = compute_grad(fuse=True)
+    torch.testing.assert_close(fused_grad, unfused_grad)
 
 
 @pytest.mark.parametrize("backward_prefetch_size", [0, 1 << 30], ids=["disabled", "unbounded"])
