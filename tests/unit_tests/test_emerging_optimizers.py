@@ -32,7 +32,6 @@ from megatron.core.utils import is_te_min_version
 from tests.unit_tests.test_utilities import Utils
 
 if HAVE_EMERGING_OPTIMIZERS:
-    from emerging_optimizers.legacy_soap import SOAP
     from emerging_optimizers.scalar_optimizers import Lion
 
     from megatron.core.optimizer.emerging_optimizers import SOAP

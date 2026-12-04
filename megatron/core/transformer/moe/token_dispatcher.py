@@ -1883,6 +1883,26 @@ class _DeepepV2Manager(_DeepepManager):
                 "first; replacing it with DeepEP v2 can make the hybridep backend unavailable."
             )
 
+    def setup_metadata(
+        self,
+        routing_map: torch.Tensor,
+        probs: torch.Tensor,
+        padding_mask: Optional[torch.Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+    ):
+        if routing_map.dtype != torch.bool:
+            # 'deepepv2' is not in COMPACT_ROUTE_PROBS_FLEX_BACKENDS, so the router pairs its
+            # dense top-k indices with the full-width [num_tokens, num_experts] probs. Select the
+            # weights at those indices here; -1 marks an invalid route and gets zero weight.
+            num_tokens = routing_map.shape[0]
+            routing_map = routing_map.reshape(num_tokens, -1).to(torch.int64)
+            invalid_routes = routing_map < 0
+            probs = probs.reshape(num_tokens, -1).gather(
+                1, routing_map.masked_fill(invalid_routes, 0)
+            )
+            probs = probs.masked_fill(invalid_routes, 0)
+        super().setup_metadata(routing_map, probs, padding_mask, packed_seq_params)
+
     def _get_buffer(self, hidden_states: torch.Tensor):
         self.buffer = get_elastic_buffer(
             self.group,

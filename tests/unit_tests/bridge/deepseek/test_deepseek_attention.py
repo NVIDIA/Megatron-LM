@@ -59,6 +59,7 @@ class _MLAConfig:
     normalization: str = "RMSNorm"
     transformer_impl: str = "transformer_engine"
     layernorm_epsilon: float = 1e-5
+    attention_latent_norm_epsilon: float = 1e-5
 
 
 def _config(q_lora_rank):

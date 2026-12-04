@@ -1029,6 +1029,11 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
     @staticmethod
     def _post_process_forward(f_schedule_plan, f_input):
         """Run the forward post-process (output layer + loss) of a model chunk."""
+        if f_schedule_plan.tensor_release is not None:
+            # Post-processing is outside the managed layer-node chain.  Its input
+            # remains live, but no later managed node should consume this binding.
+            # Both the usual and the early (unpaired-layer) post-process come here.
+            f_schedule_plan.tensor_release.export(f_input)
         if f_schedule_plan.recompute_full and f_input is not None and not f_input.requires_grad:
             # The last layer ran under no_grad, so post_process needs a grad-tracking
             # leaf to seed the replayed last segment's backward.
@@ -1263,10 +1268,6 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
             assert len(f_post_box) == 1
             f_input = f_post_box.pop()
         elif f_schedule_plan is not None and f_schedule_plan.post_process is not None:
-            if f_schedule_plan.tensor_release is not None:
-                # Post-processing is outside the managed layer-node chain.  Its input
-                # remains live, but no later managed node should consume this binding.
-                f_schedule_plan.tensor_release.export(f_input)
             f_input = TransformerModelChunkSchedulePlan._post_process_forward(
                 f_schedule_plan, f_input
             )

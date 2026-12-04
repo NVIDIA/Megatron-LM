@@ -3598,6 +3598,7 @@ class TestChunkWiseCudaGraphs:
         whatever trains upstream of it, and is captured."""
         config = SimpleNamespace(
             cuda_graph_impl='chunk_wise',
+            cuda_graph_pair_hybrid_layers=False,
             config_logger_dir="",
             freeze_base_model_for_mtp=scenario == "freeze_base_model_for_mtp",
         )
@@ -4298,14 +4299,22 @@ def _hybrid_pair_forward_step(data_iterator, model):
     return output, loss_func
 
 
+# The __call__ each layer class defines itself. TransformerLayer has its own, so a capture has to
+# give it back rather than remove it.
+_OWN_LAYER_CLASS_CALLS = {
+    layer_class: vars(layer_class).get("__call__")
+    for layer_class in (TransformerLayer, MoETransformerLayer, MLPLayer, _TECudaGraphLayerPair)
+}
+
+
 class TestHybridLayerPairCudaGraph:
     """cuda_graph_pair_hybrid_layers graphs each Hybrid mixer with the MoE or MLP layer after it.
 
     The GPU tests train one model twice in the same process, capturing TE graphs after an eager
     iteration: first with per-layer graphs, then, after deleting them and restoring the initial
     weights, with paired graphs. Deterministic kernels make the two runs comparable bit for bit.
-    Per-layer graphs leave Hybrid MTP blocks eager, and pairing graphs their layers, so models with
-    MTP also compare graphed with eager MTP layers.
+    Per-layer graphs capture the layers of Hybrid MTP blocks one by one, and pairing captures them
+    as pairs, so models with MTP also compare per-layer with paired MTP graphs.
     """
 
     seq_length = 128
@@ -4686,13 +4695,8 @@ class TestHybridLayerPairCudaGraph:
                 # not graph on their own, such as paired feed-forward layers and eager MTP layers.
                 wrapped = [
                     layer_class.__name__
-                    for layer_class in (
-                        TransformerLayer,
-                        MoETransformerLayer,
-                        MLPLayer,
-                        _TECudaGraphLayerPair,
-                    )
-                    if "__call__" in vars(layer_class)
+                    for layer_class, own_call in _OWN_LAYER_CLASS_CALLS.items()
+                    if vars(layer_class).get("__call__") is not own_call
                 ]
                 assert not wrapped, f"TE autocast wrappers left on {wrapped}"
             for model in models:
@@ -4971,8 +4975,7 @@ class TestHybridLayerPairCudaGraph:
             paired_helper, paired = self._train(models, config, batches, replays, pair=True)
 
             # Unless expected_pairs says otherwise, every mixer is paired with the layer after it:
-            # half the callables and replays. The layers of the MTP block, eager with per-layer
-            # graphs, form one more pair.
+            # half the callables and replays. The layers of the MTP block form one more pair.
             num_decoder_layers = len(pattern.split("/")[0])
             num_layers = len(pattern.replace("/", ""))
             if expected_pairs is None:
@@ -4981,14 +4984,18 @@ class TestHybridLayerPairCudaGraph:
             assert not any(
                 isinstance(c, _TECudaGraphLayerPair) for c in unpaired_helper.flattened_callables
             )
-            assert len(unpaired_helper.flattened_callables) == num_decoder_layers
+            # Per-layer graphs capture every layer, those of the MTP block included.
+            assert len(unpaired_helper.flattened_callables) == num_layers
+            assert (
+                sum(unpaired_helper.flattened_callables_is_mtp) == num_layers - num_decoder_layers
+            )
             is_pair = [isinstance(c, _TECudaGraphLayerPair) for c in paired_callables]
             assert is_pair == expected_pairs
             assert sum(paired_helper.flattened_callables_is_mtp) == (
                 (num_layers - num_decoder_layers) // 2
             )
             # One forward and one backward replay per graphed callable.
-            assert unpaired["replays"] == [0, 2 * num_decoder_layers, 2 * num_decoder_layers]
+            assert unpaired["replays"] == [0, 2 * num_layers, 2 * num_layers]
             assert paired["replays"] == [0, 2 * len(expected_pairs), 2 * len(expected_pairs)]
             self._assert_bitwise_equal(paired, unpaired)
             # The pairs are not part of the model.
@@ -5037,9 +5044,10 @@ class TestHybridLayerPairCudaGraph:
             pytest.param(
                 2, "GE|*E*|EGE|*E", {0: ([2, 3], [1, 2]), 1: ([3, 2], [2, 1])}, id="pp2-vpp2"
             ),
-            # The last chunk also holds the MTP block "*E", which pairing graphs as one more pair.
+            # The last chunk also holds the MTP block "*E": two more per-layer graphs, or one more
+            # pair.
             pytest.param(
-                2, "GE|*E*|EGE|*E/*E", {0: ([2, 3], [1, 2]), 1: ([3, 2], [2, 2])}, id="pp2-vpp2-mtp"
+                2, "GE|*E*|EGE|*E/*E", {0: ([2, 3], [1, 2]), 1: ([3, 4], [2, 2])}, id="pp2-vpp2-mtp"
             ),
         ],
     )
@@ -5142,10 +5150,10 @@ class TestHybridLayerPairCudaGraph:
                     for c in helper.flattened_callables
                 ]
 
-            # Per-layer graphs capture every decoder layer that keeps TE graphs and leave the MTP
-            # block eager.
+            # Per-layer graphs capture every layer that keeps TE graphs, those of the MTP block
+            # included.
             assert captured_layers(unpaired_helper) == [
-                (index,) for index in range(len(decoder_configs)) if index not in eager_layers
+                (index,) for index in range(len(layers)) if index not in eager_layers
             ]
             assert captured_layers(paired_helper) == expected_callables
             assert paired_helper.flattened_callables_is_mtp == [
@@ -5313,6 +5321,51 @@ class TestHybridLayerPairCudaGraph:
         reason="Partial CUDA graph UT support requires TransformerEngine version >= 2.10.0",
     )
     @pytest.mark.parametrize(
+        "pattern,overrides,blocking_feature",
+        [
+            pytest.param("GE*E/*E", {}, None, id="default"),
+            # The BF16 graph inputs would round the FP32 residual stream of the MTP layers.
+            pytest.param(
+                "GE*E/*E",
+                {"fp32_residual_connection": True},
+                "fp32_residual_connection",
+                id="fp32-residual-connection",
+            ),
+        ],
+    )
+    def test_per_layer_graphs_capture_hybrid_mtp_layers(
+        self, monkeypatch, pattern, overrides, blocking_feature
+    ):
+        """With the default cuda_graph_pair_hybrid_layers=False, per-layer graphs capture each
+        layer of a Hybrid MTP block, and the Hybrid MTP guards keep a blocked block eager."""
+        self._setup_parallel_state(monkeypatch, num_microbatches=1)
+        config = self._config(pattern, _PARTIAL_MOE_GRAPH_MODULES, **overrides)
+        assert not config.cuda_graph_pair_hybrid_layers
+        models = self._build_models(config, pattern)
+        logged = self._record_warnings(monkeypatch)
+        helper = TECudaGraphHelper(
+            model=models,
+            config=config,
+            seq_length=self.seq_length,
+            micro_batch_size=self.micro_batch_size,
+        )
+        self.helpers.append(helper)
+        decoder_pattern, mtp_pattern = pattern.split("/")
+        num_mtp_callables = len(mtp_pattern) if blocking_feature is None else 0
+        assert not any(isinstance(c, _TECudaGraphLayerPair) for c in helper.flattened_callables)
+        assert helper.flattened_callables_is_mtp == (
+            [False] * len(decoder_pattern) + [True] * num_mtp_callables
+        )
+        if blocking_feature is None:
+            assert not logged
+        else:
+            assert len(logged) == 1 and blocking_feature in logged[0][1]
+
+    @pytest.mark.skipif(
+        not (HAVE_TE and is_te_min_version("2.10.0")),
+        reason="Partial CUDA graph UT support requires TransformerEngine version >= 2.10.0",
+    )
+    @pytest.mark.parametrize(
         "cuda_graph_modules,overrides,mtp_moe_overrides,expected_pairs,blocking_feature",
         [
             # The partial MoE graph of each MLP chunk would return intermediate MoE tensors, which
@@ -5366,7 +5419,19 @@ class TestHybridLayerPairCudaGraph:
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            config = self._config(pattern, cuda_graph_modules, **overrides)
+            config_overrides = dict(overrides)
+            chunk_overrides = {}
+            if config_overrides.get("mlp_chunks_for_training", 1) > 1:
+                # Dev's TransformerConfig rejects chunked MoE whose CUDA graph scope captures MoE
+                # routing, so the chunks are set after construction. The pairing reads the field.
+                with pytest.raises(ValueError, match="Chunked MoE training"):
+                    self._config(pattern, cuda_graph_modules, **config_overrides)
+                chunk_overrides["mlp_chunks_for_training"] = config_overrides.pop(
+                    "mlp_chunks_for_training"
+                )
+            config = self._config(pattern, cuda_graph_modules, **config_overrides)
+            for name, value in chunk_overrides.items():
+                setattr(config, name, value)
             hybrid_layer_config_list = None
             if mtp_moe_overrides:
                 decoder_pattern, mtp_pattern = pattern.split("/")

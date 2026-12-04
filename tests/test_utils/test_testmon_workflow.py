@@ -53,9 +53,9 @@ def shell_environment(tmp_path: Path) -> dict[str, str]:
         pytest.skip("Workflow shell validation requires jq")
     binaries = tmp_path / "bin"
     binaries.mkdir()
-    # CI provides yq. Parse YAML locally and execute the workflow query with jq. The two differ
-    # on object construction: given an empty stream, yq still emits an object of the constant
-    # fields, so workflows build objects in jq, which this stand-in runs faithfully.
+    # CI provides yq. Use PyYAML for that extraction locally and execute the
+    # actual producer/build shell and jq programs unchanged. Given an empty stream, yq still
+    # emits an object of the constant fields, so workflows build objects in jq.
     yq = binaries / "yq"
     yq.write_text(
         f"#!{sys.executable}\n"
@@ -65,7 +65,10 @@ def shell_environment(tmp_path: Path) -> dict[str, str]:
         "with open(sys.argv[4]) if len(sys.argv) == 5 else sys.stdin as stream:\n"
         "    recipe = yaml.safe_load(stream)\n"
         "query = sys.argv[3]\n"
-        "if len(sys.argv) == 5:\n"
+        "if query == '.':\n"
+        "    print(json.dumps(recipe))\n"
+        "else:\n"
+        "    assert len(sys.argv) == 5\n"
         "    assert query in ('[.products[].test_case[]]', '[.products[] | select(.testmon != false) | .test_case[]]')\n"
         "    cases = [\n"
         "        case\n"
@@ -75,11 +78,6 @@ def shell_environment(tmp_path: Path) -> dict[str, str]:
         "        for case in product['test_case']\n"
         "    ]\n"
         "    print(json.dumps(cases))\n"
-        "else:\n"
-        "    assert query == "
-        "'[.products[].test_case[] | { \"bucket\": .}] | sort_by(.model, .test_case)'\n"
-        "    cases = [case for product in recipe['products'] for case in product['test_case']]\n"
-        "    print(json.dumps([{'bucket': case} for case in cases]))\n"
     )
     yq.chmod(0o755)
     for platform in ("h100", "gb200"):

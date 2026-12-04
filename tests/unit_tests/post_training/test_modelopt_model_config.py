@@ -1046,7 +1046,7 @@ class TestTeacherPositionEmbeddingType:
             pre_process=False,
             post_process=False,
             position_embedding_type=teacher.position_embedding_type,
-            pg_collection=Mock(),
+            pg_collection=Mock(tp=Mock(), cp=Mock(), pp=Mock(), embd=Mock()),
         )
         assert len(constructed) == (1 if expect_rotary else 0)
         assert hasattr(model, "rotary_pos_emb") is expect_rotary

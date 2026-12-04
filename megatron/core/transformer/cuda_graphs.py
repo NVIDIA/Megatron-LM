@@ -2428,13 +2428,16 @@ def _chunk_cuda_graph_block_is_graphable(block, config):
     )
 
 
-def _get_graphable_te_callables(layers, config):
-    """Return graphable layers, grouping a supported adjacent hybrid attention/MoE pair."""
+def _get_graphable_te_callables(layers, config, eager_layers=()):
+    """Return graphable layers, grouping a supported adjacent hybrid attention/MoE pair.
+
+    The eager_layers are neither graphed nor grouped.
+    """
     graphable_layers = []
     layer_number = 0
     while layer_number < len(layers):
         layer = layers[layer_number]
-        if not _te_cuda_graph_layer_is_graphable(layer, config):
+        if not _te_cuda_graph_layer_is_graphable(layer, config) or layer in eager_layers:
             layer_number += 1
             continue
 
@@ -2443,6 +2446,7 @@ def _get_graphable_te_callables(layers, config):
             can_group = getattr(layer, '_can_group_te_cuda_graph_with', None)
             if (
                 can_group is not None
+                and next_layer not in eager_layers
                 and _te_cuda_graph_layer_is_graphable(next_layer, config)
                 and can_group(next_layer)
             ):
@@ -2456,14 +2460,14 @@ def _get_graphable_te_callables(layers, config):
     return graphable_layers
 
 
-def _get_mtp_te_callables(mtp_model_layer, config):
+def _get_mtp_te_callables(mtp_model_layer, config, eager_layers=()):
     """Expose graphable layers inside a hybrid MTP stack; GPT MTP remains one callable."""
     from megatron.core.models.hybrid.hybrid_block import HybridStack
 
     layers = (
         mtp_model_layer.layers if isinstance(mtp_model_layer, HybridStack) else [mtp_model_layer]
     )
-    return _get_graphable_te_callables(layers, config)
+    return _get_graphable_te_callables(layers, config, eager_layers)
 
 
 @contextmanager
@@ -2590,6 +2594,11 @@ class _TECudaGraphLayerPair(torch.nn.Module):
         """Release what the pair's graphs pinned in either layer, after the graphs were deleted."""
         self.mixer._after_te_cuda_graphs_deleted()
         self.partner._after_te_cuda_graphs_deleted()
+
+    def clear_te_cuda_graph_static_hidden_inputs(self) -> None:
+        """Release the static hidden inputs that either layer retained for the pair's graphs."""
+        self.mixer.clear_te_cuda_graph_static_hidden_inputs()
+        self.partner.clear_te_cuda_graph_static_hidden_inputs()
 
     def get_layer_static_inputs(self, seq_length: int, micro_batch_size: int) -> dict:
         """Return the mixer's static inputs plus the partner's other inputs."""
@@ -2773,9 +2782,11 @@ def _hybrid_mtp_graphs_supported(config: TransformerConfig) -> bool:
 
 
 def _hybrid_mtp_moe_blocking_features(config: TransformerConfig) -> list:
-    """Return the settings with which pairing keeps an MoE layer of a Hybrid MTP block eager.
+    """Return the settings with which an MoE layer of a Hybrid MTP block stays eager.
 
-    Per-layer graphs leave Hybrid MTP blocks eager, so their MoE layers never had to be capturable.
+    TransformerConfig validates the graph scope of the model's own MoE layers only, so an MoE layer
+    of a Hybrid MTP block, which can have its own config, is checked here for both per-layer and
+    paired graphs.
     A graph that ends inside the MoE layer (moe_router, moe_preprocess) returns its intermediate
     tensors, which the chunk loop of mlp_chunks_for_training cannot join. A graph that runs the
     token dispatch (moe, or empty cuda_graph_modules for the whole layer) needs static dispatch
@@ -3421,13 +3432,12 @@ class TECudaGraphHelper:
         self.flattened_callables = []
         self.flattened_callables_is_mtp = []
         pair_hybrid_layers = _pair_hybrid_layers_enabled(self.config)
-        # Per-layer graphs leave Hybrid MTP blocks eager: such a block is a HybridStack, which is
-        # not graphable as a whole. With pairing, its layers are graphed like decoder layers.
-        graph_hybrid_mtp = (
-            pair_hybrid_layers
-            and bool(self.config.mtp_num_layers)
-            and _hybrid_mtp_graphs_supported(self.config)
-        )
+        # A Hybrid MTP block is a HybridStack, which is not graphable as a whole. Its layers are
+        # graphed like decoder layers, per layer or, with pairing, as pairs.
+        graph_hybrid_mtp = bool(
+            # getattr: unit tests build the helper with a config that has no MTP fields.
+            getattr(self.config, "mtp_num_layers", None)
+        ) and _hybrid_mtp_graphs_supported(self.config)
         num_pairs, num_hybrid_mtp_callables = 0, 0
         # The settings that keep MoE layers of Hybrid MTP blocks eager, for one warning.
         mtp_moe_blocking_features = set()
@@ -3564,13 +3574,20 @@ class TECudaGraphHelper:
                                 if blocking_features:
                                     eager_moe_layers.append(layer)
                                     mtp_moe_blocking_features.update(blocking_features)
-                            mtp_callables, mtp_pairs = _te_graph_callables(
-                                mtp_block_layers,
-                                self.config,
-                                pair_hybrid_layers,
-                                eager_layers=eager_moe_layers,
-                            )
-                            chunk_pairs += mtp_pairs
+                            if pair_hybrid_layers:
+                                mtp_callables, mtp_pairs = _te_graph_callables(
+                                    mtp_block_layers,
+                                    self.config,
+                                    pair_hybrid_layers,
+                                    eager_layers=eager_moe_layers,
+                                )
+                                chunk_pairs += mtp_pairs
+                            else:
+                                mtp_callables = _get_mtp_te_callables(
+                                    mtp_layer.mtp_model_layer,
+                                    self.config,
+                                    eager_layers=eager_moe_layers,
+                                )
                             num_hybrid_mtp_callables += len(mtp_callables)
                         else:
                             continue
@@ -4767,18 +4784,23 @@ class TECudaGraphHelper:
 
         self._capture_finished = True
 
+    def _captures_local_moe_layer(self) -> bool:
+        """Whether a callable that this rank captures contains an MoE layer."""
+
+        # getattr: unit tests drive create_cudagraphs on helpers built without callables.
+        return any(
+            getattr(module, "is_moe_layer", False)
+            for layer in getattr(self, "flattened_callables", ())
+            for module in layer.modules()
+        )
+
     def _should_enable_paged_stash_capture(self) -> bool:
         """Whether this rank captures a complete local MoE with paged stash."""
 
-        has_local_moe_layer = any(
-            getattr(module, "is_moe_layer", False)
-            for layer in self.flattened_callables
-            for module in layer.modules()
-        )
         return (
             self.config.moe_paged_stash
             and is_whole_moe_cuda_graph_scope(self.config.cuda_graph_modules)
-            and has_local_moe_layer
+            and self._captures_local_moe_layer()
             # Chunk callables capture with the runtime-keyed stash instead of TE's per-layer
             # capture order (see paged_stash_prepare_for_cuda_graph_capture).
             and not is_chunk_wise_cuda_graph(self.config)
@@ -4790,7 +4812,10 @@ class TECudaGraphHelper:
         """
         from transformer_engine.pytorch.graph import make_graphed_callables
 
-        validate_moe_cuda_graph_support(self.config)
+        # Only a capture that includes an MoE layer needs a static-shape MoE backend. An MoE layer
+        # that stays eager, such as an uncapturable Hybrid MTP MoE layer, needs none.
+        if self._captures_local_moe_layer():
+            validate_moe_cuda_graph_support(self.config)
         if self._captures_dsa_metric_writes:
             dsa_metric_tracker = dsa_logging.DSAIndexerLossLoggingHelper.tracker
             if dsa_metric_tracker.get("agreed_size") is None:

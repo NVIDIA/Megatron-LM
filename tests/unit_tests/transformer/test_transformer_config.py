@@ -422,11 +422,11 @@ def test_ep_overlap_unpaired_layer_post_process_accepts_eager_ep_overlap():
 def test_ep_overlap_unpaired_layer_post_process_rejects_te_cuda_graphs():
     # TE partial CUDA graphs capture the layers in the paired 1F1B order; the flag reorders
     # the unpaired layers, so a graph replay could reuse an input buffer still in use.
-    assert _make_overlap_config(None, cuda_graph_impl="transformer_engine")
+    # EP overlap only admits TE graphs that leave the MoE/MLP part eager, so capture attention.
+    te_graph = dict(cuda_graph_impl="transformer_engine", cuda_graph_modules=["attn"])
+    assert _make_overlap_config(None, **te_graph)
     with pytest.raises(AssertionError, match="not supported with cuda_graph_impl"):
-        _make_overlap_config(
-            None, cuda_graph_impl="transformer_engine", ep_overlap_unpaired_layer_post_process=True
-        )
+        _make_overlap_config(None, **te_graph, ep_overlap_unpaired_layer_post_process=True)
 
 
 def test_batch_invariant_backend_rejects_unknown_value_at_construction():

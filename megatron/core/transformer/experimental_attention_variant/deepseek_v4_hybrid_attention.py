@@ -486,7 +486,7 @@ class DSv4HybridAttention(Attention):
         """
         if self._uses_te_batched_linear:
             return self.linear_o_group_proj(input_)
-        groups = self.o_local_groups
+        groups = self.output_projection_local_groups
         output = _GroupedOutputProjection.apply(
             input_.flatten(-2), self._linear_o_group_proj_weight, groups
         )
