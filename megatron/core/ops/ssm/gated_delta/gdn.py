@@ -39,6 +39,7 @@ from megatron.core.ops.ssm.gdp.kernels.fused_recurrent import (
     fused_recurrent_gated_delta_rule_update,
 )
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.ssm.gdn_kernel_backend import check_deterministic_gdn_backend
 from megatron.core.utils import (
     deprecate_inference_params,
     get_pg_size,
@@ -123,10 +124,8 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         self.num_householder = 1
 
         backend = self.config.gdn_kernel_backend
-        if self.config.deterministic_mode and backend != "torch":
-            raise ValueError(
-                "deterministic_mode=True requires gdn_kernel_backend='torch' for " "Gated DeltaNet."
-            )
+        # Checked again here: deterministic_mode may be set after TransformerConfig.__post_init__.
+        check_deterministic_gdn_backend(self.config, check_installed=True)
 
         if backend == "torch":
             self.gdn_backend = "torch"
