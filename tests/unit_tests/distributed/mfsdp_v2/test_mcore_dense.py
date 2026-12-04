@@ -549,8 +549,6 @@ def test_prepare_distributed_model_matches_unsharded_losses(
     layer = torch.nn.Linear(16, 16).to(device)
     layer.load_state_dict(baseline.state_dict())
     layer.config = config
-    layer.pre_process = False
-    layer.share_embeddings_and_output_weights = False
     ddp_config = DistributedDataParallelConfig(
         use_megatron_fsdp=True,
         megatron_fsdp_version=2,
