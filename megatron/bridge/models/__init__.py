@@ -20,6 +20,7 @@ from megatron.bridge.models.glm5next.glm53flash_bridge import GLM53FlashBridge
 from megatron.bridge.models.gpt_oss.gpt_oss_bridge import GPTOSSBridge
 from megatron.bridge.models.kimi.kimi_k3_bridge import KimiK3Bridge
 from megatron.bridge.models.llama.llama_bridge import LlamaBridge
+from megatron.bridge.models.minicpmo.minicpmo_bridge import MiniCPMOBridge
 from megatron.bridge.models.muse_glimmer.muse_glimmer_bridge import MuseGlimmerBridge
 from megatron.bridge.models.muse_spark_open.muse_spark_open_bridge import (
     MuseSparkBridge,
@@ -27,6 +28,7 @@ from megatron.bridge.models.muse_spark_open.muse_spark_open_bridge import (
 )
 from megatron.bridge.models.nemotron_3.nemotron_3_bridge import Nemotron3Bridge
 from megatron.bridge.models.nemotron_3.super_vl_bridge import Nemotron35SuperVLBridge
+from megatron.bridge.models.qwen.qwen3_bridge import Qwen3Bridge
 from megatron.bridge.models.qwen.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
 from megatron.bridge.models.qwen_vl.qwen35_vl_bridge import Qwen35VLBridge, Qwen35VLMoEBridge
 
