@@ -1,5 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Convert authoritative MCore routes into shared megakernel inputs."""
+"""Compact authoritative dense MoE routes and scatter their probability gradients."""
 
 from __future__ import annotations
 

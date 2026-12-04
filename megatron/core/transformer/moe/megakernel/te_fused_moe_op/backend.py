@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """NCCL EP dispatch, grouped experts, and combine in one TE MegaMoE operation."""
 
 from __future__ import annotations
@@ -9,16 +10,17 @@ import torch
 from torch import nn
 from torch.distributed import ProcessGroup
 
+from megatron.core.activation_policy.recompute.checkpointing import precision_aware_checkpoint
 from megatron.core.extensions.transformer_engine import (
     TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
     _get_fp8_autocast_for_quant_recipe,
     _get_fp8_autocast_recipe_for_quant_params,
 )
+from megatron.core.ops.moe.route_adapter import routing_map_to_indices
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
-from megatron.core.transformer.moe.megakernel.route_adapter import routing_map_to_indices
 from megatron.core.utils import is_te_min_version
 
 if TYPE_CHECKING:
@@ -236,5 +238,14 @@ class TEFusedMoEOp(MegakernelBackend):
         elif self.offload_fused_moe_op:
             output = activation_context.group_offload(output)
         if shared_experts is not None:
-            output = output + shared_experts(hidden_states)
+            if (
+                self.config.recompute_granularity == "selective"
+                and "shared_experts" in self.config.recompute_modules
+            ):
+                shared_output = precision_aware_checkpoint(
+                    shared_experts, self.config, shared_experts.tp_group, hidden_states
+                )
+            else:
+                shared_output = shared_experts(hidden_states)
+            output = output + shared_output
         return output

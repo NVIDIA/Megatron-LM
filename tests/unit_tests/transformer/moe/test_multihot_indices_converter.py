@@ -8,7 +8,7 @@ import torch
 
 from megatron.core import config
 from megatron.core.fusions.fused_indices_converter import fused_indices_to_multihot
-from megatron.core.transformer.moe.megakernel.route_adapter import routing_map_to_indices
+from megatron.core.ops.moe.route_adapter import routing_map_to_indices
 from tests.unit_tests.transformer.moe.megakernel_test_utils import drop_padding_routes
 
 

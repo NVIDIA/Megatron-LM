@@ -17,6 +17,7 @@ import torch
 from torch import nn
 from torch.distributed import ProcessGroup
 
+from megatron.core.ops.moe.route_adapter import routing_map_to_indices
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 from megatron.core.transformer.moe.megakernel.mok.runtime import (
@@ -34,7 +35,6 @@ from megatron.core.transformer.moe.megakernel.parameter_bridge import (
 from megatron.core.transformer.moe.megakernel.parameter_bridge import (
     main_grad_buffer as _main_grad_buffer,
 )
-from megatron.core.transformer.moe.megakernel.route_adapter import routing_map_to_indices
 
 if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig

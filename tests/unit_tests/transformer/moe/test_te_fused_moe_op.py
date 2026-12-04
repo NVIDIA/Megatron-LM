@@ -1,3 +1,4 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Contracts and distributed numerical checks for the NCCL EP TE backend."""
 
 from dataclasses import replace
@@ -6,7 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from megatron.core.transformer.moe.megakernel.te_fused_moe_op.backend import routing_map_to_indices
+from megatron.core.ops.moe.route_adapter import routing_map_to_indices
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 
@@ -321,4 +322,78 @@ def test_te_mega_op_matches_native_moe(
         raise
     finally:
         ep.ep_finalize()
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
+def test_te_shared_expert_recomputation(precision):
+    """Observe shared-expert backward recomputation and compare all gradients."""
+    from megatron.core.fp8_utils import get_fp8_context
+    from megatron.core.models.gpt.gpt_layer_specs import (
+        get_gpt_layer_with_transformer_engine_submodules,
+    )
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.transformer.spec_utils import get_submodules
+    from tests.unit_tests.test_utilities import Utils
+
+    if not torch.cuda.is_available() or Utils.world_size < 2 or Utils.world_size % 2:
+        pytest.skip("requires an even number of CUDA ranks, at least two")
+    if precision == "mxfp8" and torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("MXFP8 requires Blackwell or newer")
+    ops = pytest.importorskip("transformer_engine.pytorch.ops")
+    if not all(hasattr(ops, name) for name in ("MoeDispatch", "MoeCombine")):
+        pytest.skip("requires TE with NCCL EP dispatch/combine operations")
+
+    config = te_config(
+        moe_shared_expert_intermediate_size=512,
+        moe_expert_rank_capacity_factor=16.0,
+        recompute_granularity="selective",
+        recompute_modules=["shared_experts"],
+        fp8="e4m3" if precision == "mxfp8" else None,
+        fp8_recipe="mxfp8",
+    )
+    reference_config = replace(config, recompute_granularity=None, recompute_modules=[])
+    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(1234)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        submodules = get_submodules(
+            get_gpt_layer_with_transformer_engine_submodules(
+                num_experts=4, moe_grouped_gemm=True
+            ).mlp
+        )
+        with get_fp8_context(config, is_init=True):
+            candidate = MoELayer(config, submodules, pg_collection=groups).cuda()
+            reference = MoELayer(reference_config, submodules, pg_collection=groups).cuda()
+        reference.load_state_dict(candidate.state_dict())
+        candidate_calls, reference_calls = [], []
+        candidate.shared_experts.register_forward_pre_hook(
+            lambda *_: candidate_calls.append(torch.is_grad_enabled())
+        )
+        reference.shared_experts.register_forward_pre_hook(
+            lambda *_: reference_calls.append(torch.is_grad_enabled())
+        )
+        hidden = torch.randn(32, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+        candidate_hidden = hidden.clone().requires_grad_()
+        reference_hidden = hidden.clone().requires_grad_()
+        with get_fp8_context(config):
+            candidate_output, _ = candidate(candidate_hidden)
+        with get_fp8_context(reference_config):
+            reference_output, _ = reference(reference_hidden)
+        assert len(candidate_calls) == len(reference_calls) == 1
+        upstream = torch.randn_like(candidate_output)
+        candidate_output.backward(upstream)
+        reference_output.backward(upstream)
+        assert len(candidate_calls) == 2
+        assert len(reference_calls) == 1
+        _assert_relative_error(candidate_output, reference_output, 0.02, "output")
+        _assert_relative_error(candidate_hidden.grad, reference_hidden.grad, 0.02, "dinput")
+        reference_parameters = dict(reference.named_parameters())
+        for name, parameter in candidate.named_parameters():
+            assert parameter.grad is not None, name
+            _assert_relative_error(parameter.grad, reference_parameters[name].grad, 0.02, name)
+    finally:
         Utils.destroy_model_parallel()

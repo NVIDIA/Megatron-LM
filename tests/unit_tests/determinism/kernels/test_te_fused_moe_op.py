@@ -1,21 +1,62 @@
-"""Replay authoritative-route conversion without requiring NCCL EP."""
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""Replay the complete TE MoE operation, including distributed forward and backward."""
 
+import pytest
 import torch
 
-from megatron.core.transformer.moe.megakernel.te_fused_moe_op.backend import routing_map_to_indices
-from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
+from tests.unit_tests.determinism.kernels.harness import (
+    assert_module_replays_bit_exact,
+    deterministic_algorithms,
+    seeded,
+)
+from tests.unit_tests.transformer.moe.test_te_fused_moe_op import te_config
 
 
-def test_te_route_conversion_replay():
-    seeded()
-    probs = torch.randn(128, 16, device="cuda", requires_grad=True)
-    routes = torch.zeros_like(probs, dtype=torch.bool)
-    routes[1:, ::4] = True
-    assert_replays_bit_exact(
-        routing_map_to_indices,
-        (probs, routes, 4),
-        grad_outputs={"out[0]": torch.randn(128, 4, device="cuda")},
-        replays=3,
-        contention=True,
-        what="TE MoE authoritative routing and probability gradients",
+@pytest.mark.launch_on_gb200
+def test_te_fused_moe_op_replay():
+    """Compare output, input, router, and expert gradients byte-for-byte across replays."""
+    from megatron.core.models.gpt.gpt_layer_specs import (
+        get_gpt_layer_with_transformer_engine_submodules,
     )
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.transformer.spec_utils import get_submodules
+    from tests.unit_tests.test_utilities import Utils
+
+    if not torch.cuda.is_available() or Utils.world_size < 2 or Utils.world_size % 2:
+        pytest.skip("requires an even number of CUDA ranks, at least two")
+    ops = pytest.importorskip("transformer_engine.pytorch.ops")
+    if not all(hasattr(ops, name) for name in ("MoeDispatch", "MoeCombine")):
+        pytest.skip("requires TE with NCCL EP dispatch/combine operations")
+
+    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(1234)
+        config = te_config(deterministic_mode=True, moe_expert_rank_capacity_factor=8.0)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        submodules = get_submodules(
+            get_gpt_layer_with_transformer_engine_submodules(
+                num_experts=4, moe_grouped_gemm=True
+            ).mlp
+        )
+        layer = MoELayer(config, submodules, pg_collection=groups).cuda()
+        seeded(1234 + Utils.rank)
+        hidden = torch.randn(
+            512, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        with deterministic_algorithms(True):
+            _, gradients = assert_module_replays_bit_exact(
+                layer,
+                (hidden,),
+                grad_output=torch.randn_like(hidden),
+                replays=3,
+                contention=True,
+                what="TE MoE routing, NCCL EP dispatch, grouped MLP, and combine",
+            )
+        assert "in[0]" in gradients
+        for name, parameter in layer.named_parameters():
+            if parameter.requires_grad:
+                assert f"chunk0.{name}" in gradients, name
+    finally:
+        Utils.destroy_model_parallel()

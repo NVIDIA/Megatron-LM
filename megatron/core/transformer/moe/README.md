@@ -645,7 +645,7 @@ Use Transformer Engine 2.21.0 or newer, providing `EpConfig`, `EpBuffer`, `MoeDi
 operation-fuser channels, built with NCCL EP support. `use_transformer_engine_op_fuser`
 is not required; `moe_token_dispatcher_type` and `moe_flex_dispatcher_backend` do not
 choose this backend's transport. TP and expert TP must both be one, and EP must be at least two.
-BF16 and MXFP8 compute are supported. For MXFP8 add `--fp8 e4m3 --fp8-recipe mxfp8`;
+BF16 and MXFP8 compute are supported. For MXFP8 add `--fp8-format e4m3 --fp8-recipe mxfp8`;
 native MXFP8 parameters are optional through `--fp8-param-gather`. MXFP8 communication additionally
 uses `--moe-dispatch-fwd-dtype mxfp8 --moe-combine-bwd-dtype mxfp8`, with hidden size
 divisible by 512. Dispatch backward and combine forward retain BF16 communication.

@@ -1036,6 +1036,7 @@ class TestNcclEpPagedStashing:
             use_transformer_engine_op_fuser=True,
             moe_mlp_glu_interleave_size=32,
             moe_router_padding_for_quantization=megakernel_backend != "te",
+            moe_router_padding_for_fp8=megakernel_backend != "te",
             gated_linear_unit=True,
             activation_func=F.silu,
             moe_ncclep_zero_copy=zero_copy,

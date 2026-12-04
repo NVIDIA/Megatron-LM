@@ -2053,6 +2053,7 @@ class TransformerConfig(ModelParallelConfig):
                 bound = options["max_tokens_per_rank"]
                 if not isinstance(bound, int) or isinstance(bound, bool) or bound <= 0:
                     raise ValueError("TE max_tokens_per_rank must be a positive integer")
+
     @property
     def batch_invariant_tp_shards(self) -> Optional[int]:
         """Common reduction partition for this model and its batch-invariant peer."""

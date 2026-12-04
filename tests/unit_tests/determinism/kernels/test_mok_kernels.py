@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from megatron.core.transformer.moe.megakernel.route_adapter import routing_map_to_indices
+from megatron.core.ops.moe.route_adapter import routing_map_to_indices
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

@@ -488,7 +488,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="megakernel_route_adapter",
-        sources=("megatron/core/transformer/moe/megakernel/route_adapter.py",),
+        sources=("megatron/core/ops/moe/route_adapter.py",),
         tests=(K + "test_mok_kernels.py",),
         kind="triton",
         notes="Dense routing-map compaction and router-gradient scatter use one CTA per token "
@@ -513,8 +513,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/transformer/moe/megakernel/te_fused_moe_op/backend.py",),
         tests=(K + "test_te_fused_moe_op.py",),
         kind="dispatch",
-        notes="Authoritative route conversion and probability-gradient replay. Distributed "
-        "NCCL EP plus grouped-MLP numerical coverage is in transformer/moe/test_te_fused_moe_op.py.",
+        notes="Distributed bit-exact replay through routing, NCCL EP dispatch, grouped MLP, "
+        "and combine, including input, router-weight, and expert-weight gradients.",
     ),
     KernelEntry(
         name="moe_router",
