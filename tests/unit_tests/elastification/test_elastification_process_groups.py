@@ -28,6 +28,9 @@ from megatron.elastification.flextron_utils import (
     FlextronModelManager,
     inject_flextron_forward_logic,
 )
+from megatron.training import global_vars
+from megatron.training import utils as training_utils
+from megatron.training.datasets import providers
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -268,6 +271,136 @@ def test_forward_returns_the_budget_loss_on_the_last_stage_of_the_model(
 # --------------------------------------------------------------------------- training script
 
 
+class _HostValue:
+    """Batch entry that stays on the host when get_batch moves it to the GPU."""
+
+    def cuda(self, non_blocking=False):
+        return self
+
+
+@pytest.fixture
+def flex_get_batch(monkeypatch):
+    """pretrain_hybrid_flex.get_batch with stubbed TP and CP helpers that record their groups."""
+    _forbid_global_process_groups(monkeypatch)
+    _use_fake_groups(monkeypatch)
+    config = SimpleNamespace(
+        context_parallel_size=1,
+        dynamic_context_parallel=False,
+        pipeline_model_parallel_size=2,
+        pipeline_model_parallel_layout=None,
+        mtp_num_layers=None,
+        virtual_pipeline_model_parallel_size=None,
+    )
+    run_config = SimpleNamespace(
+        model=SimpleNamespace(transformer=config),
+        data=SimpleNamespace(
+            dataset=SimpleNamespace(sequence_length=8),
+            has_cu_seqlens=lambda: False,
+            creates_attention_mask=lambda: False,
+            use_per_sequence_balancing=lambda: False,
+        ),
+        train=SimpleNamespace(micro_batch_size=1),
+    )
+    monkeypatch.setattr(pretrain_hybrid_flex, "get_run_config", lambda: run_config)
+    tp_broadcast = Mock(
+        side_effect=lambda batch, **kwargs: {
+            **dict.fromkeys(pretrain_hybrid_flex.BATCH_KEYS),
+            **batch,
+        }
+    )
+    monkeypatch.setattr(pretrain_hybrid_flex, "get_batch_on_this_tp_rank", tp_broadcast)
+    cp_shard = Mock(side_effect=lambda batch, **kwargs: batch)
+    monkeypatch.setattr(pretrain_hybrid_flex, "get_batch_on_this_cp_rank", cp_shard)
+    return SimpleNamespace(config=config, tp_broadcast=tp_broadcast, cp_shard=cp_shard)
+
+
+def _flex_groups(tp_rank, pp_rank, pp_size):
+    """Groups whose global ranks differ from any global grid of the test's world."""
+    return ProcessGroupCollection(
+        tp=_FakeGroup(tp_rank, 2, first_rank=5),
+        pp=_FakeGroup(pp_rank, pp_size, first_rank=11),
+        cp=_FakeGroup(0, 1, first_rank=5),
+        dynamic_cp={1: _FakeGroup(0, 1), 2: _FakeGroup(1, 2)},
+    )
+
+
+@pytest.mark.parametrize(
+    "tp_rank,pp_rank,pp_size,vp_stage,vp_size",
+    [(0, 0, 2, None, None), (1, 1, 2, None, None), (0, 1, 2, 1, 2), (1, 0, 4, 0, 2)],
+)
+def test_flex_get_batch_broadcasts_and_shards_over_the_supplied_groups(
+    flex_get_batch, tp_rank, pp_rank, pp_size, vp_stage, vp_size
+):
+    entry = flex_get_batch
+    entry.config.virtual_pipeline_model_parallel_size = vp_size
+    pgs = _flex_groups(tp_rank, pp_rank, pp_size)
+    sample = {"tokens": _HostValue()}
+    data_iterator = iter([sample]) if tp_rank == 0 else None
+
+    tokens, *_ = pretrain_hybrid_flex.get_batch(data_iterator, vp_stage=vp_stage, pg_collection=pgs)
+
+    assert tokens is (sample["tokens"] if tp_rank == 0 else None)
+    kwargs = entry.tp_broadcast.call_args.kwargs
+    assert kwargs["broadcast_group"] is pgs.tp
+    assert kwargs["broadcast_src_rank"] == 5
+    assert kwargs["tp_rank"] == tp_rank
+    assert kwargs["is_pipeline_first_stage"] is (pp_rank == 0)
+    assert kwargs["is_pipeline_last_stage"] is (pp_rank == pp_size - 1)
+    cp_kwargs = entry.cp_shard.call_args.kwargs
+    assert cp_kwargs["cp_group"] is pgs.cp
+    # The dynamic CP groups come from the collection too.
+    assert cp_kwargs["dynamic_cp_group_func"](group_size=2) is pgs.dynamic_cp[2]
+
+
+@pytest.mark.parametrize(
+    "pp_rank,pp_size,vp_stage,vp_size", [(1, 3, None, None), (1, 2, 0, 2), (0, 2, 1, 2)]
+)
+def test_flex_get_batch_skips_stages_of_the_supplied_pipeline_without_data(
+    flex_get_batch, pp_rank, pp_size, vp_stage, vp_size
+):
+    flex_get_batch.config.virtual_pipeline_model_parallel_size = vp_size
+    data_iterator = iter([{"tokens": _HostValue()}])
+
+    batch = pretrain_hybrid_flex.get_batch(
+        data_iterator, vp_stage=vp_stage, pg_collection=_flex_groups(0, pp_rank, pp_size)
+    )
+
+    assert batch == (None,) * 7
+    flex_get_batch.tp_broadcast.assert_not_called()
+    assert next(data_iterator) is not None
+
+
+@pytest.mark.parametrize("missing", ["tp", "pp", "cp", "dynamic_cp"])
+def test_flex_get_batch_rejects_a_collection_without_its_groups(flex_get_batch, missing):
+    flex_get_batch.config.dynamic_context_parallel = missing == "dynamic_cp"
+    groups = {name: _FakeGroup(0, 1) for name in ("tp", "pp", "cp")}
+    groups["dynamic_cp"] = {1: _FakeGroup(0, 1)}
+    groups[missing] = None
+
+    with pytest.raises(ValueError, match=f"pg_collection.{missing}"):
+        pretrain_hybrid_flex.get_batch(
+            iter([{"tokens": _HostValue()}]), pg_collection=ProcessGroupCollection(**groups)
+        )
+    flex_get_batch.tp_broadcast.assert_not_called()
+
+
+def test_flex_get_batch_without_groups_warns_and_uses_the_global_groups(
+    flex_get_batch, monkeypatch
+):
+    global_groups = dict(
+        tp=_FakeGroup(0, 2, first_rank=3), pp=_FakeGroup(0, 2), cp=_FakeGroup(0, 1)
+    )
+    _use_global_fake_groups(monkeypatch, **global_groups)
+
+    with pytest.warns(
+        ProcessGroupFallbackWarning,
+        match="pretrain_hybrid_flex.get_batch was called without `pg_collection`",
+    ):
+        pretrain_hybrid_flex.get_batch(iter([{"tokens": _HostValue()}]))
+
+    assert flex_get_batch.tp_broadcast.call_args.kwargs["broadcast_group"] is global_groups["tp"]
+
+
 @pytest.fixture
 def budget_draw(monkeypatch):
     """get_grad_acc_based_random_choice with 8 samples per step and micro-batches of 1."""
@@ -309,6 +442,68 @@ def test_budget_draw_without_groups_warns(monkeypatch, budget_draw):
     assert choice == np.random.RandomState(42 + 2 * 1 * 10).uniform(0, 1)
 
 
+@pytest.mark.parametrize(
+    "tp_rank,pp_rank,pp_size,built",
+    [(0, 0, 2, True), (0, 1, 2, True), (1, 0, 2, False), (0, 1, 3, False), (0, 0, 1, True)],
+)
+def test_datasets_are_built_on_the_ranks_of_the_supplied_groups(
+    monkeypatch, tp_rank, pp_rank, pp_size, built
+):
+    _forbid_global_process_groups(monkeypatch)
+    _use_fake_groups(monkeypatch)
+    monkeypatch.setattr(
+        pretrain_hybrid_flex,
+        "get_args",
+        lambda: SimpleNamespace(virtual_pipeline_model_parallel_size=None),
+    )
+    pgs = ProcessGroupCollection(tp=_FakeGroup(tp_rank, 2), pp=_FakeGroup(pp_rank, pp_size))
+
+    assert pretrain_hybrid_flex.is_dataset_built_on_rank(pg_collection=pgs) is built
+
+
+@pytest.mark.parametrize("missing", ["tp", "pp"])
+def test_dataset_predicate_rejects_a_collection_without_its_groups(monkeypatch, missing):
+    _forbid_global_process_groups(monkeypatch)
+    _use_fake_groups(monkeypatch)
+    monkeypatch.setattr(
+        pretrain_hybrid_flex,
+        "get_args",
+        lambda: SimpleNamespace(virtual_pipeline_model_parallel_size=None),
+    )
+    groups = {"tp": _FakeGroup(1, 2), "pp": _FakeGroup(0, 2)}
+    groups[missing] = None
+
+    with pytest.raises(ValueError, match=f"pg_collection.{missing}"):
+        pretrain_hybrid_flex.is_dataset_built_on_rank(
+            pg_collection=ProcessGroupCollection(**groups)
+        )
+
+
+def test_dataset_provider_passes_the_run_groups_to_the_builder(monkeypatch):
+    _forbid_global_process_groups(monkeypatch)
+    _use_fake_groups(monkeypatch)
+    monkeypatch.setattr(
+        pretrain_hybrid_flex,
+        "get_args",
+        lambda: SimpleNamespace(virtual_pipeline_model_parallel_size=None),
+    )
+    # The provider body is the shared build_gpt_datasets, which builds from the run's cfg.data.
+    data_config = SimpleNamespace(builder_inputs=lambda: ("dataset_type", "config", False))
+    monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", SimpleNamespace(data=data_config))
+    monkeypatch.setattr(training_utils, "print_rank_0", lambda *args, **kwargs: None)
+    builder = Mock()
+    builder.return_value.build.return_value = ("train", "valid", "test")
+    monkeypatch.setattr(providers, "BlendedMegatronDatasetBuilder", builder)
+    pgs = ProcessGroupCollection(tp=_FakeGroup(1, 2), pp=_FakeGroup(0, 2))
+
+    datasets = pretrain_hybrid_flex.train_valid_test_datasets_provider([1, 1, 1], pg_collection=pgs)
+
+    assert datasets == ("train", "valid", "test")
+    is_built_on_rank = builder.call_args.args[2]
+    # TP rank 1 of the run's tensor-parallel group does not build the datasets.
+    assert is_built_on_rank() is False
+
+
 def test_forward_step_passes_the_model_groups(monkeypatch):
     pg_collection = ProcessGroupCollection(tp=_FakeGroup(0, 1))
     get_batch = Mock(return_value=(None,) * 7)
@@ -330,6 +525,7 @@ def test_forward_step_passes_the_model_groups(monkeypatch):
     output, _ = pretrain_hybrid_flex.forward_step(iter([]), model)
 
     assert output == "output"
+    assert get_batch.call_args.kwargs["pg_collection"] is pg_collection
     assert [call.kwargs["pg_collection"] for call in draw.call_args_list] == [pg_collection] * 2
 
 

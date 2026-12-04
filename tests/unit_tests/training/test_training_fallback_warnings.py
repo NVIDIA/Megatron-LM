@@ -109,6 +109,14 @@ class TestModelCollection:
         )
 
 
+def test_dummy_train_step_without_a_collection_warns(monkeypatch, run_config):
+    monkeypatch.setattr(training, "get_args", lambda: SimpleNamespace())
+    monkeypatch.setattr(
+        ProcessGroupCollection, "use_mpu_process_groups", classmethod(_raise_global_read)
+    )
+    _assert_warns_then_reads_global("dummy_train_step", lambda: training.dummy_train_step(iter([])))
+
+
 def test_training_log_without_a_collection_warns(monkeypatch, run_config):
     monkeypatch.setattr(training, "get_args", lambda: SimpleNamespace())
     monkeypatch.setattr(training, "get_train_state", mock.Mock())
@@ -303,6 +311,18 @@ def test_full_dataset_probe_without_a_collection_warns(monkeypatch, run_config):
     _assert_warns_then_reads_global(
         "_get_train_full_dataset_sample_count",
         lambda: training._get_train_full_dataset_sample_count(SimpleNamespace(), provider),
+    )
+
+
+def test_data_loaders_without_a_collection_warn(monkeypatch, run_config):
+    args = SimpleNamespace(phase_transition_iterations=None)
+    monkeypatch.setattr(training, "get_args", lambda: args)
+    monkeypatch.setattr(training, "get_train_state", TrainState)
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_rank", _raise_global_read)
+
+    _assert_warns_then_reads_global(
+        "build_train_valid_test_data_loaders",
+        lambda: training.build_train_valid_test_data_loaders(lambda num_samples: None),
     )
 
 

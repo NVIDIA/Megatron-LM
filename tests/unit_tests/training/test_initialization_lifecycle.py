@@ -1455,8 +1455,9 @@ def test_llava_callback_consumes_its_model_config(
     monkeypatch.setattr(pretrain_vlm, "get_num_image_embeddings", lambda *a, **kw: 4)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setattr(pretrain_vlm.context_parallel, "get_padding", lambda *a: 0)
-    monkeypatch.setattr(pretrain_vlm.parallel_state, "is_pipeline_first_stage", lambda: True)
-    monkeypatch.setattr(pretrain_vlm.parallel_state, "is_pipeline_last_stage", lambda: True)
+    # The callback places the model by its collection's pipeline group.
+    monkeypatch.setattr(pretrain_vlm, "is_pp_first_stage", lambda pp_group: True)
+    monkeypatch.setattr(pretrain_vlm, "is_pp_last_stage", lambda pp_group: True)
     build = Mock()
     monkeypatch.setattr(pretrain_vlm, "LLaVAModel", build)
     # The VLM callback resolves the global process groups itself and passes them on.
@@ -1907,31 +1908,29 @@ def test_dataset_helpers_use_registered_model(
     assert dataset.data_parallel_size == 2
     assert dataset.sequence_length == 32  # Actual data length, not position capacity.
 
-    # The dataset predicate lives in the providers module and reads the global grid there.
-    monkeypatch.setattr(providers.mpu, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(providers.mpu, "get_pipeline_model_parallel_rank", lambda: 1)
-    # The dataset predicate places MTP by the global pipeline group, not by the rank accessor.
-    monkeypatch.setattr(
-        providers.mpu,
-        "get_pipeline_model_parallel_group",
-        lambda: SimpleNamespace(rank=lambda: 1, size=lambda: 3),
-    )
+    # The dataset predicate reads its ranks from the run's process groups, as the scripts'
+    # providers pass them: here the middle of three pipeline stages, which holds the MTP layer.
+    def run_groups(tp_rank):
+        return ProcessGroupCollection(
+            tp=SimpleNamespace(rank=lambda: tp_rank, size=lambda: 2),
+            pp=SimpleNamespace(rank=lambda: 1, size=lambda: 3),
+        )
+
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(
-        providers.mpu, "get_virtual_pipeline_model_parallel_world_size", lambda: None
-    )
-    monkeypatch.setattr(
-        "megatron.training.utils.is_first_or_last_pipeline_stage", lambda stage: False
-    )
+    pg_collection = run_groups(tp_rank=0)
     # MTP requires data here; packing also requires data on every pipeline stage.
-    assert entrypoint.is_dataset_built_on_rank()
-    assert entrypoint.is_dataset_built_on_rank(is_packed_sequence=True)
+    assert entrypoint.is_dataset_built_on_rank(pg_collection=pg_collection)
+    assert entrypoint.is_dataset_built_on_rank(is_packed_sequence=True, pg_collection=pg_collection)
     monkeypatch.setattr(providers, "mtp_on_this_rank", lambda **kwargs: False)
-    assert entrypoint.is_dataset_built_on_rank() is (sequence_packing_scheduler is not None)
-    assert entrypoint.is_dataset_built_on_rank(is_packed_sequence=True)
-    monkeypatch.setattr(providers.mpu, "get_tensor_model_parallel_rank", lambda: 1)
-    assert not entrypoint.is_dataset_built_on_rank()
-    assert not entrypoint.is_dataset_built_on_rank(is_packed_sequence=True)
+    assert entrypoint.is_dataset_built_on_rank(pg_collection=pg_collection) is (
+        sequence_packing_scheduler is not None
+    )
+    assert entrypoint.is_dataset_built_on_rank(is_packed_sequence=True, pg_collection=pg_collection)
+    pg_collection = run_groups(tp_rank=1)
+    assert not entrypoint.is_dataset_built_on_rank(pg_collection=pg_collection)
+    assert not entrypoint.is_dataset_built_on_rank(
+        is_packed_sequence=True, pg_collection=pg_collection
+    )
     assert args.data_parallel_size == 999
     assert args.context_parallel_size == args.tensor_model_parallel_size == 1
     assert args.mtp_num_layers is None
