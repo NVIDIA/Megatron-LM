@@ -1691,7 +1691,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
         ):
             return False
 
-        self._check_megamoe_refit()
+        InferenceGroupedMLP._check_megamoe_refit(self)
         if not self._uses_mxfp8_weights or isinstance(
             self._fc1_weight, FlashInferCutlassMXFP8Weight
         ):
@@ -1737,7 +1737,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
         return True
 
     def _check_megamoe_refit(self) -> None:
-        if self._megamoe_plan is not None:
+        if getattr(self, "_megamoe_plan", None) is not None:
             raise RuntimeError("MegaMoE requires restarting inference after weight refit.")
 
     def refresh_cache(self) -> None:
@@ -1746,7 +1746,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
         Refit writes the BF16 stacks, so without this the NVFP4 kernel keeps
         serving the weights quantized at the first forward.
         """
-        self._check_megamoe_refit()
+        InferenceGroupedMLP._check_megamoe_refit(self)
         super().refresh_cache()
         if self.refresh_flashinfer_nvfp4_weights():
             # Requantization is asynchronous. Synchronize before another stream replays
