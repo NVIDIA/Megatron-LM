@@ -12,13 +12,19 @@ a ``ProcessGroupFallbackWarning``.
 import contextlib
 import re
 import warnings
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from megatron.core import parallel_state, process_groups_config
 from megatron.core.dist_checkpointing.dict_utils import nested_values
-from megatron.core.process_groups_config import ProcessGroupFallbackWarning
+from megatron.core.extensions.transformer_engine import _gtp_replica_group
+from megatron.core.process_groups_config import (
+    MultiModuleProcessGroupCollection,
+    ProcessGroupCollection,
+    ProcessGroupFallbackWarning,
+)
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
@@ -205,4 +211,60 @@ class TestShardedHelpers:
         caller = type(self).test_metadata_without_a_group_warns_and_names_the_caller.__qualname__
         assert _fallbacks(record) == [
             (f"ensure_metadata_has_dp_cp_group (from {caller})", "dp_cp_group")
+        ]
+
+
+class TestGTPReplicaGroup:
+    """The replica group that TE layers stamp on their GTP weight shards.
+
+    No global group is read here: without the group, ``gtp_replica_rank`` falls back to the
+    global grid when the checkpoint is saved.
+    """
+
+    @staticmethod
+    def _gtp_remat_group(size):
+        return SimpleNamespace(size=lambda: size)
+
+    def test_layer_without_gtp_needs_no_group(self):
+        with _no_fallback():
+            for gtp_remat_group in (None, self._gtp_remat_group(1)):
+                assert (
+                    _gtp_replica_group(None, "dp_cp", gtp_remat_group, owner="TELinearLike") is None
+                )
+
+    def test_collection_supplies_the_group(self):
+        dense, expert = object(), object()
+        pg_collection = ProcessGroupCollection(dp_cp=dense, expt_dp=expert)
+        multi_module = MultiModuleProcessGroupCollection(
+            module_pgs={"language": pg_collection}, language_model_module_name="language"
+        )
+        gtp_remat_group = self._gtp_remat_group(2)
+
+        with forbid_global_process_groups(), _no_fallback():
+            for collection in (pg_collection, multi_module):
+                assert _gtp_replica_group(collection, "dp_cp", gtp_remat_group, owner="X") is dense
+                assert (
+                    _gtp_replica_group(collection, "expt_dp", gtp_remat_group, owner="X") is expert
+                )
+
+    def test_missing_group_warns_and_leaves_the_shards_to_the_global_fallback(self):
+        gtp_remat_group = self._gtp_remat_group(2)
+
+        with forbid_global_process_groups(), warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            groups = [
+                _gtp_replica_group(
+                    ProcessGroupCollection(tp=None), "dp_cp", gtp_remat_group, owner="UnsetLayer"
+                ),
+                _gtp_replica_group(
+                    ProcessGroupCollection(dp_cp=None), "dp_cp", gtp_remat_group, owner="NoneLayer"
+                ),
+                _gtp_replica_group(None, "expt_dp", gtp_remat_group, owner="ExpertLayer"),
+            ]
+
+        assert groups == [None, None, None]
+        assert _fallbacks(record) == [
+            ("UnsetLayer", "pg_collection.dp_cp"),
+            ("NoneLayer", "pg_collection.dp_cp"),
+            ("ExpertLayer", "pg_collection.expt_dp"),
         ]

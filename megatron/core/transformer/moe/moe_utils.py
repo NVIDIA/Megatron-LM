@@ -1854,7 +1854,8 @@ def get_default_pg_collection(
     ``expt_gtp_remat``, so the linear layers built on the collection do not fall back and warn
     again for those groups; every other field stays unset, ``dp_cp`` included. With dense GTP
     weight remat on (``gtp_remat`` has more than one rank), the shared experts and any latent
-    projections that GTP covers therefore get no ``dp_cp`` replica group for their shards:
+    projections that GTP covers therefore get no ``dp_cp`` replica group for their shards: the
+    Transformer Engine linears of the shared experts warn for it when they are built, and
     checkpoint saving elects the shard writers over the global group, with a warning.
 
     Args:

@@ -175,6 +175,38 @@ def test_initialize_model_parallel_registers_its_collection(fake_world, world_si
     _assert_parallel_state_returns(pg_collection)
 
 
+@pytest.mark.parametrize("world_size,rank,kwargs", FAKE_GRIDS)
+def test_destroy_clears_every_registered_value(fake_world, world_size, rank, kwargs):
+    fake_world(world_size, rank)
+    before = {name: value for name, value in vars(ps).items() if name.isupper()}
+    ps.initialize_model_parallel(**kwargs)
+    registered = [
+        name
+        for name, value in vars(ps).items()
+        if name.isupper() and name.startswith("_") and value is not before[name]
+    ]
+    assert "_REGISTERED_PROCESS_GROUPS" in registered
+
+    ps.destroy_model_parallel()
+
+    for name in registered:
+        assert getattr(ps, name) in (None, {}), name
+    assert ps.get_registered_process_groups() is None
+    assert ProcessGroupCollection.use_mpu_process_groups(["hcp"]).hcp is None
+    with pytest.raises(AssertionError, match="intra partial data parallel group"):
+        ProcessGroupCollection.use_mpu_process_groups(["intra_dp_cp"])
+    for rank_accessor in (
+        ps.get_tensor_model_parallel_src_rank,
+        ps.get_model_parallel_src_rank,
+        ps.get_data_parallel_src_rank,
+        ps.get_pipeline_model_parallel_first_rank,
+        ps.get_expert_model_parallel_src_rank,
+    ):
+        with pytest.raises(AssertionError, match="not initialized"):
+            rank_accessor()
+    assert not ps.is_rank_in_embedding_group()
+
+
 def _ranks_along(rank, stride, size):
     """The ranks that differ from rank only along the grid dimension with this stride and size."""
     first = rank - (rank // stride % size) * stride
@@ -476,6 +508,44 @@ def test_register_hyper_comm_grid_collection():
         grid.destroy()
         for group in embedding_groups:
             torch.distributed.destroy_process_group(group)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(context_parallel_size=4, hierarchical_context_parallel_sizes=[2, 2]),
+        dict(expert_model_parallel_size=2, num_distributed_optimizer_instances=2),
+    ],
+    ids=["hierarchical_cp", "ep2_dist_opt2"],
+)
+def test_destroy_clears_the_registration(kwargs):
+    _require_divisible(4)
+    pg_collection = _initialize(**kwargs)
+    assert ps.get_registered_process_groups() is pg_collection
+    intra_dp_cp_gloo = ps._INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO
+    # Registered from the collection, which must carry the Gloo group the builder created.
+    assert intra_dp_cp_gloo is not None
+    assert intra_dp_cp_gloo is pg_collection.intra_dp_cp_gloo
+
+    Utils.destroy_model_parallel()
+
+    assert ps.get_registered_process_groups() is None
+    assert ProcessGroupCollection.use_mpu_process_groups(["hcp"]).hcp is None
+    with pytest.raises(AssertionError, match="intra partial data parallel group"):
+        ProcessGroupCollection.use_mpu_process_groups(["intra_dp_cp"])
+    for rank_accessor in (
+        ps.get_tensor_model_parallel_src_rank,
+        ps.get_model_parallel_src_rank,
+        ps.get_data_parallel_src_rank,
+        ps.get_pipeline_model_parallel_first_rank,
+        ps.get_expert_model_parallel_src_rank,
+    ):
+        with pytest.raises(AssertionError, match="not initialized"):
+            rank_accessor()
+    assert not ps.is_rank_in_embedding_group()
+    # destroy_model_parallel() destroys the Gloo groups it registered.
+    assert ps._INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO is None
+    assert torch.distributed.distributed_c10d._world.pg_map.get(intra_dp_cp_gloo) is None
 
 
 def test_register_builder_result_with_extras():
