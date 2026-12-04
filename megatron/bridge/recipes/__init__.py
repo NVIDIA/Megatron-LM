@@ -1,3 +1,3 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Recipes built from native Megatron training configs."""
+"""Native MLM training recipes, launched with scripts/run_recipe.py."""

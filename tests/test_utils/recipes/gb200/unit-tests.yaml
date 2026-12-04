@@ -38,6 +38,7 @@ spec:
     rm -f "${{HOME}}/.netrc"
     unset RO_API_TOKEN
     set -euo pipefail
+    trap 'echo "Command failed with exit code $?: $BASH_COMMAND" >&2' ERR
     ls
 
     TAG={tag}
@@ -87,6 +88,14 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # ~13 of the runtime-CP job's ~31 minutes; split out to keep each job near 25 min.
+  - test_case: [tests/unit_tests/context_parallel/runtime/test_gdn_parallel.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   # Run the same runtime-CP regressions on four ranks, outside the catch-all bucket.
   - test_case: [tests/unit_tests/context_parallel/runtime/**/*.py]
     products:
@@ -120,7 +129,62 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # Split SSM, MoE and transformer tests out of the catch-all, which hit the 60-min job limit.
+  # Attention variants: keep inference_mode DSA tests out of the NVFP4 recompute-parity process.
+  - test_case: [tests/unit_tests/ssm/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  - test_case: [tests/unit_tests/transformer/moe/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  - test_case: [tests/unit_tests/transformer/experimental_attention_variant/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  - test_case: [tests/unit_tests/transformer/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   - test_case: [tests/unit_tests/**/*.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  # The mHC CUDA-graph tests build many parallel layouts. Each one adds NCCL
+  # communicators that live until the process exits, and a rank fails to create
+  # more than about 620 of them. The catch-all bucket is already close to that,
+  # so these files run in their own processes.
+  - test_case: [tests/unit_tests/models/test_hybrid_mhc_cuda_graph.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  - test_case: [tests/unit_tests/transformer/test_mhc_full_iteration_training.py]
+    products:
+      - environment: [dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
+  - test_case: [tests/unit_tests/transformer/test_mhc_te_pipeline_training.py]
     products:
       - environment: [dev]
         tag: [latest]
@@ -143,6 +207,8 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # Kernel-compile bound: hash shards each recompile the same shapes (23+30 min vs 33
+  # unsharded), so it stays one job.
   - test_case: [tests/unit_tests/ssm/test_gated_delta_net.py]
     products:
       - environment: [dev]
