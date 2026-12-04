@@ -413,7 +413,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         return self._tp_mode_cache[key]
 
     def scaled_orthogonalize_fn_with_gtp_remat(
-        self, p, grad, tp_group, partition_dim, qkv_split_shapes=None
+        self, p, grad, tp_group, partition_dim, qkv_split_shapes=None, split_qkv_per_head=False
     ):
         """Orthogonalize a (possibly GTP-sharded) momentum, then reshard.
 
@@ -436,6 +436,8 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         ``qkv_split_shapes`` (when set) runs Newton-Schulz on q, k and v separately. The
         split needs the whole matrix, so under GTP it is available on the duplicated path
         only -- blockwise and distributed fall back to whole-matrix NS and warn once.
+        With ``split_qkv_per_head``, ``qkv_split_shapes`` partitions one query group instead,
+        and every head is orthogonalized on its own (see ``_orthogonalize_qkv_per_head``).
         """
         if qkv_split_shapes is not None and not qkv_split_shapes:
             raise ValueError(
@@ -445,8 +447,12 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         # TODO: Clean up code that determines if parameter is a MoE layer and which TP group to use
         is_expert = getattr(p, 'expert_tp', False)
         gtp_remat_group = (
-            resolve_gtp_remat_group(self.pg_collection, is_expert) if self.pg_collection else None
+            resolve_gtp_remat_group(self.pg_collection, is_expert, owner=type(self).__name__)
+            if self.pg_collection
+            else None
         )
+        if split_qkv_per_head:
+            return self._orthogonalize_qkv_per_head(p, grad, qkv_split_shapes, gtp_remat_group)
 
         # Parameters with is_gtp_weight_remat=False are not sharded along the
         # GTP process group, and do not require all-gathering prior to
@@ -619,7 +625,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             smaller_dim, reshard_rank * shard_size, shard_size
         ).contiguous()
 
-    def _orthogonalize_qkv_per_head(self, p, grad, head_split_shapes):
+    def _orthogonalize_qkv_per_head(self, p, grad, head_split_shapes, gtp_remat_group):
         """Orthogonalize every head of a split QKV weight on its own.
 
         ``head_split_shapes`` partitions one group (a query group, or an MLA head) of the
@@ -629,10 +635,6 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         orthogonalized in one batched Newton-Schulz when the installed emerging-optimizers
         supports it. The result does not depend on TP, GTP or ``tp_mode``.
         """
-        is_expert = getattr(p, 'expert_tp', False)
-        gtp_remat_group = (
-            resolve_gtp_remat_group(self.pg_collection, is_expert) if self.pg_collection else None
-        )
         gtp_active = (
             gtp_remat_group is not None
             and get_pg_size(gtp_remat_group) > 1
@@ -714,10 +716,13 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 qkv_split_shapes = self.qkv_split_shapes
             if not qkv_split_shapes:
                 raise RuntimeError("Muon QKV split requested but qkv_split_shapes is not set")
-            if self.split_qkv_per_head:
-                return self._orthogonalize_qkv_per_head(p, grad, qkv_split_shapes)
         grad = self.scaled_orthogonalize_fn_with_gtp_remat(
-            p, grad, tp_group, partition_dim, qkv_split_shapes=qkv_split_shapes
+            p,
+            grad,
+            tp_group,
+            partition_dim,
+            qkv_split_shapes=qkv_split_shapes,
+            split_qkv_per_head=qkv_split_shapes is not None and self.split_qkv_per_head,
         )
         return grad
 
