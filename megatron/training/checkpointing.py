@@ -3406,19 +3406,17 @@ def load_checkpoint(
         if tp_group is None and pp_group is None:
             tp_group = mpu.get_tensor_model_parallel_group()
             pp_group = mpu.get_pipeline_model_parallel_group()
-        rng_state = None
-        if load_rng:
-            rng_state = get_rng_state(
-                load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
-            )
         sharded_state_dict = {
             'model': model_sd,
             'args': None,
             'iteration': 1,
-            'rng_state': rng_state,
             'checkpoint_version': None,
             'num_floating_point_operations_so_far': 0,
         }
+        if load_rng:
+            sharded_state_dict['rng_state'] = get_rng_state(
+                load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
+            )
         if restore_training_state:
             sharded_state_dict['optimizer'] = optimizer.state_dict(is_loading=True)
             sharded_state_dict['opt_param_scheduler'] = opt_param_scheduler.state_dict()
