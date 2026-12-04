@@ -239,14 +239,15 @@ class TestSarvamMLAConfigExport:
     """A config export through AutoBridge keeps the saved model's MLA rotary settings."""
 
     @pytest.mark.parametrize(
-        ("rotary_scaling_factor", "original_max_position_embeddings"),
-        [(40, 4096), (8.0, 2048), (1.0, 4096)],
-        ids=["release", "changed", "no-scaling"],
+        ("rope_type", "rotary_scaling_factor", "original_max_position_embeddings"),
+        [("yarn", 40, 4096), ("yarn", 8.0, 2048), ("yarn", 1.0, 4096), ("rope", 40, 4096)],
+        ids=["release", "changed", "no-scaling", "plain-rope"],
     )
     def test_auto_config_export_keeps_the_rotary_settings(
         self,
         sarvam_config_classes,
         tmp_path,
+        rope_type,
         rotary_scaling_factor,
         original_max_position_embeddings,
     ):
@@ -256,6 +257,7 @@ class TestSarvamMLAConfigExport:
         model_config = SarvamMLABridge().hf_config_to_model_config(
             AutoConfig.from_pretrained(reference_path)
         )
+        model_config.rope_type = rope_type
         model_config.rotary_scaling_factor = rotary_scaling_factor
         model_config.original_max_position_embeddings = original_max_position_embeddings
         megatron_path = tmp_path / "megatron"
@@ -265,7 +267,12 @@ class TestSarvamMLAConfigExport:
         bridge = AutoBridge.from_auto_config(str(megatron_path), str(reference_path))
         restored = SarvamMLABridge().hf_config_to_model_config(bridge.hf_pretrained)
 
-        for name in _MLA_ROTARY_FIELDS:
+        # Plain RoPE uses only the factor and mscale_all_dim, which scale MLA's softmax.
+        if rope_type == "yarn":
+            fields = _MLA_ROTARY_FIELDS
+        else:
+            fields = ("rope_type", "rotary_scaling_factor", "mscale_all_dim")
+        for name in fields:
             assert getattr(restored, name) == getattr(model_config, name), name
 
 

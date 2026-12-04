@@ -52,7 +52,7 @@ class SarvamMLABridge(MegatronModelBridge):
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Convert a Hugging Face Sarvam MLA config to builder config kwargs.
 
-        The architecture sizes and the YaRN settings come from the HF config; the
+        The architecture sizes and the rotary settings come from the HF config; the
         remaining settings are fixed for the Sarvam MLA family. Without a query LoRA,
         the DeepSeek block spec keeps the KV norm and omits the query norm that the
         checkpoint does not define; that spec requires Transformer Engine.
@@ -111,6 +111,18 @@ class SarvamMLABridge(MegatronModelBridge):
             gradient_accumulation_fusion=False,
             masked_softmax_fusion=False,
         )
+        rope_scaling = getattr(hf_config, "rope_scaling", None)
+        if (
+            isinstance(rope_scaling, dict)
+            and (rope_scaling.get("type") or rope_scaling.get("rope_type")) == "default"
+        ):
+            # The release's attention applies plain RoPE for this type and still scales its softmax by
+            # the factor and mscale_all_dim, which is MLA's rope_type "rope".
+            config_kwargs.update(
+                rope_type="rope",
+                rotary_scaling_factor=rope_scaling.get("factor", 1.0),
+                mscale_all_dim=rope_scaling.get("mscale_all_dim", 0.0),
+            )
         return config_kwargs
 
     @classmethod

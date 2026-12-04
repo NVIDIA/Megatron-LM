@@ -518,3 +518,16 @@ class TestSarvamMLARopeScalingExport:
         # MLA still scales its softmax by the factor and mscale_all_dim, as the release's attention does.
         assert exported["rope_scaling"] == {"type": "default", "factor": 40, "mscale_all_dim": 1.0}
         assert self._exported_against_the_release(model_config)["rope_scaling"]["type"] == "default"
+
+    def test_plain_rope_settings_import_back(self):
+        model_config = SarvamMLABridge().hf_config_to_model_config(_sarvam_mla_config())
+        model_config.rope_type = "rope"
+        exported = self._exported_against_the_release(model_config)
+
+        restored = SarvamMLABridge().hf_config_to_model_config(
+            _sarvam_mla_config(rope_scaling=exported["rope_scaling"])
+        )
+
+        assert restored.rope_type == "rope"
+        assert restored.rotary_scaling_factor == 40
+        assert restored.mscale_all_dim == 1.0
