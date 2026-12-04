@@ -88,6 +88,8 @@ def mock_distributed_env():
             mock_mpu.get_pipeline_model_parallel_rank.return_value = pp_rank
             mock_mpu.get_tensor_model_parallel_group.return_value = tp_group
             mock_mpu.get_pipeline_model_parallel_group.return_value = pp_group
+            # No registered process groups: mappings read the mocked accessors above.
+            mock_mpu.get_registered_process_groups.return_value = None
 
             # Utility fns used by mapping helpers
             mock_dist.get_global_rank.side_effect = lambda group, group_rank: group_rank
@@ -200,6 +202,22 @@ class MockModule(torch.nn.Module):
         if has_bias:
             self.bias = torch.nn.Parameter(torch.randn(weight_shape[0], device=device))
         self.config = config
+
+
+def test_mapping_snapshots_the_registered_process_groups(mock_distributed_env):
+    """A mapping takes its groups from the registered collection, not the global accessors."""
+    mock_mpu, _ = mock_distributed_env()
+    registered = SimpleNamespace(pp=object(), ep=object(), tp=object(), expt_tp=object())
+    mock_mpu.get_registered_process_groups.return_value = registered
+
+    mapping = AutoMapping("decoder.layers.0.mlp.linear_fc1.weight", "model.layers.0.mlp.up_proj")
+
+    assert mapping.pp_group is registered.pp
+    assert mapping.ep_group is registered.ep
+    assert mapping._tp_group is registered.tp
+    assert mapping._etp_group is registered.expt_tp
+    mock_mpu.get_tensor_model_parallel_group.assert_not_called()
+    mock_mpu.get_pipeline_model_parallel_group.assert_not_called()
 
 
 def test_ep_gather_preserves_expert_scale_singleton_dimensions(mock_distributed_env):

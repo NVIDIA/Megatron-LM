@@ -27,10 +27,13 @@ from pathlib import Path
 import torch
 from torch.utils.data import Dataset
 
-# tensor_parallel.broadcast_data + the parallel-state helpers (mpu). If `mpu` is not exported
-# in your version, use: `from megatron.core import parallel_state as mpu`.
-from megatron.core import mpu, tensor_parallel
+from megatron.core import tensor_parallel
 from megatron.core.datasets.utils import Split
+from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    global_process_group_fallback,
+)
 
 # get_args / print_rank_0 live in megatron.training in current Megatron-LM.
 from megatron.training import get_args, print_rank_0
@@ -183,7 +186,10 @@ train_valid_test_datasets_provider.is_distributed = True
 # --------------------------------------------------------------------------- #
 # get_batch: fetch one micro-batch, make it identical across the TP group.     #
 # --------------------------------------------------------------------------- #
-def get_batch(data_iterator: Iterator[dict[str, torch.Tensor]] | None):
+def get_batch(
+    data_iterator: Iterator[dict[str, torch.Tensor]] | None,
+    pg_collection: ProcessGroupCollection | None = None,
+):
     """
     Generate a batch and make it available on the correct ranks.
 
@@ -210,12 +216,21 @@ def get_batch(data_iterator: Iterator[dict[str, torch.Tensor]] | None):
         - return:   ([B, L, H])   : return values over H horizons
         - volume:   ([B, L, H])   : volume values over H horizons
         - target_mask ([B, L, H]) : same size as volume/return
+
+    pg_collection: process groups of the model. The batch is read on the first rank of its
+        tensor-parallel group and broadcast over that group. Omitting it is deprecated: the
+        groups are then built from the global parallel state, with a ProcessGroupFallbackWarning.
     """
-    if not (mpu.is_pipeline_first_stage() or mpu.is_pipeline_last_stage()):
+    if pg_collection is None:
+        with global_process_group_fallback(
+            "ts_dataset.get_batch", deprecated_in="0.21", removed_in="0.23"
+        ):
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "pp"])
+    if not (is_pp_first_stage(pg_collection.pp) or is_pp_last_stage(pg_collection.pp)):
         return (None,) * 5
 
     data = None
-    if mpu.get_tensor_model_parallel_rank() == 0 and data_iterator is not None:
+    if pg_collection.tp.rank() == 0 and data_iterator is not None:
         data = next(data_iterator)
         for k in _FLOAT_KEYS:
             if k in data and data[k] is not None:
@@ -224,8 +239,8 @@ def get_batch(data_iterator: Iterator[dict[str, torch.Tensor]] | None):
             if k in data and data[k] is not None:
                 data[k] = data[k].to(torch.int64)
 
-    fb = tensor_parallel.broadcast_data(_FLOAT_KEYS, data, torch.float32)
-    ib = tensor_parallel.broadcast_data(_INT_KEYS, data, torch.int64)
+    fb = tensor_parallel.broadcast_data(_FLOAT_KEYS, data, torch.float32, tp_group=pg_collection.tp)
+    ib = tensor_parallel.broadcast_data(_INT_KEYS, data, torch.int64, tp_group=pg_collection.tp)
 
     patches = fb["patches"]
     inst_id = ib["inst_id"]

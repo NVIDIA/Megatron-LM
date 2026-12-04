@@ -17,6 +17,7 @@ import torch
 from examples.financial_timeseries.ts_dataset import get_batch, train_valid_test_datasets_provider
 from examples.financial_timeseries.ts_mlp_model import TSMlpModel
 from megatron.core.enums import ModelType
+from megatron.core.utils import get_attr_wrapped_model
 from megatron.training import get_args, pretrain, print_rank_0
 from megatron.training.argument_utils import (
     core_transformer_config_from_args,
@@ -181,7 +182,9 @@ def forward_step(data_iterator, model):
     Returns:
         Tuple ``(output, loss_closure)`` as expected by Megatron's forward-backward step.
     """
-    patches, inst_id, patch_tod, targets, target_mask = get_batch(data_iterator)
+    patches, inst_id, patch_tod, targets, target_mask = get_batch(
+        data_iterator, pg_collection=get_attr_wrapped_model(model, "pg_collection")
+    )
     # positional: Megatron's Float16Module casts positional float inputs to bf16/fp16, not kwargs
     output = model(patches, inst_id, patch_tod)
     batch = {
