@@ -161,6 +161,9 @@ def test_fsdp_v1_cpu_offload_update_and_checkpoint(
             1.0, overlap, pin_memory, decoupled_grad, seed=294
         )
         _step(restored_model, restored_optimizer, inputs[2])
+        # The warmup step starts gathering its next forward's weights. Drain
+        # that gather before overwriting the destination's checkpoint buffers.
+        restored_model.synchronize_param_gather()
         restore_state = _checkpoint_state(restored_model, restored_optimizer, is_loading=True)
         dcp.load(restore_state, checkpoint_id=path[0])
         # DCP fills the DTensor views. The adapter's load hook then installs
