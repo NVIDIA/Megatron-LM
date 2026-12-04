@@ -22,9 +22,12 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import yaml
 from transformers import PretrainedConfig
 
+from megatron.bridge.models import qwen
 from megatron.bridge.models.common.base import ModelConfig
+from megatron.bridge.models.conversion.checkpoint import load_model_config
 from megatron.bridge.models.conversion.param_mapping import AutoMapping
 from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.qwen.modeling_qwen4_exp.model import Qwen4ExpGatedDeltaNet
@@ -35,8 +38,18 @@ from megatron.bridge.models.qwen.qwen4_exp_bridge import (
     linear_attention_pattern_from_hf,
     ple_local_rows_from_shards,
 )
-from megatron.bridge.models.qwen.qwen4_exp_builder import Qwen4ExpModelBuilder
-from megatron.bridge.models.qwen.qwen4_exp_config import Qwen4ExpModelConfig, Qwen4ExpVLModelConfig
+from megatron.bridge.models.qwen.qwen4_exp_builder import (
+    Qwen4ExpModelBuilder,
+    Qwen4ExpVLModelBuilder,
+)
+from megatron.bridge.models.qwen.qwen4_exp_config import (
+    Qwen4ExpModelConfig,
+    Qwen4ExpTransformerConfig,
+    Qwen4ExpVLModelConfig,
+)
+from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
+from megatron.training.config.utils import serialize_value
+from megatron.training.config.yaml_utils import safe_yaml_representers
 
 pytestmark = pytest.mark.unit
 
@@ -234,6 +247,64 @@ class TestQwen4ExpModelConfig:
         assert restored.get_builder_cls() is Qwen4ExpModelBuilder
         with pytest.raises(AttributeError, match="declares a field"):
             restored.unknown_qwen4_field = True
+
+
+class TestMegatronBridgeCheckpointPaths:
+    """Megatron Bridge keeps the configs and builders in ``modeling_qwen4_exp``; its checkpoints load."""
+
+    PACKAGE = "megatron.bridge.models.qwen.modeling_qwen4_exp"
+
+    @pytest.mark.parametrize("vl", [False, True], ids=("text", "vl"))
+    def test_run_config_with_megatron_bridge_targets_loads(self, tmp_path, vl_config, vl):
+        if vl:
+            config = Qwen4ExpBridge().hf_config_to_model_config(vl_config)
+            targets = (
+                f"{self.PACKAGE}.vl_model.Qwen4ExpVLModelConfig",
+                f"{self.PACKAGE}.vl_model.Qwen4ExpVLModelBuilder",
+            )
+            builder = Qwen4ExpVLModelBuilder
+        else:
+            config = Qwen4ExpTextBridge().hf_config_to_model_config(_namespace(_text_config_dict()))
+            targets = (
+                f"{self.PACKAGE}.model_config.Qwen4ExpModelConfig",
+                f"{self.PACKAGE}.Qwen4ExpModelBuilder",
+            )
+            builder = Qwen4ExpModelBuilder
+        serialized = serialize_value(config)
+        # The paths Megatron Bridge's serializer writes for its classes.
+        serialized["_target_"], serialized["_builder_"] = targets
+        serialized["transformer"][
+            "_target_"
+        ] = f"{self.PACKAGE}.model_config.Qwen4ExpTransformerConfig"
+        with safe_yaml_representers():
+            (tmp_path / "run_config.yaml").write_text(yaml.safe_dump({"model": serialized}))
+        save_config(
+            CheckpointingConfig(sharded_backend="torch_dist", sharded_backend_version=1), tmp_path
+        )
+
+        restored, _ = load_model_config(str(tmp_path))
+
+        assert type(restored) is type(config)
+        assert type(restored.transformer) is Qwen4ExpTransformerConfig
+        assert restored.get_builder_cls() is builder
+        assert restored.as_dict()["transformer"] == config.as_dict()["transformer"]
+        if vl:
+            assert restored.vision_config == config.vision_config
+
+    def test_package_exports(self):
+        from megatron.bridge.models.qwen import modeling_qwen4_exp
+
+        assert modeling_qwen4_exp.Qwen4ExpModelBuilder is Qwen4ExpModelBuilder
+        assert modeling_qwen4_exp.Qwen4ExpModelConfig is Qwen4ExpModelConfig
+        assert {name: getattr(qwen, name) for name in qwen.__all__} == {
+            "Qwen4ExpBridge": Qwen4ExpBridge,
+            "Qwen4ExpModelBuilder": Qwen4ExpModelBuilder,
+            "Qwen4ExpModelConfig": Qwen4ExpModelConfig,
+            "Qwen4ExpTextBridge": Qwen4ExpTextBridge,
+            "Qwen4ExpTransformerConfig": Qwen4ExpTransformerConfig,
+            "Qwen4ExpVLModelBuilder": Qwen4ExpVLModelBuilder,
+            "Qwen4ExpVLModelConfig": Qwen4ExpVLModelConfig,
+        }
 
 
 class TestQwen4ExpMappings:

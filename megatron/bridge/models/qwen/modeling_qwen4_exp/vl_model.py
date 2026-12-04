@@ -15,7 +15,12 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c436ee3a9a484643e40cc6814dcd1e531073ef/src/megatron/bridge/models/qwen/modeling_qwen4_exp/vl_model.py
 # Source license: Apache-2.0.
 
-"""Qwen4-Exp vision encoder and HybridModel composition."""
+"""Qwen4-Exp vision encoder and HybridModel composition.
+
+Megatron Bridge defines ``Qwen4ExpVLModelConfig`` and ``Qwen4ExpVLModelBuilder`` in this module, so
+the ``run_config.yaml`` of a VL checkpoint it saves names them here. They live in
+``qwen4_exp_config`` and ``qwen4_exp_builder``; this module re-exports both under those names.
+"""
 
 from types import SimpleNamespace
 
@@ -165,3 +170,12 @@ class Qwen4ExpVLModel(MegatronModule):
             inference_context=inference_context,
             padding_mask=padding_mask,
         )
+
+
+def __getattr__(name: str) -> type:
+    """Import the VL builder on first access; the builder module imports this one."""
+    if name == "Qwen4ExpVLModelBuilder":
+        from megatron.bridge.models.qwen.qwen4_exp_builder import Qwen4ExpVLModelBuilder
+
+        return Qwen4ExpVLModelBuilder
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
