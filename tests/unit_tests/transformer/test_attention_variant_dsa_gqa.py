@@ -1413,7 +1413,15 @@ class TestDSGQADynamicInference:
 
     @pytest.mark.parametrize("backend", ["reference", "min-memory-triton"])
     @pytest.mark.parametrize("head_dim", [128, 256])
-    @pytest.mark.parametrize("dsa_backend", ["triton", "flashinfer", "flashinfer-nvfp4"])
+    # FlashInfer's DSA kernels need SM100/SM103, so the GB200 lane runs the flashinfer cases.
+    @pytest.mark.parametrize(
+        "dsa_backend",
+        [
+            "triton",
+            pytest.param("flashinfer", marks=pytest.mark.launch_on_gb200),
+            pytest.param("flashinfer-nvfp4", marks=pytest.mark.launch_on_gb200),
+        ],
+    )
     def test_decode_logprobs_match_training(self, monkeypatch, backend, head_dim, dsa_backend):
         """The same weights and token histories give close full-vocabulary logprobs, also with
         NVFP4 index keys ("flashinfer-nvfp4"), which may select a few different keys once a

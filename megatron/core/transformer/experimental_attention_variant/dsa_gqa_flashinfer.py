@@ -3,7 +3,8 @@
 """DSA-over-GQA inference through FlashInfer's DSA (SDSA) kernels, on Megatron's paged caches.
 
 Without FlashInfer's DSA kernels (``flashinfer.sdsa`` and ``flashinfer.token_sparse``) or FA4
-this module still imports, and ``require_flashinfer_dsa`` raises when the path is requested.
+(at least ``MIN_FA4_VERSION``) this module still imports, and ``require_flashinfer_dsa`` raises
+when the path is requested.
 
 - **Decode rows** (single-token requests): dense indexer scores (``indexer_scores``), exact top-k
   (gvr_2), then trtllm-gen token-sparse attention.
@@ -16,15 +17,23 @@ this module still imports, and ``require_flashinfer_dsa`` raises when the path i
 
 Megatron's caches are used as they are: the ``[blocks, block_size, Di]`` indexer cache is viewed
 as FlashInfer's 64-key pages (a derived block table), and the ``[blocks, block_size, 1, D]`` K/V
-caches as page-size-1 slots. The per-step plan (``dsa_flashinfer_plan.build_step_plan``, re-exported here) is built on
-the CPU from the step's request lengths with sizes fixed by the padded batch, so every launch
-has a static shape and the whole path can run inside a CUDA graph.
+caches as page-size-1 slots. The per-step plan (``dsa_flashinfer_plan.build_step_plan``,
+re-exported here) is built on the CPU from the step's request lengths with sizes fixed by the
+padded batch, so every launch has a static shape and the whole path can run inside a CUDA graph.
 
 ``flashinfer_sparse_attention`` runs the step as a pipeline of named stages:
 
 - prefill: ``_tiled_index_queries`` -> ``_sampled_thresholds`` -> ``_select_prefill_topk``
   -> ``_union_core_attention``;
 - decode: ``_decode_attention``.
+
+gvr_2 and the threshold select admit keys that tie at the top-k cutoff in an order set by
+atomics, so when the cutoff splits equal scores the selected set can vary between runs. In
+deterministic mode (``use_deterministic_mode()`` or batch-invariant mode) every row instead
+takes the exact top-k of its dense indexer scores with ties broken toward smaller positions
+(FlashInfer's deterministic ragged top-k, as in ``dsa_gqa_inference``): decode rows from the
+decode score rows, prefill rows from score rows of their compacted live rows, in windows that
+bound the score buffer (``_select_prefill_topk_deterministic``).
 
 Indexer keys are BF16 by default. With NVFP4 index keys (``dsa_indexer_key_dtype="nvfp4"``) the
 cache holds, for every 64-key page, the keys' packed E2M1 values (64 bytes a key) followed by
@@ -41,6 +50,8 @@ from typing import Optional
 
 import torch
 
+# The step-plan helpers are re-exported here for callers and tests.
+# pylint: disable=unused-import
 from megatron.core.inference.contexts.attention_context.dsa_flashinfer_plan import (  # noqa: F401
     FI_PAGE,
     MAX_TOPK_ROWS,
@@ -57,6 +68,26 @@ from megatron.core.inference.contexts.attention_context.dsa_flashinfer_plan impo
     union_group,
 )
 
+# pylint: enable=unused-import
+from megatron.core.tuning import use_deterministic_mode
+
+# FA4's SM100 head-dim-256 forward takes the union core's mask_mod from this release on.
+MIN_FA4_VERSION = "4.0.0b34"
+
+
+def _fa4_runs_union_core() -> bool:
+    """Whether the installed FA4 (``flash-attn-4``) is at least ``MIN_FA4_VERSION``; an FA4
+    without distribution metadata is assumed to be."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    from packaging.version import Version
+
+    try:
+        return Version(version("flash-attn-4")) >= Version(MIN_FA4_VERSION)
+    except PackageNotFoundError:
+        return True
+
+
 try:
     import cutlass
     import cutlass.cute as cute
@@ -71,12 +102,15 @@ try:
         top_k_from_candidates,
     )
     from flashinfer.token_sparse import group_union_masks, token_sparse_kv_indices
+    from flashinfer.topk import TopKTieBreak, top_k_ragged_transform
     from flashinfer.topk_varlen.kernels.gvr2_topk_host import run_varlen, workspace_bytes
     from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
 
-    HAVE_FLASHINFER_DSA = True
+    HAVE_FLASHINFER_DSA_KERNELS = True
 except ImportError:
-    HAVE_FLASHINFER_DSA = False
+    HAVE_FLASHINFER_DSA_KERNELS = False
+HAVE_FA4_UNION_CORE = HAVE_FLASHINFER_DSA_KERNELS and _fa4_runs_union_core()
+HAVE_FLASHINFER_DSA = HAVE_FLASHINFER_DSA_KERNELS and HAVE_FA4_UNION_CORE
 
 try:
     from flashinfer.sdsa import quantize_write_index_qk_nvfp4
@@ -98,7 +132,7 @@ NVFP4_PAGE_BYTES = FI_PAGE * (NVFP4_KEY_BYTES + NVFP4_SCALES)
 # NVFP4 scores take few distinct values, so keys often tie at a row's top-k boundary, and the
 # selection kernels keep any of the tied keys, in an order that can vary between runs.
 NVFP4_BATCH_INVARIANT_ERROR = (
-    "NVFP4 DSA index keys do not support batch-invariant (deterministic) inference: NVFP4 "
+    "NVFP4 DSA index keys do not support deterministic or batch-invariant inference: NVFP4 "
     "scores often tie at the top-k boundary, and which tied key is selected can vary between "
     "runs. Use dsa_indexer_key_dtype='bf16'."
 )
@@ -113,6 +147,8 @@ SCORE_ALIGN = 4
 # PAGES pages is drawn once per device and reused by every step).
 SAMPLE_OFFSET_SEED = 0x5D5A
 SAMPLE_OFFSET_COUNT = 1 << 20
+# Deterministic mode: the most bytes of FP32 prefill score rows held at once.
+SCORE_BUFFER_BYTES = 1 << 30
 
 
 def require_flashinfer_dsa(index_key_dtype: str = "bf16") -> None:
@@ -126,7 +162,11 @@ def require_flashinfer_dsa(index_key_dtype: str = "bf16") -> None:
     missing = [
         name
         for name, present in (
-            ("FlashInfer with DSA kernels (flashinfer.sdsa) and FA4", HAVE_FLASHINFER_DSA),
+            ("FlashInfer with DSA kernels (flashinfer.sdsa) and FA4", HAVE_FLASHINFER_DSA_KERNELS),
+            (
+                f"FA4 (flash-attn-4) >= {MIN_FA4_VERSION}",
+                HAVE_FA4_UNION_CORE or not HAVE_FLASHINFER_DSA_KERNELS,
+            ),
             (
                 "FlashInfer's NVFP4 indexer kernels (quantize_write_index_qk_nvfp4)",
                 HAVE_FLASHINFER_DSA_NVFP4 or index_key_dtype != "nvfp4",
@@ -423,6 +463,58 @@ def _select_prefill_topk(
     return positions
 
 
+def _exact_topk(scores, lengths, index_topk):
+    """Each row's top ``index_topk`` positions among its first ``lengths[row]`` scores, ties
+    broken toward smaller positions, in descending position order with -1 (none) last. Repeats
+    bit-exactly: FlashInfer's deterministic ragged top-k (CUDA-graph safe), then a sort that
+    fixes the order whichever top-k backend the row count picks."""
+    offsets = torch.zeros(scores.size(0), dtype=torch.int32, device=scores.device)
+    keys = top_k_ragged_transform(
+        scores,
+        offsets,
+        lengths,
+        index_topk,
+        deterministic=True,
+        tie_break=TopKTieBreak.SMALL,
+        dsa_graph_safe=True,
+    )
+    return keys.sort(dim=-1, descending=True).values
+
+
+def _select_prefill_topk_deterministic(plan, caches, packed, *, index_topk, width):
+    """The keys of each tiled row's exact top-k (``[tiled, index_topk]``, -1 last), ties broken
+    toward smaller positions (``_exact_topk``), for deterministic mode.
+
+    Scores each live prefill row (the plan's compact rows) against all its causal keys
+    (``indexer_scores``, one row per group), in windows of rows that keep the score buffer within
+    ``SCORE_BUFFER_BYTES``; the window count depends only on the padded rows and ``width``, so
+    the path can run as a CUDA graph.
+    """
+    device = packed.device
+    compact = plan.compact_rows.long()
+    queries = packed[compact]
+    requests = plan.request_rows.index_select(0, plan.compact_ordinals.long())
+    lengths = plan.compact_ends
+    rows = compact.numel()
+    # One more row of -1, which every padding tiled row reads.
+    keys = torch.full((rows + 1, index_topk), -1, dtype=torch.int32, device=device)
+    window = max(1, min(rows, SCORE_BUFFER_BYTES // (width * torch.float32.itemsize)))
+    scores = torch.empty(window, width, device=device)
+    for start in range(0, rows, window):
+        stop = min(start + window, rows)
+        window_scores = scores[: stop - start]
+        indexer_scores(
+            queries[start:stop],
+            caches.pages,
+            plan.page_table,
+            lengths[start:stop],
+            requests=requests[start:stop],
+            scores=window_scores,
+        )
+        keys[start:stop] = _exact_topk(window_scores, lengths[start:stop], index_topk)
+    return keys[plan.tiled_compact.long()]
+
+
 def _union_core_attention(plan, caches, query, positions, out, *, index_topk, softmax_scale):
     """FA4 attention of the prefill rows into ``out``, in union-core groups.
 
@@ -481,9 +573,9 @@ def _decode_attention(
     topk_ws,
 ):
     """Attention of the decode rows: dense indexer scores of all their keys, exact top-k
-    (gvr_2), then trtllm-gen token-sparse attention. Returns the step output: ``out`` with its
-    decode rows replaced (mixed step), or the decode rows' output (decode-only step) with its
-    padding rows zeroed."""
+    (gvr_2; ``_exact_topk`` when ``deterministic``), then trtllm-gen token-sparse attention.
+    Returns the step output: ``out`` with its decode rows replaced (mixed step), or the decode
+    rows' output (decode-only step) with its padding rows zeroed."""
     _, heads, _ = query.shape
     device = query.device
     decode_rows = plan.decode_rows
@@ -498,22 +590,22 @@ def _decode_attention(
         query_scales=None if index_query_scales is None else index_query_scales[:decode_rows],
         key_scales=caches.key_scales,
     )
-    topk = torch.empty(decode_rows, index_topk, device=device, dtype=torch.int32)
-    run_varlen(
-        scores,
-        None,
-        plan.decode_lengths,
-        topk,
-        next_n=1,
-        max_seq_len=width,
-        workspace=topk_ws,
-        top_k=index_topk,
-    )
     if deterministic:
-        # gvr_2 returns the selected keys in an order that varies between runs, and
-        # attention sums in that order; sorting (descending, so -1 padding stays last)
-        # makes decode replay bit-exactly.
-        topk = topk.sort(dim=-1, descending=True).values
+        # gvr_2 may admit different keys among scores tied at the cutoff from run to run, and
+        # returns them in a varying order that attention sums in.
+        topk = _exact_topk(scores, plan.decode_lengths, index_topk)
+    else:
+        topk = torch.empty(decode_rows, index_topk, device=device, dtype=torch.int32)
+        run_varlen(
+            scores,
+            None,
+            plan.decode_lengths,
+            topk,
+            next_n=1,
+            max_seq_len=width,
+            workspace=topk_ws,
+            top_k=index_topk,
+        )
     value_dim = caches.value_rows.size(-1)
     decode_out = torch.empty(decode_rows, heads, value_dim, device=device, dtype=query.dtype)
     _token_core(
@@ -564,8 +656,9 @@ def flashinfer_sparse_attention(
         plan: The step's plan (``StepPlan``), whose page table maps the requests' KV blocks.
         index_topk: Keys each row selects.
         softmax_scale: Attention softmax scale.
-        deterministic: Sort each decode row's selected keys so that decode replays bit-exactly
-            (the prefill path already does).
+        deterministic: Select every row's keys with ``_exact_topk`` (ties broken toward
+            smaller positions), so that the step replays bit-exactly even when the top-k cutoff
+            splits equal scores.
         index_query_scales: E4M3 scale bytes ``[rows,Di/16]`` of NVFP4 indexer queries; None for
             BF16 queries and keys.
     """
@@ -601,20 +694,25 @@ def flashinfer_sparse_attention(
         if plan.num_tiles > arrivals.numel():
             arrivals = _arrivals(device.index, 1 << (plan.num_tiles - 1).bit_length())
         packed, packed_scales = _tiled_index_queries(plan, index_query, index_query_scales)
-        thresholds, counters = _sampled_thresholds(
-            plan, caches, packed, packed_scales, rank=rank, offsets=offsets, topk_ws=topk_ws
-        )
-        positions = _select_prefill_topk(
-            plan,
-            caches,
-            packed,
-            packed_scales,
-            thresholds,
-            counters,
-            index_topk=index_topk,
-            capacity=capacity,
-            arrivals=arrivals,
-        )
+        if deterministic:
+            positions = _select_prefill_topk_deterministic(
+                plan, caches, packed, index_topk=index_topk, width=width
+            )
+        else:
+            thresholds, counters = _sampled_thresholds(
+                plan, caches, packed, packed_scales, rank=rank, offsets=offsets, topk_ws=topk_ws
+            )
+            positions = _select_prefill_topk(
+                plan,
+                caches,
+                packed,
+                packed_scales,
+                thresholds,
+                counters,
+                index_topk=index_topk,
+                capacity=capacity,
+                arrivals=arrivals,
+            )
         _union_core_attention(
             plan, caches, query, positions, out, index_topk=index_topk, softmax_scale=softmax_scale
         )
@@ -652,7 +750,9 @@ def dynamic_sparse_attention(
     """DSA attention over paged caches for a decode, prefill, or mixed dynamic batch, through
     FlashInfer's DSA kernels and the step plan in ``inference_context.dsa_metadata``
     (``FlashInferDSAMetadata``). Takes the arguments of
-    ``dsa_gqa_inference.dynamic_sparse_attention``.
+    ``dsa_gqa_inference.dynamic_sparse_attention``. Selection is deterministic
+    (``flashinfer_sparse_attention(deterministic=True)``) in deterministic mode
+    (``use_deterministic_mode()``) and in batch-invariant mode.
 
     Args:
         query: Queries ``[T,1,Hq,D]`` for the step's padded active tokens.
@@ -692,7 +792,7 @@ def dynamic_sparse_attention(
         plan=inference_context.dsa_metadata.plan(),
         index_topk=index_topk,
         softmax_scale=softmax_scale,
-        deterministic=inference_context.batch_invariant_mode,
+        deterministic=inference_context.batch_invariant_mode or use_deterministic_mode(),
         index_query_scales=index_query_scales,
     )
     return output.view(num_tokens, 1, num_query_heads * value_cache.size(-1))

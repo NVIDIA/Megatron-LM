@@ -47,6 +47,7 @@ from megatron.core.transformer.moe.token_dispatcher_inference import (
     NCCLAllGatherDispatcher,
     NVLSAllGatherVDispatcher,
 )
+from megatron.core.tuning import use_deterministic_mode
 from megatron.core.utils import deprecate_args
 from megatron.core.utils import divide as core_divide
 from megatron.core.utils import get_pg_rank, get_pg_size, internal_api
@@ -516,7 +517,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.dsa_index_topk = model_config.dsa_indexer_topk
 
         self.batch_invariant_mode = model_config.batch_invariant_mode
-        if self.dsa_indexer_key_dtype == "nvfp4" and self.batch_invariant_mode:
+        if self.dsa_indexer_key_dtype == "nvfp4" and (
+            self.batch_invariant_mode or use_deterministic_mode()
+        ):
             from megatron.core.transformer.experimental_attention_variant import dsa_gqa_flashinfer
 
             raise ValueError(dsa_gqa_flashinfer.NVFP4_BATCH_INVARIANT_ERROR)
