@@ -18,7 +18,7 @@ from megatron.training.checkpointing import preprocess_fsdp_dtensor_state_dict
 from tests.unit_tests.test_utilities import Utils
 
 
-def _build(fraction, overlap, pin_memory, seed=293):
+def _build(fraction, overlap, pin_memory, decoupled_grad, seed=293):
     torch.manual_seed(seed)
     model = torch.nn.Sequential(
         torch.nn.Linear(16, 32), torch.nn.Tanh(), torch.nn.Linear(32, 16)
@@ -37,6 +37,7 @@ def _build(fraction, overlap, pin_memory, seed=293):
         overlap_param_gather=True,
         use_megatron_fsdp=True,
         megatron_fsdp_version=1,
+        megatron_fsdp_use_decoupled_grad=decoupled_grad,
         use_distributed_optimizer=True,
     )
     model = FullyShardedDataParallelV1(
@@ -91,7 +92,8 @@ def _checkpoint_state(model, optimizer, is_loading=False):
     state = {
         "model": model.state_dict_for_save_checkpoint(),
         "optimizer": optimizer.sharded_state_dict(
-            sharding_type="fsdp_dtensor", is_loading=is_loading
+            is_loading=is_loading,
+            metadata={"distrib_optim_sharding_type": "fsdp_dtensor", "checkpoint_version": 3.1},
         ),
     }
     return preprocess_fsdp_dtensor_state_dict(model.config, state, model)
@@ -104,13 +106,18 @@ def _model_snapshot(model):
     }
 
 
-@pytest.mark.parametrize("overlap,pin_memory", [(False, True), (True, True), (True, False)])
-def test_fsdp_v1_cpu_offload_update_and_checkpoint(tmp_path: Path, overlap, pin_memory):
+@pytest.mark.parametrize(
+    "overlap,pin_memory,decoupled_grad",
+    [(False, True, False), (True, True, True), (True, False, True)],
+)
+def test_fsdp_v1_cpu_offload_update_and_checkpoint(
+    tmp_path: Path, overlap, pin_memory, decoupled_grad
+):
     """Update CPU-owned DTensor shards and resume Adam without changing its trajectory."""
     Utils.initialize_model_parallel()
     try:
-        ref_model, ref_optimizer = _build(0.0, False, pin_memory)
-        model, optimizer = _build(1.0, overlap, pin_memory)
+        ref_model, ref_optimizer = _build(0.0, False, pin_memory, decoupled_grad)
+        model, optimizer = _build(1.0, overlap, pin_memory, decoupled_grad)
         hdo = optimizer.optimizer
         assert hdo.gpu_optimizer is None
         for param, local in hdo.gpu_params_map_cpu_copy.items():
@@ -150,11 +157,18 @@ def test_fsdp_v1_cpu_offload_update_and_checkpoint(tmp_path: Path, overlap, pin_
                     assert values[name].to_local().device.type == "cpu"
         dcp.save(save_state, checkpoint_id=path[0])
 
-        restored_model, restored_optimizer = _build(1.0, overlap, pin_memory, seed=294)
+        restored_model, restored_optimizer = _build(
+            1.0, overlap, pin_memory, decoupled_grad, seed=294
+        )
+        _step(restored_model, restored_optimizer, inputs[2])
         restore_state = _checkpoint_state(restored_model, restored_optimizer, is_loading=True)
         dcp.load(restore_state, checkpoint_id=path[0])
-        # DCP loads the model's DTensor views in place.
+        # DCP fills the DTensor views. The adapter's load hook then installs
+        # the restored main weights into the buffers used by the forward pass.
         assert_close(_model_snapshot(restored_model), saved_model, rtol=0, atol=0)
+        restored_model.load_state_dict(
+            {name.removeprefix("module."): value for name, value in restore_state["model"].items()}
+        )
         restored_optimizer.load_state_dict(restore_state["optimizer"])
         assert_close(_snapshot(restored_optimizer), trained, rtol=0, atol=0)
 

@@ -109,10 +109,10 @@ def pack_fsdp_cpu_offload_state(state, param_names, cpu_copies):
             checkpoint_device_mesh(mesh, "cpu") if any(p in cpu_dtensors for p in params) else None
         )
         for param in params:
-            cpu_copy = cpu_dtensors.get(param)
-            original_local = param.to_local()
-            state_mesh = cpu_mesh if cpu_copy is not None else mesh
-            local = cpu_copy if cpu_copy is not None else original_local
+            if param in cpu_dtensors:
+                local, state_mesh = cpu_dtensors[param], cpu_mesh
+            else:
+                local, state_mesh = param.to_local(), mesh
             for name, dtype in state_dtypes[param_names[param]].items():
                 values = packed.setdefault(param, {})
                 value = values.get(name)

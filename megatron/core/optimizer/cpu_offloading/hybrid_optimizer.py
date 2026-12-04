@@ -250,13 +250,12 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         return cpu_optimizers
 
     def _get_sub_optimizer_param_groups(self, offload_fraction: float):
-        params = []
-        for group in self.param_groups:
-            params.extend(group["params"])
-        params_total_numel = sum([param.numel() for param in params])
-        gpu_params_total_numel = sum([param.numel() for param in params if param.is_cuda])
-        cpu_params_total_numel = params_total_numel - gpu_params_total_numel
-        offload_threshold = gpu_params_total_numel * offload_fraction
+        offload_threshold = offload_fraction * sum(
+            param.numel()
+            for group in self.param_groups
+            for param in group["params"]
+            if param.is_cuda
+        )
         offload_params_numel = 0
         cpu_param_groups = []
         gpu_param_groups = []
@@ -403,7 +402,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
                     orig_param = self.inner_param_to_orig_param.get(param, param)
                     # Both owners may use the same Torch optimizer class.
                     if optimizer is not self.gpu_optimizer:
-                        self.state[orig_param][k] = state[k] = to_local_if_dtensor(v).to("cpu")
+                        self.state[orig_param][k] = state[k] = v.to("cpu")
                     else:
                         self.state[orig_param][k] = state[k] = v.to("cuda")
 
@@ -418,8 +417,6 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
             inner_param = self.param_to_inner_param[param]
             master_param = v.get("master_param")
             if master_param is not None and master_param is not inner_param:
-                if param in self.gpu_params_map_cpu_copy:
-                    master_param = to_local_if_dtensor(master_param)
                 inner_param.data.copy_(master_param)
 
     @torch.no_grad()
