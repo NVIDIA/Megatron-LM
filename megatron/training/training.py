@@ -159,6 +159,7 @@ from megatron.training.config.container import PretrainConfigContainer
 from megatron.training.datasets.data_samplers import build_pretraining_data_loader
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.initialize import (
+    _registered_pg_collection,
     initialize_megatron,
     set_jit_fusion_options,
     write_args_to_tensorboard,
@@ -1499,9 +1500,9 @@ def pretrain(
     train_state = get_train_state()
     timers = get_timers()
 
-    # initialize_megatron built the global parallel grid; from here on the model, its optimizer
-    # and the data pipeline take their process groups from this one collection. The collection
-    # carries the Gloo groups the distributed optimizer uses for checkpoint I/O
+    # initialize_megatron built and registered the global parallel grid; from here on the model,
+    # its optimizer and the data pipeline take their process groups from this one collection.
+    # The collection carries the Gloo groups the distributed optimizer uses for checkpoint I/O
     # (``intra_dp_cp_gloo`` and ``intra_expt_dp_gloo``), or None for those the job did not create.
     # The training and evaluation schedules keep the caller's pg_collection/p2p_communicator pair,
     # so a default run leaves the schedules on their own defaults.
@@ -1510,7 +1511,7 @@ def pretrain(
         pg_collection = (
             initialized_pg_collection
             if isinstance(initialized_pg_collection, ProcessGroupCollection)
-            else ProcessGroupCollection.use_mpu_process_groups()
+            else _registered_pg_collection("pretrain")
         )
 
     if tensor_metric_observer is None and cfg_container.logger.tensor_metrics:
@@ -2320,7 +2321,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
         warn_global_process_group_fallback("get_model", deprecated_in="0.21", removed_in="0.23")
         if wrap_with_ddp and cfg.dist.create_separate_param_all_gather_groups:
             raise RuntimeError("Attach the returned AG handles to pg_collection before get_model")
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        pg_collection = _registered_pg_collection("get_model")
 
     # Build model.
     def build_model():
@@ -2657,7 +2658,7 @@ def setup_model_and_optimizer(
         if wrap_with_ddp and cfg.dist.create_separate_param_all_gather_groups:
             raise RuntimeError("Attach the returned AG handles to pg_collection before get_model")
         # Built once, so that the model and its optimizer run on the same groups.
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        pg_collection = _registered_pg_collection("setup_model_and_optimizer")
 
     # A typed model config owns inputs without replacing an explicit application callback.
     use_model_builder = (
@@ -5243,7 +5244,12 @@ def train(
             # e.g. timeout for normal iterations vs timeout for iterations with checkpoint
             # this timeout is triggered when there's no collective communication
             # for the duration of timeout
-            update_pg_timeout(timedelta(seconds=cfg.dist.distributed_timeout_seconds_after_init))
+            # The run's collection adds the groups that parallel_state did not create, such as
+            # those of a multi-module run.
+            update_pg_timeout(
+                timedelta(seconds=cfg.dist.distributed_timeout_seconds_after_init),
+                pg_collection=pg_collection,
+            )
         # Update number of microbatches first without consistency check to decide if a
         # checkpoint should be saved. If the global batch size or the number of microbatches is
         # different from the previous iteration, save a checkpoint. Then run consistency check

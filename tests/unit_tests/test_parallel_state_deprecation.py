@@ -20,6 +20,7 @@ import os
 import re
 import threading
 import warnings
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -35,7 +36,7 @@ from megatron.core.process_groups_config import (
     resolve_process_groups,
 )
 from megatron.core.utils import get_tensor_model_parallel_group_if_none
-from megatron.training import checkpointing
+from megatron.training import checkpointing, initialize
 from megatron.training.utils.common_utils import (
     average_losses_across_data_parallel_group,
     is_first_or_last_pipeline_stage,
@@ -587,6 +588,55 @@ def test_finetuning_samples_over_the_registered_grid(monkeypatch, fields):
         data_loader = finetune_utils.build_data_loader(range(8), 2, 0, drop_last=False)
 
     assert (data_loader.sampler.num_replicas, data_loader.sampler.rank) == (4, 3)
+    assert _deprecated_calls(record) == []
+    assert _fallbacks(record) == []
+
+
+# ProcessGroupCollection.use_mpu_process_groups() and the bootstrap reads through it
+
+
+def _register_data_parallel_groups(monkeypatch):
+    """Register a collection with the data-parallel groups that a collection of the grid sets."""
+    registered = ProcessGroupCollection(
+        dp=Mock(), dp_gtp_remat=Mock(), dp_cp=Mock(), dp_cp_gtp_remat=Mock(), intra_dp_cp=Mock()
+    )
+    monkeypatch.setattr(parallel_state, "_REGISTERED_PROCESS_GROUPS", registered)
+    return registered
+
+
+@pytest.mark.usefixtures("run_config")
+def test_pretrain_builds_its_collection_from_the_registered_grid_without_a_warning(monkeypatch):
+    """The collection that pretrain() runs on is read from the registry at bootstrap: no
+    deprecation or fallback warning, also under strict fallbacks."""
+    registered = _register_data_parallel_groups(monkeypatch)
+
+    with _recorded_warnings() as record:
+        enable_strict_process_group_fallbacks()
+        pg_collection = initialize._registered_pg_collection("pretrain")
+
+    assert pg_collection.dp is registered.dp
+    assert _deprecated_calls(record) == []
+    assert _fallbacks(record) == []
+
+
+@pytest.mark.usefixtures("run_config")
+def test_initialization_reads_a_grid_set_up_before_it_without_a_warning(monkeypatch):
+    """initialize_megatron() seeds from the groups that its caller registered, read at
+    bootstrap."""
+    registered = _register_data_parallel_groups(monkeypatch)
+    monkeypatch.setattr(initialize, "get_args", lambda: SimpleNamespace())
+    monkeypatch.setattr(initialize, "print_rank_0", Mock())
+    monkeypatch.setattr(initialize.torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(initialize.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(initialize.torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(initialize.torch.distributed, "get_world_size", lambda: 1)
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+
+    with _recorded_warnings() as record:
+        enable_strict_process_group_fallbacks()
+        pg_collection = initialize._initialize_distributed(None, None, None)
+
+    assert pg_collection.dp is registered.dp
     assert _deprecated_calls(record) == []
     assert _fallbacks(record) == []
 
