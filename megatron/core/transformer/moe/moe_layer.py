@@ -422,6 +422,11 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             name=(name + ".experts") if name is not None else None,
         )
 
+        if isinstance(self.token_dispatcher, MoEFlexTokenDispatcher):
+            self.token_dispatcher.set_expert_split_mode(
+                getattr(self.experts, "uses_grouped_tensor", config.moe_use_grouped_tensor)
+            )
+
         comm_manager = getattr(self.token_dispatcher, "_comm_manager", None)
         if isinstance(comm_manager, VirtualExpertLoadBalancer):
             comm_manager.bind_experts(self.experts)

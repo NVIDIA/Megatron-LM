@@ -1138,8 +1138,8 @@ def test_hybridep_indices_mode_keeps_bool_map_with_pad_to_capacity(monkeypatch, 
         moe_hybridep_pad_uneven_dispatch_inputs=False,
         moe_hybridep_routing_map_mode="indices",
         moe_router_topk=topk,
-        moe_use_grouped_tensor=use_grouped_tensor,
     )
+    manager.use_grouped_tensor = use_grouped_tensor
     manager.group = SimpleNamespace(size=lambda: 1)
     manager.num_experts = num_experts
     manager.num_local_experts = num_experts

@@ -2000,6 +2000,87 @@ class TestMoEModules:
             what="SequentialMLP",
         )
 
+    @pytest.mark.skipif(
+        not (HAVE_TE and te_ext._TE_GROUPED_LINEAR_SUPPORTS_GROUPED_TENSOR),
+        reason="requires TE GroupedLinear with GroupedTensor support",
+    )
+    @pytest.mark.parametrize("expert_mode", ["grouped", "list", "gtp-te-unsupported", "gtp-native-fp8"])
+    def test_hybridep_pad_to_capacity_expert_split_replays(self, expert_mode, monkeypatch):
+        """Replay fixed-capacity metadata and the experts without requiring HybridEP transport."""
+        from megatron.core.tensor_parallel import gtp_api
+
+        self._init()
+        seeded()
+        config = _moe_config(
+            hidden_size=128,
+            moe_ffn_hidden_size=128,
+            num_attention_heads=4,
+            num_moe_experts=2,
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="hybridep",
+            moe_hybridep_routing_map_mode="bool",
+            moe_use_grouped_tensor=expert_mode != "list",
+            use_transformer_engine_op_fuser=False,
+            moe_expert_capacity_factor=1.0,
+            moe_pad_expert_input_to_capacity=True,
+        )
+        # Exercise the real dispatcher up to transport and feed already permuted tokens.
+        monkeypatch.setattr(
+            "megatron.core.transformer.moe.token_dispatcher.hybrid_ep_dispatch", object()
+        )
+        spec = get_gpt_layer_with_transformer_engine_spec(num_experts=2, moe_grouped_gemm=True)
+        with monkeypatch.context() as patch:
+            if expert_mode.startswith("gtp-"):
+                def is_gtp_param(weight):
+                    if weight is None:
+                        return False
+                    if expert_mode == "gtp-native-fp8":
+                        patch.setattr(weight, "_gtp_native_fp8", True, raising=False)
+                    return True
+
+                patch.setattr(gtp_api, "HAVE_GTP", True)
+                patch.setattr(gtp_api, "is_gtp_param", is_gtp_param, raising=False)
+                patch.setattr(
+                    "megatron.core.transformer.moe.experts."
+                    "_te_grouped_tensor_supports_sharded_weights",
+                    lambda: expert_mode != "gtp-te-unsupported",
+                )
+            layer = MoELayer(config, get_submodules(spec.submodules.mlp), layer_number=0).cuda()
+        assert config.moe_use_grouped_tensor == (expert_mode != "list")
+
+        dispatcher = layer.token_dispatcher
+        manager = dispatcher._comm_manager
+        hidden = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
+        routing_map = torch.ones(128, 2, device="cuda", dtype=torch.bool)
+        probs = torch.full((128, 2), 0.5, device="cuda")
+        permuted_probs = probs.transpose(0, 1).reshape(-1).contiguous()
+        grouped = expert_mode == "grouped"
+        counts_device = hidden.device if grouped else torch.device("cpu")
+
+        def step(tokens):
+            dispatcher.dispatch_preprocess(tokens[:128], routing_map, probs)
+            manager.dispatched_probs = permuted_probs
+            assert manager.tokens_per_expert.device == counts_device
+            output, _ = layer.routed_experts_compute(tokens, permuted_probs)
+            return output
+
+        with torch.no_grad():
+            assert_replays_bit_exact(step, (hidden,), replays=3, backward=False)
+            torch.testing.assert_close(
+                manager.tokens_per_expert, torch.full((2,), 128, device=counts_device)
+            )
+            if grouped:
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    expected = step(hidden)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    actual = step(hidden)
+                torch.cuda.current_stream().wait_stream(stream)
+                graph.replay()
+                assert bytes_equal(actual, expected)
+
     @pytest.mark.parametrize(
         "dispatcher,ep,extra",
         [

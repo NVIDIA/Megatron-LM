@@ -1074,6 +1074,7 @@ class _HybridEPManager(_DispatchManager):
         self.config = config
         self.router_topk = router_topk if router_topk is not None else config.moe_router_topk
         self.permute_fusion = config.moe_permute_fusion
+        self.use_grouped_tensor = config.moe_use_grouped_tensor
         self.capacity_factor = config.moe_expert_capacity_factor
         # Drop and pad the input to capacity.
         self.drop_and_pad = self.config.moe_pad_expert_input_to_capacity
@@ -1235,7 +1236,7 @@ class _HybridEPManager(_DispatchManager):
             self.num_permuted_tokens = self.capacity * self.group.size() * self.num_local_experts
             # GroupedTensor needs device split counts during CUDA Graph capture.
             # The list-based expert path consumes the counts on the host.
-            splits_device = routing_map.device if self.config.moe_use_grouped_tensor else "cpu"
+            splits_device = routing_map.device if self.use_grouped_tensor else "cpu"
             self.tokens_per_expert = torch.full(
                 (self.num_local_experts,),
                 self.capacity * self.group.size(),
@@ -2307,6 +2308,11 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
                 f"Invalid backend: {self.config.moe_flex_dispatcher_backend}"
                 "Please set --moe-flex-dispatcher-backend to deepep, deepepv2, hybridep, or ncclep"
             )
+
+    def set_expert_split_mode(self, use_grouped_tensor: bool) -> None:
+        """Set the split representation consumed by this layer's HybridEP experts."""
+        if isinstance(self._comm_manager, _HybridEPManager):
+            self._comm_manager.use_grouped_tensor = use_grouped_tensor
 
     def wrap_layer_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Attach virtual-expert backward work to the MoE layer input when enabled."""
