@@ -3,8 +3,9 @@
 """The example scripts build their models on the process groups of the grid they set up.
 
 The model providers take the collection that get_model() passes; one that is called without it
-falls back to the global grid with a ProcessGroupFallbackWarning. The tests run without
-torch.distributed, with stand-ins for the model classes.
+falls back to the global grid with a ProcessGroupFallbackWarning. The scripts that set up a grid
+themselves take its collection from initialize_model_parallel(). The tests run without
+torch.distributed, with stand-ins for the model classes and the grid.
 """
 
 import importlib
@@ -19,7 +20,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from megatron.core import process_groups_config
+from megatron.core import parallel_state, process_groups_config
 from megatron.core.process_groups_config import ProcessGroupCollection, ProcessGroupFallbackWarning
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -224,3 +225,36 @@ def test_detoxify_model_provider_warns_without_a_collection(detoxify, monkeypatc
     shim.assert_called_once_with()
     assert model["config"] is config
     assert model["pg_collection"] is global_groups
+
+
+@pytest.fixture
+def grid(monkeypatch):
+    """A stand-in for initialize_model_parallel() that returns a collection of its own."""
+    pg_collection = ProcessGroupCollection()
+    initialize = Mock(return_value=pg_collection)
+    monkeypatch.setattr(parallel_state, "initialize_model_parallel", initialize)
+    monkeypatch.setattr(parallel_state, "destroy_model_parallel", lambda: None)
+    monkeypatch.setattr(
+        ProcessGroupCollection, "use_mpu_process_groups", Mock(side_effect=AssertionError)
+    )
+    for name, value in (("RANK", "0"), ("WORLD_SIZE", "1"), ("LOCAL_RANK", "0")):
+        monkeypatch.setenv(name, value)
+    return SimpleNamespace(pg_collection=pg_collection, initialize=initialize)
+
+
+@pytest.mark.parametrize(
+    "module, call",
+    [("examples.run_simple_mcore_train_loop", ((2, 1), {}))],
+    ids=["simple_train_loop"],
+)
+def test_scripts_take_the_collection_of_the_grid_they_build(grid, monkeypatch, module, call):
+    script = importlib.import_module(module)
+    monkeypatch.setattr(script.torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(script.torch.distributed, "init_process_group", lambda **kwargs: None)
+
+    pg_collection = script.initialize_distributed(
+        tensor_model_parallel_size=2, pipeline_model_parallel_size=1
+    )
+
+    assert pg_collection is grid.pg_collection
+    grid.initialize.assert_called_once_with(*call[0], **call[1])

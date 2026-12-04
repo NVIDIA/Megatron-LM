@@ -8,12 +8,18 @@ reading it with ProcessGroupCollection.use_mpu_process_groups(), which 0.23 remo
 parallel_state accessors. The collection must be the one that use_mpu_process_groups() returned,
 field by field. These tests compare the two on the standard grid, on collections that a framework
 registers, and on grids set up without the registry, where bootstrap still reads the global grid,
-now with a deprecation warning. They also cover the timeout update of the run's groups and
-the deprecation of the overrides that --lazy-mpu-init sets.
+now with a deprecation warning. They also cover the all-gather groups of
+--create-all-gather-group, which are built from the collection in any rank order, the timeout
+update of the run's groups, and the deprecation of the overrides that --lazy-mpu-init sets.
 """
 
 import dataclasses
+import json
+import os
+import pathlib
 import re
+import subprocess
+import sys
 import warnings
 from argparse import ArgumentParser
 from contextlib import contextmanager
@@ -37,6 +43,8 @@ from megatron.training import arguments, global_vars, initialize, training
 from megatron.training.argument_utils import inference_cfg_container_from_args
 from megatron.training.state import TrainState
 from tests.unit_tests.test_utilities import Utils
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 FIELDS = {field.name for field in dataclasses.fields(ProcessGroupCollection)}
 DATA_PARALLEL_FIELDS = ("dp", "dp_gtp_remat", "dp_cp", "dp_cp_gtp_remat", "intra_dp_cp")
@@ -68,6 +76,32 @@ GRIDS = [
         "tp2_dynamic_cp2",
         dict(tensor_model_parallel_size=2, context_parallel_size=2, dynamic_context_parallel=True),
         4,
+    ),
+]
+
+# Grids with expert parallelism for the all-gather groups. Without a collection,
+# create_all_gather_groups() lays the expert ranks out in the default order without expert GTP:
+# with the tp-cp-ep-pp-dp order and both pipeline and expert data parallelism its expert groups
+# differ from expt_dp, and with expert GTP they name ranks outside the world.
+EXPERT_GRIDS = [
+    ("ep2", dict(expert_model_parallel_size=2), 2),
+    # With context parallelism, dp_cp has more ranks than dp.
+    (
+        "cp2_ep2_etp1",
+        dict(context_parallel_size=2, expert_model_parallel_size=2, expert_tensor_parallel_size=1),
+        2,
+    ),
+    ("ep2_egtp2", dict(expert_model_parallel_size=2, expert_gtp_remat_size=2), 4),
+    (
+        "tp2_pp2_ep2_tp_pp_dp_order",
+        dict(
+            tensor_model_parallel_size=2,
+            pipeline_model_parallel_size=2,
+            expert_model_parallel_size=2,
+            expert_tensor_parallel_size=1,
+            order="tp-cp-ep-pp-dp",
+        ),
+        8,
     ),
 ]
 
@@ -539,6 +573,68 @@ class TestTrainLoop:
         assert list(kwargs) == ["pg_collection"] and kwargs["pg_collection"] is pg_collection
 
 
+# Rank 5 of 8 builds the all-gather groups of a TP2 x EP2 x DP2 grid on the fake backend. It
+# prints, for the dense and the expert group: whether the all-gather group is a communicator of
+# its own, its ranks, and the ranks of the group that it mirrors.
+_FAKE_BACKEND_ALL_GATHER_GROUPS = """
+import json
+
+import torch
+from torch.testing._internal.distributed.fake_pg import FakeStore
+
+from megatron.core import parallel_state
+from megatron.core.hyper_comm_grid import HyperCommGrid
+from megatron.core.process_groups_config import ProcessGroupCollection
+
+torch.distributed.init_process_group("fake", store=FakeStore(), rank=5, world_size=8)
+grid = HyperCommGrid([2, 2, 2], ["tp", "ep", "dp"])
+pg_collection = ProcessGroupCollection(
+    dp_cp=grid.create_pg(["ep", "dp"]), ep=grid.create_pg("ep"), expt_dp=grid.create_pg("dp")
+)
+all_gather_groups = parallel_state.create_all_gather_groups(
+    for_expert_parallelism=True, pg_collection=pg_collection
+)
+ranks = torch.distributed.get_process_group_ranks
+print(
+    json.dumps(
+        [
+            [all_gather_group is not group, ranks(all_gather_group), ranks(group)]
+            for all_gather_group, group in zip(
+                all_gather_groups, (pg_collection.dp_cp, pg_collection.expt_dp)
+            )
+        ]
+    )
+)
+"""
+
+
+class TestFakeBackend:
+    """With --fake-process-group, each process stands for one rank and communicates nothing."""
+
+    def test_all_gather_groups_mirror_the_collection(self):
+        """The fake all-gather returns this rank's own entry from every rank."""
+        # In a new process: the fake backend takes the place of the default process group,
+        # which a distributed test run has already initialized. HyperCommGrid takes the world
+        # size from WORLD_SIZE when it is set, which is the size of the test run.
+        env = {name: value for name, value in os.environ.items() if name != "WORLD_SIZE"}
+        result = subprocess.run(
+            [sys.executable, "-c", _FAKE_BACKEND_ALL_GATHER_GROUPS],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        groups = json.loads(result.stdout.strip().splitlines()[-1])
+
+        # The dense group spans the EP x DP ranks of rank 5, the expert group its DP ranks.
+        assert [ranks for _, _, ranks in groups] == [[1, 3, 5, 7], [1, 5]]
+        for is_own_communicator, all_gather_ranks, ranks in groups:
+            assert is_own_communicator
+            assert all_gather_ranks == ranks
+
+
 @pytest.mark.skipif(Utils.world_size < 2, reason="Requires a distributed run")
 class TestStandardGrid:
     """On the grid that initialize_model_parallel() builds and registers."""
@@ -553,6 +649,109 @@ class TestStandardGrid:
         Utils.initialize_model_parallel(**kwargs)
 
         _assert_bootstrap_matches_the_shim()
+
+    @pytest.mark.parametrize(
+        "grid", [grid[1:] for grid in EXPERT_GRIDS], ids=[grid[0] for grid in EXPERT_GRIDS]
+    )
+    def test_all_gather_groups_mirror_the_collection(self, grid):
+        kwargs, num_ranks = grid
+        _require_divisible(num_ranks)
+        Utils.initialize_model_parallel(**kwargs)
+        pg_collection = parallel_state.get_registered_process_groups()
+
+        with _recorded_warnings() as record:
+            dp_cp_ag, expt_dp_ag = parallel_state.create_all_gather_groups(
+                for_expert_parallelism=True,
+                timeout=timedelta(minutes=3),
+                pg_collection=pg_collection,
+            )
+
+        assert _fallbacks(record) == []
+        for all_gather_group, group in (
+            (dp_cp_ag, pg_collection.dp_cp),
+            (expt_dp_ag, pg_collection.expt_dp),
+        ):
+            # A separate communicator over the ranks of the group it gathers for.
+            assert all_gather_group is not group
+            assert torch.distributed.get_process_group_ranks(
+                all_gather_group
+            ) == torch.distributed.get_process_group_ranks(group)
+
+    @pytest.mark.parametrize(
+        "grid", [grid[1:] for grid in EXPERT_GRIDS], ids=[grid[0] for grid in EXPERT_GRIDS]
+    )
+    def test_all_gather_groups_exchange_one_rank_per_group(self, monkeypatch, grid):
+        """Each rank sends the lowest rank of each of its groups, not all their ranks, which
+        every rank would receive from every rank: with groups that span the world, that is
+        the square of the world size."""
+        kwargs, num_ranks = grid
+        _require_divisible(num_ranks)
+        Utils.initialize_model_parallel(**kwargs)
+        pg_collection = parallel_state.get_registered_process_groups()
+        sent = []
+        all_gather_object = torch.distributed.all_gather_object
+
+        def record_all_gather_object(object_list, obj, *args, **kwargs):
+            sent.append(obj)
+            return all_gather_object(object_list, obj, *args, **kwargs)
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", record_all_gather_object)
+
+        parallel_state.create_all_gather_groups(
+            for_expert_parallelism=True, pg_collection=pg_collection
+        )
+
+        assert sent == [
+            tuple(
+                min(torch.distributed.get_process_group_ranks(group))
+                for group in (pg_collection.dp_cp, pg_collection.expt_dp)
+            )
+        ]
+
+    @pytest.mark.usefixtures("fresh_fallback_record")
+    @pytest.mark.parametrize(
+        "grid", [grid[1:] for grid in EXPERT_GRIDS], ids=[grid[0] for grid in EXPERT_GRIDS]
+    )
+    def test_all_gather_groups_of_a_collection_in_any_rank_order(self, grid):
+        """The global form supported experts only in the default order without EGTP."""
+        kwargs, num_ranks = grid
+        _require_divisible(num_ranks)
+        Utils.initialize_model_parallel(**kwargs)
+        pg_collection = parallel_state.get_registered_process_groups()
+
+        with _recorded_warnings() as record:
+            all_gather_groups = parallel_state.create_all_gather_groups(
+                for_expert_parallelism=True, pg_collection=pg_collection
+            )
+
+        assert _fallbacks(record) == []
+        for name, all_gather_group in zip(("dp_cp", "expt_dp"), all_gather_groups):
+            assert all_gather_group is not getattr(pg_collection, name)
+            assert torch.distributed.get_process_group_ranks(
+                all_gather_group
+            ) == torch.distributed.get_process_group_ranks(getattr(pg_collection, name))
+
+    @pytest.mark.usefixtures("fresh_fallback_record")
+    def test_all_gather_groups_without_a_collection_warn(self):
+        """The deprecated form keeps its groups: the default rank order on the global grid."""
+        _require_divisible(2)
+        Utils.initialize_model_parallel(expert_model_parallel_size=2)
+        pg_collection = parallel_state.get_registered_process_groups()
+
+        with _recorded_warnings() as record:
+            dp_cp_ag, expt_dp_ag = parallel_state.create_all_gather_groups(
+                for_expert_parallelism=True
+            )
+
+        assert _fallbacks(record) == [("create_all_gather_groups", "pg_collection")]
+        assert _of_category(record, ParallelStateDeprecationWarning) == []
+        for all_gather_group, group in (
+            (dp_cp_ag, pg_collection.dp_cp),
+            (expt_dp_ag, pg_collection.expt_dp),
+        ):
+            assert torch.distributed.get_process_group_ranks(
+                all_gather_group
+            ) == torch.distributed.get_process_group_ranks(group)
 
     @pytest.mark.parametrize("multi_module", [False, True])
     def test_timeout_update_reaches_the_groups_of_the_collection(self, monkeypatch, multi_module):
