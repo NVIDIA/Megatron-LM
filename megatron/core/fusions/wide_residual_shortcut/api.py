@@ -21,6 +21,29 @@ from .residual_replay import ReplayInterval
 # (residual_replay.install_columns).
 
 
+def resolve_handoff_formats(routed, reads):
+    """Apply the linked consumers' row requirements to this microbatch."""
+    outputs = tuple(read.output_format for read in reads)
+    compact = tuple(read.compact_scales_for_tp for read in reads)
+    if torch.is_grad_enabled():
+        if any("mxfp8" in fmt for fmt in outputs):
+            rows = routed.numel() // routed.shape[-1]
+            if rows < 2048:
+                raise ValueError(
+                    f"MXFP8 training handoff requires at least 2048 tokens, got {rows}"
+                )
+    elif (
+        any(read.requires_aligned_rows for read in reads)
+        and routed.numel() // routed.shape[-1] % 32
+    ):
+        # TE requires complete row groups. MCore accepts a partial final group.
+        outputs = tuple(
+            "bf16" if read.requires_aligned_rows else read.output_format for read in reads
+        )
+        compact = (False,) * len(reads)
+    return outputs, compact
+
+
 def validate_input(residual, hidden_size, num_streams, *, inference=False):
     """Validate the local flattened token layout before launching fused work."""
     if type(hidden_size) is not int or not 32 <= hidden_size <= 16384 or hidden_size % 32:
@@ -222,6 +245,7 @@ def fused_seam(
     *,
     num_streams,
     outputs=None,
+    fp32_residual_connection=False,
     return_two_outputs=False,
     compact_scales_for_tp=None,
     update_formats=None,
@@ -252,6 +276,8 @@ def fused_seam(
     if not 1 <= len(reads) == len(gammas) <= 2:
         raise ValueError("a seam has one or two readers, each with read logits and a norm weight")
     p = pending
+    if fp32_residual_connection and p.residual.dtype != torch.float32:
+        raise ValueError(f"Fused seam requires an FP32 residual, got {p.residual.dtype}.")
     inputs = (p.residual, p.routed, p.shared, p.write, p.retain, *reads, *gammas)
     uses = tuple(
         _consumer_formats(fmt) for fmt in (("bf16",) * len(reads) if outputs is None else outputs)

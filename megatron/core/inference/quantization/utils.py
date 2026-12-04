@@ -356,7 +356,9 @@ def mm_mxfp8(x: torch.Tensor | MXFP8Tensor, weight: MXFP8Tensor, out: torch.Tens
 
     if isinstance(x, MXFP8Tensor):
         if x.backend != backend or x.scale.ndim != 1:
-            raise ValueError("MXFP8 activation must have GEMM-swizzled scales for the weight backend")
+            raise ValueError(
+                "MXFP8 activation must have GEMM-swizzled scales for the weight backend"
+            )
         x_mxfp8 = x
     elif HAVE_TE and isinstance(x, TEMXFP8Tensor):
         import transformer_engine_torch as tex
