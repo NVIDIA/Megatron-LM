@@ -13,7 +13,7 @@ from ..optimizer.param_layout import FullParamLayout
 from ..process_groups_config import ProcessGroupCollection
 from ..transformer.cuda_graphs import is_graph_capturing
 from ..transformer.transformer_config import TransformerConfig
-from ..utils import PARAM_READY_CALLBACK_ATTR, log_single_rank
+from ..utils import PARAM_READY_CALLBACK_ATTR, is_torch_min_version, log_single_rank
 
 try:
     from nemo.lens.helpers import trace_fn as _otel_trace_fn
@@ -112,6 +112,13 @@ class DistributedDataParallel(_BaseDataParallel):
         config: TransformerConfig, ddp_config: DistributedDataParallelConfig
     ) -> None:
         """Validate resolved buffer policy and model settings before wrapper setup."""
+        if not is_torch_min_version("2.6.0"):
+            raise RuntimeError(
+                "DistributedDataParallel requires PyTorch >= 2.6.0 to schedule gradient "
+                "accumulator hooks on the correct device when fused weight-gradient "
+                "accumulation returns None."
+            )
+
         if ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
             # With fp4_param_gather, the MXFP8 params are linears that the quant_recipe gives
             # MXFP8 params in an FP4 model.
@@ -527,7 +534,7 @@ class DistributedDataParallel(_BaseDataParallel):
                         param, 'register_grad_accum_hook'
                     ):
                         # GTP_remat computes wgrad via an async reduce-scatter, so autograd's
-                        # AccumulateGrad sees only a dummy; grad-ready is driven manually from
+                        # AccumulateGrad receives None; grad-ready is driven manually from
                         # _handle_megatron_grad_accum (the hook passed here). RETAINING the node
                         # keeps it on the capture stream for full-iteration CUDA-graph capture.
                         # No autograd hook or grad_accs entry: either would fire on a stale grad.
@@ -630,13 +637,15 @@ class DistributedDataParallel(_BaseDataParallel):
                 assert param.requires_grad
                 cudagraph_wgrad_ready_event = getattr(param, '_cudagraph_wgrad_ready_event', None)
                 if self.ddp_config.overlap_grad_reduce and cudagraph_wgrad_ready_event is None:
-                    # GTP_remat keeps its real wgrad in main_grad (via finalize); param.grad here is
-                    # throwaway (None or a dummy), so skip this assert and rely on
-                    # grad_added_to_main_grad below.
+                    # GTP_remat drives grad readiness after its wgrad finalize step. For
+                    # other fused-wgrad parameters, main_grad already holds the gradient
+                    # even when autograd receives no param.grad.
                     if not getattr(param, 'is_gtp_weight_remat', False):
-                        assert (
-                            param.grad is not None
-                        ), 'param.grad being None is not safe when overlap_grad_reduce is True'
+                        assert param.grad is not None or param.grad_added_to_main_grad, (
+                            'param.grad must not be None when overlap_grad_reduce is True '
+                            'unless the gradient has already been accumulated into main_grad '
+                            '(i.e. param.grad_added_to_main_grad is True).'
+                        )
                 if param.grad is not None and (
                     not param.grad_added_to_main_grad or getattr(param, 'zero_out_wgrad', False)
                 ):
