@@ -13,6 +13,7 @@ from megatron.core.num_microbatches_calculator import get_num_microbatches, upda
 from megatron.training import get_args, get_timers, get_train_state, print_rank_0
 from megatron.training.checkpointing import load_checkpoint, save_checkpoint
 from megatron.training.global_vars import get_run_config
+from megatron.training.initialize import _registered_pg_collection
 from megatron.training.training import (
     evaluate_and_print_results,
     setup_model_and_optimizer,
@@ -274,9 +275,25 @@ def finetune(train_valid_datasets_provider, model_provider,
         end_of_epoch_callback = end_of_epoch_callback_provider()
     timers('callback function').stop()
 
-    # Build model, optimizer and learning rate scheduler.
+    # Build model, optimizer and learning rate scheduler on the grid that initialize_megatron()
+    # registered, in the collection that pretrain() builds from it. finetune() takes no
+    # collection, so a grid set up without registering one warns, as before, that
+    # setup_model_and_optimizer() falls back to the global grid.
     timers('model and optimizer', log_level=0).start()
-    model, optimizer, opt_param_scheduler = setup_model_and_optimizer(model_type, model_provider)
+    pg_collection = _registered_pg_collection('setup_model_and_optimizer')
+    if get_run_config().dist.create_separate_param_all_gather_groups:
+        # Like pretrain(), take the separate all-gather groups from the registered
+        # collection. Without one, pass none, so that setup_model_and_optimizer()
+        # still raises that the all-gather groups are missing.
+        registered = mpu.get_registered_process_groups()
+        if registered is None:
+            pg_collection = None
+        else:
+            pg_collection.dp_cp_ag = registered.dp_cp_ag
+            pg_collection.expt_dp_ag = registered.expt_dp_ag
+    model, optimizer, opt_param_scheduler = setup_model_and_optimizer(
+        model_type, model_provider, pg_collection=pg_collection
+    )
     timers('model and optimizer').stop()
 
     # If pretrained checkpoint is provided and we have not trained for

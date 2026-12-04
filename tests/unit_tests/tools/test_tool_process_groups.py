@@ -5,8 +5,10 @@
 import importlib
 import sys
 import types
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -222,3 +224,119 @@ def test_disk_embedder_splits_blocks_over_the_model_data_parallel_group(
 
     assert len(block_split_calls) == 1
     assert block_split_calls[0].get("process_group") is data_parallel_group
+
+
+@pytest.mark.usefixtures("run_config")
+def test_bert_embedder_builds_its_model_on_the_collection_of_the_registered_grid(
+    embed, monkeypatch
+):
+    """The embedder builds its model on the collection that pretrain() builds from the registered
+    grid, so setup_model_and_optimizer() does not fall back to the global grid."""
+    registered = ProcessGroupCollection(
+        dp=object(),
+        dp_gtp_remat=object(),
+        dp_cp=object(),
+        dp_cp_gtp_remat=object(),
+        intra_dp_cp=object(),
+    )
+    monkeypatch.setattr(parallel_state, "_REGISTERED_PROCESS_GROUPS", registered)
+    monkeypatch.setattr(process_groups_config, "_warned_global_process_group_fallbacks", set())
+    args = SimpleNamespace(output_bert_embeddings=True)
+    monkeypatch.setattr(embed, "get_args", lambda: args)
+    setup = Mock(return_value=([Mock()], None, None))
+    monkeypatch.setattr(embed, "setup_model_and_optimizer", setup)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ProcessGroupFallbackWarning)
+        embed.BertEmbedder(1, 8, "megatron", warmup=False)
+
+    pg_collection = setup.call_args.kwargs["pg_collection"]
+    assert pg_collection is not registered
+    assert all(getattr(pg_collection, name) is group for name, group in vars(registered).items())
+
+
+@pytest.mark.usefixtures("run_config")
+def test_bert_embedder_on_an_unregistered_grid_warns_as_setup_model_and_optimizer_did(
+    embed, monkeypatch
+):
+    """On a grid set up without registering a collection, the embedder builds its model on the
+    global grid with the single warning that setup_model_and_optimizer() gave before: the
+    embedder takes no pg_collection, so a warning that named it would point at an argument it
+    lacks."""
+    monkeypatch.setattr(parallel_state, "_REGISTERED_PROCESS_GROUPS", None)
+    global_groups = ProcessGroupCollection(dp=object())
+    monkeypatch.setattr(
+        ProcessGroupCollection, "use_mpu_process_groups", Mock(return_value=global_groups)
+    )
+    monkeypatch.setattr(process_groups_config, "_warned_global_process_group_fallbacks", set())
+    args = SimpleNamespace(output_bert_embeddings=True)
+    monkeypatch.setattr(embed, "get_args", lambda: args)
+    setup = Mock(return_value=([Mock()], None, None))
+    monkeypatch.setattr(embed, "setup_model_and_optimizer", setup)
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        embed.BertEmbedder(1, 8, "megatron", warmup=False)
+
+    assert setup.call_args.kwargs["pg_collection"] is global_groups
+    assert [
+        str(warning.message).split(" was called")[0]
+        for warning in record
+        if issubclass(warning.category, ProcessGroupFallbackWarning)
+    ] == ["setup_model_and_optimizer"]
+
+
+def test_bert_embedder_takes_the_separate_all_gather_groups_of_the_registered_grid(
+    embed, monkeypatch, run_config
+):
+    """With separate all-gather groups, the embedder takes them from the registered collection, as
+    pretrain() does."""
+    registered = ProcessGroupCollection(
+        dp=object(),
+        dp_gtp_remat=object(),
+        dp_cp=object(),
+        dp_cp_gtp_remat=object(),
+        intra_dp_cp=object(),
+        dp_cp_ag=object(),
+        expt_dp_ag=object(),
+    )
+    monkeypatch.setattr(parallel_state, "_REGISTERED_PROCESS_GROUPS", registered)
+    monkeypatch.setattr(process_groups_config, "_warned_global_process_group_fallbacks", set())
+    run_config.dist.create_separate_param_all_gather_groups = True
+    monkeypatch.setattr(embed, "get_args", lambda: SimpleNamespace(output_bert_embeddings=True))
+    setup = Mock(return_value=([Mock()], None, None))
+    monkeypatch.setattr(embed, "setup_model_and_optimizer", setup)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ProcessGroupFallbackWarning)
+        embed.BertEmbedder(1, 8, "megatron", warmup=False)
+
+    pg_collection = setup.call_args.kwargs["pg_collection"]
+    assert pg_collection is not registered
+    assert pg_collection.dp_cp_ag is registered.dp_cp_ag
+    assert pg_collection.expt_dp_ag is registered.expt_dp_ag
+
+
+def test_bert_embedder_with_separate_all_gather_groups_on_an_unregistered_grid_passes_no_groups(
+    embed, monkeypatch, run_config
+):
+    """Without a registered collection, the embedder passes no collection when separate
+    all-gather groups are requested, so that setup_model_and_optimizer() raises that they are
+    missing."""
+    monkeypatch.setattr(parallel_state, "_REGISTERED_PROCESS_GROUPS", None)
+    monkeypatch.setattr(
+        ProcessGroupCollection,
+        "use_mpu_process_groups",
+        Mock(return_value=ProcessGroupCollection(dp=object())),
+    )
+    monkeypatch.setattr(process_groups_config, "_warned_global_process_group_fallbacks", set())
+    run_config.dist.create_separate_param_all_gather_groups = True
+    monkeypatch.setattr(embed, "get_args", lambda: SimpleNamespace(output_bert_embeddings=True))
+    setup = Mock(return_value=([Mock()], None, None))
+    monkeypatch.setattr(embed, "setup_model_and_optimizer", setup)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ProcessGroupFallbackWarning)
+        embed.BertEmbedder(1, 8, "megatron", warmup=False)
+
+    assert setup.call_args.kwargs["pg_collection"] is None
