@@ -228,8 +228,8 @@ def test_split_state_dict_reads_the_checkpoint_buffer(quantized_first):
     matrix = torch.zeros(8, 8, dtype=torch.bfloat16)
     bias = torch.zeros(64, dtype=torch.bfloat16)
     bf16_key, uint8_key = _get_dtype_key(torch.bfloat16), _get_dtype_key(torch.uint8)
-    fp8_buffer = SimpleNamespace(params=[matrix], param_indices=[0])
-    bf16_buffer = SimpleNamespace(params=[bias], param_indices=[1])
+    fp8_buffer = SimpleNamespace(params=[matrix], param_indices=[0], param_dtype=torch.uint8)
+    bf16_buffer = SimpleNamespace(params=[bias], param_indices=[1], param_dtype=torch.bfloat16)
     buffers = [fp8_buffer, bf16_buffer] if quantized_first else [bf16_buffer, fp8_buffer]
     optimizer = SimpleNamespace(
         buffers=buffers,
