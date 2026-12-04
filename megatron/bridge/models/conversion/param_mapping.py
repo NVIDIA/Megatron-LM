@@ -52,6 +52,7 @@ from megatron.bridge.models.conversion.utils import (
 from megatron.bridge.utils.common import extract_expert_number_from_param
 from megatron.core import mpu
 from megatron.core.fp8_utils import FP8_TENSOR_CLASS, HAVE_TE_FP8_TENSOR_CLASS
+from megatron.core.process_groups_config import global_process_group_fallback
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_pg_rank, get_pg_size
@@ -265,11 +266,22 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
         self._tensor_spec_output_cache = {}
         self._pg_collection = None
 
-        if mpu.is_initialized():
-            self.pp_group = mpu.get_pipeline_model_parallel_group()
-            self.ep_group = mpu.get_expert_model_parallel_group()
-            self._tp_group = mpu.get_tensor_model_parallel_group()
-            self._etp_group = mpu.get_expert_tensor_parallel_group()
+        # Snapshot the registered process groups; set_process_groups_from_pg_collection replaces
+        # them with the model's. Reading the global grid when none are registered is deprecated.
+        registered = mpu.get_registered_process_groups() if mpu.is_initialized() else None
+        if registered is not None:
+            self.pp_group = registered.pp
+            self.ep_group = registered.ep
+            self._tp_group = registered.tp
+            self._etp_group = registered.expt_tp
+        elif mpu.is_initialized():
+            with global_process_group_fallback(
+                "MegatronParamMapping", deprecated_in="0.21", removed_in="0.23"
+            ):
+                self.pp_group = mpu.get_pipeline_model_parallel_group()
+                self.ep_group = mpu.get_expert_model_parallel_group()
+                self._tp_group = mpu.get_tensor_model_parallel_group()
+                self._etp_group = mpu.get_expert_tensor_parallel_group()
         else:
             self.pp_group = None
             self.ep_group = None
