@@ -53,7 +53,11 @@ from megatron.core.tensor_parallel.gtp_eager_wgrad import (
     bind_eager_wgrad_ring_slot,
     clear_eager_wgrad_rings,
 )
-from megatron.core.tensor_parallel.gtp_placements import GTPPlacement, RowShardPlacement
+from megatron.core.tensor_parallel.gtp_placements import (
+    GTPPlacement,
+    RowShardPlacement,
+    nvfp4_2d_multi_tensor_transpose,
+)
 from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     gtp_symm_pool_ctx,
     register_external_pool,
@@ -667,6 +671,14 @@ class GTPRematConfig:
     # TODO: Infer each domain's ring size automatically.
     graph_wgrad_ring_size: int = 2
     eager_wgrad_ring_size: int = 2
+    # Keep only the rowwise half of each native NVFP4 shard. NVFP4 weights use 2D quantization:
+    # the columnwise form holds the same values and scales as the rowwise one, transposed, so
+    # it need not be stored per rank. Backward then all-gathers the rowwise shards, as forward
+    # does, and transposes the gathered weight locally, where it used to all-gather columnwise
+    # shards and re-interleave them. Same bytes on the wire and the same gathered weight;
+    # each rank no longer holds a columnwise copy (data and scales) of every NVFP4 shard.
+    # False restores the stored columnwise shard and its gather.
+    nvfp4_rowwise_only_shards: bool = True
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -971,6 +983,33 @@ def _gtp_reclass_native_fp8_shard(param):
     return param
 
 
+def _gtp_keep_only_rowwise_nvfp4_shard(param) -> bool:
+    """Drop the columnwise half of a native NVFP4 shard; return whether it was dropped.
+
+    See ``GTPRematConfig.nvfp4_rowwise_only_shards``. The param's own quantizer is switched to
+    rowwise-only as well, so that an update through ``copy_`` (init, checkpoint load) does not
+    bring the columnwise half back.
+    """
+    if not (
+        GTP_CONFIG.nvfp4_rowwise_only_shards
+        and nvfp4_2d_multi_tensor_transpose is not None
+        and isinstance(param, NVFP4TensorStorage)
+        and param._rowwise_data is not None
+    ):
+        return False
+    quantizer = getattr(param, "_quantizer", None)
+    if quantizer is None or not getattr(quantizer, "with_2d_quantization", False):
+        # Without 2D quantization the columnwise scales are not the rowwise ones transposed.
+        return False
+    param._columnwise_data = None
+    param._columnwise_scale_inv = None
+    if getattr(param, "_amax_columnwise", None) is not None:
+        param._amax_columnwise = None
+    quantizer.set_usage(rowwise=True, columnwise=False)
+    param._gtp_nvfp4_rowwise_only = True
+    return True
+
+
 def _move_weight_to_symm_pool(param, gtp_remat_group):
     """Swap a weight's storage into the group's registered pool, unless it is already in a
     symmetric pool, still on CPU, or the group has no "ag" registration.
@@ -1033,6 +1072,8 @@ def attach_gtp_to_presharded_module(
         if param is None or is_gtp_param(param):
             continue
         if isinstance(param, QuantizedTensor):
+            # Before pooling, so the pooled layout has no columnwise half either.
+            _gtp_keep_only_rowwise_nvfp4_shard(param)
             # Quantized parameters are pooled now, before an outside owner can
             # take part of its storage. Plain BF16 parameters are placed after
             # wrapping via move_gtp_weights_to_symm_pool.
@@ -1949,7 +1990,6 @@ class GTPShardedParam(torch.nn.Parameter):
                     f"[GTP] {placement.name} all_gather must be stream-ordered without scratch"
                 )
             results = collective.outputs
-
             # Record each asynchronous gather's completion on ag_stream at issue time, before
             # later prefetches append unrelated work to the AG stream.
             if async_op:

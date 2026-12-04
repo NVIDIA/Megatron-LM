@@ -14,6 +14,14 @@ try:
         reduce_scatter_along_first_dim,
     )
     from transformer_engine.pytorch.tensor import NVFP4TensorStorage
+
+    try:
+        from transformer_engine.pytorch.tensor.utils import (
+            _nvfp4_2d_multi_tensor_transpose as nvfp4_2d_multi_tensor_transpose,
+        )
+    except ImportError:
+        # Older TE: keep the columnwise NVFP4 shards and gather them (see GTPRematConfig).
+        nvfp4_2d_multi_tensor_transpose = None
 except (ImportError, ModuleNotFoundError):
     from unittest.mock import MagicMock
 
@@ -21,6 +29,25 @@ except (ImportError, ModuleNotFoundError):
     gather_along_first_dim = MagicMock()
     reduce_scatter_along_first_dim = MagicMock()
     NVFP4TensorStorage = MagicMock()
+    nvfp4_2d_multi_tensor_transpose = None
+
+
+def _gtp_transpose_gathered_nvfp4(gathered_rowwise, out_buffers):
+    """Fill each ``out_buffers[i]``'s columnwise storage from ``gathered_rowwise[i]``.
+
+    ``gathered_rowwise`` are the full weights just all-gathered in rowwise form;
+    ``out_buffers`` are the persistent backward gather buffers, which hold columnwise storage
+    only. The transpose kernel writes straight into that storage, so the buffers keep their
+    addresses across calls (and CUDA-graph replays).
+    """
+    for src, out in zip(gathered_rowwise, out_buffers):
+        src._columnwise_data = out._columnwise_data
+        src._columnwise_scale_inv = out._columnwise_scale_inv
+        src._amax_columnwise = out._amax_columnwise
+    nvfp4_2d_multi_tensor_transpose(gathered_rowwise)
+    for src, out in zip(gathered_rowwise, out_buffers):
+        out._amax_columnwise = src._amax_columnwise
+    return out_buffers
 
 
 @dataclass
@@ -69,15 +96,43 @@ class RowShardPlacement(GTPPlacement):
     def all_gather(self, weights, outputs, *, fwd) -> GTPCollectiveResult:
         """Materialize full matrices on the caller stream without a deferred handle."""
         quantizers = [getattr(weight, "_gtp_gather_quantizer", None) for weight in weights]
-        if getattr(weights[0], "_gtp_native_fp8", False):
+        native_fp8 = getattr(weights[0], "_gtp_native_fp8", False)
+        # NVFP4 shards that keep no columnwise half (GTP_CONFIG.nvfp4_rowwise_only_shards):
+        # backward gathers the rowwise shards into scratch and transposes the gathered weight
+        # into the backward buffer, which holds columnwise storage as before.
+        transpose_after_gather = (
+            native_fp8
+            and not fwd
+            and all(getattr(weight, "_gtp_nvfp4_rowwise_only", False) for weight in weights)
+        )
+        if native_fp8:
             for quantizer in quantizers:
-                quantizer.set_usage(rowwise=fwd, columnwise=not fwd)
+                quantizer.set_usage(
+                    rowwise=fwd or transpose_after_gather,
+                    columnwise=not (fwd or transpose_after_gather),
+                )
             inputs = [weight.quantized for weight in weights]
         else:
             inputs = [weight.get_padded_shard() for weight in weights]
+
+        gather_outputs = outputs
+        if transpose_after_gather:
+            # Checking the buffers out of the cache may have set the quantizers to the
+            # columnwise layout of the backward buffers; the gather itself is rowwise.
+            # The scratch is allocated on the stream the gather and the transpose run on
+            # and released when this call returns, so the next gather can take it over.
+            gather_outputs = [
+                quantizer.make_empty(
+                    weight._unsharded_shape_padded,
+                    dtype=torch.bfloat16,
+                    device=torch.cuda.current_device(),
+                )
+                for quantizer, weight in zip(quantizers, weights)
+            ]
+
         if len(weights) > 1:
             gathered = grouped_gather_along_first_dim(
-                inputs, weights[0].group, quantizers=quantizers, output_tensors=outputs
+                inputs, weights[0].group, quantizers=quantizers, output_tensors=gather_outputs
             )
         else:
             gathered, _ = gather_along_first_dim(
@@ -85,9 +140,14 @@ class RowShardPlacement(GTPPlacement):
                 weights[0].group,
                 async_op=False,
                 quantizer=quantizers[0],
-                output_tensor=outputs[0] if outputs is not None else None,
+                output_tensor=gather_outputs[0] if gather_outputs is not None else None,
             )
             gathered = [gathered]
+
+        if transpose_after_gather:
+            # Behind the gather on this stream and ahead of the completion event, so a
+            # consumer that waits the event sees the columnwise weight.
+            gathered = _gtp_transpose_gathered_nvfp4(gathered, outputs)
         return GTPCollectiveResult(gathered)
 
     def reduce_scatter(
