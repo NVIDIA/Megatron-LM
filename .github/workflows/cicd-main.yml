@@ -772,9 +772,31 @@ jobs:
           export SKIP_DOCS=false
           bash tools/autoformat.sh
 
-  cicd-wait-in-queue:
+  # `/ci <sha>` gate, independent of the `test` queue below.
+  # Skipped: pre-flight or linting did not succeed, or the queue's skip set
+  #   (CI workload, deployment, merge group, docs-only).
+  # Waits: any run on `pull-request/*` (push or `workflow_dispatch`) binds the
+  #   protected `public-ci` environment until `/ci <sha>` approves it.
+  # No environment: every other ref (e.g. `workflow_dispatch` on a release
+  #   branch) passes at once, so downstream `success()` sees no skipped ancestor.
+  cicd-wait-for-ci-command:
     runs-on: ubuntu-latest
     needs: [pre-flight, linting]
+    permissions: {}
+    environment: ${{ startsWith(github.ref, 'refs/heads/pull-request/') && 'public-ci' || '' }}
+    if: |
+      !(needs.pre-flight.outputs.is_ci_workload == 'true'
+      || needs.pre-flight.outputs.is_deployment_workflow == 'true'
+      || needs.pre-flight.outputs.is_merge_group == 'true'
+      || needs.pre-flight.outputs.docs_only == 'true')
+    steps:
+      - name: Passed CI command gate
+        run: |
+          echo "Passed CI command gate"
+
+  cicd-wait-in-queue:
+    runs-on: ubuntu-latest
+    needs: [pre-flight, linting, cicd-wait-for-ci-command]
     environment: "test"
     if: |
       !(needs.pre-flight.outputs.is_ci_workload == 'true'
@@ -1021,6 +1043,11 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.configure.outputs.sha }}
+      # Keep this checkout's matrix definition: a prepared checkout can restore an older
+      # Testmon baseline tree that predates it.
+      - name: Save unit-test matrix definition
+        id: save-matrix-definition
+        run: cp .github/scripts/unit_test_buckets.jq "$RUNNER_TEMP/"
       - name: Restore prepared unit-test checkout
         if: needs.configure.outputs.unit_testmon_checkout_artifact_id != ''
         uses: ./.github/actions/testmon-checkout
@@ -1031,8 +1058,10 @@ jobs:
         id: parse-unit-tests
         run: |
           # yq only converts YAML: given no opt-outs, its object construction still emits the
-          # constant mode field, adding an entry with no bucket. jq builds none.
-          yq -o json . tests/test_utils/recipes/h100/unit-tests.yaml | jq -c '[.products[] | select(.testmon != false) | .test_case[] | { "bucket": .}] + [.products[] | select(.testmon == false) | .test_case[] | { "bucket": ., "mode": "testmon-disabled"}] | sort_by(.model, .test_case)' > unit-tests.json
+          # constant mode field, adding an entry with no bucket. jq builds none. A product with
+          # `shards: N` becomes N entries with shard "K/N" (.github/scripts/unit_test_buckets.jq,
+          # saved before the restore).
+          yq -o json . tests/test_utils/recipes/h100/unit-tests.yaml | jq -c -L "$RUNNER_TEMP" 'include "unit_test_buckets"; [.products[] | select(.testmon != false) | unit_test_entries] + [.products[] | select(.testmon == false) | unit_test_entries + {"mode": "testmon-disabled"}] | sort_by(.model, .test_case)' > unit-tests.json
           echo "unit-tests=$(cat unit-tests.json)" | tee -a $GITHUB_OUTPUT
 
   cicd-unit-tests-latest:
@@ -1100,6 +1129,11 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.configure.outputs.sha }}
+      # Keep this checkout's matrix definition: a prepared checkout can restore an older
+      # Testmon baseline tree that predates it.
+      - name: Save unit-test matrix definition
+        id: save-matrix-definition
+        run: cp .github/scripts/unit_test_buckets.jq "$RUNNER_TEMP/"
       - name: Restore prepared unit-test checkout
         if: needs.configure.outputs.unit_testmon_checkout_artifact_id != ''
         uses: ./.github/actions/testmon-checkout
@@ -1110,8 +1144,10 @@ jobs:
         id: parse-unit-tests
         run: |
           # yq only converts YAML: given no opt-outs, its object construction still emits the
-          # constant mode field, adding an entry with no bucket. jq builds none.
-          yq -o json . tests/test_utils/recipes/gb200/unit-tests.yaml | jq -c '[.products[] | select(.testmon != false) | .test_case[] | { "bucket": .}] + [.products[] | select(.testmon == false) | .test_case[] | { "bucket": ., "mode": "testmon-disabled"}] | sort_by(.model, .test_case)' > unit-tests-gb200.json
+          # constant mode field, adding an entry with no bucket. jq builds none. A product with
+          # `shards: N` becomes N entries with shard "K/N" (.github/scripts/unit_test_buckets.jq,
+          # saved before the restore).
+          yq -o json . tests/test_utils/recipes/gb200/unit-tests.yaml | jq -c -L "$RUNNER_TEMP" 'include "unit_test_buckets"; [.products[] | select(.testmon != false) | unit_test_entries] + [.products[] | select(.testmon == false) | unit_test_entries + {"mode": "testmon-disabled"}] | sort_by(.model, .test_case)' > unit-tests-gb200.json
           echo "unit-tests-gb200=$(cat unit-tests-gb200.json)" | tee -a $GITHUB_OUTPUT
 
   cicd-unit-tests-latest-gb200:
@@ -1644,7 +1680,7 @@ jobs:
               if os.environ["SELECTIVE"] != "true":
                   raise SystemExit("Missing unit-test coverage artifacts")
               expected = {
-                  (platform, entry["bucket"])
+                  (platform, entry["bucket"], entry.get("shard", ""))
                   for platform, variable in (
                       ("dgx_h100", "H100_BUCKETS"), ("dgx_gb200", "GB200_BUCKETS")
                   )
@@ -1653,7 +1689,7 @@ jobs:
               observed = set()
               for path in Path.cwd().glob("unit-test-plan-*/plan.json"):
                   plan = json.loads(path.read_text())
-                  identity = (plan["platform"], plan["bucket"])
+                  identity = (plan["platform"], plan["bucket"], plan.get("shard", ""))
                   if (
                       identity not in expected
                       or plan.get("schema") != 1
