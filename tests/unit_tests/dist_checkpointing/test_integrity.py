@@ -106,3 +106,31 @@ class TestIntegrity:
             # CheckpointingException, hash mismatch
             with pytest.raises(CheckpointingException):
                 verify_integrity_manifest(ckpt_dir)
+
+    @pytest.mark.parametrize(
+        "manifest_content",
+        [
+            "{truncated",  # invalid JSON
+            "[1, 2, 3]",  # top level is not an object
+            '{"algorithm": "sha256"}',  # missing "files"
+            '{"algorithm": "sha256", "files": {"metadata.json": null}}',  # null hash
+        ],
+        ids=["invalid_json", "non_dict_top_level", "missing_files", "null_hash"],
+    )
+    def test_verify_integrity_manifest_malformed(
+        self, init_model_parallel, tmp_path_dist_ckpt, manifest_content
+    ):
+        # A malformed manifest must raise CheckpointingException on every rank
+        # (rank 0 must still reach the broadcast) instead of hanging other ranks.
+        with TempNamedDir(
+            tmp_path_dist_ckpt / 'test_verify_integrity_manifest_malformed', sync=True
+        ) as ckpt_dir:
+            if torch.distributed.get_rank() == 0:
+                with open(Path(ckpt_dir / "metadata.json"), "w") as f:
+                    json.dump({"test_metadata": 1}, f)
+                with open(Path(ckpt_dir / "integrity.json"), "w") as f:
+                    f.write(manifest_content)
+            torch.distributed.barrier()
+
+            with pytest.raises(CheckpointingException):
+                verify_integrity_manifest(ckpt_dir)
