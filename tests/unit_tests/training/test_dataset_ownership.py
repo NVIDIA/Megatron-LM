@@ -18,6 +18,7 @@ from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, Moc
 from megatron.core.datasets.gpt_fim_dataset import GPTFIMDataset, GPTFIMDatasetConfig
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.optimizer import OptimizerConfig
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
 from megatron.core.transformer import TransformerConfig
 from megatron.training import argument_utils, arguments, global_vars
@@ -647,12 +648,8 @@ def test_dummy_train_step_reads_the_section_and_the_model_seams(monkeypatch):
         training, "get_batch_on_this_tp_rank", lambda batch, **kw: calls.append(kw) or {}
     )
     monkeypatch.setattr(training, "get_batch_on_this_cp_rank", lambda batch, **kw: batch)
-    monkeypatch.setattr(training, "get_context_parallel_group", lambda: None)
-    monkeypatch.setattr(training.mpu, "get_tensor_model_parallel_rank", lambda: 1)  # no iterator
-    monkeypatch.setattr(training.mpu, "get_tensor_model_parallel_src_rank", lambda: 0)
-    monkeypatch.setattr(training.mpu, "get_tensor_model_parallel_group", lambda: None)
-    monkeypatch.setattr(training.mpu, "is_pipeline_first_stage", lambda: True)
-    monkeypatch.setattr(training.mpu, "is_pipeline_last_stage", lambda: True)
+    monkeypatch.setattr(training, "is_pp_first_stage", lambda pp: True)
+    monkeypatch.setattr(training, "is_pp_last_stage", lambda pp: True)
     args = SimpleNamespace(  # poisoned wherever the data section or the model section rules
         seq_length=999,
         context_parallel_size=3,
@@ -673,12 +670,17 @@ def test_dummy_train_step_reads_the_section_and_the_model_seams(monkeypatch):
     )
     monkeypatch.setattr(training, "get_run_config", lambda: cfg)
     monkeypatch.setattr(torch.distributed, "broadcast", lambda tensor, **kw: tensor.fill_(False))
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: [0])
+    # Tensor-parallel rank 1 reads no batch from the iterator.
+    pg_collection = SimpleNamespace(
+        tp=SimpleNamespace(rank=lambda: 1), pp=object(), cp=None, dynamic_cp={}
+    )
 
     # A loader-only section (an entry point whose datasets come from its own callbacks): the
     # length is the model's per-sample maximum, resolved before startup,
     # the flags are the plain-GPT ones whatever args.sft says, the model-parallel values are the
     # model section's.
-    training.dummy_train_step(None)
+    training.dummy_train_step(None, pg_collection=pg_collection)
     kw = calls.pop()
     assert (kw["cp_size"], kw["pipeline_model_parallel_size"], kw["dynamic_cp"]) == (2, 4, False)
     assert kw["seq_length"] == 64 and kw["micro_batch_size"] == 3
@@ -696,7 +698,7 @@ def test_dummy_train_step_reads_the_section_and_the_model_seams(monkeypatch):
     )
     cfg.model = _layout(dynamic_context_parallel=True, max_seq_length_per_sample=16)
     cfg.data = DataConfig(dataset=dataset, dataset_type=MockGPTDataset)
-    training.dummy_train_step(None)
+    training.dummy_train_step(None, pg_collection=pg_collection)
     kw = calls.pop()
     assert (kw["cp_size"], kw["pipeline_model_parallel_size"], kw["dynamic_cp"]) == (1, 1, True)
     assert kw["seq_length"] == 16
@@ -1099,15 +1101,13 @@ def test_get_batch_ignores_the_poisoned_data_arguments(monkeypatch, entry_point)
     )
     monkeypatch.setattr(script, "get_args", lambda: args)
     monkeypatch.setattr(script, "get_run_config", lambda: cfg)
-    monkeypatch.setattr(script, "is_first_or_last_pipeline_stage", lambda vp_stage: True)
+    monkeypatch.setattr(script, "is_first_or_last_pipeline_stage", lambda vp_stage, **kw: True)
     monkeypatch.setattr(script, "mtp_on_this_rank_func", lambda **kw: False)
-    monkeypatch.setattr(script.mpu, "get_tensor_model_parallel_rank", lambda: 1)  # no iterator
-    monkeypatch.setattr(script.mpu, "get_tensor_model_parallel_src_rank", lambda: 0)
-    monkeypatch.setattr(script.mpu, "get_tensor_model_parallel_group", lambda: None)
-    monkeypatch.setattr(script.mpu, "get_pipeline_model_parallel_group", lambda: None)
-    monkeypatch.setattr(script.mpu, "is_pipeline_first_stage", lambda: True)
-    monkeypatch.setattr(script.mpu, "is_pipeline_last_stage", lambda: True)
-    monkeypatch.setattr(script, "get_context_parallel_group", lambda: None)
+    monkeypatch.setattr(script, "get_pg_rank", lambda group: 1)  # no iterator
+    monkeypatch.setattr(script, "get_pg_src_rank", lambda group: 0)
+    monkeypatch.setattr(script, "is_pp_first_stage", lambda group: True)
+    monkeypatch.setattr(script, "is_pp_last_stage", lambda group: True)
+    pg_collection = ProcessGroupCollection(tp=object(), pp=object(), cp=object())
     tp_calls, cp_calls = [], []
     monkeypatch.setattr(
         script,
@@ -1123,7 +1123,7 @@ def test_get_batch_ignores_the_poisoned_data_arguments(monkeypatch, entry_point)
         monkeypatch.setattr(
             script, "get_batch_on_this_cp_rank", lambda batch, **kw: cp_calls.append(kw) or batch
         )
-    script.get_batch(None)
+    script.get_batch(None, pg_collection=pg_collection)
     tp = tp_calls.pop()
     assert tp["has_cu_seqlens"] is True  # inter-document masking from the section, not args.sft
     assert tp["create_attention_mask_in_dataloader"] is False

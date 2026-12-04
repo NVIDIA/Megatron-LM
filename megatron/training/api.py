@@ -8,7 +8,7 @@ from functools import partial
 from megatron.core.enums import ModelType
 from megatron.training.callbacks import Callback, CallbackManager
 from megatron.training.config import PretrainConfigContainer
-from megatron.training.datasets.providers import build_gpt_datasets
+from megatron.training.datasets.providers import build_gpt_datasets, is_dataset_built_on_rank
 from megatron.training.global_vars import set_run_config
 from megatron.training.models.gpt import GPTModelConfig
 from megatron.training.models.hybrid import HybridModelConfig
@@ -58,7 +58,16 @@ def pretrain(
             )
     config.validate()
     set_run_config(config)
-    provider = partial(build_gpt_datasets, data_config=config.data)
+
+    def provider(train_val_test_num_samples, vp_stage=None, pg_collection=None):
+        # The run's process groups decide the ranks that build the datasets.
+        return build_gpt_datasets(
+            train_val_test_num_samples,
+            vp_stage,
+            data_config=config.data,
+            built_on_rank=partial(is_dataset_built_on_rank, pg_collection=pg_collection),
+        )
+
     provider.is_distributed = True
     pretrain_loop(
         config, provider, ModelType.encoder_or_decoder, forward_step_func, callbacks=callbacks

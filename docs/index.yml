@@ -157,6 +157,12 @@ navigation:
       - page: "Parallel State Deprecation"
         path: ./developer/parallel-state-deprecation.md
         slug: parallel-state-deprecation
+      - page: "Process Group Collection"
+        path: ./developer/process-group-collection.md
+        slug: process-group-collection
+      - page: "Process Group Failure Patterns"
+        path: ./developer/process-group-failure-patterns.md
+        slug: process-group-failure-patterns
       - page: "Submitting Jobs"
         path: ./developer/submit.md
         slug: submit
