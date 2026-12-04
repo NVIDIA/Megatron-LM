@@ -15,9 +15,13 @@ import pytest
 import torch
 
 from megatron.core import parallel_state
-from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.training import training
+from megatron.core.process_groups_config import (
+    MultiModuleProcessGroupCollection,
+    ProcessGroupCollection,
+)
+from megatron.training import gpu_sniff_test, training
 from megatron.training.config import ValidationConfig
+from megatron.training.logging import packed_sequence_stats
 from megatron.training.state import TrainState
 from tests.unit_tests.test_utilities import Utils
 
@@ -101,6 +105,26 @@ class TestTrainingLoopPgCollection:
         while _created_groups:
             torch.distributed.destroy_process_group(_created_groups.pop())
         Utils.destroy_model_parallel()
+
+    @_needs_4_ranks
+    def test_seqlen_stats_deduplicate_by_the_collection_grid(self, monkeypatch):
+        # The collection has TP=2 and PP=2, so four ranks hold the same packed sequences.
+        pg_collection = ProcessGroupCollection(
+            tp=_subgroup(_pairs()), cp=_subgroup(_singletons()), pp=_subgroup(_strided_pairs())
+        )
+        monkeypatch.setattr(training, "_seqlen_stats_in_iteration", None)
+        monkeypatch.setattr(training, "_seqlen_stats_active", False)
+        monkeypatch.setattr(training, "_seqlen_stats_are_global", False)
+        _forbid_global_reads(monkeypatch, training)
+
+        cu_seqlens = torch.tensor([0, 100, 300], dtype=torch.int32, device="cuda")
+        training.update_seqlen_stats_from_cu_seqlens(cu_seqlens)
+        total_real_tokens, seqlen_squared_sum = training.consume_seqlen_stats_in_iteration(
+            pg_collection=pg_collection
+        )
+
+        assert total_real_tokens == 300 * Utils.world_size / 4
+        assert seqlen_squared_sum == (100**2 + 200**2) * Utils.world_size / 4
 
     @_needs_4_ranks
     def test_samples_seen_sum_over_the_collection_sample_group(self, monkeypatch, run_config):
@@ -236,8 +260,11 @@ class TestTrainingLoopPgCollection:
     def test_train_step_observes_tensor_metrics_on_the_run_collection(
         self, monkeypatch, run_config
     ):
-        # The model carries no collection, so every read in train_step uses the run's.
-        pg_collection = ProcessGroupCollection(mp=object(), pp=object(), dp_cp=object())
+        # The model carries no collection, so every read in train_step uses the run's. It has
+        # no GTP weight-remat axis; left unset, the global parallel state would be asked.
+        pg_collection = ProcessGroupCollection(
+            mp=object(), pp=object(), dp_cp=object(), gtp_remat=None
+        )
         model = [SimpleNamespace(force_all_reduce=False, zero_grad_buffer=lambda: None)]
         optimizer = SimpleNamespace(zero_grad=lambda: None, step=lambda: (True, 1.0, 0))
         args = SimpleNamespace(
@@ -300,6 +327,100 @@ class TestTrainingLoopPgCollection:
         assert observed == [pg_collection, pg_collection]
         assert counted == [pg_collection]
 
+    def test_sniff_test_runs_on_the_collection(self, monkeypatch, run_config):
+        pg_collection = ProcessGroupCollection()
+        run_config.train.gpu_sniff_test_interval = 1
+        sniffed = []
+        monkeypatch.setattr(
+            gpu_sniff_test,
+            "run_gpu_sniff_test",
+            lambda tag, pg_collection=None: sniffed.append(pg_collection),
+        )
+        monkeypatch.setattr(
+            training,
+            "get_args",
+            lambda: SimpleNamespace(log_straggler=False, adlr_autoresume=False),
+        )
+        monkeypatch.setattr(training, "get_timers", lambda: MagicMock())
+        monkeypatch.setattr(training, "print_datetime", lambda *args, **kwargs: None)
+        monkeypatch.setattr(training, "_otel_managed_span", lambda *args, **kwargs: nullcontext())
+        _forbid_global_reads(monkeypatch, training)
+
+        training._run_gpu_sniff_test("start", pg_collection=pg_collection)
+        training.post_training_step_callbacks(
+            [], None, None, 1, None, 0, pg_collection=pg_collection
+        )
+
+        assert sniffed == [pg_collection, pg_collection]
+
+    def test_sniff_test_rejects_a_multi_module_collection(self, monkeypatch):
+        module_pg_collection = ProcessGroupCollection()
+        multi_module_pg_collection = MultiModuleProcessGroupCollection(
+            module_pgs={"language": module_pg_collection}, language_model_module_name="language"
+        )
+        _forbid_global_reads(monkeypatch, training)
+
+        with pytest.raises(ValueError, match="gpu-sniff-test-interval"):
+            training._check_gpu_sniff_test_pg_collection(multi_module_pg_collection, 1)
+        # Without the sniff test, or on a single grid, the collection is accepted.
+        training._check_gpu_sniff_test_pg_collection(multi_module_pg_collection, None)
+        training._check_gpu_sniff_test_pg_collection(module_pg_collection, 1)
+        training._check_gpu_sniff_test_pg_collection(None, 1)
+
+    def test_train_rejects_the_sniff_test_for_a_multi_module_collection(
+        self, monkeypatch, run_config
+    ):
+        # An encoder rank of heterogeneous MiMo: one module and no language model.
+        multi_module_pg_collection = MultiModuleProcessGroupCollection(
+            module_pgs={"encoder": ProcessGroupCollection()}
+        )
+        run_config.train.gpu_sniff_test_interval = 1
+        sniffed = []
+        monkeypatch.setattr(
+            gpu_sniff_test,
+            "run_gpu_sniff_test",
+            lambda tag, pg_collection=None: sniffed.append(pg_collection),
+        )
+        monkeypatch.setattr(training, "get_args", SimpleNamespace)
+        monkeypatch.setattr(training, "get_timers", lambda: MagicMock())
+        monkeypatch.setattr(training, "get_train_state", TrainState)
+        _forbid_global_reads(monkeypatch, training)
+
+        with pytest.raises(ValueError, match="gpu-sniff-test-interval"):
+            training.train(
+                None,
+                [],
+                None,
+                None,
+                None,
+                SimpleNamespace(),
+                None,
+                next_train_iterator=lambda iteration, iterator: iterator,
+                run_eval=lambda **kwargs: None,
+                pg_collection=multi_module_pg_collection,
+            )
+
+        assert sniffed == []
+
+    @_needs_4_ranks
+    def test_packed_sequence_stats_count_the_collection_last_stage(self, monkeypatch):
+        pg_collection = ProcessGroupCollection(
+            pp=_subgroup(_strided_pairs()), tp=_subgroup(_singletons()), cp=_subgroup(_singletons())
+        )
+        packed_sequence_stats._reset_packed_sequence_stats_in_iteration()
+        _forbid_global_reads(monkeypatch, packed_sequence_stats)
+
+        packed_sequence_stats.update_packed_sequence_stats(
+            torch.tensor([[100, 150, 0]]),
+            torch.tensor([[1.0, 1.0, 0.0]]),
+            pg_collection=pg_collection,
+        )
+        stats = packed_sequence_stats.consume_packed_sequence_stats_in_iteration()
+
+        # Only the last pipeline stage of the collection, half of the ranks, contributes.
+        assert stats["packed_sequence/original_samples"] == 2.0 * Utils.world_size / 2
+        assert stats["packed_sequence/total_tokens"] == 250.0 * Utils.world_size / 2
+
 
 def test_sample_sum_requires_the_collection_sample_group(monkeypatch):
     _forbid_global_reads(monkeypatch, training)
@@ -330,3 +451,87 @@ def test_setup_rejects_a_batch_too_small_for_its_ranks(monkeypatch, run_config, 
         training.setup_model_and_optimizer(
             None, lambda: None, cfg_container=run_config, pg_collection=ProcessGroupCollection()
         )
+
+
+@pytest.mark.parametrize("multi_module, from_model", [(False, False), (True, False), (False, True)])
+def test_train_passes_the_collection_to_its_helpers(
+    monkeypatch, run_config, multi_module, from_model
+):
+    """One skipped and one rollout-only iteration of train(), with its helpers recorded."""
+    grid_pg_collection = sample_pg_collection = pg_collection = ProcessGroupCollection()
+    model_chunk = MagicMock()
+    if from_model:
+        # A caller without a collection leaves the schedule on its defaults; the helpers run
+        # on the groups the model was built with.
+        pg_collection = None
+        model_chunk.pg_collection = sample_pg_collection
+    if multi_module:
+        # The grid readers fall back to the global grid; samples count on the language model.
+        grid_pg_collection = None
+        pg_collection = MultiModuleProcessGroupCollection(
+            module_pgs={"language": sample_pg_collection}, language_model_module_name="language"
+        )
+    run_config.train.gpu_sniff_test_interval = None if multi_module else 1
+    run_config.train.micro_batch_size, run_config.train.train_iters = 1, 2
+    run_config.train.iterations_to_skip = [1]
+    args = SimpleNamespace(seq_length=8, decoder_seq_length=None, logits_save_dir=None)
+    train_state, calls = TrainState(), []
+
+    def record(name, result=None):
+        def recorder(*args, **kwargs):
+            calls.append((name, kwargs["pg_collection"] if "pg_collection" in kwargs else args[0]))
+            return result
+
+        monkeypatch.setattr(training, name, recorder)
+
+    record("_run_gpu_sniff_test")
+    record("_get_data_parallel_world_size", 1)
+    record("consume_seqlen_stats_in_iteration", (None, None))
+    record("post_training_step_callbacks", 0.0)
+    # Everything else that train() calls on this path: no-ops, unless it needs their result.
+    no_ops = """get_timers get_energy_monitor get_rerun_state_machine one_logger_utils
+        ft_integration write_args_to_tensorboard print_datetime report_memory
+        _get_forward_backward_func maybe_finalize_async_save update_num_microbatches
+        maybe_verify_choices training_log _end_otel_startup_span _start_otel_train_span
+        _maybe_reroot_otel_interval _end_otel_train_span dummy_train_step"""
+    falsy = """get_one_logger get_tensorboard_writer should_disable_forward_pre_hook
+        is_batch_size_transition _should_compute_params_norm _otel_sg_enabled
+        checkpoint_and_decide_exit"""
+    sizes = (
+        "get_num_microbatches get_current_global_batch_size get_current_running_global_batch_size"
+    )
+    for names, stub in (
+        (no_ops, MagicMock()),
+        (falsy, Mock(return_value=None)),
+        (sizes, lambda: 1),
+    ):
+        for name in names.split():
+            monkeypatch.setattr(training, name, stub)
+    monkeypatch.setattr(training, "get_args", lambda: args)
+    monkeypatch.setattr(training, "get_train_state", lambda: train_state)
+    monkeypatch.setattr(training, "_otel_managed_span", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(training, "num_floating_point_operations", lambda *args, **kwargs: 0.0)
+    _forbid_global_reads(monkeypatch, training)
+
+    training.train(
+        None,
+        [model_chunk],
+        None,
+        None,
+        None,
+        SimpleNamespace(finalize_model_grads_func=None),
+        None,
+        next_train_iterator=lambda iteration, iterator: iterator,
+        run_eval=lambda **kwargs: None,
+        pg_collection=pg_collection,
+        run_train_loop_without_updates=True,
+    )
+
+    assert calls == [
+        *([] if multi_module else [("_run_gpu_sniff_test", grid_pg_collection)]),
+        ("_get_data_parallel_world_size", sample_pg_collection),
+        ("_get_data_parallel_world_size", sample_pg_collection),
+        ("consume_seqlen_stats_in_iteration", grid_pg_collection),
+        ("post_training_step_callbacks", grid_pg_collection),
+    ]
+    assert train_state.iteration == 2

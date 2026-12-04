@@ -113,6 +113,7 @@ from megatron.core.pipeline_parallel.utils import (
 from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
     ProcessGroupCollection,
+    warn_global_process_group_fallback,
 )
 from megatron.core.rerun_state_machine import (
     RerunDataIterator,
@@ -767,8 +768,15 @@ def set_seqlen_stats_in_iteration(total_real_tokens, seqlen_squared_sum):
     _seqlen_stats_are_global = True
 
 
-def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float]]:
+def consume_seqlen_stats_in_iteration(
+    pg_collection: Optional[ProcessGroupCollection] = None,
+) -> Tuple[Optional[float], Optional[float]]:
     """Read, reset and globally reduce the per-iteration packed-sequence stats.
+
+    Args:
+        pg_collection: Process groups of the grid that every rank trains on. Their
+            TP, CP and PP sizes give the deduplication factor. None reads them from
+            the global parallel state.
 
     Returns:
         ``(total_real_tokens, seqlen_squared_sum)`` summed across the whole
@@ -800,6 +808,9 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
     t = _seqlen_stats_in_iteration
     if _seqlen_stats_are_global:
         dedup = 1
+    elif pg_collection is not None:
+        torch.distributed.all_reduce(t)
+        dedup = pg_collection.tp.size() * pg_collection.cp.size() * pg_collection.pp.size()
     elif torch.distributed.is_initialized() and mpu.model_parallel_is_initialized():
         torch.distributed.all_reduce(t)
         tp_size = max(mpu.get_tensor_model_parallel_world_size(), 1)
@@ -2483,6 +2494,73 @@ def get_optimizer_param_scheduler(optimizer):
     return opt_param_scheduler
 
 
+def _get_data_parallel_group(pg_collection, *, with_context_parallel, owner):
+    """Return the data-parallel group of ``pg_collection`` that spans the GTP weight-remat axis.
+
+    This is the group that ``parallel_state.get_data_parallel_group(with_context_parallel=...)``
+    returns by default: ``dp_cp_gtp_remat`` with the context-parallel ranks and ``dp_gtp_remat``
+    without them. These groups hold every rank that reads distinct data. When the GTP-inclusive
+    field is not set, the replicate group ``dp_cp`` or ``dp`` serves instead:
+
+    - A collection that sets ``gtp_remat`` to None, or to a group of one rank, has no GTP
+      weight-remat axis, so the replicate group is the same group.
+    - A collection that does not set ``gtp_remat`` does not say whether it has that axis, so
+      the global parallel state decides, as it does for the model's layers
+      (``resolve_gtp_remat_group``), with a ProcessGroupFallbackWarning; this is deprecated.
+      The replicate group serves when the global GTP weight-remat group is unset or has one
+      rank.
+
+    Args:
+        pg_collection: Process groups to take the group from. Omitting it is deprecated: the
+            global parallel state is used instead, with a ProcessGroupFallbackWarning.
+        with_context_parallel: Whether the group includes the context-parallel ranks.
+        owner: Name of the function that needs the group, used in the warnings and errors.
+
+    Raises:
+        ValueError: ``pg_collection`` does not set the GTP-inclusive group and either has a GTP
+            weight-remat axis of more than one rank (its own ``gtp_remat``, or the global one
+            when it does not set ``gtp_remat``), so that the replicate group misses ranks that
+            read distinct data, or does not set the replicate group either.
+    """
+    if pg_collection is None:
+        warn_global_process_group_fallback(owner, deprecated_in="0.21", removed_in="0.23")
+        return mpu.get_data_parallel_group(with_context_parallel=with_context_parallel)
+    if with_context_parallel:
+        name, replicate_name = "dp_cp_gtp_remat", "dp_cp"
+    else:
+        name, replicate_name = "dp_gtp_remat", "dp"
+    # vars() tells a field that was never set from one set to None; attribute access reads
+    # both as None.
+    groups = vars(pg_collection)
+    if groups.get(name) is not None:
+        return groups[name]
+    if "gtp_remat" in groups and get_pg_size(groups["gtp_remat"]) > 1:
+        raise ValueError(
+            f"{owner} requires pg_collection to set {name}: with GTP weight remat, "
+            f"{replicate_name} does not hold every rank that reads distinct data"
+        )
+    if groups.get(replicate_name) is None:
+        raise ValueError(
+            f"{owner} requires pg_collection to set {name}, or {replicate_name} without GTP "
+            "weight remat"
+        )
+    if "gtp_remat" not in groups:
+        warn_global_process_group_fallback(
+            owner, f"pg_collection.{name}", deprecated_in="0.21", removed_in="0.23"
+        )
+        # The model's layers take the GTP weight-remat axis of such a collection from the
+        # global parallel state, so the replicate group serves only when that axis is off.
+        from megatron.core.process_groups_config import resolve_gtp_remat_group
+
+        if get_pg_size(resolve_gtp_remat_group(pg_collection, is_expert=False, owner=None)) > 1:
+            raise ValueError(
+                f"{owner} requires pg_collection to set {name}: pg_collection does not set "
+                "gtp_remat and the global parallel state has GTP weight remat, so "
+                f"{replicate_name} does not hold every rank that reads distinct data"
+            )
+    return groups[replicate_name]
+
+
 def _reduce_sum_across_data_parallel_group(
     stat: float | None,
     with_context_parallel: bool = False,
@@ -2490,17 +2568,15 @@ def _reduce_sum_across_data_parallel_group(
 ) -> float | None:
     """Sum an optional scalar across the data-parallel group, optionally including CP.
 
-    The group spans the GTP weight-remat axis and comes from ``pg_collection``, or from the
-    global parallel state when it is None.
+    The group spans the GTP weight-remat axis (see ``_get_data_parallel_group``) and comes from
+    ``pg_collection``. Omitting it is deprecated: the global parallel state is used instead,
+    with a ProcessGroupFallbackWarning.
     """
-    if pg_collection is None:
-        group = mpu.get_data_parallel_group(with_context_parallel=with_context_parallel)
-    else:
-        group = (
-            pg_collection.dp_cp_gtp_remat if with_context_parallel else pg_collection.dp_gtp_remat
-        )
-        if group is None:
-            raise ValueError("pg_collection must define dp_gtp_remat and dp_cp_gtp_remat")
+    group = _get_data_parallel_group(
+        pg_collection,
+        with_context_parallel=with_context_parallel,
+        owner="_reduce_sum_across_data_parallel_group",
+    )
     value = 0.0 if stat is None else stat
     value = torch.tensor([value], dtype=torch.float32, device=torch.cuda.current_device())
     torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.SUM, group=group)
@@ -2999,9 +3075,9 @@ def _get_samples_seen_in_iteration(losses_reduced, args, pg_collection):
 
     if is_last_stage and local_samples_seen is not None:
         # The ranks that read distinct samples, which spans the GTP weight-remat axis.
-        sample_group = pg_collection.dp_gtp_remat
-        if sample_group is None:
-            raise ValueError("pg_collection must define dp_gtp_remat to count samples")
+        sample_group = _get_data_parallel_group(
+            pg_collection, with_context_parallel=False, owner="train_step"
+        )
         samples_seen = (
             torch.as_tensor(local_samples_seen).detach().to(dtype=torch.int64).view(1)
         )
@@ -3398,8 +3474,9 @@ def train_step(
         log_max_attention_logit = clip_qk(
             model,
             log_max_only=not cfg.model.transformer.qk_clip,
-            dp_cp_group=getattr(model_pg_collection, 'dp_cp_gtp_remat', None)
-            or model_pg_collection.dp_cp,
+            dp_cp_group=_get_data_parallel_group(
+                model_pg_collection, with_context_parallel=True, owner="train_step"
+            ),
         )
 
     timers('optimizer').stop()
@@ -3417,7 +3494,9 @@ def train_step(
     mp_group = pg_collection.mp
     # gtp_remat-inclusive: the reported global per-token loss must cover gtp_remat peers' distinct
     # tokens (replicate dp_cp would report a 1/gtp_remat subsample -> per-step noisy). Display-only.
-    dp_cp_group = getattr(pg_collection, 'dp_cp_gtp_remat', None) or pg_collection.dp_cp
+    dp_cp_group = _get_data_parallel_group(
+        pg_collection, with_context_parallel=True, owner="train_step"
+    )
     is_last_stage = is_pp_last_stage(pg_collection.pp)
     # when freezing sub-models we may have a mixture of successful and unsucessful ranks,
     # so we must gather across mp ranks
@@ -4278,8 +4357,35 @@ def save_checkpoint_and_time(
             _exposed_save_span.end()
 
 
-def _run_gpu_sniff_test(tag, span_name='megatron.train.sniff_test'):
-    from megatron.core.process_groups_config import ProcessGroupCollection
+def _check_gpu_sniff_test_pg_collection(
+    pg_collection: Optional[ProcessGroupCollection | MultiModuleProcessGroupCollection],
+    gpu_sniff_test_interval: Optional[int],
+) -> None:
+    """Reject the GPU sniff test for a multi-module collection.
+
+    The sniff test gathers every metric over all ranks, and how many metrics a rank reports
+    depends on the sizes of its EP, DP and TP groups. Each module of a multi-module run sizes
+    these groups on its own, so ranks of different modules would issue different numbers of
+    gathers. Passing no collection instead tests the global grid, whose groups are not the
+    modules' groups and which heterogeneous MiMo does not build.
+
+    Raises:
+        ValueError: if the sniff test is enabled and ``pg_collection`` is multi-module.
+    """
+    if gpu_sniff_test_interval is not None and isinstance(
+        pg_collection, MultiModuleProcessGroupCollection
+    ):
+        raise ValueError(
+            "--gpu-sniff-test-interval is not supported with a multi-module process-group "
+            "collection: the sniff test needs groups of the same size on every rank"
+        )
+
+
+def _run_gpu_sniff_test(tag, span_name='megatron.train.sniff_test', pg_collection=None):
+    """Run the GPU sniff test over the EP, DP and TP groups of ``pg_collection``.
+
+    None tests the groups of the global parallel state.
+    """
     from megatron.training.gpu_sniff_test import run_gpu_sniff_test
 
     # Two call sites with distinct span names (span_name): the once-at-start
@@ -4287,9 +4393,6 @@ def _run_gpu_sniff_test(tag, span_name='megatron.train.sniff_test'):
     # --gpu-sniff-test-interval 'megatron.train.sniff_test' runs in the step
     # loop. The tag attribute additionally records which invocation this is.
     with _otel_managed_span('job', span_name, is_goodput_span=True, **{'megatron.sniff_test.tag': tag}):
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups(
-            required_pgs=['ep', 'dp', 'tp'],
-        )
         print_datetime(f'running GPU sniff test ({tag})')
         timers = get_timers()
         timers('gpu-sniff-test', log_level=0).start(barrier=True)
@@ -4328,8 +4431,13 @@ def post_training_step_callbacks(
     prof,
     num_floating_point_operations_since_last_log_event,
     nsys_nvtx_context = None,
+    pg_collection: ProcessGroupCollection | None = None,
 ):
-    """Run all post-training-step functions (e.g., FT heartbeats, GC)."""
+    """Run all post-training-step functions (e.g., FT heartbeats, GC).
+
+    pg_collection: process groups of the run's single grid, which the periodic GPU sniff test
+        exercises. None tests the groups of the global parallel state.
+    """
     args = get_args()
     # Temporary args/config duplication during the training-loop refactor:
     # migrated settings use config; remaining settings still use legacy args.
@@ -4395,7 +4503,7 @@ def post_training_step_callbacks(
         cfg.train.gpu_sniff_test_interval is not None
         and iteration % cfg.train.gpu_sniff_test_interval == 0
     ):
-        _run_gpu_sniff_test(f'iteration {iteration:7d}')
+        _run_gpu_sniff_test(f'iteration {iteration:7d}', pg_collection=pg_collection)
 
     # Manual garbage collection. With --manual-gc the interpreter's automatic
     # collector is off; this synchronous full collection is the only GC. With
@@ -4614,12 +4722,17 @@ def train(
     p2p_communicator: pipeline communicator forwarded to the schedule; the pipelined schedules
         take it together with pg_collection.
     pg_collection: process groups that select the schedule and are forwarded to it: the model's
-        collection, or a multi-module collection for the cross-grid case. None selects and runs
-        the schedule on the global parallel state.
+        collection, or a multi-module collection for the cross-grid case. A single-grid
+        collection also sizes the batch accounting and runs the sequence statistics and the
+        GPU sniff test. None selects and runs the schedule on
+        the global parallel state. A multi-module collection rejects the GPU sniff test.
     tensor_metric_observer: optional callback forwarded to each training step.
     run_train_loop_without_updates: take no optimizer steps.
     suppress_microbatch_rampup_handling: skip the automatic checkpoint on mid-loop microbatch
         changes (for data sources that reconfigure microbatches every iteration).
+
+    Raises:
+        ValueError: if ``--gpu-sniff-test-interval`` is set with a multi-module collection.
     """
     callback_manager = normalize_callbacks(callback_manager)
     args = get_args()
@@ -4649,18 +4762,21 @@ def train(
         if should_setup_fault_injection_at_start(fault_injector_config):
             setup_fault_injection(fault_injector_config)
 
-    # A single-grid run counts its samples on its own collection. A multi-module run counts
-    # them on its language model's groups.
+    # A single-grid run keeps its batch accounting, statistics and diagnostics on its own
+    # collection. A multi-module run counts samples on its language model's groups and leaves
+    # the rest on the global parallel state, except for the GPU sniff test, which it rejects.
+    _check_gpu_sniff_test_pg_collection(pg_collection, cfg.train.gpu_sniff_test_interval)
     if isinstance(pg_collection, MultiModuleProcessGroupCollection):
+        grid_pg_collection = None
         sample_pg_collection = (
             pg_collection.get_language_model_collection()
             if pg_collection.has_language_model()
             else None
         )
     else:
-        # Without a caller's collection, samples are counted on the groups the model was
-        # built with.
-        sample_pg_collection = (
+        # Without a caller's collection the schedule keeps its defaults, and the rest of the
+        # loop runs on the groups the model was built with.
+        grid_pg_collection = sample_pg_collection = (
             pg_collection if pg_collection is not None else _get_model_pg_collection(model[0])
         )
 
@@ -4759,7 +4875,11 @@ def train(
 
     # GPU sniff test at start of training.
     if cfg.train.gpu_sniff_test_interval is not None:
-        _run_gpu_sniff_test('before training', span_name='megatron.startup.sniff_test')
+        _run_gpu_sniff_test(
+            'before training',
+            span_name='megatron.startup.sniff_test',
+            pg_collection=grid_pg_collection,
+        )
 
     # Initialize router trace if requested.  The tracer attaches forward hooks
     # to all TopKRouter modules and writes one JSONL record per (iteration,
@@ -5261,8 +5381,8 @@ def train(
         # from token-linear work. Returns ``(None, None)`` for unpacked BSHD
         # runs (no collective issued), letting ``num_floating_point_operations``
         # fall back to its closed-form defaults.
-        total_real_tokens_in_batch, seqlen_squared_sum_in_batch = (
-            consume_seqlen_stats_in_iteration()
+        total_real_tokens_in_batch, seqlen_squared_sum_in_batch = consume_seqlen_stats_in_iteration(
+            pg_collection=grid_pg_collection
         )
         packed_sequence_stats = None
         if getattr(args, 'log_packed_sequence_stats', False):
@@ -5409,6 +5529,7 @@ def train(
             prof,
             num_floating_point_operations_since_last_log_event,
             nsys_nvtx_context,
+            pg_collection=grid_pg_collection,
         )
 
         # Detect a dead/broken cached-logits-saver async worker promptly: its
@@ -5583,7 +5704,9 @@ def evaluate(
     # the reduction must cover every distinct-data rank. Reducing over the replicate dp_cp would
     # average a 1/gtp_remat subsample of the eval batch (768 sequences read, 12 averaged at
     # dp=6/gtp_remat=64) while consumed_valid_samples still books the full eval_batch_size.
-    eval_dp_cp_group = getattr(eval_pgc, 'dp_cp_gtp_remat', None) or eval_pgc.dp_cp
+    eval_dp_cp_group = _get_data_parallel_group(
+        eval_pgc, with_context_parallel=True, owner="evaluate"
+    )
     if cfg.model.transformer.cuda_graph_impl == "full_iteration":
         forward_backward_func = FullCudaGraphWrapper(
             forward_backward_func,
