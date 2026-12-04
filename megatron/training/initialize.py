@@ -22,6 +22,7 @@ from megatron.core.parallel_state import create_group
 from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     enable_strict_process_group_fallbacks,
+    warn_global_process_group_fallback,
 )
 from megatron.core.rerun_state_machine import (
     RerunDiagnostic,
@@ -108,9 +109,9 @@ def initialize_megatron(
     `build_tokenizer` is False for workloads that provide their own tokenization.
     `seed_pg_collection` seeds the random number generators from the process
     groups of the model being trained. Without it, they are seeded from the
-    collection of the parallel grid that this function builds, or from the mpu
-    globals when it builds none (for example with `skip_model_parallel_init`,
-    or when the grid was initialized before this call).
+    collection of the parallel grid that this function builds or that was
+    initialized before this call, or from the mpu globals when there is no
+    grid (for example with `skip_model_parallel_init`).
     Returns the initialized ProcessGroupCollection, or a callback returning it for lazy
     initialization. Returns None when model-parallel setup is skipped or unavailable.
     """
@@ -452,8 +453,8 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
     """Initialize torch.distributed and core model parallel.
 
     Returns the ProcessGroupCollection of the parallel grid that this call
-    builds, or None when it builds none: model-parallel setup is skipped, the
-    grid is already initialized, or no CUDA device is present.
+    builds, or of the grid that the caller already initialized. Returns None
+    when model-parallel setup is skipped or no CUDA device is present.
     """
     cfg = get_run_config()
     args = get_args()
@@ -567,6 +568,7 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                     "Retain the collection from the first initialization and skip model-parallel init when reusing AG groups."
                 )
             print("model parallel is already initialized")
+            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         else:
             if model_config.gtp_weight_remat_size > 1 or model_config.expert_gtp_weight_remat_size > 1:
                 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
@@ -658,7 +660,9 @@ def _set_random_seed(
     set `dp_gtp_remat`. The mpu globals are then read only for a group among
     `tp`, `ep`, `expt_tp`, `gtp_remat` and `expt_gtp_remat` that the
     collection leaves unset; this is deprecated and warns (see
-    `model_parallel_cuda_manual_seed`).
+    `model_parallel_cuda_manual_seed`). Reading a rank from the mpu globals,
+    without the group or the collection, is deprecated and warns with a
+    ProcessGroupFallbackWarning.
     """
     if seed_ is not None and seed_ > 0:
         if pg_collection is not None:
@@ -675,6 +679,10 @@ def _set_random_seed(
                     "pg_collection must set pp, and dp_gtp_remat or dp when "
                     "data_parallel_random_init is set, to seed the random number generators"
                 )
+        elif pp_group is None or (data_parallel_random_init and dp_group is None):
+            warn_global_process_group_fallback(
+                "_set_random_seed", deprecated_in="0.21", removed_in="0.23"
+            )
         # Ensure that different pipeline MP stages get different seeds.
         pp_rank = get_pg_rank(pp_group) if pp_group is not None else mpu.get_pipeline_model_parallel_rank()
         seed = seed_ + (100 * pp_rank)
@@ -729,7 +737,11 @@ def write_args_to_tensorboard():
 def set_jit_fusion_options(
     config: TransformerConfig, *, sequence_length: int, micro_batch_size: int, tp_size=None
 ):
-    """Set PyTorch JIT layer fusion options."""
+    """Set PyTorch JIT layer fusion options.
+
+    tp_size: tensor-parallel size of the model, which sizes the sequence-parallel warmup
+        shapes. None uses config.tensor_model_parallel_size.
+    """
     # flags required to enable jit fusion kernels
     if is_torch_min_version("2.2.0a0"):
         pass  # we're using torch.compile for jit fusion
@@ -844,7 +856,7 @@ def _warmup_jit_function(
     # dropout mask, and conditioning them would shift downstream determinism
     # relative to the historical behavior encoded in the golden values.
     if config.sequence_parallel:
-        # tp_size threaded by the caller (hetero MIMO language PGC); None -> mpu.
+        # tp_size threaded by the caller (hetero MIMO language PGC); None -> the config's size.
         seq_length = sequence_length // (tp_size or config.tensor_model_parallel_size)
     else:
         seq_length = sequence_length
