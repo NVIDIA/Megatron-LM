@@ -3,7 +3,7 @@ import copy
 import logging
 import warnings
 from collections import defaultdict
-from dataclasses import astuple
+from dataclasses import astuple, fields
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -53,8 +53,11 @@ from megatron.core.optimizer_param_scheduler import (
     combine_param_group_overrides,
     param_group_override_to_tuple,
 )
-from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
+from megatron.core.process_groups_config import ProcessGroupCollection, resolve_process_groups
+from megatron.core.transformer.fsdp_dtensor_checkpoint import (
+    get_ep_rank_and_size,
+    get_global_unique_param_name,
+)
 
 from ..distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV2
 from ..distributed.param_and_grad_buffer import _ParamAndGradBuffer
@@ -773,6 +776,7 @@ def _get_megatron_optimizer_based_on_param_groups(
             data_parallel_group_idx=data_parallel_group_idx,
             distributed_optimizer_instance_id=distributed_optimizer_instance_id,
             param_norm_check=param_norm_check,
+            pg_collection=pg_collection,
         )
         if param_norm_check is not None:
             param_norm_check.record_distributed_optimizer(
@@ -784,18 +788,25 @@ def _get_megatron_optimizer_based_on_param_groups(
         setattr(optimizer, 'grad_stats_parallel_group', intra_dist_opt_group)
     elif isinstance(model_chunks[0], FullyShardedDataParallelV2):
         optimizer = FullyShardedOptimizer(
-            optimizer, config, grad_scaler, init_state_fn, model_chunks=model_chunks
+            optimizer,
+            config,
+            grad_scaler,
+            init_state_fn,
+            model_chunks=model_chunks,
+            pg_collection=pg_collection,
         )
         # get_grad_norm divides each rank's contribution by that gradient's replication
         # factor, so summing it over every rank is correct by construction.
         setattr(optimizer, 'grad_stats_parallel_group', torch.distributed.group.WORLD)
     elif config.fp16 or config.bf16:
-        optimizer = Float16OptimizerWithFloat16Params(optimizer, config, grad_scaler, init_state_fn)
+        optimizer = Float16OptimizerWithFloat16Params(
+            optimizer, config, grad_scaler, init_state_fn, pg_collection=pg_collection
+        )
         setattr(optimizer, 'grad_stats_parallel_group', model_parallel_group)
     else:
         # FP32 optimizer.
         assert grad_scaler is None
-        optimizer = FP32Optimizer(optimizer, config, init_state_fn)
+        optimizer = FP32Optimizer(optimizer, config, init_state_fn, pg_collection=pg_collection)
         setattr(optimizer, 'grad_stats_parallel_group', model_parallel_group)
 
     # TODO(M4): plumb TP groups through optimizer constructors so these setattrs disappear.
@@ -1083,10 +1094,12 @@ def _get_megatron_emerging_optimizer(
                 continue
             if config.bf16:
                 optimizer = Float16OptimizerWithFloat16Params(
-                    optimizer, config, None, init_state_fn
+                    optimizer, config, None, init_state_fn, pg_collection=pg_collection
                 )
             else:
-                optimizer = FP32Optimizer(optimizer, config, init_state_fn)
+                optimizer = FP32Optimizer(
+                    optimizer, config, init_state_fn, pg_collection=pg_collection
+                )
             setattr(optimizer, 'grad_stats_parallel_group', model_parallel_group)
             set_duplicate_filter_groups(optimizer, pg_collection)
             results.append(optimizer)
@@ -1206,7 +1219,7 @@ def _get_megatron_fsdp_emerging_optimizer(
             "Install it with: pip install emerging-optimizers"
         )
     if pg_collection is None:
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        raise ValueError("pg_collection must be resolved by get_megatron_optimizer")
     # FsdpMuon would treat TP-local expert shards as whole matrices; dense TP is rejected earlier.
     expert_tp = getattr(pg_collection, 'expt_tp', None)
     assert expert_tp is None or expert_tp.size() == 1, "MFSDP v2 Muon: expert TP is unsupported."
@@ -1224,7 +1237,12 @@ def _get_megatron_fsdp_emerging_optimizer(
         if opt_name == 'muon':
             optimizer = _create_fsdp_emerging_optimizer(config, groups)
             optimizer = FullyShardedOptimizer(
-                optimizer, config, None, None, model_chunks=model_chunks
+                optimizer,
+                config,
+                None,
+                None,
+                model_chunks=model_chunks,
+                pg_collection=pg_collection,
             )
             # WORLD is correct: get_grad_norm divides each gradient by its replication factor.
             optimizer.grad_stats_parallel_group = torch.distributed.group.WORLD
@@ -1291,7 +1309,9 @@ def get_megatron_optimizer(
             subsets of parameters (identified by ParamKey).
         use_gloo_process_groups (bool): if false, disable use of Gloo process groups
             in underlying Megatron optimizers.
-        pg_collection: Optional unified process group for distributed training.
+        pg_collection (Optional[ProcessGroupCollection]): process groups of the model that
+            ``model_chunks`` belong to. Omitting it is deprecated: get_megatron_optimizer then
+            warns and builds every group from the global parallel state.
         dump_param_to_param_group_map (Optional[str]): path to dump parameter to param group map.
         param_group_process_group (Optional[torch.distributed.ProcessGroup]): group whose ranks
             must construct aligned optimizer parameter groups. ``None`` preserves WORLD alignment.
@@ -1327,7 +1347,16 @@ def get_megatron_optimizer(
     # construction, so the global-state fallback lives here and nowhere deeper: every helper below
     # receives an explicit collection. See docs/developer/parallel-state-deprecation.md.
     if pg_collection is None:
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        # Build every field, as use_mpu_process_groups() does by default. The optimizers built
+        # below read most of them, and several of their readers treat an unset field
+        # differently from one set to None.
+        pg_collection = resolve_process_groups(
+            None,
+            owner="get_megatron_optimizer",
+            required=[field.name for field in fields(ProcessGroupCollection)],
+            deprecated_in="0.21",
+            removed_in="0.23",
+        )
 
     # During setup, construction peers share compatibility errors and check that their norm
     # plans agree. Each DistributedOptimizer applies its plan after each successful update.
@@ -1489,6 +1518,8 @@ def get_megatron_optimizer(
     if dump_param_to_param_group_map is not None:
         param_to_param_group = {}
         param_group_id = 0
+        # Expert names come from the caller's expert-parallel layout when it passes a collection.
+        ep_rank, ep_size = get_ep_rank_and_size(pg_collection)
     for dense_model_chunks, overlap_param_gather_with_optimizer_step in zip(
         all_dense_model_chunks, overlap_param_gather_with_optimizer_step_flags
     ):
@@ -1509,7 +1540,9 @@ def get_megatron_optimizer(
         if dump_param_to_param_group_map is not None:
             for param_group in param_groups:
                 for param in param_group["params"]:
-                    param_name = get_global_unique_param_name(model_chunks, param)
+                    param_name = get_global_unique_param_name(
+                        model_chunks, param, ep_rank=ep_rank, ep_size=ep_size
+                    )
                     param_to_param_group[param_name] = param_group_id
                 param_group_id += 1
 
@@ -1545,7 +1578,9 @@ def get_megatron_optimizer(
     if dump_param_to_param_group_map is not None:
         for param_group in moe_param_groups:
             for param in param_group["params"]:
-                param_name = get_global_unique_param_name(model_chunks, param)
+                param_name = get_global_unique_param_name(
+                    model_chunks, param, ep_rank=ep_rank, ep_size=ep_size
+                )
                 param_to_param_group[param_name] = param_group_id
             param_group_id += 1
     if len(moe_param_groups) > 0:
