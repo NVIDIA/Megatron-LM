@@ -21,10 +21,28 @@ import math
 
 import torch
 
-from megatron.core import mpu, parallel_state
+from megatron.core import parallel_state
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    global_process_group_fallback,
+)
 from megatron.core.utils import get_batch_on_this_cp_rank
+
+
+def _registered_process_groups(
+    owner: str, argument: str = "pg_collection"
+) -> ProcessGroupCollection:
+    """Return the registered process groups for a caller that omitted ``argument``.
+
+    Without registered groups the tensor- and context-parallel groups are read from the global
+    grid; that fallback is deprecated and warns.
+    """
+    registered = parallel_state.get_registered_process_groups()
+    if registered is not None:
+        return registered
+    with global_process_group_fallback(owner, argument, deprecated_in="0.21", removed_in="0.23"):
+        return ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
 
 
 def get_thd_cp_partition_indices(
@@ -115,7 +133,7 @@ def get_packed_seq_cp_partition_indices(
     if cp_size == 1:
         return torch.arange(total_tokens, device=device, dtype=torch.long)
     if cp_group is None:
-        cp_group = parallel_state.get_context_parallel_group()
+        cp_group = _registered_process_groups("get_packed_seq_cp_partition_indices", "cp_group").cp
         if cp_group.size() != cp_size or cp_group.rank() != cp_rank:
             raise ValueError(
                 f"Context-parallel group has rank {cp_group.rank()} and size {cp_group.size()}, "
@@ -148,14 +166,11 @@ def preprocess_packed_seqs(
         attention_mask = attention_mask.bool()
 
     seqlens_in_batch = attention_mask.sum(dim=-1, dtype=torch.int32)
-    if pg_collection is not None:
-        tp_size = pg_collection.tp.size()
-        cp_size = pg_collection.cp.size()
-        cp_rank = pg_collection.cp.rank()
-    else:
-        tp_size = mpu.get_tensor_model_parallel_world_size()
-        cp_size = mpu.get_context_parallel_world_size()
-        cp_rank = mpu.get_context_parallel_rank()
+    if pg_collection is None:
+        pg_collection = _registered_process_groups("preprocess_packed_seqs")
+    tp_size = pg_collection.tp.size()
+    cp_size = pg_collection.cp.size()
+    cp_rank = pg_collection.cp.rank()
     align_size = tp_size * cp_size * 2 if cp_size > 1 else tp_size
     if use_fp8_padding:
         total_align = align_size * 128

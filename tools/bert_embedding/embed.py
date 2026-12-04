@@ -17,6 +17,10 @@ from megatron.training.arguments import core_transformer_config_from_args
 from megatron.core import parallel_state
 from megatron.core.enums import ModelType
 from megatron.core.pipeline_parallel import get_forward_backward_func
+from megatron.core.process_groups_config import global_process_group_fallback
+from megatron.core.utils import get_attr_wrapped_model
+from megatron.training.global_vars import get_run_config
+from megatron.training.initialize import _registered_pg_collection
 from megatron.training.training import setup_model_and_optimizer
 from pretrain_bert import model_provider, get_batch, loss_func, forward_step
 
@@ -260,8 +264,9 @@ def get_blocks_by_rank(
         validate (Callable): Method for validating each block file during load.
         sample (Optional[float]): If provided, sample a random subset of the blocks.
             Used for validating preprocessing correctness.
-        process_group (Optional[ProcessGroup]): Process group for distributed operations.
-            If None, uses data parallel group.
+        process_group (Optional[ProcessGroup]): The data-parallel group whose ranks split the
+            blocks. If None, falls back to the global data-parallel group with a
+            ``ProcessGroupFallbackWarning``; the fallback is deprecated.
 
     Returns:
         A namespace consisting of 2 lists: existing blocks, and missing blocks.
@@ -273,7 +278,8 @@ def get_blocks_by_rank(
     """
 
     if process_group is None:
-        process_group = parallel_state.get_data_parallel_group()
+        with global_process_group_fallback("get_blocks_by_rank", "process_group"):
+            process_group = parallel_state.get_data_parallel_group()
 
     # Get world blocks.
     blocks = get_blocks(dirname, n_samples, block_size, validate)
@@ -372,9 +378,24 @@ class BertEmbedder:
 
         assert args.output_bert_embeddings
 
-        self.models, optimizer, opt_param_scheduler = \
-            setup_model_and_optimizer(ModelType.encoder_or_decoder,
-                                      model_provider)
+        # Build the model on the grid that initialize_megatron() registered, in the collection
+        # that pretrain() builds from it. The embedder takes no collection, so a grid set up
+        # without registering one warns, as before, that setup_model_and_optimizer() falls back
+        # to the global grid.
+        pg_collection = _registered_pg_collection("setup_model_and_optimizer")
+        if get_run_config().dist.create_separate_param_all_gather_groups:
+            # Like pretrain(), take the separate all-gather groups from the registered
+            # collection. Without one, pass none, so that setup_model_and_optimizer()
+            # still raises that the all-gather groups are missing.
+            registered = parallel_state.get_registered_process_groups()
+            if registered is None:
+                pg_collection = None
+            else:
+                pg_collection.dp_cp_ag = registered.dp_cp_ag
+                pg_collection.expt_dp_ag = registered.expt_dp_ag
+        self.models, optimizer, opt_param_scheduler = setup_model_and_optimizer(
+            ModelType.encoder_or_decoder, model_provider, pg_collection=pg_collection
+        )
         self.batch_size = batch_size
         self.max_bert_seq_length = max_bert_seq_length
 
@@ -485,11 +506,17 @@ class DiskDataParallelBertEmbedder:
         # Missing embedding blocks (stored on disk).
         def validate(f):
             assert f["data"].shape[1] == 1024
+
+        # Split the blocks over the model's data-parallel ranks. GTP weight-rematerialization
+        # peers process distinct data, so the group includes them.
+        pg_collection = get_attr_wrapped_model(self.embedder.models[0], "pg_collection")
         blocks = get_blocks_by_rank(
             dirname,
             len(text_dataset),
             self.block_size,
-            validate=validate)
+            validate=validate,
+            process_group=pg_collection.dp_gtp_remat,
+        )
 
         # Prevent missing file race condition.
         torch.distributed.barrier()
