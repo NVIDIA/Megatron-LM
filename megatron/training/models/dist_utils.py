@@ -24,7 +24,6 @@ except ImportError:
     HAVE_FSDP2 = False
 
 from megatron.core.enums import ModelType
-from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import MegatronModule, TransformerConfig
 from megatron.core.transformer.module import Float16Module
@@ -117,10 +116,9 @@ def unimodal_build_distributed_models(
         else:
             logger.warning("Final pre wrap hook returned None, skipping pre wrap hooks.")
 
-    chunk = model_list[0]
-    if isinstance(chunk, HybridModel) and chunk.hybrid_layer_config_list is not None:
-        # Core may copy a shared layer config before inferring MTP depth.
-        transformer_config = chunk.config
+    # Model construction can replace the caller's config, e.g. when HybridModel
+    # clones a root reused as a layer entry before inferring its MTP depth.
+    transformer_config = get_model_config(model_list[0])
     return prepare_existing_model_chunks_for_distributed_training(
         model_list,
         transformer_config,

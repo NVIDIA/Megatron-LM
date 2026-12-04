@@ -914,6 +914,7 @@ class TestUnimodalBuildDistributedModels:
 
     def _standard_patches(self):
         """Returns a dict of started patches that the caller must stop."""
+        self.mock_model.config = self.transformer_config
         patches = {
             "bvps": patch(
                 f"{_MODULE}.build_virtual_pipeline_stages", return_value=[self.mock_model]
@@ -1006,6 +1007,7 @@ class TestUnimodalBuildDistributedModels:
         mocks = self._standard_patches()
         try:
             new_list = [_make_model_module()]
+            new_list[0].config = self.transformer_config
             hook = Mock(return_value=new_list)
             unimodal_build_distributed_models(
                 Mock(), self.transformer_config, self.pg, wrap_with_ddp=False, pre_wrap_hook=hook
@@ -1017,20 +1019,31 @@ class TestUnimodalBuildDistributedModels:
         finally:
             self._stop_patches()
 
-    def test_config_list_wrapper_uses_resolved_chunk_config(self):
-        from megatron.core.models.hybrid.hybrid_model import HybridModel
+    @pytest.mark.parametrize("replace_in_hook", [False, True])
+    def test_mixed_precision_wrapper_receives_resolved_model_config(self, replace_in_hook):
+        mocks = self._standard_patches()
+        try:
+            resolved = _make_transformer_config(bf16=True, mtp_num_layers=1)
+            model = _make_model_module()
+            model.config = resolved
+            if replace_in_hook:
+                pre_wrap_hook = lambda models: [model]
+            else:
+                pre_wrap_hook = None
+                mocks["bvps"].return_value = [model]
 
-        chunk = Mock(spec=HybridModel)
-        chunk.config = _make_transformer_config(bf16=True, mtp_num_layers=1)
-        chunk.hybrid_layer_config_list = [self.transformer_config]
-        with (
-            patch(f"{_MODULE}.build_virtual_pipeline_stages", return_value=[chunk]),
-            patch(f"{_MODULE}.prepare_existing_model_chunks_for_distributed_training") as prepare,
-        ):
             unimodal_build_distributed_models(
-                Mock(), self.transformer_config, self.pg, wrap_with_ddp=False
+                Mock(),
+                self.transformer_config,
+                self.pg,
+                wrap_with_ddp=False,
+                pre_wrap_hook=pre_wrap_hook,
             )
-        assert prepare.call_args.args[1] is chunk.config
+
+            mocks["mp_wrap"].assert_called_once_with([model], resolved, Float16Module)
+            assert self.transformer_config is not resolved
+        finally:
+            self._stop_patches()
 
     def test_pre_wrap_hook_returning_none_keeps_original_list(self):
         mocks = self._standard_patches()

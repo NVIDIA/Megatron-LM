@@ -262,11 +262,6 @@ def _make_dsv4_config(pattern, **overrides):
         dsa_indexer_n_heads=2,
         dsa_indexer_head_dim=4,
         dsa_indexer_topk=2,
-        mamba_state_dim=4,
-        mamba_head_dim=2,
-        mamba_num_groups=1,
-        mamba_num_heads=2,
-        gdp_num_householder=1,
     )
     kwargs.update(overrides)
     config = _make_config(transformer_cls=MLATransformerConfig, **kwargs)
