@@ -162,11 +162,10 @@ class InferenceSetupConfig:
     scheduling phases by reordering them to prepare-before-resolve. Select "legacy" to disable
     async scheduling and use the resolve-before-prepare path."""
 
-    inference_gc_mode: Literal["default", "freeze", "freeze_overlap"] = "freeze_overlap"
+    inference_gc_mode: Literal["default", "defer_full"] = "defer_full"
     """Python garbage collection policy while the inference engine serves requests. `default`
-    leaves automatic collection unchanged. `freeze` freezes the long-lived heap after engine
-    setup so collections skip it. `freeze_overlap` also runs due collections right after each
-    forward pass is submitted, overlapping them with GPU work. Defaults to `freeze_overlap`."""
+    leaves automatic collection unchanged. `defer_full` keeps collecting young objects and defers
+    full collections until the engine is idle, suspended or shut down. Defaults to `defer_full`."""
 
     inference_dynamic_batching_logprobs_mode: Literal["raw_logprobs", "processed_logprobs"] = (
         "raw_logprobs"
@@ -312,6 +311,10 @@ class InferenceSetupConfig:
 
     inference_dynamic_batching_allow_stale_multimodal_embeddings: bool = False
     """Allow request-local and cached multimodal embeddings across weight-change boundaries."""
+
+    require_gpu_local_cpu_affinity: bool | None = None
+    """Check that inference ranks are bound to GPU-local CPUs. None enables it on Grace
+    (aarch64) hosts only. Disable with --no-require-gpu-local-cpu-affinity."""
 
     inference_shortcut_moe_overlap: bool = False
     """Overlap Shortcut MoE routing, experts and communication during dynamic inference."""
@@ -486,6 +489,7 @@ class InferenceSetupConfig:
             allow_stale_multimodal_embeddings=(
                 self.inference_dynamic_batching_allow_stale_multimodal_embeddings
             ),
+            require_gpu_local_cpu_affinity=self.require_gpu_local_cpu_affinity,
             prefix_caching_mamba_gb=self.inference_dynamic_batching_prefix_caching_mamba_gb,
             disaggregation_shards=(
                 self.inference_shards
