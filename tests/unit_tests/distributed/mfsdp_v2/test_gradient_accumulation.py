@@ -314,7 +314,7 @@ def test_local_accumulation_matches_reference(
         reference_optimizer,
         microbatches,
         set_to_none=set_to_none,
-        backward_scale=grad_scale,
+        grad_scale=grad_scale,
     )
     torch.testing.assert_close(torch.stack(actual_losses), torch.stack(expected_losses))
 
