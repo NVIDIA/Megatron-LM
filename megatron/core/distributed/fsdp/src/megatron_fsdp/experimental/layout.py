@@ -16,6 +16,7 @@
 
 import bisect
 import dataclasses
+import functools
 import itertools
 from collections.abc import Iterable
 from typing import TypeAlias
@@ -208,9 +209,45 @@ class GlobalLayout:
         """Return this rank's element range in the global buffer for ``placements``."""
         return self.get_rank_range(mesh, placements, mesh.get_rank())
 
+    @functools.cached_property
+    def _sorted_rank_ranges_cache(
+        self,
+    ) -> dict[tuple[DeviceMesh, tuple[Placement, ...]], dict[int, Range]]:
+        return {}
+
+    def get_sorted_rank_ranges(
+        self, mesh: DeviceMesh, placements: tuple[Placement, ...]
+    ) -> dict[int, Range]:
+        """Return this replica's shard ranges keyed by global rank, in buffer offset order."""
+        cache = self._sorted_rank_ranges_cache
+        key = (mesh, placements)
+        if key not in cache:
+            rank_ranges = (
+                (rank, self.get_rank_range(mesh, placements, rank))
+                for rank in get_shard_ranks(mesh, placements)
+            )
+            cache[key] = dict(sorted(rank_ranges, key=lambda item: item[1].start))
+        return cache[key]
+
     def get_tensor_range(self, tensor_index: int) -> Range:
         """Return the full tensor's element range in the global buffer."""
         return Range(self.tensor_to_offset[tensor_index], self.tensor_shapes[tensor_index].numel())
+
+
+def get_shard_ranks(mesh: DeviceMesh, placements: tuple[Placement, ...]) -> list[int]:
+    """Return the global ranks that shard a buffer on ``mesh`` together with this rank.
+
+    Take every rank along the sharded mesh axes and only this rank's position along the
+    replicated ones: HSDP gives this rank's replica, HFSDP the whole mesh.
+    """
+    coordinate = mesh.get_coordinate()
+    index = []
+    for axis, placement in enumerate(placements):
+        if isinstance(placement, Shard):
+            index.append(slice(None))  # Every rank along a sharded axis holds a piece.
+        else:
+            index.append(coordinate[axis])  # Stay in this rank's replica.
+    return mesh.mesh[tuple(index)].flatten().tolist()
 
 
 def non_leading_numel(shape: torch.Size) -> int:

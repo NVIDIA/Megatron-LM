@@ -2,6 +2,8 @@
 
 """Unit tests for Megatron-FSDP global layout metadata."""
 
+import weakref
+
 import pytest
 import torch
 from torch.distributed.device_mesh import init_device_mesh
@@ -191,6 +193,21 @@ def test_get_local_range_rejects_mesh_size_mismatch(distributed_setup):
     assert layout.rank_to_offset == tuple(range(0, 32, 4))
     rank = mesh.get_local_rank(0)
     assert layout.get_local_range(mesh, [RowAtomic()]) == Range(rank * 8, 8)
+
+
+def test_sorted_rank_ranges_do_not_keep_layout_or_mesh_alive(distributed_setup):
+    """The sorted-range cache follows the lifetime of its layout."""
+    world_size = distributed_setup.world_size
+    mesh = init_device_mesh(distributed_setup.device.type, (world_size,))
+    layout = GlobalLayout([(world_size,)], [0], world_size, range(world_size))
+    ranges = layout.get_sorted_rank_ranges(mesh, (RowAtomic(),))
+    assert list(ranges.items()) == [(rank, Range(rank, 1)) for rank in range(world_size)]
+
+    layout_ref = weakref.ref(layout)
+    mesh_ref = weakref.ref(mesh)
+    del layout, mesh
+    assert layout_ref() is None
+    assert mesh_ref() is None
 
 
 def test_get_tensor_range():
