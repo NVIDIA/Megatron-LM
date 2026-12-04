@@ -1315,7 +1315,7 @@ def test_callbacks_construct_from_registered_model_config(
         assert build.call_args.kwargs["add_binary_head"] is binary_head
         assert build.call_args.kwargs["num_tokentypes"] == (2 if binary_head else 0)
         batch = tuple(object() for _ in range(6))
-        monkeypatch.setattr(provider, "get_batch", lambda _: batch)
+        monkeypatch.setattr(provider, "get_batch", lambda _, tp_group=None: batch)
         monkeypatch.setattr(provider, "get_timers", Mock())
         forward = Mock()
         provider.forward_step(None, forward)
@@ -1327,7 +1327,11 @@ def test_callbacks_construct_from_registered_model_config(
         dataset_builder = Mock()
         dataset_builder.return_value.build.return_value = (None, None, None)
         monkeypatch.setattr(provider, "BlendedMegatronDatasetBuilder", dataset_builder)
-        provider.train_valid_test_datasets_provider([1, 1, 1], sequence_length=64)
+        # The provider elects the rank that builds the datasets in the TP group it is given.
+        tp_group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+        provider.train_valid_test_datasets_provider(
+            [1, 1, 1], pg_collection=ProcessGroupCollection(tp=tp_group), sequence_length=64
+        )
         assert dataset_config.call_args.kwargs["classification_head"] is binary_head
     else:
         assert build.call_args.kwargs["encoder_config"].num_layers == 2
