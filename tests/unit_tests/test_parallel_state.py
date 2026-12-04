@@ -1,12 +1,19 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import warnings
 from datetime import timedelta
 
 import pytest
 import torch
 
 import megatron.core.parallel_state as ps
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core import process_groups_config
+from megatron.core.process_groups_config import ProcessGroupCollection, ProcessGroupFallbackWarning
 from tests.unit_tests.test_utilities import Utils
 
 rank = Utils.rank
@@ -145,8 +152,10 @@ def test_initialize_model_parallel_with_cp_and_gtp_remat():
 @pytest.mark.flaky
 @pytest.mark.flaky_in_dev
 def test_initialize_and_destroy_model_parallel(order):
-    with pytest.raises(AssertionError):
-        assert ps.initialize_model_parallel(order=order)
+    if not torch.distributed.is_initialized():
+        # initialize_model_parallel() requires torch.distributed to be initialized.
+        with pytest.raises(AssertionError):
+            ps.initialize_model_parallel(order=order)
     Utils.initialize_distributed()
     with pytest.raises(RuntimeError):
         assert ps.initialize_model_parallel(tensor_model_parallel_size=2 * world_size, order=order)
@@ -686,9 +695,12 @@ def test_valid_dynamic_cp_group_sizes():
         ps.get_valid_dynamic_context_parallel_group_sizes(0)
 
 
-@pytest.mark.parametrize("create_on_init", [False, True])
-def test_separate_all_gather_group(create_on_init):
+@pytest.mark.parametrize(
+    "create_on_init, with_collection", [(False, False), (False, True), (True, False)]
+)
+def test_separate_all_gather_group(monkeypatch, create_on_init, with_collection):
     """Initialization returns ordinary groups plus optional AG groups without AG globals."""
+    monkeypatch.setattr(process_groups_config, "_warned_global_process_group_fallbacks", set())
     pg_collection = Utils.initialize_model_parallel(
         context_parallel_size=world_size, create_separate_param_all_gather_groups=create_on_init
     )
@@ -698,7 +710,17 @@ def test_separate_all_gather_group(create_on_init):
     if not create_on_init:
         assert pg_collection.dp_cp_ag is None
         assert pg_collection.expt_dp_ag is None
-        pg_collection.dp_cp_ag, pg_collection.expt_dp_ag = ps.create_all_gather_groups()
+        if with_collection:
+            # The collection form: the groups mirror the collection's, with no fallback.
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", ProcessGroupFallbackWarning)
+                pg_collection.dp_cp_ag, pg_collection.expt_dp_ag = ps.create_all_gather_groups(
+                    pg_collection=pg_collection
+                )
+        else:
+            # Without a collection, the deprecated form reads the global grid.
+            with pytest.warns(ProcessGroupFallbackWarning, match="create_all_gather_groups"):
+                pg_collection.dp_cp_ag, pg_collection.expt_dp_ag = ps.create_all_gather_groups()
     assert pg_collection.dp_cp_ag is not None
     assert torch.distributed.get_process_group_ranks(pg_collection.dp_cp_ag) == (
         torch.distributed.get_process_group_ranks(pg_collection.dp_cp)
@@ -732,6 +754,59 @@ def test_expert_all_gather_group(create_on_init):
     )
     assert pg_collection.expt_dp_ag != pg_collection.expt_dp
     Utils.destroy_model_parallel()
+
+
+# Rank 5 of 8 builds the all-gather groups of an EP2 grid with two distributed-optimizer
+# instances (HSDP) on the fake backend. It prints the ranks of the dense and the expert
+# all-gather group.
+_FAKE_BACKEND_HSDP_ALL_GATHER_GROUPS = """
+import json
+
+import torch
+from torch.testing._internal.distributed.fake_pg import FakeStore
+
+from megatron.core import parallel_state
+from megatron.core.hyper_comm_grid import HyperCommGrid
+from megatron.core.process_groups_config import ProcessGroupCollection
+
+torch.distributed.init_process_group("fake", store=FakeStore(), rank=5, world_size=8)
+grid = HyperCommGrid([2, 2, 2], ["ep", "intra_dp", "inter_dp"])
+pg_collection = ProcessGroupCollection(
+    dp_cp=grid.create_pg(["ep", "intra_dp", "inter_dp"]),
+    intra_dp_cp=grid.create_pg(["ep", "intra_dp"]),
+    ep=grid.create_pg("ep"),
+    expt_dp=grid.create_pg(["intra_dp", "inter_dp"]),
+    intra_expt_dp=grid.create_pg("intra_dp"),
+)
+all_gather_groups = parallel_state.create_all_gather_groups(
+    for_expert_parallelism=True, pg_collection=pg_collection
+)
+print(json.dumps([torch.distributed.get_process_group_ranks(g) for g in all_gather_groups]))
+"""
+
+
+def test_all_gather_groups_of_a_collection_mirror_the_inner_shard_groups():
+    """With HSDP the all-gather groups have the ranks of intra_dp_cp and intra_expt_dp, as the
+    groups of the global form do, not those of dp_cp and expt_dp."""
+    # In a new process: the fake backend takes the place of the default process group, which a
+    # distributed test run has already initialized. HyperCommGrid takes the world size from
+    # WORLD_SIZE when it is set, which is the size of the test run.
+    env = {name: value for name, value in os.environ.items() if name != "WORLD_SIZE"}
+    result = subprocess.run(
+        [sys.executable, "-c", _FAKE_BACKEND_HSDP_ALL_GATHER_GROUPS],
+        cwd=pathlib.Path(__file__).resolve().parents[2],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    dense, expert = json.loads(result.stdout.strip().splitlines()[-1])
+
+    # Rank 5 is EP rank 1 of the second optimizer instance. The dense group spans the EP x
+    # inner DP ranks of that instance, the expert group its inner DP ranks.
+    assert dense == [4, 5, 6, 7]
+    assert expert == [5, 7]
 
 
 def test_process_group_collection_defaults():

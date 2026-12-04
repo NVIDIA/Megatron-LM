@@ -30,6 +30,8 @@ forward output (consumed by pretrain_ts.loss_func):
 
 from __future__ import annotations
 
+import contextlib
+
 import torch
 import torch.nn as nn
 
@@ -43,6 +45,17 @@ try:
     from megatron.core.process_groups_config import ProcessGroupCollection
 except ImportError:
     ProcessGroupCollection = None
+try:
+    from megatron.core.process_groups_config import global_process_group_fallback
+except ImportError:
+    global_process_group_fallback = None
+
+
+def _pg_collection_fallback():
+    """Return the global-grid fallback block, or a no-op one on releases without it."""
+    if global_process_group_fallback is None:
+        return contextlib.nullcontext()
+    return global_process_group_fallback("TSMlpModel", deprecated_in="0.21", removed_in="0.23")
 
 
 class TSMlpModel(MegatronModule):
@@ -95,15 +108,17 @@ class TSMlpModel(MegatronModule):
         self.vp_stage = vp_stage
 
         # The training loop reads model.pg_collection. Use the one the framework passes; otherwise
-        # build the default from the initialized global parallel state (mpu), exactly like mcore's
-        # own TransformerBlock does. On older Megatron without this concept, leave it as-is.
+        # build the default from the initialized global parallel state (mpu), with the same
+        # deprecation warning as mcore's own TransformerBlock. On older Megatron without this
+        # concept, leave it as-is.
         if (
             pg_collection is None
             and ProcessGroupCollection is not None
             and torch.distributed.is_available()
             and torch.distributed.is_initialized()
         ):
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+            with _pg_collection_fallback():
+                pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         self.pg_collection = pg_collection
 
         hidden = config.hidden_size

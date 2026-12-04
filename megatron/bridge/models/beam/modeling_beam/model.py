@@ -49,6 +49,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_submodules,
 )
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
+from megatron.core.process_groups_config import global_process_group_fallback
 from megatron.core.ssm.mlp_layer import MLPLayer
 from megatron.core.tensor_parallel import ColumnParallelLinear
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
@@ -314,7 +315,16 @@ class _BeamSSMaxCoreAttentionMixin:
         if pg_collection is not None and hasattr(pg_collection, "cp"):
             self._beam_cp_group = pg_collection.cp
         else:
-            self._beam_cp_group = parallel_state.get_context_parallel_group(check_initialized=False)
+            registered = parallel_state.get_registered_process_groups()
+            if registered is not None:
+                self._beam_cp_group = registered.cp
+            else:
+                with global_process_group_fallback(
+                    type(self).__name__, "pg_collection", deprecated_in="0.21", removed_in="0.23"
+                ):
+                    self._beam_cp_group = parallel_state.get_context_parallel_group(
+                        check_initialized=False
+                    )
 
     def forward(self, query, key, value, attention_mask, *args, **kwargs):
         """Scale the query on NoPE layers, then run the wrapped core attention."""

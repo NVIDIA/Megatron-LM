@@ -8,7 +8,7 @@ from typing import Literal, Optional
 
 import torch
 
-from megatron.core import dist_checkpointing
+from megatron.core import dist_checkpointing, parallel_state
 from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
@@ -18,7 +18,10 @@ from megatron.core.inference.quantization.utils import (
     quantize_model_to_mxfp8,
     resolve_mxfp8_backend,
 )
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    global_process_group_fallback,
+)
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import get_pg_size, log_single_rank, unwrap_model
 from megatron.training import get_args, get_wandb_writer
@@ -209,8 +212,14 @@ def get_model_for_inference(
     """Initialize model and load checkpoint for inference.
 
     Args:
-        pg_collection: Process groups used to build and load the model. When
-            omitted, the initialized global MPU process groups are used.
+        pg_collection: Process groups used to build and load the model, such as the groups
+            that initialize_megatron() registered,
+            ``parallel_state.get_registered_process_groups()``. Without ModelOpt, omitting it is
+            deprecated: the groups are then built from the global parallel state, with a
+            ProcessGroupFallbackWarning. With ModelOpt, pass the registered groups or omit the
+            argument. Either way the model is built with the global parallel sizes and loaded
+            with the model's own groups, without a warning. Any other collection raises
+            ValueError.
         checkpoint_group: Ranks that collectively form this model replica's
             complete checkpoint view. Defaults to the global process group.
     """
@@ -220,14 +229,22 @@ def get_model_for_inference(
     # The run config was created with ModelOpt settings by inference_config_from_args.
     if getattr(cfg.model, "transformations", None) is not None:
         # The ModelOpt model config is translated with the global parallel sizes.
-        if pg_collection is not None:
+        if (
+            pg_collection is not None
+            and pg_collection is not parallel_state.get_registered_process_groups()
+        ):
             raise ValueError(
                 "Custom inference process groups are not supported by the ModelOpt builder"
             )
         model = build_inference_models(cfg)
+        # Without explicit groups, load_checkpoint takes those of the model, which holds them.
+        pg_collection = None
     else:
         if pg_collection is None:
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+            with global_process_group_fallback(
+                "get_model_for_inference", deprecated_in="0.21", removed_in="0.23"
+            ):
+                pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         tokenizer_config = get_run_config().tokenizer
         builder = get_model_builder(args, tokenizer_config, pg_collection=pg_collection)
         model = builder.build_distributed_models(pg_collection=pg_collection, wrap_with_ddp=False)
@@ -513,6 +530,7 @@ def get_dynamic_inference_engine(
     model: MegatronModule | None = None,
     engine_class: type[DynamicInferenceEngine] | None = None,
     disaggregation_role: Literal["prefill", "decode"] | None = None,
+    pg_collection: Optional[ProcessGroupCollection] = None,
 ) -> DynamicInferenceEngine:
     """Build a dynamic inference engine.
 
@@ -524,10 +542,15 @@ def get_dynamic_inference_engine(
         disaggregation_role: This engine's prefill/decode role when an external
             router (not ``disaggregation_shards``) splits the work; sizes
             role-specific buffers.
+        pg_collection: Process groups to build and load the model on when ``model`` is
+            omitted, such as the groups that initialize_megatron() registered,
+            ``parallel_state.get_registered_process_groups()``. Omitting both is deprecated:
+            get_model_for_inference() then builds the groups from the global parallel state,
+            with a ProcessGroupFallbackWarning.
     """
     args = get_args()
     if model is None:
-        model = get_model_for_inference()
+        model = get_model_for_inference(pg_collection=pg_collection)
     tokenizer = get_tokenizer()
 
     inference_config = get_inference_config_from_model_and_args(model, args)
