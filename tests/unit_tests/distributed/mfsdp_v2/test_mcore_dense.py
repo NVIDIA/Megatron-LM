@@ -42,7 +42,9 @@ from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig, WideResidualConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.transformer.wide_residual_transformer_layer import WideResidualTransformerLayer
-from megatron.training.models.dist_utils import _ddp_wrap
+from megatron.training.models.dist_utils import (
+    prepare_existing_model_chunks_for_distributed_training,
+)
 from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
     run_forward_backward_on_microbatches,
 )
@@ -536,7 +538,9 @@ def test_unpadded_shards_pack_parameter_groups_without_padding(process_group_col
         )
 
 
-def test_modelbuilder_wrap_matches_unsharded_losses(process_group_collection, distributed_setup):
+def test_prepare_distributed_model_matches_unsharded_losses(
+    process_group_collection, distributed_setup
+):
     """ModelBuilder constructs an MFSDP context completed by the training schedule."""
     device = distributed_setup.device
     config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=4)
@@ -556,13 +560,12 @@ def test_modelbuilder_wrap_matches_unsharded_losses(process_group_collection, di
     expected = run_forward_backward_on_microbatches(
         baseline, lambda: baseline(inputs).square().mean(), num_microbatches=2
     )
-    [model] = _ddp_wrap(
+    [model] = prepare_existing_model_chunks_for_distributed_training(
         [layer],
-        False,
-        ddp_config,
-        False,
+        config,
+        process_group_collection,
+        ddp_config=ddp_config,
         use_megatron_fsdp=True,
-        pg_collection=process_group_collection,
     )
     actual = run_forward_backward_on_microbatches(
         model, lambda: model(inputs).square().mean(), num_microbatches=2
