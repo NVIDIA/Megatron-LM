@@ -233,9 +233,12 @@ class LogitsSaverHooks:
         self._tp_dst_rank_global = parallel_state.get_tensor_model_parallel_src_rank()
         self._cp_dst_rank_global = dist.get_global_rank(self.cp_group, 0)
 
+        # Track number of MTP outputs to ignore
         cfg = get_run_config()
         self._micro_batch_size = int(cfg.train.micro_batch_size)
         self._freeze_all_layers = cfg.train.freeze_all_layers
+        self._mtp_num_layers = cfg.model.transformer.mtp_num_layers or 0
+        self._curr_mtp_passes = 0
 
         # Dataset-identity hash + serialised metadata, written as the
         # first member of every batched tar so the student loader can
@@ -380,8 +383,6 @@ class LogitsSaverHooks:
         Args:
             model: Model to instrument. Must own ``output_layer`` (last PP stage).
         """
-        self._mtp_num_layers = model.config.mtp_num_layers or 0
-        self._curr_mtp_passes = 0
         fwd_handle = model.output_layer.register_forward_hook(self._forward_hook)
         self._hook_handles.append(fwd_handle)
         if self._freeze_all_layers:
