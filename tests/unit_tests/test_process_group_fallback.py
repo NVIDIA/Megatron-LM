@@ -3,6 +3,7 @@
 """Deprecated global process-group fallbacks keep working and warn once per owner."""
 
 import logging
+import threading
 import warnings
 from types import SimpleNamespace
 
@@ -128,6 +129,41 @@ def test_warning_hook_that_reaches_the_same_fallback_does_not_recurse():
         warn_global_process_group_fallback("Owner")
     assert len(shown) == 1
     assert "Owner was called without `pg_collection`" in shown[0]
+
+
+def test_an_error_filter_raises_in_a_thread_while_another_raises_for_the_same_fallback(monkeypatch):
+    # A fallback is recorded only once its warning has been shown, so a call that comes while
+    # another thread's warning is raising for the same fallback raises as well.
+    worker_is_warning = threading.Event()
+    main_call_done = threading.Event()
+    warn = warnings.warn
+
+    def warn_slowly_in_the_worker(*args, **kwargs):
+        if threading.current_thread() is worker:
+            worker_is_warning.set()
+            main_call_done.wait(timeout=10)
+        warn(*args, **kwargs)
+
+    def run_worker():
+        with pytest.raises(ProcessGroupFallbackWarning) as raised:
+            warn_global_process_group_fallback("Owner")
+        raised_in_worker.append(raised.value)
+
+    raised_in_worker = []
+    worker = threading.Thread(target=run_worker)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ProcessGroupFallbackWarning)
+        monkeypatch.setattr(warnings, "warn", warn_slowly_in_the_worker)
+        worker.start()
+        try:
+            assert worker_is_warning.wait(timeout=10)
+            with pytest.raises(ProcessGroupFallbackWarning, match="Owner was called without"):
+                warn_global_process_group_fallback("Owner")
+        finally:
+            main_call_done.set()
+            worker.join()
+
+    assert len(raised_in_worker) == 1
 
 
 def test_strict_mode_turns_every_fallback_into_an_error():
@@ -515,6 +551,9 @@ class TestGlobalProcessGroupFallbacks:
         _fallback_warning(record, "SelfAttention")
         # Core attention is handed no collection, so it takes its own fallback and warns as well.
         _fallback_warning(record, "TEDotProductAttention")
+        # So do the linears: handed no collection, each warns for its GTP weight-remat group.
+        _fallback_warning(record, "TERowParallelLinear")
+        _fallback_warning(record, "TELayerNormColumnParallelLinear")
         assert attention.tp_group is None
         assert attention.core_attention._tp_group is None
         # The linears are handed no collection either. With the fallback's all-None collection
@@ -679,6 +718,9 @@ class TestGlobalProcessGroupFallbacks:
                 config, decoder_layer.cross_attention.submodules, layer_number=1
             )
         _fallback_warning(record, "CrossAttention")
+        # The linears are handed no collection, so each warns for its GTP weight-remat group.
+        _fallback_warning(record, "TEColumnParallelLinear")
+        _fallback_warning(record, "TERowParallelLinear")
         assert attention.tp_group is None
         # As for SelfAttention: with the fallback's all-None collection a per-module FP8/FP4
         # recipe would raise for its missing amax group at forward time.

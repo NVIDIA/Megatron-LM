@@ -373,6 +373,8 @@ def test_collection_without_gtp_inclusive_groups_is_accepted():
         "tp_ep_pp",
         "dp_cp",
         "tp_dp_cp",
+        "gtp_remat",
+        "expt_gtp_remat",
     )
     pg_collection = ProcessGroupCollection(**{name: full[name] for name in names})
     with warnings.catch_warnings():
