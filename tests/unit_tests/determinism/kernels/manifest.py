@@ -72,6 +72,7 @@ KERNEL_CONTENT_PATTERNS: Tuple[str, ...] = (
     r"\bcausal_conv1d_(fn|update|update_cuda|varlen_fn|varlen_states|varlen_carry_states|cp)\s*\(",
     r"\b(mamba_chunk_scan_combined\w*|mamba_split_conv1d_scan_combined\w*|selective_state_update|selective_scan_fn)\s*\(",
     r"\b((chunk|fused_recurrent)_gated_delta_(rule|product)\w*|chunk_gdn2|l2_norm|l2norm_(fwd|bwd))\s*\(",
+    r"\b(chunk|fused_recurrent)_kda\w*\s*\(",
     # DeepEP buffers and cuTile kernels.
     r"\bfused_(dispatch|combine)\s*\(|\b\w*buffer\.(low_latency_)?(dispatch|combine)\s*\(",
     r"@ct\.kernel\b|\bct\.launch\s*\(",
@@ -754,6 +755,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "fused_recurrent_gated_delta_rule_update (in-kernel gate), both replayed in "
         "test_ssm_kernels.py. Dynamic-inference prefill runs the GDP chunk scan with a single "
         "Householder update, replayed with M=1 by test_chunk_gated_delta_product_varlen_replays.",
+    ),
+    KernelEntry(
+        name="kimi_k3_kda",
+        sources=("megatron/bridge/models/kimi/modeling_kimi_k3/ops.py",),
+        tests=(K + "test_kimi_k3_kda.py",),
+        kind="dispatch",
+        notes="Dispatches FLA chunk_kda with in-kernel q/k L2 normalization and gate, the safe gate "
+        "with K3's lower bound, the transposed state layout and packed cu_seqlens. On Hopper it "
+        "first drops the BK=32, num_warps=4 config from the chunk_kda_bwd_kernel_wy_dqkg_fused "
+        "autotuner. test_kimi_k3_kda.py replays the forward and every input gradient, batched and "
+        "packed.",
     ),
     KernelEntry(
         name="gdn_pre_gated_delta_rule_fusion",
