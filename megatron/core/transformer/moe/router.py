@@ -589,6 +589,13 @@ class TopKRouter(Router):
                 return 0.0
         return 0.0
 
+    @property
+    def uses_seq_aux_loss(self) -> bool:
+        """Whether this router needs whole-sequence statistics during training."""
+        return (
+            self.training and not self.is_hash_layer and self.get_aux_loss_coeff("seq_aux_loss") > 0
+        )
+
     def is_aux_loss_enabled(self) -> bool:
         """Check if the auxiliary loss is enabled."""
         for aux_loss_type in ["aux_loss", "seq_aux_loss", "global_aux_loss"]:
@@ -695,6 +702,16 @@ class TopKRouter(Router):
         )
         return probs
 
+    @staticmethod
+    def _seq_aux_chunk_stats(scores, routing_map, seq_length, local_tokens_per_expert=None):
+        """Sum scores and unbiased assignments per (sequence, expert) before normalization."""
+        scores = scores.reshape(seq_length, -1)
+        # Keep the partial sums in at least FP32 across chunk boundaries.
+        dtype = torch.float64 if scores.dtype == torch.float64 else torch.float32
+        if local_tokens_per_expert is None:
+            local_tokens_per_expert = routing_map.reshape(seq_length, -1).sum(dim=0)
+        return scores.sum(dim=0, dtype=dtype), local_tokens_per_expert
+
     def _apply_seq_aux_loss(
         self,
         probs: torch.Tensor,
@@ -713,18 +730,16 @@ class TopKRouter(Router):
         to the sum of aux loss for each sequence in the batch. And then we divide the aux
         loss by the batch size to get averaged aux loss.
 
-        local_tokens_per_expert, if given, is ``routing_map.sum(dim=0)`` computed by the fused
-        router for bsz == 1; routing_map is then None.
+        With precomputed counts, each entry represents one (sequence, expert) pair.
+        Scores may already be summed over chunks, with a single row for the entire sequence.
         """
         seq_aux_loss_coeff = self.get_aux_loss_coeff("seq_aux_loss")
         if seq_aux_loss_coeff == 0:
             return probs
 
-        scores_for_aux_loss = scores_for_aux_loss.reshape(seq_length, -1)
+        scores_for_aux_loss = scores_for_aux_loss.reshape(-1, bsz * self.num_experts)
         if routing_map is not None:
             routing_map = routing_map.reshape(seq_length, -1)
-        else:
-            assert bsz == 1, "precomputed tokens per expert need bsz == 1 for the seq aux loss"
 
         aux_loss_groups = self._get_aux_loss_groups(packed_seq_params)
         global_tokens_per_expert, local_num_tokens, total_num_tokens = (
@@ -740,7 +755,11 @@ class TopKRouter(Router):
 
         # local_num_tokens is per-sequence (bsz is folded into the expert dim above) and floors
         # uneven padding, so per-token-loss scaling uses the physical valid-token count instead.
-        num_valid_tokens = routing_map.sum() // self.topk if with_padding_mask else seq_length * bsz
+        if with_padding_mask:
+            counts = routing_map if routing_map is not None else local_tokens_per_expert
+            num_valid_tokens = counts.sum() // self.topk
+        else:
+            num_valid_tokens = seq_length * bsz
 
         aux_loss = (
             switch_load_balancing_loss_func(
@@ -1199,6 +1218,7 @@ class TopKRouter(Router):
         seq_length: int,
         bsz: int,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        seq_aux_stats: Optional[list[torch.Tensor]] = None,
     ):
         """Top-k routing, aux-loss scores and token counts in one TE call.
 
@@ -1234,18 +1254,25 @@ class TopKRouter(Router):
             packed_seq_params=packed_seq_params,
             local_tokens_per_expert=aux_tokens_per_expert,
         )
-        probs = self._apply_seq_aux_loss(
-            probs,
-            scores_for_aux_loss,
-            None,
-            seq_length,
-            bsz,
-            packed_seq_params=packed_seq_params,
-            local_tokens_per_expert=aux_tokens_per_expert,
-        )
+        if seq_aux_stats is None:
+            probs = self._apply_seq_aux_loss(
+                probs,
+                scores_for_aux_loss,
+                None,
+                seq_length,
+                bsz,
+                packed_seq_params=packed_seq_params,
+                local_tokens_per_expert=aux_tokens_per_expert,
+            )
         probs = self._apply_global_aux_loss(
             probs, scores_for_aux_loss, None, local_tokens_per_expert=aux_tokens_per_expert
         )
+        if seq_aux_stats is not None:
+            seq_aux_stats.extend(
+                self._seq_aux_chunk_stats(
+                    scores_for_aux_loss, None, seq_length, aux_tokens_per_expert
+                )
+            )
         return probs, top_indices
 
     def routing(
@@ -1254,6 +1281,7 @@ class TopKRouter(Router):
         padding_mask: Optional[torch.Tensor] = None,
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        seq_aux_stats: Optional[list[torch.Tensor]] = None,
     ):
         """Top-k routing function
 
@@ -1309,7 +1337,9 @@ class TopKRouter(Router):
         if self._use_fused_aux_scores(
             logits, padding_mask, bsz, topk_indices_dtype, observe_router_diagnostics
         ):
-            return self._fused_aux_scores_routing(logits, seq_length, bsz, packed_seq_params)
+            return self._fused_aux_scores_routing(
+                logits, seq_length, bsz, packed_seq_params, seq_aux_stats
+            )
         if self.is_hash_layer:
             assert input_ids is not None, (
                 "input_ids is required for hash-based routing. Pass token IDs through "
@@ -1370,7 +1400,9 @@ class TopKRouter(Router):
         # Hash assignments come from tid2eid, so learned-routing aux losses do not apply.
         aux_loss_enabled = not self.is_hash_layer and self.is_aux_loss_enabled()
         apply_aux_loss = torch.is_grad_enabled() and aux_loss_enabled
-        compute_aux_inputs = self.training and (observe_router_diagnostics or apply_aux_loss)
+        compute_aux_inputs = self.training and (
+            observe_router_diagnostics or apply_aux_loss or seq_aux_stats is not None
+        )
         if compute_aux_inputs:
             score_context = nullcontext() if apply_aux_loss else torch.no_grad()
             with score_context:
@@ -1431,15 +1463,16 @@ class TopKRouter(Router):
                     with_padding_mask=padding_mask is not None,
                     packed_seq_params=packed_seq_params,
                 )
-                probs = self._apply_seq_aux_loss(
-                    probs,
-                    scores_for_aux_loss,
-                    routing_map_for_aux_loss,
-                    seq_length,
-                    bsz,
-                    with_padding_mask=padding_mask is not None,
-                    packed_seq_params=packed_seq_params,
-                )
+                if seq_aux_stats is None:
+                    probs = self._apply_seq_aux_loss(
+                        probs,
+                        scores_for_aux_loss,
+                        routing_map_for_aux_loss,
+                        seq_length,
+                        bsz,
+                        with_padding_mask=padding_mask is not None,
+                        packed_seq_params=packed_seq_params,
+                    )
                 probs = self._apply_global_aux_loss(
                     probs,
                     scores_for_aux_loss,
@@ -1450,6 +1483,10 @@ class TopKRouter(Router):
         # Optionally apply expert bias
         self._apply_expert_bias(routing_map, padding_mask=padding_mask)
 
+        if seq_aux_stats is not None:
+            seq_aux_stats.extend(
+                self._seq_aux_chunk_stats(scores_for_aux_loss, routing_map_for_aux_loss, seq_length)
+            )
         return probs, routing_map
 
     def reset_global_aux_loss_tracker(self):
@@ -1464,6 +1501,7 @@ class TopKRouter(Router):
         padding_mask: Optional[torch.Tensor] = None,
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        seq_aux_stats: Optional[list[torch.Tensor]] = None,
     ):
         """
         Forward pass of the router.
@@ -1527,14 +1565,13 @@ class TopKRouter(Router):
                 logits, self.config.moe_router_force_biased, self.layer_number
             )
 
-        probs, routing_map = self.routing(
+        return self.routing(
             logits,
             padding_mask=padding_mask,
             input_ids=input_ids,
             packed_seq_params=packed_seq_params,
+            **({"seq_aux_stats": seq_aux_stats} if seq_aux_stats is not None else {}),
         )
-
-        return probs, routing_map
 
     def _load_from_state_dict(self, *args, **kwargs):
         """Load the state dict of the router."""
@@ -1717,6 +1754,7 @@ class InferenceTopKRouter(TopKRouter):
         padding_mask: Optional[torch.Tensor] = None,
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        seq_aux_stats: Optional[list[torch.Tensor]] = None,
     ):
         """Simplified forward pass for inference - returns dense tensors only.
 
@@ -1733,7 +1771,11 @@ class InferenceTopKRouter(TopKRouter):
 
         if not InferenceMode.is_active():
             return super().forward(
-                input, padding_mask, input_ids, packed_seq_params=packed_seq_params
+                input,
+                padding_mask,
+                input_ids,
+                packed_seq_params=packed_seq_params,
+                seq_aux_stats=seq_aux_stats,
             )
 
         return self._forward(input, padding_mask, input_ids)

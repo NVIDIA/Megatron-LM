@@ -1663,6 +1663,12 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         )
 
         # Compute outputs for each chunk, preserving sequence-aligned MoE metadata.
+        collect_seq_aux = (
+            getattr(router, "uses_seq_aux_loss", False)
+            and torch.is_grad_enabled()
+            and not InferenceMode.is_active()
+        )
+        score_sums = expert_counts = None
         outputs = []
         for i, (chunk, padding_mask_chunk, input_id_chunk) in enumerate(
             zip(chunks, padding_mask_chunks, input_id_chunks)
@@ -1675,14 +1681,32 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             replay_topk_idx = replay.chunk_indices(i)
             if replay_topk_idx is not None:
                 chunk_moe_kwargs["replay_topk_idx"] = replay_topk_idx
+            if collect_seq_aux:
+                stats = []
+                chunk_moe_kwargs["seq_aux_stats"] = stats
             outputs.append(
                 apply_module(self.mlp)(chunk, padding_mask=padding_mask_chunk, **chunk_moe_kwargs)
             )
+            if collect_seq_aux:
+                scores, counts = stats
+                score_sums = scores if score_sums is None else score_sums + scores
+                expert_counts = counts if expert_counts is None else expert_counts + counts
             replay.after_chunk()
         replay.finish()
 
         # Aggregate chunk outputs, dropping the dummy tokens.
         mlp_output = torch.cat([out for out, _ in outputs], dim=0)[:seq_len]
+        if collect_seq_aux:
+            mlp_output = router._apply_seq_aux_loss(
+                mlp_output,
+                score_sums,
+                None,
+                seq_len + pad,
+                batch_size,
+                with_padding_mask=padding_mask is not None,
+                packed_seq_params=packed_seq_params,
+                local_tokens_per_expert=expert_counts,
+            )
         bias_chunks = [bias for _, bias in outputs if bias is not None]
         # elements in bias_chunks are the same for all chunks, so we can just use the first one
         bias_output = bias_chunks[0] if bias_chunks else None
