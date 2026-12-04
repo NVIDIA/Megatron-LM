@@ -17,7 +17,6 @@
 
 """Shape-only QSA shortcut contracts and optional native CUDA attention parity."""
 
-import os
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -93,27 +92,19 @@ def test_force_sparse_and_long_packed_sequence_keep_original_indexer(
 
 
 @pytest.fixture
-def native_qsa_cuda(tmp_path):
-    """Opt-in one-GPU actual Core/TE constructor, never a synthetic backend."""
-    if os.environ.get("RUN_QSA_CUDA_TESTS") != "1":
-        pytest.skip("Set RUN_QSA_CUDA_TESTS=1 for the native CUDA attention comparison")
-    assert torch.cuda.is_available(), "Explicit native QSA qualification requires CUDA"
+def native_qsa_cuda():
+    """Actual Core/TE constructors on one tensor-parallel rank, never a synthetic backend."""
+    if not torch.cuda.is_available():
+        pytest.skip("The native QSA attention comparison needs CUDA.")
     from megatron.bridge.models.qwen.qwen4_exp_config import Qwen4ExpTransformerConfig
-    from megatron.core import parallel_state
     from megatron.core.models.backends import get_backend_from_config
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     from megatron.core.transformer.spec_utils import ModuleSpec
+    from tests.unit_tests.test_utilities import Utils
 
-    assert (
-        not torch.distributed.is_initialized()
-    ), "Native fixture owns its single-rank process groups"
-    torch.cuda.set_device(0)
-    torch.distributed.init_process_group(
-        "nccl", init_method=(tmp_path / "rendezvous").as_uri(), rank=0, world_size=1
-    )
+    Utils.initialize_model_parallel(1, 1)
     try:
-        parallel_state.initialize_model_parallel(tensor_model_parallel_size=1)
         model_parallel_cuda_manual_seed(173)
         config = Qwen4ExpTransformerConfig(
             num_layers=1,
@@ -170,8 +161,7 @@ def native_qsa_cuda(tmp_path):
         )
         yield module
     finally:
-        parallel_state.destroy_model_parallel()
-        torch.distributed.destroy_process_group()
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("packed", [False, True])
