@@ -5,6 +5,7 @@
 # This source code is licensed under the Apache license found in the
 # LICENSE file in the root directory of this source tree.
 
+import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
@@ -29,6 +30,7 @@ from megatron.core.ssm.mamba_context_parallel import (
 from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_head_geometry
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.cuda_graph_config import cuda_graph_captures_attention
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -60,6 +62,31 @@ try:
     from fla.ops.cp import build_cp_context
 except ImportError:
     build_cp_context = None
+
+if HAVE_FLA:
+    try:
+        from fla.utils import FLA_DISABLE_TENSOR_CACHE
+    except ImportError:
+        # Guarded separately from the block above: an fla build without this symbol is
+        # still a usable fla, and folding the import into that try would downgrade it to
+        # "FLA is not installed". Assume the cache is disabled so we never block a capture
+        # we cannot actually verify - but say so, because that assumption is exactly what
+        # _GDNBase._check_fla_tensor_cache_disabled exists to avoid making silently.
+        FLA_DISABLE_TENSOR_CACHE = True
+        warnings.warn(
+            "fla.utils.FLA_DISABLE_TENSOR_CACHE not found; GDN cannot verify that fla's "
+            "tensor cache is disabled before capturing THD CUDA graphs. Set "
+            "FLA_DISABLE_TENSOR_CACHE=1 manually if you intend to capture.",
+            stacklevel=2,
+        )
+else:
+    FLA_DISABLE_TENSOR_CACHE = True
+
+# Chunk size fla's varlen kernels decompose sequences with. Must track both
+# ``fla.ops.gated_delta_rule.chunk_gated_delta_rule``'s ``chunk_size`` default and
+# ``fla.modules.conv``'s ``BT`` default; the chunk_indices tables we build below are
+# consumed by both.
+_FLA_CHUNK_SIZE = 64
 
 __all__ = [
     "HAVE_FLA",
@@ -257,6 +284,15 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
 
         super().__init__(config)
 
+        # Single-entry ``(cu_seqlens, cpu_mirror)`` cache for static
+        # (CUDA-graph-capturable) cu_seqlens buffers - see _cu_seqlens_cpu_mirror.
+        # The source tensor is kept alive by this reference so ``is`` can never
+        # alias a freed tensor that happens to be reallocated at the same address.
+        self._cu_seqlens_cpu_cache: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        # Config-derived constants for _fixed_shape_chunk_indices, materialized lazily
+        # once the device is known: {(nt_max, device): slot_arange}.
+        self._chunk_slot_cache: dict[tuple, torch.Tensor] = {}
+
         # Attributes from arguments
         self.layer_number = layer_number
         self._pp_layer_offset = pp_layer_offset
@@ -334,6 +370,9 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             "gated_delta_rule",
         )
         self._setup_variant_attrs()
+        self._check_fla_tensor_cache_disabled(
+            config, gdn_backend=getattr(self, "gdn_backend", "fla")
+        )
         for attr in attrs_to_check:
             assert hasattr(self, attr), f"Attribute {attr} for the GDN-family variant is not set"
             assert (
@@ -719,7 +758,15 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         cp_size: int = 1,
         strict_runtime_validation: bool = True,
     ) -> torch.Tensor:
-        """Resolve cu_seqlens for packed sequence all-to-all, handling alignment padding."""
+        """Resolve cu_seqlens for packed sequence all-to-all, handling alignment padding.
+
+        Args:
+            strict_runtime_validation: Whether to run the consistency checks. They read cu_seqlens
+                *values* on the host, so the caller must pass ``False`` while a CUDA
+                graph is being captured. Kept as an explicit argument rather than
+                probing the stream here so the policy lives with the caller and this
+                stays a pure metadata resolver.
+        """
         if cu_seqlens_padded is not None:
             cu_seqlens = cu_seqlens_padded
         else:
@@ -742,6 +789,299 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                 )
 
         return cu_seqlens
+
+    def _fla_varlen_kwargs(
+        self,
+        cu_seqlens: Optional[torch.Tensor],
+        cp_context=None,
+        extra_tokens: int = 0,
+        cu_seqlens_unpadded: Optional[torch.Tensor] = None,
+        cp_size: Optional[int] = None,
+    ) -> dict:
+        """Capture-safe varlen metadata to forward to fla's chunked kernels.
+
+        fla's varlen kernels need a ``[NT, 2]`` ``chunk_indices`` table mapping each
+        chunk slot to ``(sequence index, chunk index within that sequence)``. Left to
+        itself fla builds that table on the host from the *contents* of ``cu_seqlens``
+        (``prepare_chunk_indices``), which CUDA graph capture forbids. This returns
+        whichever of fla's two escape hatches applies:
+
+        * ``chunk_indices``: a device-built, fixed-shape table (see
+          :meth:`_fixed_shape_chunk_indices`). This is the capture-safe path.
+        * ``cu_seqlens_cpu``: a cached CPU mirror, which only removes the D2H half of
+          fla's host build. Eager-only fallback, used when the static THD bounds
+          needed to fix the table's shape are not configured.
+
+        The two are mutually exclusive by fla's own contract: ``cu_seqlens_cpu`` is
+        read only when ``chunk_indices is None`` (``fla/ops/gated_delta_rule/chunk.py``
+        and ``fla/modules/conv/triton/ops.py``), so computing the mirror when a static
+        table exists would be dead work that can additionally fail capture.
+
+        Args:
+            cu_seqlens: The cu_seqlens actually passed to the fla call, i.e. after any
+                caller-side padding. ``None`` (SBHD) returns an empty dict.
+            cp_context: The ``FLACPContext`` passed to the same fla call, if any.
+            extra_tokens: Tokens the caller appended to ``cu_seqlens``'s last sequence
+                beyond the configured static buffer size (conv alignment padding).
+            cu_seqlens_unpadded: The tensor ``cu_seqlens`` was derived from, before those
+                ``extra_tokens`` were added. Required whenever ``extra_tokens`` is
+                non-zero. Passing it lets the CPU mirror be taken from the buffer both
+                call sites share, so the padded variant is host-side arithmetic on a cache
+                hit instead of a second D2H sync that evicts the unpadded entry.
+            cp_size: Active runtime context-parallel group size for the full sequence
+                described by ``cu_seqlens``. Defaults to ``self.config.context_parallel_size``.
+        """
+        assert extra_tokens == 0 or cu_seqlens_unpadded is not None, (
+            "cu_seqlens_unpadded is required when extra_tokens is non-zero, otherwise the "
+            "CPU mirror would double-count the padding."
+        )
+        if cu_seqlens is None:
+            return {}
+
+        # FLA uses cp_context.cu_seqlens but consumes caller-supplied chunk_indices
+        # verbatim. Let FLA derive indices from its rank-local table, never from the
+        # global lengths passed here. (Packed/THD chunkwise CP capture is rejected
+        # upstream in _forward_training before build_cp_context; fixed-length SBHD
+        # chunkwise CP caches a static cp_context and reaches here without host sync.)
+        if cp_context is not None:
+            return {}
+
+        chunk_indices = self._fixed_shape_chunk_indices(
+            cu_seqlens, extra_tokens=extra_tokens, cp_size=cp_size
+        )
+        if chunk_indices is not None:
+            return {"chunk_indices": chunk_indices}
+        if cu_seqlens_unpadded is None:
+            return {"cu_seqlens_cpu": self._cu_seqlens_cpu_mirror(cu_seqlens)}
+        return {
+            "cu_seqlens_cpu": self._cu_seqlens_cpu_mirror(
+                cu_seqlens_unpadded, extra_tokens=extra_tokens
+            )
+        }
+
+    @staticmethod
+    def _check_fla_tensor_cache_disabled(config, gdn_backend: str = "fla") -> None:
+        """Reject CUDA graph capture of GDN while fla's tensor cache is live.
+
+        ``fla.ops.utils.prepare_chunk_offsets`` is ``@tensor_cache``'d on argument
+        identity, and it produces the ``chunk_offsets`` that fla's ``h``/``dh`` writer
+        kernels index with. Static THD packing reuses one ``cu_seqlens`` tensor object
+        across warmup/capture/replay, which is exactly the cache-hit condition: the hit
+        elides those device kernels from the graph and freezes ``chunk_offsets`` at the
+        warmup packing, while the ``chunk_indices`` table supplied by
+        :meth:`_fla_varlen_kwargs` is recomputed from the real packing on every replay.
+        The two then disagree and fla's ``row == chunk_offsets[seq] + intra`` invariant -
+        which the reader kernels rely on to index ``h`` - silently breaks.
+
+        This has to be an error rather than a documentation note: the failure mode is a
+        slowly diverging loss, with no crash and no warning. It is checked at construction
+        rather than at capture time because everything it reads is known before the model
+        is built, and because raising inside a live ``cudaStreamBeginCapture`` region
+        aborts the capture and surfaces as an unrelated downstream error.
+
+        Both predicates mirror ``TransformerConfig.__post_init__``: the THD one guards the
+        sibling ``--thd-max-packed-sequences`` requirement, and the capture one is its
+        ``cuda_graph_captures_attention``. Reusing them keeps the two checks from drifting.
+        """
+        if FLA_DISABLE_TENSOR_CACHE:
+            return
+
+        # Only FLA's recurrence kernels (chunk_gated_delta_rule / chunk_kda) call
+        # @tensor_cache'd prepare_chunk_offsets. FLA's causal_conv1d uses chunk_indices
+        # directly without @tensor_cache, and transformer_engine / torch backends never
+        # invoke FLA's recurrence. Check the resolved per-layer backend (defaulting to
+        # "fla" for variants such as KDA that always use FLA regardless of
+        # config.gdn_kernel_backend).
+        if gdn_backend != "fla":
+            return
+
+        # SBHD is unaffected. fla only calls the @tensor_cache'd prepare_chunk_offsets on
+        # the varlen branch (``cu_seqlens is None`` -> ``chunk_offsets = None`` in
+        # fla/ops/common/chunk_delta_h.py), and with cu_seqlens None it never builds a
+        # chunk_indices table for those offsets to desynchronize from. So there is nothing
+        # to freeze, and SBHD capture must keep working without the environment variable.
+        is_thd = config.sequence_packing_scheduler is not None or config.dynamic_context_parallel
+        if not is_thd:
+            return
+
+        if not cuda_graph_captures_attention(config):
+            return
+
+        raise RuntimeError(
+            "GDN: capturing attention into a THD CUDA graph requires "
+            "FLA_DISABLE_TENSOR_CACHE=1. fla's @tensor_cache on prepare_chunk_offsets would "
+            "freeze chunk_offsets at the warmup packing and silently desynchronize it from "
+            "the chunk_indices recomputed on each replay, diverging the loss with no crash. "
+            "Set the environment variable before starting training, or drop attn from "
+            "--cuda-graph-modules."
+        )
+
+    def _cu_seqlens_cpu_mirror(
+        self, cu_seqlens: torch.Tensor, extra_tokens: int = 0
+    ) -> torch.Tensor:
+        """Return a CPU mirror of ``cu_seqlens``, without syncing during capture.
+
+        Eager-only fallback used by :meth:`_fla_varlen_kwargs` when the static THD
+        bounds are not configured. It removes the D2H half of fla's host-side
+        ``prepare_chunk_indices`` build, but not the H2D copy of the resulting table, so
+        it is *not* sufficient for CUDA graph capture.
+
+        Precondition: never called while capturing. :meth:`_fla_varlen_kwargs` only
+        reaches this fallback when :meth:`_fixed_shape_chunk_indices` returned ``None``,
+        and that raises under capture rather than returning ``None``. The ``.cpu()``
+        below would otherwise be an illegal D2H sync.
+
+        The cache holds a strong reference to the source tensor and compares with ``is``,
+        mirroring the contract of fla's own ``@tensor_cache``. Keying on bare ``id()``
+        would be unsafe: nothing keeps the source alive, so a freed tensor's address can
+        be reused by a new one and return a stale mirror.
+
+        Args:
+            cu_seqlens: Tensor to mirror. Callers pass the *unpadded* buffer so repeated
+                calls within a forward hit the same cache entry.
+            extra_tokens: Tokens the caller appended to the last sequence. Applied to a
+                copy of the cached mirror with host-side arithmetic, so a padded variant
+                costs no extra D2H sync and does not evict the unpadded entry.
+        """
+        cached = self._cu_seqlens_cpu_cache
+        if cached is not None and cached[0] is cu_seqlens:
+            cpu_mirror = cached[1]
+        else:
+            cpu_mirror = cu_seqlens.cpu()
+            self._cu_seqlens_cpu_cache = (cu_seqlens, cpu_mirror)
+        if extra_tokens:
+            cpu_mirror = cpu_mirror.clone()
+            cpu_mirror[-1] += extra_tokens
+        return cpu_mirror
+
+    def _fixed_shape_chunk_indices(
+        self,
+        cu_seqlens: torch.Tensor,
+        extra_tokens: int = 0,
+        chunk_size: int = _FLA_CHUNK_SIZE,
+        cp_size: Optional[int] = None,
+    ) -> Optional[torch.Tensor]:
+        """Device-side, fixed-shape ``chunk_indices`` for fla's varlen kernels.
+
+        fla's chunked varlen kernels need a ``[NT, 2]`` table mapping each chunk slot to
+        ``(sequence index, chunk index within that sequence)``. fla builds it on the host
+        from the *contents* of ``cu_seqlens`` (``prepare_chunk_indices``), which is fatal
+        for CUDA graphs twice over:
+
+        1. the build itself is a host<->device round trip that capture forbids
+           (supplying ``cu_seqlens_cpu`` only removes the D2H half; the result is still
+           H2D-copied back);
+        2. even if it were capture-safe, ``NT`` and the table contents would be frozen at
+           capture time, while the static ``cu_seqlens`` buffer is refilled with a
+           *different* packing on every replay - so the graph would silently compute the
+           wrong chunk decomposition.
+
+        This builds the same table entirely with device ops and at a fixed ``NT_max``
+        upper bound, so the shape (and therefore the Triton grid) is a capture-time
+        constant while the *values* are recomputed by the replayed kernels from whatever
+        ``cu_seqlens`` holds. Note the name: only the *shape* is fixed, not the contents.
+
+        Slots past the real chunk count are pointed at sequence 0 with an intra-chunk
+        index beyond any possible sequence length, so every masked load/store in fla's
+        kernels (all gated on ``o_t < T``) turns them into no-ops. Real rows stay packed
+        contiguously from row 0 in sequence order, preserving fla's
+        ``row == chunk_offsets[seq] + intra`` invariant and keeping the padding rows
+        trailing (which ``chunk_o``'s unmasked ``h``/``dh`` loads rely on to stay in
+        bounds).
+
+        This is only needed for THD/varlen. In SBHD ``cu_seqlens`` is ``None``, fla never
+        builds the table at all, and ``NT`` is ``cdiv(T, BT)`` - a pure function of the
+        static tensor shape - so SBHD capture was always safe. The one exception is SBHD
+        with GDN chunkwise CP, which synthesizes a non-``None`` ``cu_seqlens``; that case
+        is filtered out by the CP guard in :meth:`_fla_varlen_kwargs` before reaching here.
+
+        Args:
+            cu_seqlens: The cu_seqlens the fla call will run on.
+            extra_tokens: Tokens the caller appended beyond the configured static buffer
+                size (conv alignment padding). Folded into the ``NT_max`` bound, since
+                under-sizing it silently drops chunks: ``NT`` is the Triton grid, so
+                surplus chunks are simply never launched.
+            chunk_size: Must match the chunk size the consuming fla kernel uses.
+            cp_size: Active runtime context-parallel group size for the full sequence
+                described by ``cu_seqlens``. Defaults to ``self.config.context_parallel_size``.
+
+        Returns:
+            The ``[NT_max, 2]`` table, or ``None`` when the static THD bounds are unknown,
+            in which case the caller lets fla build the table itself (eager-only path).
+        """
+        max_num_seqs = getattr(self.config, 'thd_max_packed_sequences', None)
+        if max_num_seqs is None:
+            max_num_seqs = getattr(self.config, 'cuda_graph_thd_max_packed_sequences', None)
+        max_seqlen = getattr(self.config, 'max_seqlen_per_dp_cp_rank', None)
+        if max_num_seqs is None or max_seqlen is None:
+            if torch.cuda.is_current_stream_capturing():
+                # TransformerConfig.__post_init__ already refuses this at startup for the
+                # supported launch paths ("THD CUDA Graph requires
+                # --thd-max-packed-sequences to be set"). This backstop only fires for
+                # callers that capture with cuda_graph_impl="none", e.g. an external or
+                # hand-rolled graph around the module.
+                raise RuntimeError(
+                    "GDN: cannot build a capture-safe chunk_indices table without "
+                    "thd_max_packed_sequences and max_seqlen_per_dp_cp_rank; see the "
+                    "THD CUDA Graph requirements validated in "
+                    "TransformerConfig.__post_init__."
+                )
+            return None
+
+        # Chunkwise CP never reaches here (see the CP guard in _fla_varlen_kwargs), so
+        # cu_seqlens spans the full global sequence across the active CP group. Under
+        # dynamic CP the runtime cp_size can differ from config.context_parallel_size
+        # (including being larger when static CP is 1), so prefer the runtime cp_size
+        # when supplied to avoid under-sizing NT_max and silently dropping chunks.
+        effective_cp_size = (
+            int(self.config.context_parallel_size) if cp_size is None else int(cp_size)
+        )
+        total_t = int(max_seqlen) * effective_cp_size + int(extra_tokens)
+        # Each sequence wastes at most one partial chunk, so the total chunk
+        # count never exceeds ceil(total_t / chunk_size) + num_sequences.
+        nt_max = (total_t + chunk_size - 1) // chunk_size + int(max_num_seqs)
+
+        lens = cu_seqlens[1:] - cu_seqlens[:-1]
+        n_seq = lens.shape[0]
+        assert 0 < n_seq <= int(max_num_seqs), (
+            f"GDN: cu_seqlens has {n_seq} packed sequences, expected 1..{int(max_num_seqs)}; "
+            f"NT_max would be invalid for chunk_indices."
+        )
+        n_chunks = (lens + (chunk_size - 1)).div(chunk_size, rounding_mode='floor').to(torch.int64)
+        # offsets[i] = first chunk slot owned by sequence i; offsets[-1] = total.
+        # Bit-identical to fla's prepare_chunk_offsets, which the h/dh writer kernels
+        # index with - this is what keeps `row == chunk_offsets[seq] + intra` true.
+        offsets = torch.nn.functional.pad(n_chunks.cumsum(0), (1, 0))
+        slot = self._chunk_slot_arange(nt_max, cu_seqlens.device)
+        # searchsorted over offsets[1:] maps a slot to its owning sequence; slots
+        # past the last boundary come back as n_seq, which flags them unused.
+        seg_id = torch.searchsorted(offsets[1:].contiguous(), slot, right=True)
+        valid = seg_id < n_seq
+        seg_id = seg_id.clamp(max=n_seq - 1)
+        intra = slot - offsets[seg_id]
+        seg_id = torch.where(valid, seg_id, 0)
+        intra = torch.where(valid, intra, nt_max)
+        return torch.stack([seg_id, intra], 1).to(cu_seqlens)
+
+    def _chunk_slot_arange(self, nt_max: int, device: torch.device) -> torch.Tensor:
+        """Cached ``arange(nt_max)`` used as the chunk-slot axis.
+
+        ``nt_max`` is a config-derived constant, so this tensor is identical on every
+        forward of every microbatch. Only *shape*-invariant state is cached here - the
+        table itself is deliberately never cached, because its values depend on the
+        contents of a ``cu_seqlens`` buffer that is refilled every microbatch.
+        """
+        key = (nt_max, device)
+        slot = self._chunk_slot_cache.get(key)
+        if slot is not None:
+            return slot
+        slot = torch.arange(nt_max, device=device, dtype=torch.int64)
+        if not torch.cuda.is_current_stream_capturing():
+            # Do not cache an allocation made inside a graph's private memory pool:
+            # that storage is not valid for use outside the graph. A cold cache during
+            # capture just means one extra (capturable) arange per replay.
+            self._chunk_slot_cache[key] = slot
+        return slot
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None, tp_group=None):
         """Provide a sharded state dictionary for distributed checkpointing."""
