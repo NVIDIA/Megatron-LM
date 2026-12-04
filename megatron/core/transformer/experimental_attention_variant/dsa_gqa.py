@@ -26,6 +26,10 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
     DSAIndexerLossLoggingHelper,
 )
+from megatron.core.transformer.experimental_attention_variant.dsa_layout import (
+    build_zigzag_allgather_cp_key_reorder,
+    normalize_cp_comm_type,
+)
 from megatron.core.transformer.experimental_attention_variant.dsa_min_memory import (
     _apply_rope_at_positions,
     _module_weight,
@@ -37,6 +41,7 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import capped_causal_attention_fraction, causal_window_max_keys
+from megatron.core.utils import get_pg_size
 
 # pylint: disable=line-too-long,missing-class-docstring,missing-function-docstring
 
@@ -662,6 +667,7 @@ class DSGQACoreAttention(MegatronModule):
             "remains available for DSA over MLA."
         )
         self.layer_number = layer_number
+        self.cp_comm_type = normalize_cp_comm_type(cp_comm_type)
         self.indexer = build_module(submodules.indexer, config=config, pg_collection=pg_collection)
         self.dense_core_attention = None
         if (
@@ -884,6 +890,13 @@ class DSGQACoreAttention(MegatronModule):
                 "dsa_fwd_use_dense_attn uses dense indexer loss; do not set "
                 "dsa_indexer_use_sparse_loss."
             )
+        pg_collection = getattr(self.indexer, "pg_collection", None)
+        cp_group = getattr(pg_collection, "cp", None)
+        cp_size = get_pg_size(cp_group)
+        if cp_size > 1:
+            assert (
+                getattr(self, "cp_comm_type", "p2p") == "allgather"
+            ), "DSA-GQA context parallelism currently supports cp_comm_type='allgather' only."
         # No quantization check here. The min-memory kernels read indexer.linear_q and
         # linear_k as raw tensors, which is what an FP8 parameter would break; the indexer
         # builds and runs both under get_fp8_disabled_context, so they keep a high-precision
@@ -927,9 +940,18 @@ class DSGQACoreAttention(MegatronModule):
                 attention_bias=attention_bias,
                 packed_seq_params=packed_seq_params,
             )
+            indexer_key = key.detach()
+            if cp_size > 1:
+                with torch.no_grad():
+                    kv_reorder_idx = build_zigzag_allgather_cp_key_reorder(
+                        indexer_key.size(0), cp_size, query.device
+                    )
+                    indexer_key = gather_from_sequence_parallel_region(
+                        indexer_key, group=cp_group
+                    ).index_select(0, kv_reorder_idx)
             indexer_loss = dsa_dense_indexer_loss(
                 query=query.detach(),
-                key=key.detach(),
+                key=indexer_key,
                 hidden_states=hidden_states.detach(),
                 indexer=self.indexer,
                 softmax_scale=self.softmax_scale,
@@ -943,10 +965,21 @@ class DSGQACoreAttention(MegatronModule):
                 raw_loss=indexer_loss / indexer_loss_coeff,
                 layer_number=self.layer_number,
                 num_layers=self.config.num_layers,
+                avg_group=cp_group if cp_size > 1 else None,
             )
             return DSAIndexerLossAutoScaler.apply(output, indexer_loss)
 
         del attention_mask
+        if cp_size > 1:
+            kv_reorder_idx = build_zigzag_allgather_cp_key_reorder(
+                key.size(0), cp_size, query.device
+            )
+            key = gather_from_sequence_parallel_region(key, group=cp_group).index_select(
+                0, kv_reorder_idx
+            )
+            value = gather_from_sequence_parallel_region(value, group=cp_group).index_select(
+                0, kv_reorder_idx
+            )
         if not torch.is_grad_enabled():
             return dsa_min_memory_gqa_forward_only(
                 query=query,
@@ -1007,6 +1040,7 @@ class DSGQACoreAttention(MegatronModule):
             raw_loss=indexer_loss / indexer_loss_coeff,
             layer_number=self.layer_number,
             num_layers=self.config.num_layers,
+            avg_group=cp_group if cp_size > 1 else None,
         )
         return DSAIndexerLossAutoScaler.apply(output, indexer_loss)
 
