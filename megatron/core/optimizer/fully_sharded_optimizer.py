@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """MCore optimizer wrapper for experimental Megatron-FSDP v2."""
 
@@ -93,12 +93,19 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         self.is_stub_optimizer = optimizer is None
         self._casted_grads = []
         # Main weights and optimizer state live on the host from zero_grad() (the start of a
-        # training step, after any checkpoint load) until prepare_grads() before the next update.
+        # training step, after any checkpoint load) until the end of the step's backward. The
+        # first update waits for the copies back, so they overlap the gradient norm and clipping.
         self._host_offload = (
             OptimizerStateHostOffload(optimizer)
             if self.ddp_config.megatron_fsdp_offload_optimizer_state and optimizer is not None
             else None
         )
+        if self._host_offload is not None:
+            # Start the reload when the step's backward work has been enqueued, so the copies
+            # overlap the last gradient reductions instead of delaying the optimizer step.
+            for model_chunk in self.model_chunks:
+                if hasattr(model_chunk, "register_pre_grad_sync_hook"):
+                    model_chunk.register_pre_grad_sync_hook(self._host_offload.prefetch)
         # Offloads (one per training step) after which to release the cached memory: through
         # the CUDA graph capture step.
         graph_config = self.model_chunks[0].config
@@ -457,14 +464,16 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
 
     @override
     def prepare_grads(self) -> bool:
-        """Reload offloaded state, then prepare gradients as usual.
+        """Start reloading offloaded state, then prepare gradients as usual.
 
-        A ChainedOptimizer prepares every optimizer before stepping any of them. Parameters of
-        one FSDP parameter group can belong to different chained optimizers (for example Muon
-        for matrices and Adam for the rest), which share that group's main weights, so all of
-        them must be resident before the first step.
+        The gradient norm and clipping that follow read only gradients, so they do not wait
+        for the copies; ``step_with_ready_grads()`` does. Parameters of one FSDP parameter
+        group can belong to different chained optimizers (for example Muon for matrices and
+        Adam for the rest), which share that group's main weights, so the first update waits
+        for every optimizer's reload (see ``OptimizerStateHostOffload.reload``).
         """
-        self.reload_offloaded_state()
+        if self._host_offload is not None:
+            self._host_offload.prefetch()
         return super().prepare_grads()
 
     def reload_offloaded_state(self) -> None:

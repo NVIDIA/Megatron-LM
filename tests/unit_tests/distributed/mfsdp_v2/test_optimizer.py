@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Unit tests for Megatron-FSDP optimizer behavior."""
 
@@ -242,7 +242,11 @@ def test_host_offload_matches_resident_training(distributed_setup, placements):
     """Offloading main weights and Adam state between steps should not change training.
 
     Weights and biases go to separate optimizers, as with chained Muon and Adam: both share each
-    FSDP parameter group's main weights, so both are reloaded before either steps.
+    FSDP parameter group's main weights, so both are reloaded before either steps. The steps
+    alternate how the state comes back: a synchronous reload, a prefetch of every instance with
+    each one reloaded, a skipped update after the prefetches (the next offload must still free
+    the state), and a prefetch of every instance with only the first one reloaded, which must
+    wait for all of them.
     """
     world_size = distributed_setup.world_size
     device = distributed_setup.device
@@ -268,9 +272,9 @@ def test_host_offload_matches_resident_training(distributed_setup, placements):
     host_offloads = [OptimizerStateHostOffload(optimizer) for optimizer in offload_optimizers]
     parameter_groups = (*offload_model.fc1.parameter_groups, *offload_model.fc2.parameter_groups)
     torch.manual_seed(7 + torch.distributed.get_rank())
-    inputs = torch.randn(4, 6, 8, device=device, dtype=torch.bfloat16)
+    inputs = torch.randn(5, 6, 8, device=device, dtype=torch.bfloat16)
 
-    for x in inputs:
+    for step, x in enumerate(inputs):
         losses = []
         for model, optimizers, offloads in (
             (resident_model, resident_optimizers, []),
@@ -292,10 +296,18 @@ def test_host_offload_matches_resident_training(distributed_setup, placements):
                                 assert local.untyped_storage().nbytes() == 0
             loss = model(x).float().sum()
             loss.backward()
-            for offload in offloads:
-                offload.reload()
-            for optimizer in optimizers:
-                optimizer.step()
+            mode = step % 4
+            if mode > 0:
+                for offload in offloads:
+                    offload.prefetch()
+            if mode == 0 or mode == 1:
+                for offload in offloads:
+                    offload.reload()
+            elif mode == 3 and offloads:
+                offloads[0].reload()
+            if mode != 2:
+                for optimizer in optimizers:
+                    optimizer.step()
             losses.append(loss.detach())
         torch.testing.assert_close(losses[0], losses[1], rtol=0, atol=0)
 
