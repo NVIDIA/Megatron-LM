@@ -30,8 +30,8 @@ def _padded_controller_logits(values: tuple[float, ...]) -> torch.Tensor:
 @pytest.mark.parametrize("fp32_residual", [False, True], ids=("bf16_residual", "fp32_residual"))
 @pytest.mark.parametrize(
     "stream_width,backward_tile",
-    [(256, (64, 128)), (1024, (16, 512))],
-    ids=("shared_tile", "wide_backward_tile"),
+    [(256, (64, 128)), (1024, (16, 512)), (1408, (16, 512)), (2048, (16, 512)), (2688, (16, 512))],
+    ids=("shared_tile", "wide_backward_tile", "tiny", "small", "medium"),
 )
 def test_fused_streamwise_read_write_replays_fwd_bwd(
     with_retention, fp32_residual, stream_width, backward_tile
