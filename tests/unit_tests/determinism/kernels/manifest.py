@@ -1442,6 +1442,38 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "several images with the input and parameter gradients under "
         "torch.use_deterministic_algorithms(True), as --deterministic-mode sets it.",
     ),
+    # ---------------------------------------------------------------- Qwen4-Exp (megatron.bridge)
+    KernelEntry(
+        name="qwen4_exp_grouped_rmsnorm",
+        sources=("megatron/bridge/models/qwen/modeling_qwen4_exp/norms.py",),
+        tests=(K + "test_qwen4_exp_kernels.py",),
+        kind="triton",
+        notes="Zero-centered RMSNorm of each residual stream, adapted from Megatron-LM PR #7553: "
+        "a fixed-tile forward kernel, a row-split backward that writes FP32 norm-gain partials, "
+        "and a fixed-order reduction of those partials (no atomics). The replay covers BF16 and "
+        "FP32 gains with the input and gain gradients.",
+    ),
+    KernelEntry(
+        name="qwen4_exp_sparse_attention",
+        sources=(
+            "megatron/bridge/models/qwen/modeling_qwen4_exp/qsa.py",
+            "megatron/bridge/models/qwen/modeling_qwen4_exp/qsa_selection.py",
+        ),
+        tests=(K + "test_qwen4_exp_kernels.py",),
+        kind="torch.compile",
+        notes="Qwen Sparse Attention runs compiled FlexAttention over the selected key blocks; the "
+        "replay covers the output and the query, key and value gradients, batched and packed. The "
+        "detached indexer mean-pools block keys with an FP32 index_add_ and packs the top-k blocks "
+        "into bitsets with an integer scatter_add_; that replay runs under "
+        "torch.use_deterministic_algorithms(True), as --deterministic-mode sets it.",
+    ),
+    KernelEntry(
+        name="qwen4_exp_frozen_ep_ngram_lookup",
+        sources=("megatron/bridge/models/qwen/modeling_qwen4_exp/ep_ngram_embedding.py",),
+        kind="torch-op",
+        exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
+        "index_select and index_copy_ without arithmetic: exact regardless of order.",
+    ),
 )
 
 
