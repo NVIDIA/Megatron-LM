@@ -364,6 +364,60 @@ async def test_multimodal_hashes_keep_text_affinity_independent():
     )
 
 
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        pytest.param([1, 9, 2, 3, 4, 5, 6, 7], id="compact"),
+        pytest.param([1, 9, 9, 9, 9, 2, 3, 4, 5, 6, 7], id="expanded"),
+        pytest.param([1, 9, 9, 2, 8, 8, 8, 3, 4, 5, 6, 7, 7, 7], id="two-media-and-real-repeats"),
+        pytest.param([9, 9, 1, 2, 3, 4, 5, 6], id="leading-media"),
+    ],
+)
+async def test_client_and_coordinator_hash_every_prompt_alike(prompt):
+    """The client and the coordinator hash every prompt alike."""
+    from tests.unit_tests.inference.coordinator_test_utils import make_coordinator_direct
+
+    expandable = [8, 9]
+    client, fake_socket = _configured_client()
+    coordinator = make_coordinator_direct(expandable_token_ids=expandable)
+
+    client.add_request(
+        prompt,
+        SamplingParams(),
+        multi_modal_data={"image": b"jpeg", "expandable_token_ids": expandable},
+    ).cancel()
+
+    assert _hash_frame(fake_socket) == coordinator.compute_request_hashes(prompt)
+
+
+async def test_client_collapses_expanded_media_to_the_compact_hashes():
+    client, fake_socket = _configured_client()
+    media = {"image": b"jpeg", "expandable_token_ids": [9]}
+
+    client.add_request([1, 9, 2, 3, 4, 5, 6, 7], SamplingParams(), multi_modal_data=media).cancel()
+    compact = _hash_frame(fake_socket)
+    client.add_request(
+        [1, 9, 9, 9, 9, 2, 3, 4, 5, 6, 7], SamplingParams(), multi_modal_data=media
+    ).cancel()
+    expanded = _hash_frame(fake_socket)
+
+    assert len(compact) == 2
+    assert expanded == compact
+
+
+async def test_expandable_token_ids_are_not_sent_to_the_coordinator_as_media_metadata():
+    client, fake_socket = _configured_client()
+
+    client.add_request(
+        list(range(8)),
+        SamplingParams(),
+        multi_modal_data={"image": b"jpeg", "expandable_token_ids": [9]},
+    ).cancel()
+
+    frames = fake_socket.send_multipart.call_args.args[0]
+    assert "expandable_token_ids" not in msgpack.unpackb(frames[0], raw=False)[3]
+
+
 async def test_media_bytes_travel_in_their_own_frame():
     """Media rides in a body frame; only its bounded descriptor is metadata.
 

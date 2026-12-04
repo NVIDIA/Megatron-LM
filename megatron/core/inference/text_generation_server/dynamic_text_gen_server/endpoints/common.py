@@ -28,6 +28,28 @@ def generation_finish_reason(result: dict) -> str:
     return "length" if requested is not None and generated >= requested else "stop"
 
 
+def get_token_id(tokenizer, token: str) -> Optional[int]:
+    """Token ID of a token string, or None if the tokenizer does not define it."""
+    hf_tokenizer = getattr(getattr(tokenizer, "_tokenizer", None), "tokenizer", None)
+    tokenizer = hf_tokenizer if hf_tokenizer is not None else tokenizer
+    if not hasattr(tokenizer, "convert_tokens_to_ids"):
+        return None
+    token_id = tokenizer.convert_tokens_to_ids(token)
+    if token_id is None or token_id == getattr(tokenizer, "unk_token_id", None):
+        return None
+    return int(token_id)
+
+
+def get_media_token_ids(tokenizer, multimodal_prompt_config) -> set[int]:
+    """Model token IDs of the image and video placeholders the engine expands."""
+    token_ids = {
+        get_token_id(tokenizer, multimodal_prompt_config.get_spec(modality).model_token)
+        for modality in ("image", "video")
+    }
+    token_ids.discard(None)
+    return token_ids
+
+
 def abort_requests(client: "InferenceClient", request_ids: Iterable[int], reason: str) -> None:
     """Tell the coordinator to stop generating the given requests.
 

@@ -22,6 +22,7 @@ from megatron.core.inference.inference_request import (
     Status,
     compute_block_hashes_batched,
     compute_media_cache_key,
+    compute_routing_block_hashes,
     deserialize_ndarray,
     deserialize_tensor,
     normalize_media_cache_keychain,
@@ -336,6 +337,47 @@ def test_compute_block_hashes_batched():
     assert compute_block_hashes_batched(
         tokens, block_size=4, cache_salt={0: "a", 1: "b"}
     ) != compute_block_hashes_batched(tokens, block_size=4, cache_salt={0: combined_salt})
+
+
+def test_serialize_multimodal_data_keeps_valid_expandable_token_ids_sorted():
+    serialized = serialize_multimodal_data({"image": b"jpeg", "expandable_token_ids": {9, 8}})
+    assert serialized["expandable_token_ids"] == [8, 9]
+
+
+@pytest.mark.parametrize("bad", [9, "ab", [1.5], [True]])
+def test_serialize_multimodal_data_rejects_malformed_expandable_token_ids(bad):
+    with pytest.raises(TypeError, match="expandable_token_ids"):
+        serialize_multimodal_data({"image": b"jpeg", "expandable_token_ids": bad})
+
+
+def test_routing_hashes_without_expandable_tokens_are_the_plain_block_hashes():
+    tokens = [7, 7, 7, 7, 1, 2, 3, 4, 5]
+    plain = compute_block_hashes_batched(torch.tensor(tokens, dtype=torch.int64), block_size=4)
+    assert compute_routing_block_hashes(tokens, 4) == plain
+    assert compute_routing_block_hashes(tokens, 4, set()) == plain
+    assert compute_routing_block_hashes(torch.tensor(tokens), 4, {99}) == plain
+
+
+def test_routing_hashes_collapse_runs_of_expandable_tokens_only():
+    compact = [1, 9, 2, 3, 4, 5, 6, 7]
+    expanded = [1, 9, 9, 9, 9, 2, 3, 4, 5, 6, 7]
+    assert compute_routing_block_hashes(expanded, 4, {9}) == compute_routing_block_hashes(
+        compact, 4, {9}
+    )
+    assert compute_routing_block_hashes(expanded, 4) != compute_routing_block_hashes(compact, 4)
+
+    repeated = [5, 5, 5, 5, 1, 2, 3, 4]
+    assert compute_routing_block_hashes(repeated, 4, {9}) == compute_block_hashes_batched(
+        torch.tensor(repeated, dtype=torch.int64), block_size=4
+    )
+
+
+def test_routing_hashes_keep_separate_media_items_distinct():
+    one_image = [1, 9, 2, 3, 4, 5, 6, 7]
+    two_images = [1, 9, 2, 9, 4, 5, 6, 7]
+    assert compute_routing_block_hashes(one_image, 4, {9}) != compute_routing_block_hashes(
+        two_images, 4, {9}
+    )
 
 
 def _salted_hashes(salt, num_tokens=16, block_size=4):

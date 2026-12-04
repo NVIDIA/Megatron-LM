@@ -166,6 +166,27 @@ def test_dynamic_video_embedding_counts_group_by_video():
 
 
 @pytest.mark.internal
+def test_omni_wrapper_reads_temporal_patch_size_from_a_registered_vision_module():
+    class _Vision(torch.nn.Module):
+        temporal_patch_dim = 2
+
+    class _Model(torch.nn.Module):
+        image_token_index = -200
+        patch_dim = 16
+
+        def __init__(self):
+            super().__init__()
+            self.vision_model = _Vision()
+
+    wrapper = object.__new__(NemotronOmniInferenceWrapper)
+    wrapper.multimodal_prompt_config = NemotronOmniInferenceWrapper.multimodal_prompt_config
+    wrapper.model = _Model()
+    wrapper._cache_model_attributes()
+
+    assert wrapper._temporal_patch_size == 2
+
+
+@pytest.mark.internal
 def test_nemotron_video_expansion_adds_timestamped_tubelet_wrappers():
     wrapper = object.__new__(NemotronOmniInferenceWrapper)
     wrapper.multimodal_prompt_config = MultimodalPromptConfig(

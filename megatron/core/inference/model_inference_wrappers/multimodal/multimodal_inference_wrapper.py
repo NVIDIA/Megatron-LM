@@ -76,6 +76,37 @@ class MultimodalInferenceWrapperMixin:
             f"Tokenizer does not define {spec.model_token!r} as one nonnegative token."
         )
 
+    def get_embedding_tokens_per_media_item(
+        self, num_tiles=None, imgs_sizes=None, num_frames=None
+    ) -> list[list[int]]:
+        """Return the embedding counts per media item, one inner list per item."""
+        raise NotImplementedError(
+            f"{type(self).__name__} must define its embedding counts per media item."
+        )
+
+    def expand_image_tokens(
+        self,
+        tokens,
+        media_item_embedding_counts,
+        num_tiles=None,
+        imgs_sizes=None,
+        num_frames=None,
+        *,
+        image_token_id=None,
+        **kwargs,
+    ):
+        """Expand compact media placeholders to one token per embedding.
+
+        Returns ``(expanded_tokens, mask)``.
+        """
+        raise NotImplementedError(f"{type(self).__name__} must define its media token expansion.")
+
+    def _forward_vision_encoder(
+        self, images, num_image_tiles=None, imgs_sizes=None, num_frames=None
+    ) -> torch.Tensor:
+        """Run the vision encoder and projection, returning the media embeddings."""
+        raise NotImplementedError(f"{type(self).__name__} must define its vision encoder forward.")
+
     def get_preexpanded_media_token_id(self, modality: str) -> int:
         """Return the model-internal marker used by already-expanded prompts."""
         raise NotImplementedError(

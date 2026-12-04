@@ -10,7 +10,7 @@ prefix match, and maintains per-rank shadow state (cached hashes and timestamps)
 import asyncio
 import itertools
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Dict, Optional
 from unittest.mock import MagicMock, patch
 
@@ -749,6 +749,47 @@ class TestMultimodalAffinityRouting:
 
         assert ("expired-image",) not in coordinator._media_cache_affinity
         assert coordinator._media_cache_affinity[("shared-image",)] == {refreshed_rank: 401.0}
+
+    def test_media_affinity_expires_each_assignment_on_its_own_clock(self):
+        coordinator = make_coordinator_direct(
+            enable_prefix_caching=False, prefix_cache_ttl_seconds=300.0
+        )
+        first_rank, second_rank = coordinator._identities_list
+        monotonic = (
+            "megatron.core.inference.data_parallel_inference_coordinator.coordinator."
+            "time.monotonic"
+        )
+        with patch(monotonic, side_effect=[0.0, 100.0, 250.0, 401.0, 551.0]):
+            coordinator._update_media_affinity(("image",), first_rank)
+            coordinator._update_media_affinity(("image",), second_rank)
+            coordinator._update_media_affinity(("image",), first_rank)
+            assert coordinator._media_cache_affinity[("image",)] == {
+                first_rank: 250.0,
+                second_rank: 100.0,
+            }
+            coordinator._update_media_affinity(("other",), second_rank)
+            assert coordinator._media_cache_affinity[("image",)] == {first_rank: 250.0}
+            coordinator._update_media_affinity(("other",), second_rank)
+            assert ("image",) not in coordinator._media_cache_affinity
+            assert coordinator._media_cache_affinity[("other",)] == {second_rank: 551.0}
+
+    def test_media_affinity_update_does_not_scan_the_table(self):
+        class _NoScanTable(OrderedDict):
+            def items(self):
+                raise AssertionError("the media affinity table was scanned")
+
+            def __iter__(self):
+                raise AssertionError("the media affinity table was scanned")
+
+        coordinator = make_coordinator_direct(enable_prefix_caching=False)
+        rank = coordinator._identities_list[0]
+        for key in range(1000):
+            coordinator._update_media_affinity((f"image-{key}",), rank)
+        coordinator._media_cache_affinity = _NoScanTable(coordinator._media_cache_affinity)
+
+        coordinator._update_media_affinity(("fresh",), rank)
+
+        assert len(coordinator._media_cache_affinity) == 1001
 
     def test_cold_media_falls_back_to_least_loaded_rank(self):
         coordinator = make_coordinator_direct(

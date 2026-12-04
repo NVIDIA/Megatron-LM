@@ -12,7 +12,7 @@ from megatron.core.inference.async_stream import AsyncStream
 from megatron.core.inference.config import routes_on_prefix
 from megatron.core.inference.inference_request import (
     DynamicInferenceRequest,
-    compute_block_hashes_batched,
+    compute_routing_block_hashes,
     serialize_multimodal_data,
     split_multimodal_data,
 )
@@ -129,7 +129,7 @@ class InferenceClient:
         self.block_size_tokens = block_size_tokens
         self.prefix_caching_coordinator_policy = prefix_caching_coordinator_policy
 
-    def _block_hashes(self, prompt):
+    def _block_hashes(self, prompt, expandable_token_ids=None):
         """Hash the prompt into per-block routing hashes for the coordinator.
 
         Hashed here rather than at the coordinator because clients are many
@@ -158,10 +158,7 @@ class InferenceClient:
         if isinstance(prompt, str):
             # Hashing needs token ids and there is no tokenizer here.
             return None
-        tokens = prompt.tolist() if isinstance(prompt, torch.Tensor) else list(prompt)
-        return compute_block_hashes_batched(
-            torch.tensor(tokens, dtype=torch.int64), self.block_size_tokens
-        )
+        return compute_routing_block_hashes(prompt, self.block_size_tokens, expandable_token_ids)
 
     def add_request(
         self,
@@ -286,10 +283,14 @@ class InferenceClient:
         Returns:
             list: The frames to send, in wire order.
         """
-        media_meta, media_payload = split_multimodal_data(
-            # If multi_modal_data is already serialized, then this is an identity function.
-            serialize_multimodal_data(multi_modal_data)
+        # If multi_modal_data is already serialized, then this is an identity function.
+        serialized_multi_modal_data = serialize_multimodal_data(multi_modal_data)
+        expandable_token_ids = (
+            serialized_multi_modal_data.pop("expandable_token_ids", None)
+            if serialized_multi_modal_data
+            else None
         )
+        media_meta, media_payload = split_multimodal_data(serialized_multi_modal_data)
         return [
             msgpack.packb(
                 [Headers.SUBMIT_REQUEST.value, request_id, sampling_params.serialize(), media_meta],
@@ -300,7 +301,7 @@ class InferenceClient:
             # not, and the coordinator hashes the prompt itself -- deliberately
             # distinct from an empty list, which means the caller hashed and the
             # prompt was shorter than one block.
-            msgpack.packb(self._block_hashes(prompt), use_bin_type=True),
+            msgpack.packb(self._block_hashes(prompt, expandable_token_ids), use_bin_type=True),
             msgpack.packb(media_payload, use_bin_type=True),
             msgpack.packb(offload_params, use_bin_type=True),
         ]

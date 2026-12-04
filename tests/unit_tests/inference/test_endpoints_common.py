@@ -17,12 +17,14 @@ from unittest.mock import MagicMock
 import pytest
 
 from megatron.core.inference.async_stream import AsyncStream
-from megatron.core.inference.config import MultimodalPromptConfig
+from megatron.core.inference.config import MediaPromptSpec, MultimodalPromptConfig
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.text_generation_server.dynamic_text_gen_server.endpoints.common import (
     abort_requests,
     apply_optional_sampling_default,
     generation_config_sampling_defaults,
+    get_media_token_ids,
+    get_token_id,
     resolve_sampling_default,
 )
 
@@ -923,3 +925,31 @@ async def test_streaming_fans_out_and_reports_usage_on_request(path, include_usa
         else []
     )
     assert client.aborted == []
+
+
+class _MediaTokenizer:
+    unk_token_id = 0
+
+    def convert_tokens_to_ids(self, token):
+        return {"<image>": 9, "<video>": 8}.get(token, 0)
+
+
+def test_get_token_id():
+    tokenizer = _MediaTokenizer()
+    assert get_token_id(tokenizer, "<image>") == 9
+    assert get_token_id(tokenizer, "<missing>") is None
+    assert get_token_id(object(), "<image>") is None
+
+
+def test_get_media_token_ids_skips_undefined_tokens():
+    config = MultimodalPromptConfig(
+        image_spec=MediaPromptSpec(model_token="<image>"),
+        video_spec=MediaPromptSpec(model_token="<video>"),
+    )
+    assert get_media_token_ids(_MediaTokenizer(), config) == {8, 9}
+
+    config = MultimodalPromptConfig(
+        image_spec=MediaPromptSpec(model_token="<image>"),
+        video_spec=MediaPromptSpec(model_token="<missing>"),
+    )
+    assert get_media_token_ids(_MediaTokenizer(), config) == {9}

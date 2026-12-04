@@ -1141,7 +1141,7 @@ def test_schedule_requests_skips_cached_media_payload_and_preprocessing():
     assert args[:2] == (17, [10, 99])
     assert kwargs == {
         "offload_params": None,
-        "media_cache_keychain": ["shared-image"],
+        "media_cache_keychain": ("shared-image",),
         "media_tokens_preexpanded": True,
     }
 
@@ -1169,6 +1169,7 @@ def _waiting_image_request(request_id, imgs_sizes, *, media_cache_keychain=None)
     request.media_block_salt_keychain = (
         dict(enumerate(media_cache_keychain)) if media_cache_keychain else None
     )
+    request.media_cache_identity = tuple(media_cache_keychain) if media_cache_keychain else None
     request.num_img_embeddings_per_tile = 0
     request.video_frame_indices = None
     request.video_fps = None
@@ -1223,7 +1224,7 @@ def test_encode_waiting_images_does_not_recache_a_cache_hit():
     other = _waiting_image_request(3, [[2, 4]])
     engine, _ = _build_waiting_engine([hit, fresh, other])
     engine._get_cached_vision_embedding.side_effect = lambda key: (
-        torch.full((4, 1, 1), 7.0) if key == "hit" else None
+        torch.full((4, 1, 1), 7.0) if key == ("hit",) else None
     )
 
     _encode_waiting(engine)
@@ -1387,7 +1388,7 @@ def test_encode_waiting_images_skips_requests_already_encoded_or_cached():
     fresh_request = _waiting_image_request(3, [[4, 4]])
     engine, wrapper = _build_waiting_engine([encoded_request, cached_request, fresh_request])
     engine._get_cached_vision_embedding.side_effect = lambda key: (
-        torch.full((4, 1, 1), 7.0) if key == "hit" else None
+        torch.full((4, 1, 1), 7.0) if key == ("hit",) else None
     )
 
     _encode_waiting(engine)
@@ -2722,7 +2723,7 @@ def test_first_resume_reencodes_media_queued_before_the_weights():
         request_id=7,
         prompt_tokens=torch.tensor([10, 99, 99, 20]),
         sampling_params=SamplingParams(num_tokens_to_generate=2, termination_id=0),
-        media_cache_key="media",
+        media_block_salt_keychain={1: "media"},
         num_img_embeddings_per_tile=2,
         imgs=torch.ones(1, 3, 4, 4),
         num_tiles=torch.tensor([1]),
@@ -2759,7 +2760,7 @@ def test_first_resume_reencodes_media_queued_before_the_weights():
     engine.use_coordinator = False
     engine.allow_stale_multimodal_embeddings = True
     engine.vision_embedding_cache_max_bytes = 1 << 20
-    engine._vision_embedding_cache = OrderedDict(media=_make_vision_cache_entry(stale))
+    engine._vision_embedding_cache = OrderedDict({("media",): _make_vision_cache_entry(stale)})
     engine._vision_embedding_cache_bytes = 0
     engine._add_request = mock.Mock()
     engine._notify_cond_for_new_request = mock.Mock(return_value=None)
@@ -2774,7 +2775,7 @@ def test_first_resume_reencodes_media_queued_before_the_weights():
         engine.resume()
         assert request.image_embeddings is fresh
         assert context_media[7] is fresh
-        assert engine._vision_embedding_cache["media"].embedding is fresh
+        assert engine._vision_embedding_cache[("media",)].embedding is fresh
 
         engine.suspend()
         engine.resume()
