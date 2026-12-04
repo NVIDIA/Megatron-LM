@@ -34,7 +34,10 @@ from megatron.core.transformer.multi_token_prediction import (
 )
 from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_layer import MoETransformerLayer
-from megatron.core.transformer.transformer_layer_mixins import TECudaGraphTransformerLayerMixin
+from megatron.core.transformer.transformer_layer_mixins import (
+    TECudaGraphHyperConnectionTransformerLayerMixin,
+    TECudaGraphTransformerLayerMixin,
+)
 
 # Six segments with a halo of 2. Segments 0 and 1 hold a prompt, segment 3 is empty, segments
 # 2 and 5 continue 6 tokens of segment 0, and segment 4 continues 4 tokens of segment 1.
@@ -612,6 +615,28 @@ def test_te_cuda_graph_replay_refuses_before_eager_attention():
     assert layer.attention_calls == 0
     layer._te_cuda_graph_prepare_replay(hidden_states, packed_seq_params=_flat_pack())
     assert layer.attention_calls == 1
+
+
+def test_te_cuda_graph_split_replay_of_hyper_connections_refuses():
+    """The attention graph split of a layer with hyper connections replays without the method
+    of the test above and gives the graph only the flat offsets of a scheduler pack. The
+    refusal sits where the pack is replaced by them, before the eager read of the streams."""
+
+    class Layer(TECudaGraphHyperConnectionTransformerLayerMixin):
+        def __init__(self, **config):
+            self.config = SimpleNamespace(**config)
+
+    layer = Layer(
+        mhc_recompute_attn_cuda_graph_split=True,
+        cuda_graph_impl="transformer_engine",
+        sequence_packing_scheduler="dp_balanced",
+    )
+    with pytest.raises(NotImplementedError, match="shared-prefix contract"):
+        layer._te_cuda_graph_prepare_replay(torch.zeros(36, 1, 8), packed_seq_params=_pack())
+    # Without a scheduler a flat pack stays in the arguments.
+    arguments = {"packed_seq_params": _flat_pack()}
+    layer = Layer(sequence_packing_scheduler=None)
+    assert layer._decompose_packed_graph_inputs(arguments) is arguments
 
 
 def test_custom_hybrid_layer_must_opt_in():

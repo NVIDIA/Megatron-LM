@@ -2,10 +2,11 @@
 
 Several sequences of a packed batch can start with the same prompt. A shared-prefix batch
 stores that prompt once, and the other sequences read it. The batch is an ordinary THD pack:
-a `PackedSeqParams` with `qkv_format="thd"` and three more fields. Every consumer reads the
-fields through `get_shared_prefix_plan` in `megatron/core/shared_prefix.py`. A consumer that
-does not handle them refuses the batch through `require_flat` in
-`megatron/core/packed_seq_params.py`.
+a `PackedSeqParams` with `qkv_format="thd"` and three more fields. Every consumer in
+`megatron/core` reads the fields through `get_shared_prefix_plan` in
+`megatron/core/shared_prefix.py`. A consumer in `megatron/core` that does not handle them
+refuses the batch through `require_flat` in `megatron/core/packed_seq_params.py`. The model
+ports under `megatron/bridge` have no shared-prefix check of their own (see [Limits](#limits)).
 
 ## The three fields
 
@@ -37,8 +38,8 @@ is `d + 1`. Every head row then takes its MTP inputs and labels from prompt toke
 The producer is the code that builds the pack.
 
 - Set the fields only on a pack that holds a dependent segment. A pack that sets them without
-  one still takes the gathered attention call, and every consumer that refuses shared
-  prefixes refuses it.
+  one still takes the gathered attention call, and every consumer of `megatron/core` that
+  refuses shared prefixes refuses it.
 - With CUDA graphs in the training forward, refuse shared prefixes when the run is set up.
   The model refuses a capture only when the captured batch is a shared-prefix pack. A graph
   of the whole iteration (`FullCudaGraphWrapper`) that was captured on flat packs replays the
@@ -113,8 +114,8 @@ the keys and values. A sum that runs in bf16 drops its small terms: 512 terms of
 
 ## What is refused
 
-A consumer or a setting without support raises `NotImplementedError`. A pack or an input that
-does not fit raises `ValueError`.
+In `megatron/core`, a consumer or a setting without support raises `NotImplementedError`. A
+pack or an input that does not fit raises `ValueError`.
 
 | Where | Refused |
 | --- | --- |
@@ -169,6 +170,15 @@ It needs `--rl-use-sequence-packing`.
 - `check_shared_prefix_mtp` runs in `GPTModel`, `HybridModel` and `MultiTokenPredictionLayer`.
   A layer that is called outside them runs only its own checks. These do not include the
   halo and batch-invariant mode.
+- The model ports under `megatron/bridge` have no shared-prefix check of their own. A check
+  of `megatron/core` runs for them only in a core module that receives the pack. The attention
+  of Inkling 2 and the KDA layers of Kimi K3 do not derive from the core attention and read
+  only the segment boundaries of a pack, and both ports call their MoE layer without the pack.
+  Inkling 2, and a Kimi K3 stack whose attention layers are all KDA, can therefore compute a
+  shared-prefix batch as a flat pack, with no error. A Beam layer with SSMax refuses a batch
+  with a dependent segment through its own check on packed sequences. It does not refuse a
+  pack that sets the fields without a dependent segment, and above context-parallel size 1 it
+  scales the queries of such a pack with wrong positions.
 - A shared-prefix pack and its flat pack sum in a different order. Their results agree to
   rounding, not bit for bit.
 - An MoE router behind a Mamba layer gets inputs that agree with the flat pack to rounding
