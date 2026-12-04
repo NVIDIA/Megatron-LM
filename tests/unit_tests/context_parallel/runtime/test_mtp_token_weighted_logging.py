@@ -30,7 +30,7 @@ def save(loss, tokens, group=None):
         0,
         1,
         avg_group=group,
-        per_token=tokens is not None,
+        num_tokens=torch.tensor(float(tokens)) if tokens is not None else None,
     )
 
 

@@ -541,7 +541,7 @@ def test_per_token_combined_and_component_logging(ce_weight, kd_weight):
                 1,
                 ce_loss=scalar(ce * count) if ce_weight else None,
                 kd_loss=scalar(kd * count) if kd_weight else None,
-                per_token=True,
+                num_tokens=scalar(count),
             )
         MTPLossLoggingHelper.scale_per_token_losses(scalar(1.0 / 9.0))
         metrics = {}

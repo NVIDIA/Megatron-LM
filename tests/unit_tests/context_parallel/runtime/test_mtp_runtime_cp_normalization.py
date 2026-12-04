@@ -68,7 +68,7 @@ def test_normalization_and_logging_use_runtime_counts(
     monkeypatch.setattr(
         mtp.MTPLossLoggingHelper,
         "save_metrics_to_tracker",
-        lambda *args, **kwargs: logged.append((args[0].detach(), kwargs["per_token"])),
+        lambda *args, **kwargs: logged.append((args[0].detach(), kwargs["num_tokens"])),
     )
     hidden = torch.ones(8, 1, 1, requires_grad=True)
     output = mtp.process_mtp_loss(
@@ -92,7 +92,7 @@ def test_normalization_and_logging_use_runtime_counts(
             hidden.grad[4:, 0, 0] / main_tokens, torch.tensor([0.3 / mtp_tokens] * 3 + [0.0])
         )
         torch.testing.assert_close(logged[0][0], torch.tensor(3.0 * main_tokens / mtp_tokens))
-        assert logged[0][1]
+        torch.testing.assert_close(logged[0][1], torch.tensor(3.0))
     else:
         # Legacy DDP and logging average over CP, so each rank contributes CP/global_count.
         cp_factor = cp_size or 1
@@ -100,7 +100,7 @@ def test_normalization_and_logging_use_runtime_counts(
             hidden.grad[4:, 0, 0], torch.tensor([0.3 * cp_factor / mtp_tokens] * 3 + [0.0])
         )
         torch.testing.assert_close(logged[0][0], torch.tensor(3.0 * cp_factor / mtp_tokens))
-        assert not logged[0][1]
+        assert logged[0][1] is None
 
 
 @pytest.fixture(scope="module")

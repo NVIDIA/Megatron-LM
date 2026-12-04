@@ -539,7 +539,7 @@ class MTPLossLoggingHelper:
         num_layers: int,
         reduce_group: torch.distributed.ProcessGroup = None,
         avg_group: torch.distributed.ProcessGroup = None,
-        per_token: bool = False,
+        num_tokens: Optional[torch.Tensor] = None,
         ce_loss: Optional[torch.Tensor] = None,
         kd_loss: Optional[torch.Tensor] = None,
     ):
@@ -547,12 +547,29 @@ class MTPLossLoggingHelper:
 
         In legacy mode the losses are microbatch means. In per-token mode they are
         objective numerators, scaled once by the global main-token divisor during
-        gradient finalization. CE and KD exclude their individual objective weights.
+        gradient finalization.
+
+        Args:
+            loss (torch.Tensor): Weighted CE and KD contribution.
+            correct (torch.Tensor): Number of correct predictions.
+            total (torch.Tensor): Total number of predictions.
+            layer_number (int): Zero-based index of the MTP layer.
+            num_layers (int): Total number of MTP layers.
+            reduce_group (torch.distributed.ProcessGroup): Group for summing metrics.
+            avg_group (torch.distributed.ProcessGroup): Group for averaging legacy losses
+                or summing per-token losses and acceptance counts.
+            num_tokens (Optional[torch.Tensor]): Local MTP target count, including zero,
+                when per-token loss is enabled. Its presence selects per-token aggregation.
+                The divisor comes from the global main-loss token count at finalization.
+            ce_loss (Optional[torch.Tensor]): CE contribution before its objective weight.
+            kd_loss (Optional[torch.Tensor]): KD contribution with its configured scale,
+                before its objective weight.
         """
         if layer_number is None:
             return
 
         tracker = MTPLossLoggingHelper.tracker
+        per_token = num_tokens is not None
         if tracker.get("per_token", per_token) != per_token:
             # Only the uncommon model/config transition needs a host-side check.
             if any(
@@ -1409,7 +1426,7 @@ def process_mtp_loss(
                 mtp_layer_number,
                 config.mtp_num_layers,
                 avg_group=metric_avg_group,
-                per_token=config.calculate_per_token_loss,
+                num_tokens=num_tokens if config.calculate_per_token_loss else None,
                 ce_loss=ce_metric,
                 kd_loss=kd_metric,
             )

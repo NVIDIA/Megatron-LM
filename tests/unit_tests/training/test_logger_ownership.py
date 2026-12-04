@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from megatron.training import arguments, global_vars
 from megatron.training.argument_utils import _default_config_from_args
@@ -426,3 +427,72 @@ def test_moe_metric_names_match_load_balancing_type(
         monkeypatch.setattr(training, getter, lambda: None)
     training.training_log({}, {}, 0.01, 1, 1.0, False, 0, None, None, None, None)
     assert tracker.report.call_args.kwargs['track_names'] == expected
+
+
+def test_frozen_per_token_training_logs_only_mtp_acceptance(monkeypatch, run_config):
+    from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
+    from megatron.training import training
+    from megatron.training.state import TrainState
+
+    parser = ArgumentParser()
+    arguments.add_megatron_arguments(parser)
+    args = parser.parse_args(['--micro-batch-size', '1'])
+    args.data_parallel_size = args.world_size = args.gtp_weight_remat_size = 1
+    run_config.model.transformer.mtp_num_layers = 1
+    run_config.model.transformer.calculate_per_token_loss = True
+    run_config.train.freeze_all_layers = True
+    run_config.train.micro_batch_size = 1
+    run_config.logger = LoggerConfig(log_interval=100, tensorboard_log_interval=1)
+    writer = Mock()
+    monkeypatch.setattr(training, 'get_args', lambda: args)
+    monkeypatch.setattr(training, 'get_train_state', TrainState)
+    monkeypatch.setattr(training, 'get_timers', Mock())
+    monkeypatch.setattr(training, 'get_tensorboard_writer', lambda: writer)
+    monkeypatch.setattr(training, 'get_num_microbatches', lambda: 1)
+    monkeypatch.setattr(training, 'one_logger_utils', Mock())
+    monkeypatch.setattr(training, 'reduce_max_stat_across_model_parallel_group', lambda x, **kw: x)
+    for getter in ('get_wandb_writer', 'get_one_logger', 'get_energy_monitor', 'get_telemetry'):
+        monkeypatch.setattr(training, getter, lambda: None)
+
+    tracker = {}
+    monkeypatch.setattr(MTPLossLoggingHelper, 'tracker', tracker)
+    metric_group = object()
+    MTPLossLoggingHelper.save_metrics_to_tracker(
+        torch.tensor(10.0),
+        torch.tensor(3),
+        torch.tensor(4),
+        0,
+        1,
+        avg_group=metric_group,
+        num_tokens=torch.tensor(4),
+        ce_loss=torch.tensor(8.0),
+        kd_loss=torch.tensor(2.0),
+    )
+    reductions = []
+
+    def all_reduce(value, *, group, op):
+        assert group is metric_group
+        assert op == torch.distributed.ReduceOp.SUM
+        reductions.append(value.data_ptr())
+
+    monkeypatch.setattr(torch.distributed, 'all_reduce', all_reduce)
+    losses = {}
+    training.training_log({}, losses, 0.01, 1, 1.0, False, 0, None, None, None, None)
+
+    assert all(not name.startswith('mtp_') for name in losses)
+    mtp_logs = {
+        name: value.item()
+        for call in writer.add_scalar.call_args_list
+        for name, value in [call.args[:2]]
+        if name.startswith('mtp_')
+    }
+    assert mtp_logs == {'mtp_1_acceptance_rate': 75.0, 'mtp_1_cumulative_acceptance_rate': 75.0}
+    assert reductions == [tracker[key].data_ptr() for key in ('correct_values', 'total_values')]
+    for key in (
+        'loss_values',
+        'ce_loss_values',
+        'kd_loss_values',
+        'correct_values',
+        'total_values',
+    ):
+        assert tracker[key].count_nonzero().item() == 0
