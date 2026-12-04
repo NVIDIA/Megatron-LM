@@ -984,6 +984,29 @@ def test_bias_activation_fusion_accepts_tanh_gelu(overrides):
             {"activation_func": partial(F.gelu, approximate="none")},
             "gelu \\(exact or tanh-approximate\\)",
         ),
+        # The fused GEGLU kernel does not clamp, so fusion would drop the clamp of the GLU.
+        (
+            {"gated_linear_unit": True, "activation_func_clamp_value": 1.0},
+            "activation_func_clamp_value is not applied by the fused GEGLU kernel",
+        ),
+        (
+            {
+                "activation_func": F.gelu,
+                "gated_linear_unit": True,
+                "activation_func_clamp_value": 1.0,
+            },
+            "activation_func_clamp_value is not applied by the fused GEGLU kernel",
+        ),
+        # The TE operation fuser builds the dense MLP from TE operations, none of which is
+        # mapped to tanh-approximate gelu.
+        (
+            {"use_transformer_engine_op_fuser": True},
+            "none of them is mapped to tanh-approximate gelu",
+        ),
+        (
+            {"activation_func": fast_gelu, "use_transformer_engine_op_fuser": True},
+            "none of them is mapped to tanh-approximate gelu",
+        ),
     ],
 )
 def test_bias_activation_fusion_rejects_unfusable_gelu(overrides, match):

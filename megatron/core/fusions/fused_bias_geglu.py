@@ -56,13 +56,22 @@ def geglu_back(g, y):
     Returns:
         torch.Tensor: Gradient with respect to the input tensor.
     """
+    dtype = torch.promote_types(y.dtype, g.dtype)
+    # FP16 is evaluated in FP32, as F.gelu's backward does: in FP16, 0.1070322243 * y_1 * y_1
+    # overflows for |y_1| above about 780, and the zero (1 - tanh_out * tanh_out) times that inf is
+    # NaN where the derivative is 0 or 1. BF16 has the exponent range of FP32 and stays in BF16.
+    if y.dtype == torch.float16:
+        y = y.float()
     y_1, y_2 = torch.chunk(y, 2, -1)
     tanh_out = torch.tanh(0.79788456 * y_1 * (1 + 0.044715 * y_1 * y_1))
     # sqrt(2/pi) * 3 * 0.044715 -> 0.1070322243
     ff = 0.5 * y_1 * ((1 - tanh_out * tanh_out) * (0.79788456 + 0.1070322243 * y_1 * y_1)) + 0.5 * (
         1 + tanh_out
     )
-    return torch.cat(((g * y_2) * ff, g * (y_1 * 0.5 * (1.0 + tanh_out))), -1)
+    # Each half is cast before the concatenation, so no FP32 copy of the whole gradient is written.
+    return torch.cat(
+        (((g * y_2) * ff).to(dtype), (g * (y_1 * 0.5 * (1.0 + tanh_out))).to(dtype)), -1
+    )
 
 
 @jit_fuser

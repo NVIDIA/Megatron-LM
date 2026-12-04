@@ -304,8 +304,10 @@ class TransformerConfig(ModelParallelConfig):
     used when gated_linear_unit is True"""
 
     activation_func_clamp_value: Optional[float] = None
-    """Clamp the output of the linear_fc1 in the activation function. Only used when activation_func
-    is quick_gelu or SwiGLU (MoE only)."""
+    """Clamp the output of the linear_fc1 in a gated activation: the gate to at most this value and
+    the linear half to [-value, value]. The unfused gated path and the fused SwiGLU and quick-GeGLU
+    kernels apply it; SwiGLU accepts it only in MoE models. The fused GEGLU kernel does not apply
+    it, so it cannot be combined with bias_activation_fusion for gelu."""
 
     activation_func_tanh_clamp_scale: Optional[float] = None
     """If set, precondition the input of the activation function with `s * tanh(x / s)`, where `s`
@@ -3978,6 +3980,18 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "When bias_activation_fusion is True, gated_linear_unit is False "
                     "and activation function is gelu, add_bias_linear must also be True."
+                )
+            if is_gelu and self.gated_linear_unit and self.activation_func_clamp_value is not None:
+                raise ValueError(
+                    "activation_func_clamp_value is not applied by the fused GEGLU kernel "
+                    "(bias_geglu_impl), so it cannot be combined with bias_activation_fusion "
+                    "for gelu. Set bias_activation_fusion to False to clamp the activation input."
+                )
+            if is_tanh_gelu(self.activation_func) and self.use_transformer_engine_op_fuser:
+                raise ValueError(
+                    "use_transformer_engine_op_fuser builds the dense MLP from Transformer Engine "
+                    "operations, and none of them is mapped to tanh-approximate gelu. Set "
+                    "use_transformer_engine_op_fuser to False."
                 )
             if self.activation_func == quick_gelu and not self.gated_linear_unit:
                 raise ValueError(

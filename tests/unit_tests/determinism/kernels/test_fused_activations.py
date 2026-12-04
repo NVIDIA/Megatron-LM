@@ -115,6 +115,15 @@ GATED_CASES = {
         (_act((TOKENS, 2 * FFN)), _act((2 * FFN,)), _weights(TOKENS)),
     ),
     "bias_gelu": lambda: (bias_gelu_impl, (_act((TOKENS, FFN)), _act((FFN,)))),
+    # FP16, whose backward runs in FP32 so that squares of large inputs do not overflow.
+    "bias_gelu_fp16": lambda: (
+        bias_gelu_impl,
+        (_act((TOKENS, FFN), torch.float16), _act((FFN,), torch.float16)),
+    ),
+    "bias_geglu_fp16": lambda: (
+        bias_geglu_impl,
+        (_act((TOKENS, 2 * FFN), torch.float16), _act((2 * FFN,), torch.float16)),
+    ),
     "weighted_squared_relu": lambda: (
         weighted_squared_relu_impl,
         (_act((TOKENS, FFN)), _weights(TOKENS)),

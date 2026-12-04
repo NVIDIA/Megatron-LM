@@ -33,7 +33,11 @@ from megatron.core.extensions.transformer_engine import (
     mark_grouped_tensor as _mark_te_grouped_tensor,
 )
 from megatron.core.fp8_utils import is_grouped_tensor
-from megatron.core.fusions.fused_bias_geglu import quick_gelu, weighted_bias_quick_geglu_impl
+from megatron.core.fusions.fused_bias_geglu import (
+    bias_geglu_impl,
+    quick_gelu,
+    weighted_bias_quick_geglu_impl,
+)
 from megatron.core.fusions.fused_bias_swiglu import weighted_bias_swiglu_impl
 from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor, validate_mxfp8_tensor
@@ -67,7 +71,7 @@ from megatron.core.transformer.moe.token_dispatcher_inference import (
     InferenceAllGatherDispatcherBase,
     NVLSAllGatherVDispatcher,
 )
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_config import TransformerConfig, is_tanh_gelu
 from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
     sharded_state_dict_default,
@@ -1068,6 +1072,7 @@ class TEGroupedMLP(MegatronModule):
             if self.config.moe_paged_stash:
                 _mark_te_grouped_tensor(intermediate_parallel, permuted_probs)
 
+            is_tanh = is_tanh_gelu(self.activation_func)
             # Whether activation function is interleaved GLU
             with_glu_interleaving = (
                 self.config.gated_linear_unit
@@ -1086,7 +1091,13 @@ class TEGroupedMLP(MegatronModule):
                     original_dtype = intermediate_parallel.dtype
                     intermediate_parallel = intermediate_parallel * permuted_probs
                     intermediate_parallel = intermediate_parallel.to(original_dtype)
-            elif self.config.bias_activation_fusion and not with_glu_interleaving:
+            elif (
+                self.config.bias_activation_fusion
+                and not with_glu_interleaving
+                # FC1 adds its bias in the grouped GEMM, so a non-gated tanh gelu has nothing to
+                # fuse it with and takes the unfused path below.
+                and not (is_tanh and not self.config.gated_linear_unit)
+            ):
                 if self.activation_func == F.silu and self.config.gated_linear_unit:
                     # dtype is handled inside the fused kernel
                     intermediate_parallel = weighted_bias_swiglu_impl(
@@ -1107,9 +1118,15 @@ class TEGroupedMLP(MegatronModule):
                         self.config.glu_linear_offset,
                         self.config.activation_func_clamp_value,
                     )
+                elif is_tanh:
+                    intermediate_parallel = bias_geglu_impl(intermediate_parallel, bias_parallel)
+                    original_dtype = intermediate_parallel.dtype
+                    intermediate_parallel = intermediate_parallel * permuted_probs
+                    intermediate_parallel = intermediate_parallel.to(original_dtype)
                 else:
                     raise ValueError(
-                        "Only support fusion of swiglu and quick_gelu in TEGroupedMLP."
+                        "Only support fusion of swiglu, quick_gelu and tanh-approximate gelu in "
+                        "TEGroupedMLP."
                     )
             elif (
                 self.activation_func == squared_relu and self.config.use_fused_weighted_squared_relu
