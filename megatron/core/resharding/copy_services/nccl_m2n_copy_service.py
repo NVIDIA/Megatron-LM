@@ -141,9 +141,6 @@ def validate_nccl_version(nccl_module: Any) -> None:
         raise RuntimeError(f"NCCL M2N requires NCCL >= {required}, found {version}")
 
 
-_validate_nccl_version = validate_nccl_version
-
-
 def _has_nccl_cuda_backend(group: Any) -> bool:
     """Return whether CUDA collectives on *group* dispatch through NCCL."""
     if dist.get_backend(group) == dist.Backend.NCCL:
@@ -207,9 +204,16 @@ def group_tensor_reshard_specs(
         parameter_bytes = sum(
             prod(spec.dst_local_shape) * spec.dtype.itemsize for spec in parameter_specs
         )
-        boundary = (
-            group_boundary_key(parameter_specs[0]) if group_boundary_key is not None else None
-        )
+        if group_boundary_key is not None:
+            boundaries = {group_boundary_key(spec) for spec in parameter_specs}
+            if len(boundaries) > 1:
+                raise ValueError(
+                    f"NCCL M2N group_boundary_key returned multiple values for "
+                    f"{parameter_specs[0].resolved_name}: {sorted(boundaries, key=repr)}"
+                )
+            boundary = next(iter(boundaries))
+        else:
+            boundary = None
         boundary_changed = group_boundary_key is not None and boundary != batch_boundary
         if batch and (batch_bytes + parameter_bytes > max_group_bytes or boundary_changed):
             batches.append(batch)
@@ -221,9 +225,6 @@ def group_tensor_reshard_specs(
     if batch:
         batches.append(batch)
     return batches
-
-
-_parameter_groups = group_tensor_reshard_specs
 
 
 def _adjacent_stack_view(tensors: list[torch.Tensor]) -> torch.Tensor | None:
@@ -285,7 +286,7 @@ class NCCLM2NCopyService(CopyService):
         if not _has_nccl_cuda_backend(group):
             raise RuntimeError("NCCLM2NCopyService requires an NCCL process group")
 
-        _validate_nccl_version(nccl_core)
+        validate_nccl_version(nccl_core)
         if not callable(getattr(m2n, "group", None)):
             raise RuntimeError("NCCL M2N refit requires the grouped submission API")
         if max_group_bytes is None:
@@ -784,7 +785,7 @@ class NCCLM2NCopyService(CopyService):
                 channel.stream.wait_event(ready)
                 pair_specs = [spec for spec in specs if (spec.src_ranks, spec.dst_ranks) == pair]
                 with torch.cuda.stream(channel.stream):
-                    for batch in _parameter_groups(pair_specs, self._max_group_bytes):
+                    for batch in group_tensor_reshard_specs(pair_specs, self._max_group_bytes):
                         pending_parameters = []
                         with m2n.group():
                             for parameter_specs in batch:
