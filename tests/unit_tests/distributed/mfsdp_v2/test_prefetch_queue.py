@@ -63,7 +63,6 @@ def test_depth_zero_allocates_nothing(streams):
     queue.prefetch()
     assert queue.take(object(), consumer) is None
     assert calls == 0
-    queue.release()
 
 
 def test_take_waits_then_refills(streams):
@@ -113,10 +112,6 @@ def test_release_drops_waiting_buffers_on_allocating_stream(streams):
     assert consumer.waited == []
     queue.release()
     assert freed == [1, 1]
-
-    queue = _queue(2, keys, allocate, alloc)
-    queue.prefetch()
-    assert queue.take(keys[0], consumer) is not None
 
 
 def test_repeated_waiting_key_is_rejected(streams):

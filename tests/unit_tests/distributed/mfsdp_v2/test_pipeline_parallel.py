@@ -67,7 +67,7 @@ def _mfsdp_v2_ddp_config() -> DistributedDataParallelConfig:
         use_megatron_fsdp=True,
         megatron_fsdp_version=2,
         data_parallel_sharding_strategy="optim_grads_params",
-        fsdp_max_inflight_gradient_reduce_groups=2,
+        fsdp_max_inflight_reduce_scatter_inputs=2,
     )
 
 
@@ -186,7 +186,7 @@ def test_shared_context_across_virtual_pipeline_chunks(
                 for event in context.execution_order
                 if event.kind is ExecutionEventKind.UNSHARD
             ] == expected
-            assert context.execution_order.position == 0
+            assert context.execution_order.unshard.position == 0
             assert [
                 event
                 for event in context.execution_order

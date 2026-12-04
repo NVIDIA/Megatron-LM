@@ -3022,11 +3022,11 @@ def _add_distributed_args(parser):
     group.add_argument('--megatron-fsdp-version', type=int, default=1, choices=[1, 2],
                        help='Megatron-FSDP implementation version. Defaults to 1.')
     group.add_argument(
-        "--fsdp-max-inflight-gradient-reduce-groups",
+        "--fsdp-max-inflight-reduce-scatter-inputs",
         type=int,
         default=0,
-        help="Maximum number of prepared parameter-group RS inputs awaiting use. "
-        "Inputs are allocated on the reduction stream. Zero disables prefetch.",
+        help="Maximum number of prepared reduce-scatter inputs awaiting use. "
+        "Zero disables prefetch.",
     )
     group.add_argument('--overlap-outer-communication', action='store_true',
                        help="Overlap outer-DP and inner-DP gradient reductions "

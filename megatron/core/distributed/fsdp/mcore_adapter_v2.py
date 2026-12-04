@@ -190,8 +190,11 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
 
         active_context = current_fully_shard_context()
         if config.overlap_moe_expert_parallel_comm and (
-            ddp_config.fsdp_max_inflight_gradient_reduce_groups
-            or (active_context is not None and active_context.rs_prefetch_window)
+            ddp_config.fsdp_max_inflight_reduce_scatter_inputs
+            or (
+                active_context is not None
+                and active_context.max_inflight_reduce_scatter_inputs
+            )
         ):
             raise ValueError("FSDP RS input prefetch requires MoE EP overlap disabled.")
 
@@ -348,7 +351,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 autograd_completes_execution=False,
                 use_symmetric_memory=ddp_config.nccl_ub,
                 overlap_outer_communication=ddp_config.overlap_outer_communication,
-                rs_prefetch_window=ddp_config.fsdp_max_inflight_gradient_reduce_groups,
+                max_inflight_reduce_scatter_inputs=(
+                    ddp_config.fsdp_max_inflight_reduce_scatter_inputs
+                ),
             ),
         )
 

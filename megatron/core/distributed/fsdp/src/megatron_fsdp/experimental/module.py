@@ -31,7 +31,7 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
-from .execution_order import ExecutionEvent, ExecutionOrder
+from .execution_order import ExecutionEvent, ExecutionEventKind, ExecutionOrderView
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
     FsdpParameter,
@@ -338,7 +338,7 @@ class FsdpModule:
                     raise ValueError(
                         f"Prefetching requires a FORWARD or BACKWARD phase, got {phase!r}."
                     )
-            order = self.context.execution_order
+            order = self.context.execution_order.unshard
             event = ExecutionEvent(cast(nn.Module, self), phase)
             if order.peek() != event:
                 raise RuntimeError(
@@ -347,7 +347,9 @@ class FsdpModule:
                 )
             self._prefetch_parameter_groups(order, prefetch_size)
 
-    def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
+    def _prefetch_parameter_groups(
+        self, order: ExecutionOrderView, prefetch_size: int | None
+    ) -> None:
         """Prefetch successors of the current event and advance once."""
         prefetched_size = 0
         for next_event in order.successors():
@@ -477,8 +479,12 @@ class FsdpModule:
         with self._nvtx_range("reduce_gradients"):
             context = self.context
             inner_reduction_stream = context.inner_reduction_stream
-            if context.rs_prefetch_window:
-                context.record_gradient_pack(self)
+            if context._recording_gradient_pack_order:
+                context.execution_order.append(
+                    ExecutionEvent(
+                        cast(nn.Module, self), Phase.BACKWARD, ExecutionEventKind.GRADIENT_PACK
+                    )
+                )
 
             for group in self._parameter_groups:
                 if not group.requires_grad:

@@ -120,8 +120,8 @@ class DistributedDataParallelConfig:
     """Overlap MFSDP v2's last-microbatch outer-DP gradient reduction with inner-DP
     reductions on a separate CUDA stream."""
 
-    fsdp_max_inflight_gradient_reduce_groups: int = 0
-    """Maximum number of prepared reduce-scatter inputs awaiting use, or zero to disable."""
+    fsdp_max_inflight_reduce_scatter_inputs: int = 0
+    """Maximum number of prepared reduce-scatter inputs awaiting use. Zero disables prefetch."""
 
     use_custom_fsdp: bool = False
     """
@@ -407,9 +407,9 @@ class DistributedDataParallelConfig:
             if self.megatron_fsdp_version != 2:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP v2.")
 
-        if self.fsdp_max_inflight_gradient_reduce_groups < 0:
-            raise ValueError("The FSDP RS prefetch depth must be nonnegative.")
-        if self.fsdp_max_inflight_gradient_reduce_groups:
+        if self.fsdp_max_inflight_reduce_scatter_inputs < 0:
+            raise ValueError("fsdp_max_inflight_reduce_scatter_inputs must be non-negative.")
+        if self.fsdp_max_inflight_reduce_scatter_inputs:
             if not self.use_megatron_fsdp or self.megatron_fsdp_version != 2:
                 raise ValueError("FSDP RS input prefetch requires Megatron-FSDP v2.")
             if self.nccl_ub:

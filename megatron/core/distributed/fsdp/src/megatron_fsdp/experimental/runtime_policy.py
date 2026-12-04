@@ -59,5 +59,5 @@ class RuntimePolicy:
     explicitly after the complete schedule. Deferred cleanup still runs per backward.
     """
 
-    rs_prefetch_window: int = 0
-    """Maximum prepared RS inputs awaiting use. Zero disables lookahead."""
+    max_inflight_reduce_scatter_inputs: int = 0
+    """Maximum number of prepared reduce-scatter inputs awaiting use. Zero disables prefetch."""

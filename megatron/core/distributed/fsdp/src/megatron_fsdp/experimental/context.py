@@ -114,12 +114,12 @@ class FsdpContext:
         self._gradient_finalization_mode = gradient_finalization_mode
         self.autograd_completes_execution = runtime_policy.autograd_completes_execution
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
-        self.rs_prefetch_window = runtime_policy.rs_prefetch_window
-        if self.rs_prefetch_window < 0:
-            raise ValueError("The RS prefetch depth must be nonnegative.")
-        if self.rs_prefetch_window and self.use_symmetric_memory:
+        self.max_inflight_reduce_scatter_inputs = runtime_policy.max_inflight_reduce_scatter_inputs
+        if self.max_inflight_reduce_scatter_inputs < 0:
+            raise ValueError("max_inflight_reduce_scatter_inputs must be non-negative.")
+        if self.max_inflight_reduce_scatter_inputs and self.use_symmetric_memory:
             raise ValueError("RS input prefetch requires ordinary buffers.")
-        self._recording_gradient_pack_order = self.rs_prefetch_window > 0
+        self._recording_gradient_pack_order = self.max_inflight_reduce_scatter_inputs > 0
         self.partial_grad_buffers = None
         self.execution_order = ExecutionOrder()
         self.prefetch_order = runtime_policy.prefetch_order
@@ -303,29 +303,17 @@ class FsdpContext:
         """
         self.inner_reduction_stream.wait_stream(self.current_stream())
         if (
-            self.rs_prefetch_window
+            self.max_inflight_reduce_scatter_inputs
             and not self._recording_gradient_pack_order
             and self.partial_grad_buffers is None
         ):
             self.partial_grad_buffers = PrefetchQueue(
-                self.rs_prefetch_window,
+                self.max_inflight_reduce_scatter_inputs,
                 self._partial_grad_groups(),
                 allocate=lambda group: group.allocate_partial_grad_buffer(),
                 stream=self.inner_reduction_stream,
             )
             self.partial_grad_buffers.prefetch()
-
-    def record_gradient_pack(self, module: "FsdpModule") -> None:
-        """Record each module occurrence that packs an inner reduce-scatter input."""
-        if self._recording_gradient_pack_order and any(
-            group.requires_grad and group.requires_inner_reduction
-            for group in module.parameter_groups
-        ):
-            self.execution_order.append(
-                ExecutionEvent(
-                    cast(nn.Module, module), Phase.BACKWARD, ExecutionEventKind.GRADIENT_PACK
-                )
-            )
 
     def _partial_grad_groups(self) -> Iterator[FsdpParameterGroup]:
         """Parameter groups that pack a partial gradient, in recorded order."""
@@ -338,7 +326,7 @@ class FsdpContext:
 
     def _finish_execution_order(self) -> None:
         """Finish recording or validate replay at the execution-window boundary."""
-        if not self._recording_execution_order and self.execution_order.position != 0:
+        if not self._recording_execution_order and self.execution_order.unshard.position != 0:
             raise RuntimeError("FSDP execution ended before the recorded order was complete.")
         self._recording_execution_order = False
 
