@@ -31,6 +31,7 @@ from megatron.core.config_logger import has_config_logger_enabled, log_config_to
 from megatron.core.distributed.data_parallel_base import _BaseDataParallel
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.fsdp_unit_collector import FsdpUnitCollector
+from megatron.core.fp4_utils import is_grouped_nvfp4tensor, is_nvfp4tensor
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -491,8 +492,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # Per-module TE quantization overrides can select native FP4 storage without
         # setting the model-wide flags above. Its logical BF16 dtype must not make
         # the distributed buffer treat quantized bytes as a regular BF16 parameter.
-        from megatron.core.fp4_utils import is_grouped_nvfp4tensor, is_nvfp4tensor
-
         for name, parameter in module.named_parameters():
             if is_nvfp4tensor(parameter) or is_grouped_nvfp4tensor(parameter):
                 raise ValueError(

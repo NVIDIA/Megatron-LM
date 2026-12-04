@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import copy
+import functools
 import gc
 import random
 
@@ -13,9 +14,14 @@ from torch.testing import assert_close
 import megatron.core.parallel_state as mpu
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.finalize_model_grads import finalize_model_grads
+from megatron.core.distributed.fsdp.mcore_adapter_v1 import FullyShardedDataParallelV1
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import HAVE_TE_MXFP8TENSOR
 from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import find_megatron_fsdp
+from megatron.core.extensions.transformer_engine import (
+    TEColumnParallelGroupedLinear,
+    TERowParallelGroupedLinear,
+)
 from megatron.core.fp8_utils import HAVE_TE
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper, StaticBufferLoader
 from megatron.core.hyper_comm_grid import HyperCommGrid
@@ -27,6 +33,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, TEGroupedMLP
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import is_te_min_version, is_torch_min_version
 from tests.unit_tests.distributed.mfsdp_v1.utils import (
@@ -149,18 +156,9 @@ class TestFullyShardedDataParallel:
         uses the same fused arithmetic to isolate FSDP communication and buffer lifetime.
         Native low-precision parameter storage is outside this integration contract.
         """
-        import functools
-
         import transformer_engine.pytorch as te
         from transformer_engine.common.recipe import Format, MXFP8BlockScaling, NVFP4BlockScaling
         from transformer_engine.pytorch.optimizers import FusedAdam
-
-        from megatron.core.distributed.fsdp.mcore_adapter_v1 import FullyShardedDataParallelV1
-        from megatron.core.extensions.transformer_engine import (
-            TEColumnParallelGroupedLinear,
-            TERowParallelGroupedLinear,
-        )
-        from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, TEGroupedMLP
 
         if distributed_setup.world_size < 2:
             pytest.skip("V1 canonical experts require at least two ranks for parameter sharding.")

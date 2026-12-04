@@ -56,7 +56,11 @@ from tests.unit_tests.determinism.kernels.harness import (
 from tests.unit_tests.determinism.kernels.softmax_offset import (
     assert_softmax_offset_clipping_replays,
 )
-from tests.unit_tests.test_utilities import Utils, clear_nvte_env_vars
+from tests.unit_tests.test_utilities import (
+    Utils,
+    clear_nvte_env_vars,
+    require_canonical_grouped_glu,
+)
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and HAVE_TE), reason="needs a GPU and Transformer Engine"
@@ -359,6 +363,7 @@ class TestTEWrappers:
         BF16 has no such reduction: its forward is exact and its backward must reject
         the determinism request explicitly, rather than claim atomic dprob is exact.
         """
+        require_canonical_grouped_glu(precision)
         import transformer_engine.pytorch as te
 
         from tests.unit_tests.generalized_tensor_parallel.test_gtp_canonical_grouped_mlp import (

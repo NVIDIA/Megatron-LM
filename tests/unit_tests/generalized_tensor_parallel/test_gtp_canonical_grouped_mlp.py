@@ -26,7 +26,11 @@ if not HAVE_GTP:
 from megatron.core import parallel_state
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelGroupedLinear,
+    TEColumnParallelLinear,
+    TEFusedMLPWithGroupedLinear,
+    TELayerNormColumnParallelLinear,
     TERowParallelGroupedLinear,
+    TERowParallelLinear,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.gtp_api import (
@@ -38,8 +42,14 @@ from megatron.core.tensor_parallel.gtp_api import (
     is_gtp_param,
     wait_for_gtp_grad_reduction_on_current_stream,
 )
+from megatron.core.tensor_parallel.mappings import (
+    copy_to_tensor_model_parallel_region,
+    reduce_from_tensor_model_parallel_region,
+)
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, TEGroupedMLP
+from megatron.core.transformer.moe.shared_experts import FusedSharedExpertMLP
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noqa: F401
     _requires_multi_gpu,
@@ -53,6 +63,7 @@ from tests.unit_tests.generalized_tensor_parallel.test_gtp_grouped_mlp_precision
     _assert_bf16_close,
     _reference_mlp,
 )
+from tests.unit_tests.test_utilities import require_canonical_grouped_glu
 
 pytestmark = [pytest.mark.internal, pytest.mark.launch_on_gb200]
 
@@ -120,9 +131,9 @@ def assert_canonical_fused(experts, precision):
 
 
 @pytest.fixture
-def traced_canonical_glu(monkeypatch):
+def traced_canonical_glu(monkeypatch, precision):
     """Trace the actual wrappers, without replacing any numerical implementation."""
-    import cudnn
+    cudnn = require_canonical_grouped_glu(precision)
     from transformer_engine.pytorch.ops.fused.grouped_mlp import (
         GroupedMLP_CuTeGEMMGLU,
         GroupedMLP_CuTeGEMMGLUBf16,
@@ -419,29 +430,19 @@ def test_canonical_singleton_mlp_gtp_numerics(
     _check_canonical_singleton_mlp_gtp(monkeypatch, traced_canonical_glu, kind, precision)
 
 
-def test_canonical_shared_tp2_gtp2_numerics(monkeypatch, grouped_mlp_fusions, traced_canonical_glu):
+@pytest.mark.parametrize("precision", ["bf16"])
+def test_canonical_shared_tp2_gtp2_numerics(
+    monkeypatch, grouped_mlp_fusions, traced_canonical_glu, precision
+):
     """Logical weight geometry preserves TP-local channels before GTP row all-gather."""
     _check_canonical_singleton_mlp_gtp(
-        monkeypatch, traced_canonical_glu, "shared", "bf16", tp_size=2
+        monkeypatch, traced_canonical_glu, "shared", precision, tp_size=2
     )
 
 
 def _check_canonical_singleton_mlp_gtp(
     monkeypatch, traced_canonical_glu, kind, precision, *, tp_size=1
 ):
-    from megatron.core.extensions.transformer_engine import (
-        TEColumnParallelLinear,
-        TEFusedMLPWithGroupedLinear,
-        TELayerNormColumnParallelLinear,
-        TERowParallelLinear,
-    )
-    from megatron.core.tensor_parallel.mappings import (
-        copy_to_tensor_model_parallel_region,
-        reduce_from_tensor_model_parallel_region,
-    )
-    from megatron.core.transformer.mlp import MLPSubmodules
-    from megatron.core.transformer.moe.shared_experts import FusedSharedExpertMLP
-
     _requires_multi_gpu(4)
     if dist.get_world_size() != 4:
         pytest.skip("requires torchrun --nproc-per-node=4")

@@ -1,7 +1,7 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
 import inspect
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +13,8 @@ from megatron.core.extensions.transformer_engine import (
     TEFusedMLP,
     TEFusedMLPWithGroupedLinear,
     TELayerNormColumnParallelLinear,
+    TEQuantizationParams,
+    TEQuantizationRecipe,
     TERowParallelLinear,
 )
 from megatron.core.models.backends import get_backend
@@ -21,7 +23,7 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, require_canonical_grouped_glu
 
 _SKIP_REASON = "TEFusedMLPWithGroupedLinear requires Transformer Engine >= 2.14.0"
 _SKIP = not HAVE_TE or not is_te_min_version("2.14.0")
@@ -447,19 +449,46 @@ class TestTEFusedMLPWithGroupedLinearControlFlow:
         assert recipe_calls == [recipe_name]
         assert registration_calls == [fused_impl]
 
-    def test_forward_rejects_quant_recipe_override(self, monkeypatch):
-        """This path picks its own recipe, so it cannot apply a quant_recipe override."""
+    @pytest.mark.parametrize("matching", [True, False])
+    def test_forward_quant_recipe_override(self, monkeypatch, matching):
+        """Grouped ops apply matching overrides and reject inconsistent FC1/FC2 recipes."""
         import megatron.core.extensions.transformer_engine as te_ext
 
+        entered = []
+
+        @contextmanager
+        def quant_context(recipe):
+            entered.append(recipe)
+            yield
+            entered.pop()
+
+        def fused_impl(hidden, *args):
+            assert entered == ["mxfp8"]
+            return hidden
+
         module = TEFusedMLPWithGroupedLinear.__new__(TEFusedMLPWithGroupedLinear)
+        module._recipe = None
+        module._fused_impl = (fused_impl,)
+        module._norm_seq = (lambda hidden: hidden,)
         module.linear_fc1 = SimpleNamespace(te_quant_params="mxfp8", training=True)
-        module.linear_fc2 = SimpleNamespace(te_quant_params="mxfp8", training=True)
+        module.linear_fc2 = SimpleNamespace(
+            te_quant_params="mxfp8" if matching else None, training=True, te_return_bias=False
+        )
         monkeypatch.setattr(te_ext, "get_tensor_model_parallel_world_size", lambda: 1)
         monkeypatch.setattr(
             te_ext, "_get_fp8_autocast_recipe_for_quant_params", lambda qparams, training: qparams
         )
-        with pytest.raises(ValueError, match="does not support a quant_recipe precision override"):
-            TEFusedMLPWithGroupedLinear.forward(module, torch.ones(2, 128, 4))
+        monkeypatch.setattr(te_ext, "_get_fp8_autocast_for_quant_recipe", quant_context)
+        monkeypatch.setattr(te_ext.te.pytorch, "autocast", lambda **kwargs: nullcontext())
+        hidden = torch.ones(2, 128, 4)
+        if matching:
+            output, bias = TEFusedMLPWithGroupedLinear.forward(module, hidden)
+            torch.testing.assert_close(output, hidden)
+            assert bias is None
+            assert not entered
+        else:
+            with pytest.raises(ValueError, match="requires the same precision override"):
+                TEFusedMLPWithGroupedLinear.forward(module, hidden)
 
     def test_dense_grouped_spec_selected_only_with_te_op_fuser(self):
         grouped_spec = gpt_layer_specs.get_mlp_module_spec_for_backend(
@@ -508,6 +537,7 @@ class TestTEFusedMLPWithGroupedLinearSpec:
         mxfp8_available, reason = te.is_mxfp8_available(return_reason=True)
         if not mxfp8_available:
             pytest.skip(reason)
+        require_canonical_grouped_glu("bf16" if precision == "bf16_override" else precision)
         fused_cls = (
             te.ops.fused.GroupedMLP_CuTeGEMMGLUBf16
             if precision in ("bf16", "bf16_override")
@@ -529,11 +559,6 @@ class TestTEFusedMLPWithGroupedLinearSpec:
         )
         mlp = TEFusedMLPWithGroupedLinear(config, _make_submodules()).cuda()
         if precision == "bf16_override":
-            from megatron.core.extensions.transformer_engine import (
-                TEQuantizationParams,
-                TEQuantizationRecipe,
-            )
-
             override = TEQuantizationParams(
                 training_recipe=TEQuantizationRecipe(), evaluation_recipe=None
             )
