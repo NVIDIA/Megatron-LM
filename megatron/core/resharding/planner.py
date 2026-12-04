@@ -6,7 +6,10 @@ import logging
 import math
 import os
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import groupby
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -483,17 +486,24 @@ def _build_execution_batch_ids(
     return batch_ids, batch_id + 1 if batch_ids else 1
 
 
-def _tensor_mesh(metadata: ParameterMetadata) -> tuple[int, ...]:
+def tensor_mesh(metadata: ParameterMetadata) -> tuple[int, ...]:
     """Return the TP mesh that owns a local parameter shard or replica."""
     ranks = metadata.tensor_parallel_group_ranks
     return tuple(ranks) if ranks else (metadata.owner_rank,)
 
 
-def _global_shape_for_mesh(metadata: ParameterMetadata, mesh: tuple[int, ...]) -> tuple[int, ...]:
+_tensor_mesh = tensor_mesh
+
+
+def global_shape_for_mesh(metadata: ParameterMetadata, mesh: tuple[int, ...]) -> tuple[int, ...]:
+    """Reconstruct the global tensor shape from one TP shard's metadata and its mesh."""
     shape = list(metadata.shape)
     if metadata.is_tp:
         shape[metadata.partition_dim] *= len(mesh)
     return tuple(shape)
+
+
+_global_shape_for_mesh = global_shape_for_mesh
 
 
 def _strided_as_packed(metadata: ParameterMetadata) -> ParameterMetadata:
@@ -515,7 +525,7 @@ def _strided_as_packed(metadata: ParameterMetadata) -> ParameterMetadata:
     )
 
 
-def _validate_native_mesh_metadata(
+def validate_native_mesh_metadata(
     resolved_name: str,
     side: str,
     mesh: tuple[int, ...],
@@ -548,6 +558,9 @@ def _validate_native_mesh_metadata(
         if metadata.partition_stride != 1:
             return f"{resolved_name}: partition_stride={metadata.partition_stride} is unsupported"
     return None
+
+
+_validate_native_mesh_metadata = validate_native_mesh_metadata
 
 
 def _native_parameter_parts(
@@ -787,12 +800,14 @@ def _build_stacked_expert_specs(
     return specs, consumed
 
 
-def _build_tensor_reshard_specs(
+def build_tensor_reshard_specs(
     dst_param_metadata_by_rank: dict[int, dict[str, ParameterMetadata]],
     src_param_metadata: dict[str, list[ParameterMetadata]],
     my_global_rank: int,
+    *,
+    sort_key: Callable[[TensorReshardSpec], Any] | None = None,
 ) -> tuple[list[TensorReshardSpec] | None, str | None]:
-    """Build native mesh specs without affecting the generic plan."""
+    """Build backend-neutral native mesh reshard specs from preassembled rosters."""
     dst_groups: dict[tuple[str, tuple[int, ...]], dict[int, ParameterMetadata]] = {}
     for dst_rank in sorted(dst_param_metadata_by_rank):
         for resolved_name, metadata in dst_param_metadata_by_rank[dst_rank].items():
@@ -903,12 +918,52 @@ def _build_tensor_reshard_specs(
                 )
             )
 
-    specs.sort(
-        key=lambda spec: (spec.src_ranks, spec.dst_ranks, spec.resolved_name, spec.part_index)
+    key_fn = (
+        sort_key
+        if sort_key is not None
+        else lambda spec: (spec.src_ranks, spec.dst_ranks, spec.resolved_name, spec.part_index)
     )
+    specs.sort(key=key_fn)
     if not specs:
         return None, "the reshard plan contains no parameters"
     return specs, None
+
+
+_build_tensor_reshard_specs = build_tensor_reshard_specs
+
+
+def collapse_2d_dst_specs(specs: list[TensorReshardSpec]) -> list[TensorReshardSpec]:
+    """Merge replicated 1-D TP destination specs of a parameter part into a 2-D ``dst_mesh`` spec.
+
+    In NCCL M2N, emitting two grouped entries that read from the same source buffer fails with
+    ``overlapping buffers``; collapsing replicated TP destination rows into one 2-D
+    ``(Replicate, Shard)`` mesh avoids overlap and broadcasts across replicas in a single call.
+    """
+    collapsed: list[TensorReshardSpec] = []
+    for _, group in groupby(
+        specs,
+        key=lambda spec: (
+            spec.resolved_name,
+            spec.part_index,
+            spec.dst_shard_dim,
+            spec.src_shard_dim,
+            spec.dst_local_shape,
+        ),
+    ):
+        items = list(group)
+        first = items[0]
+        if (
+            len(items) > 1
+            and first.dst_shard_dim is not None
+            and len({len(s.dst_ranks) for s in items}) == 1
+        ):
+            dst_mesh = tuple(s.dst_ranks for s in items)
+            flat_dst = tuple(rank for row in dst_mesh for rank in row)
+            if len(set(flat_dst)) == len(flat_dst):
+                collapsed.append(dataclasses.replace(first, dst_ranks=flat_dst, dst_mesh=dst_mesh))
+                continue
+        collapsed.extend(items)
+    return collapsed
 
 
 def _extract_module_metadata(

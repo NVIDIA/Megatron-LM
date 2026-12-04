@@ -26,8 +26,14 @@ from megatron.core.resharding.copy_services.nccl_m2n_copy_service import (
     _stage_pairs,
     _validate_nccl_version,
     _validate_role_roster,
+    group_tensor_reshard_specs,
 )
-from megatron.core.resharding.planner import _build_tensor_reshard_specs, index_metadata_rosters
+from megatron.core.resharding.planner import (
+    _build_tensor_reshard_specs,
+    build_tensor_reshard_specs,
+    collapse_2d_dst_specs,
+    index_metadata_rosters,
+)
 from megatron.core.resharding.transforms import MXFP8ReshardTransform
 from megatron.core.resharding.utils import (
     ParameterMetadata,
@@ -191,6 +197,61 @@ def test_parameter_groups_reject_noncontiguous_parameter_specs():
         _parameter_groups([first, second, first], max_group_bytes=1024)
 
 
+def test_group_tensor_reshard_specs_respects_boundary_key():
+    first = replace(_spec(), resolved_name="first")
+    second = replace(_spec(), resolved_name="second")
+
+    batches = group_tensor_reshard_specs(
+        [first, second],
+        max_group_bytes=1 << 20,
+        group_boundary_key=lambda spec: spec.resolved_name == "first",
+    )
+
+    assert [[[spec.resolved_name for spec in param] for param in batch] for batch in batches] == [
+        [["first"]],
+        [["second"]],
+    ]
+
+
+def test_collapse_2d_dst_specs_merges_replicated_tp_rows():
+    def _tp_meta(tp_ranks, dp_ranks, rank):
+        return ParameterMetadata(
+            name="layer.weight",
+            shape=(8, 16),
+            dtype=torch.bfloat16,
+            element_size=2,
+            is_tp=True,
+            partition_dim=0,
+            partition_stride=1,
+            owner_rank=rank,
+            tensor_parallel_group_ranks=tp_ranks,
+            data_parallel_group_ranks=dp_ranks,
+            resolved_name="layer.weight",
+        )
+
+    src_by_name = {"layer.weight": [_tp_meta([0, 1], [0], 0), _tp_meta([0, 1], [1], 1)]}
+    dst_by_rank = {
+        2: {"layer.weight": _tp_meta([2, 3], [2, 4], 2)},
+        3: {"layer.weight": _tp_meta([2, 3], [3, 5], 3)},
+        4: {"layer.weight": _tp_meta([4, 5], [2, 4], 4)},
+        5: {"layer.weight": _tp_meta([4, 5], [3, 5], 5)},
+    }
+
+    specs, error = build_tensor_reshard_specs(
+        dst_by_rank,
+        src_by_name,
+        my_global_rank=0,
+        sort_key=lambda spec: (spec.resolved_name, spec.dst_ranks),
+    )
+    assert error is None and specs is not None and len(specs) == 2
+
+    collapsed = collapse_2d_dst_specs(specs)
+    assert len(collapsed) == 1
+    assert collapsed[0].dst_mesh == ((2, 3), (4, 5))
+    assert collapsed[0].effective_dst_mesh == ((2, 3), (4, 5))
+    assert collapsed[0].dst_ranks == (2, 3, 4, 5)
+
+
 def test_model_roles_cannot_change_while_reusing_service():
     service = object.__new__(NCCLM2NCopyService)
     service._is_source = None
@@ -308,6 +369,17 @@ def test_validate_specs_rejects_wrong_side_mesh():
     spec = _spec(src_ranks=(0, 2), dst_ranks=(2,))
 
     with pytest.raises(RuntimeError, match="non-source ranks"):
+        service._validate_specs(topology, [spec])
+
+
+def test_validate_specs_rejects_2d_dst_mesh():
+    service = object.__new__(NCCLM2NCopyService)
+    topology = _validate_role_roster(
+        [(True, False), (True, False), (False, True), (False, True), (False, True), (False, True)]
+    )
+    spec = replace(_spec(src_ranks=(0, 1), dst_ranks=(2, 3, 4, 5)), dst_mesh=((2, 3), (4, 5)))
+
+    with pytest.raises(RuntimeError, match="2-D dst_mesh"):
         service._validate_specs(topology, [spec])
 
 
