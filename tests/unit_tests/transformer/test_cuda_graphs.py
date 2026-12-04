@@ -5,6 +5,7 @@ import inspect
 import logging
 import os
 import sys
+import warnings
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -49,6 +50,7 @@ from megatron.core.transformer.cuda_graphs import (
     CudaGraphManager,
     TECudaGraphHelper,
     VisionTECudaGraphHelper,
+    _chunk_cuda_graph_block_is_graphable,
     _CudagraphGlobalRecord,
     _CudagraphReplayNode,
     _CudaGraphRunner,
@@ -1945,6 +1947,7 @@ class TestHybridTECudaGraphDiscovery:
             layers.append(layer)
 
         rotary_pos_emb = torch.ones(8, 1, 1, 2)
+        rotary_calls = []
 
         class RotaryEmbedding:
             @staticmethod
@@ -1954,20 +1957,66 @@ class TestHybridTECudaGraphDiscovery:
             @staticmethod
             def __call__(_seq_length, offset=0, packed_seq=False, cp_group=None):
                 # Mirror RotaryEmbedding.forward so unexpected keywords still fail.
-                del offset, packed_seq, cp_group
+                del offset, cp_group
+                rotary_calls.append({'seq_length': _seq_length, 'packed_seq': packed_seq})
                 return rotary_pos_emb
+
+        class YarnRotaryEmbedding(RotaryEmbedding):
+            @staticmethod
+            def __call__(_seq_length, offset=0, packed_seq=False, cp_group=None):
+                # Mirror YarnRotaryEmbedding.forward: returns (emb, mscale).
+                del offset, cp_group
+                rotary_calls.append({'seq_length': _seq_length, 'packed_seq': packed_seq})
+                return rotary_pos_emb, 1.0
+
+        class MultimodalRotaryEmbedding:
+            # No get_rotary_seq_len, like the real module.
+            @staticmethod
+            def __call__(
+                position_ids, mrope_section, cp_group=None, return_raw_freqs=False, packed_seq=False
+            ):
+                # Mirror MultimodalRotaryEmbedding.forward: position_ids [3, bs, seq] ->
+                # [seq, bs, 1, dim] materialized embeddings.
+                del cp_group
+                assert position_ids.dim() == 3 and position_ids.shape[0] == 3
+                rotary_calls.append(
+                    {
+                        'position_ids_shape': tuple(position_ids.shape),
+                        'position_ids_dtype': position_ids.dtype,
+                        'mrope_section': mrope_section,
+                        'return_raw_freqs': return_raw_freqs,
+                        'packed_seq': packed_seq,
+                    }
+                )
+                return torch.ones(position_ids.shape[2], position_ids.shape[1], 1, 2)
+
+        if position_embedding_type == 'yarn':
+            rotary_module = YarnRotaryEmbedding()
+        elif position_embedding_type == 'mrope':
+            rotary_module = MultimodalRotaryEmbedding()
+        else:
+            rotary_module = RotaryEmbedding()
 
         chunk = SimpleNamespace(
             decoder=SimpleNamespace(layers=layers),
             position_embedding_type=position_embedding_type,
-            rotary_pos_emb=RotaryEmbedding(),
+            rotary_pos_emb=rotary_module,
+            mrope_section=[1, 0, 0],
+            _fused_mrope_available=False,
         )
         helper = object.__new__(TECudaGraphHelper)
         helper.config = SimpleNamespace(
             multi_latent_attention=multi_latent_attention,
             cuda_graph_modules=cuda_graph_modules,
             context_parallel_size=context_parallel_size,
+            sequence_parallel=False,
+            tensor_model_parallel_size=1,
+            apply_rope_fusion=False,
+            rotary_interleaved=False,
+            fused_single_qkv_rope=False,
+            sequence_packing_scheduler="dp_balanced" if is_thd else None,
         )
+        helper._rotary_calls = rotary_calls
         helper.seq_length = 8
         helper.micro_batch_size = 1
         helper.num_model_chunks = 1
@@ -3069,6 +3118,313 @@ def is_hybrid_ep_available():
     from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP
 
     return HAVE_HYBRIDEP
+
+
+class TestChunkWiseCudaGraphs:
+    """Chunk-wise TE CUDA graphs (cuda_graph_impl='chunk_wise'): config validation and callable
+    selection."""
+
+    _PACKED = dict(
+        sequence_packing_scheduler="dp_balanced",
+        cuda_graph_dynamic_microbatches=True,
+        pad_packed_seq_alignment="max",
+        max_seqlen_per_dp_cp_rank=128,
+        thd_max_packed_sequences=8,
+    )
+    _NO_DROPOUT = dict(hidden_dropout=0.0, attention_dropout=0.0)
+    _FULL_RECOMPUTE = dict(
+        recompute_granularity='full', recompute_method='uniform', recompute_num_layers=1
+    )
+    _MHC_RECOMPUTE = dict(
+        enable_hyper_connections=True,
+        recompute_granularity='selective',
+        recompute_modules=['mhc'],
+        mhc_recompute_layer_num=2,
+    )
+
+    @pytest.mark.parametrize(
+        "overrides, match",
+        [
+            ({'cuda_graph_modules': [CudaGraphModule.attn]}, "cuda_graph_modules must be empty"),
+            (
+                {'overlap_moe_expert_parallel_comm': True},
+                "incompatible with overlap_moe_expert_parallel_comm and delay_wgrad_compute",
+            ),
+            (
+                {'delay_wgrad_compute': True},
+                "incompatible with overlap_moe_expert_parallel_comm and delay_wgrad_compute",
+            ),
+            # The third delayed-weight-gradient option: caught here, not by the capture.
+            (
+                {
+                    'overlap_dispatch_backward_with_experts_wgrad': True,
+                    'num_moe_experts': 4,
+                    'moe_expert_capacity_factor': 1.0,
+                    'moe_pad_expert_input_to_capacity': True,
+                },
+                "incompatible with overlap_dispatch_backward_with_experts_wgrad",
+            ),
+            # A host-side tracker that only the Python of the MoE forward / backward fills.
+            (
+                {
+                    'log_moe_overload_factor': True,
+                    'num_moe_experts': 4,
+                    'moe_expert_capacity_factor': 1.0,
+                    'moe_pad_expert_input_to_capacity': True,
+                },
+                "does not support log_moe_overload_factor",
+            ),
+            # A context the schedule opens around the forward step, outside the recorded block.
+            ({'enable_autocast': True}, "does not support enable_autocast"),
+            # Routes the router records into, and replays from, Python state of every forward.
+            (
+                {
+                    'moe_enable_routing_replay': True,
+                    'num_moe_experts': 4,
+                    'moe_expert_capacity_factor': 1.0,
+                    'moe_pad_expert_input_to_capacity': True,
+                },
+                "does not support moe_enable_routing_replay",
+            ),
+            # A router whose iteration count the host decides from the values of each batch.
+            (
+                {
+                    'num_moe_experts': 4,
+                    'moe_router_load_balancing_type': 'sinkhorn',
+                    'moe_router_topk': 1,
+                },
+                "does not support sinkhorn routing",
+            ),
+            # Weight shards gathered on side streams that only the local and the
+            # full-iteration graph runners join.
+            (
+                {'tensor_model_parallel_size': 2, 'tensor_parallel_num_weight_shards': 4},
+                "does not support GTP weight rematerialization",
+            ),
+            (
+                {**_PACKED, 'cuda_graph_dynamic_microbatches': False},
+                "chunk CUDA graphs require cuda_graph_dynamic_microbatches",
+            ),
+            # Each source of randomness a captured full recompute cannot reproduce.
+            (
+                {**_FULL_RECOMPUTE, 'hidden_dropout': 0.1, 'attention_dropout': 0.0},
+                "full activation recompute requires hidden_dropout=0",
+            ),
+            (
+                {**_FULL_RECOMPUTE, 'hidden_dropout': 0.0, 'attention_dropout': 0.1},
+                "full activation recompute requires hidden_dropout=0",
+            ),
+            (
+                {**_FULL_RECOMPUTE, **_NO_DROPOUT, 'moe_input_jitter_eps': 1e-2},
+                "full activation recompute requires hidden_dropout=0",
+            ),
+            # mHC recompute is captured with the block, like under full-iteration graphs.
+            (
+                {**_MHC_RECOMPUTE, 'hidden_dropout': 0.1, 'attention_dropout': 0.0},
+                "mHC recompute with cuda_graph_impl='full_iteration' or chunk-wise",
+            ),
+            (
+                {**_MHC_RECOMPUTE, 'hidden_dropout': 0.0, 'attention_dropout': 0.1},
+                "mHC recompute with cuda_graph_impl='full_iteration' or chunk-wise",
+            ),
+            # The attention-only split is a per-layer capture.
+            (
+                {**_MHC_RECOMPUTE, **_NO_DROPOUT, 'mhc_recompute_attn_cuda_graph_split': True},
+                "mhc_recompute_attn_cuda_graph_split requires cuda_graph_impl='transformer_engine'",
+            ),
+        ],
+        ids=[
+            "cuda_graph_modules",
+            "overlap_moe_expert_parallel_comm",
+            "delay_wgrad_compute",
+            "overlap_dispatch_backward_with_experts_wgrad",
+            "log_moe_overload_factor",
+            "enable_autocast",
+            "moe_enable_routing_replay",
+            "sinkhorn_routing",
+            "gtp_weight_shards",
+            "packed_without_dynamic_microbatches",
+            "full_recompute_hidden_dropout",
+            "full_recompute_attention_dropout",
+            "full_recompute_moe_input_jitter",
+            "mhc_recompute_hidden_dropout",
+            "mhc_recompute_attention_dropout",
+            "mhc_recompute_attention_split",
+        ],
+    )
+    def test_chunk_config_rejections(self, overrides, match):
+        overrides = {'cuda_graph_modules': [], **overrides}
+        with pytest.raises(ValueError, match=match):
+            _base_cuda_graph_config(cuda_graph_impl='chunk_wise', **overrides)
+
+    def test_chunk_config_takes_fixed_length_slots_from_the_step(self):
+        """Fixed-length batches: one slot per microbatch of the step, captured in the order
+        the schedule runs them. Dynamic slots (the topology floor of the schedule, captured in
+        the order of that larger count) are for packed sequences."""
+        with pytest.warns(UserWarning, match="cuda_graph_dynamic_microbatches only applies"):
+            fixed_length = _base_cuda_graph_config(
+                cuda_graph_impl='chunk_wise',
+                cuda_graph_modules=[],
+                cuda_graph_dynamic_microbatches=True,
+            )
+        assert fixed_length.cuda_graph_dynamic_microbatches is False
+        packed = _base_cuda_graph_config(
+            cuda_graph_impl='chunk_wise', cuda_graph_modules=[], **self._PACKED
+        )
+        assert packed.cuda_graph_dynamic_microbatches is True
+
+    def test_chunk_config_records_the_mtp_backward_in_a_captured_post_process(self):
+        """With packed sequences the MTP loss is part of the captured post-process: its
+        backward is recorded in the backward graph, so the early backward (which the eager
+        warm-up steps would run and a replay would not) is turned off with a warning.
+        Fixed-length chunk graphs keep the MTP eager and the option untouched."""
+        early = dict(
+            cuda_graph_impl='chunk_wise',
+            cuda_graph_modules=[],
+            mtp_num_layers=1,
+            mtp_loss_early_backward=True,
+        )
+        with pytest.warns(UserWarning, match="mtp_loss_early_backward is disabled"):
+            packed = _base_cuda_graph_config(**early, **self._PACKED)
+        assert packed.mtp_loss_early_backward is False
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            fixed_length = _base_cuda_graph_config(**early)
+        assert fixed_length.mtp_loss_early_backward is True
+        assert not [w for w in caught if "mtp_loss_early_backward" in str(w.message)]
+
+    @pytest.mark.parametrize("pattern", ["G-*-", "*-K-", "*-/G-"])
+    def test_chunk_config_rejects_hybrid_gated_delta_net_layers_with_packed_sequences(
+        self, pattern
+    ):
+        """A hybrid stack selects GDN / KDA layers per pattern symbol and leaves
+        experimental_attention_variant unset: the same rejection must key on the pattern (and
+        the captured block re-checks its layers, _check_packed_layers_are_capturable)."""
+        packed = self._PACKED
+        with pytest.raises(ValueError, match="does not support packed-sequence .* GDN / KDA"):
+            _base_cuda_graph_config(
+                cuda_graph_impl='chunk_wise',
+                cuda_graph_modules=[],
+                is_hybrid_model=True,
+                hybrid_layer_pattern=pattern,
+                **packed,
+            )
+        fixed_length = _base_cuda_graph_config(
+            cuda_graph_impl='chunk_wise',
+            cuda_graph_modules=[],
+            is_hybrid_model=True,
+            hybrid_layer_pattern=pattern,
+        )
+        assert fixed_length.cuda_graph_impl == 'chunk_wise'
+        attention_only = _base_cuda_graph_config(
+            cuda_graph_impl='chunk_wise',
+            cuda_graph_modules=[],
+            is_hybrid_model=True,
+            hybrid_layer_pattern="*-/*-",
+            **packed,
+        )
+        assert attention_only.cuda_graph_impl == 'chunk_wise'
+
+    _STATIC_HYBRIDEP = dict(
+        num_moe_experts=4,
+        moe_token_dispatcher_type="flex",
+        moe_flex_dispatcher_backend="hybridep",
+        moe_expert_rank_capacity_factor=1.2,
+        # A HybridEP rank capacity needs the op fuser (or grouped tensors).
+        use_transformer_engine_op_fuser=True,
+    )
+
+    def test_chunk_config_turns_off_hybridep_runtime_padding(self):
+        """Every dispatcher rank holds the same static token count under chunk graphs, and
+        HybridEP's runtime padding (an all-reduce plus a host read per MoE layer) cannot be
+        captured: packed chunk graphs do not need the flag, and a set flag is turned off."""
+        packed = self._PACKED
+        config = _base_cuda_graph_config(
+            cuda_graph_impl='chunk_wise', cuda_graph_modules=[], **self._STATIC_HYBRIDEP, **packed
+        )
+        assert config.moe_hybridep_pad_variable_tokens is False
+        with pytest.warns(UserWarning, match="moe_hybridep_pad_variable_tokens"):
+            config = _base_cuda_graph_config(
+                cuda_graph_impl='chunk_wise',
+                cuda_graph_modules=[],
+                moe_hybridep_pad_variable_tokens=True,
+                **self._STATIC_HYBRIDEP,
+                **packed,
+            )
+        assert config.moe_hybridep_pad_variable_tokens is False
+        assert config.moe_hybridep_pad_uneven_dispatch_inputs is False
+        # Eager packed HybridEP still needs the runtime padding.
+        eager_packed = dict(sequence_packing_scheduler="dp_balanced", max_seqlen_per_dp_cp_rank=128)
+        with pytest.raises(ValueError, match="moe_hybridep_pad_variable_tokens=True"):
+            _base_cuda_graph_config(cuda_graph_impl='none', **self._STATIC_HYBRIDEP, **eager_packed)
+
+    @staticmethod
+    def _postprocess_block(config, *, mtp_process=False):
+        """A post-process chunk callable with only the state its capture predicates read."""
+        from megatron.core.models.gpt.gpt_model import GPTPostProcessBlock
+
+        block = GPTPostProcessBlock.__new__(GPTPostProcessBlock)
+        torch.nn.Module.__init__(block)
+        block.config = config
+        block.output_layer = torch.nn.Linear(2, 2)
+        object.__setattr__(block, '_owner', SimpleNamespace(mtp_process=mtp_process))
+        return block
+
+    @pytest.mark.parametrize(
+        "scenario", ["freeze_base_model_for_mtp", "forward_only", "frozen_parameters_only"]
+    )
+    def test_chunk_discovery_keeps_a_decoder_that_runs_without_autograd_eager(
+        self, monkeypatch, scenario
+    ):
+        """``freeze_base_model_for_mtp`` (the model wraps the decoder call) and
+        ``freeze_all_layers`` (the training loop runs the step without autograd and builds the
+        helper with ``forward_only``) run the decoder under torch.no_grad() and keep none of
+        its activations. A block graph would record them, with a backward nothing replays, so
+        the block and the post-process that follows it stay eager. Frozen parameters alone do
+        not decide: a pipeline stage that holds only frozen layers still passes gradients to
+        whatever trains upstream of it, and is captured."""
+        config = SimpleNamespace(
+            cuda_graph_impl='chunk_wise',
+            config_logger_dir="",
+            freeze_base_model_for_mtp=scenario == "freeze_base_model_for_mtp",
+        )
+        decoder = TransformerBlock.__new__(TransformerBlock)
+        torch.nn.Module.__init__(decoder)
+        decoder.config = config
+        decoder.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)])
+        model_chunk = torch.nn.Module()
+        model_chunk.decoder = decoder
+        model_chunk.postprocess_block = postprocess_block = self._postprocess_block(config)
+        if scenario == "frozen_parameters_only":
+            model_chunk.requires_grad_(False)
+        messages = []
+        monkeypatch.setattr(
+            cuda_graphs_module,
+            "log_on_each_pipeline_stage",
+            lambda **kwargs: (
+                messages.append(kwargs["msg"]) if kwargs["level"] >= logging.WARNING else None
+            ),
+        )
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda *args: 0)
+        helper = object.__new__(TECudaGraphHelper)
+        helper.model = [model_chunk]
+        helper.config = config
+        helper.forward_only = scenario == "forward_only"
+        helper.tp_group = helper.dp_cp_group = None
+
+        helper._discover_layers()
+
+        if scenario == "frozen_parameters_only":
+            assert helper.flattened_callables == [decoder, postprocess_block]
+            assert messages == []
+            return
+        assert helper.flattened_callables == []
+        assert len(messages) == 2
+        assert "the decoder block runs eagerly because the training forward runs it without" in (
+            messages[0]
+        )
+        assert "runs eagerly because the decoder block of its stage is not captured" in messages[1]
 
 
 class TestPartialCudaGraph:

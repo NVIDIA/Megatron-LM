@@ -72,3 +72,18 @@ def test_paramkey_matches():
     #  it has the attribute.
     setattr(p_with_attr, "is_embedding_or_output_parameter", False)
     assert not has_attr.matches(p_with_attr, "interesting.bias")
+
+
+def test_optimizer_cuda_graph_rejects_cpu_offloaded_state():
+    """The optimizer step graph replays fixed device addresses; offloaded state cannot be
+    captured."""
+    kwargs = dict(
+        optimizer='adam',
+        bf16=True,
+        use_distributed_optimizer=True,
+        use_precision_aware_optimizer=True,
+        optimizer_cpu_offload=True,
+    )
+    OptimizerConfig(**kwargs).validate()
+    with pytest.raises(AssertionError, match="stay resident on the GPU"):
+        OptimizerConfig(optimizer_cuda_graph=True, **kwargs).validate()

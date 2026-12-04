@@ -26,7 +26,8 @@ def test_qkv_layouts():
     assert layout.per_head_split_shapes == (16,) * 10
     # The default projection split matches the shapes Muon always used.
     assert emerging_optimizers._get_qkv_split_shapes(config) == [64, 64, 16, 16]
-    assert emerging_optimizers._get_qkv_split_shapes(config, split_qkv_per_head=True) == [16] * 10
+    # The per-head split spans every query group of the full fused weight.
+    assert emerging_optimizers._get_qkv_split_shapes(config, split_qkv_per_head=True) == [16] * 20
 
     mla = QKVLayout.for_mla_up_projection(4, (24, 8))
     assert mla.is_mla and mla.num_groups == 4
@@ -65,8 +66,14 @@ def test_scalar_head_gate_keeps_the_whole_muon_matrix(per_head):
         use_gloo_process_groups=False,
     )
     weight, ordinary, output_gated = (chunk.linear_qkv.weight for chunk in chunks)
-    assert ordinary.qkv_split_shapes == ([2, 2, 2, 2] if per_head else [4, 2, 2])
-    assert output_gated.qkv_split_shapes == ([2] * 6 if per_head else [4, 4, 2, 2])
+    # Per-head splits hold the full rank-local layout across all 12 query groups.
+    assert ordinary.qkv_split_shapes == ([2] * 48 if per_head else [4, 2, 2])
+    assert output_gated.qkv_split_shapes == ([2] * 72 if per_head else [4, 4, 2, 2])
+    if per_head:
+        assert sum(ordinary.qkv_split_shapes) == ordinary.shape[0]
+        assert ordinary.qkv_split_heads_are_complete is True
+        assert sum(output_gated.qkv_split_shapes) == output_gated.shape[0]
+        assert output_gated.qkv_split_heads_are_complete is True
     assert not getattr(weight, "is_qkv", False)
     muon = chain.chained_optimizers[0].optimizer
     grad = torch.randn_like(weight)
@@ -104,8 +111,13 @@ def test_per_head_orthogonalization_matches_each_head(head_split_shapes):
     )
     num_groups, cols = 3, 20
     grad = torch.randn(num_groups * sum(head_split_shapes), cols)
-    param = SimpleNamespace(is_qkv=True, qkv_split_shapes=list(head_split_shapes))
-    result = optimizer._orthogonalize_qkv_per_head(param, grad, list(head_split_shapes))
+    # The consumer takes the full rank-local per-head layout (all groups), not one group.
+    param = SimpleNamespace(
+        is_qkv=True,
+        qkv_split_shapes=list(head_split_shapes) * num_groups,
+        qkv_split_heads_are_complete=True,
+    )
+    result = optimizer._orthogonalize_qkv_per_head(param, grad, None)
     # Reference: the optimizer's own 2D Newton-Schulz on every head, one at a time.
     expected = torch.cat(
         [
