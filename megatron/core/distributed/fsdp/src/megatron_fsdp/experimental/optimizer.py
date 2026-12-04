@@ -14,6 +14,7 @@
 
 """Optimizer adapter for the minimal Megatron-FSDP path."""
 
+import weakref
 from itertools import chain
 from typing import Any, NamedTuple
 
@@ -22,7 +23,7 @@ from torch import nn
 
 from .parameter_group import get_containing_parameter_group, sync_model_weights_from_main_weights
 
-__all__ = ["fully_shard_optimizer", "init_optimizer_state"]
+__all__ = ["OptimizerStateHostOffload", "fully_shard_optimizer", "init_optimizer_state"]
 
 
 def init_optimizer_state(optimizer: torch.optim.Optimizer) -> None:
@@ -147,3 +148,128 @@ def fully_shard_optimizer(
 
     optimizer.register_step_pre_hook(step_pre_hook)
     optimizer.register_step_post_hook(step_post_hook)
+
+
+_PAGE_BYTES = 4096
+
+
+def _pinned_host_bytes(nbytes: int) -> torch.Tensor:
+    """Return ``nbytes`` of page-locked host memory, pinned in whole pages of its own.
+
+    PyTorch's pinned host allocator rounds every request up to a power of two. For the
+    thousands of main-weight and optimizer-state shards of a large model that adds about a
+    third to the host memory, so register an ordinary host allocation instead. The
+    registered pages hold nothing else, because CUDA rejects registering a page twice.
+    """
+    size = -(-nbytes // _PAGE_BYTES) * _PAGE_BYTES
+    backing = torch.empty(size + _PAGE_BYTES, dtype=torch.uint8)
+    offset = -backing.data_ptr() % _PAGE_BYTES
+    host = backing[offset : offset + nbytes]
+    cudart = torch.cuda.cudart()
+    address = host.data_ptr()
+    error = cudart.cudaHostRegister(address, size, 0)
+    if error != cudart.cudaError.success:
+        raise RuntimeError(
+            f"cudaHostRegister of {size} bytes failed: {cudart.cudaGetErrorString(error)}"
+        )
+    # Unregister before the bytes are freed: only the returned view holds them.
+    weakref.finalize(host, cudart.cudaHostUnregister, address)
+    return host
+
+
+class OptimizerStateHostOffload:
+    """Keep an FSDP optimizer's main weights and state in pinned host memory between steps.
+
+    Between optimizer steps, forward and backward read only the compute weights and gradients.
+    The FP32 main weights and the optimizer state (for example Muon momentum or Adam moments)
+    sit idle on the GPU for the whole step. ``offload()`` copies each of their storages to a
+    pinned host buffer and frees the device memory; ``reload()`` reallocates the storages and
+    copies the bytes back. Both resize the existing storages in place, so the sharded
+    parameters, optimizer-state tensors and DBuffer views that alias them stay valid.
+
+    Main weights that also serve as compute weights (same dtype and placements) stay on the
+    GPU. Device-to-host copies run on a side stream after the work queued so far, so they
+    overlap whatever the current stream does next (the next forward); the released memory is
+    recorded on that stream, so the caching allocator reuses it only after the copy. Reloads
+    run on the current stream after the last offload's copies.
+
+    Several optimizers may hold parameters of one FSDP parameter group and so share its main
+    weights. Whichever offloads first owns the shared storage until its own ``reload()``; the
+    others skip storages that are already offloaded. Reload all of them before stepping any.
+    """
+
+    def __init__(self, optimizer: torch.optim.Optimizer) -> None:
+        self.optimizer = optimizer
+        self.offloaded = False
+        self._copy_stream: torch.cuda.Stream | None = None
+        self._offload_done: torch.cuda.Event | None = None
+        # StorageImpl address -> (storage, pinned host bytes). Keyed by the StorageImpl, which
+        # an in-place resize keeps, rather than by the Python storage wrapper.
+        self._host: dict[int, tuple[torch.UntypedStorage, torch.Tensor]] = {}
+
+    def _storages(self) -> list[torch.UntypedStorage]:
+        """Device storages of the main weights and optimizer state, each listed once."""
+        storages: dict[int, torch.UntypedStorage] = {}
+
+        def add(tensor: torch.Tensor) -> None:
+            if hasattr(tensor, "to_local"):
+                tensor = tensor.to_local()
+            if not tensor.is_cuda:
+                return
+            storage = tensor.untyped_storage()
+            if storage.nbytes() > 0:
+                storages.setdefault(storage._cdata, storage)
+
+        for group in self.optimizer.param_groups:
+            for parameter in group["params"]:
+                parameter_group = get_containing_parameter_group(parameter)
+                if parameter_group is not None and (
+                    parameter_group.main_weight is not parameter_group.model_weight
+                ):
+                    add(parameter_group.main_weight.local_buffer)
+                for value in self.optimizer.state.get(parameter, {}).values():
+                    if isinstance(value, torch.Tensor):
+                        add(value)
+        return list(storages.values())
+
+    @torch.no_grad()
+    def offload(self) -> None:
+        """Copy the main weights and optimizer state to the host and free their GPU memory."""
+        if self.offloaded:
+            return
+        if self._copy_stream is None:
+            self._copy_stream = torch.cuda.Stream()
+        stream = self._copy_stream
+        stream.wait_stream(torch.cuda.current_stream())
+        host_buffers = {}
+        with torch.cuda.stream(stream):
+            # State created since the last offload (for example by the first step) gets a buffer.
+            for storage in self._storages():
+                nbytes = storage.nbytes()
+                _, host = self._host.get(storage._cdata, (None, None))
+                if host is None or host.numel() != nbytes:
+                    host = _pinned_host_bytes(nbytes)
+                host_buffers[storage._cdata] = (storage, host)
+                device_bytes = torch.empty(0, dtype=torch.uint8, device=storage.device)
+                device_bytes.set_(storage, 0, (nbytes,), (1,))
+                host.copy_(device_bytes, non_blocking=True)
+                device_bytes.record_stream(stream)
+                del device_bytes
+                storage.resize_(0)
+            self._offload_done = stream.record_event()
+        self._host = host_buffers
+        self.offloaded = True
+
+    @torch.no_grad()
+    def reload(self) -> None:
+        """Reallocate the offloaded storages on the GPU and copy their bytes back."""
+        if not self.offloaded:
+            return
+        if self._offload_done is not None:
+            torch.cuda.current_stream().wait_event(self._offload_done)
+        for storage, host in self._host.values():
+            storage.resize_(host.numel())
+            device_bytes = torch.empty(0, dtype=torch.uint8, device=storage.device)
+            device_bytes.set_(storage, 0, (host.numel(),), (1,))
+            device_bytes.copy_(host, non_blocking=True)
+        self.offloaded = False
