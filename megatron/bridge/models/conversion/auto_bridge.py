@@ -2085,7 +2085,9 @@ class AutoBridge(Generic[MegatronModelT]):
 
                 model_parallel_cuda_manual_seed(seed)
 
-        return ProcessGroupCollection.use_mpu_process_groups()
+        from megatron.training.initialize import _registered_pg_collection
+
+        return _registered_pg_collection("AutoBridge._get_or_initialize_pg_collection")
 
     @staticmethod
     def get_hf_model_id_from_checkpoint(path: str | Path) -> str | None:
