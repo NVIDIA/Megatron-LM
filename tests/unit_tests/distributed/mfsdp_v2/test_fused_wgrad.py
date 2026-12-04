@@ -30,6 +30,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     FsdpParameterGroup,
 )
+from tests.unit_tests.distributed.mfsdp_v2.training_utils import train_model
 
 
 def _placements(placement=Shard(0)) -> Placements:
@@ -203,20 +204,18 @@ def _train(model, context, distributed_setup, num_microbatches):
     fully_shard_optimizer(optimizer)
 
     losses = []
-    for step in range(4):
-        # Alternate, so that both ways of zeroing reset what TE accumulated.
-        optimizer.zero_grad(set_to_none=step % 2 == 0)
-        for index, (x, target) in enumerate(microbatches):
-            mode = (
-                GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
-                if index == num_microbatches - 1
-                else GradientFinalizationMode.SKIP_OUTER
+    # Alternate both ways of clearing gradients across consecutive steps.
+    for set_to_none in (True, False, True, False):
+        losses.extend(
+            train_model(
+                model,
+                optimizer,
+                microbatches,
+                fsdp_context=context,
+                num_steps=1,
+                set_to_none=set_to_none,
             )
-            with context.finalize_gradients(mode=mode):
-                loss = nn.functional.mse_loss(model(x), target)
-                (loss / num_microbatches).backward()
-            losses.append(loss.detach())
-        optimizer.step()
+        )
     # The row-atomic layout can place a whole parameter on one rank, which full_tensor()
     # rejects. Both runs share one layout, so compare local shards.
     return torch.stack(losses), [p.to_local().detach() for p in model.parameters()]
