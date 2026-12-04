@@ -12,7 +12,8 @@ from collections.abc import Iterable
 import torch.distributed as dist
 
 from .dbuffer import DBuffer
-from .layout import get_shard_ranks, non_leading_numel
+from .layout import non_leading_numel
+from .mesh_utils import get_shard_ranks
 from .range import intersect_ranges
 
 

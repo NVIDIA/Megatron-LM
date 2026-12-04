@@ -9,7 +9,7 @@ Owner-compute P2P gather/scatter for MFSDP v2.
 
 The sharded side is a `DBuffer`, which supplies the data, mesh, layout, and placements.
 `tensor_to_owner` selects participating tensors and maps their indices to owner global ranks.
-Peers are the ranks that shard the buffer together with this rank; see `layout.get_shard_ranks`.
+Peers are the ranks that shard the buffer together with this rank; see `mesh_utils.get_shard_ranks`.
 P2P uses the default process group, because HFSDP peers span several mesh axes.
 Each tensor's owner holds a shard, so any peer pair shares at most one tensor across their
 disjoint buffer ranges. Tensor traversal order therefore need not match across ranks.

@@ -26,13 +26,12 @@ from torch.distributed.tensor.placement_types import Placement
 
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext
+from .mesh_utils import MeshAxis, mesh_axis_index
 from .module import FsdpModule
 from .placement import ShardLayout
 from .schedule_policy import SchedulePolicy
 
 _FSDP_CONTEXT = ContextVar[FsdpContext | None]("mfsdp_context", default=None)
-
-MeshAxis = int | str
 
 
 @contextmanager
@@ -169,7 +168,7 @@ def fully_shard(
 
 def _validate_dp_axes(mesh: DeviceMesh, dp_axes: Sequence[MeshAxis]) -> None:
     """Validate the parent mesh's data-parallel axes."""
-    normalized_dp_axes = tuple(_axis_index(mesh, axis) for axis in dp_axes)
+    normalized_dp_axes = tuple(mesh_axis_index(mesh, axis) for axis in dp_axes)
     if len(set(normalized_dp_axes)) != len(normalized_dp_axes):
         raise ValueError(f"Data-parallel axes must be distinct, got {dp_axes!r}.")
     if normalized_dp_axes != tuple(sorted(normalized_dp_axes)):
@@ -178,21 +177,6 @@ def _validate_dp_axes(mesh: DeviceMesh, dp_axes: Sequence[MeshAxis]) -> None:
         raise NotImplementedError(
             "MFSDP currently requires dp_axes to match every mesh axis in mesh order."
         )
-
-
-def _axis_index(mesh: DeviceMesh, axis: MeshAxis) -> int:
-    if isinstance(axis, int):
-        axis_index = axis
-        if axis_index < 0:
-            axis_index += mesh.ndim
-        if axis_index < 0 or axis_index >= mesh.ndim:
-            raise ValueError(f"Mesh axis {axis} is out of bounds for mesh ndim {mesh.ndim}.")
-        return axis_index
-
-    dim_names = mesh.mesh_dim_names
-    if dim_names is None or axis not in dim_names:
-        raise ValueError(f"Mesh axis {axis!r} is not present in mesh dim names {dim_names}.")
-    return dim_names.index(axis)
 
 
 def _attach_mixin(module: nn.Module) -> None:

@@ -26,6 +26,7 @@ from torch.distributed import DeviceMesh
 from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
 
+from .mesh_utils import get_shard_ranks
 from .range import Range
 
 Shape: TypeAlias = torch.Size | Iterable[int]
@@ -232,22 +233,6 @@ class GlobalLayout:
     def get_tensor_range(self, tensor_index: int) -> Range:
         """Return the full tensor's element range in the global buffer."""
         return Range(self.tensor_to_offset[tensor_index], self.tensor_shapes[tensor_index].numel())
-
-
-def get_shard_ranks(mesh: DeviceMesh, placements: tuple[Placement, ...]) -> list[int]:
-    """Return the global ranks that shard a buffer on ``mesh`` together with this rank.
-
-    Take every rank along the sharded mesh axes and only this rank's position along the
-    replicated ones: HSDP gives this rank's replica, HFSDP the whole mesh.
-    """
-    coordinate = mesh.get_coordinate()
-    index = []
-    for axis, placement in enumerate(placements):
-        if isinstance(placement, Shard):
-            index.append(slice(None))  # Every rank along a sharded axis holds a piece.
-        else:
-            index.append(coordinate[axis])  # Stay in this rank's replica.
-    return mesh.mesh[tuple(index)].flatten().tolist()
 
 
 def non_leading_numel(shape: torch.Size) -> int:
