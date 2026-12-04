@@ -53,6 +53,8 @@ def check_import_sources(root: Path, relative: str) -> None:
     untracked = git(root, "ls-files", "--others", "-z", "--", relative).split("\0")
     for name in filter(None, untracked):
         source = root / name
+        if source.is_symlink() and source.is_dir():
+            raise ValueError(f"Untracked import provider: {source}")
         if not source.name.endswith((".py", ".pyc", *EXTENSION_SUFFIXES)):
             continue
         if source.suffix == ".pyc" and "__pycache__" in source.parts:
@@ -104,6 +106,8 @@ def checked_revision(root: Path, expected: str, *, bridge: bool = False) -> str:
         check_import_sources(root, "megatron")
         # Ignored Python and extension modules also participate in sibling imports.
         for source in (root / "examples/bridge/conversion").rglob("*"):
+            if source.is_symlink() and source.is_dir():
+                git(root, "ls-files", "--error-unmatch", "--", str(source.relative_to(root)))
             if not source.is_file():
                 continue
             if source.suffix == ".pyc" and "__pycache__" in source.relative_to(root).parts:

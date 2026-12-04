@@ -385,6 +385,59 @@ class SourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Untracked import provider"):
             SOURCE.check_import_sources(self.root, "megatron")
 
+    def test_ignored_directory_symlink_is_rejected_with_real_git_index(self):
+        """An ignored directory symlink cannot supply an untracked package initializer."""
+        tracked = self.root / "megatron/bridge/models/conversion/model_bridge.py"
+        tracked.parent.mkdir(parents=True)
+        tracked.write_text("marker = 'selected'\n")
+        (self.root / ".gitignore").write_text("local/\n")
+        subprocess.run(["git", "init", "--quiet", str(self.root)], check=True)
+        subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
+        target = self.root / "local/model_bridge"
+        target.mkdir(parents=True)
+        (target / "__init__.py").write_text("marker = 'replacement'\n")
+        shadow = tracked.with_suffix("")
+        shadow.symlink_to(target, target_is_directory=True)
+        with (self.root / ".git/info/exclude").open("a") as stream:
+            stream.write(f"{shadow.relative_to(self.root)}\n")
+        self.assertEqual(
+            SOURCE.git(self.root, "ls-files", "--others", "--exclude-standard", "--", "megatron"),
+            "",
+        )
+        selected = SOURCE.importlib.machinery.PathFinder.find_spec(
+            "model_bridge", [str(tracked.parent)]
+        )
+        self.assertEqual(Path(selected.origin).resolve(), target / "__init__.py")
+        with self.assertRaisesRegex(ValueError, "Untracked import provider"):
+            SOURCE.check_import_sources(self.root, "megatron")
+
+    def test_ignored_native_directory_symlink_is_rejected_with_real_git_index(self):
+        """Native helper packages obey the same directory-symlink source boundary."""
+        (self.root / ".gitignore").write_text("local/\n")
+        subprocess.run(["git", "init", "--quiet", str(self.root)], check=True)
+        subprocess.run(["git", "-C", str(self.root), "add", "."], check=True)
+        target = self.root / "local/utils"
+        target.mkdir(parents=True)
+        (target / "__init__.py").write_text("marker = 'replacement'\n")
+        shadow = self.root / "examples/bridge/conversion/utils"
+        shadow.symlink_to(target, target_is_directory=True)
+        with (self.root / ".git/info/exclude").open("a") as stream:
+            stream.write(f"{shadow.relative_to(self.root)}\n")
+        selected = SOURCE.importlib.machinery.PathFinder.find_spec("utils", [str(shadow.parent)])
+        self.assertEqual(Path(selected.origin).resolve(), target / "__init__.py")
+        real_git = SOURCE.git
+
+        def observed(root, *args):
+            if args == ("rev-parse", "HEAD"):
+                return self.sha
+            if args[0] == "status":
+                return ""
+            return real_git(root, *args)
+
+        with patch.object(SOURCE, "git", side_effect=observed):
+            with self.assertRaises(subprocess.CalledProcessError):
+                SOURCE.checked_revision(self.root, self.sha, bridge=True)
+
     def test_generated_package_outputs_with_real_git_index(self):
         """Only the declared native extension and source-matching caches are allowed."""
         native = self.root / "megatron/core/datasets/helpers.cpp"
