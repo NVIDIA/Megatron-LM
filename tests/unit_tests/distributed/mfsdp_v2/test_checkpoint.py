@@ -592,6 +592,7 @@ def test_ep_fsdp_checkpoint_roundtrip(
                 ),
                 [model],
                 use_gloo_process_groups=False,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
             return model, optimizer
 
@@ -624,7 +625,10 @@ def test_ep_fsdp_checkpoint_roundtrip(
                     model.module, state["model"], state["optimizer"]
                 )
             state["model"] = handle_experts_in_state_dict(
-                state["model"], model.config.num_moe_experts
+                state["model"],
+                model.config.num_moe_experts,
+                ep_rank=groups.ep.rank(),
+                ep_size=groups.ep.size(),
             )
             preprocess_state_dict_for_uneven_dtensor(state)
             return state
